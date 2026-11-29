@@ -6,13 +6,13 @@ import UIKit
 private enum MarkdownRenderCache {
     static let attributedStrings: NSCache<NSString, NSAttributedString> = {
         let cache = NSCache<NSString, NSAttributedString>()
-        cache.countLimit = 256
+        cache.countLimit = 2048
         return cache
     }()
 
     static let textMeasurements: NSCache<NSString, NSValue> = {
         let cache = NSCache<NSString, NSValue>()
-        cache.countLimit = 1024
+        cache.countLimit = 4096
         return cache
     }()
 
@@ -65,6 +65,47 @@ private enum MarkdownRenderCache {
 // MARK: - Native Auto-Sizing Selectable TextView (Genuine iOS Range Selection)
 
 struct OrbitSelectableTextView: UIViewRepresentable {
+    private static var didPrewarmTextSystem = false
+
+    @MainActor
+    static func prewarmTextSystemIfNeeded() {
+        guard !didPrewarmTextSystem else { return }
+        didPrewarmTextSystem = true
+        let sample = NSMutableAttributedString(
+            string: "Orbit ",
+            attributes: [.font: UIFont.systemFont(ofSize: 15, weight: .regular)]
+        )
+        sample.append(NSAttributedString(
+            string: "中文 ",
+            attributes: [.font: UIFont.systemFont(ofSize: 15, weight: .semibold)]
+        ))
+        sample.append(NSAttributedString(
+            string: "0123",
+            attributes: [.font: UIFont.monospacedSystemFont(ofSize: 13, weight: .regular)]
+        ))
+        _ = sample.boundingRect(
+            with: CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            context: nil
+        )
+        let warmView = UITextView(usingTextLayoutManager: false)
+        warmView.isEditable = false
+        warmView.isScrollEnabled = false
+        warmView.attributedText = sample
+        _ = warmView.sizeThatFits(CGSize(width: 320, height: CGFloat.greatestFiniteMagnitude))
+        _ = UITextInputMode.activeInputModes
+        DispatchQueue.global(qos: .utility).async {
+            let checker = UITextChecker()
+            _ = checker.rangeOfMisspelledWord(
+                in: "hello",
+                range: NSRange(location: 0, length: 5),
+                startingAt: 0,
+                wrap: false,
+                language: "en_US"
+            )
+        }
+    }
+
     let attributedText: NSAttributedString
     var stretchesToProposedWidth: Bool = true
     var maxLines: Int = 0
@@ -79,7 +120,7 @@ struct OrbitSelectableTextView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> UITextView {
-        let view = UITextView()
+        let view = UITextView(usingTextLayoutManager: false)
         view.isEditable = false
         view.isSelectable = true
         view.isScrollEnabled = false
@@ -117,31 +158,18 @@ struct OrbitSelectableTextView: UIViewRepresentable {
         let result: CGSize
         if let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth > 1 {
             let safeProposed = proposedWidth
+            let measured = attributedText.boundingRect(
+                with: CGSize(width: safeProposed, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                context: nil
+            )
+            let cappedHeight = maxLines > 0
+                ? min(ceil(measured.height) + 4, ceil(CGFloat(maxLines) * 24.0) + 8)
+                : ceil(measured.height) + 4
             if stretchesToProposedWidth {
-                let measured = attributedText.boundingRect(
-                    with: CGSize(width: safeProposed, height: .greatestFiniteMagnitude),
-                    options: [.usesLineFragmentOrigin, .usesFontLeading],
-                    context: nil
-                )
-                let cappedHeight = maxLines > 0
-                    ? min(ceil(measured.height) + 4, ceil(CGFloat(maxLines) * 24.0) + 8)
-                    : ceil(measured.height) + 4
                 result = CGSize(width: safeProposed, height: max(1, cappedHeight))
             } else {
-                let measured = attributedText.boundingRect(
-                    with: CGSize(width: safeProposed, height: .greatestFiniteMagnitude),
-                    options: [.usesLineFragmentOrigin, .usesFontLeading],
-                    context: nil
-                )
                 let tightWidth = min(safeProposed, max(1, ceil(measured.width) + 2))
-                let tightMeasured = attributedText.boundingRect(
-                    with: CGSize(width: tightWidth, height: .greatestFiniteMagnitude),
-                    options: [.usesLineFragmentOrigin, .usesFontLeading],
-                    context: nil
-                )
-                let cappedHeight = maxLines > 0
-                    ? min(ceil(tightMeasured.height) + 4, ceil(CGFloat(maxLines) * 24.0) + 8)
-                    : ceil(tightMeasured.height) + 4
                 result = CGSize(width: tightWidth, height: max(1, cappedHeight))
             }
         } else {
@@ -318,13 +346,9 @@ struct RichMarkdownView: View {
 
             let block = blocks[idx]
             switch block {
-            case .heading:
-                flushProseBuffer()
+            case .heading, .paragraph:
                 proseBuffer.append(block)
-                flushProseBuffer()
-            case .paragraph:
-                proseBuffer.append(block)
-                if proseBuffer.count >= 3 {
+                if proseBuffer.count >= 24 {
                     flushProseBuffer()
                 }
             case let .listItem(_, _, checked, depth, spans):
@@ -333,7 +357,7 @@ struct RichMarkdownView: View {
                     out.append(.checkListItem(checked: checked, depth: depth, spans: spans))
                 } else {
                     proseBuffer.append(block)
-                    if proseBuffer.count >= 4 {
+                    if proseBuffer.count >= 24 {
                         flushProseBuffer()
                     }
                 }
@@ -937,6 +961,7 @@ private struct MarkdownTableView: View {
     let buildAttributed: ([FfiInlineSpan], Color, Bool) -> AttributedString
 
     @Environment(\.orbitPalette) private var palette
+    @State private var availableWidth: CGFloat = 0
 
     private func cellSpans(in row: [[FfiInlineSpan]], at col: Int) -> [FfiInlineSpan] {
         guard col < row.count else { return [] }
@@ -986,6 +1011,7 @@ private struct MarkdownTableView: View {
                         .background(rowIdx % 2 == 1 ? palette.subtleFill.opacity(0.45) : Color.clear)
                     }
                 }
+                .frame(minWidth: availableWidth > 1 ? availableWidth : nil, alignment: .leading)
                 .textSelection(.enabled)
             }
 
@@ -999,6 +1025,21 @@ private struct MarkdownTableView: View {
                 .allowsHitTesting(false)
             }
         }
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear {
+                        if abs(availableWidth - geo.size.width) > 0.5 {
+                            availableWidth = geo.size.width
+                        }
+                    }
+                    .onChange(of: geo.size.width) { w in
+                        if abs(availableWidth - w) > 0.5 {
+                            availableWidth = w
+                        }
+                    }
+            }
+        )
         .background(palette.code)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
@@ -1100,6 +1141,10 @@ struct CodeBlockView: View {
     @Environment(\.orbitPalette) private var palette
     @State private var copied = false
     @State private var showLineNumbers = false
+    @State private var showAllLines = false
+
+    private static let maxPreviewLineCount = 80
+    private static let collapseThresholdLineCount = 120
 
     private var displayLanguage: String {
         let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1180,84 +1225,51 @@ struct CodeBlockView: View {
             OrbitHairline()
 
             ScrollView(.horizontal, showsIndicators: true) {
+                let isLarge = effectiveLineCount > Self.collapseThresholdLineCount && !showAllLines
+                let visibleCap = isLarge ? Self.maxPreviewLineCount : Int.max
                 if displayLanguage == "diff" || displayLanguage == "patch" {
-                    VStack(alignment: .leading, spacing: 1.5) {
-                        ForEach(Array(fallbackLines.enumerated()), id: \.offset) { idx, rawLine in
-                            let isAdd = rawLine.hasPrefix("+") && !rawLine.hasPrefix("+++")
-                            let isRem = rawLine.hasPrefix("-") && !rawLine.hasPrefix("---")
-                            let isHunk = rawLine.hasPrefix("@@")
-                            let lineColor: Color = isAdd ? palette.added : (isRem ? palette.removed : (isHunk ? palette.primary : palette.fgPrimary))
-                            HStack(alignment: .firstTextBaseline, spacing: OrbitSpacing.md) {
-                                if showLineNumbers {
-                                    Text("\(idx + 1)")
-                                        .font(OrbitTypography.code(.regular))
-                                        .foregroundStyle(palette.fgMuted)
-                                        .frame(minWidth: lineNumberGutterWidth, alignment: .trailing)
-                                }
-                                Text(rawLine.isEmpty ? " " : rawLine)
-                                    .font(OrbitTypography.code(.regular))
-                                    .foregroundStyle(lineColor)
-                                    .textSelection(.enabled)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(isAdd ? palette.added.opacity(0.10) : (isRem ? palette.removed.opacity(0.10) : Color.clear))
-                        }
-                    }
+                    OrbitSelectableTextView(
+                        attributedText: buildDiffCodeNSAttributed(maxLinesCount: visibleCap, includeLineNumbers: showLineNumbers),
+                        stretchesToProposedWidth: false,
+                        isDarkAppearance: palette.isDark,
+                        linkColor: UIColor(palette.primary)
+                    )
                     .padding(OrbitSpacing.md)
                 } else if lines.isEmpty {
-                    if showLineNumbers {
-                        VStack(alignment: .leading, spacing: 2) {
-                            ForEach(Array(fallbackLines.enumerated()), id: \.offset) { idx, rawLine in
-                                HStack(alignment: .firstTextBaseline, spacing: OrbitSpacing.md) {
-                                    Text("\(idx + 1)")
-                                        .font(OrbitTypography.code(.regular))
-                                        .foregroundStyle(palette.fgMuted)
-                                        .frame(minWidth: lineNumberGutterWidth, alignment: .trailing)
-
-                                    Text(rawLine.isEmpty ? " " : rawLine)
-                                        .font(OrbitTypography.code(.regular))
-                                        .foregroundStyle(palette.fgPrimary)
-                                        .textSelection(.enabled)
-                                }
-                            }
-                        }
-                        .padding(OrbitSpacing.md)
-                    } else {
-                        OrbitSelectableTextView(
-                            attributedText: buildFallbackCodeNSAttributed(),
-                            stretchesToProposedWidth: false,
-                            isDarkAppearance: palette.isDark,
-                            linkColor: UIColor(palette.primary)
-                        )
-                        .padding(OrbitSpacing.md)
-                    }
+                    OrbitSelectableTextView(
+                        attributedText: buildFallbackCodeNSAttributed(maxLinesCount: visibleCap, includeLineNumbers: showLineNumbers),
+                        stretchesToProposedWidth: false,
+                        isDarkAppearance: palette.isDark,
+                        linkColor: UIColor(palette.primary)
+                    )
+                    .padding(OrbitSpacing.md)
                 } else {
-                    if showLineNumbers {
-                        VStack(alignment: .leading, spacing: 2) {
-                            ForEach(Array(lines.enumerated()), id: \.offset) { idx, line in
-                                HStack(alignment: .firstTextBaseline, spacing: OrbitSpacing.md) {
-                                    Text("\(idx + 1)")
-                                        .font(OrbitTypography.code(.regular))
-                                        .foregroundStyle(palette.fgMuted)
-                                        .frame(minWidth: lineNumberGutterWidth, alignment: .trailing)
-
-                                    Text(buildHighlightedLine(line))
-                                        .font(OrbitTypography.code(.regular))
-                                        .textSelection(.enabled)
-                                }
-                            }
-                        }
-                        .padding(OrbitSpacing.md)
-                    } else {
-                        OrbitSelectableTextView(
-                            attributedText: buildHighlightedCodeNSAttributed(),
-                            stretchesToProposedWidth: false,
-                            isDarkAppearance: palette.isDark,
-                            linkColor: UIColor(palette.primary)
-                        )
-                        .padding(OrbitSpacing.md)
-                    }
+                    OrbitSelectableTextView(
+                        attributedText: buildHighlightedCodeNSAttributed(maxLinesCount: visibleCap, includeLineNumbers: showLineNumbers),
+                        stretchesToProposedWidth: false,
+                        isDarkAppearance: palette.isDark,
+                        linkColor: UIColor(palette.primary)
+                    )
+                    .padding(OrbitSpacing.md)
                 }
+            }
+
+            if effectiveLineCount > Self.collapseThresholdLineCount {
+                OrbitHairline()
+                Button {
+                    showAllLines.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: showAllLines ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(showAllLines ? "Show fewer lines" : "Show all \(effectiveLineCount) lines")
+                            .font(OrbitTypography.meta(.medium))
+                    }
+                    .foregroundStyle(palette.primary)
+                    .frame(maxWidth: .infinity, minHeight: 34)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
         .background(palette.code)
@@ -1297,33 +1309,127 @@ struct CodeBlockView: View {
         return p
     }
 
-    private func buildFallbackCodeNSAttributed() -> NSAttributedString {
-        let key = "codefb:\(palette.isDark ? 1 : 0):\(rawCode.hashValue):\(rawCode.utf8.count)"
-        return MarkdownRenderCache.attributedString(forKey: key) {
-            NSAttributedString(
-                string: rawCode.hasSuffix("\n") ? String(rawCode.dropLast()) : rawCode,
-                attributes: [
-                    .font: codeUIFont(bold: false, italic: false),
-                    .foregroundColor: UIColor(palette.fgPrimary),
-                    .paragraphStyle: codeParagraphStyle()
-                ]
-            )
-        }
+    private func linePrefix(index: Int, widthDigits: Int) -> String {
+        let num = "\(index + 1)"
+        let pad = max(0, widthDigits - num.count)
+        return String(repeating: " ", count: pad) + num + "  "
     }
 
-    private func buildHighlightedCodeNSAttributed() -> NSAttributedString {
-        var hasher = Hasher()
-        hasher.combine(palette.isDark)
-        hasher.combine(lines)
-        let key = "codehl:\(lines.count):\(hasher.finalize())"
+    private func buildDiffCodeNSAttributed(maxLinesCount: Int, includeLineNumbers: Bool) -> NSAttributedString {
+        let visibleCount = min(fallbackLines.count, maxLinesCount)
+        let key = "codediff:\(palette.isDark ? 1 : 0):\(includeLineNumbers ? 1 : 0):\(visibleCount):\(rawCode.hashValue):\(rawCode.utf8.count)"
         return MarkdownRenderCache.attributedString(forKey: key) {
             let out = NSMutableAttributedString()
             let p = codeParagraphStyle()
+            let baseFont = codeUIFont(bold: false, italic: false)
             let uiPrimary = UIColor(palette.fgPrimary)
+            let uiMuted = UIColor(palette.fgMuted)
+            let uiAdded = UIColor(palette.added)
+            let uiRemoved = UIColor(palette.removed)
+            let uiHunk = UIColor(palette.primary)
+            let addBg = uiAdded.withAlphaComponent(0.10)
+            let remBg = uiRemoved.withAlphaComponent(0.10)
+            let digits = max(2, "\(fallbackLines.count)".count)
 
-            for (idx, line) in lines.enumerated() {
+            for idx in 0..<visibleCount {
                 if idx > 0 {
-                    out.append(NSAttributedString(string: "\n", attributes: [.font: codeUIFont(bold: false, italic: false), .paragraphStyle: p]))
+                    out.append(NSAttributedString(string: "\n", attributes: [.font: baseFont, .paragraphStyle: p]))
+                }
+                let rawLine = fallbackLines[idx]
+                let isAdd = rawLine.hasPrefix("+") && !rawLine.hasPrefix("+++")
+                let isRem = rawLine.hasPrefix("-") && !rawLine.hasPrefix("---")
+                let isHunk = rawLine.hasPrefix("@@")
+                let fg: UIColor = isAdd ? uiAdded : (isRem ? uiRemoved : (isHunk ? uiHunk : uiPrimary))
+                let bg: UIColor? = isAdd ? addBg : (isRem ? remBg : nil)
+
+                if includeLineNumbers {
+                    var attrs: [NSAttributedString.Key: Any] = [
+                        .font: baseFont,
+                        .foregroundColor: uiMuted,
+                        .paragraphStyle: p
+                    ]
+                    if let bg { attrs[.backgroundColor] = bg }
+                    out.append(NSAttributedString(string: linePrefix(index: idx, widthDigits: digits), attributes: attrs))
+                }
+                var bodyAttrs: [NSAttributedString.Key: Any] = [
+                    .font: baseFont,
+                    .foregroundColor: fg,
+                    .paragraphStyle: p
+                ]
+                if let bg { bodyAttrs[.backgroundColor] = bg }
+                out.append(NSAttributedString(string: rawLine, attributes: bodyAttrs))
+            }
+            return out
+        }
+    }
+
+    private func buildFallbackCodeNSAttributed(maxLinesCount: Int, includeLineNumbers: Bool) -> NSAttributedString {
+        let visibleCount = min(fallbackLines.count, maxLinesCount)
+        let key = "codefb:\(palette.isDark ? 1 : 0):\(includeLineNumbers ? 1 : 0):\(visibleCount):\(rawCode.hashValue):\(rawCode.utf8.count)"
+        return MarkdownRenderCache.attributedString(forKey: key) {
+            if !includeLineNumbers && visibleCount >= fallbackLines.count {
+                return NSAttributedString(
+                    string: rawCode.hasSuffix("\n") ? String(rawCode.dropLast()) : rawCode,
+                    attributes: [
+                        .font: codeUIFont(bold: false, italic: false),
+                        .foregroundColor: UIColor(palette.fgPrimary),
+                        .paragraphStyle: codeParagraphStyle()
+                    ]
+                )
+            }
+            let out = NSMutableAttributedString()
+            let p = codeParagraphStyle()
+            let baseFont = codeUIFont(bold: false, italic: false)
+            let uiPrimary = UIColor(palette.fgPrimary)
+            let uiMuted = UIColor(palette.fgMuted)
+            let digits = max(2, "\(fallbackLines.count)".count)
+            for idx in 0..<visibleCount {
+                if idx > 0 {
+                    out.append(NSAttributedString(string: "\n", attributes: [.font: baseFont, .paragraphStyle: p]))
+                }
+                if includeLineNumbers {
+                    out.append(NSAttributedString(
+                        string: linePrefix(index: idx, widthDigits: digits),
+                        attributes: [.font: baseFont, .foregroundColor: uiMuted, .paragraphStyle: p]
+                    ))
+                }
+                out.append(NSAttributedString(
+                    string: fallbackLines[idx],
+                    attributes: [.font: baseFont, .foregroundColor: uiPrimary, .paragraphStyle: p]
+                ))
+            }
+            return out
+        }
+    }
+
+    private func buildHighlightedCodeNSAttributed(maxLinesCount: Int, includeLineNumbers: Bool) -> NSAttributedString {
+        let visibleCount = min(lines.count, maxLinesCount)
+        var hasher = Hasher()
+        hasher.combine(palette.isDark)
+        hasher.combine(includeLineNumbers)
+        hasher.combine(visibleCount)
+        hasher.combine(lines.count)
+        if let first = lines.first { hasher.combine(first) }
+        if let last = lines.last { hasher.combine(last) }
+        let key = "codehl:\(lines.count):\(visibleCount):\(hasher.finalize())"
+        return MarkdownRenderCache.attributedString(forKey: key) {
+            let out = NSMutableAttributedString()
+            let p = codeParagraphStyle()
+            let baseFont = codeUIFont(bold: false, italic: false)
+            let uiPrimary = UIColor(palette.fgPrimary)
+            let uiMuted = UIColor(palette.fgMuted)
+            let digits = max(2, "\(lines.count)".count)
+
+            for idx in 0..<visibleCount {
+                let line = lines[idx]
+                if idx > 0 {
+                    out.append(NSAttributedString(string: "\n", attributes: [.font: baseFont, .paragraphStyle: p]))
+                }
+                if includeLineNumbers {
+                    out.append(NSAttributedString(
+                        string: linePrefix(index: idx, widthDigits: digits),
+                        attributes: [.font: baseFont, .foregroundColor: uiMuted, .paragraphStyle: p]
+                    ))
                 }
                 for token in line.tokens {
                     let fg = token.fgHex.isEmpty ? uiPrimary : UIColor(adjustedTokenColor(hex: token.fgHex))
@@ -1339,29 +1445,6 @@ struct CodeBlockView: View {
             }
             return out
         }
-    }
-
-    private func buildHighlightedLine(_ line: FfiHighlightedLine) -> AttributedString {
-        var out = AttributedString()
-        for token in line.tokens {
-            var part = AttributedString(token.text)
-            if token.bold && token.italic {
-                part.font = OrbitTypography.codeItalic(.semibold)
-            } else if token.bold {
-                part.font = OrbitTypography.code(.semibold)
-            } else if token.italic {
-                part.font = OrbitTypography.codeItalic(.regular)
-            } else {
-                part.font = OrbitTypography.code(.regular)
-            }
-            if !token.fgHex.isEmpty {
-                part.foregroundColor = adjustedTokenColor(hex: token.fgHex)
-            } else {
-                part.foregroundColor = palette.fgPrimary
-            }
-            out.append(part)
-        }
-        return out
     }
 
     private func adjustedTokenColor(hex: String) -> Color {

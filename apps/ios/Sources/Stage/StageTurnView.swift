@@ -149,7 +149,23 @@ struct StageTurnView: View, Equatable {
     let actions: StageTurnActions
 
     static func == (lhs: StageTurnView, rhs: StageTurnView) -> Bool {
-        lhs.turn == rhs.turn
+        lhs.turn.key == rhs.turn.key
+            && lhs.turn.turnIndex == rhs.turn.turnIndex
+            && lhs.turn.anchorSeq == rhs.turn.anchorSeq
+            && lhs.turn.hasActiveItem == rhs.turn.hasActiveItem
+            && lhs.turn.foldedSteps.count == rhs.turn.foldedSteps.count
+            && lhs.turn.foldedSteps.last == rhs.turn.foldedSteps.last
+            && lhs.turn.liveSegments.count == rhs.turn.liveSegments.count
+            && lhs.turn.liveSegments.last == rhs.turn.liveSegments.last
+            && lhs.turn.terminalReply == rhs.turn.terminalReply
+            && lhs.turn.lastAssistantReply == rhs.turn.lastAssistantReply
+            && lhs.turn.notices.count == rhs.turn.notices.count
+            && lhs.turn.compactions.count == rhs.turn.compactions.count
+            && lhs.turn.turnDiffs.count == rhs.turn.turnDiffs.count
+            && lhs.turn.workSummaryLabel == rhs.turn.workSummaryLabel
+            && lhs.turn.workSummaryLiveLabel == rhs.turn.workSummaryLiveLabel
+            && lhs.turn.turnDurationMs == rhs.turn.turnDurationMs
+            && lhs.turn.userPrompt == rhs.turn.userPrompt
             && lhs.isTurnActive == rhs.isTurnActive
             && lhs.agentStatusLabel == rhs.agentStatusLabel
             && lhs.hasLiveBackgroundTasks == rhs.hasLiveBackgroundTasks
@@ -1043,6 +1059,24 @@ private enum PromptRegexCache {
     )
 }
 
+private final class PromptPresentationBox: NSObject {
+    let value: PromptPresentation
+    init(_ value: PromptPresentation) { self.value = value }
+}
+
+private enum UserPromptRenderCache {
+    static let presentations: NSCache<NSString, PromptPresentationBox> = {
+        let c = NSCache<NSString, PromptPresentationBox>()
+        c.countLimit = 512
+        return c
+    }()
+    static let attributedStrings: NSCache<NSString, NSAttributedString> = {
+        let c = NSCache<NSString, NSAttributedString>()
+        c.countLimit = 512
+        return c
+    }()
+}
+
 private func extractUserPromptPresentation(
     text: String,
     badges: [FfiPromptBadge]
@@ -1053,6 +1087,11 @@ private func extractUserPromptPresentation(
             badges: badges,
             sanitizedLegacy: false
         )
+    }
+
+    let cacheKey = "\(text.hashValue):\(text.utf8.count):\(text.prefix(24)):\(text.suffix(16))" as NSString
+    if let hit = UserPromptRenderCache.presentations.object(forKey: cacheKey) {
+        return hit.value
     }
 
     var working = text
@@ -1138,7 +1177,9 @@ private func extractUserPromptPresentation(
         working = ""
     }
 
-    return PromptPresentation(cleanText: working, badges: inferred, sanitizedLegacy: sanitized)
+    let result = PromptPresentation(cleanText: working, badges: inferred, sanitizedLegacy: sanitized)
+    UserPromptRenderCache.presentations.setObject(PromptPresentationBox(result), forKey: cacheKey)
+    return result
 }
 
 private struct WrappingHStackLayout: Layout {
@@ -1349,6 +1390,11 @@ struct UserPromptBubbleView: View {
 
     private func buildUserPromptAttributedString() -> NSAttributedString {
         let clean = presentation.cleanText
+        let slashKey = slashBadge.map { "\($0.kind):\($0.label)" } ?? ""
+        let cacheKey = "up:\(palette.isDark ? 1 : 0):\(slashKey):\(clean.hashValue):\(clean.utf8.count)" as NSString
+        if let hit = UserPromptRenderCache.attributedStrings.object(forKey: cacheKey) {
+            return hit
+        }
         let uiPrimary = UIColor(palette.fgPrimary)
         let uiSecondary = UIColor(palette.fgSecondary)
         let paragraph = NSMutableParagraphStyle()
@@ -1396,6 +1442,7 @@ struct UserPromptBubbleView: View {
                 ]
             ))
         }
+        UserPromptRenderCache.attributedStrings.setObject(result, forKey: cacheKey)
         return result
     }
 
@@ -1946,7 +1993,7 @@ struct StepRowView: View {
                 resolvedQuestionRow(count: questions.count)
 
             case let .toolCall(_, _, status, summaryTitle, previewBody, detail, stepDescriptor, diffFiles, _):
-                let descriptor = stepDescriptor ?? actions.describeTool(item)
+                let descriptor = stepDescriptor
                 toolStepRow(
                     status: status,
                     summaryTitle: summaryTitle,

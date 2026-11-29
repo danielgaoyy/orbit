@@ -231,13 +231,13 @@ struct SubagentsTrackPill: View {
                     }
                     .padding(.horizontal, 12)
                     .frame(height: 30)
-                    .orbitGlassSurface(
-                        in: Capsule(),
-                        interactive: true,
-                        fallbackFill: palette.elevated,
-                        fallbackBorder: awaitingCount > 0 ? palette.warning.opacity(0.45) : palette.hairline,
-                        fallbackShadowOpacity: 0.08
+                    .background(palette.elevated)
+                    .clipShape(Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(awaitingCount > 0 ? palette.warning.opacity(0.45) : palette.hairline, lineWidth: 0.75)
                     )
+                    .shadow(color: Color.black.opacity(0.08), radius: 8, y: 2)
                 }
                 .buttonStyle(.plain)
 

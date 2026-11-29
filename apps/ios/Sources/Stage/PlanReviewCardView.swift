@@ -21,6 +21,7 @@ struct PlanReviewCardView: View {
     @State private var feedbackText: String = ""
     @State private var targetMode: FfiSessionMode = .acceptEdits
     @State private var isExpanded: Bool = false
+    @State private var parsedPreviewBlocks: [FfiRichBlock] = []
 
     private var isModified: Bool {
         let orig = plan.planMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -116,14 +117,22 @@ struct PlanReviewCardView: View {
                             .strokeBorder(palette.hairline, lineWidth: 0.5)
                     )
             } else {
+                let bodyText = editedMarkdown.isEmpty ? plan.planMarkdown : editedMarkdown
                 ScrollView(.vertical, showsIndicators: true) {
-                    let bodyText = editedMarkdown.isEmpty ? plan.planMarkdown : editedMarkdown
                     RichMarkdownView(
-                        blocks: parseMarkdownPreview(markdown: bodyText, streaming: false),
+                        blocks: parsedPreviewBlocks,
                         fallbackText: bodyText
                     )
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(OrbitSpacing.sm + 2)
+                }
+                .task(id: bodyText) {
+                    let markdown = bodyText
+                    let parsed = await Task.detached(priority: .userInitiated) {
+                        parseMarkdownPreview(markdown: markdown, streaming: false)
+                    }.value
+                    guard !Task.isCancelled else { return }
+                    parsedPreviewBlocks = parsed
                 }
                 .frame(maxHeight: isExpanded ? 280 : 170)
                 .background(palette.recessed)
@@ -279,13 +288,13 @@ struct PlanReviewCardView: View {
             .opacity(isSubmitting ? 0.6 : 1.0)
         }
         .padding(OrbitSpacing.md)
-        .orbitGlassSurface(
-            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
-            tint: palette.accentSky.opacity(0.06),
-            fallbackFill: palette.elevated,
-            fallbackBorder: palette.accentSky.opacity(0.35),
-            fallbackShadowOpacity: palette.isDark ? 0.16 : 0.08
+        .background(palette.elevated)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(palette.accentSky.opacity(0.35), lineWidth: 0.75)
         )
+        .shadow(color: Color.black.opacity(palette.isDark ? 0.16 : 0.08), radius: 8, y: 2)
         .onAppear {
             editedMarkdown = plan.planMarkdown
             targetMode = store.selectedMode == .plan ? .acceptEdits : OrbitFormatters.normalizePermissionMode(store.selectedMode)
@@ -418,11 +427,13 @@ struct SessionPlanShelfView: View {
                     .padding(.vertical, OrbitSpacing.sm)
                 }
             }
-            .orbitGlassSurface(
-                in: RoundedRectangle(cornerRadius: 16, style: .continuous),
-                fallbackFill: palette.elevated,
-                fallbackBorder: palette.hairline
+            .background(palette.elevated)
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(palette.hairline, lineWidth: 0.75)
             )
+            .shadow(color: Color.black.opacity(palette.isDark ? 0.16 : 0.06), radius: 8, y: 2)
             .padding(.horizontal, OrbitSpacing.lg)
             .padding(.top, OrbitSpacing.xs)
         }

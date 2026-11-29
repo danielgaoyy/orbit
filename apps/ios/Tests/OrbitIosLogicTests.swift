@@ -948,6 +948,8 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         try checkTrue(sum.contains("∑"))
         try checkTrue(sum.contains("≥"))
         try checkTrue(sum.contains("²"))
+
+        try checkEqual(OrbitMathFormatter.format("\\Delta t \\le 16.6\\text{ms}"), "Δ t ≤ 16.6 ms")
     }
 }
 

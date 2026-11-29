@@ -2066,8 +2066,9 @@ public enum OrbitMathFormatter {
         var text = rawTex.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return text }
 
-        // Expand \frac{num}{den} and \sqrt{arg} before replacing single tokens
+        // Expand \frac{num}{den}, \text{...}, and \sqrt{arg} before replacing single tokens
         text = replaceFrac(text)
+        text = replaceTextCommands(text)
         text = text.replacingOccurrences(of: "\\sqrt{", with: "√(")
 
         for (latex, unicode) in symbolReplacements {
@@ -2083,6 +2084,38 @@ public enum OrbitMathFormatter {
             text.replaceSubrange(range, with: " ")
         }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func replaceTextCommands(_ input: String) -> String {
+        let commands = ["\\operatorname", "\\mathbf", "\\mathrm", "\\text"]
+        var out = input
+        for cmd in commands {
+            var searchStart = out.startIndex
+            while searchStart < out.endIndex,
+                  let cmdRange = out.range(of: cmd, range: searchStart..<out.endIndex) {
+                var idx = cmdRange.upperBound
+                while idx < out.endIndex && out[idx].isWhitespace {
+                    idx = out.index(after: idx)
+                }
+                guard idx < out.endIndex && out[idx] == "{",
+                      let grp = extractBracedGroup(in: out, from: idx) else {
+                    searchStart = cmdRange.upperBound
+                    continue
+                }
+                var replacement = grp.content
+                if cmdRange.lowerBound > out.startIndex {
+                    let prev = out[out.index(before: cmdRange.lowerBound)]
+                    if !prev.isWhitespace && !replacement.isEmpty {
+                        replacement = " " + replacement
+                    }
+                }
+                let lowerOffset = out.distance(from: out.startIndex, to: cmdRange.lowerBound)
+                out.replaceSubrange(cmdRange.lowerBound..<grp.nextIndex, with: replacement)
+                let nextOffset = min(out.count, lowerOffset + replacement.count)
+                searchStart = out.index(out.startIndex, offsetBy: nextOffset)
+            }
+        }
+        return out
     }
 
     private static func replaceFrac(_ input: String) -> String {

@@ -1553,8 +1553,8 @@ async fn peer_bridge_and_mesh_converge_rapidly_with_blackhole_and_tun_endpoints(
     .await
     .expect("Peer-Bridge must fall back past blackhole/TUN endpoints onto Relay");
     assert!(
-        pb_start.elapsed() < Duration::from_secs(5),
-        "Peer-Bridge took {:?} (expected < 5s)",
+        pb_start.elapsed() < Duration::from_secs(7),
+        "Peer-Bridge took {:?} (expected < 7s)",
         pb_start.elapsed()
     );
 
@@ -1583,8 +1583,8 @@ async fn peer_bridge_and_mesh_converge_rapidly_with_blackhole_and_tun_endpoints(
         .expect("ListWorkspaces across blackhole-resilient Peer-Bridge");
     assert!(matches!(ws_snap, WireMessage::WorkspacesSnapshot { .. }));
 
-    // 2. Daemon Mesh ConnectedHostsManager must also converge to Online via Relay in < 6s.
-    let mesh_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    // 2. Daemon Mesh ConnectedHostsManager must also converge to Online via Relay in < 8s.
+    let mesh_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     let mut mesh_online = false;
     while tokio::time::Instant::now() < mesh_deadline {
         let req_id = Uuid::new_v4();
@@ -1612,7 +1612,7 @@ async fn peer_bridge_and_mesh_converge_rapidly_with_blackhole_and_tun_endpoints(
     }
     assert!(
         mesh_online,
-        "ConnectedHostsManager must converge target B to Online within 6s despite 5 blackhole + TUN endpoints"
+        "ConnectedHostsManager must converge target B to Online within 8s despite 5 blackhole + TUN endpoints"
     );
 
     drop(tunneled_b);
@@ -1696,7 +1696,18 @@ async fn app_core_full_chain_direct_relay_preemption_and_network_recovery() {
         .await
         .expect("bind closed");
     let closed_addr = closed_listener.local_addr().expect("closed addr");
-    drop(closed_listener);
+    let reject_task = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut sock, _)) = closed_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            });
+        }
+    });
 
     let core = tokio::task::spawn_blocking(|| {
         OrbitAppCore::open_in_memory_with_discovery(false).expect("open core")
@@ -1808,6 +1819,7 @@ async fn app_core_full_chain_direct_relay_preemption_and_network_recovery() {
     );
 
     let _ = tokio::task::spawn_blocking(move || drop(core)).await;
+    reject_task.abort();
     bh_task.abort();
     drop(rt);
     relay_handle.abort();

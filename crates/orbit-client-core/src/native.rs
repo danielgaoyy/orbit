@@ -2369,19 +2369,31 @@ mod direct_auth_tests {
         );
     }
 
+    async fn spawn_http_503_listener() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind rejector");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        (addr, task)
+    }
+
     #[tokio::test]
     async fn connect_smart_skips_tun_benchmark_endpoints_and_reports_phase_transitions() {
-        let closed_direct_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let closed_direct_addr = closed_direct_listener.local_addr().expect("addr");
-        drop(closed_direct_listener);
-
-        let closed_relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let closed_relay_addr = closed_relay_listener.local_addr().expect("addr");
-        drop(closed_relay_listener);
+        // Use instant HTTP 503 responders rather than closed ports because Windows Winsock
+        // retries TCP SYN for ~2s per closed loopback port before returning WSAECONNREFUSED.
+        let (closed_direct_addr, direct_reject_task) = spawn_http_503_listener().await;
+        let (closed_relay_addr, relay_reject_task) = spawn_http_503_listener().await;
 
         let kp = orbit_crypto::HostIdentityKeypair::generate().expect("keygen");
         let host_id = kp.host_id().expect("host_id");
@@ -2455,6 +2467,8 @@ mod direct_auth_tests {
             *tun_phases.lock().expect("lock"),
             vec![HostConnectionState::ConnectingRelay]
         );
+        direct_reject_task.abort();
+        relay_reject_task.abort();
     }
 }
 

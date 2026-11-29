@@ -7143,7 +7143,7 @@ export const orbitIpc = {
   },
 
   getAppVersion: async (): Promise<string> => {
-    if (!transport()) return "0.11.11";
+    if (!transport()) return "0.11.12";
     return invoke<string>("get_app_version");
   },
 

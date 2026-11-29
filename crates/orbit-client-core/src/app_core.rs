@@ -887,6 +887,7 @@ struct StageDirtyState {
     aux_dirty: bool,
 }
 
+#[derive(Clone)]
 struct CachedAgentStage {
     rendered_by_event: Vec<Option<TimelineItemView>>,
     items: Vec<TimelineItemView>,
@@ -904,6 +905,12 @@ struct CachedAgentStage {
     history_floor_revision: u64,
     delta_history: VecDeque<(u64, usize)>,
     latest_seq: u64,
+}
+
+#[derive(Default)]
+struct StageMarkdownCaches {
+    settled: HashMap<(String, u64, usize), Vec<RichBlockView>>,
+    streaming: HashMap<(String, String), (usize, Vec<RichBlockView>)>,
 }
 
 type PendingArtifactListEntry = (
@@ -1257,11 +1264,11 @@ struct HostMemoryState {
     timelines: HashMap<String, Vec<TimelineEvent>>,
     full_outline_prompts: HashMap<String, Vec<TimelineOutlinePrompt>>,
     pending_epoch_outline_fallback: HashMap<String, Vec<TimelineOutlinePrompt>>,
-    stage_cache: HashMap<String, CachedAgentStage>,
+    stage_cache: HashMap<String, Arc<CachedAgentStage>>,
     stage_access_order: VecDeque<String>,
     stage_dirty: HashMap<String, StageDirtyState>,
-    markdown_cache: HashMap<(String, u64, usize), Vec<RichBlockView>>,
-    streaming_markdown_cache: HashMap<(String, String), (usize, Vec<RichBlockView>)>,
+    stage_input_epoch: HashMap<String, u64>,
+    markdown_caches: Arc<Mutex<StageMarkdownCaches>>,
     quotas: Vec<ProviderQuotaSnapshot>,
     provider_catalogs: Vec<ProviderModelCatalog>,
     terminals: Vec<TerminalSummary>,
@@ -1484,8 +1491,8 @@ impl HostMemoryState {
             stage_cache: HashMap::new(),
             stage_access_order: VecDeque::new(),
             stage_dirty: HashMap::new(),
-            markdown_cache: HashMap::new(),
-            streaming_markdown_cache: HashMap::new(),
+            stage_input_epoch: HashMap::new(),
+            markdown_caches: Arc::new(Mutex::new(StageMarkdownCaches::default())),
             quotas: Vec::new(),
             provider_catalogs: Vec::new(),
             terminals: Vec::new(),
@@ -1782,6 +1789,11 @@ impl HostMemoryState {
         force_full: bool,
         aux_dirty: bool,
     ) {
+        let ep = self
+            .stage_input_epoch
+            .entry(agent_id.to_string())
+            .or_insert(0);
+        *ep = ep.saturating_add(1);
         let entry = self.stage_dirty.entry(agent_id.to_string()).or_default();
         entry.force_full |= force_full;
         entry.aux_dirty |= force_full || aux_dirty;
@@ -1792,6 +1804,11 @@ impl HostMemoryState {
     }
 
     fn mark_stage_meta_dirty(&mut self, agent_id: &str) {
+        let ep = self
+            .stage_input_epoch
+            .entry(agent_id.to_string())
+            .or_insert(0);
+        *ep = ep.saturating_add(1);
         self.stage_dirty
             .entry(agent_id.to_string())
             .or_default()
@@ -1950,11 +1967,17 @@ impl HostMemoryState {
             }
         }
 
-        if self.markdown_cache.len() > MAX_MARKDOWN_CACHE_ENTRIES {
-            self.markdown_cache.clear();
-        }
-        if self.streaming_markdown_cache.len() > MAX_STREAMING_MARKDOWN_CACHE_ENTRIES {
-            self.streaming_markdown_cache.clear();
+        {
+            let mut caches = self
+                .markdown_caches
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if caches.settled.len() > MAX_MARKDOWN_CACHE_ENTRIES {
+                caches.settled.clear();
+            }
+            if caches.streaming.len() > MAX_STREAMING_MARKDOWN_CACHE_ENTRIES {
+                caches.streaming.clear();
+            }
         }
         self.enforce_provider_subagent_timeline_bounds(None);
     }
@@ -2698,33 +2721,44 @@ impl OrbitAppCore {
         })
     }
 
-    fn hydrate_timeline_if_missing(
-        &self,
-        host_state: &mut HostMemoryState,
-        agent_id: &str,
-    ) -> bool {
-        if !host_state.timelines.contains_key(agent_id)
-            && !agent_id.starts_with("opt_")
-            && let Ok((cached, local_has_older)) =
-                self.store.fetch_replica_timeline_tail(agent_id, 300)
-            && !cached.is_empty()
+    fn prehydrate_timeline_outside_lock(&self, host_id: &str, agent_id: &str) {
+        if agent_id.starts_with("opt_") {
+            return;
+        }
+        let already_loaded = self.hosts.read().ok().is_none_or(|guard| {
+            guard
+                .get(host_id)
+                .is_none_or(|h| h.timelines.contains_key(agent_id))
+        });
+        if already_loaded {
+            return;
+        }
+        let Ok((cached, local_has_older)) = self.store.fetch_replica_timeline_tail(agent_id, 300)
+        else {
+            return;
+        };
+        if cached.is_empty() {
+            return;
+        }
+        let remote_has_older = self.store.get_replica_has_older(agent_id).unwrap_or(false);
+        let replica_outline = self.store.fetch_replica_outline_prompts(agent_id).ok();
+        let mut coalesced = Vec::with_capacity(cached.len());
+        for ev in cached {
+            coalesce_or_push_timeline(&mut coalesced, ev);
+        }
+        if let Ok(mut guard) = self.hosts.write()
+            && let Some(host_state) = guard.get_mut(host_id)
+            && !host_state.timelines.contains_key(agent_id)
         {
-            let remote_has_older = self.store.get_replica_has_older(agent_id).unwrap_or(false);
-            if let Ok(replica_outline) = self.store.fetch_replica_outline_prompts(agent_id) {
-                host_state.merge_outline_prompts(agent_id, &replica_outline);
-            }
-            let mut coalesced = Vec::with_capacity(cached.len());
-            for ev in cached {
-                coalesce_or_push_timeline(&mut coalesced, ev);
+            if let Some(ref outline) = replica_outline {
+                host_state.merge_outline_prompts(agent_id, outline);
             }
             host_state.timelines.insert(agent_id.to_string(), coalesced);
             host_state
                 .timeline_has_older
                 .insert(agent_id.to_string(), local_has_older || remote_has_older);
             host_state.mark_stage_dirty(agent_id, 0, true);
-            return true;
         }
-        false
     }
 
     fn ensure_stage_fresh_and_read<R>(
@@ -2733,15 +2767,16 @@ impl OrbitAppCore {
         agent_id: &str,
         reader: impl FnOnce(Option<&AgentCardView>, Option<&CachedAgentStage>) -> R,
     ) -> R {
-        // Fast path: serve warm, clean stage cache under a shared read lock.
-        if let Ok(read_guard) = self.hosts.read()
-            && let Some(host_state) = read_guard.get(host_id)
-            && !host_state.stage_dirty.contains_key(agent_id)
-            && let Some(cached) = host_state.stage_cache.get(agent_id)
-        {
+        // Fast path: serve warm, clean stage cache under a shared read lock (zero cloning of turns).
+        let fast_snapshot = self.hosts.read().ok().and_then(|read_guard| {
+            let host_state = read_guard.get(host_id)?;
+            if host_state.stage_dirty.contains_key(agent_id) {
+                return None;
+            }
+            let cached = Arc::clone(host_state.stage_cache.get(agent_id)?);
             let prefs_guard = self.thread_prefs.read().ok();
             let armed_timer_agents = collect_agents_with_armed_timers(host_state);
-            let current_agent_card = host_state.agents.get(agent_id).map(|ag| {
+            let card = host_state.agents.get(agent_id).map(|ag| {
                 let pref = prefs_guard
                     .as_ref()
                     .and_then(|p| p.get(&(host_id.to_string(), ag.agent_id.clone())));
@@ -2754,127 +2789,219 @@ impl OrbitAppCore {
                     armed_timer_agents.contains(&ag.agent_id),
                 )
             });
-            return reader(current_agent_card.as_ref(), Some(cached));
+            Some((card, cached))
+        });
+        if let Some((card, cached)) = fast_snapshot {
+            return reader(card.as_ref(), Some(cached.as_ref()));
         }
 
-        let Ok(mut guard) = self.hosts.write() else {
-            return reader(None, None);
-        };
-        let active_subagent_parents = collect_parents_with_running_subagents(&guard);
-        let prefs_snapshot = self.thread_prefs.read().ok();
-        let fleet_nodes: Vec<crate::subagents::FleetAgentNodeRef> = guard
-            .iter()
-            .flat_map(|(hid, hs)| {
-                let hname = hs.profile.effective_display_name();
-                let armed = collect_agents_with_armed_timers(hs);
-                hs.agents
-                    .values()
-                    .map(|ag| {
-                        let pref = prefs_snapshot
-                            .as_ref()
-                            .and_then(|p| p.get(&(hid.clone(), ag.agent_id.clone())));
-                        let has_run =
-                            active_subagent_parents.contains(&(hid.clone(), ag.agent_id.clone()));
-                        crate::subagents::FleetAgentNodeRef {
-                            host_id: hid.clone(),
-                            host_name: hname.clone(),
-                            agent: agent_to_card_view_with_timers(
-                                ag,
-                                pref,
-                                has_run,
-                                armed.contains(&ag.agent_id),
-                            ),
-                        }
+        // Hydrate from local SQLite replica OUTSIDE `self.hosts` locks.
+        self.prehydrate_timeline_outside_lock(host_id, agent_id);
+
+        enum StageReadSnapshot {
+            Ready(Option<AgentCardView>, Arc<CachedAgentStage>),
+            Build {
+                snapshot_epoch: u64,
+                dirty: Option<StageDirtyState>,
+                prev_cached: Option<Arc<CachedAgentStage>>,
+                raw_events: Vec<TimelineEvent>,
+                full_outline: Vec<TimelineOutlinePrompt>,
+                provider_subagents: Vec<ProviderSubagentDescriptor>,
+                split_finish_reports: bool,
+                current_agent_card: Option<AgentCardView>,
+                host_agent_cards: Vec<AgentCardView>,
+                fleet_nodes: Vec<crate::subagents::FleetAgentNodeRef>,
+                markdown_caches: Arc<Mutex<StageMarkdownCaches>>,
+                latest_seq: u64,
+            },
+        }
+
+        let snapshot = {
+            let Ok(read_guard) = self.hosts.read() else {
+                return reader(None, None);
+            };
+            let Some(host_state) = read_guard.get(host_id) else {
+                return reader(None, None);
+            };
+            let prefs_snapshot = self.thread_prefs.read().ok();
+            let active_subagent_parents = collect_parents_with_running_subagents(&read_guard);
+            let armed_timer_agents = collect_agents_with_armed_timers(host_state);
+            let card_for = |ag: &AgentSummary| -> AgentCardView {
+                let pref = prefs_snapshot
+                    .as_ref()
+                    .and_then(|p| p.get(&(host_id.to_string(), ag.agent_id.clone())));
+                let has_running_subagents =
+                    active_subagent_parents.contains(&(host_id.to_string(), ag.agent_id.clone()));
+                agent_to_card_view_with_timers(
+                    ag,
+                    pref,
+                    has_running_subagents,
+                    armed_timer_agents.contains(&ag.agent_id),
+                )
+            };
+            let current_agent_card = host_state.agents.get(agent_id).map(&card_for);
+            if !host_state.stage_dirty.contains_key(agent_id)
+                && let Some(cached) = host_state.stage_cache.get(agent_id)
+            {
+                StageReadSnapshot::Ready(current_agent_card, Arc::clone(cached))
+            } else {
+                let fleet_nodes: Vec<crate::subagents::FleetAgentNodeRef> = read_guard
+                    .iter()
+                    .flat_map(|(hid, hs)| {
+                        let hname = hs.profile.effective_display_name();
+                        let armed = collect_agents_with_armed_timers(hs);
+                        hs.agents
+                            .values()
+                            .map(|ag| {
+                                let pref = prefs_snapshot
+                                    .as_ref()
+                                    .and_then(|p| p.get(&(hid.clone(), ag.agent_id.clone())));
+                                let has_run = active_subagent_parents
+                                    .contains(&(hid.clone(), ag.agent_id.clone()));
+                                crate::subagents::FleetAgentNodeRef {
+                                    host_id: hid.clone(),
+                                    host_name: hname.clone(),
+                                    agent: agent_to_card_view_with_timers(
+                                        ag,
+                                        pref,
+                                        has_run,
+                                        armed.contains(&ag.agent_id),
+                                    ),
+                                }
+                            })
+                            .collect::<Vec<_>>()
                     })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        drop(prefs_snapshot);
-        let Some(host_state) = guard.get_mut(host_id) else {
-            return reader(None, None);
+                    .collect();
+                let host_agent_cards: Vec<AgentCardView> =
+                    host_state.agents.values().map(&card_for).collect();
+                let raw_events = host_state
+                    .timelines
+                    .get(agent_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let latest_seq = raw_events
+                    .iter()
+                    .map(|e| e.seq)
+                    .max()
+                    .filter(|&s| s > 0)
+                    .unwrap_or_else(|| {
+                        current_agent_card
+                            .as_ref()
+                            .map(|a| a.latest_seq)
+                            .unwrap_or(0)
+                    });
+                StageReadSnapshot::Build {
+                    snapshot_epoch: host_state
+                        .stage_input_epoch
+                        .get(agent_id)
+                        .copied()
+                        .unwrap_or(0),
+                    dirty: host_state.stage_dirty.get(agent_id).cloned(),
+                    prev_cached: host_state.stage_cache.get(agent_id).cloned(),
+                    raw_events,
+                    full_outline: host_state
+                        .full_outline_prompts
+                        .get(agent_id)
+                        .cloned()
+                        .unwrap_or_default(),
+                    provider_subagents: host_state
+                        .provider_subagents
+                        .get(agent_id)
+                        .cloned()
+                        .unwrap_or_default(),
+                    split_finish_reports: host_state
+                        .agents
+                        .get(agent_id)
+                        .is_some_and(|a| a.is_personal_router()),
+                    current_agent_card,
+                    host_agent_cards,
+                    fleet_nodes,
+                    markdown_caches: Arc::clone(&host_state.markdown_caches),
+                    latest_seq,
+                }
+            }
         };
 
-        self.hydrate_timeline_if_missing(host_state, agent_id);
+        let (
+            snapshot_epoch,
+            dirty,
+            prev_cached,
+            raw_events,
+            full_outline,
+            provider_subagents,
+            split_finish_reports,
+            current_agent_card,
+            host_agent_cards,
+            fleet_nodes,
+            markdown_caches,
+            latest_seq,
+        ) = match snapshot {
+            StageReadSnapshot::Ready(card, cached) => {
+                return reader(card.as_ref(), Some(cached.as_ref()));
+            }
+            StageReadSnapshot::Build {
+                snapshot_epoch,
+                dirty,
+                prev_cached,
+                raw_events,
+                full_outline,
+                provider_subagents,
+                split_finish_reports,
+                current_agent_card,
+                host_agent_cards,
+                fleet_nodes,
+                markdown_caches,
+                latest_seq,
+            } => (
+                snapshot_epoch,
+                dirty,
+                prev_cached,
+                raw_events,
+                full_outline,
+                provider_subagents,
+                split_finish_reports,
+                current_agent_card,
+                host_agent_cards,
+                fleet_nodes,
+                markdown_caches,
+                latest_seq,
+            ),
+        };
 
-        let prefs_guard = self.thread_prefs.read().ok();
-        let armed_timer_agents = collect_agents_with_armed_timers(host_state);
-        let card_for = |ag: &AgentSummary| -> AgentCardView {
-            let pref = prefs_guard
+        // Heavy Markdown / Syntect / turn-slicing computation runs completely OUTSIDE `self.hosts` locks.
+        let cwd_owned = current_agent_card.as_ref().map(|a| a.cwd.clone());
+        let cwd = cwd_owned.as_deref();
+        let dirty_state = dirty.unwrap_or(StageDirtyState {
+            dirty_from_event_idx: Some(0),
+            force_full: true,
+            meta_dirty: true,
+            aux_dirty: true,
+        });
+        let (all_resolved_perms, all_resolved_questions) = collect_resolved_gates(&raw_events);
+        let delivery_updates = collect_delivery_updates(&raw_events);
+
+        let force_full = prev_cached.is_none()
+            || dirty_state.force_full
+            || (dirty_state.aux_dirty && dirty_state.dirty_from_event_idx == Some(0))
+            || prev_cached
                 .as_ref()
-                .and_then(|p| p.get(&(host_id.to_string(), ag.agent_id.clone())));
-            let has_running_subagents =
-                active_subagent_parents.contains(&(host_id.to_string(), ag.agent_id.clone()));
-            agent_to_card_view_with_timers(
-                ag,
-                pref,
-                has_running_subagents,
-                armed_timer_agents.contains(&ag.agent_id),
-            )
-        };
+                .is_some_and(|c| raw_events.len() < c.rendered_by_event.len());
 
-        let current_agent_card = host_state.agents.get(agent_id).map(&card_for);
-        let dirty = host_state.stage_dirty.remove(agent_id);
-        let needs_build = !host_state.stage_cache.contains_key(agent_id);
+        let built_stage: Arc<CachedAgentStage> = if force_full || prev_cached.is_none() {
+            let (prev_rev, prev_aux_rev) = prev_cached
+                .as_ref()
+                .map(|c| (c.stage_revision, c.aux_revision))
+                .unwrap_or((0, 0));
+            let next_rev = prev_rev.saturating_add(1).max(1);
+            let next_aux_rev = prev_aux_rev.saturating_add(1).max(1);
 
-        if needs_build || dirty.is_some() {
-            let host_agent_cards: Vec<AgentCardView> =
-                host_state.agents.values().map(&card_for).collect();
-            let raw_events: &[TimelineEvent] = host_state
-                .timelines
-                .get(agent_id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let cwd_owned = current_agent_card.as_ref().map(|a| a.cwd.clone());
-            let cwd = cwd_owned.as_deref();
-            let latest_seq = raw_events
-                .iter()
-                .map(|e| e.seq)
-                .max()
-                .filter(|&s| s > 0)
-                .unwrap_or_else(|| {
-                    current_agent_card
-                        .as_ref()
-                        .map(|a| a.latest_seq)
-                        .unwrap_or(0)
-                });
-
-            let full_outline = host_state
-                .full_outline_prompts
-                .get(agent_id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let dirty_state = dirty.unwrap_or(StageDirtyState {
-                dirty_from_event_idx: Some(0),
-                force_full: true,
-                meta_dirty: true,
-                aux_dirty: true,
-            });
-            let (all_resolved_perms, all_resolved_questions) = collect_resolved_gates(raw_events);
-            let delivery_updates = collect_delivery_updates(raw_events);
-
-            let force_full = needs_build
-                || dirty_state.force_full
-                // A tail page can start on a streaming reply. Its first-row text edits can
-                // replace turns from zero while retaining the cached full-history insights.
-                || (dirty_state.aux_dirty && dirty_state.dirty_from_event_idx == Some(0))
-                || host_state
-                    .stage_cache
-                    .get(agent_id)
-                    .is_some_and(|c| raw_events.len() < c.rendered_by_event.len());
-
-            if force_full {
-                let (prev_rev, prev_aux_rev) = host_state
-                    .stage_cache
-                    .get(agent_id)
-                    .map(|c| (c.stage_revision, c.aux_revision))
-                    .unwrap_or((0, 0));
-                let next_rev = prev_rev.saturating_add(1).max(1);
-                let next_aux_rev = prev_aux_rev.saturating_add(1).max(1);
-
-                let mut rendered_by_event = Vec::with_capacity(raw_events.len());
-                let mut items = Vec::with_capacity(raw_events.len());
-                let mut event_to_item_idx = Vec::with_capacity(raw_events.len());
-                let highlight_floor = raw_events.len().saturating_sub(48);
+            let mut rendered_by_event = Vec::with_capacity(raw_events.len());
+            let mut items = Vec::with_capacity(raw_events.len());
+            let mut event_to_item_idx = Vec::with_capacity(raw_events.len());
+            let highlight_floor = raw_events.len().saturating_sub(48);
+            {
+                let mut caches = markdown_caches.lock().unwrap_or_else(|p| p.into_inner());
+                let StageMarkdownCaches { settled, streaming } = &mut *caches;
                 for (ev_idx, ev) in raw_events.iter().enumerate() {
                     event_to_item_idx.push(items.len());
                     let rendered = render_timeline_event_view(
@@ -2885,85 +3012,80 @@ impl OrbitAppCore {
                         &all_resolved_questions,
                         &delivery_updates,
                         ev_idx >= highlight_floor,
-                        &mut host_state.markdown_cache,
-                        &mut host_state.streaming_markdown_cache,
+                        settled,
+                        streaming,
                     );
                     if let Some(ref item) = rendered {
                         items.push(item.clone());
                     }
                     rendered_by_event.push(rendered);
                 }
+            }
 
-                let split_finish_reports = host_state
-                    .agents
-                    .get(agent_id)
-                    .is_some_and(|a| a.is_personal_router());
-                let sliced = stage::process_timeline_turns_slice_with_options(
-                    &items,
-                    0,
-                    0,
-                    cwd,
-                    split_finish_reports,
-                );
-                let provider_subagents = host_state
-                    .provider_subagents
-                    .get(agent_id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let (
-                    pending_permissions,
-                    pending_questions,
-                    pending_plan_approval,
-                    session_turn_diffs,
-                    mut insights,
-                ) = stage::collect_stage_auxiliary_state(
-                    &items,
-                    cwd,
-                    current_agent_card.as_ref(),
-                    &host_agent_cards,
-                    provider_subagents,
-                );
+            let sliced = stage::process_timeline_turns_slice_with_options(
+                &items,
+                0,
+                0,
+                cwd,
+                split_finish_reports,
+            );
+            let (
+                pending_permissions,
+                pending_questions,
+                pending_plan_approval,
+                session_turn_diffs,
+                mut insights,
+            ) = stage::collect_stage_auxiliary_state(
+                &items,
+                cwd,
+                current_agent_card.as_ref(),
+                &host_agent_cards,
+                &provider_subagents,
+            );
+            let root_title = current_agent_card
+                .as_ref()
+                .map(|a| a.title.as_str())
+                .unwrap_or(agent_id);
+            insights.apply_fleet_subagent_lineage(host_id, agent_id, root_title, &fleet_nodes);
+            insights.merge_outline(&full_outline);
+            Arc::new(CachedAgentStage {
+                rendered_by_event,
+                items,
+                event_to_item_idx,
+                turns: sliced.turns,
+                turn_item_starts: sliced.turn_item_starts,
+                pending_permissions,
+                pending_questions,
+                pending_plan_approval,
+                session_turn_diffs,
+                insights,
+                stage_revision: next_rev,
+                aux_revision: next_aux_rev,
+                last_reset_revision: next_rev,
+                history_floor_revision: next_rev,
+                delta_history: VecDeque::new(),
+                latest_seq,
+            })
+        } else {
+            let mut cached = prev_cached
+                .as_ref()
+                .map(|c| (**c).clone())
+                .unwrap_or_else(|| unreachable!("checked is_some above"));
+            let mut replace_from_turn_idx = cached.turns.len();
+            if let Some(dirty_idx) = dirty_state.dirty_from_event_idx {
+                let clamped_idx = dirty_idx.min(cached.rendered_by_event.len());
+                let base_item_idx = if clamped_idx < cached.event_to_item_idx.len() {
+                    cached.event_to_item_idx[clamped_idx]
+                } else {
+                    cached.items.len()
+                };
+                cached.rendered_by_event.truncate(clamped_idx);
+                cached.event_to_item_idx.truncate(clamped_idx);
+                cached.items.truncate(base_item_idx);
 
-                let root_title = current_agent_card
-                    .as_ref()
-                    .map(|a| a.title.as_str())
-                    .unwrap_or(agent_id);
-                insights.apply_fleet_subagent_lineage(host_id, agent_id, root_title, &fleet_nodes);
-                insights.merge_outline(full_outline);
-                host_state.stage_cache.insert(
-                    agent_id.to_string(),
-                    CachedAgentStage {
-                        rendered_by_event,
-                        items,
-                        event_to_item_idx,
-                        turns: sliced.turns,
-                        turn_item_starts: sliced.turn_item_starts,
-                        pending_permissions,
-                        pending_questions,
-                        pending_plan_approval,
-                        session_turn_diffs,
-                        insights,
-                        stage_revision: next_rev,
-                        aux_revision: next_aux_rev,
-                        last_reset_revision: next_rev,
-                        history_floor_revision: next_rev,
-                        delta_history: VecDeque::new(),
-                        latest_seq,
-                    },
-                );
-            } else if let Some(cached) = host_state.stage_cache.get_mut(agent_id) {
-                let mut replace_from_turn_idx = cached.turns.len();
-                if let Some(dirty_idx) = dirty_state.dirty_from_event_idx {
-                    let clamped_idx = dirty_idx.min(cached.rendered_by_event.len());
-                    let base_item_idx = if clamped_idx < cached.event_to_item_idx.len() {
-                        cached.event_to_item_idx[clamped_idx]
-                    } else {
-                        cached.items.len()
-                    };
-                    cached.rendered_by_event.truncate(clamped_idx);
-                    cached.event_to_item_idx.truncate(clamped_idx);
-                    cached.items.truncate(base_item_idx);
-
+                {
+                    let mut caches = markdown_caches.lock().unwrap_or_else(|p| p.into_inner());
+                    let StageMarkdownCaches { settled, streaming } = &mut *caches;
                     for ev in raw_events.iter().skip(clamped_idx) {
                         cached.event_to_item_idx.push(cached.items.len());
                         let rendered = render_timeline_event_view(
@@ -2974,138 +3096,165 @@ impl OrbitAppCore {
                             &all_resolved_questions,
                             &delivery_updates,
                             true,
-                            &mut host_state.markdown_cache,
-                            &mut host_state.streaming_markdown_cache,
+                            settled,
+                            streaming,
                         );
                         if let Some(ref item) = rendered {
                             cached.items.push(item.clone());
                         }
                         cached.rendered_by_event.push(rendered);
                     }
-
-                    replace_from_turn_idx = if cached.turn_item_starts.is_empty() {
-                        0
-                    } else {
-                        cached
-                            .turn_item_starts
-                            .partition_point(|&start| start <= base_item_idx)
-                            .saturating_sub(1)
-                    };
-                    // Interleaved deferred finish reports share their predecessor's `turn_item_starts`
-                    // anchor; walk back so incremental tail rebuilds never slice mid-interleave.
-                    while replace_from_turn_idx > 0
-                        && cached.turn_item_starts[replace_from_turn_idx]
-                            == cached.turn_item_starts[replace_from_turn_idx - 1]
-                    {
-                        replace_from_turn_idx -= 1;
-                    }
-                    let start_item_idx = if replace_from_turn_idx == 0 {
-                        0
-                    } else {
-                        cached.turn_item_starts[replace_from_turn_idx]
-                    };
-                    cached.turns.truncate(replace_from_turn_idx);
-                    cached.turn_item_starts.truncate(replace_from_turn_idx);
-
-                    let split_finish_reports = host_state
-                        .agents
-                        .get(agent_id)
-                        .is_some_and(|a| a.is_personal_router());
-                    let sliced = stage::process_timeline_turns_slice_with_options(
-                        &cached.items,
-                        start_item_idx,
-                        replace_from_turn_idx as u32,
-                        cwd,
-                        split_finish_reports,
-                    );
-                    cached.turns.extend(sliced.turns);
-                    cached.turn_item_starts.extend(sliced.turn_item_starts);
                 }
 
-                if dirty_state.aux_dirty {
-                    let provider_subagents = host_state
-                        .provider_subagents
-                        .get(agent_id)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    let (
-                        pending_permissions,
-                        pending_questions,
-                        pending_plan_approval,
-                        session_turn_diffs,
-                        mut insights,
-                    ) = stage::collect_stage_auxiliary_state(
-                        &cached.items,
-                        cwd,
-                        current_agent_card.as_ref(),
-                        &host_agent_cards,
-                        provider_subagents,
-                    );
-                    let root_title = current_agent_card
-                        .as_ref()
-                        .map(|a| a.title.as_str())
-                        .unwrap_or(agent_id);
-                    insights.apply_fleet_subagent_lineage(
-                        host_id,
-                        agent_id,
-                        root_title,
-                        &fleet_nodes,
-                    );
-                    insights.merge_outline(full_outline);
-                    cached.pending_permissions = pending_permissions;
-                    cached.pending_questions = pending_questions;
-                    cached.pending_plan_approval = pending_plan_approval;
-                    cached.session_turn_diffs = session_turn_diffs;
-                    cached.insights = insights;
+                replace_from_turn_idx = if cached.turn_item_starts.is_empty() {
+                    0
+                } else {
+                    cached
+                        .turn_item_starts
+                        .partition_point(|&start| start <= base_item_idx)
+                        .saturating_sub(1)
+                };
+                while replace_from_turn_idx > 0
+                    && cached.turn_item_starts[replace_from_turn_idx]
+                        == cached.turn_item_starts[replace_from_turn_idx - 1]
+                {
+                    replace_from_turn_idx -= 1;
+                }
+                let start_item_idx = if replace_from_turn_idx == 0 {
+                    0
+                } else {
+                    cached.turn_item_starts[replace_from_turn_idx]
+                };
+                cached.turns.truncate(replace_from_turn_idx);
+                cached.turn_item_starts.truncate(replace_from_turn_idx);
+
+                let sliced = stage::process_timeline_turns_slice_with_options(
+                    &cached.items,
+                    start_item_idx,
+                    replace_from_turn_idx as u32,
+                    cwd,
+                    split_finish_reports,
+                );
+                cached.turns.extend(sliced.turns);
+                cached.turn_item_starts.extend(sliced.turn_item_starts);
+            }
+
+            if dirty_state.aux_dirty {
+                let (
+                    pending_permissions,
+                    pending_questions,
+                    pending_plan_approval,
+                    session_turn_diffs,
+                    mut insights,
+                ) = stage::collect_stage_auxiliary_state(
+                    &cached.items,
+                    cwd,
+                    current_agent_card.as_ref(),
+                    &host_agent_cards,
+                    &provider_subagents,
+                );
+                let root_title = current_agent_card
+                    .as_ref()
+                    .map(|a| a.title.as_str())
+                    .unwrap_or(agent_id);
+                insights.apply_fleet_subagent_lineage(host_id, agent_id, root_title, &fleet_nodes);
+                insights.merge_outline(&full_outline);
+                cached.pending_permissions = pending_permissions;
+                cached.pending_questions = pending_questions;
+                cached.pending_plan_approval = pending_plan_approval;
+                cached.session_turn_diffs = session_turn_diffs;
+                cached.insights = insights;
+                cached.aux_revision = cached.aux_revision.saturating_add(1);
+            } else if dirty_state.meta_dirty {
+                let mut next_insights = stage::derive_session_insights(
+                    &cached.items,
+                    cwd,
+                    current_agent_card.as_ref(),
+                    &host_agent_cards,
+                    &provider_subagents,
+                );
+                let root_title = current_agent_card
+                    .as_ref()
+                    .map(|a| a.title.as_str())
+                    .unwrap_or(agent_id);
+                next_insights.apply_fleet_subagent_lineage(
+                    host_id,
+                    agent_id,
+                    root_title,
+                    &fleet_nodes,
+                );
+                next_insights.merge_outline(&full_outline);
+                if next_insights != cached.insights {
+                    cached.insights = next_insights;
                     cached.aux_revision = cached.aux_revision.saturating_add(1);
-                } else if dirty_state.meta_dirty {
-                    let provider_subagents = host_state
-                        .provider_subagents
-                        .get(agent_id)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
-                    let mut next_insights = stage::derive_session_insights(
-                        &cached.items,
-                        cwd,
-                        current_agent_card.as_ref(),
-                        &host_agent_cards,
-                        provider_subagents,
-                    );
-                    let root_title = current_agent_card
-                        .as_ref()
-                        .map(|a| a.title.as_str())
-                        .unwrap_or(agent_id);
-                    next_insights.apply_fleet_subagent_lineage(
-                        host_id,
-                        agent_id,
-                        root_title,
-                        &fleet_nodes,
-                    );
-                    next_insights.merge_outline(full_outline);
-                    if next_insights != cached.insights {
-                        cached.insights = next_insights;
-                        cached.aux_revision = cached.aux_revision.saturating_add(1);
-                    }
                 }
-                cached.latest_seq = latest_seq;
-                cached.stage_revision = cached.stage_revision.saturating_add(1);
-                cached.delta_history.push_back((
-                    cached.stage_revision,
-                    replace_from_turn_idx.min(cached.turns.len()),
-                ));
-                while cached.delta_history.len() > 64 {
-                    if let Some((evicted_rev, _)) = cached.delta_history.pop_front() {
-                        cached.history_floor_revision =
-                            cached.history_floor_revision.max(evicted_rev);
-                    }
+            }
+            cached.latest_seq = latest_seq;
+            cached.stage_revision = cached.stage_revision.saturating_add(1);
+            cached.delta_history.push_back((
+                cached.stage_revision,
+                replace_from_turn_idx.min(cached.turns.len()),
+            ));
+            while cached.delta_history.len() > 64 {
+                if let Some((evicted_rev, _)) = cached.delta_history.pop_front() {
+                    cached.history_floor_revision = cached.history_floor_revision.max(evicted_rev);
+                }
+            }
+            Arc::new(cached)
+        };
+
+        // Briefly commit under `self.hosts.write()` and verify epoch before clearing `stage_dirty`.
+        let committed: Option<(Option<AgentCardView>, Arc<CachedAgentStage>)> = if let Ok(mut guard) =
+            self.hosts.write()
+            && let Some(host_state) = guard.get_mut(host_id)
+        {
+            let current_epoch = host_state
+                .stage_input_epoch
+                .get(agent_id)
+                .copied()
+                .unwrap_or(0);
+            if current_epoch == snapshot_epoch {
+                host_state.stage_dirty.remove(agent_id);
+                host_state
+                    .stage_cache
+                    .insert(agent_id.to_string(), Arc::clone(&built_stage));
+            } else if !host_state.stage_cache.contains_key(agent_id) {
+                host_state
+                    .stage_cache
+                    .insert(agent_id.to_string(), Arc::clone(&built_stage));
+                if let Some(d) = host_state.stage_dirty.get_mut(agent_id)
+                    && let Some(idx) = d.dirty_from_event_idx
+                {
+                    d.dirty_from_event_idx = Some(idx.min(built_stage.rendered_by_event.len()));
                 }
             }
             host_state.touch_stage_lru(agent_id);
             host_state.enforce_memory_cache_bounds(agent_id);
-        }
+            let result_stage = host_state
+                .stage_cache
+                .get(agent_id)
+                .cloned()
+                .unwrap_or_else(|| Arc::clone(&built_stage));
+            let has_armed_timer = collect_agents_with_armed_timers(host_state).contains(agent_id);
+            let has_running_subagents = agent_has_running_subagents(&guard, host_id, agent_id);
+            let prefs_guard = self.thread_prefs.read().ok();
+            let latest_card = guard.get(host_id).and_then(|ro_host| {
+                ro_host.agents.get(agent_id).map(|ag| {
+                    let pref = prefs_guard
+                        .as_ref()
+                        .and_then(|p| p.get(&(host_id.to_string(), ag.agent_id.clone())));
+                    agent_to_card_view_with_timers(ag, pref, has_running_subagents, has_armed_timer)
+                })
+            });
+            Some((latest_card, result_stage))
+        } else {
+            None
+        };
 
-        let cached_ref = host_state.stage_cache.get(agent_id);
-        reader(current_agent_card.as_ref(), cached_ref)
+        match committed {
+            Some((latest_card, stage)) => reader(latest_card.as_ref(), Some(stage.as_ref())),
+            None => reader(current_agent_card.as_ref(), Some(built_stage.as_ref())),
+        }
     }
 
     pub fn agent_stage(&self, host_id: &str, agent_id: &str) -> crate::stage::AgentStageView {
@@ -3566,6 +3715,8 @@ impl OrbitAppCore {
         since_seq: u64,
     ) -> AgentTimelineDeltaView {
         let rev = self.revision.load(Ordering::SeqCst);
+        // Hydrate from local SQLite replica OUTSIDE `self.hosts` locks.
+        self.prehydrate_timeline_outside_lock(host_id, agent_id);
         let Ok(mut guard) = self.hosts.write() else {
             return AgentTimelineDeltaView {
                 revision: rev,
@@ -3591,9 +3742,6 @@ impl OrbitAppCore {
                 reset: false,
             };
         };
-
-        // Hydrate from local SQLite replica on first open for 0ms offline-first rendering
-        self.hydrate_timeline_if_missing(host_state, agent_id);
 
         let agent_card = {
             let prefs_guard = self.thread_prefs.read().ok();
@@ -3663,33 +3811,39 @@ impl OrbitAppCore {
 
         let mut upserted_items = Vec::new();
         let highlight_floor = events.len().saturating_sub(48);
-        for (ev_idx, ev) in events.iter().enumerate() {
-            let is_local_notice =
-                ev.seq == 0 && matches!(ev.payload, TimelinePayload::Notice { .. });
-            let is_updated_agent_msg = matches!(
-                &ev.payload,
-                TimelinePayload::AgentMessage { message_id, .. }
-                    if touched_delivery_ids.contains(message_id)
-            );
-            if effective_since_seq > 0
-                && ev.seq <= effective_since_seq
-                && !is_local_notice
-                && !is_updated_agent_msg
-            {
-                continue;
-            }
-            if let Some(item) = render_timeline_event_view(
-                agent_id,
-                agent_cwd.as_deref(),
-                ev,
-                &all_resolved_perms,
-                &all_resolved_questions,
-                &delivery_updates,
-                ev_idx >= highlight_floor,
-                &mut host_state.markdown_cache,
-                &mut host_state.streaming_markdown_cache,
-            ) {
-                upserted_items.push(item);
+        let markdown_caches = Arc::clone(&host_state.markdown_caches);
+        drop(guard);
+        {
+            let mut caches = markdown_caches.lock().unwrap_or_else(|p| p.into_inner());
+            let StageMarkdownCaches { settled, streaming } = &mut *caches;
+            for (ev_idx, ev) in events.iter().enumerate() {
+                let is_local_notice =
+                    ev.seq == 0 && matches!(ev.payload, TimelinePayload::Notice { .. });
+                let is_updated_agent_msg = matches!(
+                    &ev.payload,
+                    TimelinePayload::AgentMessage { message_id, .. }
+                        if touched_delivery_ids.contains(message_id)
+                );
+                if effective_since_seq > 0
+                    && ev.seq <= effective_since_seq
+                    && !is_local_notice
+                    && !is_updated_agent_msg
+                {
+                    continue;
+                }
+                if let Some(item) = render_timeline_event_view(
+                    agent_id,
+                    agent_cwd.as_deref(),
+                    ev,
+                    &all_resolved_perms,
+                    &all_resolved_questions,
+                    &delivery_updates,
+                    ev_idx >= highlight_floor,
+                    settled,
+                    streaming,
+                ) {
+                    upserted_items.push(item);
+                }
             }
         }
 
@@ -6856,6 +7010,7 @@ impl OrbitAppCore {
         let mut schedule_vault_refresh = false;
         let mut persist_has_older: Option<(String, bool)> = None;
         let mut history_page_to_persist: Option<Vec<TimelineEvent>> = None;
+        let mut tail_jump_to_persist: Option<(String, Vec<TimelineEvent>)> = None;
 
         if let Ok(mut guard) = self.hosts.write()
             && let Some(state) = guard.get_mut(host_id)
@@ -7946,31 +8101,48 @@ impl OrbitAppCore {
                     let (is_backfill, min_dirty, min_aux_dirty) = {
                         let list = state.timelines.entry(agent_id.clone()).or_default();
                         let existing_max_seq = list.iter().map(|e| e.seq).max().unwrap_or(0);
-                        let is_backfill = min_incoming_seq
-                            .is_some_and(|min_s| existing_max_seq > 0 && min_s <= existing_max_seq);
+                        let is_tail_jump = has_older_history
+                            && existing_max_seq > 0
+                            && min_incoming_pos_seq.is_some_and(|min_s| min_s > existing_max_seq);
 
-                        let (min_dirty, min_aux_dirty) = if is_backfill {
-                            let mut combined = std::mem::take(list);
-                            combined.extend(ordered);
-                            combined.sort_by_key(|e| (e.seq == 0, e.seq));
-                            let mut rebuilt = Vec::with_capacity(combined.len());
-                            for ev in combined {
+                        if is_tail_jump {
+                            let mut rebuilt = Vec::with_capacity(ordered.len());
+                            for ev in ordered {
                                 coalesce_or_push_timeline(&mut rebuilt, ev);
                             }
+                            tail_jump_to_persist = Some((agent_id.clone(), rebuilt.clone()));
                             *list = rebuilt;
-                            (None, true)
+                            state.timeline_has_older.insert(agent_id.clone(), true);
+                            persist_has_older = Some((agent_id.clone(), true));
+                            (true, None, true)
                         } else {
-                            let mut min_d: Option<usize> = None;
-                            let mut any_aux = false;
-                            for ev in ordered {
-                                let idx = coalesce_or_push_timeline(list, ev);
-                                any_aux |= payload_affects_auxiliary_state(&list[idx].payload);
-                                let d = dirty_index_for_event(list, idx, &list[idx].payload);
-                                min_d = Some(min_d.map_or(d, |prev| prev.min(d)));
-                            }
-                            (min_d, any_aux)
-                        };
-                        (is_backfill, min_dirty, min_aux_dirty)
+                            let is_backfill = min_incoming_seq.is_some_and(|min_s| {
+                                existing_max_seq > 0 && min_s <= existing_max_seq
+                            });
+
+                            let (min_dirty, min_aux_dirty) = if is_backfill {
+                                let mut combined = std::mem::take(list);
+                                combined.extend(ordered);
+                                combined.sort_by_key(|e| (e.seq == 0, e.seq));
+                                let mut rebuilt = Vec::with_capacity(combined.len());
+                                for ev in combined {
+                                    coalesce_or_push_timeline(&mut rebuilt, ev);
+                                }
+                                *list = rebuilt;
+                                (None, true)
+                            } else {
+                                let mut min_d: Option<usize> = None;
+                                let mut any_aux = false;
+                                for ev in ordered {
+                                    let idx = coalesce_or_push_timeline(list, ev);
+                                    any_aux |= payload_affects_auxiliary_state(&list[idx].payload);
+                                    let d = dirty_index_for_event(list, idx, &list[idx].payload);
+                                    min_d = Some(min_d.map_or(d, |prev| prev.min(d)));
+                                }
+                                (min_d, any_aux)
+                            };
+                            (is_backfill, min_dirty, min_aux_dirty)
+                        }
                     };
 
                     if is_backfill {
@@ -10965,6 +11137,12 @@ impl OrbitAppCore {
         if let Some(ref relay) = promoted_fleet_relay {
             self.propagate_fleet_relay_to_online_hosts(relay);
         }
+        if let Some((ag_id, tail_evs)) = tail_jump_to_persist {
+            let _ = self
+                .store
+                .replace_replica_timeline_for_host(host_id, &ag_id, &tail_evs);
+            let _ = self.store.set_replica_has_older(&ag_id, true);
+        }
         if let Some((ag_id, has_older)) = persist_has_older {
             let _ = self.store.set_replica_has_older(&ag_id, has_older);
         }
@@ -12116,11 +12294,11 @@ impl OrbitAppCore {
         if agent_id.starts_with("opt_") {
             return;
         }
+        self.prehydrate_timeline_outside_lock(host_id, agent_id);
         let mem_max_seq = if let Ok(mut guard) = self.hosts.write()
             && let Some(h) = guard.get_mut(host_id)
         {
             h.caught_up_agents.remove(agent_id);
-            self.hydrate_timeline_if_missing(h, agent_id);
             h.timelines
                 .get(agent_id)
                 .and_then(|list| list.iter().map(|e| e.seq).max())
@@ -16155,19 +16333,26 @@ impl OrbitAppCore {
         let delivery_updates = collect_delivery_updates(&timeline_events);
         let cache_scope_id = format!("subagent:{parent_agent_id}:{subagent_id}");
         let mut items: Vec<TimelineItemView> = Vec::with_capacity(timeline_events.len());
-        for ev in &timeline_events {
-            if let Some(item) = render_timeline_event_view(
-                &cache_scope_id,
-                cwd.as_deref(),
-                ev,
-                &all_resolved_perms,
-                &all_resolved_questions,
-                &delivery_updates,
-                false,
-                &mut host_state.markdown_cache,
-                &mut host_state.streaming_markdown_cache,
-            ) {
-                items.push(item);
+        {
+            let mut caches = host_state
+                .markdown_caches
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let StageMarkdownCaches { settled, streaming } = &mut *caches;
+            for ev in &timeline_events {
+                if let Some(item) = render_timeline_event_view(
+                    &cache_scope_id,
+                    cwd.as_deref(),
+                    ev,
+                    &all_resolved_perms,
+                    &all_resolved_questions,
+                    &delivery_updates,
+                    false,
+                    settled,
+                    streaming,
+                ) {
+                    items.push(item);
+                }
             }
         }
 
@@ -33140,18 +33325,25 @@ mod tests {
                 streaming: false,
             },
         };
-        let _ = render_timeline_event_view(
-            "ag_s",
-            None,
-            &settled_ev,
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-            true,
-            &mut mem.markdown_cache,
-            &mut mem.streaming_markdown_cache,
-        );
-        assert_eq!(mem.markdown_cache.len(), 1);
+        {
+            let mut caches = mem
+                .markdown_caches
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let StageMarkdownCaches { settled, streaming } = &mut *caches;
+            let _ = render_timeline_event_view(
+                "ag_s",
+                None,
+                &settled_ev,
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                true,
+                settled,
+                streaming,
+            );
+            assert_eq!(settled.len(), 1);
+        }
 
         // Simulate 2500 streaming increments on one item: settled markdown_cache stays untouched.
         for step in 1..=2500usize {
@@ -33167,6 +33359,11 @@ mod tests {
                     streaming: true,
                 },
             };
+            let mut caches = mem
+                .markdown_caches
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let StageMarkdownCaches { settled, streaming } = &mut *caches;
             let _ = render_timeline_event_view(
                 "ag_s",
                 None,
@@ -33175,12 +33372,18 @@ mod tests {
                 &HashMap::new(),
                 &HashMap::new(),
                 true,
-                &mut mem.markdown_cache,
-                &mut mem.streaming_markdown_cache,
+                settled,
+                streaming,
             );
         }
-        assert_eq!(mem.markdown_cache.len(), 1);
-        assert_eq!(mem.streaming_markdown_cache.len(), 1);
+        {
+            let caches = mem
+                .markdown_caches
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            assert_eq!(caches.settled.len(), 1);
+            assert_eq!(caches.streaming.len(), 1);
+        }
 
         // Verify agent_stage_delta_with_aux skips unchanged aux state on pure text streaming
         mem.agents.insert(
@@ -47172,5 +47375,142 @@ mod tests {
         std::thread::sleep(Duration::from_millis(40));
         assert!(core.host_detail(&host_id).is_none());
         bh_task.abort();
+    }
+
+    #[test]
+    fn stage_cache_build_drops_hosts_lock_and_tail_jump_replaces_stale_window() {
+        let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+        let host_id = "h_stage_tail";
+        let agent_id = "ag_stage_tail";
+        let now = Utc::now();
+
+        let make_ev = |seq: u64, text: &str| TimelineEvent {
+            seq,
+            epoch: 1,
+            agent_id: agent_id.into(),
+            turn_id: Some(format!("turn_{seq}")),
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: format!("u_{seq}"),
+                text: text.into(),
+                badges: Vec::new(),
+            },
+        };
+
+        let stale_evs: Vec<TimelineEvent> = (1..=10)
+            .map(|s| make_ev(s, &format!("stale {s}")))
+            .collect();
+        core.store
+            .upsert_replica_timeline_events_batch_for_host(host_id, &stale_evs)
+            .expect("seed replica");
+
+        {
+            let mut hosts = core.hosts.write().expect("hosts");
+            let mut mem = HostMemoryState::new(SavedHostProfile {
+                host_id: host_id.into(),
+                hostname: "tail-host".into(),
+                custom_name: Some("Tail Host".into()),
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: String::new(),
+                direct_endpoints: Vec::new(),
+                relay_url: None,
+                pairing_secret: "secret".into(),
+                pairing_secret_updated_at_ms: 0,
+                state: HostConnectionState::OnlineDirect,
+            });
+            mem.agents.insert(
+                agent_id.into(),
+                AgentSummary {
+                    agent_id: agent_id.into(),
+                    workspace_id: "ws1".into(),
+                    cwd: "/repo".into(),
+                    title: "Tail Test".into(),
+                    provider: ProviderKind::ClaudeCode,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::Default,
+                    status: AgentStatus::Idle,
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    latest_seq: 500,
+                    timeline_epoch: 1,
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: AttentionState::None,
+                    last_activity_at: Some(now),
+                    queued_prompts: Vec::new(),
+                    read_seq: 10,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                },
+            );
+            mem.timelines.insert(agent_id.into(), stale_evs);
+            mem.mark_stage_dirty(agent_id, 0, true);
+            hosts.insert(host_id.into(), mem);
+        }
+
+        // Verify lock-split stage build succeeds cleanly and concurrent read lock isn't held across computation.
+        let stage1 = core.agent_stage(host_id, agent_id);
+        assert_eq!(stage1.turns.len(), 10);
+
+        // Simulate stale-cursor TimelineCatchup jumping from seq 10 -> 491..500 with has_older_history=true.
+        let jump_evs: Vec<TimelineEvent> = (491..=500)
+            .map(|s| make_ev(s, &format!("fresh tail {s}")))
+            .collect();
+        core.handle_inbound_wire(
+            host_id,
+            WireMessage::TimelineCatchup {
+                request_id: Uuid::new_v4(),
+                agent_id: agent_id.into(),
+                events: jump_evs,
+                has_more: false,
+                has_older_history: true,
+                outline_prompts: Vec::new(),
+            },
+        );
+
+        let stage2 = core.agent_stage(host_id, agent_id);
+        assert_eq!(
+            stage2.turns.len(),
+            10,
+            "stale pre-gap turns must be replaced on tail jump"
+        );
+        assert_eq!(stage2.latest_seq, 500);
+        assert!(
+            core.hosts
+                .read()
+                .expect("hosts")
+                .get(host_id)
+                .expect("mem")
+                .timeline_has_older
+                .get(agent_id)
+                .copied()
+                .unwrap_or(false),
+            "timeline_has_older must stay true after tail jump"
+        );
+        let (replica_after, _) = core
+            .store
+            .fetch_replica_timeline_tail(agent_id, 50)
+            .expect("replica");
+        assert_eq!(
+            replica_after.first().map(|e| e.seq),
+            Some(491),
+            "replica must discard pre-gap stale rows on tail jump"
+        );
     }
 }

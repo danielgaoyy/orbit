@@ -32,18 +32,33 @@ extension EnvironmentValues {
 }
 
 private struct OrbitSvgWebCanvas: UIViewRepresentable {
+    private static let sharedConfiguration: WKWebViewConfiguration = {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        return config
+    }()
+
     let svg: String
     let isDark: Bool
     let allowZoomScroll: Bool
+    var onFinishedLoading: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(onFinishedLoading: onFinishedLoading)
     }
 
     func makeUIView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.defaultWebpagePreferences.allowsContentJavaScript = false
-        let web = WKWebView(frame: .zero, configuration: config)
+        #if DEBUG
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        #endif
+        let web = WKWebView(frame: .zero, configuration: Self.sharedConfiguration)
+        #if DEBUG
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1_000_000.0
+        OrbitPerfProbe.shared.record(event: "wkwebview_init", detail: [
+            "duration_ms": (elapsedMs * 100.0).rounded() / 100.0
+        ])
+        #endif
         web.isOpaque = false
         web.backgroundColor = .clear
         web.scrollView.backgroundColor = .clear
@@ -53,11 +68,13 @@ private struct OrbitSvgWebCanvas: UIViewRepresentable {
         web.scrollView.maximumZoomScale = allowZoomScroll ? 4.5 : 1.0
         web.scrollView.showsVerticalScrollIndicator = false
         web.scrollView.showsHorizontalScrollIndicator = allowZoomScroll
+        web.navigationDelegate = context.coordinator
         syncHtmlIfNeeded(web: web, coordinator: context.coordinator)
         return web
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.onFinishedLoading = onFinishedLoading
         uiView.scrollView.isScrollEnabled = allowZoomScroll
         uiView.scrollView.bouncesZoom = allowZoomScroll
         uiView.scrollView.maximumZoomScale = allowZoomScroll ? 4.5 : 1.0
@@ -65,6 +82,7 @@ private struct OrbitSvgWebCanvas: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.navigationDelegate = nil
         uiView.stopLoading()
         uiView.loadHTMLString("", baseURL: nil)
     }
@@ -123,10 +141,21 @@ private struct OrbitSvgWebCanvas: UIViewRepresentable {
         web.loadHTMLString(html, baseURL: nil)
     }
 
-    final class Coordinator {
+    final class Coordinator: NSObject, WKNavigationDelegate {
         var lastSvg: String?
         var lastIsDark: Bool?
         var lastAllowZoom: Bool?
+        var onFinishedLoading: (() -> Void)?
+
+        init(onFinishedLoading: (() -> Void)? = nil) {
+            self.onFinishedLoading = onFinishedLoading
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            DispatchQueue.main.async {
+                self.onFinishedLoading?()
+            }
+        }
     }
 }
 
@@ -146,6 +175,8 @@ struct DiagramBlockView: View {
     @State private var showFullscreen: Bool = false
     @State private var copied: Bool = false
     @State private var isDiagramVisible: Bool = false
+    @State private var hasFinishedWebRender: Bool = false
+    @State private var mountDebounceTask: Task<Void, Never>? = nil
 
     private var kindTitle: String {
         switch kind {
@@ -257,17 +288,31 @@ struct DiagramBlockView: View {
             } else if !showCode, let rendered, rendered.error == nil, let svg = rendered.svg {
                 let ratio = max(0.35, min(3.0, CGFloat(rendered.width) / max(1.0, CGFloat(rendered.height))))
                 let maxInlineHeight = min(max(CGFloat(rendered.height) * 1.15, 140), 420)
-                Group {
-                    if isDiagramVisible {
-                        OrbitSvgWebCanvas(svg: svg, isDark: palette.isDark, allowZoomScroll: false)
-                    } else {
+                ZStack {
+                    if !isDiagramVisible || !hasFinishedWebRender {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(palette.subtleFill.opacity(0.4))
+                            .fill(palette.subtleFill.opacity(0.45))
                             .overlay {
-                                Text("\(kindTitle) diagram")
-                                    .font(OrbitTypography.meta(.regular))
-                                    .foregroundStyle(palette.fgMuted)
+                                HStack(spacing: OrbitSpacing.xs) {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                    Text("\(kindTitle) diagram")
+                                        .font(OrbitTypography.meta(.regular))
+                                        .foregroundStyle(palette.fgMuted)
+                                }
                             }
+                    }
+                    if isDiagramVisible {
+                        OrbitSvgWebCanvas(
+                            svg: svg,
+                            isDark: palette.isDark,
+                            allowZoomScroll: false,
+                            onFinishedLoading: {
+                                hasFinishedWebRender = true
+                            }
+                        )
+                        .opacity(hasFinishedWebRender ? 1 : 0)
+                        .animation(.easeOut(duration: 0.14), value: hasFinishedWebRender)
                     }
                 }
                 .aspectRatio(ratio, contentMode: .fit)
@@ -275,10 +320,18 @@ struct DiagramBlockView: View {
                 .padding(OrbitSpacing.xs)
                 .contentShape(Rectangle())
                 .onAppear {
-                    isDiagramVisible = true
+                    mountDebounceTask?.cancel()
+                    mountDebounceTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 120_000_000)
+                        guard !Task.isCancelled else { return }
+                        isDiagramVisible = true
+                    }
                 }
                 .onDisappear {
+                    mountDebounceTask?.cancel()
+                    mountDebounceTask = nil
                     isDiagramVisible = false
+                    hasFinishedWebRender = false
                 }
                 .onTapGesture {
                     showFullscreen = true
@@ -321,6 +374,7 @@ struct DiagramBlockView: View {
                 .strokeBorder(palette.hairline, lineWidth: 0.5)
         )
         .task(id: "\(taskKey)::\(isStreaming)") {
+            hasFinishedWebRender = false
             guard !isStreaming else {
                 isLoading = false
                 return

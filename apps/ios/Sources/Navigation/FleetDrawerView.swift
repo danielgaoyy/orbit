@@ -108,7 +108,7 @@ struct FleetDrawerView: View {
     }
 
     private var archivedCount: Int {
-        store.allArchivedAgentsAcrossHosts.count
+        store.archivedAgentsCount
     }
 
     private var displayProjects: [FfiSidebarProjectGroup] {
@@ -1523,6 +1523,7 @@ struct FleetDrawerView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("orbit.drawer.agent.\(agent.agentId)")
         .contextMenu {
             if !hostId.isEmpty {
                 Button {
@@ -1893,10 +1894,15 @@ struct FleetDrawerView: View {
             Button {
                 store.hapticLight()
                 if isCompactOverlay {
-                    store.isDrawerOpen = false
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        store.isDrawerOpen = false
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                        store.presentSheetSafely(.settings)
+                    }
+                } else {
+                    store.presentSheetSafely(.settings)
                 }
-                store.refreshQuotas()
-                store.activeSheet = .settings
             } label: {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "gearshape")
@@ -1915,6 +1921,7 @@ struct FleetDrawerView: View {
                 }
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("orbit.drawer.settingsButton")
             .accessibilityLabel("Settings")
         }
         .padding(.horizontal, OrbitSpacing.lg)

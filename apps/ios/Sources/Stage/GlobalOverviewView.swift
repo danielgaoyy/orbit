@@ -367,21 +367,15 @@ struct GlobalOverviewView: View {
                         .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
 
-                    HStack(spacing: 5) {
-                        Text(host.displayName)
-                            .font(OrbitTypography.meta(.regular))
-                            .foregroundStyle(palette.fgMuted)
-                            .lineLimit(1)
-                        let cleanCwd = agent.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !cleanCwd.isEmpty && cleanCwd != "~" {
-                            Text("·")
-                                .foregroundStyle(palette.fgFaint)
-                            Text(OrbitFormatters.shortPath(cleanCwd))
-                                .font(OrbitTypography.meta(.regular))
-                                .foregroundStyle(palette.fgMuted)
-                                .lineLimit(1)
-                        }
-                    }
+                    let cleanCwd = agent.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let subtitle = (!cleanCwd.isEmpty && cleanCwd != "~")
+                        ? "\(host.displayName) · \(OrbitFormatters.shortPath(cleanCwd))"
+                        : host.displayName
+                    Text(subtitle)
+                        .font(OrbitTypography.meta(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
 
                 Spacer(minLength: 4)
@@ -396,6 +390,7 @@ struct GlobalOverviewView: View {
                     Text(OrbitFormatters.relativeUpdatedTime(rfc3339: agent.updatedAtRfc3339))
                         .font(OrbitTypography.meta(.regular))
                         .foregroundStyle(palette.fgMuted)
+                        .fixedSize()
                 }
             }
             .padding(.horizontal, OrbitSpacing.md)
@@ -502,11 +497,16 @@ struct GlobalOverviewView: View {
                 }
             }
             .padding(.trailing, 6)
-            .orbitGlassSurface(
-                in: RoundedRectangle(cornerRadius: 24, style: .continuous),
-                fallbackFill: palette.elevated,
-                fallbackBorder: palette.borderDefault,
-                fallbackShadowOpacity: palette.isDark ? 0.22 : 0.06
+            .background(palette.elevated)
+            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(palette.borderDefault, lineWidth: 0.5)
+            )
+            .shadow(
+                color: Color.black.opacity(palette.isDark ? 0.22 : 0.06),
+                radius: 10,
+                y: 2
             )
             .padding(.horizontal, OrbitSpacing.lg)
             .padding(.top, OrbitSpacing.sm)

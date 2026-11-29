@@ -5349,3 +5349,184 @@ async fn pitfall_13_antigravity_watcher_no_deadlock_initializing_reattach_and_ar
     drop_core(core2).await;
     drop(rt2);
 }
+
+#[tokio::test]
+async fn pitfall_15_stale_cursor_subscribe_timeline_tail_jumps_and_pages_backward() {
+    let home = new_temp_dir("p15_stale_jump");
+    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
+        .await
+        .expect("spawn daemon");
+
+    let ws_id = "ws_p15";
+    let agent_id = "ag_p15";
+    let cwd = home.to_string_lossy().to_string();
+    rt.store
+        .upsert_workspace(&make_seed_workspace(ws_id, &cwd, "Stale Jump Repo"))
+        .expect("upsert ws");
+    rt.store
+        .upsert_agent(
+            &make_seed_agent(agent_id, ws_id, &cwd, "Stale Catchup Session"),
+            None,
+        )
+        .expect("upsert agent");
+
+    // Seed initial 5 turns (10 events) and connect client to record contiguous seq = 10.
+    for turn_no in 1..=5_u32 {
+        rt.store
+            .append_timeline_event(
+                agent_id,
+                1,
+                Some(&format!("t_{turn_no}")),
+                TimelinePayload::UserPrompt {
+                    message_id: format!("u_{turn_no}"),
+                    text: format!("INITIAL_PROMPT_{turn_no}"),
+                    badges: Vec::new(),
+                },
+            )
+            .expect("append initial prompt");
+        rt.store
+            .append_timeline_event(
+                agent_id,
+                1,
+                Some(&format!("t_{turn_no}")),
+                TimelinePayload::AssistantMessage {
+                    item_id: format!("a_{turn_no}"),
+                    text: format!("INITIAL_ANSWER_{turn_no}"),
+                    streaming: false,
+                },
+            )
+            .expect("append initial answer");
+    }
+
+    let uri = rt
+        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
+        .expect("offer")
+        .to_qr_uri()
+        .expect("uri");
+    let client_db = home.join("c15.db");
+    let (core1, host_id1) = open_and_connect_core(client_db.clone(), uri.clone()).await;
+    core1.open_agent_timeline(&host_id1, agent_id);
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            let c = Arc::clone(&core1);
+            let hid = host_id1.clone();
+            async move {
+                c.agent_stage_delta_by_request(&AgentStageDeltaRequest {
+                    host_id: hid,
+                    agent_id: agent_id.into(),
+                    since_revision: 0,
+                    since_aux_revision: None,
+                    turn_limit: Some(20),
+                    since_window_start_turn_index: None,
+                })
+                .latest_seq
+                    >= 10
+            }
+        })
+        .await,
+        "client1 must sync initial seq 10"
+    );
+    drop_core(core1).await;
+
+    // Daemon accumulates 400 more turns (800 more events -> latest_seq = 810) while client is offline.
+    for turn_no in 6..=405_u32 {
+        rt.store
+            .append_timeline_event(
+                agent_id,
+                1,
+                Some(&format!("t_{turn_no}")),
+                TimelinePayload::UserPrompt {
+                    message_id: format!("u_{turn_no}"),
+                    text: format!("LATE_PROMPT_{turn_no}"),
+                    badges: Vec::new(),
+                },
+            )
+            .expect("append late prompt");
+        rt.store
+            .append_timeline_event(
+                agent_id,
+                1,
+                Some(&format!("t_{turn_no}")),
+                TimelinePayload::AssistantMessage {
+                    item_id: format!("a_{turn_no}"),
+                    text: format!("LATE_ANSWER_{turn_no}"),
+                    streaming: false,
+                },
+            )
+            .expect("append late answer");
+    }
+
+    // Reopen same client DB with stale since_seq=10: daemon tail_limit=300 must jump straight to 511..810.
+    let core2 = open_core(client_db).await;
+    core2.connect_host_async(host_id1.clone());
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            let c = Arc::clone(&core2);
+            let hid = host_id1.clone();
+            async move {
+                c.host_detail(&hid)
+                    .is_some_and(|d| d.host.connection_state == HostConnectionState::OnlineDirect)
+            }
+        })
+        .await,
+        "client2 reconnects"
+    );
+    core2.open_agent_timeline(&host_id1, agent_id);
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            let c = Arc::clone(&core2);
+            let hid = host_id1.clone();
+            async move {
+                let d = c.agent_stage_delta_by_request(&AgentStageDeltaRequest {
+                    host_id: hid,
+                    agent_id: agent_id.into(),
+                    since_revision: 0,
+                    since_aux_revision: None,
+                    turn_limit: Some(50),
+                    since_window_start_turn_index: None,
+                });
+                d.latest_seq == 810 && d.has_older_history && d.oldest_loaded_seq >= 500
+            }
+        })
+        .await,
+        "stale cursor reopen must tail-jump to 511..810 with has_older_history=true"
+    );
+
+    let before_oldest = core2
+        .agent_stage_delta_by_request(&AgentStageDeltaRequest {
+            host_id: host_id1.clone(),
+            agent_id: agent_id.into(),
+            since_revision: 0,
+            since_aux_revision: None,
+            turn_limit: Some(200),
+            since_window_start_turn_index: None,
+        })
+        .oldest_loaded_seq;
+    assert!(
+        before_oldest >= 500,
+        "tail-jumped window starts at >=500, got {before_oldest}"
+    );
+    assert!(core2.load_older_agent_timeline(&host_id1, agent_id, 200));
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            let c = Arc::clone(&core2);
+            let hid = host_id1.clone();
+            async move {
+                let d = c.agent_stage_delta_by_request(&AgentStageDeltaRequest {
+                    host_id: hid,
+                    agent_id: agent_id.into(),
+                    since_revision: 0,
+                    since_aux_revision: None,
+                    turn_limit: Some(400),
+                    since_window_start_turn_index: None,
+                });
+                d.oldest_loaded_seq > 0 && d.oldest_loaded_seq < before_oldest
+            }
+        })
+        .await,
+        "load_older_agent_timeline must paginate backwards cleanly from tail-jumped cursor"
+    );
+
+    drop_core(core2).await;
+    drop(rt);
+}

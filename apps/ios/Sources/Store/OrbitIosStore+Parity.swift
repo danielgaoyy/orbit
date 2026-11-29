@@ -152,13 +152,32 @@ extension OrbitIosStore {
         }
     }
 
-    /// Aggregates pending decisions from active stage + all loaded hosts for the Global Overview triage queue.
+    /// Cached pending decisions from active stage + awaiting hosts for the Global Overview triage queue.
     public var globalPendingDecisions: [OrbitGlobalPendingDecision] {
-        var out: [OrbitGlobalPendingDecision] = []
-        var seenKeys: Set<String> = []
+        cachedGlobalPendingDecisions
+    }
 
-        func appendFromStage(hostId: String, agentId: String, agentTitle: String, stage: FfiAgentStage) {
-            let hostName = hosts.first(where: { $0.hostId == hostId })?.displayName ?? hostId
+    /// Recomputes `cachedGlobalPendingDecisions` off the main thread when any background session awaits a decision.
+    public func refreshGlobalPendingDecisions() {
+        globalPendingDecisionsEpoch &+= 1
+        let epoch = globalPendingDecisionsEpoch
+        let hostsSnap = hosts
+        let selectedHost = selectedHostId
+        let selectedAgent = selectedAgentId
+        let activeTitle = activeAgent?.title ?? agentStage?.agent?.title ?? "Agent"
+        let activeStage = agentStage
+        let cachedDetails = hostDetailsByHostId
+        let coreRef = core
+
+        let buildDecisionItems: @Sendable (
+            String,
+            String,
+            String,
+            String,
+            FfiAgentStage,
+            inout Set<String>,
+            inout [OrbitGlobalPendingDecision]
+        ) -> Void = { hostId, hostName, agentId, agentTitle, stage, seenKeys, out in
             for item in stage.pendingPermissions {
                 guard case let .permissionRequest(_, rid, title, cmdOrPath, detail, allowed, _, _) = item else { continue }
                 let key = "\(hostId)::\(agentId)::\(rid)"
@@ -214,21 +233,43 @@ extension OrbitIosStore {
             }
         }
 
-        if let hid = selectedHostId, let aid = selectedAgentId, let stage = agentStage {
-            let title = activeAgent?.title ?? stage.agent?.title ?? "Agent"
-            appendFromStage(hostId: hid, agentId: aid, agentTitle: title, stage: stage)
+        var bgTargets: [(hostId: String, hostName: String, agentId: String, agentTitle: String)] = []
+        for host in hostsSnap {
+            let agents = cachedDetails[host.hostId]?.agents ?? []
+            for agent in agents where agent.isAwaitingPermission && agent.archivedAtRfc3339 == nil {
+                if host.hostId == selectedHost && agent.agentId == selectedAgent { continue }
+                bgTargets.append((host.hostId, host.displayName, agent.agentId, agent.title))
+            }
         }
 
-        if let core {
-            for host in hosts {
-                let agents = hostDetailsByHostId[host.hostId]?.agents ?? []
-                for agent in agents where agent.isAwaitingPermission && agent.archivedAtRfc3339 == nil {
-                    let stage = core.agentStage(hostId: host.hostId, agentId: agent.agentId)
-                    appendFromStage(hostId: host.hostId, agentId: agent.agentId, agentTitle: agent.title, stage: stage)
+        var initialOut: [OrbitGlobalPendingDecision] = []
+        var initialSeen: Set<String> = []
+        if let hid = selectedHost, let aid = selectedAgent, let stage = activeStage {
+            let hostName = hostsSnap.first(where: { $0.hostId == hid })?.displayName ?? hid
+            buildDecisionItems(hid, hostName, aid, activeTitle, stage, &initialSeen, &initialOut)
+        }
+
+        guard !bgTargets.isEmpty, let coreRef else {
+            if cachedGlobalPendingDecisions != initialOut {
+                cachedGlobalPendingDecisions = initialOut
+            }
+            return
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var fullOut = initialOut
+            var seen = initialSeen
+            for target in bgTargets {
+                let stage = coreRef.agentStage(hostId: target.hostId, agentId: target.agentId)
+                buildDecisionItems(target.hostId, target.hostName, target.agentId, target.agentTitle, stage, &seen, &fullOut)
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.globalPendingDecisionsEpoch == epoch else { return }
+                if self.cachedGlobalPendingDecisions != fullOut {
+                    self.cachedGlobalPendingDecisions = fullOut
                 }
             }
         }
-        return out
     }
 
     public var liveFleetSessions: [(host: FfiHostCard, agent: FfiAgentCard)] {

@@ -439,13 +439,13 @@ private struct PermissionApprovalCard: View {
             .opacity(isSubmitting ? 0.65 : 1.0)
         }
         .padding(OrbitSpacing.md)
-        .orbitGlassSurface(
-            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
-            tint: palette.warning.opacity(0.08),
-            fallbackFill: palette.elevated,
-            fallbackBorder: palette.warning.opacity(0.4),
-            fallbackShadowOpacity: 0.08
+        .background(palette.elevated)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(palette.warning.opacity(0.4), lineWidth: 0.75)
         )
+        .shadow(color: Color.black.opacity(palette.isDark ? 0.24 : 0.08), radius: 10, y: 2)
     }
 
     @ViewBuilder
@@ -612,13 +612,13 @@ private struct QuestionDecisionCard: View {
             .padding(.horizontal, OrbitSpacing.md)
         }
         .padding(.vertical, OrbitSpacing.md)
-        .orbitGlassSurface(
-            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
-            tint: palette.primary.opacity(0.06),
-            fallbackFill: palette.elevated,
-            fallbackBorder: palette.primary.opacity(0.35),
-            fallbackShadowOpacity: 0.08
+        .background(palette.elevated)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(palette.primary.opacity(0.35), lineWidth: 0.75)
         )
+        .shadow(color: Color.black.opacity(palette.isDark ? 0.24 : 0.08), radius: 10, y: 2)
         .onChange(of: requestId) { _ in
             selectedByQuestion = [:]
             customInputByQuestion = [:]

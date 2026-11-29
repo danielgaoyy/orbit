@@ -454,22 +454,39 @@ public enum OrbitMotion {
 
 public enum OrbitL10n {
     private static let languageDefaultsKey = "orbit.ios.preferredLanguage"
+    private static let cacheLock = NSLock()
+    private static var cachedLanguageCode: String?
+    private static var cachedBundle: Bundle = .main
+    private static var cachedLocale: Locale = .current
+
+    private static func resolvedLanguageCache() -> (bundle: Bundle, locale: Locale) {
+        let code = UserDefaults.standard.string(forKey: languageDefaultsKey) ?? ""
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if cachedLanguageCode == code {
+            return (cachedBundle, cachedLocale)
+        }
+        let resolvedBundle: Bundle
+        if !code.isEmpty,
+           let path = Bundle.main.path(forResource: code, ofType: "lproj"),
+           let localized = Bundle(path: path) {
+            resolvedBundle = localized
+        } else {
+            resolvedBundle = .main
+        }
+        let resolvedLocale = code.isEmpty ? Locale.current : Locale(identifier: code)
+        cachedLanguageCode = code
+        cachedBundle = resolvedBundle
+        cachedLocale = resolvedLocale
+        return (resolvedBundle, resolvedLocale)
+    }
 
     public static var effectiveLocale: Locale {
-        if let code = UserDefaults.standard.string(forKey: languageDefaultsKey), !code.isEmpty {
-            return Locale(identifier: code)
-        }
-        return Locale.current
+        resolvedLanguageCache().locale
     }
 
     private static var activeBundle: Bundle {
-        if let code = UserDefaults.standard.string(forKey: languageDefaultsKey),
-           !code.isEmpty,
-           let path = Bundle.main.path(forResource: code, ofType: "lproj"),
-           let localized = Bundle(path: path) {
-            return localized
-        }
-        return .main
+        resolvedLanguageCache().bundle
     }
 
     /// Looks up a localized string from `Localizable.xcstrings` (`en`, `zh-Hans`, `ja`) with optional in-app language override.
@@ -790,11 +807,31 @@ public enum OrbitFormatters {
         ISO8601DateFormatter()
     }()
 
+    private static let parsedIsoDateLock = NSLock()
+    private static var parsedIsoDateCache: [String: Date] = [:]
+
+    private static func cachedRfc3339Date(from raw: String) -> Date? {
+        parsedIsoDateLock.lock()
+        if let hit = parsedIsoDateCache[raw] {
+            parsedIsoDateLock.unlock()
+            return hit
+        }
+        let parsed = isoFormatterWithFractional.date(from: raw) ?? isoFormatterPlain.date(from: raw)
+        if let parsed {
+            if parsedIsoDateCache.count > 512 {
+                parsedIsoDateCache.removeAll(keepingCapacity: true)
+            }
+            parsedIsoDateCache[raw] = parsed
+        }
+        parsedIsoDateLock.unlock()
+        return parsed
+    }
+
     public static func resetCountdown(rfc3339: String?) -> String? {
         guard let raw = rfc3339?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
-        var date = isoFormatterWithFractional.date(from: raw) ?? isoFormatterPlain.date(from: raw)
+        var date = cachedRfc3339Date(from: raw)
         if date == nil, let epoch = Double(raw) {
             let secs = epoch > 10_000_000_000 ? epoch / 1000.0 : epoch
             date = Date(timeIntervalSince1970: secs)
@@ -819,8 +856,7 @@ public enum OrbitFormatters {
 
     public static func relativeUpdatedTime(rfc3339: String) -> String {
         guard !rfc3339.isEmpty else { return "" }
-        let date = isoFormatterWithFractional.date(from: rfc3339) ?? isoFormatterPlain.date(from: rfc3339)
-        guard let parsed = date else { return "" }
+        guard let parsed = cachedRfc3339Date(from: rfc3339) else { return "" }
         let elapsed = max(0, Int(Date().timeIntervalSince(parsed)))
         if elapsed < 45 {
             return "now"

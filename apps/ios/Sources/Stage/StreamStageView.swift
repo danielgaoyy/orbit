@@ -3,12 +3,15 @@ import SwiftUI
 struct StreamStageView: View {
     @ObservedObject var store: OrbitIosStore
     @ObservedObject private var stageState: OrbitStageStreamState
+    private let turnActions: StageTurnActions
 
     @Environment(\.orbitPalette) private var palette
     @State private var isBottomAnchorMounted: Bool = true
     @State private var wasPinnedToBottom: Bool = true
-    @State private var isReanchoringForViewportShrink: Bool = false
-    @State private var stageViewportHeight: CGFloat = 0
+    @State private var isUserScrollInteracting: Bool = false
+    @State private var lastScrollInteractionTime: CFTimeInterval = 0
+    @State private var hasSufficientViewportHeight: Bool = true
+    @State private var lastObservedTailTurnKey: String? = nil
     @State private var pendingPrependAnchorKey: String? = nil
     @State private var lastAutoScrollTime: CFTimeInterval = 0
     @State private var isProjectPickerPresented: Bool = false
@@ -22,9 +25,14 @@ struct StreamStageView: View {
     init(store: OrbitIosStore) {
         self.store = store
         self._stageState = ObservedObject(wrappedValue: store.stageState)
+        self.turnActions = StageTurnActions(store: store)
     }
 
     private let bottomAnchorId = "bottom_anchor"
+
+    private var bottomScrollTargetId: String {
+        turns.last?.key ?? bottomAnchorId
+    }
 
     private var turns: [FfiStageTurn] {
         stageState.agentStage?.turns ?? []
@@ -64,7 +72,7 @@ struct StreamStageView: View {
     }
 
     private var showScrollToBottomPill: Bool {
-        !turns.isEmpty && !isReanchoringForViewportShrink && !isBottomAnchorMounted
+        !turns.isEmpty && !isBottomAnchorMounted && hasSufficientViewportHeight
     }
 
     private func dismissKeyboard() {
@@ -80,8 +88,10 @@ struct StreamStageView: View {
         VStack(spacing: 0) {
             if !store.hosts.isEmpty {
                 ConnectionStatusBannerView(store: store)
-                SubagentLineageStripView(store: store)
-                WorkspacePeerStripView(store: store)
+                if !store.isShowingGlobalOverview {
+                    SubagentLineageStripView(store: store)
+                    WorkspacePeerStripView(store: store)
+                }
             }
 
             if store.isStageFindBarVisible {
@@ -91,6 +101,13 @@ struct StreamStageView: View {
             Group {
                 if store.isShowingGlobalOverview && !store.hosts.isEmpty {
                     GlobalOverviewView(store: store)
+                } else if !store.isCoreReady && !store.hasDemoStageOverlay && !store.isDemoChatMode {
+                    VStack {
+                        Spacer()
+                        OrbitSpinnerRingView(color: palette.primary, size: 22)
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if store.hosts.isEmpty && !store.hasDemoStageOverlay && !store.isDemoChatMode {
                     unpairedZeroState
                 } else if store.isDraftNewSession && turns.isEmpty {
@@ -234,6 +251,8 @@ struct StreamStageView: View {
             Spacer()
             Button {
                 store.hapticLight()
+                wasPinnedToBottom = false
+                isBottomAnchorMounted = false
                 pendingPrependAnchorKey = turns.first?.key
                 store.loadOlderStageTurns()
             } label: {
@@ -260,15 +279,16 @@ struct StreamStageView: View {
             }
             .buttonStyle(.plain)
             .disabled(store.isLoadingOlderTurns)
+            .accessibilityIdentifier("orbit.stage.loadOlder")
             Spacer()
         }
         .padding(.bottom, 4)
     }
 
     private var turnStreamScrollView: some View {
-        let turnActions = StageTurnActions(store: store)
         let hostOnline = store.activeHost.map(isHostOnline(_:)) ?? true
         let firstTurnKey = turns.first?.key
+        let lastTurnKey = turns.last?.key
         let firstStepBearingTurnKey = turns.first(where: { !$0.foldedSteps.isEmpty })?.key
         let livePendingPermissionIds = Set(
             store.globalPendingDecisions.filter { !$0.isQuestion }.map(\.requestId)
@@ -288,8 +308,8 @@ struct StreamStageView: View {
                             loadOlderTurnsBar
                         }
 
-                        ForEach(Array(turns.enumerated()), id: \.element.key) { idx, turn in
-                            let isTurnActive = (idx == turns.count - 1) && isLatestTurnActive
+                        ForEach(turns, id: \.key) { turn in
+                            let isTurnActive = (turn.key == lastTurnKey) && isLatestTurnActive
                             StageTurnView(
                                 turn: turn,
                                 isTurnActive: isTurnActive,
@@ -315,32 +335,47 @@ struct StreamStageView: View {
                         }
 
                         Color.clear
-                            .frame(height: 24)
+                            .frame(height: 1)
                             .id(bottomAnchorId)
                             .onAppear {
-                                isBottomAnchorMounted = true
-                                wasPinnedToBottom = true
+                                if #unavailable(iOS 18.0) {
+                                    isBottomAnchorMounted = true
+                                    if !isUserScrollInteracting {
+                                        wasPinnedToBottom = true
+                                    }
+                                }
                             }
                             .onDisappear {
-                                isBottomAnchorMounted = false
-                                if !isReanchoringForViewportShrink {
-                                    wasPinnedToBottom = false
+                                if #unavailable(iOS 18.0) {
+                                    isBottomAnchorMounted = false
+                                    if isUserScrollInteracting {
+                                        wasPinnedToBottom = false
+                                    }
                                 }
                             }
                     }
                     .padding(.horizontal, OrbitSpacing.lg)
                     .padding(.top, OrbitSpacing.md)
                     .padding(.bottom, OrbitSpacing.xl)
-                    .frame(minHeight: outerGeo.size.height, alignment: .bottom)
                 }
+                .id(store.selectedAgentId ?? "__draft__")
+                .modifier(StageScrollObserverModifier(
+                    isUserScrollInteracting: $isUserScrollInteracting,
+                    lastScrollInteractionTime: $lastScrollInteractionTime,
+                    isBottomAnchorMounted: $isBottomAnchorMounted,
+                    wasPinnedToBottom: $wasPinnedToBottom
+                ))
                 .frame(width: outerGeo.size.width, height: outerGeo.size.height)
+                .clipped()
+                .accessibilityIdentifier("orbit.stage.scrollView")
                 .orbitSoftScrollEdgeEffect()
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable {
                     await store.pullToRefreshStage()
                 }
                 .onAppear {
-                    stageViewportHeight = outerGeo.size.height
+                    hasSufficientViewportHeight = outerGeo.size.height >= 140
+                    lastObservedTailTurnKey = turns.last?.key
                     if store.keepStageScrolledToTop {
                         wasPinnedToBottom = false
                         isBottomAnchorMounted = false
@@ -350,26 +385,24 @@ struct StreamStageView: View {
                     } else {
                         wasPinnedToBottom = true
                         isBottomAnchorMounted = true
-                        proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                        proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
                         DispatchQueue.main.async {
                             guard !store.keepStageScrolledToTop else { return }
-                            proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                            proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                            guard pendingPrependAnchorKey == nil,
+                                  wasPinnedToBottom,
+                                  !isUserScrollInteracting,
+                                  !store.keepStageScrolledToTop else { return }
+                            proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
                         }
                     }
                 }
                 .onChange(of: outerGeo.size.height) { newHeight in
-                    let previousHeight = stageViewportHeight
-                    stageViewportHeight = newHeight
-                    guard !store.keepStageScrolledToTop, !turns.isEmpty else { return }
-                    let changedSignificantly = previousHeight == 0 || abs(newHeight - previousHeight) > 2
-                    if changedSignificantly && (wasPinnedToBottom || isBottomAnchorMounted) {
-                        reanchorToBottomAfterLayout(proxy: proxy)
-                    }
-                }
-                .onChange(of: pendingDecisionCount) { newCount in
-                    guard newCount > 0, !store.keepStageScrolledToTop, !turns.isEmpty else { return }
-                    if wasPinnedToBottom || isBottomAnchorMounted {
-                        reanchorToBottomAfterLayout(proxy: proxy)
+                    let sufficient = newHeight >= 140
+                    if hasSufficientViewportHeight != sufficient {
+                        hasSufficientViewportHeight = sufficient
                     }
                 }
                 .onChange(of: pendingScrollTargetTurnKey) { targetKey in
@@ -381,15 +414,25 @@ struct StreamStageView: View {
                     }
                 }
                 .onChange(of: turns.first?.key) { _ in
-                    if let anchorKey = pendingPrependAnchorKey {
-                        pendingPrependAnchorKey = nil
-                        DispatchQueue.main.async {
-                            proxy.scrollTo(anchorKey, anchor: .top)
+                    guard let anchorKey = pendingPrependAnchorKey else { return }
+                    wasPinnedToBottom = false
+                    isBottomAnchorMounted = false
+                    DispatchQueue.main.async {
+                        proxy.scrollTo(anchorKey, anchor: .top)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                            if pendingPrependAnchorKey == anchorKey {
+                                if !isUserScrollInteracting {
+                                    proxy.scrollTo(anchorKey, anchor: .top)
+                                }
+                                pendingPrependAnchorKey = nil
+                            }
                         }
                     }
                 }
                 .onChange(of: store.selectedAgentId) { _ in
                     pendingPrependAnchorKey = nil
+                    isUserScrollInteracting = false
+                    lastObservedTailTurnKey = turns.last?.key
                     if store.keepStageScrolledToTop {
                         wasPinnedToBottom = false
                         isBottomAnchorMounted = false
@@ -402,28 +445,49 @@ struct StreamStageView: View {
                         wasPinnedToBottom = true
                         isBottomAnchorMounted = true
                         DispatchQueue.main.async {
-                            proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                            proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                            guard pendingPrependAnchorKey == nil,
+                                  wasPinnedToBottom,
+                                  !isUserScrollInteracting,
+                                  !store.keepStageScrolledToTop else { return }
+                            proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
                         }
                     }
                 }
                 .onChange(of: stageState.agentStage?.latestSeq) { _ in
                     guard pendingPrependAnchorKey == nil,
+                          !stageState.isLoadingOlderTurns,
                           wasPinnedToBottom,
-                          !showScrollToBottomPill,
+                          !isUserScrollInteracting,
+                          CFAbsoluteTimeGetCurrent() - lastScrollInteractionTime >= 0.35,
                           !store.keepStageScrolledToTop else { return }
                     let now = CFAbsoluteTimeGetCurrent()
                     guard now - lastAutoScrollTime >= 0.12 else { return }
                     lastAutoScrollTime = now
-                    proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                    proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
                 }
                 .onChange(of: turns.count) { _ in
-                    guard pendingPrependAnchorKey == nil,
+                    let nextTailKey = turns.last?.key
+                    let tailAppended = (nextTailKey != nil && nextTailKey != lastObservedTailTurnKey)
+                    lastObservedTailTurnKey = nextTailKey
+                    guard tailAppended,
+                          !stageState.isLoadingOlderTurns,
+                          pendingPrependAnchorKey == nil,
                           wasPinnedToBottom,
-                          !showScrollToBottomPill,
+                          !isUserScrollInteracting,
+                          CFAbsoluteTimeGetCurrent() - lastScrollInteractionTime >= 0.35,
                           !store.keepStageScrolledToTop else { return }
                     lastAutoScrollTime = CFAbsoluteTimeGetCurrent()
-                    withAnimation(.easeOut(duration: 0.22)) {
-                        proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                    proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
+                    DispatchQueue.main.async {
+                        guard pendingPrependAnchorKey == nil,
+                              !stageState.isLoadingOlderTurns,
+                              wasPinnedToBottom,
+                              !isUserScrollInteracting,
+                              !store.keepStageScrolledToTop else { return }
+                        proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
                     }
                 }
                 .overlay(alignment: .bottom) {
@@ -431,10 +495,11 @@ struct StreamStageView: View {
                         Button {
                             store.hapticLight()
                             store.keepStageScrolledToTop = false
+                            isUserScrollInteracting = false
                             wasPinnedToBottom = true
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                                 isBottomAnchorMounted = true
-                                proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+                                proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
                             }
                         } label: {
                             Group {
@@ -447,25 +512,19 @@ struct StreamStageView: View {
                                     }
                                     .padding(.horizontal, 12)
                                     .frame(height: 36)
-                                    .orbitGlassSurface(
-                                        in: Capsule(),
-                                        interactive: true,
-                                        fallbackFill: palette.elevated,
-                                        fallbackBorder: palette.hairline,
-                                        fallbackShadowOpacity: palette.isDark ? 0.24 : 0.10
-                                    )
+                                    .background(palette.elevated)
+                                    .clipShape(Capsule())
+                                    .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.75))
+                                    .shadow(color: Color.black.opacity(palette.isDark ? 0.24 : 0.10), radius: 8, y: 2)
                                 } else {
                                     Image(systemName: "arrow.down")
                                         .font(.system(size: 14, weight: .semibold))
                                         .foregroundStyle(palette.fgPrimary)
                                         .frame(width: 36, height: 36)
-                                        .orbitGlassSurface(
-                                            in: Circle(),
-                                            interactive: true,
-                                            fallbackFill: palette.elevated,
-                                            fallbackBorder: palette.hairline,
-                                            fallbackShadowOpacity: palette.isDark ? 0.24 : 0.10
-                                        )
+                                        .background(palette.elevated)
+                                        .clipShape(Circle())
+                                        .overlay(Circle().strokeBorder(palette.hairline, lineWidth: 0.75))
+                                        .shadow(color: Color.black.opacity(palette.isDark ? 0.24 : 0.10), radius: 8, y: 2)
                                 }
                             }
                             .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
@@ -477,19 +536,8 @@ struct StreamStageView: View {
                         .accessibilityLabel(store.isActiveAgentRunning ? "Scroll to Streaming Output" : "Scroll to Latest Turn")
                     }
                 }
+                .clipped()
             }
-        }
-    }
-
-    private func reanchorToBottomAfterLayout(proxy: ScrollViewProxy) {
-        isReanchoringForViewportShrink = true
-        wasPinnedToBottom = true
-        proxy.scrollTo(bottomAnchorId, anchor: .bottom)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-            if !store.keepStageScrolledToTop {
-                proxy.scrollTo(bottomAnchorId, anchor: .bottom)
-            }
-            isReanchoringForViewportShrink = false
         }
     }
 
@@ -1156,5 +1204,56 @@ struct StreamStageView: View {
         .background(palette.subtleFill)
         .clipShape(Capsule())
         .contentShape(Capsule())
+    }
+}
+
+private struct StageScrollObserverModifier: ViewModifier {
+    @Binding var isUserScrollInteracting: Bool
+    @Binding var lastScrollInteractionTime: CFTimeInterval
+    @Binding var isBottomAnchorMounted: Bool
+    @Binding var wasPinnedToBottom: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+                .onScrollPhaseChange { _, newPhase in
+                    let interacting = (newPhase == .interacting || newPhase == .decelerating)
+                    isUserScrollInteracting = interacting
+                    if interacting {
+                        lastScrollInteractionTime = CFAbsoluteTimeGetCurrent()
+                        if !isBottomAnchorMounted {
+                            wasPinnedToBottom = false
+                        }
+                    } else {
+                        wasPinnedToBottom = isBottomAnchorMounted
+                    }
+                }
+                .onScrollGeometryChange(for: Bool.self) { geo in
+                    let distanceFromBottom = geo.contentSize.height - (geo.contentOffset.y + geo.containerSize.height)
+                    return distanceFromBottom <= 64
+                } action: { _, nearBottom in
+                    if isBottomAnchorMounted != nearBottom {
+                        isBottomAnchorMounted = nearBottom
+                    }
+                    if nearBottom && !isUserScrollInteracting {
+                        wasPinnedToBottom = true
+                    } else if !nearBottom && isUserScrollInteracting {
+                        wasPinnedToBottom = false
+                    }
+                }
+        } else {
+            content
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 6)
+                        .onChanged { _ in
+                            isUserScrollInteracting = true
+                            lastScrollInteractionTime = CFAbsoluteTimeGetCurrent()
+                        }
+                        .onEnded { _ in
+                            isUserScrollInteracting = false
+                            lastScrollInteractionTime = CFAbsoluteTimeGetCurrent()
+                        }
+                )
+        }
     }
 }

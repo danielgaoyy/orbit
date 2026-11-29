@@ -43,7 +43,7 @@ In Release ([`release.yml`](../../.github/workflows/release.yml)) 与 TestFlight
 
 ## 2. `e2e_pitfall_regressions` 历史踩坑回归清单
 
-[`crates/orbit-cli/tests/e2e_pitfall_regressions.rs`](../../crates/orbit-cli/tests/e2e_pitfall_regressions.rs) 固化了过往生产故障的自动化端到端拦截（其中基于 Unix Python mock / 进程组的 11 条通过 `#[cfg(unix)]` 门控，跨平台 3 条在 Linux/macOS/Windows 均运行）：
+[`crates/orbit-cli/tests/e2e_pitfall_regressions.rs`](../../crates/orbit-cli/tests/e2e_pitfall_regressions.rs) 固化了过往生产故障的自动化端到端拦截（其中基于 Unix Python mock / 进程组的 11 条通过 `#[cfg(unix)]` 门控，跨平台 4 条在 Linux/macOS/Windows 均运行）：
 
 | 用例名 | 平台 | 覆盖的历史生产故障 |
 | --- | --- | --- |
@@ -61,6 +61,7 @@ In Release ([`release.yml`](../../.github/workflows/release.yml)) 与 TestFlight
 | `pitfall_12_antigravity_event_driven_wakeup_late_reply_and_acp_replay_dedup` | Unix | Antigravity OS 事件驱动（`notify`）监听唤醒：`WAKEUP_IDLE_SETTLE_GRACE` 回落后迟到 `PLANNER_RESPONSE` 零等待自动冲刷恢复、以及新一轮提示词触发 `agy` ACP 重放历史唤醒消息/思考/工具/运行中后台任务的幂等去重与真实回复保留 |
 | `pitfall_13_antigravity_watcher_no_deadlock_initializing_reattach_and_archive_ack` | Unix | `AgyBrainWatcher` 并发文件写入与 watch 变更无 AB-BA 死锁、重启重连 `Initializing` 会话恢复 `Idle` 并提示未送达首条消息、以及 `archive_workspace_confirmed` 真实 Ack 与错误透传 |
 | `pitfall_14_cross_provider_bg_wait_synthetic_plan_gate_and_permission_steer` | Unix | 跨 Provider 交互语义对齐：Claude `bgwait_*` 后台任务等待态 Stage 持久展示、Codex 合成计划审批门（`plan_approval`）排队队列冲刷零死锁、以及待审批门期间人类 Steer 走 Option A 无损排队不丢失 |
+| `pitfall_15_stale_cursor_subscribe_timeline_tail_jumps_and_pages_backward` | 全平台 | 客户端持过期游标重连订阅长会话时 `SubscribeTimeline` 按尾预算直跳最新页而非 `O(N)` 全量追帧，并与 `FetchTimelineBefore` 向前分页衔接不丢段 |
 
 > **编写规则**：凡修复涉及消息流转、分端状态同步、Relay 建连或并行协作的生产 Bug，必须在同一 PR 中新增最小复现回归用例。
 
@@ -68,7 +69,7 @@ In Release ([`release.yml`](../../.github/workflows/release.yml)) 与 TestFlight
 
 `cargo test -p orbit-cli --test e2e_voice` 使用临时目录和已配对的 Daemon 验证语音配置持久化、CLI WAV 转写、客户端回退与缺失授权请求的拒绝。模型完整性与兼容音频端点测试使用本地数据和回环服务。
 
-## 3. Desktop Chrome Runtime Smoke（防前端白屏/React `#185`）
+## 3. Desktop Chrome Runtime Smoke & iOS Chaos Perf UI 套件
 
 [`apps/desktop/scripts/smoke-render.mjs`](../../apps/desktop/scripts/smoke-render.mjs) 启动真实静态资源服务器与无头 Chrome CDP，校验 0 console/pageerror 与非空 UI 渲染，当前固定验证 5 个场景：
 
@@ -77,6 +78,13 @@ In Release ([`release.yml`](../../.github/workflows/release.yml)) 与 TestFlight
 3. `mocked-tauri-paginated-large-session`（模拟 `total_turn_count: 120` 仅下发尾部 3 轮窗口 `turn_index` 117..119 的分页大图渲染）
 4. `mocked-tauri-local-settings`（全窗布局、键盘搜索与重置、抽屉关闭、草稿和焦点恢复）
 5. `mocked-tauri-multi-host-settings`（主机切换保留当前设置页、MCP 配置按主机隔离）
+
+### iOS Chaos Perf & Ghosting UI Suite（`OrbitMobileChaosUITests`）
+
+[`apps/ios/UITests/OrbitMobileChaosUITests.swift`](../../apps/ios/UITests/OrbitMobileChaosUITests.swift) 通过独立 Scheme `OrbitMobileChaosUITests` 针对长会话加载、高速切换、暴力纵横滚动、`Load earlier turns` 锚点固定、25Hz 实时流式锁屏、键盘弹出/收起残影与冻屏、以及抽屉/设置表单切换做高压 UI 回归：
+
+- `#if DEBUG` 下内置 `OrbitPerfProbe`（main-queue watchdog + `CADisplayLink` + FFI 埋点）与调试启动参数 `-orbitResetData`、`-orbitPairUri <uri>`、`-orbitSelectAgent <id>`、`-orbitPerfProbe <jsonl>`。
+- 设置环境变量 `TEST_RUNNER_ORBIT_STRICT_GATES=1` 时启用硬门禁：要求 `main_thread_ffi == 0`、`steady_state_hangs (>= 250ms) == 0`、`in_flight_stalls (>= 500ms) == 0`、`freezes (>= 1000ms) == 0`、Composer 收起零位移零假死，以及滚动位置/抽屉手势严格隔离。
 
 ---
 

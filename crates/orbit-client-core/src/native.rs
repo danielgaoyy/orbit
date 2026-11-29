@@ -1770,11 +1770,31 @@ async fn sync_to_replica(host_id: &str, store: Option<&OrbitStore>, msg: &WireMe
             has_older_history,
             ..
         } => {
-            if let Err(err) = retry_replica_write(|| {
-                store.upsert_replica_timeline_events_batch_for_host(host_id, events)
-            })
-            .await
-            {
+            let min_incoming_pos = events.iter().filter(|e| e.seq > 0).map(|e| e.seq).min();
+            let existing_tail_max = if *has_older_history {
+                store
+                    .fetch_replica_timeline_tail(agent_id, 1)
+                    .ok()
+                    .and_then(|(evs, _)| evs.last().map(|e| e.seq))
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let is_tail_jump = *has_older_history
+                && existing_tail_max > 0
+                && min_incoming_pos.is_some_and(|min_s| min_s > existing_tail_max);
+            let persist_res = if is_tail_jump {
+                retry_replica_write(|| {
+                    store.replace_replica_timeline_for_host(host_id, agent_id, events)
+                })
+                .await
+            } else {
+                retry_replica_write(|| {
+                    store.upsert_replica_timeline_events_batch_for_host(host_id, events)
+                })
+                .await
+            };
+            if let Err(err) = persist_res {
                 tracing::warn!(
                     host_id = %host_id,
                     agent_id = %agent_id,

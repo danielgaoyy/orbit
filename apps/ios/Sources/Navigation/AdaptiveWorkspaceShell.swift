@@ -209,7 +209,20 @@ struct AdaptiveWorkspaceShell: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.canvas.ignoresSafeArea())
-            .simultaneousGesture(edgeOpenGesture, including: store.isDrawerOpen ? .none : .all)
+            .overlay(alignment: .leading) {
+                if !store.isDrawerOpen {
+                    Color.clear
+                        .frame(width: 20)
+                        .padding(.vertical, 64)
+                        .contentShape(Rectangle())
+                        .gesture(edgeOpenGesture)
+                }
+            }
+            .onChange(of: store.isDrawerOpen) { open in
+                if open {
+                    store.composerState.requestBlur()
+                }
+            }
             .overlay {
                 if progress > 0.001 {
                     Color.black
@@ -225,12 +238,10 @@ struct AdaptiveWorkspaceShell: View {
             }
             .offset(x: stageOffset)
 
-            // Full-Height Edge-to-Edge Push-Over Drawer (lazily mounted only when open or being dragged)
+            // Full-Height Edge-to-Edge Push-Over Drawer (mounted only while open or dragging)
             if store.isDrawerOpen || drawerDragTranslation > 0 {
                 compactDrawerPanel(drawerWidth: drawerWidth)
                     .offset(x: drawerOffset)
-                    .opacity(progress > 0.001 ? 1 : 0)
-                    .allowsHitTesting(store.isDrawerOpen || progress > 0.05)
             }
         }
     }
@@ -386,6 +397,10 @@ struct AdaptiveWorkspaceShell: View {
 
     @ViewBuilder
     private var toastAndErrorOverlay: some View {
+        let hasWorkspaceStrip = !store.hosts.isEmpty
+            && !store.isShowingGlobalOverview
+            && !store.isDraftNewSession
+            && store.activeAgent != nil
         if !store.isDrawerOpen {
             VStack(spacing: OrbitSpacing.sm) {
                 if let message = store.toastMessage {
@@ -449,7 +464,7 @@ struct AdaptiveWorkspaceShell: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
-            .padding(.top, 64)
+            .padding(.top, hasWorkspaceStrip ? 106 : 62)
         }
     }
 }
@@ -495,6 +510,9 @@ private struct WorkspaceHeaderContext {
     }
 
     func subtitleText(for host: FfiHostCard) -> String {
+        if store.isShowingGlobalOverview {
+            return ""
+        }
         let repo = OrbitFormatters.shortPath(store.activeCwd)
         let rawHost = host.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let hostName = rawHost.isEmpty ? host.hostId : rawHost
@@ -539,7 +557,13 @@ private struct WorkspaceHeaderTitleTrigger: View {
     }
 
     var body: some View {
-        if let host = store.activeHost {
+        if store.isShowingGlobalOverview {
+            Text(ctx.primaryTitle)
+                .font(OrbitTypography.subhead(.semibold))
+                .foregroundStyle(palette.fgPrimary)
+                .lineLimit(1)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        } else if let host = store.activeHost {
             Menu {
                 Button {
                     store.hapticLight()
@@ -947,6 +971,10 @@ private struct WorkspaceStagePane: View {
         if ctx.isDraftTitle {
             content
                 .navigationTitle("")
+                .navigationSubtitle(Text(""))
+        } else if store.isShowingGlobalOverview {
+            content
+                .navigationTitle(ctx.primaryTitle)
                 .navigationSubtitle(Text(""))
         } else {
             content

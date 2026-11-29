@@ -6603,33 +6603,86 @@ async fn handle_wire_rpc(
             since_seq,
             tail_limit,
         } => {
-            if since_seq == 0
-                && let Some(tail) = tail_limit.filter(|&n| n > 0)
-            {
+            if let Some(tail) = tail_limit.filter(|&n| n > 0) {
                 let capped = (tail as usize).clamp(1, 2000);
-                match runtime.store.fetch_timeline_tail_budgeted(
-                    &agent_id,
-                    capped,
-                    orbit_protocol::MAX_WIRE_TIMELINE_PAGE_BYTES,
-                ) {
-                    Ok((events, has_older)) => {
-                        subscribed_agents
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .insert(agent_id.clone());
-                        Some(WireMessage::TimelineCatchup {
-                            request_id,
-                            outline_prompts: runtime
-                                .store
-                                .fetch_timeline_outline_prompts(&agent_id)
-                                .unwrap_or_default(),
-                            agent_id,
-                            events,
-                            has_more: false,
-                            has_older_history: has_older,
-                        })
+                if since_seq == 0 {
+                    match runtime.store.fetch_timeline_tail_budgeted(
+                        &agent_id,
+                        capped,
+                        orbit_protocol::MAX_WIRE_TIMELINE_PAGE_BYTES,
+                    ) {
+                        Ok((events, has_older)) => {
+                            subscribed_agents
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(agent_id.clone());
+                            Some(WireMessage::TimelineCatchup {
+                                request_id,
+                                outline_prompts: runtime
+                                    .store
+                                    .fetch_timeline_outline_prompts(&agent_id)
+                                    .unwrap_or_default(),
+                                agent_id,
+                                events,
+                                has_more: false,
+                                has_older_history: has_older,
+                            })
+                        }
+                        Err(e) => Some(rpc_err(request_id, "timeline_error", e)),
                     }
-                    Err(e) => Some(rpc_err(request_id, "timeline_error", e)),
+                } else {
+                    match runtime.store.fetch_timeline_since_budgeted(
+                        &agent_id,
+                        since_seq,
+                        capped,
+                        orbit_protocol::MAX_WIRE_TIMELINE_PAGE_BYTES,
+                    ) {
+                        Ok((events, false)) => {
+                            subscribed_agents
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(agent_id.clone());
+                            Some(WireMessage::TimelineCatchup {
+                                request_id,
+                                outline_prompts: runtime
+                                    .store
+                                    .fetch_timeline_outline_prompts(&agent_id)
+                                    .unwrap_or_default(),
+                                agent_id,
+                                events,
+                                has_more: false,
+                                has_older_history: false,
+                            })
+                        }
+                        Ok((_, true)) => {
+                            // Stale cursor gap exceeds tail_limit/byte budget: jump directly to newest tail.
+                            match runtime.store.fetch_timeline_tail_budgeted(
+                                &agent_id,
+                                capped,
+                                orbit_protocol::MAX_WIRE_TIMELINE_PAGE_BYTES,
+                            ) {
+                                Ok((tail_events, has_older)) => {
+                                    subscribed_agents
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .insert(agent_id.clone());
+                                    Some(WireMessage::TimelineCatchup {
+                                        request_id,
+                                        outline_prompts: runtime
+                                            .store
+                                            .fetch_timeline_outline_prompts(&agent_id)
+                                            .unwrap_or_default(),
+                                        agent_id,
+                                        events: tail_events,
+                                        has_more: false,
+                                        has_older_history: has_older,
+                                    })
+                                }
+                                Err(e) => Some(rpc_err(request_id, "timeline_error", e)),
+                            }
+                        }
+                        Err(e) => Some(rpc_err(request_id, "timeline_error", e)),
+                    }
                 }
             } else {
                 match runtime.store.fetch_timeline_since_budgeted(
@@ -6649,7 +6702,7 @@ async fn handle_wire_rpc(
                         }
                         Some(WireMessage::TimelineCatchup {
                             request_id,
-                            outline_prompts: if since_seq == 0 || tail_limit.is_some() {
+                            outline_prompts: if since_seq == 0 {
                                 runtime
                                     .store
                                     .fetch_timeline_outline_prompts(&agent_id)

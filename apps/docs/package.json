@@ -1,7 +1,7 @@
 {
   "name": "orbit-docs",
   "type": "module",
-  "version": "0.11.11",
+  "version": "0.11.12",
   "private": true,
   "scripts": {
     "dev": "astro dev",

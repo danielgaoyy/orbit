@@ -1821,6 +1821,70 @@ impl OrbitStore {
             .collect())
     }
 
+    /// Returns `(unresolved_permission_ids, unresolved_question_ids)` in chronological insertion
+    /// order for `agent_id` by scanning persisted permission/question request & resolution rows.
+    /// Used during daemon startup recovery, unexpected driver teardown, and cancellation so
+    /// orphaned HITL gates are always settled even when in-memory daemon maps are empty.
+    pub fn list_unresolved_timeline_gates(
+        &self,
+        agent_id: &str,
+    ) -> Result<(Vec<String>, Vec<String>), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT payload_json
+             FROM timeline_events
+             WHERE agent_id = ?1
+               AND (
+                    event_type IN (
+                        'permission_request',
+                        'permission_resolved',
+                        'question_request',
+                        'question_resolved'
+                    )
+                    OR (
+                        event_type IS NULL
+                        AND (
+                            payload_json LIKE '%\"type\":\"permission_request\"%'
+                            OR payload_json LIKE '%\"type\":\"permission_resolved\"%'
+                            OR payload_json LIKE '%\"type\":\"question_request\"%'
+                            OR payload_json LIKE '%\"type\":\"question_resolved\"%'
+                        )
+                    )
+               )
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![agent_id], |r| r.get::<_, String>(0))?;
+
+        let mut open_perms: Vec<String> = Vec::new();
+        let mut open_questions: Vec<String> = Vec::new();
+        for row in rows {
+            let payload_str = row?;
+            let Ok(payload) = serde_json::from_str::<TimelinePayload>(&payload_str) else {
+                continue;
+            };
+            match payload {
+                TimelinePayload::PermissionRequest { request_id, .. } => {
+                    if !open_perms.iter().any(|id| id == &request_id) {
+                        open_perms.push(request_id);
+                    }
+                }
+                TimelinePayload::PermissionResolved { request_id, .. } => {
+                    open_perms.retain(|id| id != &request_id);
+                }
+                TimelinePayload::QuestionRequest { request_id, .. } => {
+                    if !open_questions.iter().any(|id| id == &request_id) {
+                        open_questions.push(request_id);
+                    }
+                }
+                TimelinePayload::QuestionResolved { request_id, .. } => {
+                    open_questions.retain(|id| id != &request_id);
+                }
+                _ => {}
+            }
+        }
+        Ok((open_perms, open_questions))
+    }
+
     /// Reconcile stale historical `ToolCallStatus::Running` rows in place (preserving their
     /// original chronological `seq`) and bump `agents.timeline_epoch` when rows change so all
     /// connected clients refresh their replicas cleanly without appending cards to the latest turn.
@@ -7833,5 +7897,161 @@ mod tests {
             }
             other => panic!("unexpected replica payload: {other:?}"),
         }
+    }
+
+    #[test]
+    fn unresolved_timeline_gates_tracks_open_and_resolved_requests() {
+        let store = OrbitStore::open_in_memory().expect("open store");
+        let now = Utc::now();
+        let ws = WorkspaceSummary {
+            workspace_id: "ws_gates".into(),
+            title: "Gates".into(),
+            cwd: "/tmp".into(),
+            git_branch: None,
+            is_worktree: false,
+            updated_at: now,
+            archived_at: None,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            project_root: Some("/tmp".into()),
+            background: false,
+            setup_status: WorkspaceSetupStatus::Idle,
+            is_curated: false,
+            title_locked: false,
+            auto_clustered: false,
+            mission_goal: None,
+            board_revision: 0,
+        };
+        store.upsert_workspace(&ws).expect("ws");
+        let ag = AgentSummary {
+            agent_id: "ag_gates".into(),
+            workspace_id: "ws_gates".into(),
+            cwd: "/tmp".into(),
+            title: "Gate test".into(),
+            provider: ProviderKind::Antigravity,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            status: AgentStatus::Idle,
+            attention: AttentionState::None,
+            latest_seq: 0,
+            read_seq: 0,
+            timeline_epoch: 1,
+            created_at: now,
+            updated_at: now,
+            last_activity_at: Some(now),
+            parent_agent_id: None,
+            parent_host_id: None,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            queued_prompts: Vec::new(),
+            handle: Some("gate".into()),
+            cluster_suggestion: None,
+            task_summary: None,
+            is_pinned: false,
+            pinned_order: 0,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        };
+        store.upsert_agent(&ag, None).expect("ag");
+
+        store
+            .append_timeline_event(
+                "ag_gates",
+                1,
+                None,
+                TimelinePayload::PermissionRequest {
+                    request_id: "p1".into(),
+                    title: "cmd 1".into(),
+                    detail: ToolCallDetail::Generic {
+                        tool_name: "shell".into(),
+                        arguments_json: "{}".into(),
+                    },
+                    allowed_decisions: vec!["allow".into(), "deny".into()],
+                    guardian_assessment: None,
+                    plan_approval: None,
+                },
+            )
+            .expect("p1");
+        store
+            .append_timeline_event(
+                "ag_gates",
+                1,
+                None,
+                TimelinePayload::PermissionRequest {
+                    request_id: "p2".into(),
+                    title: "cmd 2".into(),
+                    detail: ToolCallDetail::Generic {
+                        tool_name: "shell".into(),
+                        arguments_json: "{}".into(),
+                    },
+                    allowed_decisions: vec!["allow".into(), "deny".into()],
+                    guardian_assessment: None,
+                    plan_approval: None,
+                },
+            )
+            .expect("p2");
+        store
+            .append_timeline_event(
+                "ag_gates",
+                1,
+                None,
+                TimelinePayload::QuestionRequest {
+                    request_id: "q1".into(),
+                    questions: vec![],
+                },
+            )
+            .expect("q1");
+        store
+            .append_timeline_event(
+                "ag_gates",
+                1,
+                None,
+                TimelinePayload::PermissionResolved {
+                    request_id: "p1".into(),
+                    decision: "allow".into(),
+                },
+            )
+            .expect("resolve p1");
+
+        let (open_perms, open_qs) = store
+            .list_unresolved_timeline_gates("ag_gates")
+            .expect("list unresolved gates");
+        assert_eq!(open_perms, vec!["p2".to_string()]);
+        assert_eq!(open_qs, vec!["q1".to_string()]);
+
+        store
+            .append_timeline_event(
+                "ag_gates",
+                1,
+                None,
+                TimelinePayload::PermissionResolved {
+                    request_id: "p2".into(),
+                    decision: "cancelled".into(),
+                },
+            )
+            .expect("cancel p2");
+        store
+            .append_timeline_event(
+                "ag_gates",
+                1,
+                None,
+                TimelinePayload::QuestionResolved {
+                    request_id: "q1".into(),
+                    answers: vec![],
+                },
+            )
+            .expect("cancel q1");
+        let (open_perms2, open_qs2) = store
+            .list_unresolved_timeline_gates("ag_gates")
+            .expect("list after settle");
+        assert!(open_perms2.is_empty());
+        assert!(open_qs2.is_empty());
     }
 }

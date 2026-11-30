@@ -1909,6 +1909,14 @@ pub fn collect_stage_auxiliary_state(
         std::collections::HashMap::new();
     let mut session_turn_diffs: Vec<DiffFileView> = Vec::new();
 
+    let suppress_stale_gates = current_agent.is_some_and(|ag| {
+        ag.archived_at_rfc3339.is_some()
+            || matches!(
+                ag.status,
+                orbit_protocol::AgentStatus::Closed | orbit_protocol::AgentStatus::Error { .. }
+            )
+    });
+
     for raw_item in items {
         match raw_item {
             TimelineItemView::ToolCall { diff_files, .. } => {
@@ -1929,7 +1937,7 @@ pub fn collect_stage_auxiliary_state(
                 plan_approval,
                 timestamp_ms,
                 ..
-            } if resolved_decision.is_none() => {
+            } if resolved_decision.is_none() && !suppress_stale_gates => {
                 if let Some(plan) = plan_approval {
                     let blocks = parse_markdown_blocks(&plan.plan_markdown, false);
                     pending_plan_approval = Some(PendingPlanApprovalView {
@@ -1950,7 +1958,7 @@ pub fn collect_stage_auxiliary_state(
             }
             TimelineItemView::QuestionRequest {
                 resolved_answers, ..
-            } if resolved_answers.is_none() => {
+            } if resolved_answers.is_none() && !suppress_stale_gates => {
                 pending_questions.push(raw_item.clone());
             }
             _ => {}
@@ -1968,9 +1976,10 @@ pub fn collect_stage_auxiliary_state(
     )
 }
 
-/// Settles any leftover running tool calls or streaming assistant messages in a timeline slice
-/// belonging to an already-finished session/subagent so turn projection never keeps phantom
-/// `has_active_item = true` or shimmering `Running…` step summaries.
+/// Settles any leftover running tool calls, streaming assistant messages, or unresolved
+/// permission/question gates in a timeline slice belonging to an already-finished session/subagent
+/// so turn projection never keeps phantom `has_active_item = true`, shimmering `Running…` step
+/// summaries, or dead approval cards.
 pub fn settle_timeline_items_for_finished_session(
     items: &mut [TimelineItemView],
     terminal_status: ToolCallStatus,
@@ -1987,6 +1996,16 @@ pub fn settle_timeline_items_for_finished_session(
             }
             TimelineItemView::AssistantMessage { streaming, .. } if *streaming => {
                 *streaming = false;
+            }
+            TimelineItemView::PermissionRequest {
+                resolved_decision, ..
+            } if resolved_decision.is_none() => {
+                *resolved_decision = Some("cancelled".to_string());
+            }
+            TimelineItemView::QuestionRequest {
+                resolved_answers, ..
+            } if resolved_answers.is_none() => {
+                *resolved_answers = Some(Vec::new());
             }
             _ => {}
         }
@@ -7683,5 +7702,103 @@ Log: file:///tmp/spoofed.log\n";
             )),
             "Incremental streaming rebuild on Turn 1 must NEVER duplicate Turn 0's assistant reply"
         );
+    }
+
+    #[test]
+    fn closed_or_archived_agent_suppresses_stale_unresolved_permission_and_question_cards() {
+        let mut items = vec![
+            TimelineItemView::PermissionRequest {
+                seq: 1,
+                request_id: "perm_stale".into(),
+                title: "ls -la".into(),
+                detail: ToolCallDetail::Generic {
+                    tool_name: "shell".into(),
+                    arguments_json: "{}".into(),
+                },
+                allowed_decisions: vec!["allow".into(), "deny".into()],
+                resolved_decision: None,
+                guardian_assessment: None,
+                plan_approval: None,
+                timestamp_ms: Some(1_000),
+            },
+            TimelineItemView::QuestionRequest {
+                seq: 2,
+                request_id: "q_stale".into(),
+                questions: vec![],
+                resolved_answers: None,
+                timestamp_ms: Some(1_100),
+            },
+        ];
+
+        let closed_card = AgentCardView {
+            agent_id: "ag_closed".into(),
+            workspace_id: "ws_1".into(),
+            cwd: "/repo".into(),
+            title: "Closed".into(),
+            provider: orbit_protocol::ProviderKind::Antigravity,
+            provider_label: "Antigravity".into(),
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: orbit_protocol::SessionMode::Default,
+            status: orbit_protocol::AgentStatus::Closed,
+            status_label: "Closed".into(),
+            is_running: false,
+            is_awaiting_permission: false,
+            has_background_tasks: false,
+            has_armed_timers: false,
+            has_running_subagents: false,
+            attention: orbit_protocol::AttentionState::None,
+            latest_seq: 2,
+            seen_seq: 2,
+            read_seq: 2,
+            is_unread: false,
+            created_at_rfc3339: None,
+            updated_at_rfc3339: "2026-11-30T00:00:00Z".into(),
+            parent_agent_id: None,
+            parent_host_id: None,
+            archived_at_rfc3339: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            queued_prompts: vec![],
+            handle: Some("closed".into()),
+            cluster_suggestion: None,
+            worktree_branch: None,
+            task_summary: None,
+            labels: std::collections::HashMap::new(),
+            is_pinned: false,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        };
+
+        let (perms, qs, plan, _, _) =
+            collect_stage_auxiliary_state(&items, Some("/repo"), Some(&closed_card), &[], &[]);
+        assert!(
+            perms.is_empty(),
+            "Closed session must not show stale pending permissions"
+        );
+        assert!(
+            qs.is_empty(),
+            "Closed session must not show stale pending questions"
+        );
+        assert!(plan.is_none());
+
+        settle_timeline_items_for_finished_session(&mut items, ToolCallStatus::Failed);
+        assert!(matches!(
+            &items[0],
+            TimelineItemView::PermissionRequest {
+                resolved_decision: Some(dec),
+                ..
+            } if dec == "cancelled"
+        ));
+        assert!(matches!(
+            &items[1],
+            TimelineItemView::QuestionRequest {
+                resolved_answers: Some(ans),
+                ..
+            } if ans.is_empty()
+        ));
     }
 }

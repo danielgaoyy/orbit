@@ -13005,25 +13005,90 @@ impl OrbitAppCore {
         });
     }
 
-    pub fn archive_agent(self: &Arc<Self>, host_id: &str, agent_id: &str) {
-        if let Ok(mut guard) = self.hosts.write()
-            && let Some(h) = guard.get_mut(host_id)
-        {
-            if agent_id.starts_with("opt_") {
-                h.agents.remove(agent_id);
-                h.timelines.remove(agent_id);
-                h.full_outline_prompts.remove(agent_id);
-                h.pending_epoch_outline_fallback.remove(agent_id);
-                h.timeline_has_older.remove(agent_id);
-                h.timeline_loading_older.remove(agent_id);
-                h.pending_tail_catchups.remove(agent_id);
-                h.stage_cache.remove(agent_id);
-                h.stage_dirty.remove(agent_id);
-            } else if let Some(ag) = h.agents.get_mut(agent_id) {
-                ag.archived_at = Some(Utc::now());
-                ag.attention = AttentionState::None;
-                ag.status = AgentStatus::Closed;
+    fn collect_and_mark_cross_host_subagents_archived(
+        guard: &mut HashMap<String, HostMemoryState>,
+        root_host_id: &str,
+        root_agent_id: &str,
+    ) -> Vec<(String, String)> {
+        if root_agent_id.starts_with("opt_") {
+            return Vec::new();
+        }
+        let mut cross_host_targets: Vec<(String, String)> = Vec::new();
+        let mut visited: HashSet<(String, String)> = HashSet::new();
+        visited.insert((root_host_id.to_string(), root_agent_id.to_string()));
+        let mut queue: VecDeque<(String, String)> = VecDeque::new();
+        queue.push_back((root_host_id.to_string(), root_agent_id.to_string()));
+
+        while let Some((parent_host, parent_agent)) = queue.pop_front() {
+            for (cand_host, h_state) in guard.iter() {
+                if cand_host == &parent_host {
+                    continue;
+                }
+                for ag in h_state.agents.values() {
+                    if ag.archived_at.is_some()
+                        || !ag.is_subagent()
+                        || ag.parent_host_id.as_deref() != Some(parent_host.as_str())
+                        || ag.parent_agent_id.as_deref() != Some(parent_agent.as_str())
+                    {
+                        continue;
+                    }
+                    let has_open_tab = ag
+                        .labels
+                        .iter()
+                        .any(|(k, v)| k.starts_with("orbit.open_tab.") && v == "true");
+                    if has_open_tab {
+                        continue;
+                    }
+                    let key = (cand_host.clone(), ag.agent_id.clone());
+                    if visited.insert(key.clone()) {
+                        cross_host_targets.push(key.clone());
+                        queue.push_back(key);
+                    }
+                }
             }
+        }
+
+        let now = Utc::now();
+        for (child_host, child_id) in &cross_host_targets {
+            if let Some(h) = guard.get_mut(child_host) {
+                if let Some(ag) = h.agents.get_mut(child_id) {
+                    ag.archived_at = Some(now);
+                    ag.attention = AttentionState::None;
+                    ag.status = AgentStatus::Closed;
+                }
+                h.pending_permissions.retain(|p| p.agent_id != *child_id);
+                h.mark_stage_meta_dirty(child_id);
+            }
+        }
+        cross_host_targets
+    }
+
+    pub fn archive_agent(self: &Arc<Self>, host_id: &str, agent_id: &str) {
+        let mut cross_host_children: Vec<(String, String)> = Vec::new();
+        if let Ok(mut guard) = self.hosts.write() {
+            if let Some(h) = guard.get_mut(host_id) {
+                if agent_id.starts_with("opt_") {
+                    h.agents.remove(agent_id);
+                    h.timelines.remove(agent_id);
+                    h.full_outline_prompts.remove(agent_id);
+                    h.pending_epoch_outline_fallback.remove(agent_id);
+                    h.timeline_has_older.remove(agent_id);
+                    h.timeline_loading_older.remove(agent_id);
+                    h.pending_tail_catchups.remove(agent_id);
+                    h.stage_cache.remove(agent_id);
+                    h.stage_dirty.remove(agent_id);
+                } else {
+                    if let Some(ag) = h.agents.get_mut(agent_id) {
+                        ag.archived_at = Some(Utc::now());
+                        ag.attention = AttentionState::None;
+                        ag.status = AgentStatus::Closed;
+                    }
+                    h.pending_permissions.retain(|p| p.agent_id != agent_id);
+                    h.mark_stage_meta_dirty(agent_id);
+                }
+            }
+            cross_host_children =
+                Self::collect_and_mark_cross_host_subagents_archived(&mut guard, host_id, agent_id);
         }
         if !agent_id.starts_with("opt_") {
             self.dispatch_wire_queued(
@@ -13034,11 +13099,28 @@ impl OrbitAppCore {
                 },
             );
         }
+        let mut extra_hosts: HashSet<String> = HashSet::new();
+        for (child_host, child_id) in cross_host_children {
+            extra_hosts.insert(child_host.clone());
+            self.dispatch_wire_queued(
+                &child_host,
+                WireMessage::ArchiveAgent {
+                    request_id: Uuid::new_v4(),
+                    agent_id: child_id,
+                },
+            );
+        }
         self.emit(|revision| CoreNotification::FleetChanged { revision });
         self.emit(|revision| CoreNotification::HostChanged {
             revision,
             host_id: host_id.to_string(),
         });
+        for extra_host in extra_hosts {
+            self.emit(|revision| CoreNotification::HostChanged {
+                revision,
+                host_id: extra_host.clone(),
+            });
+        }
     }
 
     pub fn unarchive_agent(self: &Arc<Self>, host_id: &str, agent_id: &str) {
@@ -13063,18 +13145,22 @@ impl OrbitAppCore {
     }
 
     pub fn delete_agent(self: &Arc<Self>, host_id: &str, agent_id: &str) {
-        if let Ok(mut guard) = self.hosts.write()
-            && let Some(h) = guard.get_mut(host_id)
-        {
-            h.agents.remove(agent_id);
-            h.timelines.remove(agent_id);
-            h.full_outline_prompts.remove(agent_id);
-            h.pending_epoch_outline_fallback.remove(agent_id);
-            h.timeline_has_older.remove(agent_id);
-            h.timeline_loading_older.remove(agent_id);
-            h.pending_tail_catchups.remove(agent_id);
-            h.stage_cache.remove(agent_id);
-            h.stage_dirty.remove(agent_id);
+        let mut cross_host_children: Vec<(String, String)> = Vec::new();
+        if let Ok(mut guard) = self.hosts.write() {
+            if let Some(h) = guard.get_mut(host_id) {
+                h.agents.remove(agent_id);
+                h.timelines.remove(agent_id);
+                h.full_outline_prompts.remove(agent_id);
+                h.pending_epoch_outline_fallback.remove(agent_id);
+                h.timeline_has_older.remove(agent_id);
+                h.timeline_loading_older.remove(agent_id);
+                h.pending_tail_catchups.remove(agent_id);
+                h.stage_cache.remove(agent_id);
+                h.stage_dirty.remove(agent_id);
+                h.pending_permissions.retain(|p| p.agent_id != agent_id);
+            }
+            cross_host_children =
+                Self::collect_and_mark_cross_host_subagents_archived(&mut guard, host_id, agent_id);
         }
         if let Ok(mut prefs) = self.thread_prefs.write() {
             prefs.remove(&(host_id.to_string(), agent_id.to_string()));
@@ -13090,11 +13176,28 @@ impl OrbitAppCore {
                 },
             );
         }
+        let mut extra_hosts: HashSet<String> = HashSet::new();
+        for (child_host, child_id) in cross_host_children {
+            extra_hosts.insert(child_host.clone());
+            self.dispatch_wire_queued(
+                &child_host,
+                WireMessage::ArchiveAgent {
+                    request_id: Uuid::new_v4(),
+                    agent_id: child_id,
+                },
+            );
+        }
         self.emit(|revision| CoreNotification::FleetChanged { revision });
         self.emit(|revision| CoreNotification::HostChanged {
             revision,
             host_id: host_id.to_string(),
         });
+        for extra_host in extra_hosts {
+            self.emit(|revision| CoreNotification::HostChanged {
+                revision,
+                host_id: extra_host.clone(),
+            });
+        }
     }
 
     pub fn detach_agent(self: &Arc<Self>, host_id: &str, agent_id: &str) {
@@ -47511,6 +47614,190 @@ mod tests {
             replica_after.first().map(|e| e.seq),
             Some(491),
             "replica must discard pre-gap stale rows on tail jump"
+        );
+    }
+
+    #[test]
+    fn archive_and_delete_agent_cascade_archive_cross_host_subagents_and_clear_needs_you() {
+        let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+        let now = Utc::now();
+
+        let make_host_state = |host_id: &str, name: &str| {
+            HostMemoryState::new(SavedHostProfile {
+                host_id: host_id.into(),
+                hostname: name.into(),
+                custom_name: Some(name.into()),
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: "pk".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: "secret".into(),
+                pairing_secret_updated_at_ms: 0,
+                state: HostConnectionState::OnlineDirect,
+            })
+        };
+
+        let make_agent = |agent_id: &str,
+                          parent_host: Option<&str>,
+                          parent_agent: Option<&str>,
+                          status: AgentStatus,
+                          labels: HashMap<String, String>| {
+            AgentSummary {
+                agent_id: agent_id.into(),
+                workspace_id: format!("ws_{agent_id}"),
+                cwd: "/home/user/proj".into(),
+                title: agent_id.into(),
+                provider: ProviderKind::Antigravity,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode: SessionMode::Default,
+                status,
+                parent_agent_id: parent_agent.map(ToOwned::to_owned),
+                parent_host_id: parent_host.map(ToOwned::to_owned),
+                latest_seq: 10,
+                timeline_epoch: 1,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+                background: false,
+                auto_archive: false,
+                profile_id: None,
+                labels,
+                attention: AttentionState::None,
+                last_activity_at: Some(now),
+                queued_prompts: Vec::new(),
+                read_seq: 10,
+                is_pinned: false,
+                pinned_order: 0,
+                handle: None,
+                cluster_suggestion: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                acp_agent_id: None,
+            }
+        };
+
+        let mut host_a = make_host_state("host_zyh", "zyh");
+        let mut host_b = make_host_state("host_spark", "spark-8a6c");
+
+        let mut sub_labels = HashMap::new();
+        sub_labels.insert("orbit.session_tier".into(), "subagent".into());
+        let mut open_tab_labels = sub_labels.clone();
+        open_tab_labels.insert("orbit.open_tab.pane1".into(), "true".into());
+        let mut conv_labels = HashMap::new();
+        conv_labels.insert("orbit.session_tier".into(), "conversation".into());
+
+        host_a.agents.insert(
+            "ag_parent_del".into(),
+            make_agent(
+                "ag_parent_del",
+                None,
+                None,
+                AgentStatus::Idle,
+                conv_labels.clone(),
+            ),
+        );
+        host_a.agents.insert(
+            "ag_parent_arch".into(),
+            make_agent(
+                "ag_parent_arch",
+                None,
+                None,
+                AgentStatus::Idle,
+                conv_labels.clone(),
+            ),
+        );
+
+        // Stuck cross-host subagent of ag_parent_del (exactly the spark-8a6c scenario!)
+        host_b.agents.insert(
+            "ag_child_stuck".into(),
+            make_agent(
+                "ag_child_stuck",
+                Some("host_zyh"),
+                Some("ag_parent_del"),
+                AgentStatus::AwaitingPermission {
+                    turn_id: "t1".into(),
+                    request_id: "perm_stuck".into(),
+                },
+                sub_labels.clone(),
+            ),
+        );
+        // Open-tab cross-host subagent must NOT be silently archived
+        host_b.agents.insert(
+            "ag_child_opentab".into(),
+            make_agent(
+                "ag_child_opentab",
+                Some("host_zyh"),
+                Some("ag_parent_del"),
+                AgentStatus::Idle,
+                open_tab_labels,
+            ),
+        );
+        // Cross-host subagent of ag_parent_arch
+        host_b.agents.insert(
+            "ag_child_arch".into(),
+            make_agent(
+                "ag_child_arch",
+                Some("host_zyh"),
+                Some("ag_parent_arch"),
+                AgentStatus::AwaitingPermission {
+                    turn_id: "t2".into(),
+                    request_id: "perm_stuck_2".into(),
+                },
+                sub_labels,
+            ),
+        );
+        // Unrelated top-level conversation on host_b must remain untouched
+        host_b.agents.insert(
+            "ag_unrelated".into(),
+            make_agent("ag_unrelated", None, None, AgentStatus::Idle, conv_labels),
+        );
+
+        {
+            let mut guard = core.hosts.write().expect("hosts write");
+            guard.insert("host_zyh".into(), host_a);
+            guard.insert("host_spark".into(), host_b);
+        }
+
+        let before = core.personal_agent_briefing(None);
+        assert_eq!(
+            before.counts.needs_you, 2,
+            "both awaiting cross-host subagents should surface before parent cleanup"
+        );
+
+        // 1. Deleting ag_parent_del on host_zyh must cascade-archive ag_child_stuck on host_spark
+        core.delete_agent("host_zyh", "ag_parent_del");
+        {
+            let guard = core.hosts.read().expect("hosts read");
+            let spark = guard.get("host_spark").expect("spark");
+            let stuck = spark.agents.get("ag_child_stuck").expect("stuck");
+            assert!(stuck.archived_at.is_some());
+            assert_eq!(stuck.status, AgentStatus::Closed);
+            let opentab = spark.agents.get("ag_child_opentab").expect("opentab");
+            assert!(opentab.archived_at.is_none());
+            let unrelated = spark.agents.get("ag_unrelated").expect("unrelated");
+            assert!(unrelated.archived_at.is_none());
+        }
+        assert_eq!(core.personal_agent_briefing(None).counts.needs_you, 1);
+
+        // 2. Archiving ag_parent_arch on host_zyh must cascade-archive ag_child_arch on host_spark
+        core.archive_agent("host_zyh", "ag_parent_arch");
+        {
+            let guard = core.hosts.read().expect("hosts read");
+            let spark = guard.get("host_spark").expect("spark");
+            let child_arch = spark.agents.get("ag_child_arch").expect("child_arch");
+            assert!(child_arch.archived_at.is_some());
+            assert_eq!(child_arch.status, AgentStatus::Closed);
+        }
+        assert_eq!(
+            core.personal_agent_briefing(None).counts.needs_you,
+            0,
+            "Personal Agent needs_you count must drop to 0 once cross-host subagents are cascaded"
         );
     }
 }

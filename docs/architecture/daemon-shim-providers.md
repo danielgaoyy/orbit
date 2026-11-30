@@ -43,12 +43,13 @@
      - 跨 `/compact` 与 rewind 的上下文 handoff（`build_handoff_context_from_store` / `compact_agent`）强制保留 `timeline_epoch.max(1)` 之后的全部用户原话。
      - 来自子代理 / Peer 的异步汇报与唤醒（`PromptOrigin::Agent`）在 ACP / Antigravity 上强制走非打断 FIFO 排队（`Steer` 自动降级为 `Queue`）；`dispatch_coalesced_batch` 在活跃前台 `AutonomousWakeup`（`!is_background_waiting()`）时同样填写 `blocking_turn_id`。
      - 队列条“引导”（`flush_queued_user_prompt_now`）在无阻塞权限/问题闸门（`has_pending_human_gates == false`）时走 `ActiveTurnBehavior::Steer`，仅在存在未决权限或问题闸门时走 `ActiveTurnBehavior::Interrupt` 解除阻塞。
-  2. **Daemon 服务端自动冲刷与错误隔离不变式**（`crates/orbit-daemon/src/manager.rs`）：
-     - `has_pending_human_gates` 统一检查 `pending_permissions` 与 `pending_questions`，用于 `enqueue_user_prompt`、`flush_queued_user_prompt_now`、自动压缩、空闲清理及自动冲刷守卫；进入 `AgentStatus::Error` 时必须同步清理残留的 `pending_permissions` / `pending_questions`，避免后续入队被陈旧闸门永久阻塞。
+  2. **Daemon 服务端自动冲刷、重启自愈与错误隔离不变式**（`crates/orbit-daemon/src/manager.rs`）：
+     - `has_pending_human_gates` 统一检查 `pending_permissions` 与 `pending_questions`，用于 `enqueue_user_prompt`、`flush_queued_user_prompt_now`、自动压缩、空闲清理及自动冲刷守卫；进入 `AgentStatus::Error` / `Closed` 或驱动退出（含异常断流）时必须同步通过 `cancel_pending_permissions_and_questions` 结算内存与 SQLite 时间线上的未决权限/问题闸门，避免后续入队或 `Personal Agent` 角标被陈旧闸门永久阻塞。
+     - **热升级重启 `AwaitingPermission` 隔离自愈**：Daemon 启动重连（`reattach_or_recover_agents`）严禁将重启前停留在 `AwaitingPermission` 的 `orbit shim` 盲目尾游标重连（旧进程内存中的 `pending_permissions` 与底层 RPC/control ID 已丢失，盲目重连会形成永久幽灵审批死锁）；Daemon 仅定向终止该卡在审批态的单个 `shim`（绝不触碰同机健康 `Running` / `Idle` / `AutonomousWakeup` 兄弟 `shim`），保留 `persistence_ref`、结算时间线未决闸门、写入告警 `Notice` 并收敛为 `AgentStatus::Closed` 与 `AttentionState::None`。同时对残留幽灵审批提供 `interrupt_agent` / `resolve_permission` 兜底自愈，并在本地 `delete_agent` 与客户端 `OrbitAppCore::{archive_agent, delete_agent}` 补齐本地/跨主机非独立 Tab 子代理的级联归档。
      - 服务端队列自动冲刷（`Idle` / `waiting:*` 触发）必须按顺序执行：① 复核无人类闸门、未被 `suppress_auto_drain` 抑制且仍为前台空闲；② 预检 `PrePromptSubmit` Hook（拦截时保留队列项并写入时间线告警）；③ 经 `get_or_resume_driver` 确保驱动存活后再原子消费 SQLite 队列行；④ 若最终派发瞬时失败，通过 `requeue_agent_prompt_front` 原位回插队首，严禁静默丢消息。
   3. 新增保队列中断 `DriverCommand::InterruptAndDrainQueue`（对应 `WireMessage::InterruptTurn { preserve_queue: true }`）：在人类判定上游长考停滞时终止当前卡死轮，但**保留**所有已排队消息继续冲刷；硬停止（`DriverCommand::Interrupt`）则取消当前轮并丢弃驱动内未投递队列（且仅在存在活跃轮/闸门时设置 `suppress_auto_drain`）。
   4. 全 6 个 Provider 驱动统一通过 `DriverEvent::PromptDeliveryUpdated` 上报权威状态流 `Queued -> Dispatched -> Settled / Dropped`（`Settled` 必须在 `StatusChanged(Idle)` 之前发射），由 `AgentOrchestrator` 持久化隐私安全日志（仅含 ID / turn ID / 时长）与时间线状态更新事件。
-  - **必跑验证**：改动此区域必跑 `pitfall_01`、`pitfall_02`、`pitfall_06`、`pitfall_08`、`pitfall_09`、`pitfall_11`、`pitfall_12`、`pitfall_13`、`pitfall_14`（见 `docs/engineering/testing-and-ci.md`）。
+  - **必跑验证**：改动此区域必跑 `pitfall_01`、`pitfall_02`、`pitfall_06`、`pitfall_08`、`pitfall_09`、`pitfall_11`、`pitfall_12`、`pitfall_13`、`pitfall_14`、`pitfall_16`（见 `docs/engineering/testing-and-ci.md`）。
 
 ---
 

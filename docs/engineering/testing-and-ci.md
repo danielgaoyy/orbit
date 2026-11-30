@@ -43,7 +43,7 @@ In Release ([`release.yml`](../../.github/workflows/release.yml)) 与 TestFlight
 
 ## 2. `e2e_pitfall_regressions` 历史踩坑回归清单
 
-[`crates/orbit-cli/tests/e2e_pitfall_regressions.rs`](../../crates/orbit-cli/tests/e2e_pitfall_regressions.rs) 固化了过往生产故障的自动化端到端拦截（其中基于 Unix Python mock / 进程组的 11 条通过 `#[cfg(unix)]` 门控，跨平台 4 条在 Linux/macOS/Windows 均运行）：
+[`crates/orbit-cli/tests/e2e_pitfall_regressions.rs`](../../crates/orbit-cli/tests/e2e_pitfall_regressions.rs) 固化了过往生产故障的自动化端到端拦截（其中基于 Unix Python mock / 进程组的 12 条通过 `#[cfg(unix)]` 门控，跨平台 4 条在 Linux/macOS/Windows 均运行）：
 
 | 用例名 | 平台 | 覆盖的历史生产故障 |
 | --- | --- | --- |
@@ -62,6 +62,7 @@ In Release ([`release.yml`](../../.github/workflows/release.yml)) 与 TestFlight
 | `pitfall_13_antigravity_watcher_no_deadlock_initializing_reattach_and_archive_ack` | Unix | `AgyBrainWatcher` 并发文件写入与 watch 变更无 AB-BA 死锁、重启重连 `Initializing` 会话恢复 `Idle` 并提示未送达首条消息、以及 `archive_workspace_confirmed` 真实 Ack 与错误透传 |
 | `pitfall_14_cross_provider_bg_wait_synthetic_plan_gate_and_permission_steer` | Unix | 跨 Provider 交互语义对齐：Claude `bgwait_*` 后台任务等待态 Stage 持久展示、Codex 合成计划审批门（`plan_approval`）排队队列冲刷零死锁、以及待审批门期间人类 Steer 走 Option A 无损排队不丢失 |
 | `pitfall_15_stale_cursor_subscribe_timeline_tail_jumps_and_pages_backward` | 全平台 | 客户端持过期游标重连订阅长会话时 `SubscribeTimeline` 按尾预算直跳最新页而非 `O(N)` 全量追帧，并与 `FetchTimelineBefore` 向前分页衔接不丢段 |
+| `pitfall_16_daemon_restart_clears_wedged_awaiting_permission_shim_and_preserves_siblings` | Unix | Daemon 热升级重启时仅终止卡在 `AwaitingPermission` 无法应答的 `shim`、结算时间线未决审批并清零 `Personal Agent` `needs_you` 角标、后续发消息无损续跑，同时保持同机健康 `Idle` 兄弟 `shim` 进程原 PID 无损重连 |
 
 > **编写规则**：凡修复涉及消息流转、分端状态同步、Relay 建连或并行协作的生产 Bug，必须在同一 PR 中新增最小复现回归用例。
 

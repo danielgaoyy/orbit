@@ -1015,8 +1015,45 @@ impl AgentOrchestrator {
             }
             let was_running = ag.status.is_foreground_busy();
             let was_initializing = matches!(ag.status, AgentStatus::Initializing);
+            let was_awaiting_permission =
+                matches!(ag.status, AgentStatus::AwaitingPermission { .. });
+            let persisted_perm_request_id = match &ag.status {
+                AgentStatus::AwaitingPermission { request_id, .. } => Some(request_id.clone()),
+                _ => None,
+            };
 
-            if surviving_sock.is_some()
+            // A surviving shim that was paused on `AwaitingPermission` cannot be answered after
+            // daemon restart because the previous daemon's in-memory `pending_permissions` map and
+            // the provider driver's JSON-RPC / control request correlation IDs are gone. Reattaching
+            // at the tail cursor would leave the provider process permanently wedged waiting on
+            // stdin and lock `agents.status` in `AwaitingPermission` with empty `pending_permissions`.
+            // Stop only that wedged shim (never touching `Running`/`Idle`/`AutonomousWakeup` shims)
+            // and fall through to cleanly cancel its persisted gates and normalize status to `Closed`
+            // while preserving `persistence_ref` for seamless follow-up resume.
+            if was_awaiting_permission {
+                if surviving_sock.is_some()
+                    || primary.as_ref().is_some_and(|p| p.exists())
+                    || legacy.exists()
+                {
+                    if let Some(ref p) = primary {
+                        kill_existing_shim(p).await;
+                    }
+                    kill_existing_shim(&legacy).await;
+                    let still_on_disk = primary
+                        .as_ref()
+                        .is_none_or(|p| p.exists() || orbit_shim::pid_file_path(p).exists())
+                        || legacy.exists()
+                        || orbit_shim::pid_file_path(&legacy).exists();
+                    if !still_on_disk {
+                        protected_agents.remove(&ag.agent_id);
+                    }
+                    warn!(
+                        agent_id = %ag.agent_id,
+                        request_id = ?persisted_perm_request_id,
+                        "Stopped wedged shim paused in AwaitingPermission across daemon restart; settling stale gate"
+                    );
+                }
+            } else if surviving_sock.is_some()
                 && let Ok((executable, _)) = self
                     .resolve_launch_executable(ag.provider, ag.acp_agent_id.as_deref())
                     .await
@@ -1081,9 +1118,10 @@ impl AgentOrchestrator {
                 self.keep_awake.mark_agent_idle(&ag.agent_id);
             }
 
-            // No surviving live shim -> normalize stale transient statuses to `Closed`, clear any
-            // orphaned `Permission` attention (no live gate can survive without a shim), and settle
-            // any orphaned `Running` background-task tool calls in place so they never resurrect.
+            // No surviving live shim (or wedged AwaitingPermission shim stopped above) -> normalize
+            // stale transient statuses to `Closed`, settle any orphaned timeline permission/question
+            // gates, clear orphaned `Permission` attention, and settle orphaned `Running` background
+            // tool calls in place so ghost approvals or running cards never resurrect.
             let should_close_status = matches!(
                 ag.status,
                 AgentStatus::Running { .. }
@@ -1091,8 +1129,10 @@ impl AgentOrchestrator {
                     | AgentStatus::AwaitingPermission { .. }
                     | AgentStatus::AutonomousWakeup { .. }
             );
-            let clear_stale_permission = ag.attention == AttentionState::Permission;
+            let clear_stale_permission =
+                ag.attention == AttentionState::Permission || was_awaiting_permission;
             let aid_cleanup = ag.agent_id.clone();
+            let epoch_cleanup = u32::try_from(ag.timeline_epoch.max(1)).unwrap_or(u32::MAX);
             let _ = self
                 .with_store(move |s| {
                     if let Ok(stale_bg) = s.list_running_background_tool_calls(&aid_cleanup)
@@ -1103,6 +1143,49 @@ impl AgentOrchestrator {
                             .map(|(cid, _, _)| (cid, ToolCallStatus::Failed))
                             .collect();
                         let _ = s.settle_timeline_tool_calls_in_place(&aid_cleanup, &settlements);
+                    }
+                    if let Ok((mut open_perms, open_questions)) =
+                        s.list_unresolved_timeline_gates(&aid_cleanup)
+                    {
+                        if let Some(ref persisted_req_id) = persisted_perm_request_id
+                            && !open_perms.iter().any(|id| id == persisted_req_id)
+                            && !open_questions.iter().any(|id| id == persisted_req_id)
+                        {
+                            open_perms.push(persisted_req_id.clone());
+                        }
+                        for request_id in open_perms {
+                            let _ = s.append_timeline_event(
+                                &aid_cleanup,
+                                epoch_cleanup,
+                                None,
+                                TimelinePayload::PermissionResolved {
+                                    request_id,
+                                    decision: "cancelled".into(),
+                                },
+                            );
+                        }
+                        for request_id in open_questions {
+                            let _ = s.append_timeline_event(
+                                &aid_cleanup,
+                                epoch_cleanup,
+                                None,
+                                TimelinePayload::QuestionResolved {
+                                    request_id,
+                                    answers: Vec::new(),
+                                },
+                            );
+                        }
+                    }
+                    if was_awaiting_permission {
+                        let _ = s.append_timeline_event_deduped(
+                            &aid_cleanup,
+                            epoch_cleanup,
+                            None,
+                            TimelinePayload::Notice {
+                                level: "warning".into(),
+                                message: "Daemon restarted while awaiting approval; the pending request was cancelled. Send a follow-up message to continue.".into(),
+                            },
+                        );
                     }
                     if should_close_status {
                         let _ = s.update_agent_status(&aid_cleanup, &AgentStatus::Closed);
@@ -4297,7 +4380,7 @@ impl AgentOrchestrator {
     }
 
     async fn cancel_pending_permissions_and_questions(&self, agent_id: &str) {
-        let cancelled_perms: Vec<String> = {
+        let mut cancelled_perms: Vec<String> = {
             let mut guard = self.pending_permissions.write().await;
             let req_ids: Vec<String> = guard
                 .keys()
@@ -4307,24 +4390,48 @@ impl AgentOrchestrator {
             guard.retain(|(aid, _), _| aid != agent_id);
             req_ids
         };
-        let cancelled_questions = self
+        let mut cancelled_questions = self
             .pending_questions
             .write()
             .await
             .remove(agent_id)
             .unwrap_or_default();
         let clear_attn = !self.has_pending_human_gates(agent_id).await;
-        if cancelled_perms.is_empty() && cancelled_questions.is_empty() && !clear_attn {
-            return;
-        }
         let aid = agent_id.to_string();
         if let Ok((evs, updated_opt)) = self
             .with_store(move |s| {
+                let persisted_ag = s.get_agent(&aid).ok().flatten();
+                let epoch = persisted_ag
+                    .as_ref()
+                    .map(|a| u32::try_from(a.timeline_epoch.max(1)).unwrap_or(u32::MAX))
+                    .unwrap_or(1);
+                if let Ok((open_perms, open_questions)) = s.list_unresolved_timeline_gates(&aid) {
+                    for req_id in open_perms {
+                        if !cancelled_perms.iter().any(|id| id == &req_id) {
+                            cancelled_perms.push(req_id);
+                        }
+                    }
+                    for req_id in open_questions {
+                        if !cancelled_questions.iter().any(|id| id == &req_id) {
+                            cancelled_questions.push(req_id);
+                        }
+                    }
+                }
+                if let Some(AgentStatus::AwaitingPermission { request_id, .. }) =
+                    persisted_ag.as_ref().map(|a| &a.status)
+                    && !cancelled_perms.iter().any(|id| id == request_id)
+                    && !cancelled_questions.iter().any(|id| id == request_id)
+                {
+                    cancelled_perms.push(request_id.clone());
+                }
+                if cancelled_perms.is_empty() && cancelled_questions.is_empty() && !clear_attn {
+                    return (Vec::new(), None);
+                }
                 let mut out = Vec::new();
                 for request_id in cancelled_perms {
                     if let Ok(ev) = s.append_timeline_event(
                         &aid,
-                        1,
+                        epoch,
                         None,
                         TimelinePayload::PermissionResolved {
                             request_id,
@@ -4337,7 +4444,7 @@ impl AgentOrchestrator {
                 for request_id in cancelled_questions {
                     if let Ok(ev) = s.append_timeline_event(
                         &aid,
-                        1,
+                        epoch,
                         None,
                         TimelinePayload::QuestionResolved {
                             request_id,
@@ -4379,25 +4486,38 @@ impl AgentOrchestrator {
         agent_id: &str,
         preserve_queue: bool,
     ) -> anyhow::Result<()> {
+        let aid_status = agent_id.to_string();
+        let persisted_before = self
+            .try_store(move |s| s.get_agent(&aid_status))
+            .await
+            .ok()
+            .flatten();
+        let has_live_gates = self.has_pending_human_gates(agent_id).await;
+        let has_evaluating_perm = self
+            .evaluating_permissions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|(aid, _)| aid == agent_id);
+        let ghost_awaiting_gate = !has_live_gates
+            && !has_evaluating_perm
+            && persisted_before
+                .as_ref()
+                .is_some_and(|ag| matches!(ag.status, AgentStatus::AwaitingPermission { .. }));
+
         if preserve_queue {
             self.suppress_auto_drain.write().await.remove(agent_id);
         } else {
-            let aid_chk = agent_id.to_string();
-            let has_active_or_gate = self.has_pending_human_gates(agent_id).await
-                || self
-                    .try_store(move |s| s.get_agent(&aid_chk))
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|ag| {
-                        matches!(
-                            ag.status,
-                            AgentStatus::Initializing
-                                | AgentStatus::Running { .. }
-                                | AgentStatus::AwaitingPermission { .. }
-                                | AgentStatus::AutonomousWakeup { .. }
-                        )
-                    });
+            let has_active_or_gate = has_live_gates
+                || persisted_before.as_ref().is_some_and(|ag| {
+                    matches!(
+                        ag.status,
+                        AgentStatus::Initializing
+                            | AgentStatus::Running { .. }
+                            | AgentStatus::AwaitingPermission { .. }
+                            | AgentStatus::AutonomousWakeup { .. }
+                    )
+                });
             if has_active_or_gate {
                 self.suppress_auto_drain
                     .write()
@@ -4411,14 +4531,27 @@ impl AgentOrchestrator {
             .unwrap_or_else(|p| p.into_inner())
             .remove(agent_id);
         if let Some(tx) = self.live_agent_tx(agent_id).await {
-            let cmd = if preserve_queue {
-                DriverCommand::InterruptAndDrainQueue
-            } else {
-                DriverCommand::Interrupt
-            };
-            let _ = tx.send(cmd).await;
-            if had_pending_initial {
+            if ghost_awaiting_gate {
+                // Persisted status is `AwaitingPermission` with zero live pending/evaluating gates
+                // in daemon memory — the driver cannot satisfy a missing gate on `Interrupt`. Tear
+                // down the wedged runtime cleanly and settle to `Idle` so the user can continue.
+                let _ = self
+                    .stop_and_wait_driver_with_cleanup(
+                        agent_id,
+                        PendingGateCleanup::ResolveInTimeline,
+                    )
+                    .await;
                 self.settle_initializing_agent_idle(agent_id).await;
+            } else {
+                let cmd = if preserve_queue {
+                    DriverCommand::InterruptAndDrainQueue
+                } else {
+                    DriverCommand::Interrupt
+                };
+                let _ = tx.send(cmd).await;
+                if had_pending_initial {
+                    self.settle_initializing_agent_idle(agent_id).await;
+                }
             }
         } else {
             let aid = agent_id.to_string();
@@ -5271,12 +5404,51 @@ impl AgentOrchestrator {
             }
         } else {
             self.pending_permissions.write().await.remove(&key);
-            if !self.has_pending_human_gates(agent_id).await {
-                let aid = agent_id.to_string();
-                if let Ok(Some(updated)) = self
-                    .with_store(move |s| Self::clear_permission_attention_in_store(s, &aid))
-                    .await
-                {
+            let clear_attn = !self.has_pending_human_gates(agent_id).await;
+            let aid = agent_id.to_string();
+            if let Ok((ev_opt, updated_opt)) = self
+                .with_store(move |s| {
+                    let persisted = s.get_agent(&aid).ok().flatten();
+                    let epoch = persisted
+                        .as_ref()
+                        .map(|a| u32::try_from(a.timeline_epoch.max(1)).unwrap_or(u32::MAX))
+                        .unwrap_or(1);
+                    let ev = s
+                        .append_timeline_event(
+                            &aid,
+                            epoch,
+                            None,
+                            TimelinePayload::PermissionResolved {
+                                request_id,
+                                decision: "cancelled".into(),
+                            },
+                        )
+                        .ok();
+                    let mut mutated = false;
+                    if clear_attn {
+                        if persisted.as_ref().is_some_and(|a| {
+                            matches!(a.status, AgentStatus::AwaitingPermission { .. })
+                        }) {
+                            let _ = s.update_agent_status(&aid, &AgentStatus::Closed);
+                            mutated = true;
+                        }
+                        if Self::clear_permission_attention_in_store(s, &aid).is_some() {
+                            mutated = true;
+                        }
+                    }
+                    let updated = if mutated {
+                        s.get_agent(&aid).ok().flatten()
+                    } else {
+                        None
+                    };
+                    (ev, updated)
+                })
+                .await
+            {
+                if let Some(ev) = ev_opt {
+                    let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+                }
+                if let Some(updated) = updated_opt {
                     let _ = self
                         .broadcast_tx
                         .send(DaemonBroadcast::AgentUpdated(updated));
@@ -6343,14 +6515,31 @@ impl AgentOrchestrator {
 
     pub async fn delete_agent(self: &Arc<Self>, agent_id: &str) -> anyhow::Result<()> {
         let aid_get = agent_id.to_string();
-        let existing = self
-            .try_store(move |s| s.get_agent(&aid_get))
+        let (existing, local_children) = self
+            .try_store(move |s| {
+                let ag = s.get_agent(&aid_get)?;
+                let children = s.list_child_agents(&aid_get).unwrap_or_default();
+                Ok::<_, orbit_store::StoreError>((ag, children))
+            })
             .await
-            .ok()
-            .flatten();
+            .unwrap_or((None, Vec::new()));
         let prev_parent_id = existing.as_ref().and_then(|a| a.parent_agent_id.clone());
         let prev_ws_id = existing.map(|a| a.workspace_id);
         let _ = self.kill_agent(agent_id).await;
+        // Mirror `archive_agent`: cascade-archive same-workspace non-open-tab local managed
+        // subagents before deleting the parent so they never linger as orphaned awaiting workers.
+        for child in local_children {
+            let cross_ws = prev_ws_id
+                .as_deref()
+                .is_some_and(|pws| pws != child.workspace_id);
+            let has_open_tab = child
+                .labels
+                .iter()
+                .any(|(k, v)| k.starts_with("orbit.open_tab.") && v == "true");
+            if !cross_ws && !has_open_tab {
+                let _ = self.archive_agent(&child.agent_id).await;
+            }
+        }
         if let Some(timers) = self.conditional_timers().await {
             timers.cancel_all_for_agent(agent_id, "Agent deleted").await;
         }
@@ -8707,8 +8896,44 @@ impl AgentOrchestrator {
             }
             drop(live_guard);
             if mgr.current_generation(&ag_id).await == expected_gen {
+                mgr.cancel_pending_permissions_and_questions(&ag_id).await;
                 mgr.clear_pending_requests(&ag_id).await;
                 mgr.keep_awake.mark_agent_idle(&ag_id);
+                let aid_orphan = ag_id.clone();
+                if let Ok(Some(updated)) = mgr
+                    .with_store(move |s| {
+                        let ag = s.get_agent(&aid_orphan).ok().flatten()?;
+                        let transient = matches!(
+                            ag.status,
+                            AgentStatus::Running { .. }
+                                | AgentStatus::Initializing
+                                | AgentStatus::AwaitingPermission { .. }
+                                | AgentStatus::AutonomousWakeup { .. }
+                        );
+                        if !transient && ag.attention != AttentionState::Permission {
+                            return None;
+                        }
+                        if transient {
+                            let _ = s.update_agent_status(&aid_orphan, &AgentStatus::Closed);
+                        }
+                        let _ = Self::clear_permission_attention_in_store(s, &aid_orphan);
+                        s.get_agent(&aid_orphan).ok().flatten()
+                    })
+                    .await
+                {
+                    let parent_id = updated.parent_agent_id.clone();
+                    let ws_id = updated.workspace_id.clone();
+                    let _ = mgr
+                        .broadcast_tx
+                        .send(DaemonBroadcast::AgentUpdated(updated));
+                    if let Some(timers) = mgr.conditional_timers().await {
+                        if let Some(ref pid) = parent_id {
+                            let all_settled = mgr.are_all_subagents_settled_async(pid).await;
+                            timers.notify_subagent_settled(pid, all_settled).await;
+                        }
+                        timers.notify_workspace_peer_settled(&ws_id, &ag_id).await;
+                    }
+                }
             }
             done_notify_bg.notify_waiters();
         });
@@ -9121,6 +9346,8 @@ impl AgentOrchestrator {
                         message,
                         recoverable,
                     } => {
+                        self.cancel_pending_permissions_and_questions(agent_id)
+                            .await;
                         self.clear_pending_requests(agent_id).await;
                         self.suppress_auto_drain.write().await.remove(agent_id);
                         self.turn_usage_recorded.write().await.remove(agent_id);
@@ -9238,6 +9465,8 @@ impl AgentOrchestrator {
                         should_touch_activity = true;
                     }
                     AgentStatus::Closed => {
+                        self.cancel_pending_permissions_and_questions(agent_id)
+                            .await;
                         self.clear_pending_requests(agent_id).await;
                         if prev_was_permission {
                             next_attention = Some(AttentionState::None);
@@ -10269,6 +10498,8 @@ impl AgentOrchestrator {
                         "Agent driver process exited cleanly"
                     );
                 }
+                self.cancel_pending_permissions_and_questions(agent_id)
+                    .await;
                 self.clear_pending_requests(agent_id).await;
                 self.post_tool_hook_dispatched
                     .write()
@@ -17851,5 +18082,298 @@ diff --git a/config/prod.env b/config/prod.env\n\
         assert!(rendered.ends_with("</hermes-personal-memory>"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_and_self_healing_clear_stale_awaiting_permission_gates() {
+        let (home_dir, store, orch) = test_orchestrator("stale_awaiting_perm").await;
+        let ws_dir = home_dir.join("repo");
+        std::fs::create_dir_all(&ws_dir).expect("mkdir ws");
+        let now = Utc::now();
+
+        let make_ws = |id: &str| WorkspaceSummary {
+            workspace_id: id.into(),
+            title: "Repo".into(),
+            cwd: ws_dir.to_string_lossy().to_string(),
+            git_branch: None,
+            is_worktree: false,
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: WorkspaceSetupStatus::Idle,
+            mission_goal: None,
+            project_root: Some(ws_dir.to_string_lossy().to_string()),
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        };
+        let make_ag =
+            |id: &str, ws_id: &str, status: AgentStatus, attn: AttentionState| AgentSummary {
+                agent_id: id.into(),
+                workspace_id: ws_id.into(),
+                cwd: ws_dir.to_string_lossy().to_string(),
+                title: id.into(),
+                provider: ProviderKind::Antigravity,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode: SessionMode::Default,
+                status,
+                parent_agent_id: None,
+                parent_host_id: None,
+                latest_seq: 0,
+                timeline_epoch: 1,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+                background: false,
+                auto_archive: false,
+                profile_id: None,
+                labels: HashMap::new(),
+                attention: attn,
+                last_activity_at: Some(now),
+                queued_prompts: Vec::new(),
+                read_seq: 0,
+                is_pinned: false,
+                pinned_order: 0,
+                handle: None,
+                cluster_suggestion: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                acp_agent_id: None,
+            };
+
+        store.upsert_workspace(&make_ws("ws_1")).expect("ws_1");
+
+        // 1. Startup recovery settles persisted AwaitingPermission + open timeline permission &
+        //    question gates + AttentionState::Permission + warning notice cleanly to Closed.
+        store
+            .upsert_agent(
+                &make_ag(
+                    "ag_restart_perm",
+                    "ws_1",
+                    AgentStatus::AwaitingPermission {
+                        turn_id: "t_1".into(),
+                        request_id: "perm_restart_1".into(),
+                    },
+                    AttentionState::Permission,
+                ),
+                Some("sess_resume_1"),
+            )
+            .expect("ag_restart_perm");
+        store
+            .append_timeline_event(
+                "ag_restart_perm",
+                1,
+                Some("t_1"),
+                TimelinePayload::PermissionRequest {
+                    request_id: "perm_restart_1".into(),
+                    title: "ls -la".into(),
+                    detail: ToolCallDetail::Generic {
+                        tool_name: "shell".into(),
+                        arguments_json: "{}".into(),
+                    },
+                    allowed_decisions: vec!["allow".into(), "deny".into()],
+                    guardian_assessment: None,
+                    plan_approval: None,
+                },
+            )
+            .expect("append perm");
+        store
+            .append_timeline_event(
+                "ag_restart_perm",
+                1,
+                Some("t_1"),
+                TimelinePayload::QuestionRequest {
+                    request_id: "q_restart_1".into(),
+                    questions: vec![],
+                },
+            )
+            .expect("append question");
+
+        let _ = orch.reattach_or_recover_agents().await;
+
+        let recovered = store
+            .get_agent("ag_restart_perm")
+            .expect("get")
+            .expect("present");
+        assert_eq!(recovered.status, AgentStatus::Closed);
+        assert_eq!(recovered.attention, AttentionState::None);
+        assert_eq!(
+            store.get_persistence_ref("ag_restart_perm").expect("ref"),
+            Some("sess_resume_1".to_string()),
+            "persistence_ref must remain intact so next prompt resumes seamlessly"
+        );
+        let (open_p, open_q) = store
+            .list_unresolved_timeline_gates("ag_restart_perm")
+            .expect("unresolved");
+        assert!(open_p.is_empty(), "open permission must be settled");
+        assert!(open_q.is_empty(), "open question must be settled");
+        let events = store
+            .fetch_recent_timeline("ag_restart_perm", 20)
+            .expect("timeline");
+        assert!(events.iter().any(|e| matches!(
+            &e.payload,
+            TimelinePayload::Notice { level, message }
+                if level == "warning" && message.contains("Daemon restarted while awaiting approval")
+        )));
+
+        // 2. Interrupting a live agent stuck in ghost AwaitingPermission (empty daemon gate maps)
+        //    must tear down the wedged runtime, resolve timeline gates, and settle to Idle.
+        store
+            .upsert_agent(
+                &make_ag(
+                    "ag_ghost_int",
+                    "ws_1",
+                    AgentStatus::AwaitingPermission {
+                        turn_id: "t_g".into(),
+                        request_id: "perm_ghost_1".into(),
+                    },
+                    AttentionState::Permission,
+                ),
+                None,
+            )
+            .expect("ag_ghost_int");
+        store
+            .append_timeline_event(
+                "ag_ghost_int",
+                1,
+                Some("t_g"),
+                TimelinePayload::PermissionRequest {
+                    request_id: "perm_ghost_1".into(),
+                    title: "git push".into(),
+                    detail: ToolCallDetail::Generic {
+                        tool_name: "shell".into(),
+                        arguments_json: "{}".into(),
+                    },
+                    allowed_decisions: vec!["allow".into(), "deny".into()],
+                    guardian_assessment: None,
+                    plan_approval: None,
+                },
+            )
+            .expect("append ghost perm");
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let ghost_gen = orch.bump_generation("ag_ghost_int").await;
+        let dummy = tokio::spawn(async {});
+        orch.live_agents.write().await.insert(
+            "ag_ghost_int".into(),
+            LiveAgentEntry {
+                generation: ghost_gen,
+                cmd_tx,
+                done_notify: Arc::new(tokio::sync::Notify::new()),
+                ingest_abort: dummy.abort_handle(),
+                shim_seq_tracker: Arc::new(AtomicU64::new(0)),
+            },
+        );
+        orch.interrupt_agent("ag_ghost_int")
+            .await
+            .expect("interrupt ghost");
+        let after_int = store
+            .get_agent("ag_ghost_int")
+            .expect("get")
+            .expect("present");
+        assert_eq!(after_int.status, AgentStatus::Idle);
+        assert_eq!(after_int.attention, AttentionState::None);
+        assert!(
+            store
+                .list_unresolved_timeline_gates("ag_ghost_int")
+                .expect("gates")
+                .0
+                .is_empty(),
+            "interrupt on ghost approval must resolve persisted PermissionRequest"
+        );
+
+        // 3. Resolving permission on a non-live agent must settle open timeline gate & Closed status.
+        store
+            .upsert_agent(
+                &make_ag(
+                    "ag_dead_perm",
+                    "ws_1",
+                    AgentStatus::AwaitingPermission {
+                        turn_id: "t_d".into(),
+                        request_id: "perm_dead_1".into(),
+                    },
+                    AttentionState::Permission,
+                ),
+                None,
+            )
+            .expect("ag_dead_perm");
+        store
+            .append_timeline_event(
+                "ag_dead_perm",
+                1,
+                Some("t_d"),
+                TimelinePayload::PermissionRequest {
+                    request_id: "perm_dead_1".into(),
+                    title: "rm -rf".into(),
+                    detail: ToolCallDetail::Generic {
+                        tool_name: "shell".into(),
+                        arguments_json: "{}".into(),
+                    },
+                    allowed_decisions: vec!["allow".into(), "deny".into()],
+                    guardian_assessment: None,
+                    plan_approval: None,
+                },
+            )
+            .expect("append dead perm");
+        orch.resolve_permission("ag_dead_perm", "perm_dead_1".into(), "deny".into())
+            .await
+            .expect("resolve dead perm");
+        let after_dead = store
+            .get_agent("ag_dead_perm")
+            .expect("get")
+            .expect("present");
+        assert_eq!(after_dead.status, AgentStatus::Closed);
+        assert_eq!(after_dead.attention, AttentionState::None);
+        assert!(
+            store
+                .list_unresolved_timeline_gates("ag_dead_perm")
+                .expect("gates")
+                .0
+                .is_empty()
+        );
+
+        // 4. delete_agent must cascade-archive same-workspace non-open-tab local managed subagents.
+        store
+            .upsert_agent(
+                &make_ag(
+                    "ag_del_parent",
+                    "ws_1",
+                    AgentStatus::Idle,
+                    AttentionState::None,
+                ),
+                None,
+            )
+            .expect("parent");
+        let mut local_child = make_ag(
+            "ag_del_child",
+            "ws_1",
+            AgentStatus::AwaitingPermission {
+                turn_id: "t_c".into(),
+                request_id: "perm_child_1".into(),
+            },
+            AttentionState::Permission,
+        );
+        local_child.parent_agent_id = Some("ag_del_parent".into());
+        store.upsert_agent(&local_child, None).expect("child");
+
+        orch.delete_agent("ag_del_parent")
+            .await
+            .expect("delete parent");
+        assert!(store.get_agent("ag_del_parent").expect("get").is_none());
+        let child_after = store
+            .get_agent("ag_del_child")
+            .expect("get child")
+            .expect("child preserved as archived");
+        assert!(child_after.archived_at.is_some());
+        assert_eq!(child_after.status, AgentStatus::Closed);
+        assert_eq!(child_after.attention, AttentionState::None);
+
+        let _ = std::fs::remove_dir_all(&home_dir);
     }
 }

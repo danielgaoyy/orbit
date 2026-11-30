@@ -13,6 +13,8 @@
 //! 12. Antigravity event-driven brain watcher, late post-turn wakeup reply recovery past 3s idle settle, and post-wakeup ACP replay deduplication
 //! 13. Antigravity brain watcher deadlock freedom under concurrent FS/watch churn, Initializing reattach recovery, and confirmed workspace archive ACK
 //! 14. Cross-provider alignment: Claude bgwait_* Stage persistence + Codex synthetic plan gate Queue-Strip flush (zero deadlock) + Option A Steer during pending permission
+//! 15. Stale cursor reopen tail-jump & backward pagination (`SubscribeTimeline.tail_limit` + `FetchTimelineBefore`)
+//! 16. Daemon hot-upgrade restart clears wedged `AwaitingPermission` shim & stale timeline gate while keeping sibling `Idle` shim alive at original PID
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -723,6 +725,60 @@ while True:
     if kv.get("STDERR_MSG"):
         sys.stderr.write(kv["STDERR_MSG"].replace("_", " ") + "\n")
         sys.stderr.flush()
+
+    if kv.get("HOLD_PERM"):
+        perm_rpc_id = 9000 + STEP_SEQ
+        STEP_SEQ += 1
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": SESSION_ID,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": f"call_hold_perm_{perm_rpc_id}",
+                    "title": kv["HOLD_PERM"].replace("_", " "),
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "rawInput": {"CommandLine": kv["HOLD_PERM"].replace("_", " ")},
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "id": perm_rpc_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": SESSION_ID,
+                "toolCall": {
+                    "toolCallId": f"call_hold_perm_{perm_rpc_id}",
+                    "title": kv["HOLD_PERM"].replace("_", " "),
+                    "kind": "execute",
+                    "rawInput": {"CommandLine": kv["HOLD_PERM"].replace("_", " ")},
+                },
+                "options": [
+                    {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "reject_once", "name": "Deny", "kind": "reject_once"},
+                ],
+            },
+        })
+        # Block waiting for JSON-RPC response on stdin (exact real `agy acp` behavior while awaiting approval).
+        while True:
+            resp_line = sys.stdin.readline()
+            if not resp_line:
+                sys.exit(0)
+            try:
+                resp_msg = json.loads(resp_line.strip())
+            except Exception:
+                continue
+            if resp_msg.get("id") == perm_rpc_id:
+                break
+        emit({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"stopReason": "end_turn"},
+        })
+        continue
 
     if kv.get("WAKEUP_LATE_REPLY_MARKER"):
         marker_path = kv["WAKEUP_LATE_REPLY_MARKER"]
@@ -5529,4 +5585,248 @@ async fn pitfall_15_stale_cursor_subscribe_timeline_tail_jumps_and_pages_backwar
 
     drop_core(core2).await;
     drop(rt);
+}
+
+// ============================================================================
+// PITFALL 16: Daemon Restart Clears Wedged AwaitingPermission Shim (Preserving
+//             Sibling Live Shims)
+// ============================================================================
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pitfall_16_daemon_restart_clears_wedged_awaiting_permission_shim_and_preserves_siblings() {
+    install_mock_script(
+        &MOCK_ANTIGRAVITY_PATH,
+        ProviderKind::Antigravity,
+        "mock_agy_reg.py",
+        MOCK_ANTIGRAVITY_SCRIPT,
+    );
+    let agy_data_dir = base_tmp_dir()
+        .join(format!("orb_reg_mocks_{}", std::process::id()))
+        .join("agy_data");
+    std::fs::create_dir_all(&agy_data_dir).expect("mkdir agy_data");
+    orbit_providers::antigravity::set_agy_data_dir_override(Some(agy_data_dir.clone()));
+
+    let home = new_temp_dir("p16_h");
+    let work = new_temp_dir("p16_w");
+    init_git_repo(&work);
+    let work_str = work.to_string_lossy().to_string();
+
+    // Daemon #1: create two Antigravity agents with live detached `orbit shim`s:
+    //   1) `perm_agent_id`: paused inside its live shim waiting for human approval (`AwaitingPermission`)
+    //   2) `idle_agent_id`: healthy `Idle` sibling whose shim MUST stay alive & reattach across restart
+    let home_rt1 = home.to_path_buf();
+    let work_rt1 = work_str.clone();
+    let shims_dir = home.join("shims");
+    let (perm_agent_id, idle_pid_path, idle_shim_pid_before, perm_shim_pid) =
+        tokio::task::spawn_blocking(move || -> (String, PathBuf, u32, u32) {
+            let rt1_tokio = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("build rt1");
+            let out = rt1_tokio.block_on(async {
+                let shims_rt1 = home_rt1.join("shims");
+                let (addr, rt1) = spawn_embedded_daemon(home_rt1.clone(), None)
+                    .await
+                    .expect("spawn daemon 1");
+                let uri = rt1
+                    .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
+                    .expect("offer 1")
+                    .to_qr_uri()
+                    .expect("uri 1");
+                let (core1, host_id1) = open_and_connect_core(home_rt1.join("c16_1.db"), uri).await;
+
+                // 1) Sibling healthy Idle agent
+                core1.create_agent(
+                    &host_id1,
+                    &work_rt1,
+                    ProviderKind::Antigravity,
+                    SessionMode::FullAccess,
+                    "ECHO=P16_SIBLING_ALIVE",
+                    None,
+                );
+                assert!(
+                    wait_until(Duration::from_secs(15), || {
+                        let store = Arc::clone(&rt1.store);
+                        let sd = shims_rt1.clone();
+                        async move {
+                            let settled = store
+                                .list_agents_filtered(None, false, false, None)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .any(|a| {
+                                    a.provider == ProviderKind::Antigravity
+                                        && a.status == AgentStatus::Idle
+                                        && a.latest_seq >= 2
+                                });
+                            settled && list_shim_pid_files(&sd).len() == 1
+                        }
+                    })
+                    .await,
+                    "sibling agent must settle to Idle with live shim"
+                );
+                let idle_id = rt1
+                    .store
+                    .list_agents_filtered(None, false, false, None)
+                    .expect("list agents")
+                    .into_iter()
+                    .find(|a| a.status == AgentStatus::Idle)
+                    .expect("idle sibling")
+                    .agent_id;
+                let idle_pid_file = list_shim_pid_files(&shims_rt1)
+                    .into_iter()
+                    .next()
+                    .expect("idle sibling shim pid file");
+                let (idle_pid, _) =
+                    parse_shim_pid_record(&idle_pid_file).expect("parse idle sibling shim pid");
+
+                // 2) Agent paused in real `AwaitingPermission` inside a live detached shim
+                core1.create_agent(
+                    &host_id1,
+                    &work_rt1,
+                    ProviderKind::Antigravity,
+                    SessionMode::Default,
+                    "HOLD_PERM=ls_protected_dir",
+                    None,
+                );
+                assert!(
+                    wait_until(Duration::from_secs(15), || {
+                        let store = Arc::clone(&rt1.store);
+                        let orch = Arc::clone(&rt1.orchestrator);
+                        let idle_ref = idle_id.clone();
+                        let sd = shims_rt1.clone();
+                        async move {
+                            let awaiting_in_db = store
+                                .list_agents_filtered(None, false, false, None)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .any(|a| {
+                                    a.agent_id != idle_ref
+                                        && matches!(
+                                            a.status,
+                                            AgentStatus::AwaitingPermission { .. }
+                                        )
+                                });
+                            let has_live_perm =
+                                !orch.list_pending_permissions(None).await.is_empty();
+                            awaiting_in_db && has_live_perm && list_shim_pid_files(&sd).len() == 2
+                        }
+                    })
+                    .await,
+                    "permission agent must pause in AwaitingPermission with live pending gate"
+                );
+                let perm_id = rt1
+                    .store
+                    .list_agents_filtered(None, false, false, None)
+                    .expect("list agents")
+                    .into_iter()
+                    .find(|a| matches!(a.status, AgentStatus::AwaitingPermission { .. }))
+                    .expect("perm agent")
+                    .agent_id;
+                let perm_pid_file = list_shim_pid_files(&shims_rt1)
+                    .into_iter()
+                    .find(|p| *p != idle_pid_file)
+                    .expect("perm agent shim pid file");
+                let (perm_pid, _) =
+                    parse_shim_pid_record(&perm_pid_file).expect("parse perm agent shim pid");
+
+                // Tear down Daemon #1 WITHOUT killing detached shims (simulates hot-upgrade restart)
+                drop_core(core1).await;
+                drop(rt1);
+                (perm_id, idle_pid_file, idle_pid, perm_pid)
+            });
+            rt1_tokio.shutdown_timeout(Duration::from_millis(200));
+            out
+        })
+        .await
+        .expect("daemon 1 thread");
+    let _ = &shims_dir;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Daemon #2 starts on the same `$ORBIT_HOME`:
+    // - Must NOT reattach the wedged `AwaitingPermission` shim into a ghost-approval deadlock.
+    // - Must settle its status -> `Closed`, clear `AttentionState::Permission`, resolve the open
+    //   timeline `PermissionRequest` as `"cancelled"`, emit recovery warning notice, keep
+    //   `needs_you == 0`, AND allow a follow-up prompt to resume cleanly.
+    // - Must KEEP the sibling `Idle` shim alive with the exact same PID (zero hot-upgrade impact).
+    let (addr2, rt2) = spawn_embedded_daemon(home.to_path_buf(), None)
+        .await
+        .expect("spawn daemon 2");
+    let uri2 = rt2
+        .build_pairing_offer(vec![format!("ws://{addr2}/ws")], None)
+        .expect("offer 2")
+        .to_qr_uri()
+        .expect("uri 2");
+    let (core2, host_id2) = open_and_connect_core(home.join("c16_2.db"), uri2).await;
+    core2.open_agent_timeline(&host_id2, &perm_agent_id);
+
+    assert!(
+        wait_until(Duration::from_secs(12), || {
+            let store = Arc::clone(&rt2.store);
+            let c = Arc::clone(&core2);
+            let hid = host_id2.clone();
+            let pid = perm_agent_id.clone();
+            async move {
+                let db_ok = store.get_agent(&pid).ok().flatten().is_some_and(|a| {
+                    a.status == AgentStatus::Closed && a.attention == AttentionState::None
+                });
+                let open_gates_cleared = store
+                    .list_unresolved_timeline_gates(&pid)
+                    .ok()
+                    .is_some_and(|(p, q)| p.is_empty() && q.is_empty());
+                let stage = c.agent_stage(&hid, &pid);
+                let has_notice = collect_stage_items(&stage).iter().any(|it| {
+                    matches!(
+                        it,
+                        TimelineItemView::Notice { level, message, .. }
+                            if level == "warning"
+                                && message.contains("Daemon restarted while awaiting approval")
+                    )
+                });
+                let briefing = c.personal_agent_briefing(None);
+                db_ok
+                    && open_gates_cleared
+                    && has_notice
+                    && stage.pending_permissions.is_empty()
+                    && briefing.counts.needs_you == 0
+            }
+        })
+        .await,
+        "Daemon #2 must clear wedged AwaitingPermission shim, settle open timeline gate, and drop needs_you to 0"
+    );
+
+    // Verify wedged shim exited while healthy sibling Idle shim survived with the exact same PID
+    assert!(
+        wait_until(Duration::from_secs(5), || async move {
+            !is_non_zombie_pid_alive(perm_shim_pid)
+        })
+        .await,
+        "Wedged AwaitingPermission shim (pid={perm_shim_pid}) must be stopped on restart"
+    );
+    let (idle_pid_after, _) =
+        parse_shim_pid_record(&idle_pid_path).expect("sibling shim pid file still exists");
+    assert_eq!(
+        idle_pid_after, idle_shim_pid_before,
+        "Healthy sibling Idle shim MUST survive daemon hot-upgrade untouched"
+    );
+    assert!(
+        is_non_zombie_pid_alive(idle_shim_pid_before),
+        "Healthy sibling Idle shim process must remain alive across restart"
+    );
+
+    // Follow-up prompt on the recovered agent must seamlessly resume and reply!
+    core2.send_prompt(&host_id2, &perm_agent_id, "ECHO=P16_RESUMED_OK");
+    assert!(
+        wait_until(Duration::from_secs(12), || {
+            let c = Arc::clone(&core2);
+            let hid = host_id2.clone();
+            let pid = perm_agent_id.clone();
+            async move { stage_settled_with_text(&c, &hid, &pid, "REPLY=P16_RESUMED_OK") }
+        })
+        .await,
+        "recovered session must resume cleanly and complete follow-up prompt"
+    );
+
+    drop_core(core2).await;
+    drop(rt2);
 }

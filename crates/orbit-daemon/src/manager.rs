@@ -70970,37 +70970,56 @@ def wait_file(name, timeout=20.0):
         time.sleep(0.01)
     return True
 
-def close_stdin_watcher():
-    while True:
-        if os.path.exists(os.path.join(ctrl, "exit_now")):
-            os._exit(0)
-        if os.path.exists(os.path.join(ctrl, "close_stdin")):
-            try:
-                os.close(0)
-            except Exception:
-                pass
-            with open(os.path.join(ctrl, "stdin_closed"), "w") as f:
-                f.write("1")
-            while not os.path.exists(os.path.join(ctrl, "exit_now")):
-                time.sleep(0.05)
-            os._exit(0)
-        time.sleep(0.01)
-
-threading.Thread(target=close_stdin_watcher, daemon=True).start()
-
+buf = b""
 while True:
-    try:
-        raw = sys.stdin.readline()
-    except Exception:
+    if os.path.exists(os.path.join(ctrl, "exit_now")):
+        os._exit(0)
+    if os.path.exists(os.path.join(ctrl, "close_stdin")):
+        try:
+            sys.stdin.close()
+        except Exception:
+            pass
+        try:
+            os.close(0)
+        except OSError:
+            pass
+        with open(os.path.join(ctrl, "stdin_closed"), "w") as f:
+            f.write("1")
         while not os.path.exists(os.path.join(ctrl, "exit_now")):
             time.sleep(0.05)
-        break
-    if not raw:
-        if os.path.exists(os.path.join(ctrl, "close_stdin")):
+        os._exit(0)
+    if b"\n" not in buf:
+        try:
+            ready, _, _ = select.select([0], [], [], 0.02)
+        except Exception:
             while not os.path.exists(os.path.join(ctrl, "exit_now")):
                 time.sleep(0.05)
-        break
-    line = raw.strip()
+            break
+        if not ready:
+            continue
+        try:
+            chunk = os.read(0, 4096)
+        except Exception:
+            while not os.path.exists(os.path.join(ctrl, "exit_now")):
+                time.sleep(0.05)
+            break
+        if not chunk:
+            if buf:
+                raw_bytes = buf
+                buf = b""
+            else:
+                if os.path.exists(os.path.join(ctrl, "close_stdin")):
+                    while not os.path.exists(os.path.join(ctrl, "exit_now")):
+                        time.sleep(0.05)
+                break
+        else:
+            buf += chunk
+            if b"\n" not in buf:
+                continue
+            raw_bytes, buf = buf.split(b"\n", 1)
+    else:
+        raw_bytes, buf = buf.split(b"\n", 1)
+    line = raw_bytes.decode("utf-8", errors="replace").strip()
     if not line:
         continue
     try:
@@ -72301,7 +72320,7 @@ except Exception:
         let claude_peer_py = home_dir.join("claude_peer_r38.py");
         std::fs::write(
             &claude_peer_py,
-            r#"import json, os, sys, threading, time
+            r#"import json, os, select, sys, threading, time
 ctrl = sys.argv[1]
 emit_lock = threading.Lock()
 
@@ -72325,39 +72344,58 @@ def wait_file(name, timeout=20.0):
         time.sleep(0.01)
     return True
 
-def close_stdin_watcher():
-    while True:
-        if os.path.exists(os.path.join(ctrl, "exit_now")):
-            os._exit(0)
-        if os.path.exists(os.path.join(ctrl, "close_stdin")):
-            try:
-                os.close(0)
-            except Exception:
-                pass
-            with open(os.path.join(ctrl, "stdin_closed"), "w") as f:
-                f.write("1")
-            while not os.path.exists(os.path.join(ctrl, "exit_now")):
-                time.sleep(0.05)
-            os._exit(0)
-        time.sleep(0.01)
-
-threading.Thread(target=close_stdin_watcher, daemon=True).start()
-
 emit({"type": "system", "subtype": "init", "session_id": "r38_claude_sess_1", "model": "claude-opus-4-6"})
 
+buf = b""
 while True:
-    try:
-        raw = sys.stdin.readline()
-    except Exception:
+    if os.path.exists(os.path.join(ctrl, "exit_now")):
+        os._exit(0)
+    if os.path.exists(os.path.join(ctrl, "close_stdin")):
+        try:
+            sys.stdin.close()
+        except Exception:
+            pass
+        try:
+            os.close(0)
+        except OSError:
+            pass
+        with open(os.path.join(ctrl, "stdin_closed"), "w") as f:
+            f.write("1")
         while not os.path.exists(os.path.join(ctrl, "exit_now")):
             time.sleep(0.05)
-        break
-    if not raw:
-        if os.path.exists(os.path.join(ctrl, "close_stdin")):
+        os._exit(0)
+    if b"\n" not in buf:
+        try:
+            ready, _, _ = select.select([0], [], [], 0.02)
+        except Exception:
             while not os.path.exists(os.path.join(ctrl, "exit_now")):
                 time.sleep(0.05)
-        break
-    line = raw.strip()
+            break
+        if not ready:
+            continue
+        try:
+            chunk = os.read(0, 4096)
+        except Exception:
+            while not os.path.exists(os.path.join(ctrl, "exit_now")):
+                time.sleep(0.05)
+            break
+        if not chunk:
+            if buf:
+                raw_bytes = buf
+                buf = b""
+            else:
+                if os.path.exists(os.path.join(ctrl, "close_stdin")):
+                    while not os.path.exists(os.path.join(ctrl, "exit_now")):
+                        time.sleep(0.05)
+                break
+        else:
+            buf += chunk
+            if b"\n" not in buf:
+                continue
+            raw_bytes, buf = buf.split(b"\n", 1)
+    else:
+        raw_bytes, buf = buf.split(b"\n", 1)
+    line = raw_bytes.decode("utf-8", errors="replace").strip()
     if not line:
         continue
     try:
@@ -76443,20 +76481,6 @@ def emit(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
 
-def watch_close_stdin():
-    while True:
-        if os.path.exists(os.path.join(ctrl, "close_stdin_now")):
-            try:
-                os.close(0)
-            except Exception:
-                pass
-            with open(os.path.join(ctrl, "stdin_closed"), "w") as f:
-                f.write("closed\n")
-            return
-        time.sleep(0.02)
-
-threading.Thread(target=watch_close_stdin, daemon=True).start()
-
 def handle_delayed_control(rid, method, params):
     if method == "session/set_mode":
         while os.path.exists(os.path.join(ctrl, "hold_set_mode_reply")):
@@ -76484,8 +76508,19 @@ def handle_delayed_control(rid, method, params):
             save_state()
         emit({"jsonrpc": "2.0", "id": rid, "result": {}})
 
+buf = b""
 while True:
     if os.path.exists(os.path.join(ctrl, "close_stdin_now")):
+        try:
+            sys.stdin.close()
+        except Exception:
+            pass
+        try:
+            os.close(0)
+        except OSError:
+            pass
+        with open(os.path.join(ctrl, "stdin_closed"), "w") as f:
+            f.write("closed\n")
         while not os.path.exists(os.path.join(ctrl, "allow_exit_after_close")):
             time.sleep(0.05)
         os._exit(0)
@@ -76496,26 +76531,38 @@ while True:
                 f.write("paused\n")
         time.sleep(0.02)
         continue
-    try:
-        ready, _, _ = select.select([sys.stdin], [], [], 0.02)
-    except Exception:
-        while not os.path.exists(os.path.join(ctrl, "allow_exit_after_close")):
-            time.sleep(0.05)
-        os._exit(0)
-    if not ready:
-        continue
-    try:
-        raw = sys.stdin.readline()
-    except Exception:
-        while not os.path.exists(os.path.join(ctrl, "allow_exit_after_close")):
-            time.sleep(0.05)
-        os._exit(0)
-    if not raw:
-        if os.path.exists(os.path.join(ctrl, "close_stdin_now")):
+    if b"\n" not in buf:
+        try:
+            ready, _, _ = select.select([0], [], [], 0.02)
+        except Exception:
             while not os.path.exists(os.path.join(ctrl, "allow_exit_after_close")):
                 time.sleep(0.05)
-        break
-    raw = raw.strip()
+            os._exit(0)
+        if not ready:
+            continue
+        try:
+            chunk = os.read(0, 4096)
+        except Exception:
+            while not os.path.exists(os.path.join(ctrl, "allow_exit_after_close")):
+                time.sleep(0.05)
+            os._exit(0)
+        if not chunk:
+            if buf:
+                raw_bytes = buf
+                buf = b""
+            else:
+                if os.path.exists(os.path.join(ctrl, "close_stdin_now")):
+                    while not os.path.exists(os.path.join(ctrl, "allow_exit_after_close")):
+                        time.sleep(0.05)
+                break
+        else:
+            buf += chunk
+            if b"\n" not in buf:
+                continue
+            raw_bytes, buf = buf.split(b"\n", 1)
+    else:
+        raw_bytes, buf = buf.split(b"\n", 1)
+    raw = raw_bytes.decode("utf-8", errors="replace").strip()
     if not raw:
         continue
     try:

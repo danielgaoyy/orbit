@@ -126,7 +126,7 @@ export struct StageStepGroup {
                 .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
                 .onClick(() => {
                   this.onRevealEarlier();
-                  this.store.triggerHaptic(6);
+                  this.store.triggerHapticPreset('selection');
                 })
             }
 

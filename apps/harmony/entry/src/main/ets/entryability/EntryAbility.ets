@@ -1,7 +1,11 @@
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { accessibility } from '@kit.AccessibilityKit';
 import { display, FrameCallback, KeyboardAvoidMode, ThemeControl, window } from '@kit.ArkUI';
+import { deviceInfo } from '@kit.BasicServicesKit';
+import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { connection } from '@kit.NetworkKit';
+import { parseOrbitOpenDeepLink } from '../model/OrbitDeepLink';
 import { OrbitHarmonyStore } from '../model/OrbitHarmonyStore';
 import { OrbitHuksMasterKey, OrbitMasterKeyResult } from '../model/OrbitHuksMasterKey';
 import { orbitLogError, orbitLogInfo, orbitLogWarn } from '../model/OrbitLogger';
@@ -12,7 +16,7 @@ import {
   orbitBindThemeApplicationContext,
   orbitBindThemeWindow
 } from '../model/OrbitWindowTheme';
-import { ORBIT_DEFAULT_THEME } from '../theme/OrbitTokens';
+import { ORBIT_DEFAULT_THEME, OrbitTokens } from '../theme/OrbitTokens';
 
 class OrbitFirstFrameCallback extends FrameCallback {
   private readonly onFirstFrame: () => void;
@@ -47,6 +51,10 @@ interface OrbitPushExtraPayload {
   agent_id?: string;
   orbit_agent_id?: string;
   event_kind?: string;
+  request_id?: string;
+  orbit_request_id?: string;
+  seq?: string | number;
+  orbit_target_seq?: string | number;
 }
 
 function zeroInsets(): OrbitEdgeInsetsPx {
@@ -125,9 +133,12 @@ export default class EntryAbility extends UIAbility {
 
   private avoidAreaHandler: ((opts: window.AvoidAreaOptions) => void) | null = null;
   private windowSizeHandler: ((size: window.Size) => void) | null = null;
+  private titleButtonRectHandler: ((rect: window.TitleButtonRect) => void) | null = null;
   private foldStatusHandler: ((status: display.FoldStatus) => void) | null = null;
+  private animationReduceHandler: ((state: boolean) => void) | null = null;
   private coldLoadContentMarked: boolean = false;
   private coldFirstFrameMarked: boolean = false;
+  private suspendDelayId: number = -1;
 
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     OrbitPerfProbe.mark('cold.create_start');
@@ -165,6 +176,7 @@ export default class EntryAbility extends UIAbility {
     this.applyLaunchWant(want);
     this.registerNetworkObserver();
     this.registerFoldableObserver();
+    this.registerReducedMotionObserver();
     store.registerPushTokenSilently();
   }
 
@@ -176,6 +188,15 @@ export default class EntryAbility extends UIAbility {
     const store = OrbitHarmonyStore.getInstance();
     const params = want.parameters;
     let eventKind = readParamString(params, 'event_kind');
+    let requestId = readParamString(params, 'orbit_request_id');
+    if (requestId.length === 0) {
+      requestId = readParamString(params, 'request_id');
+    }
+    const rawSeqStr = readParamString(params, 'orbit_target_seq') || readParamString(params, 'seq');
+    let targetSeq = rawSeqStr.length > 0 ? Number.parseInt(rawSeqStr, 10) : 0;
+    if (!Number.isFinite(targetSeq) || targetSeq < 0) {
+      targetSeq = 0;
+    }
     let deepLink = want.uri !== undefined ? want.uri.trim() : '';
     let hostId = readParamString(params, 'orbit_host_id');
     if (hostId.length === 0) {
@@ -222,6 +243,26 @@ export default class EntryAbility extends UIAbility {
         if (agentId.length === 0 && typeof parsed.orbit_agent_id === 'string') {
           agentId = parsed.orbit_agent_id.trim();
         }
+        if (requestId.length === 0 && typeof parsed.request_id === 'string') {
+          requestId = parsed.request_id.trim();
+        }
+        if (requestId.length === 0 && typeof parsed.orbit_request_id === 'string') {
+          requestId = parsed.orbit_request_id.trim();
+        }
+        if (targetSeq === 0 && parsed.seq !== undefined) {
+          const parsedSeq = typeof parsed.seq === 'number' ? parsed.seq : Number.parseInt(String(parsed.seq), 10);
+          if (Number.isFinite(parsedSeq) && parsedSeq > 0) {
+            targetSeq = Math.floor(parsedSeq);
+          }
+        }
+        if (targetSeq === 0 && parsed.orbit_target_seq !== undefined) {
+          const parsedSeq = typeof parsed.orbit_target_seq === 'number'
+            ? parsed.orbit_target_seq
+            : Number.parseInt(String(parsed.orbit_target_seq), 10);
+          if (Number.isFinite(parsedSeq) && parsedSeq > 0) {
+            targetSeq = Math.floor(parsedSeq);
+          }
+        }
       } catch (err) {
         orbitLogWarn('OrbitEntry', 'Failed to parse push extraData JSON', err as Object);
       }
@@ -244,12 +285,25 @@ export default class EntryAbility extends UIAbility {
       return;
     }
 
+    if (deepLink.length > 0) {
+      const parsedOpen = parseOrbitOpenDeepLink(deepLink, eventKind, requestId, targetSeq);
+      if (parsedOpen !== null) {
+        store.openSessionFromDeepLink(
+          parsedOpen.hostId,
+          parsedOpen.agentId,
+          parsedOpen.eventKind,
+          parsedOpen.requestId,
+          parsedOpen.targetSeq
+        );
+        return;
+      }
+    }
     if (hostId.length > 0) {
-      store.openSessionFromDeepLink(hostId, agentId, eventKind);
+      store.openSessionFromDeepLink(hostId, agentId, eventKind, requestId, targetSeq);
       return;
     }
     if (deepLink.length > 0) {
-      store.handleDeepLinkUri(deepLink, eventKind);
+      store.handleDeepLinkUri(deepLink, eventKind, requestId, targetSeq);
     }
   }
 
@@ -261,12 +315,51 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
+  private cancelSuspendDelayIfActive(): void {
+    if (this.suspendDelayId < 0) {
+      return;
+    }
+    const reqId = this.suspendDelayId;
+    this.suspendDelayId = -1;
+    if (!canIUse('SystemCapability.ResourceSchedule.BackgroundTaskManager.TransientTask')) {
+      return;
+    }
+    try {
+      backgroundTaskManager.cancelSuspendDelay(reqId);
+    } catch (err) {
+      orbitLogWarn('OrbitEntry', 'cancelSuspendDelay warning', err as Object);
+    }
+  }
+
+  private requestBackgroundSuspendDelay(): void {
+    this.cancelSuspendDelayIfActive();
+    if (!canIUse('SystemCapability.ResourceSchedule.BackgroundTaskManager.TransientTask')) {
+      return;
+    }
+    try {
+      const delayInfo = backgroundTaskManager.requestSuspendDelay('orbit-sync', (): void => {
+        orbitLogInfo('OrbitEntry', 'Transient background suspend delay expiring; cancelling');
+        this.cancelSuspendDelayIfActive();
+      });
+      this.suspendDelayId = delayInfo.requestId;
+      orbitLogInfo(
+        'OrbitEntry',
+        `Requested transient suspend delay id=${delayInfo.requestId} actualMs=${delayInfo.actualDelayTime}`
+      );
+    } catch (err) {
+      this.suspendDelayId = -1;
+      orbitLogWarn('OrbitEntry', 'requestSuspendDelay unavailable', err as Object);
+    }
+  }
+
   onForeground(): void {
+    this.cancelSuspendDelayIfActive();
     OrbitHarmonyStore.getInstance().onAppForeground();
   }
 
   onBackground(): void {
     OrbitHarmonyStore.getInstance().onAppBackground();
+    this.requestBackgroundSuspendDelay();
   }
 
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
@@ -280,6 +373,8 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    this.unregisterWindowListeners();
+    this.cancelSuspendDelayIfActive();
     if (this.netConn !== null) {
       try {
         this.netConn.unregister((err) => {
@@ -299,6 +394,16 @@ export default class EntryAbility extends UIAbility {
         orbitLogWarn('OrbitEntry', 'foldStatusChange unregister failed', err as Object);
       }
       this.foldStatusHandler = null;
+    }
+    if (this.animationReduceHandler !== null) {
+      try {
+        if (canIUse('SystemCapability.BarrierFree.Accessibility.Core')) {
+          accessibility.offAnimationReduceStateChange(this.animationReduceHandler);
+        }
+      } catch (err) {
+        orbitLogWarn('OrbitEntry', 'animationReduceStateChange unregister failed', err as Object);
+      }
+      this.animationReduceHandler = null;
     }
     OrbitHarmonyStore.getInstance().dispose();
   }
@@ -342,27 +447,87 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
+  onWindowStageWillDestroy(_windowStage: window.WindowStage): void {
+    this.unregisterWindowListeners();
+  }
+
   onWindowStageDestroy(): void {
-    if (this.mainWin !== null) {
-      try {
-        if (this.avoidAreaHandler !== null) {
-          this.mainWin.off('avoidAreaChange', this.avoidAreaHandler);
-        }
-      } catch (err) {
-        orbitLogWarn('OrbitEntry', 'Failed to unregister avoidAreaChange', err as Object);
+    this.unregisterWindowListeners();
+  }
+
+  private unregisterWindowListeners(): void {
+    if (this.mainWin === null) {
+      return;
+    }
+    const win = this.mainWin;
+    try {
+      if (this.avoidAreaHandler !== null) {
+        win.off('avoidAreaChange', this.avoidAreaHandler);
       }
-      try {
-        if (this.windowSizeHandler !== null) {
-          this.mainWin.off('windowSizeChange', this.windowSizeHandler);
-        }
-      } catch (err) {
-        orbitLogWarn('OrbitEntry', 'Failed to unregister windowSizeChange', err as Object);
+    } catch (err) {
+      orbitLogWarn('OrbitEntry', 'Failed to unregister avoidAreaChange', err as Object);
+    }
+    try {
+      if (this.windowSizeHandler !== null) {
+        win.off('windowSizeChange', this.windowSizeHandler);
       }
-      this.avoidAreaHandler = null;
-      this.windowSizeHandler = null;
-      this.mainWin = null;
-      orbitBindThemeWindow(null);
-      OrbitHarmonyStore.getInstance().bindUIContext(null);
+    } catch (err) {
+      orbitLogWarn('OrbitEntry', 'Failed to unregister windowSizeChange', err as Object);
+    }
+    try {
+      if (this.titleButtonRectHandler !== null && canIUse('SystemCapability.Window.SessionManager')) {
+        win.off('windowTitleButtonRectChange', this.titleButtonRectHandler);
+      }
+    } catch (err) {
+      orbitLogWarn('OrbitEntry', 'Failed to unregister windowTitleButtonRectChange', err as Object);
+    }
+    this.avoidAreaHandler = null;
+    this.windowSizeHandler = null;
+    this.titleButtonRectHandler = null;
+    this.mainWin = null;
+    orbitBindThemeWindow(null);
+    OrbitHarmonyStore.getInstance().bindUIContext(null);
+  }
+
+  private publishTitleButtonRect(rect: window.TitleButtonRect): void {
+    const rightVp = Number.isFinite(rect.right) ? Math.max(0, rect.right) : 0;
+    const widthVp = Number.isFinite(rect.width) ? Math.max(0, rect.width) : 0;
+    const avoidVp = widthVp > 0 ? rightVp + widthVp + 8 : 0;
+    OrbitHarmonyStore.getInstance().updateTitleButtonAvoidWidth(avoidVp, true);
+  }
+
+  private setupFreeWindowDecorFor2in1(mainWin: window.Window): void {
+    if (deviceInfo.deviceType !== '2in1' || !canIUse('SystemCapability.Window.SessionManager')) {
+      OrbitHarmonyStore.getInstance().updateTitleButtonAvoidWidth(0, false);
+      return;
+    }
+    try {
+      mainWin.setWindowDecorVisible(false);
+    } catch (err) {
+      orbitLogWarn('OrbitEntry', 'setWindowDecorVisible(false) unavailable', err as Object);
+      OrbitHarmonyStore.getInstance().updateTitleButtonAvoidWidth(0, false);
+      return;
+    }
+    try {
+      mainWin.setWindowDecorHeight(OrbitTokens.TOP_BAR_HEIGHT);
+    } catch (err) {
+      orbitLogWarn('OrbitEntry', 'setWindowDecorHeight unavailable', err as Object);
+    }
+    try {
+      const initialRect = mainWin.getTitleButtonRect();
+      this.publishTitleButtonRect(initialRect);
+    } catch (err) {
+      orbitLogWarn('OrbitEntry', 'getTitleButtonRect failed', err as Object);
+      OrbitHarmonyStore.getInstance().updateTitleButtonAvoidWidth(0, true);
+    }
+    try {
+      this.titleButtonRectHandler = (nextRect: window.TitleButtonRect): void => {
+        this.publishTitleButtonRect(nextRect);
+      };
+      mainWin.on('windowTitleButtonRectChange', this.titleButtonRectHandler);
+    } catch (err) {
+      orbitLogWarn('OrbitEntry', 'windowTitleButtonRectChange observer unavailable', err as Object);
+      this.titleButtonRectHandler = null;
     }
   }
 
@@ -431,38 +596,67 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
-  private queryAndPublishAllAvoidAreas(mainWin: window.Window, uiCtx: UIContext): void {
-    let screenW = 0;
-    let screenH = 0;
+  private registerReducedMotionObserver(): void {
+    if (!canIUse('SystemCapability.BarrierFree.Accessibility.Core')) {
+      return;
+    }
+    try {
+      const enabled = accessibility.isAnimationReduceEnabledSync();
+      OrbitHarmonyStore.getInstance().setReducedMotion(enabled);
+      this.animationReduceHandler = (nextState: boolean): void => {
+        OrbitHarmonyStore.getInstance().setReducedMotion(nextState);
+      };
+      accessibility.onAnimationReduceStateChange(this.animationReduceHandler);
+    } catch (err) {
+      orbitLogWarn('OrbitEntry', 'Reduced-motion observer unavailable', err as Object);
+      this.animationReduceHandler = null;
+    }
+  }
+
+  private resolveWindowPixelBounds(mainWin: window.Window): [number, number] {
+    try {
+      const props = mainWin.getWindowProperties();
+      if (props.windowRect.width > 0 && props.windowRect.height > 0) {
+        return [props.windowRect.width, props.windowRect.height];
+      }
+    } catch (_winErr) {
+      // Fall back to default display bounds when window properties are unavailable
+    }
     try {
       const disp = display.getDefaultDisplaySync();
-      screenW = disp.width;
-      screenH = disp.height;
+      return [disp.width, disp.height];
     } catch (err) {
       orbitLogWarn('OrbitEntry', 'Failed to query display dimensions', err as Object);
+      return [0, 0];
     }
+  }
+
+  private queryAndPublishAllAvoidAreas(mainWin: window.Window, uiCtx: UIContext): void {
+    const bounds = this.resolveWindowPixelBounds(mainWin);
+    const windowW = bounds[0];
+    const windowH = bounds[1];
 
     try {
       this.systemInsets = extractAvoidInsetsPx(
         mainWin.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM),
-        screenW,
-        screenH
+        windowW,
+        windowH
       );
       this.navIndicatorInsets = extractAvoidInsetsPx(
         mainWin.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR),
-        screenW,
-        screenH
+        windowW,
+        windowH
       );
       this.cutoutInsets = extractAvoidInsetsPx(
         mainWin.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT),
-        screenW,
-        screenH
+        windowW,
+        windowH
       );
       try {
         this.floatNavInsets = extractAvoidInsetsPx(
           mainWin.getWindowAvoidArea(window.AvoidAreaType.TYPE_FLOAT_NAVIGATION),
-          screenW,
-          screenH
+          windowW,
+          windowH
         );
       } catch (_floatErr) {
         this.floatNavInsets = zeroInsets();
@@ -494,18 +688,23 @@ export default class EntryAbility extends UIAbility {
       const mainWin = windowStage.getMainWindowSync();
       this.mainWin = mainWin;
       orbitBindThemeWindow(mainWin);
-      try {
-        await mainWin.setWindowLayoutFullScreen(true);
-      } catch (err) {
-        orbitLogWarn('OrbitEntry', 'setWindowLayoutFullScreen not applied', err as Object);
+      if (deviceInfo.deviceType !== '2in1') {
+        try {
+          await mainWin.setWindowLayoutFullScreen(true);
+        } catch (err) {
+          orbitLogWarn('OrbitEntry', 'setWindowLayoutFullScreen not applied', err as Object);
+        }
       }
 
       orbitApplySystemBarTheme(OrbitHarmonyStore.getInstance().palette.isDark);
+      this.setupFreeWindowDecorFor2in1(mainWin);
 
-      try {
-        await mainWin.setFloatNavigationAvoidAreaEnabled(true);
-      } catch (err) {
-        orbitLogWarn('OrbitEntry', 'setFloatNavigationAvoidAreaEnabled unavailable', err as Object);
+      if (deviceInfo.deviceType !== '2in1') {
+        try {
+          await mainWin.setFloatNavigationAvoidAreaEnabled(true);
+        } catch (err) {
+          orbitLogWarn('OrbitEntry', 'setFloatNavigationAvoidAreaEnabled unavailable', err as Object);
+        }
       }
 
       const uiCtx = mainWin.getUIContext();
@@ -528,24 +727,18 @@ export default class EntryAbility extends UIAbility {
 
       this.avoidAreaHandler = (opts: window.AvoidAreaOptions): void => {
         try {
-          let screenW = 0;
-          let screenH = 0;
-          try {
-            const disp = display.getDefaultDisplaySync();
-            screenW = disp.width;
-            screenH = disp.height;
-          } catch (_dErr) {
-            // Keep 0 fallback
-          }
+          const bounds = this.resolveWindowPixelBounds(mainWin);
+          const windowW = bounds[0];
+          const windowH = bounds[1];
 
           if (opts.type === window.AvoidAreaType.TYPE_SYSTEM) {
-            this.systemInsets = extractAvoidInsetsPx(opts.area, screenW, screenH);
+            this.systemInsets = extractAvoidInsetsPx(opts.area, windowW, windowH);
           } else if (opts.type === window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR) {
-            this.navIndicatorInsets = extractAvoidInsetsPx(opts.area, screenW, screenH);
+            this.navIndicatorInsets = extractAvoidInsetsPx(opts.area, windowW, windowH);
           } else if (opts.type === window.AvoidAreaType.TYPE_CUTOUT) {
-            this.cutoutInsets = extractAvoidInsetsPx(opts.area, screenW, screenH);
+            this.cutoutInsets = extractAvoidInsetsPx(opts.area, windowW, windowH);
           } else if (opts.type === window.AvoidAreaType.TYPE_FLOAT_NAVIGATION) {
-            this.floatNavInsets = extractAvoidInsetsPx(opts.area, screenW, screenH);
+            this.floatNavInsets = extractAvoidInsetsPx(opts.area, windowW, windowH);
           } else if (opts.type === window.AvoidAreaType.TYPE_KEYBOARD) {
             this.keyboardVp = opts.area.bottomRect.height > 0
               ? uiCtx.px2vp(opts.area.bottomRect.height)

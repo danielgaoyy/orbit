@@ -3,12 +3,13 @@ import SwiftUI
 /// Native iOS `List`-backed `/` command panel aligned with Desktop `SlashCommandMenu`.
 struct ComposerSlashCommandPanel: View {
     let commands: [FfiSlashCommand]
+    var maxHeight: CGFloat = 176
     let onSelect: (FfiSlashCommand) -> Void
 
     @Environment(\.orbitPalette) private var palette
 
     private var listHeight: CGFloat {
-        min(CGFloat(commands.count) * 44 + 4, 240)
+        min(CGFloat(commands.count) * 44 + 4, maxHeight)
     }
 
     var body: some View {
@@ -47,11 +48,16 @@ struct ComposerSlashCommandPanel: View {
         .environment(\.defaultMinListRowHeight, 44)
         .scrollDisabled(commands.count <= 5)
         .frame(height: listHeight)
-        .orbitGlassSurface(
-            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
-            fallbackFill: palette.elevated,
-            fallbackBorder: palette.hairline,
-            fallbackShadowOpacity: palette.isDark ? 0.28 : 0.08
+        .background(palette.elevated)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(palette.hairline, lineWidth: 0.5)
+        )
+        .shadow(
+            color: Color.black.opacity(palette.isDark ? 0.28 : 0.08),
+            radius: 10,
+            y: 2
         )
     }
 }
@@ -59,12 +65,13 @@ struct ComposerSlashCommandPanel: View {
 /// Native iOS `List`-backed `@` mention panel aligned with Desktop `MentionMenu`.
 struct ComposerMentionPanel: View {
     let candidates: [FfiMentionCandidate]
+    var maxHeight: CGFloat = 176
     let onSelect: (FfiMentionCandidate) -> Void
 
     @Environment(\.orbitPalette) private var palette
 
     private var listHeight: CGFloat {
-        min(CGFloat(candidates.count) * 44 + 4, 240)
+        min(CGFloat(candidates.count) * 44 + 4, maxHeight)
     }
 
     var body: some View {
@@ -86,11 +93,16 @@ struct ComposerMentionPanel: View {
         .environment(\.defaultMinListRowHeight, 44)
         .scrollDisabled(candidates.count <= 5)
         .frame(height: listHeight)
-        .orbitGlassSurface(
-            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
-            fallbackFill: palette.elevated,
-            fallbackBorder: palette.hairline,
-            fallbackShadowOpacity: palette.isDark ? 0.28 : 0.08
+        .background(palette.elevated)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(palette.hairline, lineWidth: 0.5)
+        )
+        .shadow(
+            color: Color.black.opacity(palette.isDark ? 0.28 : 0.08),
+            radius: 10,
+            y: 2
         )
     }
 

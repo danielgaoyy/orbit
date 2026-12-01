@@ -17,7 +17,7 @@
     }
   ],
   "clean_text": "Ready",
-  "delivery_status": "settled",
+  "delivery_status": "queued",
   "delivery_turn_id": "turn",
   "dispatched_at_ms": 175,
   "display_event": "review",

@@ -46,7 +46,9 @@ const views = [
   'AgentStageDelta', 'StageTurn', 'FleetOverview', 'HostDetail',
   'FleetSidebar', 'PersonalAgentBriefing', 'TerminalScreen',
   'RewindPreview', 'ContextOccupancyBreakdown', 'UpdateAgentRequest',
-  'ControlOperationStatus',
+  'ControlOperationStatus', 'TerminalScreenDelta', 'HighlightedCode', 'GitReview',
+  'UsageInsightsSnapshot', 'ExternalMcpServerRecord', 'ManagedSkillRecord',
+  'ProjectMemoryItem', 'InstalledPlugin', 'SandboxPolicy',
 ];
 const variants = [
   'user_prompt', 'assistant_thinking', 'assistant_message', 'tool_call',

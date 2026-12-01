@@ -366,7 +366,7 @@ export struct OmniComposer {
           SymbolGlyph($r('sys.symbol.picture'))
             .fontSize(16)
             .fontColor([this.store.palette.iconPrimary])
-          Text('Photos')
+          Text($r('app.string.composer_attach_photos'))
             .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Normal))
             .layoutWeight(1)
         }
@@ -388,7 +388,7 @@ export struct OmniComposer {
           SymbolGlyph($r('sys.symbol.camera'))
             .fontSize(16)
             .fontColor([this.store.palette.iconPrimary])
-          Text('Camera')
+          Text($r('app.string.composer_attach_camera'))
             .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Normal))
             .layoutWeight(1)
         }
@@ -410,7 +410,7 @@ export struct OmniComposer {
           SymbolGlyph($r('sys.symbol.paperclip'))
             .fontSize(16)
             .fontColor([this.store.palette.iconPrimary])
-          Text('Files')
+          Text($r('app.string.composer_attach_files'))
             .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Normal))
             .layoutWeight(1)
         }
@@ -707,7 +707,7 @@ export struct OmniComposer {
           Text(`Queued (${this.store.activeQueuedPrompts.length})`)
             .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
           Blank()
-          Text('Tap to edit · Swipe to remove')
+          Text($r('app.string.composer_queue_hint'))
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
         }
         .width('100%')
@@ -735,7 +735,7 @@ export struct OmniComposer {
                       .padding(0)
                       .backgroundColor(Color.Transparent)
                       .enabled(this.canMoveQueuedUp(qItem.id))
-                      .accessibilityText('Move queued prompt up')
+                      .accessibilityText($r('app.string.a11y_move_queued_prompt_up'))
                       .onClick(() => {
                         this.store.moveQueuedPrompt(qItem.id, -1);
                       })
@@ -754,7 +754,7 @@ export struct OmniComposer {
                       .padding(0)
                       .backgroundColor(Color.Transparent)
                       .enabled(this.canMoveQueuedDown(qItem.id))
-                      .accessibilityText('Move queued prompt down')
+                      .accessibilityText($r('app.string.a11y_move_queued_prompt_down'))
                       .onClick(() => {
                         this.store.moveQueuedPrompt(qItem.id, 1);
                       })
@@ -781,11 +781,11 @@ export struct OmniComposer {
                     // Never allow Send/Steer while waiting on a pending permission or question (P0-2),
                     // or on an older v4 daemon that does not advertise `supports_safe_queue_flush` (P0-A).
                     if (this.store.isActiveAgentAwaitingPermission()) {
-                      Text('Waiting')
+                      Text($r('app.string.composer_queue_waiting'))
                         .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
                         .padding({ left: 6, right: 6 })
                     } else if (!this.store.canSafelyFlushActiveQueuedPrompt()) {
-                      Text('Queued')
+                      Text($r('app.string.stage_delivery_queued'))
                         .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
                         .padding({ left: 6, right: 6 })
                     } else if (this.store.isActiveAgentRunning()) {
@@ -827,7 +827,7 @@ export struct OmniComposer {
                     .padding(0)
                     .backgroundColor(Color.Transparent)
                     .enabled(!this.store.isActiveQueueItemBusy(qItem.id))
-                    .accessibilityText('Remove queued prompt')
+                    .accessibilityText($r('app.string.a11y_remove_queued_prompt'))
                     .onClick(() => {
                       if (!this.store.isActiveQueueItemBusy(qItem.id)) {
                         void this.store.removeQueuedPrompt(qItem.id);
@@ -902,6 +902,10 @@ export struct OmniComposer {
                     .objectFit(ImageFit.Cover)
                     .borderRadius(OrbitTokens.RADIUS_MD)
                     .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+                    .accessibilityText(`Preview ${att.filename}`)
+                    .onClick(() => {
+                      this.store.openImageViewerModal(att.localUri, att.filename);
+                    })
                   Button({ type: ButtonType.Circle, stateEffect: true }) {
                     SymbolGlyph($r('sys.symbol.xmark'))
                       .fontSize(10)
@@ -1109,14 +1113,12 @@ export struct OmniComposer {
         .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
         .alignItems(VerticalAlign.Center)
         .onClick(() => {
-          const duration = this.store.reducedMotion ? 0 : OrbitTokens.DUR_UI;
-          if (duration > 0) {
-            this.getUIContext().animateTo({ duration: duration, curve: Curve.FastOutSlowIn }, () => {
+          this.getUIContext().animateTo(
+            OrbitTheme.resolveMotion(OrbitTheme.MOTION_UI, this.store.shellStore.reducedMotion),
+            () => {
               this.planShelfExpanded = !this.planShelfExpanded;
-            });
-          } else {
-            this.planShelfExpanded = !this.planShelfExpanded;
-          }
+            }
+          );
         })
 
         if (this.planShelfExpanded) {
@@ -1263,6 +1265,12 @@ export struct OmniComposer {
               top: 10,
               bottom: 2
             })
+            .onFocus(() => {
+              this.store.shellStore.setTextInputFocused(true);
+            })
+            .onBlur(() => {
+              this.store.shellStore.setTextInputFocused(false);
+            })
             .onTextSelectionChange((selectionStart: number, selectionEnd: number) => {
               this.caretState = reconcileComposerCaretOnSelection(
                 this.caretState,
@@ -1320,7 +1328,7 @@ export struct OmniComposer {
           .height(OrbitTokens.HIT_COMPACT)
           .padding(0)
           .backgroundColor(Color.Transparent)
-          .accessibilityText('Attach photos, camera, files, or paste image')
+          .accessibilityText($r('app.string.a11y_attach_media_files'))
           .bindPopup(this.showAttachmentPopover, {
             builder: this.renderAttachmentPopover(),
             placement: Placement.TopLeft,
@@ -1339,7 +1347,7 @@ export struct OmniComposer {
           .onClick(() => {
             dismissHarmonyKeyboard(this.getUIContext());
             this.showAttachmentPopover = !this.showAttachmentPopover;
-            this.store.triggerHaptic(6);
+            this.store.triggerHapticPreset('selection');
           })
 
           // Model + Effort Trigger with Fixed-Width Ghost Anchor
@@ -1388,15 +1396,14 @@ export struct OmniComposer {
               }
               .alignItems(VerticalAlign.Center)
             }
-            .height(OrbitTokens.HIT_COMPACT)
-            .constraintSize({ maxWidth: '100%' })
-            .padding({ left: 2, right: 6 })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
+            .padding({ left: 2, right: 8 })
             .borderRadius(OrbitTokens.RADIUS_MD)
             .backgroundColor(Color.Transparent)
             .accessibilityText(`Model: ${this.store.currentModelPillLabel()}`)
             .onClick(() => {
               dismissHarmonyKeyboard(this.getUIContext());
-              this.store.triggerHaptic(6);
+              this.store.triggerHaptic('selection');
               this.store.showModelPickerSheet = !this.store.showModelPickerSheet;
               if (
                 this.store.showModelPickerSheet &&
@@ -1406,7 +1413,7 @@ export struct OmniComposer {
               }
             })
           }
-          .height(OrbitTokens.HIT_COMPACT)
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
           .layoutWeight(1)
 
           // Context Occupancy Pill (thresholds strictly 70 / 90 + /compact on critical)
@@ -1431,7 +1438,11 @@ export struct OmniComposer {
               ? this.store.palette.accentPrimarySoft
               : Color.Transparent
           )
-          .accessibilityText(this.store.composerFastMode ? 'Fast Mode on' : 'Fast Mode off')
+          .accessibilityText(
+            this.store.composerFastMode
+              ? $r('app.string.a11y_fast_mode_on')
+              : $r('app.string.a11y_fast_mode_off')
+          )
           .onClick(() => {
             this.store.toggleFastMode();
           })
@@ -1450,7 +1461,12 @@ export struct OmniComposer {
           .height(OrbitTokens.HIT_COMPACT)
           .padding(0)
           .backgroundColor(Color.Transparent)
-          .accessibilityText(`Access Permissions: ${formatModeLabel(normalizeModeSlug(this.store.composerMode))}`)
+          .accessibilityText(
+            $r(
+              'app.string.a11y_access_permissions',
+              formatModeLabel(normalizeModeSlug(this.store.composerMode))
+            )
+          )
           .bindMenu(this.renderPermissionModeMenu())
 
           // Right Action Control (Voice / Stop / Queue-Steer-Interrupt long-press / Send)
@@ -1480,12 +1496,13 @@ export struct OmniComposer {
                         .fontColor([this.store.palette.statusDanger])
                       Text($r('app.string.action_stop'))
                         .attributeModifier(orbitTextMeta(this.store.palette.statusDanger, FontWeight.Medium))
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                     }
                   }
-                  .height(OrbitTokens.HIT_COMPACT)
+                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                   .padding({ left: 8, right: 8 })
                   .backgroundColor(Color.Transparent)
-                  .accessibilityText('Stop agent')
+                  .accessibilityText($r('app.string.a11y_stop_agent'))
                   .onClick(() => {
                     this.store.interruptCurrentAgent();
                   })
@@ -1517,7 +1534,7 @@ export struct OmniComposer {
                 })
                 .gesture(
                   LongPressGesture({ repeat: false, duration: 350 }).onAction(() => {
-                    this.store.triggerHaptic(12);
+                    this.store.triggerHapticPreset('action');
                     this.showSendBehaviorMenu = true;
                   })
                 )
@@ -1534,7 +1551,7 @@ export struct OmniComposer {
               .height(OrbitTokens.HIT_COMPACT)
               .padding(0)
               .backgroundColor(this.store.palette.subtleSurface)
-              .accessibilityText('Stop agent')
+              .accessibilityText($r('app.string.a11y_stop_agent'))
               .onClick(() => {
                 this.store.interruptCurrentAgent();
               })

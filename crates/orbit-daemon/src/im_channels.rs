@@ -1552,6 +1552,7 @@ impl ImChannelBridge {
                 parent_agent_id: None,
                 parent_host_id: None,
                 initial_prompt_source: None,
+                initial_prompt_from_human: true,
                 profile_id: None,
                 background: false,
                 auto_archive: false,
@@ -1562,6 +1563,7 @@ impl ImChannelBridge {
                 handle: None,
                 auto_cluster: None,
                 acp_agent_id: None,
+                mesh_scope: None,
             })
             .await?;
 
@@ -4357,6 +4359,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,

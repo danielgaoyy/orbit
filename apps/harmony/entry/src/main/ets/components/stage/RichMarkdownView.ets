@@ -584,13 +584,12 @@ export struct CodeHighlightBox {
         .accessibilityText(this.showLineNumbers ? 'Hide line numbers' : 'Show line numbers')
         .onClick(() => {
           this.showLineNumbers = !this.showLineNumbers;
-          this.store.triggerHaptic(6);
+          this.store.triggerHapticPreset('selection');
         })
 
         OrbitCopyIconButton({
           content: this.rawCode,
-          toastLabel: 'Copied code block',
-          accessibilityLabel: 'Copy code',
+          accessibilityLabel: $r('app.string.action_copy'),
           buttonSize: OrbitTokens.HIT_COMPACT
         })
       }
@@ -788,7 +787,7 @@ export struct RichMarkdownView {
       .backgroundColor(this.store.palette.code)
       .borderRadius(OrbitTokens.RADIUS_MD)
       .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-      .accessibilityText('Open formula in Lightbox')
+      .accessibilityText($r('app.string.a11y_open_formula_lightbox'))
       .onClick(() => {
         this.store.openMathLightbox(
           blk.mathTex.length > 0 ? blk.mathTex : blk.plainText,

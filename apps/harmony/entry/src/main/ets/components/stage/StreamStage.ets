@@ -29,7 +29,28 @@ import {
   resolveHostStatusColor,
   resolveSelectedHost
 } from '../common/OrbitCommonControls';
+import {
+  OrbitAgentListItem,
+  mapAgentCardToListStatus,
+  mapCrewSubagentStatus,
+  resolveAgentEffortDisplay,
+  resolveAgentFallbackLabel,
+  resolveCompactAgentModelLabel,
+  resolveCrewSubagentDepth,
+  resolveCrewSubagentHostId
+} from '../common/OrbitAgentListItem';
+import {
+  OrbitAvatarSeedKeyed,
+  OrbitSubagentAvatarAsset,
+  assignSubagentCharacters
+} from '../common/OrbitSubagentAvatar';
 import { StageTurnView } from './StageTurnView';
+import { OrbitPullRefreshController } from '../settings/OrbitSettingsNavModel';
+
+interface StageCrewAvatarSeed extends OrbitAvatarSeedKeyed {
+  readonly key: string;
+  readonly seed: string;
+}
 
 class OlderAnchorFrameCallback extends FrameCallback {
   private readonly runner: () => void;
@@ -56,6 +77,7 @@ export struct StreamStage {
   @Local private fleetStore: OrbitFleetStore = OrbitHarmonyStore.getInstance().fleetStore;
   @Local private stageStore: OrbitStageStore = OrbitHarmonyStore.getInstance().stageStore;
   private listScroller: Scroller = new Scroller();
+  private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
   private isAutoAnchoringResize: boolean = false;
   private pendingOlderHostId: string = '';
   private pendingOlderAgentId: string = '';
@@ -67,6 +89,8 @@ export struct StreamStage {
   private resizeTimerId: number = -1;
 
   aboutToDisappear(): void {
+    this.pullRefreshCtrl.unmount();
+    this.isRefreshing = false;
     if (this.refreshTimerId !== -1) {
       clearTimeout(this.refreshTimerId);
       this.refreshTimerId = -1;
@@ -102,7 +126,11 @@ export struct StreamStage {
     if (this.store.activeCwd.trim().length > 0 && this.store.activeCwd !== '~') {
       return basenameOfPath(this.store.activeCwd);
     }
-    return '~';
+    const host = this.activeHostCard;
+    if (host !== null && host.display_name.trim().length > 0) {
+      return host.display_name.trim();
+    }
+    return 'Orbit';
   }
 
   private lastListItemIndex(): number {
@@ -122,15 +150,14 @@ export struct StreamStage {
   }
 
   private handlePullRefresh(): void {
-    this.isRefreshing = true;
-    this.store.pullRefreshStage();
-    if (this.refreshTimerId !== -1) {
-      clearTimeout(this.refreshTimerId);
-    }
-    this.refreshTimerId = setTimeout(() => {
-      this.isRefreshing = false;
-      this.refreshTimerId = -1;
-    }, 450);
+    const scope = `${this.store.selectedHostId}::${this.store.selectedAgentId}`;
+    void this.pullRefreshCtrl.run(
+      scope,
+      (): Promise<void> => this.store.pullRefreshStageAsync(),
+      (refreshing: boolean): void => {
+        this.isRefreshing = refreshing;
+      }
+    );
   }
 
   @Computed
@@ -293,12 +320,26 @@ export struct StreamStage {
     }
   }
 
-  @Monitor('fleetStore.selectedHostId', 'store.selectedAgentId')
-  onSelectedTargetChanged(_mon: IMonitor): void {
+  @Monitor('store.selectedAgentId', 'fleetStore.selectedHostId')
+  onSelectedAgentChanged(_mon: IMonitor): void {
     this.clearPendingOlderAnchor();
+    const scope = `${this.fleetStore.selectedHostId}::${this.store.selectedAgentId}`;
+    if (this.pullRefreshCtrl.onScopeChanged(scope)) {
+      this.isRefreshing = false;
+    }
     this.firstVisibleIndex = 0;
     this.lastVisibleIndex = Math.max(0, this.store.stageTurns.length - 1);
     this.atBottomEdge = true;
+  }
+
+  @Monitor('store.decisionFocusRevision')
+  onDecisionFocusRequested(_mon: IMonitor): void {
+    this.atBottomEdge = true;
+    const totalItems = this.store.stageTurns.length;
+    if (totalItems > 0) {
+      this.lastVisibleIndex = totalItems - 1;
+      this.listScroller.scrollEdge(Edge.Bottom);
+    }
   }
 
   private isHostOnline(host: HostCardDto): boolean {
@@ -418,7 +459,7 @@ export struct StreamStage {
         .attributeModifier(
           orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.listCard)
         )
-        .height(30)
+        .constraintSize({ minHeight: 30 })
         .padding({ left: 10, right: 10 })
         .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.borderDefault })
         .onClick(() => {
@@ -438,6 +479,71 @@ export struct StreamStage {
     .alignItems(VerticalAlign.Center)
   }
 
+  private findCrewLiveAgent(hostId: string, agentId: string | null | undefined): AgentCardDto | null {
+    if (agentId === null || agentId === undefined || agentId.length === 0) {
+      return null;
+    }
+    const cleanHost = hostId.trim().length > 0 ? hostId.trim() : this.store.selectedHostId;
+    const detail = cleanHost.length > 0
+      ? this.store.fleetStore.getCachedHostDetail(cleanHost)
+      : this.store.currentHostDetail;
+    if (detail === null) {
+      return null;
+    }
+    for (let i = 0; i < detail.agents.length; i += 1) {
+      if (detail.agents[i].agent_id === agentId) {
+        return detail.agents[i];
+      }
+    }
+    return null;
+  }
+
+  private resolveCrewSubagentAgentSource(sub: SessionSubagentEntryDto): AgentCardDto | null {
+    const targetHostId = resolveCrewSubagentHostId(sub, this.store.selectedHostId);
+    const liveChild = this.findCrewLiveAgent(targetHostId, sub.child_agent_id);
+    if (liveChild !== null) {
+      return liveChild;
+    }
+    // Managed child lives on another/uncached host: NEVER masquerade with the parent's model.
+    if (sub.child_agent_id !== null && sub.child_agent_id.trim().length > 0) {
+      return null;
+    }
+    // Provider-native subagent runs inside the parent's session/provider.
+    return this.store.currentAgent;
+  }
+
+  private computeSubagentDepth(sub: SessionSubagentEntryDto): number {
+    return resolveCrewSubagentDepth(
+      sub,
+      this.store.selectedAgentId,
+      this.store.selectedHostId,
+      (hid: string, aid: string): AgentCardDto | null => this.findCrewLiveAgent(hid, aid)
+    );
+  }
+
+  @Computed
+  get crewAvatarMap(): Map<string, OrbitSubagentAvatarAsset> {
+    const seeds: StageCrewAvatarSeed[] = [];
+    const seen = new Set<string>();
+    const subs = this.store.stageSubagents;
+    for (let i = 0; i < subs.length; i += 1) {
+      const k = `sub:${subs[i].id}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        seeds.push({ key: k, seed: subs[i].child_agent_id ?? subs[i].id });
+      }
+    }
+    const peers = this.workspacePeers;
+    for (let i = 0; i < peers.length; i += 1) {
+      const k = `peer:${peers[i].agent_id}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        seeds.push({ key: k, seed: peers[i].agent_id });
+      }
+    }
+    return assignSubagentCharacters(seeds, (item: StageCrewAvatarSeed): string => item.seed);
+  }
+
   @Builder
   private renderLineageAndUsageStrip() {
     Scroll() {
@@ -453,7 +559,7 @@ export struct StreamStage {
             }
             .alignItems(VerticalAlign.Center)
           }
-          .height(28)
+          .constraintSize({ minHeight: 28 })
           .padding({ left: 8, right: 10 })
           .backgroundColor(this.store.palette.accentPrimarySoft)
           .onClick(() => {
@@ -467,61 +573,77 @@ export struct StreamStage {
         ForEach(
           this.store.stageSubagents,
           (sub: SessionSubagentEntryDto) => {
-            Button({ type: ButtonType.Capsule, stateEffect: true }) {
-              Row({ space: 5 }) {
-                Row()
-                  .width(6)
-                  .height(6)
-                  .borderRadius(3)
-                  .backgroundColor(this.subagentStatusColor(sub.status))
-                Text(sub.role.trim().length > 0 ? sub.role.trim() : 'Subagent')
-                  .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Medium))
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .constraintSize({ maxWidth: 140 })
-              }
-              .alignItems(VerticalAlign.Center)
+            Column() {
+              OrbitAgentListItem({
+                variant: 'card',
+                title: sub.role.trim().length > 0 ? sub.role.trim() : sub.id,
+                status: mapCrewSubagentStatus(
+                  sub,
+                  this.findCrewLiveAgent(
+                    resolveCrewSubagentHostId(sub, this.store.selectedHostId),
+                    sub.child_agent_id
+                  )
+                ),
+                characterId: this.crewAvatarMap.get(`sub:${sub.id}`)?.id ?? '',
+                avatarSeedKey: sub.child_agent_id ?? sub.id,
+                avatarSizeVp: 20,
+                provider: this.resolveCrewSubagentAgentSource(sub)?.provider ?? '',
+                modelLabel: resolveCompactAgentModelLabel(
+                  this.resolveCrewSubagentAgentSource(sub),
+                  this.store.providerCatalogsForHost(
+                    resolveCrewSubagentHostId(sub, this.store.selectedHostId)
+                  )
+                ),
+                effortLabel: resolveAgentEffortDisplay(
+                  this.resolveCrewSubagentAgentSource(sub)
+                ),
+                agentLabel: resolveAgentFallbackLabel(
+                  this.resolveCrewSubagentAgentSource(sub)
+                ),
+                secondaryMeta: (sub.host_name !== undefined && sub.host_name !== null && sub.host_name.trim().length > 0 &&
+                  resolveCrewSubagentHostId(sub, this.store.selectedHostId) !== this.store.selectedHostId)
+                  ? sub.host_name.trim()
+                  : '',
+                depth: this.computeSubagentDepth(sub),
+                onItemClick: () => {
+                  this.store.inspectSubagent(sub);
+                }
+              })
             }
-            .height(28)
-            .padding({ left: 9, right: 10 })
-            .backgroundColor(this.store.palette.subtleSurface)
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .onClick(() => {
-              this.store.inspectSubagent(sub);
-            })
+            .constraintSize({ minWidth: 168, maxWidth: 236 })
           },
-          (sub: SessionSubagentEntryDto) => `sub_${sub.id}_${sub.status}`
+          (sub: SessionSubagentEntryDto) => `sub_${sub.id}_${sub.status}_${sub.depth ?? 0}_${sub.host_id ?? ''}`
         )
 
         ForEach(
           this.workspacePeers,
           (peer: AgentCardDto) => {
-            Button({ type: ButtonType.Capsule, stateEffect: true }) {
-              Row({ space: 5 }) {
-                SymbolGlyph($r('sys.symbol.person_2'))
-                  .fontSize(11)
-                  .fontColor([this.store.palette.fgMuted])
-                Text(
-                  peer.handle !== undefined && peer.handle !== null && peer.handle.length > 0
-                    ? `@${peer.handle}`
-                    : (peer.title.trim().length > 0 ? peer.title.trim() : peer.provider_label)
-                )
-                  .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .constraintSize({ maxWidth: 120 })
-              }
-              .alignItems(VerticalAlign.Center)
+            Column() {
+              OrbitAgentListItem({
+                variant: 'card',
+                title: peer.handle !== undefined && peer.handle !== null && peer.handle.length > 0
+                  ? `@${peer.handle}`
+                  : (peer.title.trim().length > 0 ? peer.title.trim() : peer.provider_label),
+                status: mapAgentCardToListStatus(peer),
+                characterId: this.crewAvatarMap.get(`peer:${peer.agent_id}`)?.id ?? '',
+                avatarSeedKey: peer.agent_id,
+                avatarSizeVp: 20,
+                provider: peer.provider,
+                modelLabel: resolveCompactAgentModelLabel(
+                  peer,
+                  this.store.providerCatalogsForHost(this.store.selectedHostId)
+                ),
+                effortLabel: resolveAgentEffortDisplay(peer),
+                agentLabel: resolveAgentFallbackLabel(peer),
+                depth: 0,
+                onItemClick: () => {
+                  this.store.selectAgent(peer.agent_id);
+                }
+              })
             }
-            .height(28)
-            .padding({ left: 9, right: 10 })
-            .backgroundColor(this.store.palette.subtleSurface)
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .onClick(() => {
-              this.store.selectAgent(peer.agent_id);
-            })
+            .constraintSize({ minWidth: 168, maxWidth: 236 })
           },
-          (peer: AgentCardDto) => `peer_${peer.agent_id}`
+          (peer: AgentCardDto) => `peer_${peer.agent_id}_${peer.status.state}`
         )
 
         if (this.formatUsagePill().length > 0) {
@@ -549,11 +671,9 @@ export struct StreamStage {
       Blank()
 
       Column({ space: OrbitTokens.SPACE_SM }) {
-        Text('Pair Your First Host')
+        Text($r('app.string.stage_pair_first_host_title'))
           .attributeModifier(orbitTextTitle(this.store.palette.fgPrimary, FontWeight.Bold))
-        Text(
-          'Connect to orbit daemon on your workstation, Linux devbox, or Mac mini over LAN, SSH, or E2EE Noise Relay.'
-        )
+        Text($r('app.string.stage_pair_first_host_body'))
           .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
           .textAlign(TextAlign.Center)
       }
@@ -561,19 +681,20 @@ export struct StreamStage {
       .width('100%')
 
       Column({ space: OrbitTokens.SPACE_MD }) {
-        Button('Scan QR Code')
+        Button($r('app.string.settings_scan_qr_code'))
           .attributeModifier(
             orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
           )
           .width('100%')
-          .height(OrbitTokens.HIT_MIN)
+          .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
           .borderRadius(OrbitTokens.RADIUS_MD)
+          .accessibilityText($r('app.string.settings_scan_qr_code'))
           .onClick(() => {
             this.store.scanQrAndPair(this.getUIContext().getHostContext());
           })
 
         Row({ space: OrbitTokens.SPACE_SM }) {
-          TextInput({ placeholder: 'orbit://pair/...', text: this.manualPairUri })
+          TextInput({ placeholder: $r('app.string.stage_pair_uri_placeholder'), text: this.manualPairUri })
             .attributeModifier(
               orbitInputMono(
                 this.store.palette.fgPrimary,
@@ -581,22 +702,24 @@ export struct StreamStage {
                 this.store.palette.code
               )
             )
-            .height(OrbitTokens.HIT_MIN)
+            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
             .borderRadius(OrbitTokens.RADIUS_MD)
             .border({
               width: OrbitTokens.HAIRLINE,
               color: this.store.palette.hairline
             })
             .layoutWeight(1)
+            .accessibilityText($r('app.string.settings_pairing_uri_input_a11y'))
             .onChange((val: string) => {
               this.manualPairUri = val;
             })
 
-          Button('Pair Host')
+          Button($r('app.string.settings_pair_host_submit'))
             .attributeModifier(
               orbitButtonSubhead(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
             )
-            .height(OrbitTokens.HIT_MIN)
+            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+            .accessibilityText($r('app.string.settings_pair_host_submit'))
             .borderRadius(OrbitTokens.RADIUS_MD)
             .onClick(() => {
               dismissHarmonyKeyboard(this.getUIContext());
@@ -696,7 +819,7 @@ export struct StreamStage {
               .labelFontColor(this.store.palette.fgMuted)
               .onClick(() => {
                 this.store.selectHost(host.host_id);
-                this.store.triggerHaptic(8);
+                this.store.triggerHapticPreset('selection');
               })
           },
           (host: HostCardDto) => `stage_host_${host.host_id}`
@@ -745,7 +868,7 @@ export struct StreamStage {
     Column({ space: 0 }) {
       Blank()
 
-      Text('What would you like to build?')
+      Text($r('app.string.stage_welcome_prompt'))
         .attributeModifier(orbitTextTitle(this.store.palette.fgPrimary, FontWeight.Bold))
         .textAlign(TextAlign.Center)
         .maxLines(2)
@@ -773,7 +896,7 @@ export struct StreamStage {
           }
           .alignItems(VerticalAlign.Center)
         }
-        .height(OrbitTokens.HIT_COMPACT)
+        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
         .padding({ left: 14, right: 12 })
         .margin({ left: 4, right: 4, top: 4, bottom: 4 })
         .backgroundColor(this.store.palette.subtleSurface)
@@ -799,7 +922,7 @@ export struct StreamStage {
             }
             .alignItems(VerticalAlign.Center)
           }
-          .height(OrbitTokens.HIT_COMPACT)
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
           .padding({ left: 14, right: 12 })
           .margin({ left: 4, right: 4, top: 4, bottom: 4 })
           .backgroundColor(this.store.palette.subtleSurface)
@@ -826,11 +949,15 @@ export struct StreamStage {
             }
             .alignItems(VerticalAlign.Center)
           }
-          .height(OrbitTokens.HIT_COMPACT)
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
           .padding({ left: 14, right: 12 })
           .margin({ left: 4, right: 4, top: 4, bottom: 4 })
           .backgroundColor(this.store.palette.subtleSurface)
-          .accessibilityText(`Execution environment: ${this.store.draftUseWorktree ? 'Worktree' : 'Local'}`)
+          .accessibilityText(
+            this.store.draftUseWorktree
+              ? $r('app.string.a11y_exec_env_worktree')
+              : $r('app.string.a11y_exec_env_local')
+          )
           .bindMenu(this.renderExecutionModeMenu())
         }
       }
@@ -945,7 +1072,7 @@ export struct StreamStage {
                         .attributeModifier(
                           orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface)
                         )
-                        .height(34)
+                        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                         .padding({ left: 14, right: 14 })
                         .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
                         .onClick(() => {
@@ -1059,8 +1186,8 @@ export struct StreamStage {
             )
             .accessibilityText(
               this.store.isActiveAgentRunning()
-                ? 'Scroll to latest streaming output'
-                : 'Scroll to latest message'
+                ? $r('app.string.a11y_scroll_latest_streaming')
+                : $r('app.string.a11y_scroll_latest_message')
             )
             .onClick(() => {
               const lastIdx = this.lastListItemIndex();
@@ -1068,7 +1195,7 @@ export struct StreamStage {
               this.lastVisibleIndex = lastIdx;
               this.listScroller.scrollToIndex(lastIdx, true, ScrollAlign.END);
               this.listScroller.scrollEdge(Edge.Bottom);
-              this.store.triggerHaptic(8);
+              this.store.triggerHaptic('selection');
             })
           }
           .margin({ bottom: OrbitTokens.SPACE_SM })

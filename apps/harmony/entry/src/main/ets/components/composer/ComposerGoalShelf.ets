@@ -175,7 +175,7 @@ export struct ComposerGoalShelf {
     } else {
       this.clearAutoDismissTimer();
     }
-    this.store.triggerHaptic(6);
+    this.store.triggerHapticPreset('selection');
   }
 
   private dismissCurrentGoal(): void {
@@ -187,7 +187,7 @@ export struct ComposerGoalShelf {
     this.cancelEditing();
     this.store.dismissGoalInShelf(goal.goal_id);
     this.shelfState = createInitialGoalShelfState();
-    this.store.triggerHaptic(6);
+    this.store.triggerHapticPreset('selection');
   }
 
   private beginEditing(goal: GoalRunRecordDto): void {
@@ -203,7 +203,7 @@ export struct ComposerGoalShelf {
     this.editCriteriaText = lines.join('\n');
     this.editing = true;
     this.savingEdit = false;
-    this.store.triggerHaptic(6);
+    this.store.triggerHapticPreset('selection');
   }
 
   private isEditingCurrentGoal(goal: GoalRunRecordDto): boolean {

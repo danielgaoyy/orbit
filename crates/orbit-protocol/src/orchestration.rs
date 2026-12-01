@@ -2,10 +2,131 @@
 //! agent profiles, cron schedules & heartbeats, worktree scripts/services, connected hosts,
 //! and provider-native subagent observability.
 
+use std::collections::{BTreeSet, HashMap};
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{ProviderKind, ReasoningEffort, SessionMode, TimelinePayload, ToolCallDetail};
+
+/// Reserved agent label storing the logical Mesh / Fleet partition identifier.
+pub const LABEL_MESH_ID: &str = "orbit.mesh_id";
+/// Reserved agent label storing an optional comma-separated host allowlist within `orbit.mesh_id`.
+pub const LABEL_MESH_HOSTS: &str = "orbit.mesh_hosts";
+
+/// Monotonically attenuable execution scope isolating an agent's cross-host discovery and RPCs
+/// strictly within one logical user/session Mesh.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshScope {
+    pub mesh_id: String,
+    /// Empty means any enabled member inside `mesh_id`; non-empty restricts routing strictly to
+    /// the specified `host_id`s inside `mesh_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_host_ids: Vec<String>,
+}
+
+impl MeshScope {
+    /// Construct a normalized [`MeshScope`] (trims `mesh_id`, trims/deduplicates/sorts `allowed_host_ids`).
+    /// Returns `None` if `mesh_id` is empty after trimming.
+    pub fn new(
+        mesh_id: impl Into<String>,
+        allowed_host_ids: impl IntoIterator<Item = String>,
+    ) -> Option<Self> {
+        let raw_id = mesh_id.into();
+        let clean_id = raw_id.trim();
+        if clean_id.is_empty() {
+            return None;
+        }
+        let clean_hosts: BTreeSet<String> = allowed_host_ids
+            .into_iter()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty())
+            .collect();
+        Some(Self {
+            mesh_id: clean_id.to_string(),
+            allowed_host_ids: clean_hosts.into_iter().collect(),
+        })
+    }
+
+    /// Returns `true` when `host_id` is allowed under this scope (empty allowlist permits all
+    /// hosts inside `mesh_id`).
+    pub fn allows_host(&self, host_id: &str) -> bool {
+        let target = host_id.trim();
+        !target.is_empty()
+            && (self.allowed_host_ids.is_empty()
+                || self.allowed_host_ids.iter().any(|h| h.trim() == target))
+    }
+
+    /// Monotonically attenuate `self` against an optional requested child scope.
+    /// Rejects any attempt to switch `mesh_id` or produce an empty host intersection.
+    pub fn attenuate(&self, requested: Option<&MeshScope>) -> Result<MeshScope, String> {
+        let base = Self::new(self.mesh_id.clone(), self.allowed_host_ids.clone())
+            .ok_or_else(|| "parent mesh_scope has an empty mesh_id".to_string())?;
+        let Some(req_raw) = requested else {
+            return Ok(base);
+        };
+        let req = Self::new(req_raw.mesh_id.clone(), req_raw.allowed_host_ids.clone())
+            .ok_or_else(|| "requested mesh_scope has an empty mesh_id".to_string())?;
+        if req.mesh_id != base.mesh_id {
+            return Err(format!(
+                "mesh_scope violation: cannot switch mesh from `{}` to `{}`",
+                base.mesh_id, req.mesh_id
+            ));
+        }
+        if base.allowed_host_ids.is_empty() {
+            return Ok(req);
+        }
+        if req.allowed_host_ids.is_empty() {
+            return Ok(base);
+        }
+        let base_set: BTreeSet<&str> = base.allowed_host_ids.iter().map(String::as_str).collect();
+        let intersection: Vec<String> = req
+            .allowed_host_ids
+            .into_iter()
+            .filter(|h| base_set.contains(h.as_str()))
+            .collect();
+        if intersection.is_empty() {
+            return Err(format!(
+                "mesh_scope violation: host allowlist intersection is empty within `{}`",
+                base.mesh_id
+            ));
+        }
+        Ok(MeshScope {
+            mesh_id: base.mesh_id,
+            allowed_host_ids: intersection,
+        })
+    }
+
+    /// Extract a [`MeshScope`] from persisted agent `labels` (`orbit.mesh_id` / `orbit.mesh_hosts`).
+    pub fn from_labels(labels: &HashMap<String, String>) -> Option<Self> {
+        let mesh_id = labels.get(LABEL_MESH_ID)?;
+        let hosts = labels
+            .get(LABEL_MESH_HOSTS)
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Self::new(mesh_id.clone(), hosts)
+    }
+
+    /// Persist this [`MeshScope`] cleanly into `labels`.
+    pub fn write_labels(&self, labels: &mut HashMap<String, String>) {
+        if let Some(norm) = Self::new(self.mesh_id.clone(), self.allowed_host_ids.clone()) {
+            labels.insert(LABEL_MESH_ID.to_string(), norm.mesh_id);
+            if norm.allowed_host_ids.is_empty() {
+                labels.remove(LABEL_MESH_HOSTS);
+            } else {
+                labels.insert(
+                    LABEL_MESH_HOSTS.to_string(),
+                    norm.allowed_host_ids.join(","),
+                );
+            }
+        }
+    }
+}
 
 /// Daemon-owned unread/attention indicator for an agent session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -313,6 +434,12 @@ pub struct OrchestrationConfig {
     /// Prevent OS idle sleep while agents, autonomous wakeups, or scheduled runs are active (default: `true`).
     #[serde(default = "default_true")]
     pub keep_awake_while_running: bool,
+    /// Account-wide default permission mode synced from clients and inherited by newly dispatched conversations/workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_session_mode: Option<SessionMode>,
+    /// Monotonic client timestamp (ms since Unix epoch) for last-write-wins sync of `default_session_mode`.
+    #[serde(default)]
+    pub default_session_mode_updated_at_ms: i64,
 }
 
 impl Default for OrchestrationConfig {
@@ -326,6 +453,8 @@ impl Default for OrchestrationConfig {
             installed_skills: Vec::new(),
             auto_cluster_enabled: false,
             keep_awake_while_running: true,
+            default_session_mode: None,
+            default_session_mode_updated_at_ms: 0,
         }
     }
 }
@@ -435,6 +564,8 @@ pub struct ScheduleSpec {
     pub next_run_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_scope: Option<MeshScope>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -499,6 +630,51 @@ pub struct ConnectedHostSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_version: Option<String>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Declarative peer member specification sent via `WireMessage::SyncMeshMembers` for
+/// LWW reconciliation of a user's isolated Mesh on a Daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshMemberSpec {
+    pub host_id: String,
+    pub label: String,
+    pub daemon_pubkey_b64: String,
+    #[serde(default)]
+    pub direct_endpoints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    pub auth_secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_daemon_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(default)]
+    pub available_providers: Vec<ProviderKind>,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+/// Safe projection of a revocable, least-privilege Scoped Mesh Token issued by a Daemon
+/// (intentionally omits the raw secret).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshTokenSummary {
+    pub token_id: String,
+    pub mesh_id: String,
+    pub peer_host_id: String,
+    pub label: String,
+    #[serde(default)]
+    pub allowed_host_ids: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -684,5 +860,61 @@ mod tests {
         for pack in McpToolPack::ALL {
             assert_eq!(McpToolPack::parse_slug(pack.slug()), Some(pack));
         }
+    }
+
+    #[test]
+    fn mesh_scope_attenuation_and_labels_roundtrip() {
+        let parent = MeshScope::new(
+            " mesh_alice ",
+            vec![
+                "host_c".into(),
+                "host_a".into(),
+                "host_a".into(),
+                " ".into(),
+            ],
+        )
+        .expect("valid scope");
+        assert_eq!(parent.mesh_id, "mesh_alice");
+        assert_eq!(parent.allowed_host_ids, vec!["host_a", "host_c"]);
+        assert!(parent.allows_host("host_a"));
+        assert!(!parent.allows_host("host_b"));
+
+        // Narrowing within the same mesh succeeds
+        let req = MeshScope::new("mesh_alice", vec!["host_c".into(), "host_x".into()])
+            .expect("valid request scope");
+        let narrowed = parent.attenuate(Some(&req)).expect("narrowing allowed");
+        assert_eq!(narrowed.allowed_host_ids, vec!["host_c"]);
+
+        // Inheriting when requested is None keeps parent
+        assert_eq!(parent.attenuate(None).expect("inherit scope"), parent);
+
+        // Switching mesh_id is rejected
+        let other = MeshScope::new("mesh_bob", vec!["host_a".into()]).expect("valid bob scope");
+        assert!(parent.attenuate(Some(&other)).is_err());
+
+        // Empty intersection is rejected (never widens!)
+        let disjoint =
+            MeshScope::new("mesh_alice", vec!["host_z".into()]).expect("valid disjoint scope");
+        assert!(parent.attenuate(Some(&disjoint)).is_err());
+
+        // Labels roundtrip
+        let mut labels = HashMap::new();
+        narrowed.write_labels(&mut labels);
+        assert_eq!(
+            labels.get(LABEL_MESH_ID).map(String::as_str),
+            Some("mesh_alice")
+        );
+        assert_eq!(
+            labels.get(LABEL_MESH_HOSTS).map(String::as_str),
+            Some("host_c")
+        );
+        assert_eq!(MeshScope::from_labels(&labels), Some(narrowed));
+
+        // Open-allowlist scope within a mesh removes stale LABEL_MESH_HOSTS
+        let open =
+            MeshScope::new("mesh_alice", std::iter::empty::<String>()).expect("valid open scope");
+        open.write_labels(&mut labels);
+        assert!(!labels.contains_key(LABEL_MESH_HOSTS));
+        assert_eq!(MeshScope::from_labels(&labels), Some(open));
     }
 }

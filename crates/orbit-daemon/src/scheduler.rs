@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use orbit_protocol::{
-    ActiveTurnBehavior, AgentMessageKind, AgentStatus, ScheduleKind, ScheduleRunRecord,
+    ActiveTurnBehavior, AgentMessageKind, AgentStatus, MeshScope, ScheduleKind, ScheduleRunRecord,
     ScheduleRunStatus, ScheduleSpec, ScheduleStatus, ScheduleTarget, WorktreeCreateMode,
 };
 use orbit_store::OrbitStore;
@@ -160,6 +160,50 @@ impl ScheduleEngine {
         expires_at: Option<DateTime<Utc>>,
         created_by_agent: Option<String>,
     ) -> anyhow::Result<ScheduleSpec> {
+        self.create_schedule_scoped(
+            name,
+            cron_raw,
+            timezone,
+            prompt,
+            target,
+            max_runs,
+            expires_at,
+            created_by_agent,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_schedule_scoped(
+        &self,
+        name: String,
+        cron_raw: &str,
+        timezone: Option<String>,
+        prompt: String,
+        target: ScheduleTarget,
+        max_runs: Option<u32>,
+        expires_at: Option<DateTime<Utc>>,
+        created_by_agent: Option<String>,
+        mesh_scope: Option<MeshScope>,
+    ) -> anyhow::Result<ScheduleSpec> {
+        let creator_scope = created_by_agent
+            .as_deref()
+            .and_then(|aid| self.store.get_agent(aid).ok().flatten())
+            .and_then(|ag| ag.mesh_scope());
+        let effective_mesh_scope =
+            crate::manager::attenuate_mesh_scope(creator_scope.as_ref(), mesh_scope.as_ref())?;
+        if let ScheduleTarget::ExistingAgent { ref agent_id } = target
+            && let Some(ref sc) = effective_mesh_scope
+            && let Some(target_ag) = self.store.get_agent(agent_id).ok().flatten()
+            && target_ag
+                .mesh_scope()
+                .is_none_or(|m| m.mesh_id != sc.mesh_id)
+        {
+            anyhow::bail!(
+                "mesh_scope violation: schedule target agent `{agent_id}` is outside mesh `{}`",
+                sc.mesh_id
+            );
+        }
         let cron_expr = normalize_cron_expr(cron_raw)?;
         let (timezone, tz) = parse_and_normalize_timezone(timezone.as_deref())?;
         let parsed = CronSchedule::parse(&cron_expr)?;
@@ -200,6 +244,7 @@ impl ScheduleEngine {
             last_run_at: None,
             next_run_at,
             created_by_agent,
+            mesh_scope: effective_mesh_scope,
             created_at: now,
             updated_at: now,
         };
@@ -425,6 +470,25 @@ impl ScheduleEngine {
                 // Heartbeat target
                 match self.store.get_agent(agent_id) {
                     Ok(Some(ag)) if ag.archived_at.is_none() => {
+                        if let Some(ref sc) = sched.mesh_scope
+                            && ag.mesh_scope().is_none_or(|m| m.mesh_id != sc.mesh_id)
+                        {
+                            run.status = ScheduleRunStatus::Failed;
+                            run.error = Some(format!(
+                                "mesh_scope violation: heartbeat target `{agent_id}` outside mesh `{}`",
+                                sc.mesh_id
+                            ));
+                            run.finished_at = Some(Utc::now());
+                            let _ = self.store.finish_schedule_run(
+                                &run_id,
+                                ScheduleRunStatus::Failed,
+                                Some(agent_id),
+                                Some(&ag.workspace_id),
+                                None,
+                                run.error.as_deref(),
+                            );
+                            return run;
+                        }
                         if matches!(
                             ag.status,
                             AgentStatus::Running { .. }
@@ -582,6 +646,7 @@ impl ScheduleEngine {
                     parent_agent_id: None,
                     parent_host_id: None,
                     initial_prompt_source: None,
+                    initial_prompt_from_human: false,
                     profile_id: cfg.profile_id.clone(),
                     background: cfg.background,
                     auto_archive: cfg.archive_on_finish,
@@ -592,6 +657,7 @@ impl ScheduleEngine {
                     handle: None,
                     auto_cluster: Some(false),
                     acp_agent_id: cfg.acp_agent_id.clone(),
+                    mesh_scope: sched.mesh_scope.clone(),
                 };
                 match self.orchestrator.create_and_start_agent(spec).await {
                     Ok(agent) => {
@@ -1004,6 +1070,7 @@ mod tests {
             labels: std::collections::HashMap::new(),
             attention: orbit_protocol::AttentionState::default(),
             last_activity_at: None,
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,

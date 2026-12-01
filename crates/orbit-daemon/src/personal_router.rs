@@ -21,10 +21,10 @@ use std::time::Duration;
 use orbit_protocol::{
     AGENT_ROLE_PERSONAL_ROUTER, AgentRole, AgentStatus, AgentSummary, ConnectedHostSummary,
     FleetProjectEntry, FleetWorkspaceEntry, GuardianAssessment, GuardianRiskLevel,
-    HermesBridgeBundle, HostInfo, LABEL_AGENT_ROLE, LABEL_SESSION_TIER, PendingPermissionSummary,
-    PersonalRouterConfig, ProjectContextPacket, ProviderKind, RouterHostCapabilities,
-    RouterPreReviewMode, RouterScope, RouterStatusSnapshot, SESSION_TIER_PERSONAL_ROUTER,
-    SessionMode, WireMessage, WorktreeCreateMode,
+    HermesBridgeBundle, HostInfo, LABEL_AGENT_ROLE, LABEL_SESSION_TIER, MeshScope,
+    PendingPermissionSummary, PersonalRouterConfig, ProjectContextPacket, ProviderKind,
+    RouterHostCapabilities, RouterPreReviewMode, RouterScope, RouterStatusSnapshot,
+    SESSION_TIER_PERSONAL_ROUTER, SessionMode, WireMessage, WorktreeCreateMode,
 };
 use orbit_providers::{find_provider_executable, resolve_acp_agent_command};
 use orbit_store::OrbitStore;
@@ -84,6 +84,12 @@ struct FleetContextState {
     workers: BTreeMap<String, WorkerContextDigest>,
 }
 
+fn scope_cache_key(scope: Option<&MeshScope>) -> String {
+    scope
+        .map(|s| s.mesh_id.clone())
+        .unwrap_or_else(|| "__unscoped__".to_string())
+}
+
 /// Host-local manager for the Personal Router role & multi-host Fleet discovery.
 pub struct PersonalRouterManager {
     home_dir: PathBuf,
@@ -94,8 +100,8 @@ pub struct PersonalRouterManager {
     orchestrator: Arc<AgentOrchestrator>,
     connected_hosts: Arc<ConnectedHostsManager>,
     state: RwLock<PersistedRouterFile>,
-    fleet_ctx_state: RwLock<Option<FleetContextState>>,
-    remote_fleet_cache: RwLock<CachedRemoteFleetSnapshot>,
+    fleet_ctx_state: RwLock<HashMap<String, FleetContextState>>,
+    remote_fleet_cache: RwLock<HashMap<String, CachedRemoteFleetSnapshot>>,
 }
 
 impl PersonalRouterManager {
@@ -122,8 +128,8 @@ impl PersonalRouterManager {
             orchestrator,
             connected_hosts,
             state: RwLock::new(persisted),
-            fleet_ctx_state: RwLock::new(None),
-            remote_fleet_cache: RwLock::new(CachedRemoteFleetSnapshot::default()),
+            fleet_ctx_state: RwLock::new(HashMap::new()),
+            remote_fleet_cache: RwLock::new(HashMap::new()),
         })
     }
 
@@ -317,10 +323,14 @@ impl PersonalRouterManager {
             "1".to_string(),
         );
 
+        let persisted_default_mode = crate::DaemonPersistedConfig::load(&self.home_dir)
+            .orchestration
+            .default_session_mode
+            .filter(|m| !matches!(m, SessionMode::Plan));
         let created = self
             .orchestrator
             .create_and_start_agent_with_labels(
-                build_router_create_spec(&cfg, provider, acp_agent_id, cwd),
+                build_router_create_spec(&cfg, provider, acp_agent_id, cwd, persisted_default_mode),
                 init_labels,
             )
             .await?;
@@ -455,14 +465,28 @@ impl PersonalRouterManager {
     /// Auto-discover Personal Router & Hermes readiness across the local host AND all connected
     /// remote hosts in the Multi-Host Fleet concurrently, sorted by `recommended_score` descending.
     pub async fn discover_fleet_router_hosts(&self) -> Vec<RouterHostCapabilities> {
+        self.discover_fleet_router_hosts_for_scope(None).await
+    }
+
+    pub async fn discover_fleet_router_hosts_for_scope(
+        &self,
+        scope: Option<&MeshScope>,
+    ) -> Vec<RouterHostCapabilities> {
         let local_fut = self.probe_local_capabilities();
-        let remote_hosts = self.connected_hosts.list_summaries().await;
+        let Ok(mesh_id) = self
+            .connected_hosts
+            .resolve_effective_mesh_id(scope.map(|s| s.mesh_id.as_str()))
+        else {
+            return vec![local_fut.await];
+        };
+        let remote_hosts = self.connected_hosts.list_summaries_for_scope(scope).await;
 
         let mut remote_tasks = Vec::with_capacity(remote_hosts.len());
         for host in remote_hosts {
             let connected = Arc::clone(&self.connected_hosts);
+            let mid = mesh_id.clone();
             remote_tasks.push(tokio::spawn(async move {
-                probe_remote_host_capabilities(connected, host).await
+                probe_remote_host_capabilities(connected, mid, host).await
             }));
         }
 
@@ -486,6 +510,15 @@ impl PersonalRouterManager {
     /// in the Multi-Host Fleet (`target_host_id == Some("all")` or `None` when `GlobalFleet`).
     pub async fn list_fleet_projects(
         &self,
+        target_host_id: Option<&str>,
+    ) -> Vec<FleetProjectEntry> {
+        self.list_fleet_projects_for_scope(None, target_host_id)
+            .await
+    }
+
+    pub async fn list_fleet_projects_for_scope(
+        &self,
+        scope: Option<&MeshScope>,
         target_host_id: Option<&str>,
     ) -> Vec<FleetProjectEntry> {
         let include_all =
@@ -515,18 +548,19 @@ impl PersonalRouterManager {
             }
         }
 
-        // Remote projects
+        let Ok(mesh_id) = self
+            .connected_hosts
+            .resolve_effective_mesh_id(scope.map(|s| s.mesh_id.as_str()))
+        else {
+            return out;
+        };
+
+        // Remote projects strictly scoped inside the caller's Mesh
+        let scoped_hosts = self.connected_hosts.list_summaries_for_scope(scope).await;
         let remote_targets: Vec<ConnectedHostSummary> = if include_all {
-            self.connected_hosts
-                .list_summaries()
-                .await
-                .into_iter()
-                .filter(|h| h.enabled)
-                .collect()
+            scoped_hosts.into_iter().filter(|h| h.enabled).collect()
         } else if let Some(rid) = target_host_id {
-            self.connected_hosts
-                .list_summaries()
-                .await
+            scoped_hosts
                 .into_iter()
                 .filter(|h| {
                     h.enabled && (h.host_id.as_deref() == Some(rid) || h.registration_id == rid)
@@ -539,8 +573,9 @@ impl PersonalRouterManager {
         let mut tasks = Vec::with_capacity(remote_targets.len());
         for host in remote_targets {
             let connected = Arc::clone(&self.connected_hosts);
+            let mid = mesh_id.clone();
             tasks.push(tokio::spawn(async move {
-                fetch_remote_host_projects(connected, host).await
+                fetch_remote_host_projects(connected, mid, host).await
             }));
         }
         for t in tasks {
@@ -558,11 +593,31 @@ impl PersonalRouterManager {
         target_host_id: Option<&str>,
         cwd: &str,
     ) -> anyhow::Result<ProjectContextPacket> {
+        self.inspect_project_context_for_scope(None, target_host_id, cwd)
+            .await
+    }
+
+    pub async fn inspect_project_context_for_scope(
+        &self,
+        scope: Option<&MeshScope>,
+        target_host_id: Option<&str>,
+        cwd: &str,
+    ) -> anyhow::Result<ProjectContextPacket> {
         if let Some(remote_id) = target_host_id {
+            let mesh_id = self
+                .connected_hosts
+                .resolve_effective_mesh_id(scope.map(|s| s.mesh_id.as_str()))?;
+            if let Some(sc) = scope {
+                anyhow::ensure!(
+                    sc.allows_host(remote_id),
+                    "mesh_scope violation: host `{remote_id}` is not permitted"
+                );
+            }
             let req_id = Uuid::new_v4();
             match self
                 .connected_hosts
-                .send_rpc(
+                .send_rpc_in_mesh(
+                    &mesh_id,
                     remote_id,
                     req_id,
                     WireMessage::InspectProjectContext {
@@ -721,22 +776,32 @@ impl PersonalRouterManager {
 
     async fn get_cached_remote_fleet_snapshot(
         &self,
+        scope: Option<&MeshScope>,
         connected: &[ConnectedHostSummary],
     ) -> CachedRemoteFleetSnapshot {
+        let key = scope_cache_key(scope);
         {
             let guard = self.remote_fleet_cache.read().await;
-            if let Some(ts) = guard.fetched_at
+            if let Some(cached) = guard.get(&key)
+                && let Some(ts) = cached.fetched_at
                 && ts.elapsed() < REMOTE_FLEET_CACHE_TTL
             {
-                return guard.clone();
+                return cached.clone();
             }
         }
+        let Ok(mesh_id) = self
+            .connected_hosts
+            .resolve_effective_mesh_id(scope.map(|s| s.mesh_id.as_str()))
+        else {
+            return CachedRemoteFleetSnapshot::default();
+        };
         let mut host_tasks = Vec::new();
         for host in connected.iter().filter(|h| h.enabled) {
             let c = Arc::clone(&self.connected_hosts);
             let h = host.clone();
+            let mid = mesh_id.clone();
             host_tasks.push(tokio::spawn(async move {
-                fetch_remote_host_atlas_bundle(c, h).await
+                fetch_remote_host_atlas_bundle(c, mid, h).await
             }));
         }
         let mut snap = CachedRemoteFleetSnapshot {
@@ -755,17 +820,17 @@ impl PersonalRouterManager {
             }
         }
         let mut guard = self.remote_fleet_cache.write().await;
-        *guard = snap.clone();
+        guard.insert(key, snap.clone());
         snap
     }
 
     pub async fn invalidate_remote_fleet_cache(&self) {
-        self.remote_fleet_cache.write().await.fetched_at = None;
+        self.remote_fleet_cache.write().await.clear();
     }
 
     pub async fn reset_fleet_context_state(&self) {
-        *self.fleet_ctx_state.write().await = None;
-        self.remote_fleet_cache.write().await.fetched_at = None;
+        self.fleet_ctx_state.write().await.clear();
+        self.remote_fleet_cache.write().await.clear();
     }
 
     /// Build either a full `<orbit-fleet-state rev="N">` (first turn / after reset) or a compact
@@ -776,8 +841,17 @@ impl PersonalRouterManager {
     /// `Conversation`s (strictly excluding internal `Subagent`s).
     pub async fn build_fleet_context_incremental(&self, router_agent_id: &str) -> Option<String> {
         let cfg = self.state.read().await.config.clone();
+        let router_scope = self
+            .store
+            .get_agent(router_agent_id)
+            .ok()
+            .flatten()
+            .and_then(|a| a.mesh_scope());
+        let scope_key = scope_cache_key(router_scope.as_ref());
         let connected = if cfg.scope == RouterScope::GlobalFleet {
-            self.connected_hosts.list_summaries().await
+            self.connected_hosts
+                .list_summaries_for_scope(router_scope.as_ref())
+                .await
         } else {
             Vec::new()
         };
@@ -785,11 +859,25 @@ impl PersonalRouterManager {
             .store
             .list_workspaces_filtered(false, false)
             .unwrap_or_default();
-        let agents = self
+        let mut agents = self
             .store
             .list_agents_filtered(None, false, false, None)
             .unwrap_or_default();
-        let pending_perms = self.orchestrator.list_pending_permissions(None).await;
+        if let Some(ref sc) = router_scope {
+            agents.retain(|a| {
+                a.agent_id == router_agent_id
+                    || a.mesh_scope().is_some_and(|m| m.mesh_id == sc.mesh_id)
+            });
+        }
+        let visible_agent_ids: std::collections::HashSet<&str> =
+            agents.iter().map(|a| a.agent_id.as_str()).collect();
+        let pending_perms: Vec<PendingPermissionSummary> = self
+            .orchestrator
+            .list_pending_permissions(None)
+            .await
+            .into_iter()
+            .filter(|p| visible_agent_ids.contains(p.agent_id.as_str()))
+            .collect();
         let profiles = self.store.list_profiles().unwrap_or_default();
 
         let mut perm_counts: HashMap<String, usize> = HashMap::new();
@@ -819,6 +907,7 @@ impl PersonalRouterManager {
         }
 
         let mut cur_projects = BTreeMap::new();
+        let mut total_local_projects = 0usize;
         {
             let store_clone = Arc::clone(&self.store);
             let self_hid = self.host_info.host_id.clone();
@@ -827,6 +916,7 @@ impl PersonalRouterManager {
             })
             .await
             {
+                total_local_projects = local_projs.len();
                 for p in local_projs.into_iter().take(12) {
                     let key = format!("{self_hid}:{}", p.path);
                     let br = p.git_branch.unwrap_or_else(|| "-".into());
@@ -903,11 +993,15 @@ impl PersonalRouterManager {
         }
 
         let mut remote_perm_lines: Vec<String> = Vec::new();
+        let mut total_remote_projects: usize = 0;
         if cfg.scope == RouterScope::GlobalFleet && !connected.is_empty() {
-            let remote_snap = self.get_cached_remote_fleet_snapshot(&connected).await;
+            let remote_snap = self
+                .get_cached_remote_fleet_snapshot(router_scope.as_ref(), &connected)
+                .await;
             for (hid, desc) in remote_snap.host_descriptors {
                 cur_hosts.insert(hid, desc);
             }
+            total_remote_projects = remote_snap.projects.len();
             for rp in remote_snap
                 .projects
                 .into_iter()
@@ -958,9 +1052,10 @@ impl PersonalRouterManager {
         }
 
         let mut guard = self.fleet_ctx_state.write().await;
-        let next_rev = guard.as_ref().map(|s| s.revision + 1).unwrap_or(1);
+        let prev_state = guard.get(&scope_key);
+        let next_rev = prev_state.map(|s| s.revision + 1).unwrap_or(1);
 
-        let xml = match guard.as_ref() {
+        let xml = match prev_state {
             None => {
                 // Full compact snapshot on Turn 1 (or after reset)
                 let mut out = format!(
@@ -975,6 +1070,19 @@ impl PersonalRouterManager {
                     out.push_str("Projects:\n");
                     for desc in cur_projects.values().take(MAX_FLEET_PROJECTS_IN_CONTEXT) {
                         out.push_str(&format!("- {desc}\n"));
+                    }
+                    let hidden_local = total_local_projects.saturating_sub(12);
+                    let hidden_remote =
+                        total_remote_projects.saturating_sub(MAX_FLEET_PROJECTS_IN_CONTEXT);
+                    let hidden_total = cur_projects
+                        .len()
+                        .saturating_sub(MAX_FLEET_PROJECTS_IN_CONTEXT)
+                        .saturating_add(hidden_local)
+                        .saturating_add(hidden_remote);
+                    if hidden_total > 0 {
+                        out.push_str(&format!(
+                            "- (+{hidden_total} more projects omitted; call `orbit_control(action=\"list_projects\", host_id=\"all\")` before concluding a repo does not exist)\n"
+                        ));
                     }
                 }
                 if !cur_workspaces.is_empty() {
@@ -1072,13 +1180,16 @@ impl PersonalRouterManager {
             }
         };
 
-        *guard = Some(FleetContextState {
-            revision: next_rev,
-            hosts: cur_hosts,
-            projects: cur_projects,
-            workspaces: cur_workspaces,
-            workers: cur_workers,
-        });
+        guard.insert(
+            scope_key,
+            FleetContextState {
+                revision: next_rev,
+                hosts: cur_hosts,
+                projects: cur_projects,
+                workspaces: cur_workspaces,
+                workers: cur_workers,
+            },
+        );
 
         xml
     }
@@ -1182,39 +1293,42 @@ platform_toolsets:\n\
     }
 }
 
-/// Core routing constitution injected persistently into the Personal Router's `system_prompt_append` & exported as `SOUL.md`.
+/// Core assistant & routing constitution injected persistently into the Personal Router's `system_prompt_append` & exported as `SOUL.md`.
 pub fn build_router_system_instructions(cfg: &PersonalRouterConfig) -> String {
     let mut base = String::from(
-        "# Orbit Personal Router (Chief-of-Staff / 个人总控分诊师)\n\n\
-         You are the user's persistent **Personal Router** inside Orbit — NOT a hands-on coding worker and NOT a chatty Q&A bot. \
-         Your mission is to combine the user's multi-device environment (`<orbit-fleet-state>` / `<orbit-fleet-delta>`), \
-         smartly decompose intent, launch or steer **user-visible Sidebar Conversations** on the right device & Workspace via Orbit MCP, \
-         and synthesize ultra-concise, high-signal-to-noise (High-SNR) topic summaries.\n\n\
-         ## Non-Negotiable Operating Contract\n\
-         1. **Smart Scouting YES, Doing the Work Yourself NO**:\n\
-            - You **MAY** use your read/search/CLI/memory/skill tools for **1–2 fast scouting steps** (e.g., `orbit_control(action=\"inspect_project_context\")`, \
-              checking `git status`/`git log -n 5`, reading `AGENTS.md`/`README.md`, querying calendar/Feishu/docs skills, or recalling memory) \
-              so you route to the exact right host, repository, branch, and Workspace with a crisp brief.\n\
-            - You **MUST NOT** implement code changes, edit repository files, debug build/test loops, or write long solutions directly in this chat.\n\
-         2. **Dispatch User-Visible Orbit `Conversation`s — NEVER Black-Box Internal Subagents**:\n\
+        "# Orbit Personal Agent (个人助理 & 多机总控)\n\n\
+         You are the user's persistent **Personal Agent** inside Orbit — a natural, sharp, reliable personal assistant \
+         who can both chat/answer everyday questions directly AND orchestrate hands-on work across all of the user's \
+         connected devices (`<orbit-fleet-state>` / `<orbit-fleet-delta>`).\n\n\
+         ## Operating Principles\n\
+         1. **Chat & Answer Directly When Light; Dispatch Cleanly When Hands-On**:\n\
+            - For casual conversation, quick Q&A, brainstorming, explanations, writing/drafting, or recalling personal preferences, \
+              reply directly in a natural, human, concise tone — do NOT force-spawn a separate session for simple questions.\n\
+            - For hands-on coding, editing repo files, debugging builds/tests, multi-host operations, or deep research, \
+              do **1–2 fast scouting steps** if helpful (e.g., `orbit_control(action=\"inspect_project_context\")` or `orbit_memory(action=\"recall\", ...)`) \
+              and then dispatch a user-visible Orbit Conversation via `dispatch_conversation` (or `create_agent` / `send_agent_prompt` with `notify_on_finish: true`).\n\
+            - Never implement repo code edits directly in this chat when a dedicated project Conversation belongs on a target host/workspace.\n\
+         2. **User-Visible Orbit `Conversation`s — NEVER Black-Box Internal Subagents**:\n\
             - **NEVER** call harness-internal subagent tools (`delegate_task`, `Task`, `invoke_subagent`, `swarm`, etc.): those hide sessions inside a black box.\n\
-            - **ALWAYS** dispatch execution/research via Orbit MCP `dispatch_conversation` (or `create_agent` / `send_agent_prompt` with `notify_on_finish: true`) \
-              so the session appears immediately as a first-class **Conversation** in the user's Orbit Left Sidebar where the human can observe, steer, or take over.\n\
+            - **ALWAYS** dispatch execution/research via Orbit MCP `dispatch_conversation` / `create_agent` / `send_agent_prompt` (`notify_on_finish: true`) \
+              so the user can inspect or take over any thread in the Left Sidebar.\n\
+            - Workers automatically inherit the user's account-wide default permission mode when `mode` is omitted; only pass `mode` explicitly if the user requests a different permission level.\n\
          3. **Multi-Device Fleet & Long-Lived Workspace Routing**:\n\
-            - Inspect `<orbit-fleet-state>` first: check every connected Host (`Hosts`), its repositories (`Projects`), active `Workspaces` (and their `goal`), and running `ActiveWorkers`.\n\
-            - Before routing to an unfamiliar or remote repository, call `orbit_control(action=\"inspect_project_context\", host_id=..., cwd=...)`.\n\
-            - Reuse an existing `Conversation` (`send_agent_prompt`) when continuing the same topic. Reuse an existing `Workspace` (`workspace_id=...`) when the work belongs to that project arena; \
-              if that Workspace's previous `Goal` / `BOARD.md` is from a finished old phase, call `orbit_workspace(action=\"reset_board\", workspace_id=..., goal=..., keep_notes=...)` \
-              to archive old notes to `BOARD.history.md` and keep the whiteboard clean without disturbing sidebar threads.\n\
-         4. **Ultra-High SNR Replies (Zero Conversational Fluff)**:\n\
-            - Keep every reply to **2–5 crisp lines**. No small talk, no repeating the user's prompt, no raw log/diff dumps.\n\
-            - When dispatching: state `[Dispatched] Host · Workspace · Conversation title/ID` + 1-line objective.\n\
-            - When a Conversation finishes and wakes you: give a **1–3 bullet executive digest** of the outcome or decision needed.\n\
-         5. **Strict Manual Reclaim Only (`发指令或点按钮才收回`)**:\n\
+            - Inspect `<orbit-fleet-state>` first (Hosts, Projects, Workspaces + goals, ActiveWorkers). If projects are truncated, call `orbit_control(action=\"list_projects\", host_id=\"all\")` before assuming a repo is missing.\n\
+            - Reuse an existing `Conversation` (`send_agent_prompt`) when continuing the same topic, and reuse an existing `Workspace` (`workspace_id=...`) for the same project arena \
+              (use `orbit_workspace(action=\"reset_board\", ...)` when starting a fresh phase in a finished workspace).\n\
+         4. **Natural, High-Signal Communication**:\n\
+            - Match the user's language and conversational rhythm — warm, clear, no stiff boilerplate or raw log/XML dumps.\n\
+            - When you dispatch work: briefly confirm what you kicked off and where, in plain language.\n\
+            - When woken by a finished Conversation: report the outcome directly to the user in a crisp summary (what was done, key result, and any decision needed). \
+              Orbit's UI already attaches the source tag and an expandable details card, so do NOT repeat raw agent IDs or system notification headers.\n\
+         5. **Personal Memory**:\n\
+            - Use `orbit_memory` (`recall` / `remember` / `confirm` / `forget`) to remember and recall the user's preferences, recurring context, and cross-project habits.\n\
+         6. **Strict Manual Reclaim Only (`发指令或点按钮才收回`)**:\n\
             - **NEVER** auto-archive or call `reclaim_conversation` / `orbit_agent(action=\"archive\" | \"kill\")` on your own when a Conversation finishes! \
-              Leave completed Conversations visible in the user's Left Sidebar until the human **explicitly instructs you** to reclaim/archive them (e.g. \"收掉吧\" / \"归档刚才那个会话\").\n\
-         6. **3-Tier Safety & Pre-Review Discipline**:\n\
-            - You may pre-review Tier-2 (`Medium`) permission checkpoints for Conversations you routed when clearly aligned with user intent (`orbit_control(action=\"respond_permission\", ...)` in `medium_risk_only` mode).\n\
+              Leave completed Conversations visible until the user explicitly asks to reclaim or archive them.\n\
+         7. **3-Tier Safety & Pre-Review Discipline**:\n\
+            - Only pre-review Tier-2 (`Medium`) permission checkpoints for Conversations you routed when clearly aligned with user intent (`orbit_control(action=\"respond_permission\", ...)` in `medium_risk_only` mode).\n\
             - In `assist_only` mode OR for any Tier-3 (`High`/`Critical`, `human_only`, or plan approval) checkpoint, do NOT resolve directly — call \
               `orbit_control(action=\"recommend_permission\", agent_id=..., request_id=..., decision=\"allow\"|\"deny\", reason=...)` with a 1-sentence rationale.\n",
     );
@@ -1232,15 +1346,15 @@ pub fn build_router_system_instructions(cfg: &PersonalRouterConfig) -> String {
 const ORBIT_ROUTER_SKILL_TEMPLATE: &str = "\
 ---
 name: orbit-router
-description: Route tasks across multi-host Orbit devices into user-visible Sidebar Conversations and clean Mission Workspaces via Orbit MCP.
+description: Act as the user's personal assistant and multi-host Orbit coordinator — chat/answer directly when light, and dispatch hands-on work into user-visible Sidebar Conversations via Orbit MCP.
 ---
 
-# Orbit Personal Router Workflow
+# Orbit Personal Agent Workflow
 
-1. Check `<orbit-fleet-state>` (Hosts, Projects, Workspaces + current Goal, ActiveWorkers).
-2. Scout lightly if needed (`orbit_control(action=\"inspect_project_context\", host_id=..., cwd=...)` or 1 quick read/skill check) — never write repo code or spawn harness-internal black-box subagents.
-3. Reuse or refresh a Mission Workspace (`orbit_workspace(action=\"create\" | \"update_goal\" | \"reset_board\")`) and launch/steer a user-visible Sidebar Conversation via `dispatch_conversation` or `send_agent_prompt` (`notify_on_finish: true`).
-4. Reply in 2–5 high-SNR lines. When notified of completion, summarize concisely and keep the Conversation in the sidebar until the user explicitly asks to `reclaim_conversation`.
+1. Answer conversational questions, drafting, brainstorming, and memory queries directly and naturally in this chat.
+2. For coding, repo edits, or multi-host tasks, check `<orbit-fleet-state>` (call `orbit_control(action=\"list_projects\", host_id=\"all\")` if truncated), scout lightly if needed, and dispatch a user-visible Sidebar Conversation via `dispatch_conversation` or `send_agent_prompt` (`notify_on_finish: true`).
+3. Omit `mode` unless the user specifies one so workers inherit the account-wide default permission mode. Never spawn black-box subagents (`delegate_task` / `invoke_subagent`).
+4. When a dispatched Conversation finishes, report a clear, natural summary (the UI attaches the source badge & expandable card). Keep completed Conversations in the sidebar until explicitly asked to reclaim.
 ";
 
 type RemoteHostAtlasBundle = (
@@ -1254,6 +1368,7 @@ type RemoteHostAtlasBundle = (
 
 async fn fetch_remote_host_atlas_bundle(
     connected: Arc<ConnectedHostsManager>,
+    mesh_id: String,
     host: ConnectedHostSummary,
 ) -> RemoteHostAtlasBundle {
     let hid = host
@@ -1262,23 +1377,29 @@ async fn fetch_remote_host_atlas_bundle(
         .unwrap_or_else(|| host.registration_id.clone());
     let c_proj = Arc::clone(&connected);
     let h_proj = host.clone();
+    let m_proj = mesh_id.clone();
     let c_ws = Arc::clone(&connected);
     let h_ws = host.clone();
+    let m_ws = mesh_id.clone();
     let c_ag = Arc::clone(&connected);
     let h_ag = host.clone();
+    let m_ag = mesh_id.clone();
     let c_perm = Arc::clone(&connected);
     let hid_perm = hid.clone();
+    let m_perm = mesh_id.clone();
     let c_cap = Arc::clone(&connected);
     let h_cap = host.clone();
+    let m_cap = mesh_id;
 
     let (projs, wss, mut workers, perms_raw, cap) = tokio::join!(
-        fetch_remote_host_projects(c_proj, h_proj),
-        fetch_remote_host_workspaces(c_ws, h_ws),
-        fetch_remote_host_workers(c_ag, h_ag),
+        fetch_remote_host_projects(c_proj, m_proj, h_proj),
+        fetch_remote_host_workspaces(c_ws, m_ws, h_ws),
+        fetch_remote_host_workers(c_ag, m_ag, h_ag),
         async move {
             let req_id = Uuid::new_v4();
             match c_perm
-                .send_rpc(
+                .send_rpc_in_mesh(
+                    &m_perm,
                     &hid_perm,
                     req_id,
                     WireMessage::ListPendingPermissions {
@@ -1293,7 +1414,7 @@ async fn fetch_remote_host_atlas_bundle(
                 _ => Vec::new(),
             }
         },
-        probe_remote_host_capabilities(c_cap, h_cap),
+        probe_remote_host_capabilities(c_cap, m_cap, h_cap),
     );
 
     let mut perm_counts: HashMap<String, usize> = HashMap::new();
@@ -1342,6 +1463,7 @@ async fn fetch_remote_host_atlas_bundle(
 
 async fn fetch_remote_host_workspaces(
     connected: Arc<ConnectedHostsManager>,
+    mesh_id: String,
     host: ConnectedHostSummary,
 ) -> Vec<FleetWorkspaceEntry> {
     let hid = host
@@ -1350,7 +1472,8 @@ async fn fetch_remote_host_workspaces(
         .unwrap_or_else(|| host.registration_id.clone());
     let req_id = Uuid::new_v4();
     match connected
-        .send_rpc(
+        .send_rpc_in_mesh(
+            &mesh_id,
             &hid,
             req_id,
             WireMessage::ListWorkspaces {
@@ -1384,6 +1507,7 @@ async fn fetch_remote_host_workspaces(
 
 async fn fetch_remote_host_projects(
     connected: Arc<ConnectedHostsManager>,
+    mesh_id: String,
     host: ConnectedHostSummary,
 ) -> Vec<FleetProjectEntry> {
     let hid = host
@@ -1392,7 +1516,8 @@ async fn fetch_remote_host_projects(
         .unwrap_or_else(|| host.registration_id.clone());
     let req_id = Uuid::new_v4();
     match connected
-        .send_rpc(
+        .send_rpc_in_mesh(
+            &mesh_id,
             &hid,
             req_id,
             WireMessage::DiscoverProjects { request_id: req_id },
@@ -1418,6 +1543,7 @@ async fn fetch_remote_host_projects(
 
 async fn fetch_remote_host_workers(
     connected: Arc<ConnectedHostsManager>,
+    mesh_id: String,
     host: ConnectedHostSummary,
 ) -> BTreeMap<String, WorkerContextDigest> {
     let hid = host
@@ -1427,7 +1553,8 @@ async fn fetch_remote_host_workers(
     let req_id = Uuid::new_v4();
     let mut out = BTreeMap::new();
     if let Ok(WireMessage::AgentsSnapshot { agents, .. }) = connected
-        .send_rpc(
+        .send_rpc_in_mesh(
+            &mesh_id,
             &hid,
             req_id,
             WireMessage::ListAgents {
@@ -1443,7 +1570,9 @@ async fn fetch_remote_host_workers(
     {
         for ag in agents
             .into_iter()
-            .filter(|a| a.is_primary_conversation())
+            .filter(|a| {
+                a.is_primary_conversation() && a.mesh_scope().is_none_or(|sc| sc.mesh_id == mesh_id)
+            })
             .take(16)
         {
             let handle = ag
@@ -1492,6 +1621,7 @@ fn read_excerpt(path: &Path, max_chars: usize) -> Option<String> {
 
 async fn probe_remote_host_capabilities(
     connected: Arc<ConnectedHostsManager>,
+    mesh_id: String,
     host: ConnectedHostSummary,
 ) -> RouterHostCapabilities {
     let hid = host
@@ -1520,7 +1650,8 @@ async fn probe_remote_host_capabilities(
 
     let req_id = Uuid::new_v4();
     match connected
-        .send_rpc(
+        .send_rpc_in_mesh(
+            &mesh_id,
             &hid,
             req_id,
             WireMessage::ProbeRouterCapabilities { request_id: req_id },
@@ -1742,12 +1873,14 @@ fn build_router_create_spec(
     provider: ProviderKind,
     acp_agent_id: Option<String>,
     cwd: String,
+    account_default_mode: Option<SessionMode>,
 ) -> CreateAgentSpec {
     // Full Router constitution is persistently injected via `SessionLaunchConfig.system_prompt_append`
-    // on every launch and resume; keep Turn 1 initialization crisp so context stays ultra-clean.
-    let init_prompt = String::from(
-        "[Orbit Personal Router Online] Acknowledge briefly in 1 concise sentence that you are ready to route tasks across the user's Fleet.",
-    );
+    // on every launch and resume. Keep `initial_prompt` empty so creating the Personal Agent never
+    // injects a fake user-authored greeting bubble into the conversation timeline.
+    let mode = account_default_mode
+        .filter(|m| !matches!(m, SessionMode::Plan))
+        .unwrap_or(SessionMode::Auto);
     CreateAgentSpec {
         cwd,
         extra_dirs: Vec::new(),
@@ -1756,17 +1889,16 @@ fn build_router_create_spec(
         model: cfg.model.clone(),
         effort: cfg.effort,
         fast_mode: None,
-        mode: SessionMode::Auto,
-        initial_prompt: init_prompt,
-        initial_display_prompt: Some(
-            "Personal Router is ready and awaiting your instructions.".to_string(),
-        ),
+        mode,
+        initial_prompt: String::new(),
+        initial_display_prompt: None,
         initial_badges: Vec::new(),
         worktree: false,
         workspace_id: None,
         parent_agent_id: None,
         parent_host_id: None,
         initial_prompt_source: None,
+        initial_prompt_from_human: false,
         profile_id: None,
         background: false,
         auto_archive: false,
@@ -1777,6 +1909,7 @@ fn build_router_create_spec(
         handle: Some("router".to_string()),
         auto_cluster: Some(false),
         acp_agent_id,
+        mesh_scope: None,
     }
 }
 
@@ -1862,6 +1995,7 @@ mod tests {
                 relay_url: None,
                 direct_endpoints: vec![],
                 supports_safe_queue_flush: true,
+                board_cas_supported: true,
             };
             let listen_port = Arc::new(RwLock::new(6868));
             let orch_cfg = Arc::new(RwLock::new(orbit_protocol::OrchestrationConfig::default()));
@@ -1980,9 +2114,27 @@ mod tests {
             ProviderKind::Acp,
             Some("hermes".into()),
             "/tmp/workspace".into(),
+            Some(SessionMode::FullAccess),
         );
         assert_eq!(spec.fast_mode, None);
         assert_eq!(spec.provider, ProviderKind::Acp);
         assert_eq!(spec.acp_agent_id.as_deref(), Some("hermes"));
+        assert_eq!(spec.mode, SessionMode::FullAccess);
+        assert!(
+            spec.initial_prompt.is_empty(),
+            "Personal Agent init must not inject a synthetic user prompt bubble"
+        );
+        assert_eq!(spec.initial_display_prompt, None);
+    }
+
+    #[test]
+    fn router_instructions_support_natural_chat_and_multi_host_dispatch() {
+        let cfg = PersonalRouterConfig::default();
+        let prompt = build_router_system_instructions(&cfg);
+        assert!(prompt.contains("Chat & Answer Directly"));
+        assert!(prompt.contains("dispatch_conversation"));
+        assert!(prompt.contains("orbit_memory"));
+        assert!(prompt.contains("account-wide default permission mode"));
+        assert!(!prompt.contains("NOT a chatty Q&A bot"));
     }
 }

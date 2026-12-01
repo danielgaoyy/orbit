@@ -13,6 +13,8 @@
 //! 12. Antigravity event-driven brain watcher, late post-turn wakeup reply recovery past 3s idle settle, and post-wakeup ACP replay deduplication
 //! 13. Antigravity brain watcher deadlock freedom under concurrent FS/watch churn, Initializing reattach recovery, and confirmed workspace archive ACK
 //! 14. Cross-provider alignment: Claude bgwait_* Stage persistence + Codex synthetic plan gate Queue-Strip flush (zero deadlock) + Option A Steer during pending permission
+//! 15. Stale cursor reopen tail-jump & backward pagination (`SubscribeTimeline.tail_limit` + `FetchTimelineBefore`)
+//! 16. Daemon hot-upgrade restart clears wedged `AwaitingPermission` shim & stale timeline gate while keeping sibling `Idle` shim alive at original PID
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -723,6 +725,60 @@ while True:
     if kv.get("STDERR_MSG"):
         sys.stderr.write(kv["STDERR_MSG"].replace("_", " ") + "\n")
         sys.stderr.flush()
+
+    if kv.get("HOLD_PERM"):
+        perm_rpc_id = 9000 + STEP_SEQ
+        STEP_SEQ += 1
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": SESSION_ID,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": f"call_hold_perm_{perm_rpc_id}",
+                    "title": kv["HOLD_PERM"].replace("_", " "),
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "rawInput": {"CommandLine": kv["HOLD_PERM"].replace("_", " ")},
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "id": perm_rpc_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": SESSION_ID,
+                "toolCall": {
+                    "toolCallId": f"call_hold_perm_{perm_rpc_id}",
+                    "title": kv["HOLD_PERM"].replace("_", " "),
+                    "kind": "execute",
+                    "rawInput": {"CommandLine": kv["HOLD_PERM"].replace("_", " ")},
+                },
+                "options": [
+                    {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                    {"optionId": "reject_once", "name": "Deny", "kind": "reject_once"},
+                ],
+            },
+        })
+        # Block waiting for JSON-RPC response on stdin (exact real `agy acp` behavior while awaiting approval).
+        while True:
+            resp_line = sys.stdin.readline()
+            if not resp_line:
+                sys.exit(0)
+            try:
+                resp_msg = json.loads(resp_line.strip())
+            except Exception:
+                continue
+            if resp_msg.get("id") == perm_rpc_id:
+                break
+        emit({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {"stopReason": "end_turn"},
+        })
+        continue
 
     if kv.get("WAKEUP_LATE_REPLY_MARKER"):
         marker_path = kv["WAKEUP_LATE_REPLY_MARKER"]
@@ -1572,6 +1628,7 @@ fn make_seed_agent(agent_id: &str, ws_id: &str, cwd: &str, title: &str) -> Agent
         labels: HashMap::new(),
         attention: AttentionState::None,
         last_activity_at: Some(now),
+        last_human_prompt_at: None,
         queued_prompts: Vec::new(),
         read_seq: 0,
         is_pinned: false,
@@ -3769,7 +3826,19 @@ async fn pitfall_09_antigravity_interrupt_steer_bg_isolation_subagent_order_and_
             let c = Arc::clone(&core);
             let hid = host_id.clone();
             let aid = agent_id.clone();
-            async move { stage_settled_with_text(&c, &hid, &aid, "REPLY=AFTER_STEER_2") }
+            async move {
+                if !stage_settled_with_text(&c, &hid, &aid, "REPLY=AFTER_STEER_2") {
+                    return false;
+                }
+                let st = c.agent_stage(&hid, &aid);
+                st.turns
+                    .iter()
+                    .any(|t| turn_user_prompt_text(t).contains("BG_TAG=s2"))
+                    && st
+                        .turns
+                        .iter()
+                        .any(|t| turn_user_prompt_text(t).contains("ECHO=AFTER_STEER_2"))
+            }
         })
         .await,
         "Human steer must cancel Turn 2 and complete Turn 3 REPLY=AFTER_STEER_2"
@@ -5348,4 +5417,671 @@ async fn pitfall_13_antigravity_watcher_no_deadlock_initializing_reattach_and_ar
 
     drop_core(core2).await;
     drop(rt2);
+}
+
+#[tokio::test]
+async fn pitfall_15_stale_cursor_subscribe_timeline_tail_jumps_and_pages_backward() {
+    let home = new_temp_dir("p15_stale_jump");
+    let (addr, rt) = spawn_embedded_daemon(home.to_path_buf(), None)
+        .await
+        .expect("spawn daemon");
+
+    let ws_id = "ws_p15";
+    let agent_id = "ag_p15";
+    let cwd = home.to_string_lossy().to_string();
+    rt.store
+        .upsert_workspace(&make_seed_workspace(ws_id, &cwd, "Stale Jump Repo"))
+        .expect("upsert ws");
+    rt.store
+        .upsert_agent(
+            &make_seed_agent(agent_id, ws_id, &cwd, "Stale Catchup Session"),
+            None,
+        )
+        .expect("upsert agent");
+
+    // Seed initial 5 turns (10 events) and connect client to record contiguous seq = 10.
+    for turn_no in 1..=5_u32 {
+        rt.store
+            .append_timeline_event(
+                agent_id,
+                1,
+                Some(&format!("t_{turn_no}")),
+                TimelinePayload::UserPrompt {
+                    message_id: format!("u_{turn_no}"),
+                    text: format!("INITIAL_PROMPT_{turn_no}"),
+                    badges: Vec::new(),
+                },
+            )
+            .expect("append initial prompt");
+        rt.store
+            .append_timeline_event(
+                agent_id,
+                1,
+                Some(&format!("t_{turn_no}")),
+                TimelinePayload::AssistantMessage {
+                    item_id: format!("a_{turn_no}"),
+                    text: format!("INITIAL_ANSWER_{turn_no}"),
+                    streaming: false,
+                },
+            )
+            .expect("append initial answer");
+    }
+
+    let uri = rt
+        .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
+        .expect("offer")
+        .to_qr_uri()
+        .expect("uri");
+    let client_db = home.join("c15.db");
+    let (core1, host_id1) = open_and_connect_core(client_db.clone(), uri.clone()).await;
+    core1.open_agent_timeline(&host_id1, agent_id);
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            let c = Arc::clone(&core1);
+            let hid = host_id1.clone();
+            async move {
+                c.agent_stage_delta_by_request(&AgentStageDeltaRequest {
+                    host_id: hid,
+                    agent_id: agent_id.into(),
+                    since_revision: 0,
+                    since_aux_revision: None,
+                    turn_limit: Some(20),
+                    since_window_start_turn_index: None,
+                })
+                .latest_seq
+                    >= 10
+            }
+        })
+        .await,
+        "client1 must sync initial seq 10"
+    );
+    drop_core(core1).await;
+
+    // Daemon accumulates 400 more turns (800 more events -> latest_seq = 810) while client is offline.
+    for turn_no in 6..=405_u32 {
+        rt.store
+            .append_timeline_event(
+                agent_id,
+                1,
+                Some(&format!("t_{turn_no}")),
+                TimelinePayload::UserPrompt {
+                    message_id: format!("u_{turn_no}"),
+                    text: format!("LATE_PROMPT_{turn_no}"),
+                    badges: Vec::new(),
+                },
+            )
+            .expect("append late prompt");
+        rt.store
+            .append_timeline_event(
+                agent_id,
+                1,
+                Some(&format!("t_{turn_no}")),
+                TimelinePayload::AssistantMessage {
+                    item_id: format!("a_{turn_no}"),
+                    text: format!("LATE_ANSWER_{turn_no}"),
+                    streaming: false,
+                },
+            )
+            .expect("append late answer");
+    }
+
+    // Reopen same client DB with stale since_seq=10: daemon tail_limit=300 must jump straight to 511..810.
+    let core2 = open_core(client_db).await;
+    core2.connect_host_async(host_id1.clone());
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            let c = Arc::clone(&core2);
+            let hid = host_id1.clone();
+            async move {
+                c.host_detail(&hid)
+                    .is_some_and(|d| d.host.connection_state == HostConnectionState::OnlineDirect)
+            }
+        })
+        .await,
+        "client2 reconnects"
+    );
+    core2.open_agent_timeline(&host_id1, agent_id);
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            let c = Arc::clone(&core2);
+            let hid = host_id1.clone();
+            async move {
+                let d = c.agent_stage_delta_by_request(&AgentStageDeltaRequest {
+                    host_id: hid,
+                    agent_id: agent_id.into(),
+                    since_revision: 0,
+                    since_aux_revision: None,
+                    turn_limit: Some(50),
+                    since_window_start_turn_index: None,
+                });
+                d.latest_seq == 810 && d.has_older_history && d.oldest_loaded_seq >= 500
+            }
+        })
+        .await,
+        "stale cursor reopen must tail-jump to 511..810 with has_older_history=true"
+    );
+
+    let before_oldest = core2
+        .agent_stage_delta_by_request(&AgentStageDeltaRequest {
+            host_id: host_id1.clone(),
+            agent_id: agent_id.into(),
+            since_revision: 0,
+            since_aux_revision: None,
+            turn_limit: Some(200),
+            since_window_start_turn_index: None,
+        })
+        .oldest_loaded_seq;
+    assert!(
+        before_oldest >= 500,
+        "tail-jumped window starts at >=500, got {before_oldest}"
+    );
+    assert!(core2.load_older_agent_timeline(&host_id1, agent_id, 200));
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            let c = Arc::clone(&core2);
+            let hid = host_id1.clone();
+            async move {
+                let d = c.agent_stage_delta_by_request(&AgentStageDeltaRequest {
+                    host_id: hid,
+                    agent_id: agent_id.into(),
+                    since_revision: 0,
+                    since_aux_revision: None,
+                    turn_limit: Some(400),
+                    since_window_start_turn_index: None,
+                });
+                d.oldest_loaded_seq > 0 && d.oldest_loaded_seq < before_oldest
+            }
+        })
+        .await,
+        "load_older_agent_timeline must paginate backwards cleanly from tail-jumped cursor"
+    );
+
+    drop_core(core2).await;
+    drop(rt);
+}
+
+// ============================================================================
+// PITFALL 16: Daemon Restart Clears Wedged AwaitingPermission Shim (Preserving
+//             Sibling Live Shims)
+// ============================================================================
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pitfall_16_daemon_restart_clears_wedged_awaiting_permission_shim_and_preserves_siblings() {
+    install_mock_script(
+        &MOCK_ANTIGRAVITY_PATH,
+        ProviderKind::Antigravity,
+        "mock_agy_reg.py",
+        MOCK_ANTIGRAVITY_SCRIPT,
+    );
+    let agy_data_dir = base_tmp_dir()
+        .join(format!("orb_reg_mocks_{}", std::process::id()))
+        .join("agy_data");
+    std::fs::create_dir_all(&agy_data_dir).expect("mkdir agy_data");
+    orbit_providers::antigravity::set_agy_data_dir_override(Some(agy_data_dir.clone()));
+
+    let home = new_temp_dir("p16_h");
+    let work = new_temp_dir("p16_w");
+    init_git_repo(&work);
+    let work_str = work.to_string_lossy().to_string();
+
+    // Daemon #1: create two Antigravity agents with live detached `orbit shim`s:
+    //   1) `perm_agent_id`: paused inside its live shim waiting for human approval (`AwaitingPermission`)
+    //   2) `idle_agent_id`: healthy `Idle` sibling whose shim MUST stay alive & reattach across restart
+    let home_rt1 = home.to_path_buf();
+    let work_rt1 = work_str.clone();
+    let shims_dir = home.join("shims");
+    let (perm_agent_id, idle_pid_path, idle_shim_pid_before, perm_shim_pid) =
+        tokio::task::spawn_blocking(move || -> (String, PathBuf, u32, u32) {
+            let rt1_tokio = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("build rt1");
+            let out = rt1_tokio.block_on(async {
+                let shims_rt1 = home_rt1.join("shims");
+                let (addr, rt1) = spawn_embedded_daemon(home_rt1.clone(), None)
+                    .await
+                    .expect("spawn daemon 1");
+                let uri = rt1
+                    .build_pairing_offer(vec![format!("ws://{addr}/ws")], None)
+                    .expect("offer 1")
+                    .to_qr_uri()
+                    .expect("uri 1");
+                let (core1, host_id1) = open_and_connect_core(home_rt1.join("c16_1.db"), uri).await;
+
+                // 1) Sibling healthy Idle agent
+                core1.create_agent(
+                    &host_id1,
+                    &work_rt1,
+                    ProviderKind::Antigravity,
+                    SessionMode::FullAccess,
+                    "ECHO=P16_SIBLING_ALIVE",
+                    None,
+                );
+                assert!(
+                    wait_until(Duration::from_secs(15), || {
+                        let store = Arc::clone(&rt1.store);
+                        let sd = shims_rt1.clone();
+                        async move {
+                            let settled = store
+                                .list_agents_filtered(None, false, false, None)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .any(|a| {
+                                    a.provider == ProviderKind::Antigravity
+                                        && a.status == AgentStatus::Idle
+                                        && a.latest_seq >= 2
+                                });
+                            settled && list_shim_pid_files(&sd).len() == 1
+                        }
+                    })
+                    .await,
+                    "sibling agent must settle to Idle with live shim"
+                );
+                let idle_id = rt1
+                    .store
+                    .list_agents_filtered(None, false, false, None)
+                    .expect("list agents")
+                    .into_iter()
+                    .find(|a| a.status == AgentStatus::Idle)
+                    .expect("idle sibling")
+                    .agent_id;
+                let idle_pid_file = list_shim_pid_files(&shims_rt1)
+                    .into_iter()
+                    .next()
+                    .expect("idle sibling shim pid file");
+                let (idle_pid, _) =
+                    parse_shim_pid_record(&idle_pid_file).expect("parse idle sibling shim pid");
+
+                // 2) Agent paused in real `AwaitingPermission` inside a live detached shim
+                core1.create_agent(
+                    &host_id1,
+                    &work_rt1,
+                    ProviderKind::Antigravity,
+                    SessionMode::Default,
+                    "HOLD_PERM=ls_protected_dir",
+                    None,
+                );
+                assert!(
+                    wait_until(Duration::from_secs(15), || {
+                        let store = Arc::clone(&rt1.store);
+                        let orch = Arc::clone(&rt1.orchestrator);
+                        let idle_ref = idle_id.clone();
+                        let sd = shims_rt1.clone();
+                        async move {
+                            let awaiting_in_db = store
+                                .list_agents_filtered(None, false, false, None)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .any(|a| {
+                                    a.agent_id != idle_ref
+                                        && matches!(
+                                            a.status,
+                                            AgentStatus::AwaitingPermission { .. }
+                                        )
+                                });
+                            let has_live_perm =
+                                !orch.list_pending_permissions(None).await.is_empty();
+                            awaiting_in_db && has_live_perm && list_shim_pid_files(&sd).len() == 2
+                        }
+                    })
+                    .await,
+                    "permission agent must pause in AwaitingPermission with live pending gate"
+                );
+                let perm_id = rt1
+                    .store
+                    .list_agents_filtered(None, false, false, None)
+                    .expect("list agents")
+                    .into_iter()
+                    .find(|a| matches!(a.status, AgentStatus::AwaitingPermission { .. }))
+                    .expect("perm agent")
+                    .agent_id;
+                let perm_pid_file = list_shim_pid_files(&shims_rt1)
+                    .into_iter()
+                    .find(|p| *p != idle_pid_file)
+                    .expect("perm agent shim pid file");
+                let (perm_pid, _) =
+                    parse_shim_pid_record(&perm_pid_file).expect("parse perm agent shim pid");
+
+                // Tear down Daemon #1 WITHOUT killing detached shims (simulates hot-upgrade restart)
+                drop_core(core1).await;
+                drop(rt1);
+                (perm_id, idle_pid_file, idle_pid, perm_pid)
+            });
+            rt1_tokio.shutdown_timeout(Duration::from_millis(200));
+            out
+        })
+        .await
+        .expect("daemon 1 thread");
+    let _ = &shims_dir;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Simulate a legacy / unroutable wedged `AwaitingPermission` shim (no durable SQLite
+    // `pending_permission_requests` route, e.g., upgraded from a pre-durable-route daemon).
+    // Modern durable routes are reattached and remain answerable (covered by R20-03/R21-04/R22-04);
+    // here we verify `#116`'s isolation & cleanup for unroutable wedged shims.
+    {
+        let store = OrbitStore::open(home.join("orbit.db")).expect("open orbit.db");
+        store
+            .clear_pending_permission_requests_for_agent(&perm_agent_id)
+            .expect("clear durable permission route to simulate legacy wedged shim");
+    }
+
+    // Daemon #2 starts on the same `$ORBIT_HOME`:
+    // - Must NOT reattach the wedged `AwaitingPermission` shim into a ghost-approval deadlock.
+    // - Must settle its status -> `Closed`, clear `AttentionState::Permission`, resolve the open
+    //   timeline `PermissionRequest` as `"cancelled"`, emit recovery warning notice, keep
+    //   `needs_you == 0`, AND allow a follow-up prompt to resume cleanly.
+    // - Must KEEP the sibling `Idle` shim alive with the exact same PID (zero hot-upgrade impact).
+    let (addr2, rt2) = spawn_embedded_daemon(home.to_path_buf(), None)
+        .await
+        .expect("spawn daemon 2");
+    let uri2 = rt2
+        .build_pairing_offer(vec![format!("ws://{addr2}/ws")], None)
+        .expect("offer 2")
+        .to_qr_uri()
+        .expect("uri 2");
+    let (core2, host_id2) = open_and_connect_core(home.join("c16_2.db"), uri2).await;
+    core2.open_agent_timeline(&host_id2, &perm_agent_id);
+
+    assert!(
+        wait_until(Duration::from_secs(12), || {
+            let store = Arc::clone(&rt2.store);
+            let c = Arc::clone(&core2);
+            let hid = host_id2.clone();
+            let pid = perm_agent_id.clone();
+            async move {
+                let db_ok = store.get_agent(&pid).ok().flatten().is_some_and(|a| {
+                    a.status == AgentStatus::Closed && a.attention == AttentionState::None
+                });
+                let open_gates_cleared = store
+                    .list_unresolved_timeline_gates(&pid)
+                    .ok()
+                    .is_some_and(|(p, q)| p.is_empty() && q.is_empty());
+                let stage = c.agent_stage(&hid, &pid);
+                let has_notice = collect_stage_items(&stage).iter().any(|it| {
+                    matches!(
+                        it,
+                        TimelineItemView::Notice { level, message, .. }
+                            if level == "warning"
+                                && message.contains("Daemon restarted while awaiting approval")
+                    )
+                });
+                let briefing = c.personal_agent_briefing(None);
+                db_ok
+                    && open_gates_cleared
+                    && has_notice
+                    && stage.pending_permissions.is_empty()
+                    && briefing.counts.needs_you == 0
+            }
+        })
+        .await,
+        "Daemon #2 must clear wedged AwaitingPermission shim, settle open timeline gate, and drop needs_you to 0"
+    );
+
+    // Verify wedged shim exited while healthy sibling Idle shim survived with the exact same PID
+    assert!(
+        wait_until(Duration::from_secs(5), || async move {
+            !is_non_zombie_pid_alive(perm_shim_pid)
+        })
+        .await,
+        "Wedged AwaitingPermission shim (pid={perm_shim_pid}) must be stopped on restart"
+    );
+    let (idle_pid_after, _) =
+        parse_shim_pid_record(&idle_pid_path).expect("sibling shim pid file still exists");
+    assert_eq!(
+        idle_pid_after, idle_shim_pid_before,
+        "Healthy sibling Idle shim MUST survive daemon hot-upgrade untouched"
+    );
+    assert!(
+        is_non_zombie_pid_alive(idle_shim_pid_before),
+        "Healthy sibling Idle shim process must remain alive across restart"
+    );
+
+    // Follow-up prompt on the recovered agent must seamlessly resume and reply!
+    core2.send_prompt(&host_id2, &perm_agent_id, "ECHO=P16_RESUMED_OK");
+    assert!(
+        wait_until(Duration::from_secs(12), || {
+            let c = Arc::clone(&core2);
+            let hid = host_id2.clone();
+            let pid = perm_agent_id.clone();
+            async move { stage_settled_with_text(&c, &hid, &pid, "REPLY=P16_RESUMED_OK") }
+        })
+        .await,
+        "recovered session must resume cleanly and complete follow-up prompt"
+    );
+
+    drop_core(core2).await;
+    drop(rt2);
+}
+
+/// Pitfall 17: Shared Devbox multi-user mesh isolation & Scoped Mesh Token revocation disconnect.
+/// Prevents user A on a shared server from seeing user B's colliding host labels or agents,
+/// blocks host-wide RPCs on mesh-token sessions, blocks cross-mesh token revocation, and
+/// closes live mesh-token connections immediately upon revocation.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pitfall_17_shared_devbox_mesh_isolation_and_token_revocation() {
+    use orbit_client_core::{
+        ClientInboundEvent, HostRouteMode, SavedHostProfile, connect_smart_with_mesh_and_progress,
+    };
+    use orbit_protocol::{MeshMemberSpec, MeshScope, WireMessage};
+
+    init_orbit_exe_override();
+    install_mock_script(
+        &MOCK_CLAUDE_PATH,
+        ProviderKind::ClaudeCode,
+        "mock_claude_p17.py",
+        MOCK_CLAUDE_SCRIPT,
+    );
+
+    let home_dev = new_temp_dir("p17_dev");
+    let home_a = new_temp_dir("p17_a");
+    let home_b = new_temp_dir("p17_b");
+    let repo = new_temp_dir("p17_repo");
+    init_git_repo(&repo);
+
+    let (dev_addr, rt_dev) = spawn_embedded_daemon(home_dev.to_path_buf(), None)
+        .await
+        .expect("spawn dev");
+    let (a_addr, rt_a) = spawn_embedded_daemon(home_a.to_path_buf(), None)
+        .await
+        .expect("spawn a");
+    let (b_addr, rt_b) = spawn_embedded_daemon(home_b.to_path_buf(), None)
+        .await
+        .expect("spawn b");
+
+    let mk_peer = |rt: &Arc<DaemonRuntime>, addr: std::net::SocketAddr| MeshMemberSpec {
+        host_id: rt.host_info.host_id.clone(),
+        label: "MacBook Pro".into(),
+        daemon_pubkey_b64: rt.keypair.public_key_b64.clone(),
+        direct_endpoints: vec![format!("ws://{addr}/ws")],
+        relay_url: None,
+        auth_secret: rt.active_pairing_secret().expect("sec"),
+        token_id: None,
+        ssh_alias: None,
+        remote_daemon_port: None,
+        hostname: Some(rt.host_info.hostname.clone()),
+        available_providers: vec![ProviderKind::ClaudeCode],
+        updated_at_ms: 1_000,
+    };
+
+    rt_dev
+        .connected_hosts
+        .sync_mesh_members("mesh_a", vec![mk_peer(&rt_a, a_addr)], HashMap::new())
+        .await
+        .expect("sync a");
+    rt_dev
+        .connected_hosts
+        .sync_mesh_members("mesh_b", vec![mk_peer(&rt_b, b_addr)], HashMap::new())
+        .await
+        .expect("sync b");
+
+    let dev_sec = rt_dev.active_pairing_secret().expect("dev sec");
+    let mk_prof = |secret: &str| SavedHostProfile {
+        host_id: rt_dev.host_info.host_id.clone(),
+        hostname: rt_dev.host_info.hostname.clone(),
+        custom_name: None,
+        ssh_alias: None,
+        route_mode: HostRouteMode::DirectOnly,
+        remote_daemon_port: 6868,
+        custom_direct_endpoint: None,
+        daemon_pubkey_b64: rt_dev.keypair.public_key_b64.clone(),
+        direct_endpoints: vec![format!("ws://{dev_addr}/ws")],
+        relay_url: None,
+        pairing_secret: secret.to_string(),
+        pairing_secret_updated_at_ms: 0,
+        mesh_participate: true,
+        state: HostConnectionState::Disconnected,
+    };
+
+    let master_a =
+        connect_smart_with_mesh_and_progress(&mk_prof(&dev_sec), &[], None, Some("mesh_a"), |_| {})
+            .await
+            .expect("master_a");
+    let master_b =
+        connect_smart_with_mesh_and_progress(&mk_prof(&dev_sec), &[], None, Some("mesh_b"), |_| {})
+            .await
+            .expect("master_b");
+
+    // Issue mesh tokens for mesh_a and mesh_b
+    let req_ta = Uuid::new_v4();
+    let (tok_a, tok_a_sec) = match master_a
+        .request(
+            WireMessage::IssueMeshToken {
+                request_id: req_ta,
+                mesh_id: "mesh_a".into(),
+                peer_host_id: rt_a.host_info.host_id.clone(),
+                label: Some("A".into()),
+                allowed_host_ids: Vec::new(),
+                ttl_secs: Some(600),
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::MeshTokenIssued { request_id, .. } if *request_id == req_ta),
+        )
+        .await
+        .expect("issue tok_a")
+    {
+        WireMessage::MeshTokenIssued { token, secret, .. } => (token, secret),
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let req_tb = Uuid::new_v4();
+    let (tok_b, _tok_b_sec) = match master_b
+        .request(
+            WireMessage::IssueMeshToken {
+                request_id: req_tb,
+                mesh_id: "mesh_b".into(),
+                peer_host_id: rt_b.host_info.host_id.clone(),
+                label: Some("B".into()),
+                allowed_host_ids: Vec::new(),
+                ttl_secs: Some(600),
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::MeshTokenIssued { request_id, .. } if *request_id == req_tb),
+        )
+        .await
+        .expect("issue tok_b")
+    {
+        WireMessage::MeshTokenIssued { token, secret, .. } => (token, secret),
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let sess_a = connect_smart_with_mesh_and_progress(
+        &mk_prof(&tok_a_sec),
+        &[],
+        None,
+        Some("mesh_a"),
+        |_| {},
+    )
+    .await
+    .expect("connect with mesh token A");
+    let mut rx_a = sess_a.subscribe();
+
+    // Host-wide RPCs blocked on tok_a
+    let lreq = Uuid::new_v4();
+    let lres = sess_a
+        .request(
+            WireMessage::ListConnectedHosts {
+                request_id: lreq,
+                mesh_id: None,
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::RpcError { request_id: Some(r), .. } if *r == lreq),
+        )
+        .await
+        .expect("ListConnectedHosts on mesh token");
+    assert!(matches!(
+        lres,
+        WireMessage::RpcError { code, .. } if code == "mesh_token_forbidden"
+    ));
+
+    // Agent inside mesh_a sees only rt_a via discover_fleet_router_hosts_for_scope
+    let hosts_a = rt_dev
+        .personal_router
+        .discover_fleet_router_hosts_for_scope(
+            MeshScope::new("mesh_a", Vec::<String>::new()).as_ref(),
+        )
+        .await;
+    assert!(hosts_a.iter().any(|h| h.host_id == rt_a.host_info.host_id));
+    assert!(!hosts_a.iter().any(|h| h.host_id == rt_b.host_info.host_id));
+
+    // Cross-mesh revoke by master_a (mesh_id omitted) MUST NOT revoke tok_b
+    let xrev = Uuid::new_v4();
+    let _ = master_a
+        .request(
+            WireMessage::RevokeMeshToken {
+                request_id: xrev,
+                token_id: Some(tok_b.token_id.clone()),
+                mesh_id: None,
+                peer_host_id: None,
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::Ack { request_id } if *request_id == xrev),
+        )
+        .await
+        .expect("xrev ack");
+    assert!(
+        rt_dev
+            .store
+            .list_active_mesh_tokens(chrono::Utc::now())
+            .expect("active tokens")
+            .iter()
+            .any(|t| t.token_id == tok_b.token_id)
+    );
+
+    // Revoking tok_a disconnects sess_a immediately
+    let rrev = Uuid::new_v4();
+    let _ = master_a
+        .request(
+            WireMessage::RevokeMeshToken {
+                request_id: rrev,
+                token_id: Some(tok_a.token_id),
+                mesh_id: Some("mesh_a".into()),
+                peer_host_id: None,
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::Ack { request_id } if *request_id == rrev),
+        )
+        .await
+        .expect("revoke tok_a");
+
+    let mut closed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(250), rx_a.recv()).await {
+            Ok(Ok(ClientInboundEvent::Disconnected))
+            | Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                closed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        closed,
+        "revoking mesh token A must immediately close session"
+    );
+
+    drop((sess_a, master_a, master_b));
 }

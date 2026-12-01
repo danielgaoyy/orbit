@@ -264,7 +264,7 @@ export struct ContextOccupancyPill {
         if (this.showBreakdownPopup) {
           void this.store.refreshContextOccupancy();
         }
-        this.store.triggerHaptic(6);
+        this.store.triggerHapticPreset('selection');
       })
     }
   }

@@ -1169,11 +1169,15 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func sendTerminalKeysSlot(hostId: String, slot: UInt8, keys: String) 
     
+    func setAccountDefaultMode(mode: FfiSessionMode, updatedAtMs: Int64) 
+    
     func setAgentConfig(hostId: String, agentId: String, model: String?, effort: FfiReasoningEffort?) 
     
     func setAgentFastMode(hostId: String, agentId: String, fastMode: Bool) 
     
     func setAgentPinned(hostId: String, agentId: String, pinned: Bool) 
+    
+    func setHostMeshParticipate(hostId: String, participate: Bool) throws  -> FfiHostCard
     
     func setSessionMode(hostId: String, agentId: String, mode: FfiSessionMode) 
     
@@ -2916,6 +2920,16 @@ open func sendTerminalKeysSlot(hostId: String, slot: UInt8, keys: String)  {try!
 }
 }
     
+open func setAccountDefaultMode(mode: FfiSessionMode, updatedAtMs: Int64)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_account_default_mode(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeFfiSessionMode_lower(mode),
+        FfiConverterInt64.lower(updatedAtMs),uniffiCallStatus
+    )
+}
+}
+    
 open func setAgentConfig(hostId: String, agentId: String, model: String?, effort: FfiReasoningEffort?)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_agent_config(
@@ -2948,6 +2962,17 @@ open func setAgentPinned(hostId: String, agentId: String, pinned: Bool)  {try! r
         FfiConverterBool.lower(pinned),uniffiCallStatus
     )
 }
+}
+    
+open func setHostMeshParticipate(hostId: String, participate: Bool)throws  -> FfiHostCard  {
+    return try  FfiConverterTypeFfiHostCard_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_host_mesh_participate(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterBool.lower(participate),uniffiCallStatus
+    )
+})
 }
     
 open func setSessionMode(hostId: String, agentId: String, mode: FfiSessionMode)  {try! rustCall() {
@@ -4063,6 +4088,7 @@ public struct AgentSummary: Equatable, Hashable {
     public var labels: [String: String]
     public var attention: AttentionState
     public var lastActivityAt: Rfc3339Timestamp?
+    public var lastHumanPromptAt: Rfc3339Timestamp?
     public var queuedPrompts: [QueuedPromptView]
     public var readSeq: UInt64
     public var isPinned: Bool
@@ -4076,7 +4102,7 @@ public struct AgentSummary: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: ProviderKind, model: String?, effort: ReasoningEffort?, fastMode: Bool, mode: SessionMode, status: AgentStatus, parentAgentId: String?, parentHostId: String?, latestSeq: UInt64, timelineEpoch: UInt64, createdAt: Rfc3339Timestamp, updatedAt: Rfc3339Timestamp, archivedAt: Rfc3339Timestamp?, background: Bool, autoArchive: Bool, profileId: String?, labels: [String: String], attention: AttentionState, lastActivityAt: Rfc3339Timestamp?, queuedPrompts: [QueuedPromptView], readSeq: UInt64, isPinned: Bool, pinnedOrder: Int64, handle: String?, clusterSuggestion: WorkspaceClusterSuggestion?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?) {
+    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: ProviderKind, model: String?, effort: ReasoningEffort?, fastMode: Bool, mode: SessionMode, status: AgentStatus, parentAgentId: String?, parentHostId: String?, latestSeq: UInt64, timelineEpoch: UInt64, createdAt: Rfc3339Timestamp, updatedAt: Rfc3339Timestamp, archivedAt: Rfc3339Timestamp?, background: Bool, autoArchive: Bool, profileId: String?, labels: [String: String], attention: AttentionState, lastActivityAt: Rfc3339Timestamp?, lastHumanPromptAt: Rfc3339Timestamp?, queuedPrompts: [QueuedPromptView], readSeq: UInt64, isPinned: Bool, pinnedOrder: Int64, handle: String?, clusterSuggestion: WorkspaceClusterSuggestion?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?) {
         self.agentId = agentId
         self.workspaceId = workspaceId
         self.cwd = cwd
@@ -4100,6 +4126,7 @@ public struct AgentSummary: Equatable, Hashable {
         self.labels = labels
         self.attention = attention
         self.lastActivityAt = lastActivityAt
+        self.lastHumanPromptAt = lastHumanPromptAt
         self.queuedPrompts = queuedPrompts
         self.readSeq = readSeq
         self.isPinned = isPinned
@@ -4151,6 +4178,7 @@ public struct FfiConverterTypeAgentSummary: FfiConverterRustBuffer {
                 labels: FfiConverterDictionaryStringString.read(from: &buf), 
                 attention: FfiConverterTypeAttentionState.read(from: &buf), 
                 lastActivityAt: FfiConverterOptionTypeRfc3339Timestamp.read(from: &buf), 
+                lastHumanPromptAt: FfiConverterOptionTypeRfc3339Timestamp.read(from: &buf), 
                 queuedPrompts: FfiConverterSequenceTypeQueuedPromptView.read(from: &buf), 
                 readSeq: FfiConverterUInt64.read(from: &buf), 
                 isPinned: FfiConverterBool.read(from: &buf), 
@@ -4188,6 +4216,7 @@ public struct FfiConverterTypeAgentSummary: FfiConverterRustBuffer {
         FfiConverterDictionaryStringString.write(value.labels, into: &buf)
         FfiConverterTypeAttentionState.write(value.attention, into: &buf)
         FfiConverterOptionTypeRfc3339Timestamp.write(value.lastActivityAt, into: &buf)
+        FfiConverterOptionTypeRfc3339Timestamp.write(value.lastHumanPromptAt, into: &buf)
         FfiConverterSequenceTypeQueuedPromptView.write(value.queuedPrompts, into: &buf)
         FfiConverterUInt64.write(value.readSeq, into: &buf)
         FfiConverterBool.write(value.isPinned, into: &buf)
@@ -4862,15 +4891,18 @@ public struct FfiAgentCard: Equatable, Hashable {
     public var attentionLabel: String?
     public var latestSeq: UInt64
     public var createdAtRfc3339: String?
+    public var lastHumanPromptAtRfc3339: String?
     public var updatedAtRfc3339: String
     public var isPinned: Bool
     public var seenSeq: UInt64
     public var isUnread: Bool
     public var queuedPrompts: [FfiQueuedPrompt]
+    public var labels: [String: String]
+    public var isPersonalRouter: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: FfiProviderKind, providerLabel: String, model: String?, effort: FfiReasoningEffort?, fastMode: Bool, mode: FfiSessionMode, statusLabel: String, isRunning: Bool, hasBackgroundTasks: Bool, hasArmedTimers: Bool, isAwaitingPermission: Bool, parentAgentId: String?, parentHostId: String?, archivedAtRfc3339: String?, handle: String?, clusterSuggestion: FfiWorkspaceClusterSuggestion?, worktreeBranch: String?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?, attentionLabel: String?, latestSeq: UInt64, createdAtRfc3339: String?, updatedAtRfc3339: String, isPinned: Bool, seenSeq: UInt64, isUnread: Bool, queuedPrompts: [FfiQueuedPrompt]) {
+    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: FfiProviderKind, providerLabel: String, model: String?, effort: FfiReasoningEffort?, fastMode: Bool, mode: FfiSessionMode, statusLabel: String, isRunning: Bool, hasBackgroundTasks: Bool, hasArmedTimers: Bool, isAwaitingPermission: Bool, parentAgentId: String?, parentHostId: String?, archivedAtRfc3339: String?, handle: String?, clusterSuggestion: FfiWorkspaceClusterSuggestion?, worktreeBranch: String?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?, attentionLabel: String?, latestSeq: UInt64, createdAtRfc3339: String?, lastHumanPromptAtRfc3339: String?, updatedAtRfc3339: String, isPinned: Bool, seenSeq: UInt64, isUnread: Bool, queuedPrompts: [FfiQueuedPrompt], labels: [String: String], isPersonalRouter: Bool) {
         self.agentId = agentId
         self.workspaceId = workspaceId
         self.cwd = cwd
@@ -4899,11 +4931,14 @@ public struct FfiAgentCard: Equatable, Hashable {
         self.attentionLabel = attentionLabel
         self.latestSeq = latestSeq
         self.createdAtRfc3339 = createdAtRfc3339
+        self.lastHumanPromptAtRfc3339 = lastHumanPromptAtRfc3339
         self.updatedAtRfc3339 = updatedAtRfc3339
         self.isPinned = isPinned
         self.seenSeq = seenSeq
         self.isUnread = isUnread
         self.queuedPrompts = queuedPrompts
+        self.labels = labels
+        self.isPersonalRouter = isPersonalRouter
     }
 
     
@@ -4950,11 +4985,14 @@ public struct FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer {
                 attentionLabel: FfiConverterOptionString.read(from: &buf), 
                 latestSeq: FfiConverterUInt64.read(from: &buf), 
                 createdAtRfc3339: FfiConverterOptionString.read(from: &buf), 
+                lastHumanPromptAtRfc3339: FfiConverterOptionString.read(from: &buf), 
                 updatedAtRfc3339: FfiConverterString.read(from: &buf), 
                 isPinned: FfiConverterBool.read(from: &buf), 
                 seenSeq: FfiConverterUInt64.read(from: &buf), 
                 isUnread: FfiConverterBool.read(from: &buf), 
-                queuedPrompts: FfiConverterSequenceTypeFfiQueuedPrompt.read(from: &buf)
+                queuedPrompts: FfiConverterSequenceTypeFfiQueuedPrompt.read(from: &buf), 
+                labels: FfiConverterDictionaryStringString.read(from: &buf), 
+                isPersonalRouter: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -4987,11 +5025,14 @@ public struct FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.attentionLabel, into: &buf)
         FfiConverterUInt64.write(value.latestSeq, into: &buf)
         FfiConverterOptionString.write(value.createdAtRfc3339, into: &buf)
+        FfiConverterOptionString.write(value.lastHumanPromptAtRfc3339, into: &buf)
         FfiConverterString.write(value.updatedAtRfc3339, into: &buf)
         FfiConverterBool.write(value.isPinned, into: &buf)
         FfiConverterUInt64.write(value.seenSeq, into: &buf)
         FfiConverterBool.write(value.isUnread, into: &buf)
         FfiConverterSequenceTypeFfiQueuedPrompt.write(value.queuedPrompts, into: &buf)
+        FfiConverterDictionaryStringString.write(value.labels, into: &buf)
+        FfiConverterBool.write(value.isPersonalRouter, into: &buf)
     }
 }
 
@@ -8011,13 +8052,14 @@ public struct FfiGitReview: Equatable, Hashable {
     public var ahead: UInt32
     public var behind: UInt32
     public var selectedPath: String?
+    public var statusReverifyPending: Bool
     public var rawDiff: String
     public var changedFiles: [FfiGitFileEntry]
     public var diffFiles: [FfiDiffFile]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(revision: UInt64, hostId: String, cwd: String, isGitRepo: Bool, branch: String?, upstream: String?, ahead: UInt32, behind: UInt32, selectedPath: String?, rawDiff: String, changedFiles: [FfiGitFileEntry], diffFiles: [FfiDiffFile]) {
+    public init(revision: UInt64, hostId: String, cwd: String, isGitRepo: Bool, branch: String?, upstream: String?, ahead: UInt32, behind: UInt32, selectedPath: String?, statusReverifyPending: Bool, rawDiff: String, changedFiles: [FfiGitFileEntry], diffFiles: [FfiDiffFile]) {
         self.revision = revision
         self.hostId = hostId
         self.cwd = cwd
@@ -8027,6 +8069,7 @@ public struct FfiGitReview: Equatable, Hashable {
         self.ahead = ahead
         self.behind = behind
         self.selectedPath = selectedPath
+        self.statusReverifyPending = statusReverifyPending
         self.rawDiff = rawDiff
         self.changedFiles = changedFiles
         self.diffFiles = diffFiles
@@ -8057,6 +8100,7 @@ public struct FfiConverterTypeFfiGitReview: FfiConverterRustBuffer {
                 ahead: FfiConverterUInt32.read(from: &buf), 
                 behind: FfiConverterUInt32.read(from: &buf), 
                 selectedPath: FfiConverterOptionString.read(from: &buf), 
+                statusReverifyPending: FfiConverterBool.read(from: &buf), 
                 rawDiff: FfiConverterString.read(from: &buf), 
                 changedFiles: FfiConverterSequenceTypeFfiGitFileEntry.read(from: &buf), 
                 diffFiles: FfiConverterSequenceTypeFfiDiffFile.read(from: &buf)
@@ -8073,6 +8117,7 @@ public struct FfiConverterTypeFfiGitReview: FfiConverterRustBuffer {
         FfiConverterUInt32.write(value.ahead, into: &buf)
         FfiConverterUInt32.write(value.behind, into: &buf)
         FfiConverterOptionString.write(value.selectedPath, into: &buf)
+        FfiConverterBool.write(value.statusReverifyPending, into: &buf)
         FfiConverterString.write(value.rawDiff, into: &buf)
         FfiConverterSequenceTypeFfiGitFileEntry.write(value.changedFiles, into: &buf)
         FfiConverterSequenceTypeFfiDiffFile.write(value.diffFiles, into: &buf)
@@ -8487,10 +8532,11 @@ public struct FfiHostCard: Equatable, Hashable {
     public var pendingApprovalCount: UInt32
     public var supportsServerQueue: Bool
     public var isLocal: Bool
+    public var meshParticipate: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(hostId: String, displayName: String, hostname: String, customName: String?, sshAlias: String?, routeMode: FfiHostRouteMode, remoteDaemonPort: UInt16, customDirectEndpoint: String?, viaSshTunnel: Bool, lastPingMs: UInt32?, daemonVersion: String?, daemonProtocolVersion: UInt32?, clientProtocolVersion: UInt32, osArch: String?, daemonPubkeyB64: String, directEndpoints: [String], relayUrl: String?, connectionState: FfiConnectionState, lastError: String?, availableProviders: [FfiProviderKind], workspaceCount: UInt32, agentCount: UInt32, pendingApprovalCount: UInt32, supportsServerQueue: Bool, isLocal: Bool) {
+    public init(hostId: String, displayName: String, hostname: String, customName: String?, sshAlias: String?, routeMode: FfiHostRouteMode, remoteDaemonPort: UInt16, customDirectEndpoint: String?, viaSshTunnel: Bool, lastPingMs: UInt32?, daemonVersion: String?, daemonProtocolVersion: UInt32?, clientProtocolVersion: UInt32, osArch: String?, daemonPubkeyB64: String, directEndpoints: [String], relayUrl: String?, connectionState: FfiConnectionState, lastError: String?, availableProviders: [FfiProviderKind], workspaceCount: UInt32, agentCount: UInt32, pendingApprovalCount: UInt32, supportsServerQueue: Bool, isLocal: Bool, meshParticipate: Bool) {
         self.hostId = hostId
         self.displayName = displayName
         self.hostname = hostname
@@ -8516,6 +8562,7 @@ public struct FfiHostCard: Equatable, Hashable {
         self.pendingApprovalCount = pendingApprovalCount
         self.supportsServerQueue = supportsServerQueue
         self.isLocal = isLocal
+        self.meshParticipate = meshParticipate
     }
 
     
@@ -8558,7 +8605,8 @@ public struct FfiConverterTypeFfiHostCard: FfiConverterRustBuffer {
                 agentCount: FfiConverterUInt32.read(from: &buf), 
                 pendingApprovalCount: FfiConverterUInt32.read(from: &buf), 
                 supportsServerQueue: FfiConverterBool.read(from: &buf), 
-                isLocal: FfiConverterBool.read(from: &buf)
+                isLocal: FfiConverterBool.read(from: &buf), 
+                meshParticipate: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -8588,6 +8636,7 @@ public struct FfiConverterTypeFfiHostCard: FfiConverterRustBuffer {
         FfiConverterUInt32.write(value.pendingApprovalCount, into: &buf)
         FfiConverterBool.write(value.supportsServerQueue, into: &buf)
         FfiConverterBool.write(value.isLocal, into: &buf)
+        FfiConverterBool.write(value.meshParticipate, into: &buf)
     }
 }
 
@@ -27772,6 +27821,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_send_terminal_keys_slot() != 21579) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_account_default_mode() != 41375) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_config() != 45534) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -27779,6 +27831,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_pinned() != 42859) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_host_mesh_participate() != 4424) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_session_mode() != 39379) {

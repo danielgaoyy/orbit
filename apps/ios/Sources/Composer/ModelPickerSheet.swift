@@ -65,7 +65,7 @@ struct ModelPickerPopoverView: View {
         let providerKey = "\(effectiveBrowsedProvider)"
 
         if effectiveBrowsedProvider == store.selectedProvider,
-           let rawModel = store.selectedModel,
+           let rawModel = store.effectiveResolvedModelId,
            !rawModel.isEmpty,
            !catalogModels.contains(where: { $0.id.caseInsensitiveCompare(rawModel) == .orderedSame }) {
             let key = OrbitAgentLogic.modelDedupeKey(providerId: providerKey, rawModelId: rawModel)
@@ -105,12 +105,12 @@ struct ModelPickerPopoverView: View {
 
     private var resolvedSelectedModelIdOnBrowsed: String? {
         if effectiveBrowsedProvider == store.selectedProvider,
-           let selected = store.selectedModel,
+           let selected = store.effectiveResolvedModelId,
            let matched = browsedRows.first(where: { $0.id.caseInsensitiveCompare(selected) == .orderedSame }) {
             return matched.id
         }
         if effectiveBrowsedProvider == store.selectedProvider,
-           let selected = store.selectedModel,
+           let selected = store.effectiveResolvedModelId,
            !selected.isEmpty {
             return selected
         }
@@ -140,13 +140,6 @@ struct ModelPickerPopoverView: View {
         let isActiveOnProvider = (effectiveBrowsedProvider == store.selectedProvider)
             && (resolvedSelectedModelIdOnBrowsed?.caseInsensitiveCompare(row.id) == .orderedSame)
         let desired = isActiveOnProvider ? store.selectedEffort : row.defaultEffort
-        if let resolved = store.resolvedModelSelection(
-            provider: effectiveBrowsedProvider,
-            desiredModel: row.id,
-            desiredEffort: desired
-        )?.selectedEffort {
-            return resolved
-        }
         let spec = catalog.models.first(where: { $0.id.caseInsensitiveCompare(row.id) == .orderedSame })
         if let supported = resolveSupportedEffortForModel(
             spec: spec,

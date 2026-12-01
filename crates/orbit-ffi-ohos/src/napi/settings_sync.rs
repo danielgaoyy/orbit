@@ -76,6 +76,17 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
+    pub fn set_host_mesh_participate_json(
+        &self,
+        host_id: String,
+        participate: bool,
+    ) -> Result<String> {
+        self.facade
+            .set_host_mesh_participate_json(&host_id, participate)
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
     pub fn refresh_provider_models(&self, host_id: String, force_refresh: bool) {
         self.facade.refresh_provider_models(&host_id, force_refresh);
     }
@@ -572,28 +583,6 @@ impl OrbitHarmonyCore {
     ) -> AsyncTask<MobileRpcTask<String>> {
         run_mobile_job(&self.facade, move |facade| {
             facade.upgrade_host_daemon_over_wire(host_id, target_version)
-        })
-    }
-
-    #[napi]
-    pub fn upsert_custom_acp_agent_json(
-        &self,
-        host_id: String,
-        spec_json: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
-            facade.upsert_custom_acp_agent_json(&host_id, &spec_json)
-        })
-    }
-
-    #[napi]
-    pub fn upsert_permission_rule_json(
-        &self,
-        host_id: String,
-        rule_json: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
-            facade.upsert_permission_rule_json(host_id, rule_json)
         })
     }
 }

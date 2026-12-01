@@ -28,6 +28,10 @@ import {
 import { useI18n } from "@/lib/i18n";
 import { useImeCompositionGuard } from "@/lib/ime";
 import { normalizeProjectPath } from "@/lib/projects";
+import {
+  compareAgentsByRecentHumanPrompt,
+  sortWorkspaceGroupsByRecentHumanPrompt,
+} from "@/components/sidebar/sidebar-model";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -168,7 +172,7 @@ const WorkspacePeerStripContent = memo(function WorkspacePeerStripContent() {
           !a.background &&
           !isSubagentCard(a),
       )
-      .sort((a, b) => a.updated_at_rfc3339.localeCompare(b.updated_at_rfc3339));
+      .sort(compareAgentsByRecentHumanPrompt);
   }, [hostDetail, activeAgent]);
 
   const rootCwd =
@@ -177,19 +181,18 @@ const WorkspacePeerStripContent = memo(function WorkspacePeerStripContent() {
 
   const projectGroups = useMemo(() => {
     if (!hostDetail || !activeAgent) return [];
-    return hostDetail.workspaces
-      .filter((w) => {
-        if (!w.is_curated || w.archived_at || w.background) return false;
-        const wRoot = normalizeProjectPath(w.project_root || w.source_cwd || w.cwd);
-        const wCwd = normalizeProjectPath(w.cwd);
-        return (
-          wRoot === normRootCwd ||
-          wCwd === normRootCwd ||
-          wRoot.startsWith(`${normRootCwd}/`) ||
-          normRootCwd.startsWith(`${wRoot}/`)
-        );
-      })
-      .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    const filtered = hostDetail.workspaces.filter((w) => {
+      if (!w.is_curated || w.archived_at || w.background) return false;
+      const wRoot = normalizeProjectPath(w.project_root || w.source_cwd || w.cwd);
+      const wCwd = normalizeProjectPath(w.cwd);
+      return (
+        wRoot === normRootCwd ||
+        wCwd === normRootCwd ||
+        wRoot.startsWith(`${normRootCwd}/`) ||
+        normRootCwd.startsWith(`${wRoot}/`)
+      );
+    });
+    return sortWorkspaceGroupsByRecentHumanPrompt(filtered, hostDetail.agents);
   }, [hostDetail, activeAgent, normRootCwd]);
 
   const workspaceEvents = useMemo(() => {

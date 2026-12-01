@@ -54,7 +54,7 @@ struct OrbitWebviewLightboxContent {
           OrbitCopyIconButton({
             content: this.sourceText,
             toastLabel: this.kind === 'math' ? 'Copied LaTeX' : 'Copied diagram source',
-            accessibilityLabel: this.kind === 'math' ? 'Copy LaTeX' : 'Copy diagram source',
+            accessibilityLabel: $r('app.string.action_copy'),
             buttonSize: OrbitTokens.HIT_COMPACT
           })
         }

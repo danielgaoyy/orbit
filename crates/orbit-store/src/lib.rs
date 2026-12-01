@@ -67,7 +67,7 @@ pub(crate) const AGENT_SELECT_COLS: &str =
     status_json, parent_agent_id, latest_seq, created_at, updated_at, effort_json,
     parent_host_id, archived_at, background, auto_archive, profile_id, labels_json,
     attention_state, last_activity_at, timeline_epoch, read_seq, is_pinned, pinned_order,
-    handle, cluster_suggestion_json, task_summary, forked_from_agent_id, forked_at_seq, fast_mode, acp_agent_id";
+    handle, cluster_suggestion_json, task_summary, forked_from_agent_id, forked_at_seq, fast_mode, acp_agent_id, last_human_prompt_at";
 
 /// Atomic result of [`OrbitStore::clone_timeline_events_up_to`], computed inside the same
 /// `IMMEDIATE` transaction as the copy so callers avoid TOCTOU races.
@@ -99,6 +99,10 @@ pub struct StoredHostMeta {
     pub bridge_host_ids: Vec<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Persisted remote/local host profile stored in the client's local SQLite replica.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredHostProfile {
@@ -109,6 +113,8 @@ pub struct StoredHostProfile {
     pub relay_url: Option<String>,
     #[serde(default)]
     pub pairing_secret: String,
+    #[serde(default = "default_true")]
+    pub mesh_participate: bool,
     #[serde(default)]
     pub meta: StoredHostMeta,
 }
@@ -1088,6 +1094,7 @@ impl OrbitStore {
                 direct_endpoints_json TEXT NOT NULL,
                 relay_url             TEXT,
                 pairing_secret        TEXT NOT NULL DEFAULT '',
+                mesh_participate      INTEGER NOT NULL DEFAULT 1,
                 meta_json             TEXT,
                 updated_at            TEXT NOT NULL
             );
@@ -1814,6 +1821,7 @@ impl OrbitStore {
                 "TEXT NOT NULL DEFAULT ''",
             ),
             ("agents", "shim_instance_id", "TEXT NOT NULL DEFAULT ''"),
+            ("agents", "last_human_prompt_at", "TEXT"),
             ("client_replica_agents", "forked_from_agent_id", "TEXT"),
             ("client_replica_agents", "forked_at_seq", "INTEGER"),
             (
@@ -1822,6 +1830,7 @@ impl OrbitStore {
                 "INTEGER NOT NULL DEFAULT 0",
             ),
             ("client_replica_agents", "acp_agent_id", "TEXT"),
+            ("client_replica_agents", "last_human_prompt_at", "TEXT"),
             ("agent_profiles", "fast_mode", "INTEGER NOT NULL DEFAULT 0"),
             ("agent_profiles", "acp_agent_id", "TEXT"),
             ("client_hosts", "pairing_secret", "TEXT NOT NULL DEFAULT ''"),
@@ -1840,9 +1849,15 @@ impl OrbitStore {
                 "request_payload",
                 "TEXT NOT NULL DEFAULT ''",
             ),
+            (
+                "client_hosts",
+                "mesh_participate",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
         ] {
             ensure_table_column(&conn, table, col, col_type)?;
         }
+        backfill_last_human_prompt_at(&mut conn)?;
         artifacts::migrate_artifacts_schema(&conn)?;
         usage::migrate_usage_schema(&conn)?;
         timers::migrate_conditional_timers_schema(&conn)?;
@@ -1944,7 +1959,8 @@ impl OrbitStore {
         agent: &AgentSummary,
         persistence_ref: Option<&str>,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let provider_json = serde_json::to_string(&agent.provider)?;
         let effort_json = agent
             .effort
@@ -1969,7 +1985,20 @@ impl OrbitStore {
             .transpose()
             .map_err(|_| StoreError::InvalidArgument("forked_at_seq exceeds i64".into()))?;
 
-        conn.execute(
+        let existing_human_prompt_at: Option<DateTime<Utc>> = tx
+            .query_row(
+                "SELECT last_human_prompt_at FROM agents WHERE agent_id = ?1",
+                params![agent.agent_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .as_deref()
+            .and_then(parse_ts_opt);
+        let merged_human_prompt_at =
+            max_opt_utc(existing_human_prompt_at, agent.last_human_prompt_at);
+
+        tx.execute(
             "
             INSERT INTO agents (
                 agent_id, workspace_id, cwd, title, provider_json, model, effort_json,
@@ -1977,9 +2006,9 @@ impl OrbitStore {
                 latest_seq, timeline_epoch, created_at, updated_at, archived_at, background, auto_archive,
                 profile_id, labels_json, attention_state, last_activity_at,
                 read_seq, is_pinned, pinned_order, handle, cluster_suggestion_json, task_summary,
-                forked_from_agent_id, forked_at_seq, fast_mode, acp_agent_id
+                forked_from_agent_id, forked_at_seq, fast_mode, acp_agent_id, last_human_prompt_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34)
             ON CONFLICT(agent_id) DO UPDATE SET
                 workspace_id = excluded.workspace_id,
                 title = excluded.title,
@@ -2009,7 +2038,8 @@ impl OrbitStore {
                 forked_from_agent_id = COALESCE(excluded.forked_from_agent_id, agents.forked_from_agent_id),
                 forked_at_seq = COALESCE(excluded.forked_at_seq, agents.forked_at_seq),
                 fast_mode = excluded.fast_mode,
-                acp_agent_id = COALESCE(excluded.acp_agent_id, agents.acp_agent_id)
+                acp_agent_id = COALESCE(excluded.acp_agent_id, agents.acp_agent_id),
+                last_human_prompt_at = excluded.last_human_prompt_at
             ",
             params![
                 agent.agent_id,
@@ -2045,9 +2075,24 @@ impl OrbitStore {
                 forked_at_seq_i64,
                 i32::from(agent.fast_mode),
                 agent.acp_agent_id,
+                merged_human_prompt_at.map(|t| t.to_rfc3339()),
             ],
         )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Monotonically advance `agents.last_human_prompt_at` without touching `updated_at` or `last_activity_at`.
+    pub fn touch_agent_human_prompt_at(
+        &self,
+        agent_id: &str,
+        at: DateTime<Utc>,
+    ) -> Result<DateTime<Utc>, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let effective = advance_agent_human_prompt_at_conn(&tx, agent_id, at)?;
+        tx.commit()?;
+        Ok(effective)
     }
 
     pub fn get_agent(&self, agent_id: &str) -> Result<Option<AgentSummary>, StoreError> {
@@ -2070,24 +2115,82 @@ impl OrbitStore {
         display_prompt: &str,
         badges: &[PromptBadge],
     ) -> Result<QueuedPromptView, StoreError> {
+        self.enqueue_agent_prompt_with_human_flag(
+            agent_id,
+            queue_id,
+            wire_prompt,
+            display_prompt,
+            badges,
+            true,
+        )
+    }
+
+    pub fn enqueue_agent_prompt_with_human_flag(
+        &self,
+        agent_id: &str,
+        queue_id: &str,
+        wire_prompt: &str,
+        display_prompt: &str,
+        badges: &[PromptBadge],
+        record_human_prompt: bool,
+    ) -> Result<QueuedPromptView, StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Never let a client-supplied `queue_id` collide with and overwrite another agent's row,
+        // and treat retrying the same `(agent_id, queue_id)` as idempotent without re-advancing
+        // `last_human_prompt_at`.
+        let existing_row: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT agent_id, display_prompt, badges_json, created_at
+                 FROM agent_queued_prompts
+                 WHERE queue_id = ?1",
+                params![queue_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        if let Some((owner, existing_display, existing_badges_json, existing_created_at)) =
+            &existing_row
+            && owner == agent_id
+        {
+            let existing_badges: Vec<PromptBadge> =
+                serde_json::from_str(existing_badges_json).unwrap_or_default();
+            tx.commit()?;
+            return Ok(QueuedPromptView {
+                queue_id: queue_id.to_string(),
+                display_text: existing_display.clone(),
+                badges: existing_badges,
+                created_at: parse_ts(existing_created_at),
+            });
+        }
+        // If this `queue_id` was already drained/dispatched and persisted as a `UserPrompt`
+        // (with `message_id == queue_id` or PR-3's `u_q_<queue_id>`), treat late client retries
+        // as an idempotent no-op so we neither re-enqueue a duplicate turn nor re-advance
+        // `last_human_prompt_at`.
+        let existing_dispatched =
+            match find_user_prompt_by_message_id_conn(&tx, agent_id, queue_id)? {
+                Some(found) => Some(found),
+                None if !queue_id.starts_with("u_q_") => {
+                    find_user_prompt_by_message_id_conn(&tx, agent_id, &format!("u_q_{queue_id}"))?
+                }
+                None => None,
+            };
+        if let Some((_turn_id, existing_text, existing_badges, existing_ts)) = existing_dispatched {
+            tx.commit()?;
+            return Ok(QueuedPromptView {
+                queue_id: queue_id.to_string(),
+                display_text: existing_text,
+                badges: existing_badges,
+                created_at: existing_ts,
+            });
+        }
         let next_order: i64 = tx.query_row(
             "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM agent_queued_prompts WHERE agent_id = ?1",
             params![agent_id],
             |r| r.get(0),
         )?;
-        // Never let a client-supplied `queue_id` collide with and overwrite another agent's row.
-        let existing_owner: Option<String> = tx
-            .query_row(
-                "SELECT agent_id FROM agent_queued_prompts WHERE queue_id = ?1",
-                params![queue_id],
-                |r| r.get(0),
-            )
-            .optional()?;
         let now = Utc::now();
-        let effective_qid = match existing_owner {
-            Some(owner) if owner != agent_id => {
+        let effective_qid = match existing_row {
+            Some((owner, _, _, _)) if owner != agent_id => {
                 format!(
                     "{agent_id}_{queue_id}_{}",
                     now.timestamp_nanos_opt().unwrap_or(0)
@@ -2097,7 +2200,7 @@ impl OrbitStore {
         };
         let badges_json = serde_json::to_string(badges)?;
         tx.execute(
-            "INSERT OR REPLACE INTO agent_queued_prompts
+            "INSERT INTO agent_queued_prompts
              (queue_id, agent_id, sort_order, wire_prompt, display_prompt, badges_json, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
@@ -2110,6 +2213,9 @@ impl OrbitStore {
                 now.to_rfc3339(),
             ],
         )?;
+        if record_human_prompt {
+            advance_agent_human_prompt_at_conn(&tx, agent_id, now)?;
+        }
         tx.commit()?;
         Ok(QueuedPromptView {
             queue_id: effective_qid,
@@ -8754,29 +8860,23 @@ impl OrbitStore {
         agent_id: &str,
         message_id: &str,
     ) -> Result<bool, StoreError> {
-        if message_id.trim().is_empty() {
-            return Ok(false);
-        }
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let mut stmt = conn.prepare(
-            "SELECT payload_json
-             FROM timeline_events
-             WHERE agent_id = ?1
-               AND event_type = 'user_prompt'",
-        )?;
-        let mut rows = stmt.query(params![agent_id])?;
-        while let Some(row) = rows.next()? {
-            let payload_str: String = row.get(0)?;
-            if let Ok(TimelinePayload::UserPrompt {
-                message_id: existing_id,
-                ..
-            }) = serde_json::from_str::<TimelinePayload>(&payload_str)
-                && existing_id == message_id
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(find_user_prompt_by_message_id_conn(&conn, agent_id, message_id)?.is_some())
+    }
+
+    /// If a `UserPrompt` with `message_id` is already persisted for `agent_id`, returns
+    /// `Some(turn_id)` so redelivery can preserve the original turn correlation; returns `None`
+    /// if no matching `UserPrompt` exists.
+    pub fn find_user_prompt_turn_id(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Result<Option<Option<String>>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        Ok(
+            find_user_prompt_by_message_id_conn(&conn, agent_id, message_id)?
+                .map(|(turn_id, _, _, _)| turn_id),
+        )
     }
 
     /// Persisted two-phase prompt dispatch intent stored in `pending_prompt_dispatches`
@@ -11124,6 +11224,70 @@ impl OrbitStore {
             .collect())
     }
 
+    /// Returns `(unresolved_permission_ids, unresolved_question_ids)` in chronological insertion
+    /// order for `agent_id` by scanning persisted permission/question request & resolution rows.
+    /// Used during daemon startup recovery, unexpected driver teardown, and cancellation so
+    /// orphaned HITL gates are always settled even when in-memory daemon maps are empty.
+    pub fn list_unresolved_timeline_gates(
+        &self,
+        agent_id: &str,
+    ) -> Result<(Vec<String>, Vec<String>), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT payload_json
+             FROM timeline_events
+             WHERE agent_id = ?1
+               AND (
+                    event_type IN (
+                        'permission_request',
+                        'permission_resolved',
+                        'question_request',
+                        'question_resolved'
+                    )
+                    OR (
+                        event_type IS NULL
+                        AND (
+                            payload_json LIKE '%\"type\":\"permission_request\"%'
+                            OR payload_json LIKE '%\"type\":\"permission_resolved\"%'
+                            OR payload_json LIKE '%\"type\":\"question_request\"%'
+                            OR payload_json LIKE '%\"type\":\"question_resolved\"%'
+                        )
+                    )
+               )
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![agent_id], |r| r.get::<_, String>(0))?;
+
+        let mut open_perms: Vec<String> = Vec::new();
+        let mut open_questions: Vec<String> = Vec::new();
+        for row in rows {
+            let payload_str = row?;
+            let Ok(payload) = serde_json::from_str::<TimelinePayload>(&payload_str) else {
+                continue;
+            };
+            match payload {
+                TimelinePayload::PermissionRequest { request_id, .. } => {
+                    if !open_perms.iter().any(|id| id == &request_id) {
+                        open_perms.push(request_id);
+                    }
+                }
+                TimelinePayload::PermissionResolved { request_id, .. } => {
+                    open_perms.retain(|id| id != &request_id);
+                }
+                TimelinePayload::QuestionRequest { request_id, .. } => {
+                    if !open_questions.iter().any(|id| id == &request_id) {
+                        open_questions.push(request_id);
+                    }
+                }
+                TimelinePayload::QuestionResolved { request_id, .. } => {
+                    open_questions.retain(|id| id != &request_id);
+                }
+                _ => {}
+            }
+        }
+        Ok((open_perms, open_questions))
+    }
+
     /// Reconcile stale historical `ToolCallStatus::Running` rows in place (preserving their
     /// original chronological `seq`) and bump `agents.timeline_epoch` when rows change so all
     /// connected clients refresh their replicas cleanly without appending cards to the latest turn.
@@ -11857,12 +12021,33 @@ impl OrbitStore {
     ) -> Result<(), StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing_ids: Vec<String> = {
-            let mut stmt =
-                tx.prepare_cached("SELECT agent_id FROM client_replica_agents WHERE host_id = ?1")?;
-            let rows = stmt.query_map(params![host_id], |r| r.get::<_, String>(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
+        let mut existing_ids: Vec<String> = Vec::new();
+        let mut existing_human_prompt_by_agent: HashMap<String, DateTime<Utc>> = HashMap::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT agent_id, payload_json, last_human_prompt_at
+                 FROM client_replica_agents
+                 WHERE host_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![host_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2).unwrap_or(None),
+                ))
+            })?;
+            for row in rows {
+                let (agent_id, raw_json, col_ts_str) = row?;
+                let col_ts = col_ts_str.as_deref().and_then(parse_ts_opt);
+                let payload_ts = serde_json::from_str::<AgentSummary>(&raw_json)
+                    .ok()
+                    .and_then(|a| a.last_human_prompt_at);
+                if let Some(prev_ts) = max_opt_utc(col_ts, payload_ts) {
+                    existing_human_prompt_by_agent.insert(agent_id.clone(), prev_ts);
+                }
+                existing_ids.push(agent_id);
+            }
+        }
         let incoming_ids: HashSet<&str> = agents.iter().map(|a| a.agent_id.as_str()).collect();
         for old_id in &existing_ids {
             if !incoming_ids.contains(old_id.as_str()) {
@@ -11882,20 +12067,25 @@ impl OrbitStore {
             params![host_id],
         )?;
         for ag in agents {
-            let json = serde_json::to_string(ag)?;
-            let forked_at_i64 = ag.forked_at_seq.and_then(|s| i64::try_from(s).ok());
+            let mut merged = ag.clone();
+            let prev_ts = existing_human_prompt_by_agent.get(&ag.agent_id).copied();
+            merged.last_human_prompt_at = max_opt_utc(prev_ts, ag.last_human_prompt_at);
+            let json = serde_json::to_string(&merged)?;
+            let forked_at_i64 = merged.forked_at_seq.and_then(|s| i64::try_from(s).ok());
             tx.execute(
                 "INSERT INTO client_replica_agents (
-                    host_id, agent_id, payload_json, forked_from_agent_id, forked_at_seq, fast_mode, acp_agent_id
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    host_id, agent_id, payload_json, forked_from_agent_id, forked_at_seq,
+                    fast_mode, acp_agent_id, last_human_prompt_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     host_id,
-                    ag.agent_id,
+                    merged.agent_id,
                     json,
-                    ag.forked_from_agent_id,
+                    merged.forked_from_agent_id,
                     forked_at_i64,
-                    i32::from(ag.fast_mode),
-                    ag.acp_agent_id,
+                    i32::from(merged.fast_mode),
+                    merged.acp_agent_id,
+                    merged.last_human_prompt_at.map(|t| t.to_rfc3339()),
                 ],
             )?;
         }
@@ -11908,29 +12098,58 @@ impl OrbitStore {
         host_id: &str,
         ag: &AgentSummary,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let json = serde_json::to_string(ag)?;
-        let forked_at_i64 = ag.forked_at_seq.and_then(|s| i64::try_from(s).ok());
-        conn.execute(
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_human_prompt_at = tx
+            .query_row(
+                "SELECT payload_json, last_human_prompt_at
+                 FROM client_replica_agents
+                 WHERE host_id = ?1 AND agent_id = ?2",
+                params![host_id, ag.agent_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1).unwrap_or(None),
+                    ))
+                },
+            )
+            .optional()?
+            .and_then(|(raw_json, col_ts_str)| {
+                let col_ts = col_ts_str.as_deref().and_then(parse_ts_opt);
+                let payload_ts = serde_json::from_str::<AgentSummary>(&raw_json)
+                    .ok()
+                    .and_then(|a| a.last_human_prompt_at);
+                max_opt_utc(col_ts, payload_ts)
+            });
+        let mut merged = ag.clone();
+        merged.last_human_prompt_at =
+            max_opt_utc(existing_human_prompt_at, ag.last_human_prompt_at);
+        let json = serde_json::to_string(&merged)?;
+        let forked_at_i64 = merged.forked_at_seq.and_then(|s| i64::try_from(s).ok());
+        tx.execute(
             "INSERT INTO client_replica_agents (
-                host_id, agent_id, payload_json, forked_from_agent_id, forked_at_seq, fast_mode, acp_agent_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                host_id, agent_id, payload_json, forked_from_agent_id, forked_at_seq,
+                fast_mode, acp_agent_id, last_human_prompt_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(host_id, agent_id) DO UPDATE SET
                 payload_json = excluded.payload_json,
                 forked_from_agent_id = excluded.forked_from_agent_id,
                 forked_at_seq = excluded.forked_at_seq,
                 fast_mode = excluded.fast_mode,
-                acp_agent_id = excluded.acp_agent_id",
+                acp_agent_id = excluded.acp_agent_id,
+                last_human_prompt_at = excluded.last_human_prompt_at",
             params![
                 host_id,
-                ag.agent_id,
+                merged.agent_id,
                 json,
-                ag.forked_from_agent_id,
+                merged.forked_from_agent_id,
                 forked_at_i64,
-                i32::from(ag.fast_mode),
-                ag.acp_agent_id,
+                i32::from(merged.fast_mode),
+                merged.acp_agent_id,
+                merged.last_human_prompt_at.map(|t| t.to_rfc3339()),
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -11957,18 +12176,21 @@ impl OrbitStore {
     pub fn list_replica_agents(&self, host_id: &str) -> Result<Vec<AgentSummary>, StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let mut stmt = conn.prepare(
-            "SELECT payload_json, fast_mode, acp_agent_id FROM client_replica_agents WHERE host_id = ?1",
+            "SELECT payload_json, fast_mode, acp_agent_id, last_human_prompt_at
+             FROM client_replica_agents
+             WHERE host_id = ?1",
         )?;
         let rows = stmt.query_map(params![host_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i32>(1).unwrap_or(0) != 0,
                 r.get::<_, Option<String>>(2).unwrap_or(None),
+                r.get::<_, Option<String>>(3).unwrap_or(None),
             ))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (raw_json, fast_col, col_acp_id) = r?;
+            let (raw_json, fast_col, col_acp_id, col_human_prompt_str) = r?;
             if let Ok(mut ag) = serde_json::from_str::<AgentSummary>(&raw_json) {
                 if fast_col {
                     ag.fast_mode = true;
@@ -11976,6 +12198,8 @@ impl OrbitStore {
                 if ag.acp_agent_id.is_none() {
                     ag.acp_agent_id = col_acp_id;
                 }
+                let col_ts = col_human_prompt_str.as_deref().and_then(parse_ts_opt);
+                ag.last_human_prompt_at = max_opt_utc(ag.last_human_prompt_at, col_ts);
                 out.push(ag);
             }
         }
@@ -12666,14 +12890,15 @@ impl OrbitStore {
         let meta_json = serde_json::to_string(&host.meta)?;
         conn.execute(
             "INSERT INTO client_hosts (
-                host_id, display_name, daemon_pubkey_b64, direct_endpoints_json, relay_url, pairing_secret, meta_json, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                host_id, display_name, daemon_pubkey_b64, direct_endpoints_json, relay_url, pairing_secret, mesh_participate, meta_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(host_id) DO UPDATE SET
                 display_name = excluded.display_name,
                 daemon_pubkey_b64 = excluded.daemon_pubkey_b64,
                 direct_endpoints_json = excluded.direct_endpoints_json,
                 relay_url = excluded.relay_url,
                 pairing_secret = excluded.pairing_secret,
+                mesh_participate = excluded.mesh_participate,
                 meta_json = excluded.meta_json,
                 updated_at = excluded.updated_at",
             params![
@@ -12683,6 +12908,7 @@ impl OrbitStore {
                 endpoints_json,
                 host.relay_url,
                 self.secrets.seal(&format!("pairing_secret/{}", host.host_id), &host.pairing_secret)?,
+                i32::from(host.mesh_participate),
                 meta_json,
                 Utc::now().to_rfc3339(),
             ],
@@ -12693,7 +12919,7 @@ impl OrbitStore {
     pub fn list_client_hosts(&self) -> Result<Vec<StoredHostProfile>, StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let mut stmt = conn.prepare(
-            "SELECT host_id, display_name, daemon_pubkey_b64, direct_endpoints_json, relay_url, meta_json, pairing_secret
+            "SELECT host_id, display_name, daemon_pubkey_b64, direct_endpoints_json, relay_url, meta_json, pairing_secret, mesh_participate
              FROM client_hosts ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -12705,6 +12931,7 @@ impl OrbitStore {
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default();
+            let mesh_participate = row.get::<_, i32>(7).unwrap_or(1) != 0;
             Ok(StoredHostProfile {
                 host_id: row.get(0)?,
                 display_name: row.get(1)?,
@@ -12712,6 +12939,7 @@ impl OrbitStore {
                 direct_endpoints,
                 relay_url: row.get(4)?,
                 pairing_secret: row.get(6)?,
+                mesh_participate,
                 meta,
             })
         })?;
@@ -13348,6 +13576,7 @@ pub(crate) fn map_agent_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSu
         .map(|v| v as u64);
     let fast_mode: bool = row.get::<_, i32>(30).unwrap_or(0) != 0;
     let acp_agent_id: Option<String> = row.get(31).unwrap_or(None);
+    let last_human_prompt_opt: Option<String> = row.get(32).unwrap_or(None);
 
     let provider: ProviderKind =
         serde_json::from_str(&provider_str).unwrap_or(ProviderKind::Antigravity);
@@ -13386,6 +13615,7 @@ pub(crate) fn map_agent_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSu
         labels,
         attention,
         last_activity_at: last_activity_opt.as_deref().map(parse_ts),
+        last_human_prompt_at: last_human_prompt_opt.as_deref().and_then(parse_ts_opt),
         queued_prompts: Vec::new(),
         read_seq,
         is_pinned,
@@ -13411,6 +13641,218 @@ pub(crate) fn ensure_table_column(
         let alter_sql = format!("ALTER TABLE {table} ADD COLUMN {column} {column_def}");
         conn.execute(&alter_sql, [])?;
     }
+    Ok(())
+}
+
+pub(crate) fn parse_ts_opt(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn max_opt_utc(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn advance_agent_human_prompt_at_conn(
+    conn: &Connection,
+    agent_id: &str,
+    at: DateTime<Utc>,
+) -> Result<DateTime<Utc>, StoreError> {
+    let existing: Option<DateTime<Utc>> = conn
+        .query_row(
+            "SELECT last_human_prompt_at FROM agents WHERE agent_id = ?1",
+            params![agent_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .as_deref()
+        .and_then(parse_ts_opt);
+    let effective = match existing {
+        Some(prev) => prev.max(at),
+        None => at,
+    };
+    conn.execute(
+        "UPDATE agents SET last_human_prompt_at = ?1 WHERE agent_id = ?2",
+        params![effective.to_rfc3339(), agent_id],
+    )?;
+    Ok(effective)
+}
+
+type StoredUserPromptMatch = (Option<String>, String, Vec<PromptBadge>, DateTime<Utc>);
+
+fn find_user_prompt_by_message_id_conn(
+    conn: &Connection,
+    agent_id: &str,
+    message_id: &str,
+) -> Result<Option<StoredUserPromptMatch>, StoreError> {
+    if message_id.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT turn_id, timestamp, payload_json
+         FROM timeline_events
+         WHERE agent_id = ?1
+           AND event_type = 'user_prompt'",
+    )?;
+    let mut rows = stmt.query(params![agent_id])?;
+    while let Some(row) = rows.next()? {
+        let turn_id: Option<String> = row.get(0)?;
+        let ts_str: String = row.get(1)?;
+        let payload_str: String = row.get(2)?;
+        if let Ok(TimelinePayload::UserPrompt {
+            message_id: existing_id,
+            text,
+            badges,
+        }) = serde_json::from_str::<TimelinePayload>(&payload_str)
+            && existing_id == message_id
+        {
+            return Ok(Some((turn_id, text, badges, parse_ts(&ts_str))));
+        }
+    }
+    Ok(None)
+}
+
+const LEGACY_HUMAN_PROMPT_BACKFILL_KV_KEY: &str = "backfill_last_human_prompt_at_v1";
+
+/// Heuristic filter for legacy `TimelinePayload::UserPrompt` events emitted by pre-upgrade daemon
+/// versions before prompt origin was persisted: excludes the built-in startup auto-resume text
+/// (`default_resume_prompt()` = `"Resume working."`), synthetic plan-approval follow-up texts,
+/// empty prompts, and the first (`initial_prompt`) entry on subagents / background automations.
+///
+/// Limitation: custom user-configured `resume_prompt` strings or legacy MCP-originated prompts
+/// that used arbitrary text cannot be distinguished retroactively without an origin column; those
+/// sessions still stabilize immediately on the next genuine human prompt.
+fn is_legacy_synthetic_user_prompt(
+    payload_json: &str,
+    is_first_prompt_for_agent: bool,
+    is_automated_or_subagent: bool,
+) -> bool {
+    if is_automated_or_subagent && is_first_prompt_for_agent {
+        return true;
+    }
+    let Ok(TimelinePayload::UserPrompt { text, .. }) =
+        serde_json::from_str::<TimelinePayload>(payload_json)
+    else {
+        return true;
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    matches!(
+        trimmed,
+        "Resume working."
+            | "Approved edited plan and started build."
+            | "Approved plan and started build."
+            | "Requested plan changes using edited draft."
+            | "Requested changes to the plan."
+    ) || trimmed.starts_with("Approved edited plan and started build: ")
+        || trimmed.starts_with("Approved plan and started build: ")
+        || trimmed.starts_with("Requested plan changes (with edits): ")
+        || trimmed.starts_with("Requested changes to the plan: ")
+        || trimmed.starts_with("Requested plan changes: ")
+}
+
+/// One-time migration backfill for pre-existing sessions: restores `agents.last_human_prompt_at`
+/// from the latest non-synthetic persisted `timeline_events (event_type = 'user_prompt')` or
+/// pending `agent_queued_prompts` timestamp. Sessions with no qualifying human prompts remain
+/// `NULL` (so clients fall back to immutable `created_at` instead of jumping with `updated_at`).
+///
+/// Gated by `host_kv` so post-upgrade sessions intentionally left `NULL` (e.g., automated or
+/// system-resumed sessions) are never retroactively stamped on future daemon restarts.
+fn backfill_last_human_prompt_at(conn: &mut Connection) -> Result<(), StoreError> {
+    let already_done: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM host_kv WHERE key = ?1",
+            params![LEGACY_HUMAN_PROMPT_BACKFILL_KV_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if already_done.is_some() {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut max_by_agent: HashMap<String, DateTime<Utc>> = HashMap::new();
+    let mut seen_first_prompt: HashSet<String> = HashSet::new();
+
+    {
+        let mut stmt = tx.prepare(
+            "SELECT t.agent_id, t.timestamp, t.payload_json,
+                    (a.background != 0 OR a.parent_agent_id IS NOT NULL) AS is_auto_or_sub
+             FROM timeline_events t
+             JOIN agents a ON a.agent_id = t.agent_id
+             WHERE t.event_type = 'user_prompt'
+             ORDER BY t.agent_id ASC, t.seq ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? != 0,
+            ))
+        })?;
+        for row in rows.flatten() {
+            let (agent_id, ts_str, payload_json, is_auto_or_sub) = row;
+            let is_first = seen_first_prompt.insert(agent_id.clone());
+            if is_legacy_synthetic_user_prompt(&payload_json, is_first, is_auto_or_sub) {
+                continue;
+            }
+            if let Some(ts) = parse_ts_opt(&ts_str) {
+                max_by_agent
+                    .entry(agent_id)
+                    .and_modify(|cur| {
+                        if ts > *cur {
+                            *cur = ts;
+                        }
+                    })
+                    .or_insert(ts);
+            }
+        }
+    }
+
+    {
+        let mut stmt = tx.prepare("SELECT agent_id, created_at FROM agent_queued_prompts")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows.flatten() {
+            if let Some(ts) = parse_ts_opt(&row.1) {
+                max_by_agent
+                    .entry(row.0)
+                    .and_modify(|cur| {
+                        if ts > *cur {
+                            *cur = ts;
+                        }
+                    })
+                    .or_insert(ts);
+            }
+        }
+    }
+
+    {
+        let mut upd = tx.prepare(
+            "UPDATE agents
+             SET last_human_prompt_at = ?1
+             WHERE agent_id = ?2 AND last_human_prompt_at IS NULL",
+        )?;
+        for (agent_id, ts) in max_by_agent {
+            upd.execute(params![ts.to_rfc3339(), agent_id])?;
+        }
+    }
+
+    let now_ms = Utc::now().timestamp_millis();
+    tx.execute(
+        "INSERT OR REPLACE INTO host_kv (key, value_json, updated_at_ms) VALUES (?1, '\"1\"', ?2)",
+        params![LEGACY_HUMAN_PROMPT_BACKFILL_KV_KEY, now_ms],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -13578,6 +14020,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -13690,6 +14133,7 @@ mod tests {
             labels: HashMap::new(),
             attention: AttentionState::Finished,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -13905,6 +14349,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -14071,6 +14516,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -14169,6 +14615,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -14397,6 +14844,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -14573,6 +15021,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: orbit_protocol::AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -14740,6 +15189,7 @@ mod tests {
                     archived_at: None,
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     read_seq: 0,
                     is_pinned: false,
                     pinned_order: 0,
@@ -14952,6 +15402,7 @@ mod tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -15148,6 +15599,7 @@ mod tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -15488,6 +15940,7 @@ mod tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -15629,6 +16082,7 @@ mod tests {
             labels,
             attention: AttentionState::Permission,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 5,
             is_pinned: true,
@@ -15737,6 +16191,7 @@ mod tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -15885,6 +16340,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: orbit_protocol::AttentionState::None,
                     last_activity_at: None,
+                    last_human_prompt_at: None,
                     read_seq: 0,
                     is_pinned: false,
                     pinned_order: 0,
@@ -16267,6 +16723,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: orbit_protocol::AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -16383,15 +16840,18 @@ mod tests {
         assert_eq!(legacy_clients.len(), 1);
         assert_eq!(legacy_clients[0].host_id, "host_legacy");
         assert_eq!(legacy_clients[0].pairing_secret, "");
+        assert!(legacy_clients[0].mesh_participate);
 
         let legacy_connected = store.list_connected_hosts().expect("list legacy connected");
         assert_eq!(legacy_connected.len(), 1);
         assert_eq!(legacy_connected[0].registration_id, "ch_legacy");
+        assert_eq!(legacy_connected[0].mesh_id, DEFAULT_MESH_ID);
         assert_eq!(legacy_connected[0].pairing_secret, "");
 
         // Upserting with a real secret persists and updates it directly
         let mut updated = legacy_clients[0].clone();
         updated.pairing_secret = "persisted-secret-value-0123456789abcdef0123".into();
+        updated.mesh_participate = false;
         updated.meta.pairing_secret_updated_at_ms = 12345;
         store.upsert_client_host(&updated).expect("upsert secret");
         let loaded = &store.list_client_hosts().expect("list")[0];
@@ -16399,6 +16859,7 @@ mod tests {
             loaded.pairing_secret,
             "persisted-secret-value-0123456789abcdef0123"
         );
+        assert!(!loaded.mesh_participate);
         assert_eq!(loaded.meta.pairing_secret_updated_at_ms, 12345);
         updated.pairing_secret = "rotated-secret-value-9876543210fedcba98765".into();
         store.upsert_client_host(&updated).expect("rotate secret");
@@ -16530,6 +16991,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -16790,6 +17252,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -17041,6 +17504,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     read_seq: 0,
                     is_pinned: false,
                     pinned_order: 0,
@@ -17237,6 +17701,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     read_seq: 0,
                     is_pinned: false,
                     pinned_order: 0,
@@ -17560,6 +18025,7 @@ mod tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -17833,6 +18299,7 @@ mod tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -17958,6 +18425,7 @@ mod tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -18235,6 +18703,7 @@ mod tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -18546,6 +19015,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: orbit_protocol::AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     timeline_epoch: 0,
                     read_seq: 0,
@@ -18884,6 +19354,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     timeline_epoch: 0,
                     read_seq: 0,
@@ -19154,6 +19625,7 @@ mod tests {
                         labels: HashMap::new(),
                         attention: AttentionState::None,
                         last_activity_at: Some(now),
+                        last_human_prompt_at: None,
                         read_seq: 0,
                         is_pinned: false,
                         pinned_order: 0,
@@ -19364,6 +19836,7 @@ mod tests {
                         labels: HashMap::new(),
                         attention: AttentionState::None,
                         last_activity_at: Some(now),
+                        last_human_prompt_at: None,
                         read_seq: 0,
                         is_pinned: false,
                         pinned_order: 0,
@@ -19564,6 +20037,7 @@ mod tests {
                         labels: HashMap::new(),
                         attention: AttentionState::None,
                         last_activity_at: Some(now_ts),
+                        last_human_prompt_at: None,
                         read_seq: 0,
                         is_pinned: false,
                         pinned_order: 0,
@@ -20008,6 +20482,7 @@ mod tests {
                         labels: HashMap::new(),
                         attention: AttentionState::None,
                         last_activity_at: Some(now_ts),
+                        last_human_prompt_at: None,
                         read_seq: 0,
                         is_pinned: false,
                         pinned_order: 0,
@@ -20428,6 +20903,7 @@ mod tests {
                         labels: HashMap::new(),
                         attention: AttentionState::None,
                         last_activity_at: Some(now_ts),
+                        last_human_prompt_at: None,
                         read_seq: 0,
                         is_pinned: false,
                         pinned_order: 0,
@@ -20824,5 +21300,849 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unresolved_timeline_gates_tracks_open_and_resolved_requests() {
+        let store = OrbitStore::open_in_memory().expect("open store");
+        let now = Utc::now();
+        let ws = WorkspaceSummary {
+            workspace_id: "ws_gates".into(),
+            title: "Gates".into(),
+            cwd: "/tmp".into(),
+            git_branch: None,
+            is_worktree: false,
+            updated_at: now,
+            archived_at: None,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            project_root: Some("/tmp".into()),
+            background: false,
+            setup_status: WorkspaceSetupStatus::Idle,
+            is_curated: false,
+            title_locked: false,
+            auto_clustered: false,
+            mission_goal: None,
+            board_revision: 0,
+        };
+        store.upsert_workspace(&ws).expect("ws");
+        let ag = AgentSummary {
+            agent_id: "ag_gates".into(),
+            workspace_id: "ws_gates".into(),
+            cwd: "/tmp".into(),
+            title: "Gate test".into(),
+            provider: ProviderKind::Antigravity,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            status: AgentStatus::Idle,
+            attention: AttentionState::None,
+            latest_seq: 0,
+            read_seq: 0,
+            timeline_epoch: 1,
+            created_at: now,
+            updated_at: now,
+            last_activity_at: Some(now),
+            last_human_prompt_at: None,
+            parent_agent_id: None,
+            parent_host_id: None,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            queued_prompts: Vec::new(),
+            handle: Some("gate".into()),
+            cluster_suggestion: None,
+            task_summary: None,
+            is_pinned: false,
+            pinned_order: 0,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        };
+        store.upsert_agent(&ag, None).expect("ag");
+
+        store
+            .append_timeline_event(
+                "ag_gates",
+                1,
+                None,
+                TimelinePayload::PermissionRequest {
+                    request_id: "p1".into(),
+                    title: "cmd 1".into(),
+                    detail: ToolCallDetail::Generic {
+                        tool_name: "shell".into(),
+                        arguments_json: "{}".into(),
+                    },
+                    allowed_decisions: vec!["allow".into(), "deny".into()],
+                    guardian_assessment: None,
+                    plan_approval: None,
+                },
+            )
+            .expect("p1");
+        store
+            .append_timeline_event(
+                "ag_gates",
+                1,
+                None,
+                TimelinePayload::PermissionRequest {
+                    request_id: "p2".into(),
+                    title: "cmd 2".into(),
+                    detail: ToolCallDetail::Generic {
+                        tool_name: "shell".into(),
+                        arguments_json: "{}".into(),
+                    },
+                    allowed_decisions: vec!["allow".into(), "deny".into()],
+                    guardian_assessment: None,
+                    plan_approval: None,
+                },
+            )
+            .expect("p2");
+        store
+            .append_timeline_event(
+                "ag_gates",
+                1,
+                None,
+                TimelinePayload::QuestionRequest {
+                    request_id: "q1".into(),
+                    questions: vec![],
+                },
+            )
+            .expect("q1");
+        store
+            .append_timeline_event(
+                "ag_gates",
+                1,
+                None,
+                TimelinePayload::PermissionResolved {
+                    request_id: "p1".into(),
+                    decision: "allow".into(),
+                },
+            )
+            .expect("resolve p1");
+
+        let (open_perms, open_qs) = store
+            .list_unresolved_timeline_gates("ag_gates")
+            .expect("list unresolved gates");
+        assert_eq!(open_perms, vec!["p2".to_string()]);
+        assert_eq!(open_qs, vec!["q1".to_string()]);
+
+        store
+            .append_timeline_event(
+                "ag_gates",
+                1,
+                None,
+                TimelinePayload::PermissionResolved {
+                    request_id: "p2".into(),
+                    decision: "cancelled".into(),
+                },
+            )
+            .expect("cancel p2");
+        store
+            .append_timeline_event(
+                "ag_gates",
+                1,
+                None,
+                TimelinePayload::QuestionResolved {
+                    request_id: "q1".into(),
+                    answers: vec![],
+                },
+            )
+            .expect("cancel q1");
+        let (open_perms2, open_qs2) = store
+            .list_unresolved_timeline_gates("ag_gates")
+            .expect("list after settle");
+        assert!(open_perms2.is_empty());
+        assert!(open_qs2.is_empty());
+    }
+
+    #[test]
+    fn last_human_prompt_at_is_monotonic_isolated_from_noise_and_backfills_legacy_once() {
+        let db_path = std::env::temp_dir().join(format!(
+            "orbit_human_prompt_sort_{}.sqlite",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let store = OrbitStore::open(&db_path).expect("open store");
+        let t0 = Utc::now() - chrono::Duration::hours(2);
+        let t1 = t0 + chrono::Duration::minutes(5);
+        let t2 = t0 + chrono::Duration::minutes(10);
+
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_1".into(),
+                title: "Group 1".into(),
+                cwd: "/tmp/proj".into(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: t0,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: Some("/tmp/proj".into()),
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: true,
+            })
+            .expect("ws1");
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_2".into(),
+                title: "Group 2".into(),
+                cwd: "/tmp/proj".into(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: t0,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: Some("/tmp/proj".into()),
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: true,
+            })
+            .expect("ws2");
+
+        let mk_agent = |id: &str| AgentSummary {
+            agent_id: id.into(),
+            workspace_id: "ws_1".into(),
+            cwd: "/tmp/proj".into(),
+            title: id.into(),
+            provider: ProviderKind::ClaudeCode,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::AcceptEdits,
+            status: AgentStatus::Idle,
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 0,
+            timeline_epoch: 0,
+            created_at: t0,
+            updated_at: t0,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::None,
+            last_activity_at: Some(t0),
+            last_human_prompt_at: None,
+            queued_prompts: Vec::new(),
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        };
+
+        let mut ag_live = mk_agent("ag_live");
+        store.upsert_agent(&ag_live, None).expect("upsert live");
+        assert_eq!(
+            store
+                .get_agent("ag_live")
+                .expect("get")
+                .expect("some")
+                .last_human_prompt_at,
+            None
+        );
+
+        // 1. Monotonic advancement & immunity to older timestamps / upsert_agent(None)
+        let eff = store
+            .touch_agent_human_prompt_at("ag_live", t2)
+            .expect("touch t2");
+        assert_eq!(eff, t2);
+        let eff_older = store
+            .touch_agent_human_prompt_at("ag_live", t1)
+            .expect("touch older t1");
+        assert_eq!(
+            eff_older, t2,
+            "older timestamp must never regress last_human_prompt_at"
+        );
+        ag_live.last_human_prompt_at = Some(t1);
+        store
+            .upsert_agent(&ag_live, None)
+            .expect("upsert with older ts");
+        assert_eq!(
+            store
+                .get_agent("ag_live")
+                .expect("get")
+                .expect("some")
+                .last_human_prompt_at,
+            Some(t2),
+            "upsert_agent with older timestamp must not regress last_human_prompt_at"
+        );
+        ag_live.last_human_prompt_at = None;
+        store
+            .upsert_agent(&ag_live, None)
+            .expect("upsert with None");
+        assert_eq!(
+            store
+                .get_agent("ag_live")
+                .expect("get")
+                .expect("some")
+                .last_human_prompt_at,
+            Some(t2),
+            "upsert_agent with None must not clear last_human_prompt_at"
+        );
+
+        // 2. Non-human updates (streaming, status, activity, move workspace, pin, model/mode) do not alter last_human_prompt_at
+        store
+            .append_timeline_event(
+                "ag_live",
+                1,
+                None,
+                TimelinePayload::AssistantMessage {
+                    item_id: "m1".into(),
+                    text: "reply".into(),
+                    streaming: false,
+                },
+            )
+            .expect("assistant msg");
+        store
+            .update_agent_status(
+                "ag_live",
+                &AgentStatus::Running {
+                    turn_id: "t1".into(),
+                },
+            )
+            .expect("status");
+        store
+            .touch_agent_activity("ag_live", Utc::now())
+            .expect("activity");
+        store
+            .move_agent_to_workspace("ag_live", "ws_2", true)
+            .expect("move ws");
+        store
+            .set_agent_pinned("ag_live", true, Some(100))
+            .expect("pin");
+        store
+            .update_agent_mode("ag_live", &SessionMode::Auto)
+            .expect("mode");
+        store
+            .update_agent_model("ag_live", Some("claude-sonnet"), None)
+            .expect("model");
+        let after_noise = store.get_agent("ag_live").expect("get").expect("some");
+        assert_eq!(after_noise.last_human_prompt_at, Some(t2));
+        assert!(
+            after_noise.updated_at > t2,
+            "updated_at retains its normal semantics"
+        );
+
+        // 3. enqueue_agent_prompt advances last_human_prompt_at on new queue item and is idempotent on retry
+        let ag_q = mk_agent("ag_q");
+        store.upsert_agent(&ag_q, None).expect("upsert q");
+        let q1 = store
+            .enqueue_agent_prompt("ag_q", "qid_same", "follow up", "follow up", &[])
+            .expect("enqueue 1");
+        let ts_after_q1 = store
+            .get_agent("ag_q")
+            .expect("get q")
+            .expect("some")
+            .last_human_prompt_at
+            .expect("set on enqueue");
+        assert_eq!(ts_after_q1, q1.created_at);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let q1_retry = store
+            .enqueue_agent_prompt("ag_q", "qid_same", "follow up", "follow up", &[])
+            .expect("enqueue retry");
+        assert_eq!(q1_retry.created_at, q1.created_at);
+        let ts_after_retry = store
+            .get_agent("ag_q")
+            .expect("get q retry")
+            .expect("some")
+            .last_human_prompt_at
+            .expect("still set");
+        assert_eq!(
+            ts_after_retry, ts_after_q1,
+            "duplicate queue_id retry must not re-advance last_human_prompt_at"
+        );
+
+        // 4. Legacy one-time backfill restores max(user_prompt, queued_prompt) and leaves non-human sessions NULL
+        let ag_legacy_prompted = mk_agent("ag_legacy_prompted");
+        let ag_legacy_empty = mk_agent("ag_legacy_empty");
+        store
+            .upsert_agent(&ag_legacy_prompted, None)
+            .expect("legacy1");
+        store.upsert_agent(&ag_legacy_empty, None).expect("legacy2");
+        store
+            .append_timeline_event(
+                "ag_legacy_prompted",
+                1,
+                None,
+                TimelinePayload::UserPrompt {
+                    message_id: "u_old".into(),
+                    text: "old prompt".into(),
+                    badges: vec![],
+                },
+            )
+            .expect("old user prompt");
+        store
+            .append_timeline_event(
+                "ag_legacy_empty",
+                1,
+                None,
+                TimelinePayload::AssistantMessage {
+                    item_id: "a_only".into(),
+                    text: "system only".into(),
+                    streaming: false,
+                },
+            )
+            .expect("assistant only");
+        // Simulate pre-upgrade DB by clearing last_human_prompt_at & host_kv backfill marker, then reopen
+        {
+            let conn = store.conn.lock().expect("lock");
+            conn.execute(
+                "UPDATE agents SET last_human_prompt_at = NULL WHERE agent_id IN ('ag_legacy_prompted', 'ag_legacy_empty')",
+                [],
+            )
+            .expect("clear col");
+            conn.execute(
+                "DELETE FROM host_kv WHERE key = ?1",
+                params![LEGACY_HUMAN_PROMPT_BACKFILL_KV_KEY],
+            )
+            .expect("clear marker");
+        }
+        drop(store);
+
+        let reopened = OrbitStore::open(&db_path).expect("reopen for backfill");
+        let restored_prompted = reopened
+            .get_agent("ag_legacy_prompted")
+            .expect("get")
+            .expect("some");
+        let restored_empty = reopened
+            .get_agent("ag_legacy_empty")
+            .expect("get")
+            .expect("some");
+        assert!(
+            restored_prompted.last_human_prompt_at.is_some(),
+            "legacy session with user_prompt timeline must restore last_human_prompt_at"
+        );
+        assert_eq!(
+            restored_empty.last_human_prompt_at, None,
+            "legacy session with zero human prompts must stay None (never copy updated_at)"
+        );
+
+        // Verify backfill does NOT re-run on subsequent reopen for post-upgrade NULL sessions
+        reopened
+            .append_timeline_event(
+                "ag_legacy_empty",
+                1,
+                None,
+                TimelinePayload::UserPrompt {
+                    message_id: "u_sys_resume".into(),
+                    text: "auto resume".into(),
+                    badges: vec![],
+                },
+            )
+            .expect("non-human user_prompt event");
+        drop(reopened);
+
+        let reopened_again = OrbitStore::open(&db_path).expect("reopen 2");
+        assert_eq!(
+            reopened_again
+                .get_agent("ag_legacy_empty")
+                .expect("get")
+                .expect("some")
+                .last_human_prompt_at,
+            None,
+            "one-time backfill must not retroactively stamp post-upgrade NULL sessions on restart"
+        );
+    }
+
+    #[test]
+    fn replica_agents_preserve_monotonic_last_human_prompt_at_across_stale_writes_and_reload() {
+        let db_path = std::env::temp_dir().join(format!(
+            "orbit_replica_hp_{}.sqlite",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let store = OrbitStore::open(&db_path).expect("open");
+        let base = Utc::now() - chrono::Duration::hours(2);
+        let t1 = base + chrono::Duration::minutes(10);
+        let t2 = base + chrono::Duration::minutes(20);
+        let t3 = base + chrono::Duration::minutes(30);
+
+        let mut ag = AgentSummary {
+            agent_id: "ag_rep".into(),
+            workspace_id: "ws_rep".into(),
+            cwd: "/tmp/rep".into(),
+            title: "Replica".into(),
+            provider: ProviderKind::Codex,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            status: AgentStatus::Idle,
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 1,
+            timeline_epoch: 0,
+            created_at: base,
+            updated_at: t2,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::None,
+            last_activity_at: Some(t2),
+            last_human_prompt_at: Some(t2),
+            queued_prompts: vec![],
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        };
+        store
+            .upsert_replica_agents("host_a", std::slice::from_ref(&ag))
+            .expect("initial batch");
+
+        // Stale single update with older timestamp must not regress persisted value
+        let mut stale_older = ag.clone();
+        stale_older.last_human_prompt_at = Some(t1);
+        store
+            .upsert_single_replica_agent("host_a", &stale_older)
+            .expect("stale single older");
+        assert_eq!(
+            store.list_replica_agents("host_a").expect("list")[0].last_human_prompt_at,
+            Some(t2)
+        );
+
+        // Stale batch snapshot from older daemon (None) must not erase persisted value
+        let mut stale_none = ag.clone();
+        stale_none.last_human_prompt_at = None;
+        store
+            .upsert_replica_agents("host_a", std::slice::from_ref(&stale_none))
+            .expect("stale batch none");
+        assert_eq!(
+            store.list_replica_agents("host_a").expect("list")[0].last_human_prompt_at,
+            Some(t2)
+        );
+
+        // Newer single update advances persisted value and survives DB reopen
+        ag.last_human_prompt_at = Some(t3);
+        store
+            .upsert_single_replica_agent("host_a", &ag)
+            .expect("newer single");
+        drop(store);
+
+        let reopened = OrbitStore::open(&db_path).expect("reopen");
+        assert_eq!(
+            reopened.list_replica_agents("host_a").expect("list")[0].last_human_prompt_at,
+            Some(t3),
+            "monotonic replica last_human_prompt_at must survive client restart"
+        );
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn enqueue_agent_prompt_dedups_already_persisted_user_prompt_message_id() {
+        let store = OrbitStore::open_in_memory().expect("mem");
+        let base = Utc::now() - chrono::Duration::hours(1);
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_1".into(),
+                title: "WS".into(),
+                cwd: "/tmp".into(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: base,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("ws");
+        let ag = AgentSummary {
+            agent_id: "ag_dedup".into(),
+            workspace_id: "ws_1".into(),
+            cwd: "/tmp".into(),
+            title: "Dedup".into(),
+            provider: ProviderKind::Codex,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            status: AgentStatus::Idle,
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 0,
+            timeline_epoch: 0,
+            created_at: base,
+            updated_at: base,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::None,
+            last_activity_at: Some(base),
+            last_human_prompt_at: Some(base),
+            queued_prompts: vec![],
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        };
+        store.upsert_agent(&ag, None).expect("upsert");
+        let ev = store
+            .append_timeline_event(
+                "ag_dedup",
+                1,
+                None,
+                TimelinePayload::UserPrompt {
+                    message_id: "qid_consumed".into(),
+                    text: "already delivered".into(),
+                    badges: vec![],
+                },
+            )
+            .expect("append user prompt");
+        let t_recorded = store
+            .touch_agent_human_prompt_at("ag_dedup", ev.timestamp)
+            .expect("touch");
+
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let retry = store
+            .enqueue_agent_prompt(
+                "ag_dedup",
+                "qid_consumed",
+                "already delivered",
+                "already delivered",
+                &[],
+            )
+            .expect("retry after consume");
+        assert_eq!(retry.queue_id, "qid_consumed");
+        let ag_after = store.get_agent("ag_dedup").expect("get").expect("some");
+        assert!(
+            ag_after.queued_prompts.is_empty(),
+            "late retry of already-consumed queue_id must not re-insert into queue"
+        );
+        assert_eq!(
+            ag_after.last_human_prompt_at,
+            Some(t_recorded),
+            "late retry of already-consumed queue_id must not re-advance last_human_prompt_at"
+        );
+    }
+
+    #[test]
+    fn legacy_human_prompt_backfill_excludes_synthetic_resume_plan_and_subagent_initial_prompts() {
+        let db_path = std::env::temp_dir().join(format!(
+            "orbit_backfill_synth_{}.sqlite",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let store = OrbitStore::open(&db_path).expect("open");
+        let base = Utc::now() - chrono::Duration::hours(2);
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_1".into(),
+                title: "WS".into(),
+                cwd: "/tmp".into(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: base,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("ws");
+        let mk = |id: &str, parent: Option<&str>, bg: bool| AgentSummary {
+            agent_id: id.into(),
+            workspace_id: "ws_1".into(),
+            cwd: "/tmp".into(),
+            title: id.into(),
+            provider: ProviderKind::Codex,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            status: AgentStatus::Idle,
+            parent_agent_id: parent.map(ToOwned::to_owned),
+            parent_host_id: None,
+            latest_seq: 0,
+            timeline_epoch: 0,
+            created_at: base,
+            updated_at: base,
+            archived_at: None,
+            background: bg,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::None,
+            last_activity_at: Some(base),
+            last_human_prompt_at: None,
+            queued_prompts: vec![],
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        };
+
+        store
+            .upsert_agent(&mk("ag_resume_only", None, false), None)
+            .expect("1");
+        store
+            .upsert_agent(&mk("ag_human_then_synth", None, false), None)
+            .expect("2");
+        store
+            .upsert_agent(&mk("ag_sub_only_init", Some("ag_parent"), false), None)
+            .expect("3");
+
+        // 1. Only startup auto-resume -> must remain None
+        store
+            .append_timeline_event(
+                "ag_resume_only",
+                1,
+                None,
+                TimelinePayload::UserPrompt {
+                    message_id: "u_res".into(),
+                    text: "Resume working.".into(),
+                    badges: vec![],
+                },
+            )
+            .expect("resume only");
+
+        // 2. Real human prompt followed by auto-resume and plan-approval follow-up -> restores real human prompt
+        let real_ev = store
+            .append_timeline_event(
+                "ag_human_then_synth",
+                1,
+                None,
+                TimelinePayload::UserPrompt {
+                    message_id: "u_real".into(),
+                    text: "Please fix the sorting bug".into(),
+                    badges: vec![],
+                },
+            )
+            .expect("real prompt");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        store
+            .append_timeline_event(
+                "ag_human_then_synth",
+                1,
+                None,
+                TimelinePayload::UserPrompt {
+                    message_id: "u_res2".into(),
+                    text: "Resume working.".into(),
+                    badges: vec![],
+                },
+            )
+            .expect("later resume");
+        store
+            .append_timeline_event(
+                "ag_human_then_synth",
+                1,
+                None,
+                TimelinePayload::UserPrompt {
+                    message_id: "u_plan".into(),
+                    text: "Approved plan and started build.".into(),
+                    badges: vec![],
+                },
+            )
+            .expect("later plan followup");
+
+        // 3. Subagent with only seq == 1 initial prompt -> must remain None
+        store
+            .append_timeline_event(
+                "ag_sub_only_init",
+                1,
+                None,
+                TimelinePayload::UserPrompt {
+                    message_id: "u_sub_init".into(),
+                    text: "Analyze files and report back".into(),
+                    badges: vec![],
+                },
+            )
+            .expect("sub init");
+
+        // Clear backfill marker and column to trigger one-time migration on reopen
+        {
+            let conn = store.conn.lock().expect("lock");
+            conn.execute("UPDATE agents SET last_human_prompt_at = NULL", [])
+                .expect("clear");
+            conn.execute(
+                "DELETE FROM host_kv WHERE key = ?1",
+                params![LEGACY_HUMAN_PROMPT_BACKFILL_KV_KEY],
+            )
+            .expect("clear marker");
+        }
+        drop(store);
+
+        let reopened = OrbitStore::open(&db_path).expect("reopen");
+        assert_eq!(
+            reopened
+                .get_agent("ag_resume_only")
+                .expect("get")
+                .expect("some")
+                .last_human_prompt_at,
+            None,
+            "session with only synthetic Resume working. must stay None"
+        );
+        assert_eq!(
+            reopened
+                .get_agent("ag_human_then_synth")
+                .expect("get")
+                .expect("some")
+                .last_human_prompt_at,
+            Some(real_ev.timestamp),
+            "backfill must restore real human prompt timestamp, ignoring later synthetic prompts"
+        );
+        assert_eq!(
+            reopened
+                .get_agent("ag_sub_only_init")
+                .expect("get")
+                .expect("some")
+                .last_human_prompt_at,
+            None,
+            "legacy subagent with only seq=1 initial prompt must stay None"
+        );
+        let _ = std::fs::remove_file(&db_path);
     }
 }

@@ -89,8 +89,8 @@ use orbit_crypto::{
     DaemonHandshake, HostIdentityKeypair, PairingOffer, RelayPopResponder, SecureChannel,
 };
 use orbit_protocol::{
-    AgentMessageKind, HostInfo, OrchestrationConfig, PROTOCOL_VERSION, ProviderModelCatalog,
-    ScheduleStatus, TerminalBinaryFrame, WireMessage,
+    AgentMessageKind, AgentSummary, HostInfo, MeshScope, OrchestrationConfig, PROTOCOL_VERSION,
+    ProviderModelCatalog, ScheduleSpec, ScheduleStatus, TerminalBinaryFrame, WireMessage,
 };
 use orbit_providers::{
     SideQuestionSpec, catalogs_to_model_map, discover_installed_providers,
@@ -99,7 +99,7 @@ use orbit_providers::{
 use orbit_relay_transport::{
     MAX_RELAY_CONTROL_WS_FRAME_BYTES, RelayConnector, normalize_relay_url, redact_relay_url,
 };
-use orbit_store::{OrbitStore, ReceiptOutcome};
+use orbit_store::{OrbitStore, ReceiptOutcome, StoredMeshToken};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, RwLock, broadcast, mpsc};
@@ -114,10 +114,7 @@ use crate::attachments::AttachmentStagingManager;
 use crate::browser::{BrowserManager, CreateBrowserSessionSpec};
 use crate::connected_hosts::ConnectedHostsManager;
 use crate::finish_subscriptions::FinishSubscriptionManager;
-use crate::git::{
-    compute_git_diff, inspect_git_status, list_workspace_files,
-    read_workspace_file_with_attachments_dir,
-};
+use crate::git::{compute_git_diff, inspect_git_status, list_workspace_files};
 use crate::goals::{GoalMonitorEngine, StartGoalSpec, StartMonitorSpec};
 use crate::hooks::HooksEngine;
 use crate::idle_cleanup::IdleRuntimeCleanup;
@@ -324,30 +321,31 @@ pub(crate) fn validate_request_origin(headers: &HeaderMap) -> Result<(), StatusC
 }
 
 /// Validate `Authorization: Bearer <token>` in constant time (fail-closed on empty secret or duplicate headers).
+pub(crate) fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+    let mut values = headers.get_all(axum::http::header::AUTHORIZATION).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let raw = first.to_str().ok()?;
+    let (scheme, rest) = raw.trim().split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let provided = rest.trim();
+    if provided.is_empty() {
+        return None;
+    }
+    Some(provided.to_string())
+}
+
 pub(crate) fn verify_bearer_token(headers: &HeaderMap, expected_secret: &str) -> bool {
     if expected_secret.is_empty() {
         return false;
     }
-    let mut values = headers.get_all(axum::http::header::AUTHORIZATION).iter();
-    let Some(first) = values.next() else {
+    let Some(provided) = extract_bearer_token(headers) else {
         return false;
     };
-    if values.next().is_some() {
-        return false;
-    }
-    let Ok(raw) = first.to_str() else {
-        return false;
-    };
-    let Some((scheme, rest)) = raw.trim().split_once(' ') else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return false;
-    }
-    let provided = rest.trim();
-    if provided.is_empty() {
-        return false;
-    }
     orbit_crypto::constant_time_eq(expected_secret.as_bytes(), provided.as_bytes())
 }
 
@@ -412,6 +410,88 @@ impl DaemonPersistedConfig {
     }
 }
 
+fn is_ignored_lan_iface(iface: &str) -> bool {
+    let clean = iface
+        .trim()
+        .trim_end_matches(':')
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(clean.as_str(), "lo" | "lo0") || clean.contains("clash") || clean.contains("mihomo")
+    {
+        return true;
+    }
+    if let Some(suffix) = clean.strip_prefix("ap")
+        && (suffix.is_empty() || suffix.chars().all(|c| c.is_ascii_digit()))
+    {
+        return true;
+    }
+    [
+        "docker", "br-", "virbr", "veth", "cni", "flannel", "cali", "kube", "podman", "incusbr",
+        "lxdbr", "mpqemubr", "vmnet", "bridge", "anpi", "awdl", "llw", "gif", "stf",
+    ]
+    .iter()
+    .any(|prefix| clean.starts_with(prefix))
+}
+
+fn is_usable_lan_ipv4(ip: &str) -> bool {
+    let Ok(addr) = ip.trim().parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let octets = addr.octets();
+    let is_tun_fake_ip = octets[0] == 198 && matches!(octets[1], 18 | 19);
+    !addr.is_loopback()
+        && !addr.is_link_local()
+        && !addr.is_unspecified()
+        && !addr.is_multicast()
+        && !addr.is_broadcast()
+        && !is_tun_fake_ip
+}
+
+fn parse_linux_ip_addr_ipv4s(text: &str) -> Vec<String> {
+    let mut ips = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 4 {
+            let iface = parts[1];
+            if is_ignored_lan_iface(iface) {
+                continue;
+            }
+            if let Some(ip_cidr) = parts.iter().skip(2).find(|p| p.contains('/'))
+                && let Some(ip) = ip_cidr.split('/').next()
+                && is_usable_lan_ipv4(ip)
+                && !ips.iter().any(|existing| existing == ip)
+            {
+                ips.push(ip.to_string());
+            }
+        }
+    }
+    ips
+}
+
+fn parse_macos_ifconfig_ipv4s(text: &str) -> Vec<String> {
+    let mut ips = Vec::new();
+    let mut current_iface: Option<&str> = None;
+    for line in text.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            current_iface = line.split(':').next().map(str::trim);
+        }
+        let trimmed = line.trim();
+        if current_iface.is_some_and(is_ignored_lan_iface) {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("inet ")
+            && let Some(ip) = rest.split_whitespace().next()
+            && is_usable_lan_ipv4(ip)
+            && !ips.iter().any(|existing| existing == ip)
+        {
+            ips.push(ip.to_string());
+        }
+    }
+    ips
+}
+
 /// Auto-discover non-loopback LAN / Tailscale IPv4 WebSocket endpoints on the current host.
 pub fn discover_lan_ws_endpoints(port: u16) -> Vec<String> {
     let mut ips = Vec::new();
@@ -420,10 +500,9 @@ pub fn discover_lan_ws_endpoints(port: u16) -> Vec<String> {
     if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
         && sock.connect("8.8.8.8:80").is_ok()
         && let Ok(local) = sock.local_addr()
-        && !local.ip().is_loopback()
     {
         let ip = local.ip().to_string();
-        if !ip.starts_with("198.18.") && !ip.starts_with("198.19.") && !ip.starts_with("169.254.") {
+        if is_usable_lan_ipv4(&ip) {
             ips.push(ip);
         }
     }
@@ -435,39 +514,18 @@ pub fn discover_lan_ws_endpoints(port: u16) -> Vec<String> {
         && out.status.success()
     {
         let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 4 {
-                let iface = parts[1];
-                if iface == "lo" || iface.starts_with("docker") || iface.starts_with("br-") {
-                    continue;
-                }
-                if let Some(ip_cidr) = parts.iter().skip(2).find(|p| p.contains('/'))
-                    && let Some(ip) = ip_cidr.split('/').next()
-                    && !ip.starts_with("127.")
-                    && !ip.starts_with("198.18.")
-                    && !ip.starts_with("198.19.")
-                    && !ips.contains(&ip.to_string())
-                {
-                    ips.push(ip.to_string());
-                }
+        for ip in parse_linux_ip_addr_ipv4s(&text) {
+            if !ips.contains(&ip) {
+                ips.push(ip);
             }
         }
     } else if let Ok(out) = std::process::Command::new("ifconfig").output()
         && out.status.success()
     {
         let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("inet ")
-                && let Some(ip) = rest.split_whitespace().next()
-                && !ip.starts_with("127.")
-                && !ip.starts_with("169.254.")
-                && !ip.starts_with("198.18.")
-                && !ip.starts_with("198.19.")
-                && !ips.contains(&ip.to_string())
-            {
-                ips.push(ip.to_string());
+        for ip in parse_macos_ifconfig_ipv4s(&text) {
+            if !ips.contains(&ip) {
+                ips.push(ip);
             }
         }
     }
@@ -478,6 +536,20 @@ pub fn discover_lan_ws_endpoints(port: u16) -> Vec<String> {
         ips.into_iter()
             .map(|ip| format!("ws://{ip}:{port}/ws"))
             .collect()
+    }
+}
+
+/// Compute the direct WebSocket endpoints a daemon listening on `addr` should advertise.
+/// Loopback-only (`127.0.0.1` / `::1`) or explicit-IP binds advertise only that bound address;
+/// wildcard binds (`0.0.0.0` / `::`) enumerate usable LAN and Tailscale interfaces.
+pub fn advertised_direct_endpoints_for_listen(addr: SocketAddr) -> Vec<String> {
+    let port = addr.port();
+    if addr.ip().is_unspecified() {
+        discover_lan_ws_endpoints(port)
+    } else if addr.ip().is_ipv6() {
+        vec![format!("ws://[{}]:{port}/ws", addr.ip())]
+    } else {
+        vec![format!("ws://{}:{port}/ws", addr.ip())]
     }
 }
 
@@ -502,6 +574,7 @@ pub struct DaemonRuntime {
     pub pairing_secret_rotated_tx: broadcast::Sender<()>,
     pub mcp_token: String,
     pub listen_port: Arc<RwLock<u16>>,
+    pub listen_addr: Arc<RwLock<Option<SocketAddr>>>,
     pub orch_config: Arc<RwLock<OrchestrationConfig>>,
     pub delivery: Arc<AgentMessageDelivery>,
     pub finish_subs: Arc<FinishSubscriptionManager>,
@@ -681,6 +754,7 @@ impl DaemonRuntime {
         let listen_port = Arc::new(RwLock::new(
             persisted.listen_addr.map(|a| a.port()).unwrap_or(0),
         ));
+        let listen_addr = Arc::new(RwLock::new(persisted.listen_addr));
         let keep_awake_enabled = persisted.orchestration.keep_awake_while_running;
         let orch_config = Arc::new(RwLock::new(persisted.orchestration));
 
@@ -817,7 +891,9 @@ impl DaemonRuntime {
         .map_err(|e| anyhow::anyhow!("provider discovery task failed: {e}"))?;
 
         let persisted_relay = persisted.relay_url.clone();
-        let advertised_port = persisted.listen_addr.map(|a| a.port()).unwrap_or(6868);
+        let advertised_listen = persisted
+            .listen_addr
+            .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 6868)));
         let host_info = HostInfo {
             host_id,
             hostname: host_display_name,
@@ -828,8 +904,9 @@ impl DaemonRuntime {
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
             available_providers,
             relay_url: persisted_relay.clone(),
-            direct_endpoints: discover_lan_ws_endpoints(advertised_port),
+            direct_endpoints: advertised_direct_endpoints_for_listen(advertised_listen),
             supports_safe_queue_flush: true,
+            board_cas_supported: true,
         };
 
         let (pairing_secret_rotated_tx, _) = broadcast::channel(16);
@@ -912,6 +989,7 @@ impl DaemonRuntime {
             pairing_secret_rotated_tx,
             mcp_token,
             listen_port,
+            listen_addr,
             orch_config,
             delivery,
             finish_subs,
@@ -945,6 +1023,7 @@ impl DaemonRuntime {
     /// Record the active bound TCP socket address and activate all background orchestration loops.
     pub async fn activate_server(self: &Arc<Self>, bound_addr: SocketAddr) {
         *self.listen_port.write().await = bound_addr.port();
+        *self.listen_addr.write().await = Some(bound_addr);
         write_live_addr_files(&self.home_dir, bound_addr);
 
         // 1. Reattach surviving shims now that the MCP server port is known
@@ -1085,10 +1164,12 @@ impl DaemonRuntime {
         read_pairing_secret(&self.home_dir)
     }
 
-    /// Atomically rotate `$ORBIT_HOME/pairing-secret` and immediately notify active client sessions
-    /// (direct `/ws` and Relay E2EE) to terminate if their authenticated secret is no longer current.
+    /// Atomically rotate `$ORBIT_HOME/pairing-secret`, revoke all active Scoped Mesh Tokens, and
+    /// immediately notify active client sessions (direct `/ws` and Relay E2EE) to terminate if
+    /// their authenticated secret is no longer current.
     pub fn rotate_pairing_secret(&self) -> anyhow::Result<String> {
         let rotated = rotate_pairing_secret(&self.home_dir)?;
+        let _ = self.store.revoke_all_mesh_tokens(chrono::Utc::now());
         let _ = self.pairing_secret_rotated_tx.send(());
         self.store.append_audit_event(
             "pairing",
@@ -1120,9 +1201,18 @@ impl DaemonRuntime {
     pub async fn effective_host_info(&self) -> HostInfo {
         let mut info = self.host_info.clone();
         info.relay_url = self.relay_url.read().await.clone();
-        let live_port = *self.listen_port.read().await;
-        if live_port > 0 {
-            info.direct_endpoints = discover_lan_ws_endpoints(live_port);
+        if let Some(bound) = *self.listen_addr.read().await
+            && bound.port() > 0
+        {
+            info.direct_endpoints = advertised_direct_endpoints_for_listen(bound);
+        } else {
+            let live_port = *self.listen_port.read().await;
+            if live_port > 0 {
+                info.direct_endpoints = advertised_direct_endpoints_for_listen(SocketAddr::from((
+                    [127, 0, 0, 1],
+                    live_port,
+                )));
+            }
         }
         info
     }
@@ -2259,25 +2349,65 @@ where
         anyhow::bail!("persisted pairing-secret missing or malformed");
     };
 
-    let (chan, msg2) = match DaemonHandshake::accept(&priv_bytes, &expected_secret, &msg1) {
-        Ok(accepted) => accepted,
-        Err(err) => {
-            warn!(
-                stream = %stream_label,
-                error = %err,
-                "Rejected unauthorized E2EE client handshake"
-            );
-            close_tung_sink_bounded(
-                &mut sink,
-                Some(TungCloseFrame {
-                    code: TungCloseCode::Policy,
-                    reason: "unauthorized".into(),
-                }),
-            )
-            .await;
-            return Err(err.into());
-        }
-    };
+    let (chan, msg2, session_auth) =
+        match DaemonHandshake::accept(&priv_bytes, &expected_secret, &msg1) {
+            Ok((chan, msg2)) => (
+                chan,
+                msg2,
+                SessionAuth::Master {
+                    secret: expected_secret,
+                },
+            ),
+            Err(master_err) => {
+                let now = chrono::Utc::now();
+                let active_tokens = runtime
+                    .store
+                    .list_active_mesh_tokens(now)
+                    .unwrap_or_default();
+                let mut accepted_token: Option<(
+                    orbit_crypto::SecureChannel,
+                    Vec<u8>,
+                    SessionAuth,
+                )> = None;
+                for tok in active_tokens.into_iter().take(MAX_ACTIVE_MESH_TOKENS) {
+                    if let Some(scope) =
+                        MeshScope::new(tok.mesh_id.clone(), tok.allowed_host_ids.clone())
+                        && let Ok((chan, msg2)) =
+                            DaemonHandshake::accept(&priv_bytes, &tok.secret, &msg1)
+                    {
+                        let _ = runtime.store.touch_mesh_token_last_used(&tok.token_id, now);
+                        accepted_token = Some((
+                            chan,
+                            msg2,
+                            SessionAuth::MeshToken {
+                                token_id: tok.token_id,
+                                secret: tok.secret,
+                                scope,
+                            },
+                        ));
+                        break;
+                    }
+                }
+                if let Some(found) = accepted_token {
+                    found
+                } else {
+                    warn!(
+                        stream = %stream_label,
+                        error = %master_err,
+                        "Rejected unauthorized E2EE client handshake"
+                    );
+                    close_tung_sink_bounded(
+                        &mut sink,
+                        Some(TungCloseFrame {
+                            code: TungCloseCode::Policy,
+                            reason: "unauthorized".into(),
+                        }),
+                    )
+                    .await;
+                    return Err(master_err.into());
+                }
+            }
+        };
 
     tokio::time::timeout(
         Duration::from_secs(10),
@@ -2293,7 +2423,7 @@ where
     let mut chan = chan;
     let initial_wire = tokio::select! {
         biased;
-        () = wait_for_session_revocation(Arc::clone(&runtime), expected_secret.clone()) => {
+        () = wait_for_session_revocation(Arc::clone(&runtime), session_auth.clone()) => {
             warn!(
                 stream = %stream_label,
                 "Closing E2EE stream before first frame: pairing_secret rotated or revoked"
@@ -2409,7 +2539,7 @@ where
     });
 
     let exit_reason =
-        run_supervised_client_session(runtime, in_rx, out_tx, expected_secret, Some(initial_wire))
+        run_supervised_client_session(runtime, in_rx, out_tx, session_auth, Some(initial_wire))
             .await;
     reader_task.abort();
     match exit_reason {
@@ -2580,22 +2710,56 @@ async fn ws_handler(
         );
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
     };
-    if !verify_bearer_token(&headers, &expected_secret) {
+    let Some(provided_token) = extract_bearer_token(&headers) else {
         warn!("Rejected unauthenticated /ws upgrade request");
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
-    }
+    };
+    let session_auth = if !expected_secret.is_empty()
+        && orbit_crypto::constant_time_eq(expected_secret.as_bytes(), provided_token.as_bytes())
+    {
+        SessionAuth::Master {
+            secret: expected_secret,
+        }
+    } else {
+        let now = chrono::Utc::now();
+        match runtime
+            .store
+            .find_active_mesh_token_by_secret(&provided_token, now)
+            .ok()
+            .flatten()
+        {
+            Some(tok) => match MeshScope::new(tok.mesh_id.clone(), tok.allowed_host_ids.clone()) {
+                Some(scope) => {
+                    let _ = runtime.store.touch_mesh_token_last_used(&tok.token_id, now);
+                    SessionAuth::MeshToken {
+                        token_id: tok.token_id,
+                        secret: provided_token,
+                        scope,
+                    }
+                }
+                None => {
+                    warn!("Rejected /ws upgrade request: invalid scoped mesh token");
+                    return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+                }
+            },
+            None => {
+                warn!("Rejected unauthenticated /ws upgrade request");
+                return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+            }
+        }
+    };
 
     match ws {
         Ok(upgrade) => upgrade
             .max_frame_size(orbit_protocol::MAX_WS_FRAME_BYTES)
             .max_message_size(orbit_protocol::MAX_WS_FRAME_BYTES)
-            .on_upgrade(move |socket| handle_direct_socket(socket, runtime, expected_secret))
+            .on_upgrade(move |socket| handle_direct_socket(socket, runtime, session_auth))
             .into_response(),
         Err(rejection) => rejection.into_response(),
     }
 }
 
-async fn handle_direct_socket(socket: WebSocket, runtime: Arc<DaemonRuntime>, auth_secret: String) {
+async fn handle_direct_socket(socket: WebSocket, runtime: Arc<DaemonRuntime>, auth: SessionAuth) {
     let (mut sink, mut stream) = socket.split();
     let (in_tx, in_rx) = mpsc::channel::<SessionFrame>(256);
     let (out_tx, mut out_rx) = mpsc::channel::<SessionFrame>(256);
@@ -2673,8 +2837,7 @@ async fn handle_direct_socket(socket: WebSocket, runtime: Arc<DaemonRuntime>, au
         }
     });
 
-    let exit_reason =
-        run_supervised_client_session(runtime, in_rx, out_tx, auth_secret, None).await;
+    let exit_reason = run_supervised_client_session(runtime, in_rx, out_tx, auth, None).await;
     reader_task.abort();
     match exit_reason {
         SessionExitReason::Revoked => {
@@ -2845,21 +3008,60 @@ impl Drop for SessionCleanupGuard {
     }
 }
 
-fn is_session_secret_still_valid(runtime: &DaemonRuntime, auth_secret: &str) -> bool {
-    runtime
-        .active_pairing_secret()
-        .as_deref()
-        .is_some_and(|cur| orbit_crypto::constant_time_eq(cur.as_bytes(), auth_secret.as_bytes()))
+const MAX_ACTIVE_MESH_TOKENS: usize = 64;
+
+#[derive(Debug, Clone)]
+enum SessionAuth {
+    Master {
+        secret: String,
+    },
+    MeshToken {
+        token_id: String,
+        secret: String,
+        scope: MeshScope,
+    },
 }
 
-/// Independently watches for `pairing_secret` rotation/revocation without being blocked by
-/// in-flight RPC handlers or outbound channel backpressure.
-async fn wait_for_session_revocation(runtime: Arc<DaemonRuntime>, auth_secret: String) {
+impl SessionAuth {
+    fn is_mesh_token(&self) -> bool {
+        matches!(self, Self::MeshToken { .. })
+    }
+
+    fn initial_scope(&self) -> Option<MeshScope> {
+        match self {
+            Self::Master { .. } => None,
+            Self::MeshToken { scope, .. } => Some(scope.clone()),
+        }
+    }
+
+    fn is_still_valid(&self, runtime: &DaemonRuntime) -> bool {
+        match self {
+            Self::Master { secret } => {
+                runtime
+                    .active_pairing_secret()
+                    .as_deref()
+                    .is_some_and(|cur| {
+                        orbit_crypto::constant_time_eq(cur.as_bytes(), secret.as_bytes())
+                    })
+            }
+            Self::MeshToken {
+                token_id, secret, ..
+            } => runtime
+                .store
+                .is_mesh_token_active(token_id, secret, chrono::Utc::now())
+                .unwrap_or(false),
+        }
+    }
+}
+
+/// Independently watches for `pairing_secret` rotation or scoped mesh token revocation without
+/// being blocked by in-flight RPC handlers or outbound channel backpressure.
+async fn wait_for_session_revocation(runtime: Arc<DaemonRuntime>, auth: SessionAuth) {
     let mut secret_rot_rx = runtime.pairing_secret_rotated_tx.subscribe();
     let mut secret_check_interval = tokio::time::interval(Duration::from_secs(1));
     secret_check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    if !is_session_secret_still_valid(&runtime, &auth_secret) {
+    if !auth.is_still_valid(&runtime) {
         return;
     }
 
@@ -2868,7 +3070,7 @@ async fn wait_for_session_revocation(runtime: Arc<DaemonRuntime>, auth_secret: S
             res = secret_rot_rx.recv() => {
                 match res {
                     Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        if !is_session_secret_still_valid(&runtime, &auth_secret) {
+                        if !auth.is_still_valid(&runtime) {
                             return;
                         }
                     }
@@ -2876,7 +3078,7 @@ async fn wait_for_session_revocation(runtime: Arc<DaemonRuntime>, auth_secret: S
                 }
             }
             _ = secret_check_interval.tick() => {
-                if !is_session_secret_still_valid(&runtime, &auth_secret) {
+                if !auth.is_still_valid(&runtime) {
                     return;
                 }
             }
@@ -2885,27 +3087,81 @@ async fn wait_for_session_revocation(runtime: Arc<DaemonRuntime>, auth_secret: S
 }
 
 /// Supervise `run_client_session_loop` alongside an independent revocation watcher so rotating or
-/// deleting `pairing_secret` cancels in-flight RPCs, drops broadcast subscriptions, and terminates
-/// the session immediately even under a blocked RPC or saturated outbound queue.
+/// deleting `pairing_secret` or revoking a scoped mesh token cancels in-flight RPCs, drops
+/// broadcast subscriptions, and terminates the session immediately.
 async fn run_supervised_client_session(
     runtime: Arc<DaemonRuntime>,
     in_rx: mpsc::Receiver<SessionFrame>,
     out_tx: mpsc::Sender<SessionFrame>,
-    auth_secret: String,
+    auth: SessionAuth,
     initial_msg: Option<WireMessage>,
 ) -> SessionExitReason {
     let session_id = Uuid::new_v4();
     let revoke_rt = Arc::clone(&runtime);
-    let revoke_secret = auth_secret.clone();
+    let revoke_auth = auth.clone();
     tokio::select! {
         biased;
-        () = wait_for_session_revocation(revoke_rt, revoke_secret) => {
-            warn!(session_id = %session_id, "Closing client session: pairing_secret rotated or revoked");
+        () = wait_for_session_revocation(revoke_rt, revoke_auth) => {
+            warn!(session_id = %session_id, "Closing client session: credential rotated or revoked");
             SessionExitReason::Revoked
         }
-        () = run_client_session_loop(runtime, session_id, in_rx, out_tx, auth_secret, initial_msg) => {
+        () = run_client_session_loop(runtime, session_id, in_rx, out_tx, auth, initial_msg) => {
             SessionExitReason::Normal
         }
+    }
+}
+
+fn is_agent_visible_to_session(
+    auth: &SessionAuth,
+    session_scope: Option<&MeshScope>,
+    agent: &AgentSummary,
+) -> bool {
+    match auth {
+        SessionAuth::MeshToken { scope, .. } => {
+            let eff_mesh = session_scope
+                .map(|s| s.mesh_id.as_str())
+                .unwrap_or(scope.mesh_id.as_str());
+            agent.mesh_scope().is_some_and(|m| m.mesh_id == eff_mesh)
+        }
+        // The host's root Master `pairing_secret` retains full visibility over all local agents
+        // across unsynced devices while `session_scope` still isolates Mesh links & tool routing.
+        SessionAuth::Master { .. } => true,
+    }
+}
+
+fn is_agent_id_visible_to_session(
+    runtime: &DaemonRuntime,
+    auth: &SessionAuth,
+    session_scope: Option<&MeshScope>,
+    agent_id: &str,
+) -> bool {
+    match auth {
+        SessionAuth::Master { .. } => true,
+        SessionAuth::MeshToken { .. } => runtime
+            .store
+            .get_agent(agent_id)
+            .ok()
+            .flatten()
+            .is_some_and(|ag| is_agent_visible_to_session(auth, session_scope, &ag)),
+    }
+}
+
+fn is_schedule_visible_to_session(
+    auth: &SessionAuth,
+    session_scope: Option<&MeshScope>,
+    schedule: &ScheduleSpec,
+) -> bool {
+    match auth {
+        SessionAuth::MeshToken { scope, .. } => {
+            let eff_mesh = session_scope
+                .map(|s| s.mesh_id.as_str())
+                .unwrap_or(scope.mesh_id.as_str());
+            schedule
+                .mesh_scope
+                .as_ref()
+                .is_some_and(|m| m.mesh_id == eff_mesh)
+        }
+        SessionAuth::Master { .. } => true,
     }
 }
 
@@ -2914,10 +3170,11 @@ async fn run_client_session_loop(
     session_id: Uuid,
     mut in_rx: mpsc::Receiver<SessionFrame>,
     out_tx: mpsc::Sender<SessionFrame>,
-    auth_secret: String,
+    auth: SessionAuth,
     initial_msg: Option<WireMessage>,
 ) {
     let mut use_zstd = false;
+    let mut session_scope: Option<MeshScope> = auth.initial_scope();
     let subscribed_agents: Arc<std::sync::Mutex<HashSet<String>>> =
         Arc::new(std::sync::Mutex::new(HashSet::new()));
     let mut subscribed_provider_subagents: HashSet<(String, String)> = HashSet::new();
@@ -2926,13 +3183,15 @@ async fn run_client_session_loop(
     let mut host_status_rx = runtime.connected_hosts.status_updates_tx.subscribe();
 
     if let Some(msg) = initial_msg {
-        if !is_session_secret_still_valid(&runtime, &auth_secret) {
+        if !auth.is_still_valid(&runtime) {
             return;
         }
         use_zstd = true;
         if let Some(reply) = Box::pin(handle_wire_rpc(
             &runtime,
             session_id,
+            &auth,
+            &mut session_scope,
             msg,
             &mut use_zstd,
             &subscribed_agents,
@@ -2958,11 +3217,12 @@ async fn run_client_session_loop(
         tokio::select! {
             maybe_in = in_rx.recv() => {
                 let Some(frame) = maybe_in else { break; };
-                if !is_session_secret_still_valid(&runtime, &auth_secret) {
-                    warn!(session_id = %session_id, "Closing client session on frame arrival: pairing_secret rotated or revoked");
+                if !auth.is_still_valid(&runtime) {
+                    warn!(session_id = %session_id, "Closing client session on frame arrival: credential rotated or revoked");
                     break;
                 }
                 match frame {
+                    SessionFrame::Terminal(_) if auth.is_mesh_token() => {}
                     SessionFrame::Terminal(tframe) => {
                         match tframe {
                             TerminalBinaryFrame::Input { slot, data } => {
@@ -2990,6 +3250,39 @@ async fn run_client_session_loop(
                             .active_preview_tunnels
                             .retain(|_, t| !t.task.is_finished());
                         match msg {
+                            WireMessage::PeerBridgeOpen { request_id, .. }
+                                if auth.is_mesh_token() =>
+                            {
+                                let _ = out_tx
+                                    .send(SessionFrame::Wire {
+                                        msg: rpc_err(
+                                            request_id,
+                                            "mesh_token_forbidden",
+                                            "PeerBridgeOpen is not permitted on scoped mesh token sessions",
+                                        ),
+                                        zstd: use_zstd,
+                                    })
+                                    .await;
+                            }
+                            WireMessage::PeerBridgeData { .. }
+                            | WireMessage::PeerBridgeClosed { .. }
+                            | WireMessage::PreviewTunnelData { .. }
+                            | WireMessage::PreviewTunnelClose { .. }
+                                if auth.is_mesh_token() => {}
+                            WireMessage::PreviewTunnelOpen { request_id, .. }
+                                if auth.is_mesh_token() =>
+                            {
+                                let _ = out_tx
+                                    .send(SessionFrame::Wire {
+                                        msg: rpc_err(
+                                            request_id,
+                                            "mesh_token_forbidden",
+                                            "PreviewTunnelOpen is not permitted on scoped mesh token sessions",
+                                        ),
+                                        zstd: use_zstd,
+                                    })
+                                    .await;
+                            }
                             WireMessage::PeerBridgeOpen {
                                 request_id,
                                 bridge_id,
@@ -2997,6 +3290,7 @@ async fn run_client_session_loop(
                             } => {
                                 handle_peer_bridge_open(
                                     &runtime,
+                                    session_scope.as_ref(),
                                     &mut cleanup.active_peer_bridges,
                                     &out_tx,
                                     use_zstd,
@@ -3062,6 +3356,8 @@ async fn run_client_session_loop(
                                 if let Some(reply) = Box::pin(handle_wire_rpc(
                                     &runtime,
                                     session_id,
+                                    &auth,
+                                    &mut session_scope,
                                     other,
                                     &mut use_zstd,
                                     &subscribed_agents,
@@ -3102,20 +3398,42 @@ async fn run_client_session_loop(
                 };
                 let maybe_msg = match bcast {
                     DaemonBroadcast::AgentUpdated(agent) => {
-                        Some(WireMessage::AgentUpdated { agent })
+                        if is_agent_visible_to_session(&auth, session_scope.as_ref(), &agent) {
+                            Some(WireMessage::AgentUpdated { agent })
+                        } else {
+                            None
+                        }
                     }
-                    DaemonBroadcast::PendingPermissionsChanged(permissions) => {
-                        Some(WireMessage::PendingPermissionsSnapshot {
-                            request_id: Uuid::nil(),
-                            permissions,
-                        })
+                    DaemonBroadcast::PendingPermissionsChanged(mut permissions) => {
+                        if auth.is_mesh_token() || session_scope.is_some() {
+                            permissions.retain(|p| {
+                                is_agent_id_visible_to_session(
+                                    &runtime,
+                                    &auth,
+                                    session_scope.as_ref(),
+                                    &p.agent_id,
+                                )
+                            });
+                        }
+                        if auth.is_mesh_token() && permissions.is_empty() {
+                            None
+                        } else {
+                            Some(WireMessage::PendingPermissionsSnapshot {
+                                request_id: Uuid::nil(),
+                                permissions,
+                            })
+                        }
                     }
                     DaemonBroadcast::AgentDeleted(agent_id) => {
-                        subscribed_agents
+                        let was_subscribed = subscribed_agents
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .remove(&agent_id);
-                        Some(WireMessage::AgentDeleted { agent_id })
+                        if !auth.is_mesh_token() || was_subscribed {
+                            Some(WireMessage::AgentDeleted { agent_id })
+                        } else {
+                            None
+                        }
                     }
                     DaemonBroadcast::TimelineLive(event) => {
                         if subscribed_agents
@@ -3151,16 +3469,44 @@ async fn run_client_session_loop(
                         Some(WireMessage::WorkspaceScriptUpdated { script })
                     }
                     DaemonBroadcast::ScheduleUpdated(schedule) => {
-                        Some(WireMessage::ScheduleUpdated { schedule })
+                        if is_schedule_visible_to_session(&auth, session_scope.as_ref(), &schedule) {
+                            Some(WireMessage::ScheduleUpdated { schedule })
+                        } else {
+                            None
+                        }
                     }
                     DaemonBroadcast::ScheduleDeleted(schedule_id) => {
-                        Some(WireMessage::ScheduleDeleted { schedule_id })
+                        if auth.is_mesh_token() {
+                            None
+                        } else {
+                            Some(WireMessage::ScheduleDeleted { schedule_id })
+                        }
                     }
-                    DaemonBroadcast::ConnectedHostRemoved(registration_id) => {
-                        Some(WireMessage::ConnectedHostRemoved { registration_id })
+                    DaemonBroadcast::ConnectedHostRemoved {
+                        mesh_id,
+                        registration_id,
+                    } => {
+                        if !auth.is_mesh_token()
+                            && session_scope
+                                .as_ref()
+                                .is_none_or(|s| s.mesh_id == mesh_id)
+                        {
+                            Some(WireMessage::ConnectedHostRemoved { registration_id })
+                        } else {
+                            None
+                        }
                     }
                     DaemonBroadcast::ProviderSubagentUpdated(subagent) => {
-                        Some(WireMessage::ProviderSubagentUpdated { subagent })
+                        if is_agent_id_visible_to_session(
+                            &runtime,
+                            &auth,
+                            session_scope.as_ref(),
+                            &subagent.parent_agent_id,
+                        ) {
+                            Some(WireMessage::ProviderSubagentUpdated { subagent })
+                        } else {
+                            None
+                        }
                     }
                     DaemonBroadcast::ProviderSubagentTimelineLive(event) => {
                         if subscribed_provider_subagents.contains(&(
@@ -3196,7 +3542,11 @@ async fn run_client_session_loop(
                         }
                     }
                     DaemonBroadcast::HostSyncStateUpdated(state) => {
-                        Some(WireMessage::HostSyncStateUpdated { state })
+                        if auth.is_mesh_token() {
+                            None
+                        } else {
+                            Some(WireMessage::HostSyncStateUpdated { state })
+                        }
                     }
                     DaemonBroadcast::WorkspaceBoardUpdated(board) => {
                         Some(WireMessage::WorkspaceBoardUpdated { board })
@@ -3208,14 +3558,22 @@ async fn run_client_session_loop(
                         Some(WireMessage::WorkspaceOrganizeProgress { event })
                     }
                     DaemonBroadcast::KeepAwakeStatusUpdated(status) => {
-                        Some(WireMessage::KeepAwakeStatusUpdated { status })
+                        if auth.is_mesh_token() {
+                            None
+                        } else {
+                            Some(WireMessage::KeepAwakeStatusUpdated { status })
+                        }
                     }
                     DaemonBroadcast::AcpAgentsUpdated(agents) => {
-                        Some(WireMessage::AcpAgentsSnapshot {
-                            request_id: Uuid::nil(),
-                            agents,
-                            warning: None,
-                        })
+                        if auth.is_mesh_token() {
+                            None
+                        } else {
+                            Some(WireMessage::AcpAgentsSnapshot {
+                                request_id: Uuid::nil(),
+                                agents,
+                                warning: None,
+                            })
+                        }
                     }
                     DaemonBroadcast::ArtifactUpdated(artifact) => {
                         Some(WireMessage::ArtifactUpdated {
@@ -3232,19 +3590,52 @@ async fn run_client_session_loop(
                     DaemonBroadcast::ConditionalTimerEvent(timer) => {
                         Some(WireMessage::ConditionalTimerEvent { timer })
                     }
-                    DaemonBroadcast::GoalRunEvent(goal) => Some(WireMessage::GoalRunEvent { goal }),
+                    DaemonBroadcast::GoalRunEvent(goal) => {
+                        if is_agent_id_visible_to_session(
+                            &runtime,
+                            &auth,
+                            session_scope.as_ref(),
+                            &goal.agent_id,
+                        ) {
+                            Some(WireMessage::GoalRunEvent { goal })
+                        } else {
+                            None
+                        }
+                    }
                     DaemonBroadcast::MonitorWatchEvent(monitor) => {
-                        Some(WireMessage::MonitorWatchEvent { monitor })
+                        if is_agent_id_visible_to_session(
+                            &runtime,
+                            &auth,
+                            session_scope.as_ref(),
+                            &monitor.agent_id,
+                        ) {
+                            Some(WireMessage::MonitorWatchEvent { monitor })
+                        } else {
+                            None
+                        }
                     }
                     DaemonBroadcast::WorkflowRunEvent(run) => {
-                        Some(WireMessage::WorkflowRunEvent { run })
+                        let visible = match run.owner_agent_id.as_deref() {
+                            Some(aid) => is_agent_id_visible_to_session(
+                                &runtime,
+                                &auth,
+                                session_scope.as_ref(),
+                                aid,
+                            ),
+                            None => !auth.is_mesh_token(),
+                        };
+                        if visible {
+                            Some(WireMessage::WorkflowRunEvent { run })
+                        } else {
+                            None
+                        }
                     }
                     DaemonBroadcast::FleetVaultChanged {
                         origin_session_id,
                         vault_fingerprint,
                         revision,
                     } => {
-                        if origin_session_id != session_id {
+                        if !auth.is_mesh_token() && origin_session_id != session_id {
                             Some(WireMessage::FleetVaultChanged {
                                 vault_fingerprint,
                                 revision,
@@ -3264,14 +3655,18 @@ async fn run_client_session_loop(
                 }
             }
 
-            Ok(host) = host_status_rx.recv() => {
-                if out_tx
-                    .send(SessionFrame::Wire {
-                        msg: WireMessage::ConnectedHostUpdated { host },
-                        zstd: use_zstd,
-                    })
-                    .await
-                    .is_err()
+            Ok((event_mesh_id, host)) = host_status_rx.recv() => {
+                if !auth.is_mesh_token()
+                    && session_scope
+                        .as_ref()
+                        .is_none_or(|s| s.mesh_id == event_mesh_id)
+                    && out_tx
+                        .send(SessionFrame::Wire {
+                            msg: WireMessage::ConnectedHostUpdated { host },
+                            zstd: use_zstd,
+                        })
+                        .await
+                        .is_err()
                 {
                     break;
                 }
@@ -3280,8 +3675,10 @@ async fn run_client_session_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_peer_bridge_open(
     runtime: &Arc<DaemonRuntime>,
+    session_scope: Option<&MeshScope>,
     bridges: &mut HashMap<Uuid, ActivePeerBridge>,
     out_tx: &mpsc::Sender<SessionFrame>,
     use_zstd: bool,
@@ -3312,9 +3709,28 @@ async fn handle_peer_bridge_open(
         return;
     }
 
-    // SSRF guard: only bridge to an explicitly registered & enabled Connected Host in store.
+    // SSRF guard: only bridge to an explicitly registered & enabled Connected Host inside the
+    // session's isolated Mesh (fail-closed if multiple meshes exist and caller is unscoped).
     let target_id = target_host_id.trim().to_string();
-    let row = match runtime.store.get_connected_host_by_host_id(&target_id) {
+    let eff_mesh = match runtime
+        .connected_hosts
+        .resolve_effective_mesh_id(session_scope.map(|s| s.mesh_id.as_str()))
+    {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = out_tx
+                .send(SessionFrame::Wire {
+                    msg: rpc_err(request_id, "peer_bridge_mesh_ambiguous", e),
+                    zstd: use_zstd,
+                })
+                .await;
+            return;
+        }
+    };
+    let row = match runtime
+        .store
+        .get_connected_host_in_mesh(&eff_mesh, &target_id)
+    {
         Ok(Some(r)) if r.enabled => r,
         Ok(Some(_)) => {
             let _ = out_tx
@@ -3780,10 +4196,413 @@ fn handle_preview_tunnel_data(
     }
 }
 
+fn check_mesh_token_forbidden_request_id(req: &WireMessage) -> Option<Uuid> {
+    match req {
+        WireMessage::ConfigureHostRelay { request_id, .. }
+        | WireMessage::UpgradeDaemon { request_id, .. }
+        | WireMessage::IssueMeshToken { request_id, .. }
+        | WireMessage::ListMeshTokens { request_id, .. }
+        | WireMessage::RevokeMeshToken { request_id, .. }
+        | WireMessage::AddConnectedHost { request_id, .. }
+        | WireMessage::UpdateConnectedHost { request_id, .. }
+        | WireMessage::RemoveConnectedHost { request_id, .. }
+        | WireMessage::SyncMeshMembers { request_id, .. }
+        | WireMessage::ListConnectedHosts { request_id, .. }
+        | WireMessage::UpdateOrchestrationConfig { request_id, .. }
+        | WireMessage::SetAccountDefaultMode { request_id, .. }
+        | WireMessage::ConfigurePersonalRouter { request_id, .. }
+        | WireMessage::ExportHermesBridgeConfig { request_id, .. }
+        | WireMessage::UpdateSandboxConfig { request_id, .. }
+        | WireMessage::UpsertPermissionRule { request_id, .. }
+        | WireMessage::DeletePermissionRule { request_id, .. }
+        | WireMessage::UpsertLifecycleHook { request_id, .. }
+        | WireMessage::DeleteLifecycleHook { request_id, .. }
+        | WireMessage::SetProjectHooksTrust { request_id, .. }
+        | WireMessage::UpsertEventTrigger { request_id, .. }
+        | WireMessage::DeleteEventTrigger { request_id, .. }
+        | WireMessage::UpsertImChannel { request_id, .. }
+        | WireMessage::DeleteImChannel { request_id, .. }
+        | WireMessage::ListImChannels { request_id, .. }
+        | WireMessage::TestImChannel { request_id, .. }
+        | WireMessage::ListPushDevices { request_id, .. }
+        | WireMessage::RegisterPushDevice { request_id, .. }
+        | WireMessage::RegisterLiveActivityToken { request_id, .. }
+        | WireMessage::UnregisterPushDevice { request_id, .. }
+        | WireMessage::UpdatePushPreferences { request_id, .. }
+        | WireMessage::TestPushNotification { request_id, .. }
+        | WireMessage::InspectExternalIdeMigration { request_id, .. }
+        | WireMessage::ExecuteExternalIdeMigration { request_id, .. }
+        | WireMessage::ExportAuditChain { request_id, .. }
+        | WireMessage::GetAuditChainStatus { request_id, .. }
+        | WireMessage::ExportDiagnosticBundle { request_id, .. }
+        | WireMessage::UpsertHostProject { request_id, .. }
+        | WireMessage::DeleteHostProject { request_id, .. }
+        | WireMessage::SetHostProjectOrder { request_id, .. }
+        | WireMessage::NotifyFleetVaultChanged { request_id, .. }
+        | WireMessage::CreateTerminal { request_id, .. }
+        | WireMessage::AttachTerminal { request_id, .. }
+        | WireMessage::KillTerminal { request_id, .. }
+        | WireMessage::CaptureTerminal { request_id, .. }
+        | WireMessage::SendTerminalKeys { request_id, .. }
+        | WireMessage::ListTerminals { request_id, .. }
+        | WireMessage::ListPersonalAgentActivity { request_id, .. }
+        | WireMessage::SearchMessages { request_id, .. }
+        | WireMessage::UpsertProfile { request_id, .. }
+        | WireMessage::DeleteProfile { request_id, .. }
+        | WireMessage::GetVoiceConfig { request_id, .. }
+        | WireMessage::UpdateVoiceConfig { request_id, .. }
+        | WireMessage::DownloadVoiceModel { request_id, .. }
+        | WireMessage::DeleteVoiceModel { request_id, .. }
+        | WireMessage::TranscribeVoiceAudio { request_id, .. }
+        | WireMessage::ParseVoiceTranscript { request_id, .. }
+        | WireMessage::ApproveVoicePermission { request_id, .. }
+        | WireMessage::SynthesizeVoiceSpeech { request_id, .. }
+        | WireMessage::GetHostSyncState { request_id, .. }
+        | WireMessage::ListOrchestrationSkills { request_id, .. }
+        | WireMessage::SyncOrchestrationSkills { request_id, .. }
+        | WireMessage::ListManagedSkills { request_id, .. }
+        | WireMessage::ReadManagedSkill { request_id, .. }
+        | WireMessage::UpsertManagedSkill { request_id, .. }
+        | WireMessage::ToggleManagedSkill { request_id, .. }
+        | WireMessage::DeleteManagedSkill { request_id, .. }
+        | WireMessage::ImportManagedSkill { request_id, .. }
+        | WireMessage::GetKeepAwakeStatus { request_id, .. }
+        | WireMessage::RefreshQuotas { request_id, .. }
+        | WireMessage::ListAcpAgents { request_id, .. }
+        | WireMessage::UpsertCustomAcpAgent { request_id, .. }
+        | WireMessage::DeleteCustomAcpAgent { request_id, .. }
+        | WireMessage::TestAcpAgent { request_id, .. }
+        | WireMessage::RefreshAcpRegistry { request_id, .. }
+        | WireMessage::ListExternalMcpServers { request_id, .. }
+        | WireMessage::UpsertExternalMcpServer { request_id, .. }
+        | WireMessage::ToggleExternalMcpServer { request_id, .. }
+        | WireMessage::DeleteExternalMcpServer { request_id, .. }
+        | WireMessage::ProbeExternalMcpServer { request_id, .. }
+        | WireMessage::ListPathRules { request_id, .. }
+        | WireMessage::UpsertPathRule { request_id, .. }
+        | WireMessage::DeletePathRule { request_id, .. }
+        | WireMessage::MatchPathRules { request_id, .. }
+        | WireMessage::ListPlugins { request_id, .. }
+        | WireMessage::InstallPlugin { request_id, .. }
+        | WireMessage::SetPluginEnabled { request_id, .. }
+        | WireMessage::UninstallPlugin { request_id, .. }
+        | WireMessage::InvokePluginOp { request_id, .. }
+        | WireMessage::RenderPluginUi { request_id, .. }
+        | WireMessage::RestartLspServer { request_id, .. }
+        | WireMessage::GetSandboxConfig { request_id, .. }
+        | WireMessage::GetUsageInsights { request_id, .. }
+        | WireMessage::ListLifecycleHooks { request_id, .. }
+        | WireMessage::TestLifecycleHook { request_id, .. }
+        | WireMessage::GetFimConfig { request_id, .. }
+        | WireMessage::UpdateFimConfig { request_id, .. }
+        | WireMessage::PredictInlineEdit { request_id, .. }
+        | WireMessage::RunPrPatrol { request_id, .. }
+        | WireMessage::GetGuardianConfig { request_id, .. }
+        | WireMessage::UpdateGuardianConfig { request_id, .. }
+        | WireMessage::ListPermissionRules { request_id, .. }
+        | WireMessage::ListEventTriggers { request_id, .. }
+        | WireMessage::TestEventTrigger { request_id, .. }
+        | WireMessage::UpdateBrowserPolicy { request_id, .. } => Some(*request_id),
+        _ => None,
+    }
+}
+
+fn wire_target_agent_id(req: &WireMessage) -> Option<(Uuid, &str)> {
+    match req {
+        WireMessage::ForkAgent {
+            request_id,
+            source_agent_id,
+            ..
+        } => Some((*request_id, source_agent_id.as_str())),
+        WireMessage::SendPrompt {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::EnqueuePrompt {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::RemoveQueuedPrompt {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::FlushQueuedPromptNow {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::ReorderQueuedPrompts {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::InterruptTurn {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::SetSessionMode {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::SetAgentConfig {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::SetAgentModel {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::SwitchAgentProvider {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::ArchiveAgent {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::UnarchiveAgent {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::DeleteAgent {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::DetachAgent {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::MarkAgentRead {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::MarkAgentUnread {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::SetAgentPinned {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::UpdateAgent {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::HarvestConversation {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::MoveAgentToWorkspace {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::DismissClusterSuggestion {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::SummarizeAgent {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::PreviewRewindAgent {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::RewindAgent {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::ResolvePermission {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::RecommendPermission {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::ApproveVoicePermission {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::ResolvePlanApproval {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::AnswerQuestion {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::SubscribeTimeline {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::FetchTimelineBefore {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::CompactAgentContext {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::StartGoalRun {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::GetSessionUsage {
+            request_id,
+            agent_id,
+            ..
+        }
+        | WireMessage::GetContextOccupancy {
+            request_id,
+            agent_id,
+            ..
+        } => Some((*request_id, agent_id.as_str())),
+        WireMessage::ListProviderSubagents {
+            request_id,
+            parent_agent_id,
+            ..
+        }
+        | WireMessage::SubscribeProviderSubagent {
+            request_id,
+            parent_agent_id,
+            ..
+        } => Some((*request_id, parent_agent_id.as_str())),
+        _ => None,
+    }
+}
+
+fn wire_target_schedule_id(req: &WireMessage) -> Option<(Uuid, &str)> {
+    match req {
+        WireMessage::UpdateSchedule {
+            request_id,
+            schedule_id,
+            ..
+        }
+        | WireMessage::PauseSchedule {
+            request_id,
+            schedule_id,
+            ..
+        }
+        | WireMessage::ResumeSchedule {
+            request_id,
+            schedule_id,
+            ..
+        }
+        | WireMessage::RunScheduleOnce {
+            request_id,
+            schedule_id,
+            ..
+        }
+        | WireMessage::DeleteSchedule {
+            request_id,
+            schedule_id,
+            ..
+        }
+        | WireMessage::ListScheduleRuns {
+            request_id,
+            schedule_id,
+            ..
+        } => Some((*request_id, schedule_id.as_str())),
+        _ => None,
+    }
+}
+
+fn enforce_wire_security_policy(
+    runtime: &DaemonRuntime,
+    auth: &SessionAuth,
+    session_scope: Option<&MeshScope>,
+    req: &WireMessage,
+) -> Option<WireMessage> {
+    if auth.is_mesh_token()
+        && let Some(request_id) = check_mesh_token_forbidden_request_id(req)
+    {
+        return Some(rpc_err(
+            request_id,
+            "mesh_token_forbidden",
+            "operation is not permitted on a scoped mesh token session",
+        ));
+    }
+
+    if let Some((request_id, aid)) = wire_target_agent_id(req)
+        && let Ok(Some(ag)) = runtime.store.get_agent(aid)
+        && !is_agent_visible_to_session(auth, session_scope, &ag)
+    {
+        return Some(rpc_err(
+            request_id,
+            "mesh_scope_forbidden",
+            format!("agent `{aid}` is outside this session's mesh scope"),
+        ));
+    }
+
+    if let WireMessage::ResolvePermissionsBatch {
+        request_id, items, ..
+    } = req
+    {
+        for (agent_id, _perm_req_id) in items {
+            if let Ok(Some(ag)) = runtime.store.get_agent(agent_id)
+                && !is_agent_visible_to_session(auth, session_scope, &ag)
+            {
+                return Some(rpc_err(
+                    *request_id,
+                    "mesh_scope_forbidden",
+                    format!("agent `{agent_id}` is outside this session's mesh scope"),
+                ));
+            }
+        }
+    }
+
+    if let Some((request_id, sid)) = wire_target_schedule_id(req)
+        && let Ok(Some(sched)) = runtime.store.get_schedule(sid)
+        && !is_schedule_visible_to_session(auth, session_scope, &sched)
+    {
+        return Some(rpc_err(
+            request_id,
+            "mesh_scope_forbidden",
+            format!("schedule `{sid}` is outside this session's mesh scope"),
+        ));
+    }
+
+    None
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn handle_wire_rpc(
     runtime: &Arc<DaemonRuntime>,
     session_id: Uuid,
+    auth: &SessionAuth,
+    session_scope: &mut Option<MeshScope>,
     req: WireMessage,
     use_zstd: &mut bool,
     subscribed_agents: &Arc<std::sync::Mutex<HashSet<String>>>,
@@ -3795,9 +4614,47 @@ async fn handle_wire_rpc(
     runtime
         .rpc_count
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(rejected) =
+        enforce_wire_security_policy(runtime, auth, session_scope.as_ref(), &req)
+    {
+        return Some(rejected);
+    }
     match req {
-        WireMessage::Hello { supports_zstd, .. } => {
+        WireMessage::Hello {
+            supports_zstd,
+            mesh_id,
+            mesh_hosts,
+            ..
+        } => {
             *use_zstd = supports_zstd;
+            match auth {
+                SessionAuth::MeshToken { scope, .. } => {
+                    let req_scope = mesh_id
+                        .as_deref()
+                        .and_then(|mid| MeshScope::new(mid, mesh_hosts.clone().unwrap_or_default()))
+                        .or_else(|| {
+                            mesh_hosts
+                                .as_ref()
+                                .and_then(|hs| MeshScope::new(scope.mesh_id.clone(), hs.clone()))
+                        });
+                    match scope.attenuate(req_scope.as_ref()) {
+                        Ok(att) => {
+                            *session_scope = Some(att);
+                        }
+                        Err(e) => {
+                            return Some(WireMessage::RpcError {
+                                request_id: None,
+                                code: "mesh_scope_forbidden".to_string(),
+                                message: e,
+                            });
+                        }
+                    }
+                }
+                SessionAuth::Master { .. } => {
+                    *session_scope =
+                        mesh_id.and_then(|mid| MeshScope::new(mid, mesh_hosts.unwrap_or_default()));
+                }
+            }
             Some(WireMessage::Welcome {
                 host: runtime.effective_host_info().await,
             })
@@ -4240,12 +5097,24 @@ async fn handle_wire_rpc(
             tokio::spawn(async move {
                 let resolved = expand_host_path(&cwd);
                 let reply = match compute_git_diff(&resolved, path.as_deref(), staged).await {
-                    Ok(unified_diff) => WireMessage::GitDiffResponse {
-                        request_id,
-                        cwd,
-                        path,
-                        unified_diff,
-                    },
+                    Ok(unified_diff) => {
+                        let (repo_root, repo_prefix) =
+                            match crate::git::resolve_git_scope(&resolved).await {
+                                Some((canon_root, subdir_scope)) => (
+                                    Some(canon_root.to_string_lossy().into_owned()),
+                                    Some(subdir_scope.unwrap_or_default()),
+                                ),
+                                None => (None, None),
+                            };
+                        WireMessage::GitDiffResponse {
+                            request_id,
+                            cwd,
+                            path,
+                            unified_diff,
+                            repo_root,
+                            repo_prefix,
+                        }
+                    }
                     Err(e) => rpc_err(request_id, "git_diff_error", e),
                 };
                 let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
@@ -4414,8 +5283,9 @@ async fn handle_wire_rpc(
                     Ok(repo_root) => {
                         match crate::git_write::commit_changes(&repo_root, &message, amend).await {
                             Ok(commit_res) => {
-                                let mut status = inspect_git_status(&repo_root).await;
-                                status.cwd = cwd.clone();
+                                let status =
+                                    inspect_git_status_for_request_cwd(&resolved, &repo_root, &cwd)
+                                        .await;
                                 WireMessage::GitMutationResult {
                                     request_id,
                                     cwd,
@@ -4457,8 +5327,9 @@ async fn handle_wire_rpc(
                         .await
                         {
                             Ok(push_res) => {
-                                let mut status = inspect_git_status(&repo_root).await;
-                                status.cwd = cwd.clone();
+                                let status =
+                                    inspect_git_status_for_request_cwd(&resolved, &repo_root, &cwd)
+                                        .await;
                                 WireMessage::GitMutationResult {
                                     request_id,
                                     cwd,
@@ -4500,8 +5371,9 @@ async fn handle_wire_rpc(
                         .await
                         {
                             Ok(pr_res) => {
-                                let mut status = inspect_git_status(&repo_root).await;
-                                status.cwd = cwd.clone();
+                                let status =
+                                    inspect_git_status_for_request_cwd(&resolved, &repo_root, &cwd)
+                                        .await;
                                 WireMessage::GitMutationResult {
                                     request_id,
                                     cwd,
@@ -4562,8 +5434,9 @@ async fn handle_wire_rpc(
                         {
                             Ok(res) => {
                                 symbol_index.invalidate(&repo_root);
-                                let mut status = inspect_git_status(&repo_root).await;
-                                status.cwd = cwd.clone();
+                                let status =
+                                    inspect_git_status_for_request_cwd(&resolved, &repo_root, &cwd)
+                                        .await;
                                 WireMessage::GitMutationResult {
                                     request_id,
                                     cwd,
@@ -4603,8 +5476,9 @@ async fn handle_wire_rpc(
                         {
                             Ok(res) => {
                                 symbol_index.invalidate(&repo_root);
-                                let mut status = inspect_git_status(&repo_root).await;
-                                status.cwd = cwd.clone();
+                                let status =
+                                    inspect_git_status_for_request_cwd(&resolved, &repo_root, &cwd)
+                                        .await;
                                 WireMessage::GitMutationResult {
                                     request_id,
                                     cwd,
@@ -4644,8 +5518,9 @@ async fn handle_wire_rpc(
                         {
                             Ok(res) => {
                                 symbol_index.invalidate(&repo_root);
-                                let mut status = inspect_git_status(&repo_root).await;
-                                status.cwd = cwd.clone();
+                                let status =
+                                    inspect_git_status_for_request_cwd(&resolved, &repo_root, &cwd)
+                                        .await;
                                 WireMessage::GitMutationResult {
                                     request_id,
                                     cwd,
@@ -4683,8 +5558,9 @@ async fn handle_wire_rpc(
                         .await
                         {
                             Ok(res) => {
-                                let mut status = inspect_git_status(&repo_root).await;
-                                status.cwd = cwd.clone();
+                                let status =
+                                    inspect_git_status_for_request_cwd(&resolved, &repo_root, &cwd)
+                                        .await;
                                 WireMessage::GitMutationResult {
                                     request_id,
                                     cwd,
@@ -4738,8 +5614,9 @@ async fn handle_wire_rpc(
                         match crate::git_collab::git_rebase_start(&repo_root, &onto_ref).await {
                             Ok(res) => {
                                 symbol_index.invalidate(&repo_root);
-                                let mut status = inspect_git_status(&repo_root).await;
-                                status.cwd = cwd.clone();
+                                let status =
+                                    inspect_git_status_for_request_cwd(&resolved, &repo_root, &cwd)
+                                        .await;
                                 WireMessage::GitMutationResult {
                                     request_id,
                                     cwd,
@@ -4768,8 +5645,9 @@ async fn handle_wire_rpc(
                     {
                         Ok(res) => {
                             symbol_index.invalidate(&repo_root);
-                            let mut status = inspect_git_status(&repo_root).await;
-                            status.cwd = cwd.clone();
+                            let status =
+                                inspect_git_status_for_request_cwd(&resolved, &repo_root, &cwd)
+                                    .await;
                             WireMessage::GitMutationResult {
                                 request_id,
                                 cwd,
@@ -4796,8 +5674,9 @@ async fn handle_wire_rpc(
                     Ok(repo_root) => match crate::git_collab::git_rebase_abort(&repo_root).await {
                         Ok(res) => {
                             symbol_index.invalidate(&repo_root);
-                            let mut status = inspect_git_status(&repo_root).await;
-                            status.cwd = cwd.clone();
+                            let status =
+                                inspect_git_status_for_request_cwd(&resolved, &repo_root, &cwd)
+                                    .await;
                             WireMessage::GitMutationResult {
                                 request_id,
                                 cwd,
@@ -4829,8 +5708,9 @@ async fn handle_wire_rpc(
                         match crate::git_collab::git_rebase_skip(&repo_root, expected_step).await {
                             Ok(res) => {
                                 symbol_index.invalidate(&repo_root);
-                                let mut status = inspect_git_status(&repo_root).await;
-                                status.cwd = cwd.clone();
+                                let status =
+                                    inspect_git_status_for_request_cwd(&resolved, &repo_root, &cwd)
+                                        .await;
                                 WireMessage::GitMutationResult {
                                     request_id,
                                     cwd,
@@ -5207,16 +6087,20 @@ async fn handle_wire_rpc(
             cwd,
             path,
             max_bytes,
+            offset_bytes,
+            expected_etag,
         } => {
             let tx = out_tx.clone();
             let zstd = *use_zstd;
             let attachments_dir = runtime.attachments.attachments_dir().to_path_buf();
             tokio::spawn(async move {
                 let resolved_cwd = expand_host_path(&cwd);
-                let reply = match read_workspace_file_with_attachments_dir(
+                let reply = match git::read_workspace_file_chunk_with_attachments_dir(
                     &resolved_cwd,
                     &path,
+                    offset_bytes,
                     max_bytes,
+                    expected_etag.as_deref(),
                     Some(&attachments_dir),
                 )
                 .await
@@ -5235,6 +6119,9 @@ async fn handle_wire_rpc(
                         mtime_unix_ms: file_data.mtime_unix_ms,
                         writable: file_data.writable,
                         line_ending: file_data.line_ending,
+                        offset_bytes: file_data.offset_bytes,
+                        next_offset_bytes: file_data.next_offset_bytes,
+                        etag_mismatch: file_data.etag_mismatch,
                     },
                     Err(e) => rpc_err(request_id, "read_file_failed", e),
                 };
@@ -5432,7 +6319,13 @@ async fn handle_wire_rpc(
             include_background,
             parent_agent_id.as_deref(),
         ) {
-            Ok(agents) => Some(WireMessage::AgentsSnapshot { request_id, agents }),
+            Ok(mut agents) => {
+                if auth.is_mesh_token() || session_scope.is_some() {
+                    agents
+                        .retain(|ag| is_agent_visible_to_session(auth, session_scope.as_ref(), ag));
+                }
+                Some(WireMessage::AgentsSnapshot { request_id, agents })
+            }
             Err(e) => Some(rpc_err(request_id, "store_error", e)),
         },
         WireMessage::CreateAgent {
@@ -5464,7 +6357,38 @@ async fn handle_wire_rpc(
             handle,
             auto_cluster,
             acp_agent_id,
+            labels,
+            mesh_scope,
         } => {
+            if let Some(ref pid) = parent_agent_id
+                && parent_host_id
+                    .as_deref()
+                    .is_none_or(|h| h == runtime.host_info.host_id)
+                && let Ok(Some(parent_ag)) = runtime.store.get_agent(pid)
+                && !is_agent_visible_to_session(auth, session_scope.as_ref(), &parent_ag)
+            {
+                return Some(rpc_err(
+                    request_id,
+                    "mesh_scope_forbidden",
+                    format!("parent agent `{pid}` is outside this session's mesh scope"),
+                ));
+            }
+            let labels_scope = MeshScope::from_labels(&labels);
+            let scope_step = match crate::manager::attenuate_mesh_scope(
+                session_scope.as_ref(),
+                mesh_scope.as_ref(),
+            ) {
+                Ok(s) => s,
+                Err(e) => return Some(rpc_err(request_id, "mesh_scope_forbidden", e)),
+            };
+            let effective_mesh_scope = match crate::manager::attenuate_mesh_scope(
+                scope_step.as_ref(),
+                labels_scope.as_ref(),
+            ) {
+                Ok(s) => s,
+                Err(e) => return Some(rpc_err(request_id, "mesh_scope_forbidden", e)),
+            };
+
             let mut reserved_key: Option<String> = None;
             if let Some(ref idem) = idempotency_key
                 && !idem.trim().is_empty()
@@ -5481,6 +6405,7 @@ async fn handle_wire_rpc(
                     "worktree": worktree,
                     "workspace_id": workspace_id,
                     "profile_id": profile_id,
+                    "mesh_scope": effective_mesh_scope,
                 }));
                 match runtime
                     .store
@@ -5490,6 +6415,13 @@ async fn handle_wire_rpc(
                         if let Ok(agent) =
                             serde_json::from_str::<orbit_protocol::AgentSummary>(&json)
                         {
+                            if !is_agent_visible_to_session(auth, session_scope.as_ref(), &agent) {
+                                return Some(rpc_err(
+                                    request_id,
+                                    "mesh_scope_forbidden",
+                                    "cached idempotent agent is outside this session's mesh scope",
+                                ));
+                            }
                             subscribed_agents
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
@@ -5537,6 +6469,7 @@ async fn handle_wire_rpc(
                 })
                 .filter(|s| !s.is_empty());
             tokio::spawn(async move {
+                let is_human_create = parent_agent_id.is_none();
                 let initial_prompt_source = parent_agent_id.as_ref().map(|pid| {
                     let resolved_title = parent_title.clone().or_else(|| {
                         let is_local_parent = parent_host_id
@@ -5572,34 +6505,39 @@ async fn handle_wire_rpc(
                 });
                 let reply = match rt
                     .orchestrator
-                    .create_and_start_agent(CreateAgentSpec {
-                        cwd,
-                        extra_dirs,
-                        title,
-                        provider,
-                        model,
-                        effort,
-                        fast_mode,
-                        mode,
-                        initial_prompt,
-                        initial_display_prompt,
-                        initial_badges,
-                        worktree,
-                        workspace_id,
-                        parent_agent_id,
-                        parent_host_id,
-                        initial_prompt_source,
-                        profile_id,
-                        background,
-                        auto_archive,
-                        base_ref,
-                        worktree_mode,
-                        branch,
-                        pr_number: None,
-                        handle,
-                        auto_cluster,
-                        acp_agent_id,
-                    })
+                    .create_and_start_agent_with_labels(
+                        CreateAgentSpec {
+                            cwd,
+                            extra_dirs,
+                            title,
+                            provider,
+                            model,
+                            effort,
+                            fast_mode,
+                            mode,
+                            initial_prompt,
+                            initial_display_prompt,
+                            initial_badges,
+                            worktree,
+                            workspace_id,
+                            parent_agent_id,
+                            parent_host_id,
+                            initial_prompt_source,
+                            initial_prompt_from_human: is_human_create,
+                            profile_id,
+                            background,
+                            auto_archive,
+                            base_ref,
+                            worktree_mode,
+                            branch,
+                            pr_number: None,
+                            handle,
+                            auto_cluster,
+                            acp_agent_id,
+                            mesh_scope: effective_mesh_scope,
+                        },
+                        labels,
+                    )
                     .await
                 {
                     Ok(agent) => {
@@ -5615,6 +6553,7 @@ async fn handle_wire_rpc(
                                     max_duration_secs: None,
                                     dispatch_initial_prompt: false,
                                     replace_existing: false,
+                                    from_human: true,
                                 })
                                 .await;
                         }
@@ -5671,41 +6610,57 @@ async fn handle_wire_rpc(
             initial_prompt,
             parent_agent_id,
             parent_host_id,
-        } => match runtime
-            .orchestrator
-            .fork_agent_with_parent(
-                crate::manager::ForkAgentSpec {
-                    source_agent_id,
-                    up_to_seq,
-                    target,
-                    title,
-                    initial_prompt,
-                },
-                parent_agent_id,
-                parent_host_id,
-            )
-            .await
-        {
-            Ok(outcome) => {
-                subscribed_agents
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(outcome.agent.agent_id.clone());
-                Some(WireMessage::AgentForked {
+        } => {
+            if let Some(ref pid) = parent_agent_id
+                && parent_host_id
+                    .as_deref()
+                    .is_none_or(|h| h == runtime.host_info.host_id)
+                && let Ok(Some(parent_ag)) = runtime.store.get_agent(pid)
+                && !is_agent_visible_to_session(auth, session_scope.as_ref(), &parent_ag)
+            {
+                return Some(rpc_err(
                     request_id,
-                    agent: outcome.agent,
-                    workspace: outcome.workspace,
-                })
+                    "mesh_scope_forbidden",
+                    format!("parent agent `{pid}` is outside this session's mesh scope"),
+                ));
             }
-            Err(e) => {
-                let err_code = if e.to_string().contains("not_a_git_repo") {
-                    "not_a_git_repo"
-                } else {
-                    "fork_agent_failed"
-                };
-                Some(rpc_err(request_id, err_code, e))
+            match runtime
+                .orchestrator
+                .fork_agent_with_parent(
+                    crate::manager::ForkAgentSpec {
+                        source_agent_id,
+                        up_to_seq,
+                        target,
+                        title,
+                        initial_prompt,
+                        initial_prompt_from_human: parent_agent_id.is_none(),
+                    },
+                    parent_agent_id,
+                    parent_host_id,
+                )
+                .await
+            {
+                Ok(outcome) => {
+                    subscribed_agents
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(outcome.agent.agent_id.clone());
+                    Some(WireMessage::AgentForked {
+                        request_id,
+                        agent: outcome.agent,
+                        workspace: outcome.workspace,
+                    })
+                }
+                Err(e) => {
+                    let err_code = if e.to_string().contains("not_a_git_repo") {
+                        "not_a_git_repo"
+                    } else {
+                        "fork_agent_failed"
+                    };
+                    Some(rpc_err(request_id, err_code, e))
+                }
             }
-        },
+        }
         WireMessage::SendPrompt {
             request_id,
             agent_id,
@@ -6130,7 +7085,11 @@ async fn handle_wire_rpc(
             request_id,
             workspace_id,
         } => match runtime.orchestrator.get_workspace_board(&workspace_id) {
-            Ok(board) => Some(WireMessage::WorkspaceBoardSnapshot { request_id, board }),
+            Ok(board) => Some(WireMessage::WorkspaceBoardSnapshot {
+                request_id,
+                board,
+                conflict: false,
+            }),
             Err(e) => Some(rpc_err(request_id, "get_board_failed", e)),
         },
         WireMessage::UpdateWorkspaceBoard {
@@ -6139,14 +7098,25 @@ async fn handle_wire_rpc(
             content,
             section,
             updated_by,
-        } => match runtime.orchestrator.update_workspace_board(
+            expected_revision,
+        } => match runtime.orchestrator.update_workspace_board_cas(
             &workspace_id,
             &content,
             section.as_deref(),
+            expected_revision,
             updated_by.as_deref().or(Some("user")),
             None,
         ) {
-            Ok(board) => Some(WireMessage::WorkspaceBoardSnapshot { request_id, board }),
+            Ok(Ok(board)) => Some(WireMessage::WorkspaceBoardSnapshot {
+                request_id,
+                board,
+                conflict: false,
+            }),
+            Ok(Err(current)) => Some(WireMessage::WorkspaceBoardSnapshot {
+                request_id,
+                board: current,
+                conflict: true,
+            }),
             Err(e) => Some(rpc_err(request_id, "update_board_failed", e)),
         },
         WireMessage::ListWorkspaceEvents {
@@ -6189,7 +7159,11 @@ async fn handle_wire_rpc(
             updated_by.as_deref().or(Some("user")),
             None,
         ) {
-            Ok(board) => Some(WireMessage::WorkspaceBoardSnapshot { request_id, board }),
+            Ok(board) => Some(WireMessage::WorkspaceBoardSnapshot {
+                request_id,
+                board,
+                conflict: false,
+            }),
             Err(e) => Some(rpc_err(request_id, "reset_board_failed", e)),
         },
         WireMessage::HarvestConversation {
@@ -6302,10 +7276,30 @@ async fn handle_wire_rpc(
             request_id,
             agent_id,
         } => {
-            let permissions = runtime
+            if let Some(ref target_aid) = agent_id
+                && let Ok(Some(ag)) = runtime.store.get_agent(target_aid)
+                && !is_agent_visible_to_session(auth, session_scope.as_ref(), &ag)
+            {
+                return Some(rpc_err(
+                    request_id,
+                    "mesh_scope_forbidden",
+                    format!("agent `{target_aid}` is outside this session's mesh scope"),
+                ));
+            }
+            let mut permissions = runtime
                 .orchestrator
                 .list_pending_permissions(agent_id.as_deref())
                 .await;
+            if auth.is_mesh_token() || session_scope.is_some() {
+                permissions.retain(|p| {
+                    is_agent_id_visible_to_session(
+                        runtime,
+                        auth,
+                        session_scope.as_ref(),
+                        &p.agent_id,
+                    )
+                });
+            }
             Some(WireMessage::PendingPermissionsSnapshot {
                 request_id,
                 permissions,
@@ -6469,33 +7463,86 @@ async fn handle_wire_rpc(
             since_seq,
             tail_limit,
         } => {
-            if since_seq == 0
-                && let Some(tail) = tail_limit.filter(|&n| n > 0)
-            {
+            if let Some(tail) = tail_limit.filter(|&n| n > 0) {
                 let capped = (tail as usize).clamp(1, 2000);
-                match runtime.store.fetch_timeline_tail_budgeted(
-                    &agent_id,
-                    capped,
-                    orbit_protocol::MAX_WIRE_TIMELINE_PAGE_BYTES,
-                ) {
-                    Ok((events, has_older)) => {
-                        subscribed_agents
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .insert(agent_id.clone());
-                        Some(WireMessage::TimelineCatchup {
-                            request_id,
-                            outline_prompts: runtime
-                                .store
-                                .fetch_timeline_outline_prompts(&agent_id)
-                                .unwrap_or_default(),
-                            agent_id,
-                            events,
-                            has_more: false,
-                            has_older_history: has_older,
-                        })
+                if since_seq == 0 {
+                    match runtime.store.fetch_timeline_tail_budgeted(
+                        &agent_id,
+                        capped,
+                        orbit_protocol::MAX_WIRE_TIMELINE_PAGE_BYTES,
+                    ) {
+                        Ok((events, has_older)) => {
+                            subscribed_agents
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(agent_id.clone());
+                            Some(WireMessage::TimelineCatchup {
+                                request_id,
+                                outline_prompts: runtime
+                                    .store
+                                    .fetch_timeline_outline_prompts(&agent_id)
+                                    .unwrap_or_default(),
+                                agent_id,
+                                events,
+                                has_more: false,
+                                has_older_history: has_older,
+                            })
+                        }
+                        Err(e) => Some(rpc_err(request_id, "timeline_error", e)),
                     }
-                    Err(e) => Some(rpc_err(request_id, "timeline_error", e)),
+                } else {
+                    match runtime.store.fetch_timeline_since_budgeted(
+                        &agent_id,
+                        since_seq,
+                        capped,
+                        orbit_protocol::MAX_WIRE_TIMELINE_PAGE_BYTES,
+                    ) {
+                        Ok((events, false)) => {
+                            subscribed_agents
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(agent_id.clone());
+                            Some(WireMessage::TimelineCatchup {
+                                request_id,
+                                outline_prompts: runtime
+                                    .store
+                                    .fetch_timeline_outline_prompts(&agent_id)
+                                    .unwrap_or_default(),
+                                agent_id,
+                                events,
+                                has_more: false,
+                                has_older_history: false,
+                            })
+                        }
+                        Ok((_, true)) => {
+                            // Stale cursor gap exceeds tail_limit/byte budget: jump directly to newest tail.
+                            match runtime.store.fetch_timeline_tail_budgeted(
+                                &agent_id,
+                                capped,
+                                orbit_protocol::MAX_WIRE_TIMELINE_PAGE_BYTES,
+                            ) {
+                                Ok((tail_events, has_older)) => {
+                                    subscribed_agents
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .insert(agent_id.clone());
+                                    Some(WireMessage::TimelineCatchup {
+                                        request_id,
+                                        outline_prompts: runtime
+                                            .store
+                                            .fetch_timeline_outline_prompts(&agent_id)
+                                            .unwrap_or_default(),
+                                        agent_id,
+                                        events: tail_events,
+                                        has_more: false,
+                                        has_older_history: has_older,
+                                    })
+                                }
+                                Err(e) => Some(rpc_err(request_id, "timeline_error", e)),
+                            }
+                        }
+                        Err(e) => Some(rpc_err(request_id, "timeline_error", e)),
+                    }
                 }
             } else {
                 match runtime.store.fetch_timeline_since_budgeted(
@@ -6515,7 +7562,7 @@ async fn handle_wire_rpc(
                         }
                         Some(WireMessage::TimelineCatchup {
                             request_id,
-                            outline_prompts: if since_seq == 0 || tail_limit.is_some() {
+                            outline_prompts: if since_seq == 0 {
                                 runtime
                                     .store
                                     .fetch_timeline_outline_prompts(&agent_id)
@@ -6574,15 +7621,18 @@ async fn handle_wire_rpc(
             title,
             cols,
             rows,
+            slot: requested_slot,
         } => match runtime
             .orchestrator
             .create_terminal(cwd, title, cols, rows)
             .await
         {
             Ok(terminal) => {
-                let slot = (1u8..=250u8)
-                    .find(|s| !slot_to_terminal.contains_key(s))
-                    .unwrap_or(1u8);
+                let slot = requested_slot.map(|s| s.clamp(1, 250)).unwrap_or_else(|| {
+                    (1u8..=250u8)
+                        .find(|s| !slot_to_terminal.contains_key(s))
+                        .unwrap_or(1u8)
+                });
                 bind_terminal_stream_to_client(
                     runtime,
                     &terminal.terminal_id,
@@ -7768,6 +8818,7 @@ async fn handle_wire_rpc(
                         max_duration_secs,
                         dispatch_initial_prompt: dispatch_initial_prompt.unwrap_or(true),
                         replace_existing,
+                        from_human: true,
                     })
                     .await
                 {
@@ -8998,10 +10049,17 @@ async fn handle_wire_rpc(
             request_id,
             include_completed,
         } => match runtime.store.list_schedules(include_completed) {
-            Ok(schedules) => Some(WireMessage::SchedulesSnapshot {
-                request_id,
-                schedules,
-            }),
+            Ok(mut schedules) => {
+                if auth.is_mesh_token() || session_scope.is_some() {
+                    schedules.retain(|s| {
+                        is_schedule_visible_to_session(auth, session_scope.as_ref(), s)
+                    });
+                }
+                Some(WireMessage::SchedulesSnapshot {
+                    request_id,
+                    schedules,
+                })
+            }
             Err(e) => Some(rpc_err(request_id, "store_error", e)),
         },
         WireMessage::CreateSchedule {
@@ -9014,22 +10072,43 @@ async fn handle_wire_rpc(
             max_runs,
             expires_at,
             created_by_agent,
-        } => match runtime.scheduler.create_schedule(
-            name,
-            &cron_expr,
-            timezone,
-            prompt,
-            target,
-            max_runs,
-            expires_at,
-            created_by_agent,
-        ) {
-            Ok(schedule) => Some(WireMessage::ScheduleCreated {
-                request_id,
-                schedule,
-            }),
-            Err(e) => Some(rpc_err(request_id, "create_schedule_failed", e)),
-        },
+            mesh_scope,
+        } => {
+            if let Some(ref cid) = created_by_agent
+                && let Ok(Some(creator)) = runtime.store.get_agent(cid)
+                && !is_agent_visible_to_session(auth, session_scope.as_ref(), &creator)
+            {
+                return Some(rpc_err(
+                    request_id,
+                    "mesh_scope_forbidden",
+                    format!("creator agent `{cid}` is outside this session's mesh scope"),
+                ));
+            }
+            let effective_mesh_scope = match crate::manager::attenuate_mesh_scope(
+                session_scope.as_ref(),
+                mesh_scope.as_ref(),
+            ) {
+                Ok(s) => s,
+                Err(e) => return Some(rpc_err(request_id, "mesh_scope_forbidden", e)),
+            };
+            match runtime.scheduler.create_schedule_scoped(
+                name,
+                &cron_expr,
+                timezone,
+                prompt,
+                target,
+                max_runs,
+                expires_at,
+                created_by_agent,
+                effective_mesh_scope,
+            ) {
+                Ok(schedule) => Some(WireMessage::ScheduleCreated {
+                    request_id,
+                    schedule,
+                }),
+                Err(e) => Some(rpc_err(request_id, "create_schedule_failed", e)),
+            }
+        }
         WireMessage::UpdateSchedule {
             request_id,
             schedule_id,
@@ -9112,10 +10191,42 @@ async fn handle_wire_rpc(
             Err(e) => Some(rpc_err(request_id, "store_error", e)),
         },
 
-        // Daemon-to-Daemon Connected Hosts
-        WireMessage::ListConnectedHosts { request_id } => {
-            let hosts = runtime.connected_hosts.list_summaries().await;
-            Some(WireMessage::ConnectedHostsSnapshot { request_id, hosts })
+        // Daemon-to-Daemon Connected Hosts & Scoped Mesh Tokens
+        WireMessage::ListConnectedHosts {
+            request_id,
+            mesh_id,
+        } => {
+            if let (Some(sc), Some(req_mid)) = (session_scope.as_ref(), mesh_id.as_deref())
+                && !req_mid.trim().is_empty()
+                && req_mid.trim() != sc.mesh_id
+            {
+                return Some(rpc_err(
+                    request_id,
+                    "mesh_scope_forbidden",
+                    format!(
+                        "cannot list connected hosts for mesh `{req_mid}` from session in `{}`",
+                        sc.mesh_id
+                    ),
+                ));
+            }
+            let effective_req = mesh_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| session_scope.as_ref().map(|s| s.mesh_id.as_str()));
+            match runtime
+                .connected_hosts
+                .resolve_effective_mesh_id(effective_req)
+            {
+                Ok(eff_mesh) => {
+                    let hosts = runtime
+                        .connected_hosts
+                        .list_summaries_for_mesh(&eff_mesh)
+                        .await;
+                    Some(WireMessage::ConnectedHostsSnapshot { request_id, hosts })
+                }
+                Err(e) => Some(rpc_err(request_id, "mesh_id_required", e)),
+            }
         }
         WireMessage::AddConnectedHost {
             request_id,
@@ -9123,14 +10234,51 @@ async fn handle_wire_rpc(
             pairing_uri,
             ssh_alias,
             remote_daemon_port,
-        } => match runtime
-            .connected_hosts
-            .add_from_pairing_uri_with_transport(label, &pairing_uri, ssh_alias, remote_daemon_port)
-            .await
-        {
-            Ok(host) => Some(WireMessage::ConnectedHostAdded { request_id, host }),
-            Err(e) => Some(rpc_err(request_id, "add_connected_host_failed", e)),
-        },
+            mesh_id,
+            token_id,
+        } => {
+            if let (Some(sc), Some(req_mid)) = (session_scope.as_ref(), mesh_id.as_deref())
+                && !req_mid.trim().is_empty()
+                && req_mid.trim() != sc.mesh_id
+            {
+                return Some(rpc_err(
+                    request_id,
+                    "mesh_scope_forbidden",
+                    format!(
+                        "cannot register connected host into mesh `{req_mid}` from session in `{}`",
+                        sc.mesh_id
+                    ),
+                ));
+            }
+            let effective_req = mesh_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| session_scope.as_ref().map(|s| s.mesh_id.as_str()));
+            let eff_mesh = match runtime
+                .connected_hosts
+                .resolve_effective_mesh_id(effective_req)
+            {
+                Ok(m) => m,
+                Err(e) => return Some(rpc_err(request_id, "mesh_id_required", e)),
+            };
+            match runtime
+                .connected_hosts
+                .add_from_pairing_uri_with_transport_scoped(
+                    &eff_mesh,
+                    label,
+                    &pairing_uri,
+                    token_id,
+                    ssh_alias,
+                    remote_daemon_port,
+                    None,
+                )
+                .await
+            {
+                Ok(host) => Some(WireMessage::ConnectedHostAdded { request_id, host }),
+                Err(e) => Some(rpc_err(request_id, "add_connected_host_failed", e)),
+            }
+        }
         WireMessage::UpdateConnectedHost {
             request_id,
             registration_id,
@@ -9138,7 +10286,12 @@ async fn handle_wire_rpc(
             enabled,
         } => match runtime
             .connected_hosts
-            .update_registration(&registration_id, label, enabled)
+            .update_registration_scoped(
+                session_scope.as_ref().map(|s| s.mesh_id.as_str()),
+                &registration_id,
+                label,
+                enabled,
+            )
             .await
         {
             Ok(_) => Some(WireMessage::Ack { request_id }),
@@ -9147,28 +10300,250 @@ async fn handle_wire_rpc(
         WireMessage::RemoveConnectedHost {
             request_id,
             registration_id,
-        } => match runtime
-            .connected_hosts
-            .remove_registration(&registration_id)
-            .await
-        {
-            Ok(_) => {
-                let _ = runtime
-                    .orchestrator
-                    .broadcast_tx
-                    .send(DaemonBroadcast::ConnectedHostRemoved(registration_id));
-                Some(WireMessage::Ack { request_id })
+        } => {
+            match runtime
+                .connected_hosts
+                .remove_registration_scoped(
+                    session_scope.as_ref().map(|s| s.mesh_id.as_str()),
+                    &registration_id,
+                )
+                .await
+            {
+                Ok(Some((mesh_id, _))) => {
+                    let _ = runtime.orchestrator.broadcast_tx.send(
+                        DaemonBroadcast::ConnectedHostRemoved {
+                            mesh_id,
+                            registration_id,
+                        },
+                    );
+                    Some(WireMessage::Ack { request_id })
+                }
+                Ok(None) => Some(WireMessage::Ack { request_id }),
+                Err(e) => Some(rpc_err(request_id, "remove_connected_host_failed", e)),
             }
-            Err(e) => Some(rpc_err(request_id, "remove_connected_host_failed", e)),
-        },
+        }
+        WireMessage::SyncMeshMembers {
+            request_id,
+            mesh_id,
+            members,
+            removed_hosts,
+        } => {
+            let clean_mesh_id = mesh_id.trim().to_string();
+            if clean_mesh_id.is_empty() {
+                return Some(rpc_err(
+                    request_id,
+                    "invalid_mesh_id",
+                    "mesh_id cannot be empty in SyncMeshMembers",
+                ));
+            }
+            if let Some(ref sc) = *session_scope
+                && sc.mesh_id != clean_mesh_id
+            {
+                return Some(rpc_err(
+                    request_id,
+                    "mesh_scope_forbidden",
+                    format!(
+                        "cannot sync mesh `{clean_mesh_id}` from session in `{}`",
+                        sc.mesh_id
+                    ),
+                ));
+            }
+            match runtime
+                .connected_hosts
+                .sync_mesh_members(&clean_mesh_id, members, removed_hosts)
+                .await
+            {
+                Ok((hosts, removed_reg_ids)) => {
+                    for registration_id in removed_reg_ids {
+                        let _ = runtime.orchestrator.broadcast_tx.send(
+                            DaemonBroadcast::ConnectedHostRemoved {
+                                mesh_id: clean_mesh_id.clone(),
+                                registration_id,
+                            },
+                        );
+                    }
+                    Some(WireMessage::ConnectedHostsSnapshot { request_id, hosts })
+                }
+                Err(e) => Some(rpc_err(request_id, "sync_mesh_members_failed", e)),
+            }
+        }
+        WireMessage::IssueMeshToken {
+            request_id,
+            mesh_id,
+            peer_host_id,
+            label,
+            allowed_host_ids,
+            ttl_secs,
+        } => {
+            let clean_mesh_id = mesh_id.trim().to_string();
+            let clean_peer_host_id = peer_host_id.trim().to_string();
+            if clean_mesh_id.is_empty() || clean_peer_host_id.is_empty() {
+                return Some(rpc_err(
+                    request_id,
+                    "invalid_mesh_token_request",
+                    "mesh_id and peer_host_id must be non-empty",
+                ));
+            }
+            if let Some(ref sc) = *session_scope
+                && sc.mesh_id != clean_mesh_id
+            {
+                return Some(rpc_err(
+                    request_id,
+                    "mesh_scope_forbidden",
+                    format!(
+                        "cannot issue mesh token for `{clean_mesh_id}` from session in `{}`",
+                        sc.mesh_id
+                    ),
+                ));
+            }
+            let now = chrono::Utc::now();
+            let _ = runtime.store.prune_expired_mesh_tokens(now);
+            let revoked_prev = runtime
+                .store
+                .revoke_mesh_tokens(None, Some(&clean_mesh_id), Some(&clean_peer_host_id), now)
+                .unwrap_or(0);
+            if revoked_prev > 0 {
+                let _ = runtime.pairing_secret_rotated_tx.send(());
+            }
+            let active_count = match runtime.store.list_active_mesh_tokens(now) {
+                Ok(list) => list.len(),
+                Err(e) => return Some(rpc_err(request_id, "store_error", e)),
+            };
+            if active_count >= MAX_ACTIVE_MESH_TOKENS {
+                return Some(rpc_err(
+                    request_id,
+                    "too_many_mesh_tokens",
+                    format!(
+                        "maximum active scoped mesh tokens ({MAX_ACTIVE_MESH_TOKENS}) reached; revoke unused tokens first"
+                    ),
+                ));
+            }
+            let secret = orbit_crypto::generate_pairing_secret();
+            let token_id = format!("mt_{}", Uuid::new_v4().simple());
+            let expires_at =
+                ttl_secs.map(|s| now + chrono::Duration::seconds(s.min(365 * 86_400) as i64));
+            let stored = StoredMeshToken {
+                token_id,
+                mesh_id: clean_mesh_id,
+                peer_host_id: clean_peer_host_id.clone(),
+                label: label
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(clean_peer_host_id),
+                secret: secret.clone(),
+                allowed_host_ids,
+                created_at: now,
+                expires_at,
+                revoked_at: None,
+                last_used_at: None,
+            };
+            match runtime.store.upsert_mesh_token(&stored) {
+                Ok(()) => Some(WireMessage::MeshTokenIssued {
+                    request_id,
+                    token: stored.to_summary(),
+                    secret,
+                }),
+                Err(e) => Some(rpc_err(request_id, "issue_mesh_token_failed", e)),
+            }
+        }
+        WireMessage::ListMeshTokens {
+            request_id,
+            mesh_id,
+        } => {
+            if let (Some(sc), Some(req_mid)) = (session_scope.as_ref(), mesh_id.as_deref())
+                && !req_mid.trim().is_empty()
+                && req_mid.trim() != sc.mesh_id
+            {
+                return Some(rpc_err(
+                    request_id,
+                    "mesh_scope_forbidden",
+                    format!(
+                        "cannot list mesh tokens for `{req_mid}` from session in `{}`",
+                        sc.mesh_id
+                    ),
+                ));
+            }
+            let filter_mid = mesh_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| session_scope.as_ref().map(|s| s.mesh_id.as_str()));
+            match runtime.store.list_mesh_tokens(filter_mid) {
+                Ok(tokens) => Some(WireMessage::MeshTokensSnapshot {
+                    request_id,
+                    tokens: tokens.into_iter().map(|t| t.to_summary()).collect(),
+                }),
+                Err(e) => Some(rpc_err(request_id, "store_error", e)),
+            }
+        }
+        WireMessage::RevokeMeshToken {
+            request_id,
+            token_id,
+            mesh_id,
+            peer_host_id,
+        } => {
+            if let (Some(sc), Some(req_mid)) = (session_scope.as_ref(), mesh_id.as_deref())
+                && !req_mid.trim().is_empty()
+                && req_mid.trim() != sc.mesh_id
+            {
+                return Some(rpc_err(
+                    request_id,
+                    "mesh_scope_forbidden",
+                    format!(
+                        "cannot revoke mesh tokens for `{req_mid}` from session in `{}`",
+                        sc.mesh_id
+                    ),
+                ));
+            }
+            let eff_mesh = mesh_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| session_scope.as_ref().map(|s| s.mesh_id.as_str()));
+            match runtime.store.revoke_mesh_tokens(
+                token_id.as_deref(),
+                eff_mesh,
+                peer_host_id.as_deref(),
+                chrono::Utc::now(),
+            ) {
+                Ok(_) => {
+                    let _ = runtime.pairing_secret_rotated_tx.send(());
+                    Some(WireMessage::Ack { request_id })
+                }
+                Err(e) => Some(rpc_err(request_id, "revoke_mesh_token_failed", e)),
+            }
+        }
 
         // Host Orchestration Config & Bundled Skills
         WireMessage::GetOrchestrationConfig { request_id } => {
             let config = runtime.orch_config.read().await.clone();
             Some(WireMessage::OrchestrationConfigSnapshot { request_id, config })
         }
-        WireMessage::UpdateOrchestrationConfig { request_id, config } => {
-            *runtime.orch_config.write().await = config.clone();
+        WireMessage::UpdateOrchestrationConfig {
+            request_id,
+            mut config,
+        } => {
+            {
+                let mut cur = runtime.orch_config.write().await;
+                // Preserve existing account-wide default permission mode when an older client
+                // or Host Settings panel sends an OrchestrationConfig without `default_session_mode`,
+                // and never allow `SessionMode::Plan` to become the account-wide default.
+                if matches!(
+                    config.default_session_mode,
+                    Some(orbit_protocol::SessionMode::Plan)
+                ) {
+                    config.default_session_mode = None;
+                }
+                if config.default_session_mode.is_none()
+                    || (cur.default_session_mode.is_some()
+                        && config.default_session_mode_updated_at_ms
+                            < cur.default_session_mode_updated_at_ms)
+                {
+                    config.default_session_mode = cur.default_session_mode.clone();
+                    config.default_session_mode_updated_at_ms =
+                        cur.default_session_mode_updated_at_ms;
+                }
+                *cur = config.clone();
+            }
             runtime
                 .keep_awake
                 .set_enabled(config.keep_awake_while_running);
@@ -9176,6 +10551,46 @@ async fn handle_wire_rpc(
                 cfg.orchestration = config.clone()
             }) {
                 Ok(()) => Some(WireMessage::OrchestrationConfigSnapshot { request_id, config }),
+                Err(e) => Some(rpc_err(request_id, "save_config_failed", e)),
+            }
+        }
+        WireMessage::SetAccountDefaultMode {
+            request_id,
+            mode,
+            updated_at_ms,
+        } => {
+            // Never allow transient Plan mode to become the account-wide default permission mode.
+            if matches!(mode, orbit_protocol::SessionMode::Plan) {
+                return Some(WireMessage::Ack { request_id });
+            }
+            let applied = {
+                let mut cur = runtime.orch_config.write().await;
+                let should_apply = if updated_at_ms > 0 {
+                    updated_at_ms >= cur.default_session_mode_updated_at_ms
+                } else {
+                    // Cold-start / unversioned fallback (`0`) only seeds when host has no default yet.
+                    cur.default_session_mode.is_none()
+                };
+                if should_apply {
+                    cur.default_session_mode = Some(mode.clone());
+                    if updated_at_ms > 0 {
+                        cur.default_session_mode_updated_at_ms = updated_at_ms;
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if !applied {
+                return Some(WireMessage::Ack { request_id });
+            }
+            match DaemonPersistedConfig::update(&runtime.home_dir, |cfg| {
+                cfg.orchestration.default_session_mode = Some(mode.clone());
+                if updated_at_ms > 0 {
+                    cfg.orchestration.default_session_mode_updated_at_ms = updated_at_ms;
+                }
+            }) {
+                Ok(()) => Some(WireMessage::Ack { request_id }),
                 Err(e) => Some(rpc_err(request_id, "save_config_failed", e)),
             }
         }
@@ -9215,8 +10630,11 @@ async fn handle_wire_rpc(
             let pr = Arc::clone(&runtime.personal_router);
             let tx = out_tx.clone();
             let zstd = *use_zstd;
+            let scope = session_scope.clone();
             tokio::spawn(async move {
-                let hosts = pr.discover_fleet_router_hosts().await;
+                let hosts = pr
+                    .discover_fleet_router_hosts_for_scope(scope.as_ref())
+                    .await;
                 let reply = WireMessage::FleetRouterHostsSnapshot { request_id, hosts };
                 let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
             });
@@ -10212,18 +11630,15 @@ fn hash_payload(val: &serde_json::Value) -> String {
 }
 
 pub(crate) fn expand_host_path(raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "~" {
+    if raw.trim().is_empty() || raw == "~" {
         return crate::platform::resolve_user_home_dir().unwrap_or_else(|| PathBuf::from("."));
     }
-    if let Some(rest) = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix(r"~\"))
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix(r"~\"))
         && let Some(home) = crate::platform::resolve_user_home_dir()
     {
         return home.join(rest);
     }
-    PathBuf::from(trimmed)
+    PathBuf::from(raw)
 }
 
 async fn bind_terminal_stream_to_client(
@@ -10971,11 +12386,10 @@ async fn authorize_optional_skills_cwd(
     let Some(raw) = cwd else {
         return Ok(None);
     };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "~" {
+    if raw.trim().is_empty() || raw == "~" {
         return Ok(None);
     }
-    let expanded = expand_host_path(trimmed);
+    let expanded = expand_host_path(&raw);
     if is_user_home_dir_path(&expanded) {
         return Ok(None);
     }
@@ -10990,11 +12404,10 @@ async fn authorize_path_rules_cwd(
     store: &Arc<OrbitStore>,
     raw_cwd: &str,
 ) -> Result<Option<PathBuf>, String> {
-    let trimmed = raw_cwd.trim();
-    if trimmed.is_empty() || trimmed == "~" {
+    if raw_cwd.trim().is_empty() || raw_cwd == "~" {
         return Ok(None);
     }
-    let resolved = expand_host_path(trimmed);
+    let resolved = expand_host_path(raw_cwd);
     if is_user_home_dir_path(&resolved) {
         return Ok(None);
     }
@@ -11026,7 +12439,7 @@ async fn authorize_optional_mcp_cwd(
     store: &Arc<OrbitStore>,
     cwd: Option<String>,
 ) -> Result<Option<PathBuf>, String> {
-    let Some(raw) = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw) = cwd.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Ok(None);
     };
     let expanded = expand_host_path(raw);
@@ -11112,11 +12525,7 @@ async fn authorize_optional_hooks_cwd(
     store: &Arc<OrbitStore>,
     cwd: Option<String>,
 ) -> Result<Option<PathBuf>, String> {
-    let Some(raw) = cwd
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "~")
-    else {
+    let Some(raw) = cwd.as_deref().filter(|s| !s.trim().is_empty() && *s != "~") else {
         return Ok(None);
     };
     let expanded = expand_host_path(raw);
@@ -11163,11 +12572,10 @@ fn authorize_workspace_mutation_cwd_sync(
     }
 
     for raw_root in candidate_roots {
-        let trimmed = raw_root.trim();
-        if trimmed.is_empty() {
+        if raw_root.trim().is_empty() {
             continue;
         }
-        let expanded = expand_host_path(trimmed);
+        let expanded = expand_host_path(&raw_root);
         // `canonicalize_workspace_root` automatically filters out `/`, `$HOME`, `.git`, and missing dirs.
         if let Ok(canon_root) = canonicalize_workspace_root(&expanded)
             && (canon_cwd == canon_root || canon_cwd.starts_with(&canon_root))
@@ -11208,6 +12616,75 @@ async fn authorize_git_repo_root_mutation(
             )
         })?;
     Ok(repo_root)
+}
+
+/// Derive a normalized repo-root-relative subdirectory prefix for a requested `cwd` that may have
+/// been removed by a repository-level mutation (e.g. stash/rebase removing a branch-only subdir),
+/// canonicalizing the nearest existing ancestor so symlinked roots (e.g. `/var` -> `/private/var`)
+/// resolve accurately. Returns `None` if a clean non-escaping relative prefix cannot be proved.
+async fn derive_relative_subdir_prefix(
+    requested_resolved: &Path,
+    repo_root: &Path,
+) -> Option<String> {
+    let canon_root = crate::platform::canonicalize_clean_async(repo_root)
+        .await
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = requested_resolved.to_path_buf();
+    loop {
+        if tokio::fs::metadata(&cursor).await.is_ok() {
+            let mut rebuilt = crate::platform::canonicalize_clean_async(&cursor)
+                .await
+                .unwrap_or(cursor);
+            for part in missing_tail.into_iter().rev() {
+                rebuilt.push(part);
+            }
+            let rel = rebuilt.strip_prefix(&canon_root).ok()?;
+            let mut parts: Vec<String> = Vec::new();
+            for comp in rel.components() {
+                match comp {
+                    std::path::Component::Normal(os) => {
+                        parts.push(os.to_string_lossy().into_owned());
+                    }
+                    std::path::Component::CurDir => {}
+                    _ => return None,
+                }
+            }
+            return Some(parts.join("/"));
+        }
+        let name = cursor.file_name()?.to_os_string();
+        missing_tail.push(name);
+        if !cursor.pop() {
+            return None;
+        }
+    }
+}
+
+/// Inspect Git status consistently with the caller's requested `cwd` (`requested_resolved` /
+/// `raw_cwd`) after repository-level mutations (Commit, Push, Create PR, Stash, Rebase) so
+/// `status.cwd` and `status.repo_prefix` always align (`R17-P1-1`).
+///
+/// Inspects `requested_resolved` directly when it still exists as a directory; falls back to
+/// `fallback_repo_root` only if the mutation removed `requested_resolved`, while deriving the exact
+/// relative `repo_prefix` (or `None` if unmappable — never misreporting `Some("")` for a subdir).
+async fn inspect_git_status_for_request_cwd(
+    requested_resolved: &Path,
+    fallback_repo_root: &Path,
+    raw_cwd: &str,
+) -> orbit_protocol::GitStatusSnapshot {
+    let mut status = if tokio::fs::metadata(requested_resolved)
+        .await
+        .is_ok_and(|m| m.is_dir())
+    {
+        inspect_git_status(requested_resolved).await
+    } else {
+        let mut fallback = inspect_git_status(fallback_repo_root).await;
+        fallback.repo_prefix =
+            derive_relative_subdir_prefix(requested_resolved, fallback_repo_root).await;
+        fallback
+    };
+    status.cwd = raw_cwd.to_string();
+    status
 }
 
 #[cfg(test)]
@@ -11269,6 +12746,116 @@ mod self_upgrade_tests {
             .expect("repo root authorization should pass once repo root is registered");
         let canon_repo = crate::platform::canonicalize_clean(&repo).expect("canon repo");
         assert_eq!(auth_root, canon_repo);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trailing_space_repo_cwd_expands_authorizes_diffs_and_stages_in_isolation() {
+        let root = std::env::temp_dir().join(format!("orbit_spaced_repo_{}", Uuid::new_v4()));
+        let plain_repo = root.join("repo");
+        let spaced_repo = root.join("repo ");
+        std::fs::create_dir_all(&plain_repo).expect("mkdir plain_repo");
+        std::fs::create_dir_all(&spaced_repo).expect("mkdir spaced_repo");
+
+        let init_repo = |dir: &Path, worktree_body: &str| {
+            let run = |args: &[&str]| {
+                let out = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .output()
+                    .expect("run git");
+                assert!(
+                    out.status.success(),
+                    "git {:?} failed: {}",
+                    args,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            run(&["init", "-b", "main"]);
+            run(&["config", "user.email", "test@orbit.local"]);
+            run(&["config", "user.name", "Orbit Test"]);
+            std::fs::write(dir.join("f"), "base\n").expect("write base");
+            run(&["add", "--", "f"]);
+            run(&["commit", "-m", "init"]);
+            std::fs::write(dir.join("f"), "index-only\n").expect("write index-only");
+            run(&["add", "--", "f"]);
+            std::fs::write(dir.join("f"), worktree_body).expect("write worktree");
+        };
+
+        init_repo(&plain_repo, "worktree-only\n");
+        init_repo(&spaced_repo, "SPACED-PROJECT\n");
+
+        let plain_str = plain_repo.to_string_lossy().to_string();
+        let spaced_str = spaced_repo.to_string_lossy().to_string();
+        assert_eq!(expand_host_path(&spaced_str), spaced_repo);
+        assert_ne!(expand_host_path(&spaced_str), plain_repo);
+
+        let store = Arc::new(OrbitStore::open(root.join("orbit.db")).expect("open store"));
+        store
+            .upsert_host_project(&orbit_protocol::HostProjectEntry {
+                project_id: "plain_repo".into(),
+                name: "Plain Repo".into(),
+                directories: vec![plain_str.clone()],
+                sort_order: 0,
+                hidden: false,
+                updated_at_ms: 1,
+            })
+            .expect("upsert plain_repo");
+        store
+            .upsert_host_project(&orbit_protocol::HostProjectEntry {
+                project_id: "spaced_repo".into(),
+                name: "Spaced Repo".into(),
+                directories: vec![spaced_str.clone()],
+                sort_order: 1,
+                hidden: false,
+                updated_at_ms: 2,
+            })
+            .expect("upsert spaced_repo");
+
+        let resolved_spaced = expand_host_path(&spaced_str);
+        let auth_spaced = authorize_workspace_mutation_cwd(&store, &resolved_spaced)
+            .await
+            .expect("spaced repo must authorize cleanly");
+        let canon_plain = crate::platform::canonicalize_clean(&plain_repo).expect("canon plain");
+        let canon_spaced = crate::platform::canonicalize_clean(&spaced_repo).expect("canon spaced");
+        assert_eq!(auth_spaced, canon_spaced);
+        assert_ne!(auth_spaced, canon_plain);
+
+        // Diff on `repo ` must return `+SPACED-PROJECT`, NOT `+worktree-only`!
+        let spaced_diff = crate::git::compute_git_diff(&auth_spaced, Some("f"), false)
+            .await
+            .expect("diff on spaced repo");
+        assert!(
+            spaced_diff.contains("+SPACED-PROJECT"),
+            "expected +SPACED-PROJECT from repo , got: {spaced_diff}"
+        );
+        assert!(!spaced_diff.contains("+worktree-only"));
+
+        // Staging `f` inside `repo ` must update ONLY `repo ` index (`:f == SPACED-PROJECT`) and
+        // leave sibling `repo` index untouched (`:f == index-only`)!
+        crate::git_write::stage_files(&auth_spaced, &["f".to_string()], false)
+            .await
+            .expect("stage f inside repo ");
+
+        let show_index = |dir: &Path| -> String {
+            let out = std::process::Command::new("git")
+                .args(["show", ":f"])
+                .current_dir(dir)
+                .output()
+                .expect("git show :f");
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert_eq!(show_index(&spaced_repo), "SPACED-PROJECT\n");
+        assert_eq!(show_index(&plain_repo), "index-only\n");
+
+        // Also verify repo-root authorization (`commit`/`push`/`PR`) works on `repo `.
+        let auth_root_spaced = authorize_git_repo_root_mutation(&store, &resolved_spaced)
+            .await
+            .expect("repo-root auth must preserve trailing space from --show-toplevel");
+        assert_eq!(auth_root_spaced, canon_spaced);
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -12142,7 +13729,14 @@ mod self_upgrade_tests {
 
         let rt_session = Arc::clone(&runtime);
         let session_task = tokio::spawn(async move {
-            run_supervised_client_session(rt_session, in_rx, out_tx, secret, None).await
+            run_supervised_client_session(
+                rt_session,
+                in_rx,
+                out_tx,
+                SessionAuth::Master { secret },
+                None,
+            )
+            .await
         });
 
         // Trigger a Ping RPC whose Pong reply blocks on the saturated `out_tx` channel.
@@ -12491,6 +14085,8 @@ mod self_upgrade_tests {
             client_name: "test".into(),
             protocol_version: PROTOCOL_VERSION,
             supports_zstd: true,
+            mesh_id: None,
+            mesh_hosts: None,
         };
         let hello_z = hello.encode_zstd(3).expect("zstd");
         let mut plain = Vec::with_capacity(1 + hello_z.len());
@@ -12695,6 +14291,7 @@ mod self_upgrade_tests {
             labels: HashMap::new(),
             attention: orbit_protocol::AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -12776,6 +14373,8 @@ mod self_upgrade_tests {
             client_name: "Test".into(),
             protocol_version: orbit_protocol::PROTOCOL_VERSION,
             supports_zstd: false,
+            mesh_id: None,
+            mesh_hosts: None,
         };
         ws.send(TungMsg::Text(
             serde_json::to_string(&hello).expect("ser hello").into(),
@@ -13152,6 +14751,7 @@ mod self_upgrade_tests {
             labels: HashMap::new(),
             attention: orbit_protocol::AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -13352,6 +14952,8 @@ mod self_upgrade_tests {
             client_id: "r38_05_test_client".into(),
             client_name: "R38-05 Test".into(),
             supports_zstd: false,
+            mesh_hosts: None,
+            mesh_id: None,
         })
         .expect("ser hello");
         ws.send(WsMessage::Text(hello.into()))
@@ -13429,5 +15031,337 @@ mod self_upgrade_tests {
 
         let _ = ws.close(None).await;
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn repo_level_commit_from_subdir_preserves_matching_status_cwd_and_repo_prefix() {
+        let tmp = std::env::temp_dir().join(format!(
+            "orbit-daemon-subdir-commit-{}",
+            Uuid::new_v4().simple()
+        ));
+        let repo_dir = tmp.join("repo");
+        let pkg_dir = repo_dir.join("pkg");
+        std::fs::create_dir_all(&pkg_dir).expect("mkdir pkg");
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init"]);
+        run_git(&["config", "user.email", "test@orbit.local"]);
+        run_git(&["config", "user.name", "Orbit Test"]);
+        std::fs::write(repo_dir.join("f"), "base-f\n").expect("write f");
+        std::fs::write(pkg_dir.join("g"), "base-g\n").expect("write pkg/g");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial"]);
+
+        // Stage change to root `f`, leave unstaged working-tree edit in `pkg/g`.
+        std::fs::write(repo_dir.join("f"), "base-f\n+staged-f\n").expect("update f");
+        run_git(&["add", "f"]);
+        std::fs::write(pkg_dir.join("g"), "base-g\n+g-working\n").expect("update pkg/g");
+
+        // Register repo in an isolated OrbitStore and run the exact repo-level Commit path
+        // (`authorize_git_repo_root_mutation` -> `commit_changes` -> `inspect_git_status_for_request_cwd`).
+        let db_path = tmp.join("orbit.db");
+        let store = Arc::new(OrbitStore::open(&db_path).expect("open store"));
+        let now = chrono::Utc::now();
+        store
+            .upsert_workspace(&orbit_protocol::WorkspaceSummary {
+                workspace_id: "ws_subdir_commit".into(),
+                title: "Subdir Commit Test".into(),
+                cwd: repo_dir.to_string_lossy().to_string(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: orbit_protocol::WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                is_curated: false,
+                auto_clustered: false,
+            })
+            .expect("register workspace");
+
+        let pkg_raw_cwd = pkg_dir.to_string_lossy().to_string();
+        let resolved_pkg = expand_host_path(&pkg_raw_cwd);
+        let repo_root = authorize_git_repo_root_mutation(&store, &resolved_pkg)
+            .await
+            .expect("authorize subdir commit");
+        let commit_res = crate::git_write::commit_changes(&repo_root, "commit f from pkg", false)
+            .await
+            .expect("commit changes");
+        assert!(!commit_res.commit_sha.is_empty());
+
+        let status =
+            inspect_git_status_for_request_cwd(&resolved_pkg, &repo_root, &pkg_raw_cwd).await;
+        assert_eq!(status.cwd, pkg_raw_cwd);
+        assert_eq!(
+            status.repo_prefix.as_deref(),
+            Some("pkg"),
+            "R17-P1-1: subdir repo-level Commit receipt MUST carry repo_prefix=Some(\"pkg\"), not Some(\"\")"
+        );
+        assert!(
+            status.files.iter().any(|e| e.path == "pkg/g" && !e.staged),
+            "pkg/g unstaged modification must remain in post-commit status: {:?}",
+            status.files
+        );
+        assert!(
+            !status.files.iter().any(|e| e.path == "f"),
+            "committed file f must no longer appear in post-commit status: {:?}",
+            status.files
+        );
+
+        // Root request yields repo_prefix == Some("").
+        let root_raw_cwd = repo_dir.to_string_lossy().to_string();
+        let root_status =
+            inspect_git_status_for_request_cwd(&repo_dir, &repo_root, &root_raw_cwd).await;
+        assert_eq!(root_status.cwd, root_raw_cwd);
+        assert_eq!(root_status.repo_prefix.as_deref(), Some(""));
+
+        // Fallback when requested subdirectory was deleted by a repo-level mutation (e.g. stash/rebase)
+        // MUST derive its exact subdir prefix rather than falsely reporting `Some("")`.
+        let deleted_sub = repo_dir.join("removed_sub");
+        let deleted_raw_cwd = deleted_sub.to_string_lossy().to_string();
+        let fallback_status =
+            inspect_git_status_for_request_cwd(&deleted_sub, &repo_root, &deleted_raw_cwd).await;
+        assert_eq!(fallback_status.cwd, deleted_raw_cwd);
+        assert_eq!(fallback_status.repo_prefix.as_deref(), Some("removed_sub"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn expand_host_path_preserves_trailing_space_strings() {
+        let abs_with_space = "/tmp/orbit_space_test/project ";
+        assert_eq!(
+            expand_host_path(abs_with_space),
+            PathBuf::from(abs_with_space)
+        );
+        if let Some(home) = crate::platform::resolve_user_home_dir() {
+            assert_eq!(expand_host_path("~/project "), home.join("project "));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn expand_host_path_and_git_ops_preserve_trailing_space_directories() {
+        let root =
+            std::env::temp_dir().join(format!("orbit_space_git_{}", Uuid::new_v4().simple()));
+        let plain_repo = root.join("project");
+        let space_repo = root.join("project ");
+        std::fs::create_dir_all(&plain_repo).expect("mkdir plain");
+        std::fs::create_dir_all(&space_repo).expect("mkdir space");
+
+        let init_repo = |dir: &Path, filename: &str| {
+            let run_git = |args: &[&str]| {
+                let status = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .env("GIT_AUTHOR_NAME", "Orbit Test")
+                    .env("GIT_AUTHOR_EMAIL", "test@orbit.local")
+                    .env("GIT_COMMITTER_NAME", "Orbit Test")
+                    .env("GIT_COMMITTER_EMAIL", "test@orbit.local")
+                    .status()
+                    .expect("run git");
+                assert!(
+                    status.success(),
+                    "git {:?} failed in {}",
+                    args,
+                    dir.display()
+                );
+            };
+            run_git(&["init", "-q"]);
+            std::fs::write(dir.join(filename), "initial\n").expect("write initial");
+            run_git(&["add", filename]);
+            run_git(&["commit", "-q", "-m", "init"]);
+            std::fs::write(dir.join(filename), "modified\n").expect("write modified");
+        };
+
+        init_repo(&plain_repo, "plain-only.txt");
+        init_repo(&space_repo, "space-only.txt");
+
+        let plain_str = plain_repo.to_string_lossy().to_string();
+        let space_str = space_repo.to_string_lossy().to_string();
+        assert_ne!(plain_str, space_str);
+
+        // `expand_host_path` MUST preserve significant trailing spaces for both absolute and `~/` paths.
+        assert_eq!(expand_host_path(&space_str), space_repo);
+        assert_eq!(expand_host_path(&plain_str), plain_repo);
+        if let Some(home) = crate::platform::resolve_user_home_dir() {
+            assert_eq!(expand_host_path(""), home);
+            assert_eq!(expand_host_path("   "), home);
+            assert_eq!(expand_host_path("~"), home);
+            assert_eq!(expand_host_path("~/project "), home.join("project "));
+        }
+
+        // Git status + diff on `project ` MUST strictly read `space-only.txt` and NEVER `plain-only.txt`.
+        let resolved_space = expand_host_path(&space_str);
+        let space_status = inspect_git_status(&resolved_space).await;
+        let space_paths: Vec<&str> = space_status.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(space_paths, vec!["space-only.txt"]);
+        let space_diff = compute_git_diff(&resolved_space, None, false)
+            .await
+            .expect("space diff");
+        assert!(space_diff.contains("space-only.txt"));
+        assert!(!space_diff.contains("plain-only.txt"));
+
+        // Control: Git status + diff on `project` strictly reads `plain-only.txt` and NEVER `space-only.txt`.
+        let resolved_plain = expand_host_path(&plain_str);
+        let plain_status = inspect_git_status(&resolved_plain).await;
+        let plain_paths: Vec<&str> = plain_status.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(plain_paths, vec!["plain-only.txt"]);
+        let plain_diff = compute_git_diff(&resolved_plain, None, false)
+            .await
+            .expect("plain diff");
+        assert!(plain_diff.contains("plain-only.txt"));
+        assert!(!plain_diff.contains("space-only.txt"));
+
+        // Write/stage authorization & staging on `project ` MUST authorize `project ` without matching `project`.
+        let store = Arc::new(OrbitStore::open(root.join("orbit.db")).expect("open store"));
+        store
+            .upsert_host_project(&orbit_protocol::HostProjectEntry {
+                project_id: "proj_space".into(),
+                name: "Project Space".into(),
+                directories: vec![space_str.clone()],
+                sort_order: 0,
+                hidden: false,
+                updated_at_ms: 1,
+            })
+            .expect("upsert space project");
+        let authorized_space = authorize_workspace_mutation_cwd(&store, &resolved_space)
+            .await
+            .expect("authorize space repo");
+        assert!(
+            authorize_workspace_mutation_cwd(&store, &resolved_plain)
+                .await
+                .is_err(),
+            "registering `project ` must not authorize sibling `project`"
+        );
+        crate::git_write::stage_files(&authorized_space, &["space-only.txt".into()], false)
+            .await
+            .expect("stage space-only.txt");
+        let staged_space_diff = compute_git_diff(&authorized_space, None, true)
+            .await
+            .expect("staged space diff");
+        assert!(staged_space_diff.contains("space-only.txt"));
+        let staged_plain_diff = compute_git_diff(&resolved_plain, None, true)
+            .await
+            .expect("staged plain diff");
+        assert!(staged_plain_diff.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lan_endpoint_parsers_and_listen_addr_advertisement_respect_bind_scope() {
+        let linux_out = "\
+1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
+2: eth0    inet 192.168.50.50/24 brd 192.168.50.255 scope global eth0\\       valid_lft forever preferred_lft forever
+3: docker0    inet 172.17.0.1/16 scope global docker0\\       valid_lft forever preferred_lft forever
+4: br-abc123    inet 172.18.0.1/16 scope global br-abc123\\       valid_lft forever preferred_lft forever
+5: virbr0    inet 10.77.0.1/24 scope global virbr0\\       valid_lft forever preferred_lft forever
+6: cni0    inet 10.244.0.1/24 scope global cni0\\       valid_lft forever preferred_lft forever
+7: flannel.1    inet 10.244.1.0/32 scope global flannel.1\\       valid_lft forever preferred_lft forever
+8: podman0    inet 10.88.0.1/16 scope global podman0\\       valid_lft forever preferred_lft forever
+9: incusbr0    inet 10.77.1.1/24 scope global incusbr0\\       valid_lft forever preferred_lft forever
+10: lxdbr0    inet 10.99.0.1/24 scope global lxdbr0\\       valid_lft forever preferred_lft forever
+11: veth9a1b@if2    inet 169.254.1.2/16 scope link veth9a1b\\       valid_lft forever preferred_lft forever
+12: tailscale0    inet 100.102.176.111/32 scope global tailscale0\\       valid_lft forever preferred_lft forever
+13: mihomo    inet 198.18.0.1/15 scope global mihomo\\       valid_lft forever preferred_lft forever
+";
+        assert_eq!(
+            parse_linux_ip_addr_ipv4s(linux_out),
+            vec!["192.168.50.50", "100.102.176.111"]
+        );
+
+        let macos_out = "\
+lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
+\tinet 127.0.0.1 netmask 0xff000000
+bridge0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.139.1 netmask 0xffffff00
+vmnet8: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.215.1 netmask 0xffffff00
+anpi0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 169.254.10.20 netmask 0xffff0000
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tinet 192.168.50.54 netmask 0xffffff00 broadcast 192.168.50.255
+utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500
+\tinet 198.18.0.1 --> 198.18.0.1 netmask 0xffff0000
+utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
+\tinet 100.118.124.110 --> 100.118.124.110 netmask 0xffffffff
+";
+        assert_eq!(
+            parse_macos_ifconfig_ipv4s(macos_out),
+            vec!["192.168.50.54", "100.118.124.110"]
+        );
+
+        assert_eq!(
+            advertised_direct_endpoints_for_listen(SocketAddr::from(([127, 0, 0, 1], 6868))),
+            vec!["ws://127.0.0.1:6868/ws".to_string()]
+        );
+        assert_eq!(
+            advertised_direct_endpoints_for_listen(SocketAddr::from((
+                [0, 0, 0, 0, 0, 0, 0, 1],
+                6868
+            ))),
+            vec!["ws://[::1]:6868/ws".to_string()]
+        );
+        assert_eq!(
+            advertised_direct_endpoints_for_listen(SocketAddr::from(([192, 168, 50, 50], 6869))),
+            vec!["ws://192.168.50.50:6869/ws".to_string()]
+        );
+        let wildcard =
+            advertised_direct_endpoints_for_listen(SocketAddr::from(([0, 0, 0, 0], 6868)));
+        assert!(!wildcard.is_empty());
+        assert!(
+            wildcard
+                .iter()
+                .all(|ep| !orbit_crypto::is_tun_benchmark_endpoint(ep))
+        );
+    }
+
+    #[tokio::test]
+    async fn effective_host_info_advertises_loopback_only_when_bound_to_loopback() {
+        let home_loop =
+            std::env::temp_dir().join(format!("orbit_ehi_loop_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&home_loop).expect("mkdir");
+        let rt = DaemonRuntime::bootstrap(&home_loop)
+            .await
+            .expect("bootstrap");
+        rt.activate_server(SocketAddr::from(([127, 0, 0, 1], 16868)))
+            .await;
+        let info_loop = rt.effective_host_info().await;
+        assert_eq!(
+            info_loop.direct_endpoints,
+            vec!["ws://127.0.0.1:16868/ws".to_string()]
+        );
+
+        rt.activate_server(SocketAddr::from(([0, 0, 0, 0], 16869)))
+            .await;
+        let info_any = rt.effective_host_info().await;
+        assert!(!info_any.direct_endpoints.is_empty());
+        assert!(
+            info_any
+                .direct_endpoints
+                .iter()
+                .all(|ep| ep.ends_with(":16869/ws") && !orbit_crypto::is_tun_benchmark_endpoint(ep))
+        );
+        let _ = std::fs::remove_dir_all(&home_loop);
     }
 }

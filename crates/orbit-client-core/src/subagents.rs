@@ -336,6 +336,7 @@ mod tests {
                 labels: HashMap::new(),
                 latest_seq: 10,
                 created_at_rfc3339: None,
+                last_human_prompt_at_rfc3339: None,
                 updated_at_rfc3339: "2026-11-24T12:00:00Z".into(),
                 is_pinned: false,
                 seen_seq: 10,

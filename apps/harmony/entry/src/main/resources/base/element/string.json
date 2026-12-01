@@ -1,187 +1,3800 @@
 {
   "string": [
-    { "name": "module_desc", "value": "Orbit Multi-Host AI Coding Agent Control Plane (HarmonyOS NEXT)" },
-    { "name": "EntryAbility_desc", "value": "Orbit Native ArkUI V2 Control Plane" },
-    { "name": "EntryAbility_label", "value": "Orbit" },
-    { "name": "permission_microphone_reason", "value": "Dictate prompts to coding agents using on-device speech recognition." },
-
-    { "name": "nav_overview", "value": "Overview" },
-    { "name": "nav_new_conversation", "value": "New Conversation" },
-    { "name": "nav_settings", "value": "Settings" },
-    { "name": "nav_search_fleet", "value": "Search Fleet" },
-    { "name": "nav_file_explorer", "value": "Files" },
-    { "name": "nav_git_review", "value": "Git Review" },
-    { "name": "nav_terminal", "value": "Terminal" },
-    { "name": "nav_automations", "value": "Automations" },
-    { "name": "nav_workspace_board", "value": "Board & Peers" },
-    { "name": "nav_side_question", "value": "Side Question (/btw)" },
-    { "name": "nav_personal_router", "value": "Personal Router & Mesh" },
-    { "name": "nav_archived_sessions", "value": "Archived Sessions" },
-    { "name": "nav_export_transcript", "value": "Export Transcript" },
-
-    { "name": "overview_title", "value": "Overview" },
-    { "name": "overview_all_quiet", "value": "All quiet across your fleet · Ready when you are" },
-    { "name": "overview_needs_decision", "value": "Needs Your Decision" },
-    { "name": "overview_batch_approve_safe", "value": "Approve Safe Batch" },
-    { "name": "overview_live_fleet", "value": "Live Fleet" },
-    { "name": "overview_active_sessions", "value": "Active Sessions" },
-    { "name": "overview_no_active_sessions", "value": "No active sessions running right now." },
-    { "name": "overview_router_placeholder", "value": "Ask your Personal Agent across any host…" },
-    { "name": "overview_open_router_settings", "value": "Configure Router" },
-    { "name": "overview_no_hosts_title", "value": "Pair Your First Host" },
-    { "name": "overview_no_hosts_body", "value": "Connect to orbit daemon on your workstation, Linux devbox, or Mac mini over LAN, SSH, or E2EE Noise Relay." },
-
-    { "name": "action_cancel", "value": "Cancel" },
-    { "name": "action_confirm", "value": "Confirm" },
-    { "name": "action_save", "value": "Save" },
-    { "name": "action_delete", "value": "Delete" },
-    { "name": "action_rename", "value": "Rename" },
-    { "name": "action_create", "value": "Create" },
-    { "name": "action_refresh", "value": "Refresh" },
-    { "name": "action_reconnect", "value": "Reconnect" },
-    { "name": "action_copy", "value": "Copy" },
-    { "name": "action_quote", "value": "Quote" },
-    { "name": "action_open", "value": "Open" },
-    { "name": "action_close", "value": "Close" },
-    { "name": "action_send", "value": "Send" },
-    { "name": "action_stop", "value": "Stop" },
-    { "name": "action_edit", "value": "Edit" },
-    { "name": "action_done", "value": "Done" },
-    { "name": "action_pause", "value": "Pause" },
-    { "name": "action_resume", "value": "Resume" },
-    { "name": "action_run_now", "value": "Run" },
-    { "name": "action_allow_once", "value": "Allow Once" },
-    { "name": "action_allow_session", "value": "Allow for Session" },
-    { "name": "action_decline", "value": "Decline" },
-
-    { "name": "composer_placeholder", "value": "Ask anything, @ to mention, / for actions" },
-    { "name": "composer_voice_listening", "value": "Listening…" },
-    { "name": "composer_voice_tap_done", "value": "Tap check to insert transcript" },
-    { "name": "composer_voice_start", "value": "Start voice dictation" },
-    { "name": "composer_voice_stop", "value": "Finish voice dictation" },
-    { "name": "composer_voice_cancel", "value": "Cancel voice dictation" },
-    { "name": "composer_plan_progress", "value": "Plan Progress" },
-
-    { "name": "stage_load_older", "value": "Load earlier history" },
-    { "name": "stage_loading_older", "value": "Loading earlier turns…" },
-    { "name": "stage_offline_banner", "value": "Host is offline · Changes will sync when reconnected" },
-    { "name": "stage_reconnecting_banner", "value": "Reconnecting to host…" },
-    { "name": "stage_lineage_parent", "value": "Parent" },
-    { "name": "stage_lineage_subagents", "value": "Subagents" },
-    { "name": "stage_lineage_peers", "value": "Peers" },
-    { "name": "stage_delivery_queued", "value": "Queued" },
-    { "name": "stage_delivery_dispatched", "value": "Dispatched" },
-    { "name": "stage_delivery_settled", "value": "Settled" },
-    { "name": "stage_delivery_dropped", "value": "Dropped" },
-    { "name": "stage_interrupt_and_continue", "value": "Interrupt & Continue" },
-    { "name": "stage_interrupt_and_deliver", "value": "Interrupt & Deliver" },
-
-    { "name": "plan_review_title", "value": "Plan Ready for Review" },
-    { "name": "plan_approve_build", "value": "Approve & Build" },
-    { "name": "plan_request_changes", "value": "Request Changes" },
-    { "name": "plan_dismiss", "value": "Dismiss" },
-    { "name": "plan_edit_markdown", "value": "Edit Plan" },
-    { "name": "plan_preview_markdown", "value": "Preview" },
-    { "name": "plan_feedback_placeholder", "value": "Optional feedback or adjustments…" },
-
-    { "name": "terminal_title", "value": "PTY Terminal" },
-    { "name": "terminal_mode_raw", "value": "Raw" },
-    { "name": "terminal_mode_line", "value": "Line" },
-    { "name": "terminal_raw_placeholder", "value": "Type raw keystrokes…" },
-    { "name": "terminal_line_placeholder", "value": "Send command line…" },
-    { "name": "terminal_spawn_shell", "value": "Spawn Shell Session" },
-
-    { "name": "files_title", "value": "File Explorer" },
-    { "name": "files_search_placeholder", "value": "Filter workspace files…" },
-    { "name": "files_new_entry", "value": "New" },
-    { "name": "files_empty", "value": "No files loaded for this workspace." },
-    { "name": "files_truncated_notice", "value": "Showing prefix preview (file truncated)" },
-    { "name": "files_edit_mode", "value": "Edit" },
-    { "name": "files_save_file", "value": "Save File" },
-    { "name": "files_new_path_placeholder", "value": "relative/path/to/file.ts" },
-    { "name": "files_create_as_dir", "value": "Create directory" },
-
-    { "name": "git_stage_all", "value": "Stage All" },
-    { "name": "git_unstage_all", "value": "Unstage All" },
-    { "name": "git_stage", "value": "Stage" },
-    { "name": "git_unstage", "value": "Unstage" },
-    { "name": "git_commit", "value": "Commit" },
-    { "name": "git_commit_placeholder", "value": "Commit message…" },
-    { "name": "git_generate_message", "value": "AI Message" },
-    { "name": "git_amend", "value": "Amend last commit" },
-    { "name": "git_pr_section", "value": "Pull Request" },
-    { "name": "git_create_pr", "value": "Create PR" },
-    { "name": "git_pr_title_placeholder", "value": "Pull request title" },
-    { "name": "git_pr_body_placeholder", "value": "Summary of changes…" },
-    { "name": "git_pr_draft", "value": "Draft PR" },
-    { "name": "git_stash_save", "value": "Stash" },
-    { "name": "git_stash_pop", "value": "Pop Stash" },
-    { "name": "git_rebase_continue", "value": "Continue Rebase" },
-    { "name": "git_rebase_abort", "value": "Abort Rebase" },
-    { "name": "git_conflicts_detected", "value": "Merge Conflicts Detected" },
-
-    { "name": "search_title", "value": "Global Search" },
-    { "name": "search_placeholder", "value": "Search messages across all hosts…" },
-    { "name": "search_remote_action", "value": "Search Remote Daemons" },
-    { "name": "search_empty_hint", "value": "Type keywords to search full-history FTS5 transcripts across your fleet." },
-    { "name": "search_no_results", "value": "No matching conversations found." },
-
-    { "name": "automations_schedules", "value": "Schedules" },
-    { "name": "automations_timers", "value": "Timers" },
-    { "name": "automations_goals", "value": "Goals" },
-    { "name": "automations_monitors", "value": "Monitors" },
-    { "name": "automations_workflows", "value": "Workflows" },
-    { "name": "automations_new_timer", "value": "New Timer" },
-    { "name": "automations_new_goal", "value": "New Goal" },
-    { "name": "automations_new_monitor", "value": "New Monitor" },
-    { "name": "automations_new_workflow", "value": "New Workflow" },
-    { "name": "automations_verify_now", "value": "Verify Now" },
-
-    { "name": "router_mesh_title", "value": "Personal Router & Mesh" },
-    { "name": "router_section_hosts", "value": "Router Candidates" },
-    { "name": "router_section_config", "value": "Router Policy" },
-    { "name": "router_section_mesh", "value": "Fleet Mesh Peers" },
-    { "name": "router_enable_toggle", "value": "Enable Personal Router" },
-    { "name": "router_share_hermes", "value": "Share Host Hermes Memory" },
-    { "name": "router_apply", "value": "Save Router Policy" },
-
-    { "name": "sync_title", "value": "Cloud Sync" },
-    { "name": "sync_device_link_qr", "value": "Device Link QR" },
-    { "name": "sync_scan_device_link", "value": "Scan Device Link QR" },
-    { "name": "sync_export_qr", "value": "Show Device Link QR" },
-    { "name": "sync_zero_passphrase", "value": "Zero-Passphrase Instant Unlock" },
-    { "name": "sync_manual_passphrase", "value": "Require Manual Passphrase" },
-    { "name": "sync_github_device_flow", "value": "Sign in with GitHub" },
-    { "name": "sync_huks_security", "value": "Key Protection" },
-    { "name": "sync_huks_hardware", "value": "HUKS Hardware AES-256" },
-    { "name": "sync_huks_fallback", "value": "App Sandbox Key" },
-
-    { "name": "push_title", "value": "Push Kit & Notifications" },
-    { "name": "push_test_button", "value": "Send Test Push" },
-    { "name": "push_sync_hosts", "value": "Sync Push Registration to Hosts" },
-    { "name": "push_pref_permissions", "value": "Approval Requests" },
-    { "name": "push_pref_turns", "value": "Turn Completed" },
-    { "name": "push_pref_errors", "value": "Agent Errors" },
-    { "name": "push_pref_goals", "value": "Goal & Timer Events" },
-    { "name": "push_pref_preview", "value": "Include Message Preview" },
-
-    { "name": "export_title", "value": "Export Transcript" },
-    { "name": "export_format_md", "value": "Markdown" },
-    { "name": "export_format_json", "value": "JSON" },
-    { "name": "export_format_html", "value": "HTML" },
-    { "name": "export_include_thinking", "value": "Include Thinking" },
-    { "name": "export_include_tools", "value": "Include Tool Calls" },
-    { "name": "export_include_timestamps", "value": "Include Timestamps" },
-    { "name": "export_copy_action", "value": "Copy Exported Transcript" },
-
-    { "name": "sidebar_search", "value": "Search" },
-    { "name": "sidebar_needs_attention", "value": "Needs Attention" },
-    { "name": "sidebar_pinned", "value": "Pinned" },
-    { "name": "sidebar_projects", "value": "Projects" },
-    { "name": "settings_upgrade_daemon", "value": "Upgrade Daemon Over Wire" },
-    { "name": "stage_stalled_hint", "value": "No visible progress for over 2 minutes" },
-    { "name": "stage_thinking_active", "value": "Thinking…" },
-    { "name": "stage_thinking_prefix", "value": "Thinking" },
-    { "name": "stage_thought_settled", "value": "Thought" }
+    {
+      "name": "EntryAbility_desc",
+      "value": "Orbit Native ArkUI V2 Control Plane"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Orbit"
+    },
+    {
+      "name": "a11y_access_permissions",
+      "value": "Access permissions: %s"
+    },
+    {
+      "name": "a11y_attach_media_files",
+      "value": "Attach photos, camera, or files"
+    },
+    {
+      "name": "a11y_close_side_panel",
+      "value": "Close side panel"
+    },
+    {
+      "name": "a11y_close_tab",
+      "value": "Close %s"
+    },
+    {
+      "name": "a11y_exec_env_local",
+      "value": "Execution environment: Local"
+    },
+    {
+      "name": "a11y_exec_env_worktree",
+      "value": "Execution environment: Worktree"
+    },
+    {
+      "name": "a11y_fast_mode_off",
+      "value": "Fast mode off"
+    },
+    {
+      "name": "a11y_fast_mode_on",
+      "value": "Fast mode on"
+    },
+    {
+      "name": "a11y_move_queued_prompt_down",
+      "value": "Move queued prompt down"
+    },
+    {
+      "name": "a11y_move_queued_prompt_up",
+      "value": "Move queued prompt up"
+    },
+    {
+      "name": "a11y_next_decision",
+      "value": "Next pending decision"
+    },
+    {
+      "name": "a11y_open_formula_lightbox",
+      "value": "Open formula in Lightbox"
+    },
+    {
+      "name": "a11y_open_panel_launchpad",
+      "value": "Open panel launchpad"
+    },
+    {
+      "name": "a11y_prev_decision",
+      "value": "Previous pending decision"
+    },
+    {
+      "name": "a11y_queue_prompt",
+      "value": "Send or queue prompt"
+    },
+    {
+      "name": "a11y_remove_queued_prompt",
+      "value": "Remove queued prompt"
+    },
+    {
+      "name": "a11y_scroll_latest_message",
+      "value": "Scroll to latest message"
+    },
+    {
+      "name": "a11y_scroll_latest_streaming",
+      "value": "Scroll to latest streaming output"
+    },
+    {
+      "name": "a11y_stop_agent",
+      "value": "Stop agent"
+    },
+    {
+      "name": "action_allow_once",
+      "value": "Allow Once"
+    },
+    {
+      "name": "action_allow_session",
+      "value": "Allow for Session"
+    },
+    {
+      "name": "action_cancel",
+      "value": "Cancel"
+    },
+    {
+      "name": "action_close",
+      "value": "Close"
+    },
+    {
+      "name": "action_confirm",
+      "value": "Confirm"
+    },
+    {
+      "name": "action_copy",
+      "value": "Copy"
+    },
+    {
+      "name": "action_create",
+      "value": "Create"
+    },
+    {
+      "name": "action_decline",
+      "value": "Decline"
+    },
+    {
+      "name": "action_delete",
+      "value": "Delete"
+    },
+    {
+      "name": "action_done",
+      "value": "Done"
+    },
+    {
+      "name": "action_edit",
+      "value": "Edit"
+    },
+    {
+      "name": "action_open",
+      "value": "Open"
+    },
+    {
+      "name": "action_pause",
+      "value": "Pause"
+    },
+    {
+      "name": "action_quote",
+      "value": "Quote"
+    },
+    {
+      "name": "action_reconnect",
+      "value": "Reconnect"
+    },
+    {
+      "name": "action_refresh",
+      "value": "Refresh"
+    },
+    {
+      "name": "action_rename",
+      "value": "Rename"
+    },
+    {
+      "name": "action_resume",
+      "value": "Resume"
+    },
+    {
+      "name": "action_run_now",
+      "value": "Run"
+    },
+    {
+      "name": "action_save",
+      "value": "Save"
+    },
+    {
+      "name": "action_send",
+      "value": "Send"
+    },
+    {
+      "name": "action_stop",
+      "value": "Stop"
+    },
+    {
+      "name": "approval_allow",
+      "value": "Allow"
+    },
+    {
+      "name": "approval_alwaysAllow",
+      "value": "Always allow"
+    },
+    {
+      "name": "approval_approveSafeBatch",
+      "value": "Approve safe (%d)"
+    },
+    {
+      "name": "approval_approveSafeBatchDone",
+      "value": "Approved %d permission request(s)"
+    },
+    {
+      "name": "approval_approveSafeBatchNone",
+      "value": "No eligible permissions were approved (%d skipped)"
+    },
+    {
+      "name": "approval_approveSafeBatchPartial",
+      "value": "Approved %d · skipped %d restricted or high-risk"
+    },
+    {
+      "name": "approval_approveSafeBatchSubmitting",
+      "value": "Approving…"
+    },
+    {
+      "name": "approval_approveSafeBatchTooltip",
+      "value": "Approve all eligible pending permissions. High-risk actions, questions, and plans are excluded."
+    },
+    {
+      "name": "approval_criticalRisk",
+      "value": "Critical risk"
+    },
+    {
+      "name": "approval_decline",
+      "value": "Decline"
+    },
+    {
+      "name": "approval_deny",
+      "value": "Deny"
+    },
+    {
+      "name": "approval_highRisk",
+      "value": "High risk"
+    },
+    {
+      "name": "approval_mediumRisk",
+      "value": "Medium risk"
+    },
+    {
+      "name": "approval_permissionFailed",
+      "value": "Permission action failed: %s"
+    },
+    {
+      "name": "approval_viewDiff",
+      "value": "View Diff"
+    },
+    {
+      "name": "automations_create_schedule",
+      "value": "Create Schedule"
+    },
+    {
+      "name": "automations_goals",
+      "value": "Goals"
+    },
+    {
+      "name": "automations_monitors",
+      "value": "Monitors"
+    },
+    {
+      "name": "automations_new_goal",
+      "value": "New Goal"
+    },
+    {
+      "name": "automations_new_monitor",
+      "value": "New Monitor"
+    },
+    {
+      "name": "automations_new_timer",
+      "value": "New Timer"
+    },
+    {
+      "name": "automations_new_workflow",
+      "value": "New Workflow"
+    },
+    {
+      "name": "automations_no_run_history",
+      "value": "No run history recorded yet."
+    },
+    {
+      "name": "automations_ph_cron",
+      "value": "Cron (e.g. 0 9 * * *)"
+    },
+    {
+      "name": "automations_ph_goal_objective",
+      "value": "Autonomous goal objective…"
+    },
+    {
+      "name": "automations_ph_max",
+      "value": "Max"
+    },
+    {
+      "name": "automations_ph_monitor_name",
+      "value": "Monitor name"
+    },
+    {
+      "name": "automations_ph_regex",
+      "value": "Regex / pattern (optional)"
+    },
+    {
+      "name": "automations_ph_schedule_name",
+      "value": "Schedule name"
+    },
+    {
+      "name": "automations_ph_seconds",
+      "value": "Seconds"
+    },
+    {
+      "name": "automations_ph_seconds_example",
+      "value": "Seconds (e.g. 300)"
+    },
+    {
+      "name": "automations_ph_timer_prompt",
+      "value": "Follow-up prompt when timer fires…"
+    },
+    {
+      "name": "automations_ph_trigger_prompt",
+      "value": "Prompt to run on each trigger…"
+    },
+    {
+      "name": "automations_ph_verify_cmd",
+      "value": "Verify command (optional)"
+    },
+    {
+      "name": "automations_ph_workflow_name",
+      "value": "Workflow name"
+    },
+    {
+      "name": "automations_ph_workflow_steps",
+      "value": "Primary step instructions…"
+    },
+    {
+      "name": "automations_refresh_a11y",
+      "value": "Refresh automations"
+    },
+    {
+      "name": "automations_run_in_worktree",
+      "value": "Run in isolated git worktree"
+    },
+    {
+      "name": "automations_schedules",
+      "value": "Schedules"
+    },
+    {
+      "name": "automations_timers",
+      "value": "Timers"
+    },
+    {
+      "name": "automations_title",
+      "value": "Automations"
+    },
+    {
+      "name": "automations_verify_now",
+      "value": "Verify Now"
+    },
+    {
+      "name": "automations_winner_badge",
+      "value": "Winner"
+    },
+    {
+      "name": "automations_workflows",
+      "value": "Workflows"
+    },
+    {
+      "name": "avatar_name_arctic_fox",
+      "value": "Arctic Fox"
+    },
+    {
+      "name": "avatar_name_barn_owl",
+      "value": "Barn Owl"
+    },
+    {
+      "name": "avatar_name_capybara",
+      "value": "Capybara"
+    },
+    {
+      "name": "avatar_name_corgi",
+      "value": "Corgi"
+    },
+    {
+      "name": "avatar_name_cream_alpaca",
+      "value": "Cream Alpaca"
+    },
+    {
+      "name": "avatar_name_emperor_penguin",
+      "value": "Emperor Penguin"
+    },
+    {
+      "name": "avatar_name_european_hedgehog",
+      "value": "Hedgehog"
+    },
+    {
+      "name": "avatar_name_giant_panda",
+      "value": "Giant Panda"
+    },
+    {
+      "name": "avatar_name_gray_chinchilla",
+      "value": "Chinchilla"
+    },
+    {
+      "name": "avatar_name_harbor_seal",
+      "value": "Harbor Seal"
+    },
+    {
+      "name": "avatar_name_holland_lop",
+      "value": "Holland Lop"
+    },
+    {
+      "name": "avatar_name_husky",
+      "value": "Husky"
+    },
+    {
+      "name": "avatar_name_koala",
+      "value": "Koala"
+    },
+    {
+      "name": "avatar_name_mallard_duck",
+      "value": "Mallard Duck"
+    },
+    {
+      "name": "avatar_name_orange_tabby",
+      "value": "Orange Tabby"
+    },
+    {
+      "name": "avatar_name_raccoon",
+      "value": "Raccoon"
+    },
+    {
+      "name": "avatar_name_red_fox",
+      "value": "Red Fox"
+    },
+    {
+      "name": "avatar_name_red_panda",
+      "value": "Red Panda"
+    },
+    {
+      "name": "avatar_name_red_squirrel",
+      "value": "Red Squirrel"
+    },
+    {
+      "name": "avatar_name_russian_blue",
+      "value": "Russian Blue"
+    },
+    {
+      "name": "avatar_name_sea_otter",
+      "value": "Sea Otter"
+    },
+    {
+      "name": "avatar_name_shiba_inu",
+      "value": "Shiba Inu"
+    },
+    {
+      "name": "avatar_name_sika_deer",
+      "value": "Sika Deer"
+    },
+    {
+      "name": "avatar_name_snowy_owl",
+      "value": "Snowy Owl"
+    },
+    {
+      "name": "board_cas_conflict_body",
+      "value": "Remote board advanced to rev %1$d while you edited from rev %2$d. Choose how to resolve:"
+    },
+    {
+      "name": "board_cas_conflict_title",
+      "value": "BOARD.md Revision Conflict"
+    },
+    {
+      "name": "board_cas_force_overwrite",
+      "value": "Force Overwrite"
+    },
+    {
+      "name": "board_cas_reload_merge",
+      "value": "Reload & Merge"
+    },
+    {
+      "name": "board_cas_unsupported_banner",
+      "value": "Connected daemon does not support conflict-safe saves (CAS). Upgrade daemon or use Force Overwrite."
+    },
+    {
+      "name": "board_cas_unsupported_toast",
+      "value": "Normal save disabled on older daemon — draft preserved. Upgrade daemon or use Force Overwrite."
+    },
+    {
+      "name": "board_dev_scripts",
+      "value": "Scripts"
+    },
+    {
+      "name": "board_editor_placeholder",
+      "value": "## Goal\n\n## Contracts\n\n## Findings"
+    },
+    {
+      "name": "board_empty_hint",
+      "value": "BOARD.md is empty. Tap Edit to record shared goals, API contracts, or findings for sibling agents."
+    },
+    {
+      "name": "board_empty_notice",
+      "value": "BOARD.md is empty for this workspace."
+    },
+    {
+      "name": "board_loading_metadata",
+      "value": "Loading workspace metadata…"
+    },
+    {
+      "name": "board_loading_metadata_hint",
+      "value": "Editing stays locked until this host confirms workspace ownership."
+    },
+    {
+      "name": "board_loading_snapshot",
+      "value": "Loading BOARD.md snapshot…"
+    },
+    {
+      "name": "board_loading_snapshot_hint",
+      "value": "Editing unlocks once the initial snapshot loads from the host."
+    },
+    {
+      "name": "board_no_peers_subtitle",
+      "value": "Spawn a peer below to collaborate on the same Shared Blackboard."
+    },
+    {
+      "name": "board_no_peers_title",
+      "value": "No sibling peers in this workspace"
+    },
+    {
+      "name": "board_peer_aliases",
+      "value": "aka %s"
+    },
+    {
+      "name": "board_peer_brief_placeholder",
+      "value": "Task brief for the new peer…"
+    },
+    {
+      "name": "board_peer_handle_placeholder",
+      "value": "Optional @handle (e.g. reviewer)"
+    },
+    {
+      "name": "board_peers_tab_count",
+      "value": "Peers (%d)"
+    },
+    {
+      "name": "board_recent_activity",
+      "value": "Recent Activity"
+    },
+    {
+      "name": "board_refresh_a11y",
+      "value": "Refresh board"
+    },
+    {
+      "name": "board_refresh_aria",
+      "value": "Refresh board"
+    },
+    {
+      "name": "board_revision_badge",
+      "value": "rev %d"
+    },
+    {
+      "name": "board_save_failed",
+      "value": "Failed to save BOARD.md"
+    },
+    {
+      "name": "board_save_failed_detail",
+      "value": "Failed to save BOARD.md: %s"
+    },
+    {
+      "name": "board_saved_toast",
+      "value": "Saved BOARD.md"
+    },
+    {
+      "name": "board_sheet_title",
+      "value": "Shared Blackboard & Peers"
+    },
+    {
+      "name": "board_snapshot_not_loaded",
+      "value": "Board snapshot has not finished loading yet"
+    },
+    {
+      "name": "board_spawn_peer_action",
+      "value": "Spawn Workspace Peer"
+    },
+    {
+      "name": "board_unbound_hint",
+      "value": "BOARD.md editing and peer spawning stay disabled until this tab matches a Mission Workspace on its host."
+    },
+    {
+      "name": "board_unbound_title",
+      "value": "No workspace bound to this directory"
+    },
+    {
+      "name": "board_workspace_changed",
+      "value": "Workspace changed or no longer matches this tab"
+    },
+    {
+      "name": "board_workspace_loading",
+      "value": "Workspace metadata is still loading — please wait"
+    },
+    {
+      "name": "board_workspace_unbound",
+      "value": "No workspace bound to this tab"
+    },
+    {
+      "name": "briefing_actorGuardian",
+      "value": "Guardian"
+    },
+    {
+      "name": "briefing_actorPersonalAgent",
+      "value": "Personal Agent"
+    },
+    {
+      "name": "briefing_actorRule",
+      "value": "Rule"
+    },
+    {
+      "name": "briefing_agentFallback",
+      "value": "Agent"
+    },
+    {
+      "name": "briefing_agentStoppedError",
+      "value": "Agent stopped with an error"
+    },
+    {
+      "name": "briefing_allQuiet",
+      "value": "All clear. Nothing needs your attention right now."
+    },
+    {
+      "name": "briefing_approvalWaiting",
+      "value": "Approval waiting for your decision"
+    },
+    {
+      "name": "briefing_approveAll",
+      "value": "Approve All (%d)"
+    },
+    {
+      "name": "briefing_approveLowRiskBatch",
+      "value": "Approve %d low-risk"
+    },
+    {
+      "name": "briefing_ariaLabel",
+      "value": "Personal Agent briefing"
+    },
+    {
+      "name": "briefing_batchAllSkipped",
+      "value": "Skipped %d request(s); none approved"
+    },
+    {
+      "name": "briefing_batchApprovedCount",
+      "value": "Approved %d safe request(s)"
+    },
+    {
+      "name": "briefing_batchApprovedToast",
+      "value": "Approved %d low-risk request(s)."
+    },
+    {
+      "name": "briefing_batchApprovedWithSkipped",
+      "value": "Approved %d · %d require manual review."
+    },
+    {
+      "name": "briefing_batchFailed",
+      "value": "Batch approval failed"
+    },
+    {
+      "name": "briefing_batchNothingEligible",
+      "value": "No confirmed requests remain eligible"
+    },
+    {
+      "name": "briefing_batchPartialFailure",
+      "value": "Approved %1$d, skipped %2$d; %3$d host(s) failed"
+    },
+    {
+      "name": "briefing_batchSkippedAndFailed",
+      "value": "Skipped %1$d request(s); %2$d host(s) failed"
+    },
+    {
+      "name": "briefing_collapseSection",
+      "value": "Collapse section"
+    },
+    {
+      "name": "briefing_completedTitle",
+      "value": "Completed"
+    },
+    {
+      "name": "briefing_confirmBatchMessage",
+      "value": "All batch-eligible low-risk permissions will be approved. High-risk and human-only actions stay excluded."
+    },
+    {
+      "name": "briefing_confirmBatchTitle",
+      "value": "Approve %d low-risk request(s)?"
+    },
+    {
+      "name": "briefing_decisionAllowed",
+      "value": "Allowed"
+    },
+    {
+      "name": "briefing_decisionDenied",
+      "value": "Denied"
+    },
+    {
+      "name": "briefing_diffTargetUnavailable",
+      "value": "Workspace path unavailable for this request"
+    },
+    {
+      "name": "briefing_errorBadge",
+      "value": "Error"
+    },
+    {
+      "name": "briefing_expandSection",
+      "value": "Expand section"
+    },
+    {
+      "name": "briefing_handledForYouTitle",
+      "value": "Handled for you"
+    },
+    {
+      "name": "briefing_hideBriefing",
+      "value": "Hide briefing"
+    },
+    {
+      "name": "briefing_hostsOnlineSummary",
+      "value": "%d/%d online"
+    },
+    {
+      "name": "briefing_hostsTitle",
+      "value": "Hosts"
+    },
+    {
+      "name": "briefing_inProgressTitle",
+      "value": "In progress"
+    },
+    {
+      "name": "briefing_lowRisk",
+      "value": "Low risk"
+    },
+    {
+      "name": "briefing_needsYouTitle",
+      "value": "Needs you"
+    },
+    {
+      "name": "briefing_openDiffPreview",
+      "value": "Diff"
+    },
+    {
+      "name": "briefing_openSession",
+      "value": "Open session"
+    },
+    {
+      "name": "briefing_openSettings",
+      "value": "Personal Agent settings"
+    },
+    {
+      "name": "briefing_openWorkerHint",
+      "value": "Click to open conversation · Cmd/Ctrl+Click to preview in side panel"
+    },
+    {
+      "name": "briefing_otherActiveLabel",
+      "value": "Other active"
+    },
+    {
+      "name": "briefing_paHostTooltip",
+      "value": "%s · Personal Agent host"
+    },
+    {
+      "name": "briefing_paRecommendAllow",
+      "value": "Personal Agent recommends: Allow"
+    },
+    {
+      "name": "briefing_paRecommendDeny",
+      "value": "Personal Agent recommends: Deny"
+    },
+    {
+      "name": "briefing_planReviewBadge",
+      "value": "Plan review"
+    },
+    {
+      "name": "briefing_reviewAction",
+      "value": "Review"
+    },
+    {
+      "name": "briefing_sessionNotFound",
+      "value": "Session not found"
+    },
+    {
+      "name": "briefing_settingsSaved",
+      "value": "Personal Agent settings saved"
+    },
+    {
+      "name": "briefing_setupCreateOneClick",
+      "value": "Create & Enable Personal Agent"
+    },
+    {
+      "name": "briefing_setupCustomSettings",
+      "value": "Custom settings"
+    },
+    {
+      "name": "briefing_setupDefaultModel",
+      "value": "Provider default"
+    },
+    {
+      "name": "briefing_setupDescription",
+      "value": "Run one persistent coordinator across your hosts to dispatch workers, pre-review medium-risk approvals, and surface only the decisions that need you."
+    },
+    {
+      "name": "briefing_setupDiscovering",
+      "value": "Checking connected hosts…"
+    },
+    {
+      "name": "briefing_setupEnableDefault",
+      "value": "Enable Personal Agent"
+    },
+    {
+      "name": "briefing_setupEnableOnHost",
+      "value": "Enable on %s"
+    },
+    {
+      "name": "briefing_setupEnabling",
+      "value": "Enabling…"
+    },
+    {
+      "name": "briefing_setupLoadConfigFailed",
+      "value": "Failed to load existing host configuration. Please retry before saving."
+    },
+    {
+      "name": "briefing_setupNoHosts",
+      "value": "No online hosts available yet. Connect a host or configure in Settings."
+    },
+    {
+      "name": "briefing_setupRecommendedHost",
+      "value": "Recommended on %s"
+    },
+    {
+      "name": "briefing_setupSelectHost",
+      "value": "Primary Host"
+    },
+    {
+      "name": "briefing_setupSelectModel",
+      "value": "Model"
+    },
+    {
+      "name": "briefing_setupSelectProvider",
+      "value": "Provider"
+    },
+    {
+      "name": "briefing_setupTagAlwaysOn",
+      "value": "Always-on"
+    },
+    {
+      "name": "briefing_setupTagLocal",
+      "value": "This machine"
+    },
+    {
+      "name": "briefing_setupTitle",
+      "value": "Set up Personal Agent"
+    },
+    {
+      "name": "briefing_showBriefing",
+      "value": "Show briefing"
+    },
+    {
+      "name": "briefing_title",
+      "value": "Briefing"
+    },
+    {
+      "name": "briefing_viewAction",
+      "value": "View"
+    },
+    {
+      "name": "briefing_waitingTitle",
+      "value": "Waiting"
+    },
+    {
+      "name": "briefing_whileAwayBoth",
+      "value": "While you were away: %d completed · %d decisions handled"
+    },
+    {
+      "name": "briefing_whileAwayCompletedOnly",
+      "value": "While you were away: %d completed"
+    },
+    {
+      "name": "briefing_whileAwayHandledOnly",
+      "value": "While you were away: %d decisions handled"
+    },
+    {
+      "name": "common_actionFailed",
+      "value": "Action failed. Please try again."
+    },
+    {
+      "name": "common_archive",
+      "value": "Archive"
+    },
+    {
+      "name": "common_automations",
+      "value": "Automations"
+    },
+    {
+      "name": "common_cancel",
+      "value": "Cancel"
+    },
+    {
+      "name": "common_close",
+      "value": "Close"
+    },
+    {
+      "name": "common_confirm",
+      "value": "Confirm"
+    },
+    {
+      "name": "common_connecting",
+      "value": "Connecting"
+    },
+    {
+      "name": "common_conversation",
+      "value": "Conversation"
+    },
+    {
+      "name": "common_copied",
+      "value": "Copied"
+    },
+    {
+      "name": "common_copy",
+      "value": "Copy"
+    },
+    {
+      "name": "common_default",
+      "value": "Default"
+    },
+    {
+      "name": "common_delete",
+      "value": "Delete"
+    },
+    {
+      "name": "common_direct",
+      "value": "Direct"
+    },
+    {
+      "name": "common_edit",
+      "value": "Edit"
+    },
+    {
+      "name": "common_hide",
+      "value": "Hide"
+    },
+    {
+      "name": "common_loading",
+      "value": "Loading…"
+    },
+    {
+      "name": "common_local",
+      "value": "Local"
+    },
+    {
+      "name": "common_more",
+      "value": "More"
+    },
+    {
+      "name": "common_newConversation",
+      "value": "New Conversation"
+    },
+    {
+      "name": "common_newSession",
+      "value": "New session"
+    },
+    {
+      "name": "common_offline",
+      "value": "Offline"
+    },
+    {
+      "name": "common_online",
+      "value": "Online"
+    },
+    {
+      "name": "common_recommended",
+      "value": "Recommended"
+    },
+    {
+      "name": "common_refresh",
+      "value": "Refresh"
+    },
+    {
+      "name": "common_relay",
+      "value": "Relay"
+    },
+    {
+      "name": "common_remote",
+      "value": "Remote"
+    },
+    {
+      "name": "common_rename",
+      "value": "Rename"
+    },
+    {
+      "name": "common_retry",
+      "value": "Retry"
+    },
+    {
+      "name": "common_save",
+      "value": "Save"
+    },
+    {
+      "name": "common_send",
+      "value": "Send"
+    },
+    {
+      "name": "common_settings",
+      "value": "Settings"
+    },
+    {
+      "name": "common_showLess",
+      "value": "Show less"
+    },
+    {
+      "name": "common_showMore",
+      "value": "Show %d more…"
+    },
+    {
+      "name": "common_start",
+      "value": "Start"
+    },
+    {
+      "name": "composer_attach_camera",
+      "value": "Camera"
+    },
+    {
+      "name": "composer_attach_files",
+      "value": "Files"
+    },
+    {
+      "name": "composer_attach_photos",
+      "value": "Photos"
+    },
+    {
+      "name": "composer_placeholder",
+      "value": "Ask anything, @ to mention, / for actions"
+    },
+    {
+      "name": "composer_plan_progress",
+      "value": "Plan Progress"
+    },
+    {
+      "name": "composer_queue_hint",
+      "value": "Tap to edit · Swipe to remove"
+    },
+    {
+      "name": "composer_queue_waiting",
+      "value": "Waiting"
+    },
+    {
+      "name": "composer_voice_cancel",
+      "value": "Cancel voice dictation"
+    },
+    {
+      "name": "composer_voice_listening",
+      "value": "Listening…"
+    },
+    {
+      "name": "composer_voice_start",
+      "value": "Start voice dictation"
+    },
+    {
+      "name": "composer_voice_stop",
+      "value": "Finish voice dictation"
+    },
+    {
+      "name": "composer_voice_tap_done",
+      "value": "Tap check to insert transcript"
+    },
+    {
+      "name": "conn_connecting",
+      "value": "Connecting"
+    },
+    {
+      "name": "conn_direct",
+      "value": "Direct"
+    },
+    {
+      "name": "conn_offline",
+      "value": "Offline"
+    },
+    {
+      "name": "conn_relay",
+      "value": "Relay"
+    },
+    {
+      "name": "conn_ssh",
+      "value": "SSH"
+    },
+    {
+      "name": "decision_custom_answer_placeholder",
+      "value": "Custom answer…"
+    },
+    {
+      "name": "diagram_code_view",
+      "value": "Code view"
+    },
+    {
+      "name": "diagram_copy_source_a11y",
+      "value": "Copy diagram source"
+    },
+    {
+      "name": "diagram_expand_a11y",
+      "value": "Open full-screen diagram"
+    },
+    {
+      "name": "diagram_open_fullscreen",
+      "value": "View Full Diagram"
+    },
+    {
+      "name": "diagram_preview_unavailable",
+      "value": "Code view · diagram preview unavailable"
+    },
+    {
+      "name": "diagram_ready_summary",
+      "value": "Rendered %1$s · %2$d × %3$d · Tap to inspect"
+    },
+    {
+      "name": "diagram_rendering",
+      "value": "Rendering %s…"
+    },
+    {
+      "name": "diagram_tab_code",
+      "value": "Code"
+    },
+    {
+      "name": "diagram_tab_preview",
+      "value": "Preview"
+    },
+    {
+      "name": "dir_cancel_path_a11y",
+      "value": "Cancel path input"
+    },
+    {
+      "name": "dir_enter_path_a11y",
+      "value": "Enter path manually"
+    },
+    {
+      "name": "dir_filter_placeholder",
+      "value": "Filter folders or repositories…"
+    },
+    {
+      "name": "dir_git_badge",
+      "value": "git"
+    },
+    {
+      "name": "dir_loading",
+      "value": "Loading directory…"
+    },
+    {
+      "name": "dir_parent_a11y",
+      "value": "Parent directory"
+    },
+    {
+      "name": "dir_path_placeholder",
+      "value": "/path/to/workspace"
+    },
+    {
+      "name": "export_copy_action",
+      "value": "Copy Exported Transcript"
+    },
+    {
+      "name": "export_format_html",
+      "value": "HTML"
+    },
+    {
+      "name": "export_format_json",
+      "value": "JSON"
+    },
+    {
+      "name": "export_format_md",
+      "value": "Markdown"
+    },
+    {
+      "name": "export_include_thinking",
+      "value": "Include Thinking"
+    },
+    {
+      "name": "export_include_timestamps",
+      "value": "Include Timestamps"
+    },
+    {
+      "name": "export_include_tools",
+      "value": "Include Tool Calls"
+    },
+    {
+      "name": "export_title",
+      "value": "Export Transcript"
+    },
+    {
+      "name": "files_action_quote",
+      "value": "Quote"
+    },
+    {
+      "name": "files_chunk_binary_tail_locked",
+      "value": "Binary data detected in later chunk — file locked read-only to prevent truncation."
+    },
+    {
+      "name": "files_chunk_etag_conflict",
+      "value": "File changed on host while loading remaining chunks. Reload to view the latest file."
+    },
+    {
+      "name": "files_chunk_incomplete_locked",
+      "value": "Chunk sequence could not be verified — file locked read-only."
+    },
+    {
+      "name": "files_chunk_limit_reached",
+      "value": "Read limit reached (%1$s / %2$s loaded · read-only)"
+    },
+    {
+      "name": "files_chunk_load_failed",
+      "value": "Failed to load next file chunk"
+    },
+    {
+      "name": "files_create_as_dir",
+      "value": "Create directory"
+    },
+    {
+      "name": "files_edit_mode",
+      "value": "Edit"
+    },
+    {
+      "name": "files_empty",
+      "value": "No files loaded for this workspace."
+    },
+    {
+      "name": "files_empty_indexed",
+      "value": "No workspace files indexed for this directory"
+    },
+    {
+      "name": "files_filter_placeholder",
+      "value": "Filter files…"
+    },
+    {
+      "name": "files_load_full",
+      "value": "Load Full File"
+    },
+    {
+      "name": "files_load_next_chunk",
+      "value": "Load more"
+    },
+    {
+      "name": "files_loading_chunk",
+      "value": "Loading…"
+    },
+    {
+      "name": "files_new_entry",
+      "value": "New"
+    },
+    {
+      "name": "files_new_path_placeholder",
+      "value": "relative/path/to/file.ts"
+    },
+    {
+      "name": "files_overwrite_anyway",
+      "value": "Overwrite Anyway"
+    },
+    {
+      "name": "files_panel_title",
+      "value": "Workspace Files"
+    },
+    {
+      "name": "files_preview_capped",
+      "value": "Syntax-highlighted first %1$d of %2$d lines"
+    },
+    {
+      "name": "files_preview_capped_lower_bound",
+      "value": "Syntax-highlighted first %1$d of %2$d+ lines"
+    },
+    {
+      "name": "files_readonly_notice",
+      "value": "Read-only file (editing disabled)"
+    },
+    {
+      "name": "files_refresh_list_aria",
+      "value": "Refresh file list"
+    },
+    {
+      "name": "files_reload_disk",
+      "value": "Reload Disk"
+    },
+    {
+      "name": "files_reload_file_aria",
+      "value": "Reload file"
+    },
+    {
+      "name": "files_save_file",
+      "value": "Save File"
+    },
+    {
+      "name": "files_search_placeholder",
+      "value": "Filter workspace files…"
+    },
+    {
+      "name": "files_showing_full",
+      "value": "Showing full file (%d lines)"
+    },
+    {
+      "name": "files_showing_full_lower_bound",
+      "value": "Showing full file (%d+ lines)"
+    },
+    {
+      "name": "files_showing_partial",
+      "value": "Showing loaded prefix (%1$s / %2$s · source truncated)"
+    },
+    {
+      "name": "files_source_truncated_banner",
+      "value": "Source file truncated (%1$s / %2$s loaded · read-only)"
+    },
+    {
+      "name": "files_title",
+      "value": "File Explorer"
+    },
+    {
+      "name": "files_truncated_notice",
+      "value": "Showing prefix preview (file truncated)"
+    },
+    {
+      "name": "files_unavailable_scope",
+      "value": "File unavailable in this tab scope"
+    },
+    {
+      "name": "git_amend",
+      "value": "Amend last commit"
+    },
+    {
+      "name": "git_commit",
+      "value": "Commit"
+    },
+    {
+      "name": "git_commit_placeholder",
+      "value": "Commit message…"
+    },
+    {
+      "name": "git_conflicts_detected",
+      "value": "Merge Conflicts Detected"
+    },
+    {
+      "name": "git_create_pr",
+      "value": "Create PR"
+    },
+    {
+      "name": "git_diff_clean_subtitle",
+      "value": "No unstaged or session changes in the active workspace."
+    },
+    {
+      "name": "git_diff_clean_title",
+      "value": "Working tree clean"
+    },
+    {
+      "name": "git_diff_close_a11y",
+      "value": "Close Git Diff Inspector"
+    },
+    {
+      "name": "git_diff_filter_placeholder",
+      "value": "Filter modified files…"
+    },
+    {
+      "name": "git_diff_generated_badge",
+      "value": "Generated"
+    },
+    {
+      "name": "git_diff_no_matching_subtitle",
+      "value": "Clear the filter above to view all modified files."
+    },
+    {
+      "name": "git_diff_no_matching_title",
+      "value": "No matching modified files"
+    },
+    {
+      "name": "git_diff_refresh_a11y",
+      "value": "Refresh Git diff"
+    },
+    {
+      "name": "git_diff_unconfirmed_notice",
+      "value": "A concurrent mode switch or status-only refresh left diff ownership unconfirmed."
+    },
+    {
+      "name": "git_discard",
+      "value": "Discard"
+    },
+    {
+      "name": "git_discard_confirm_action",
+      "value": "Confirm Discard"
+    },
+    {
+      "name": "git_discard_failed",
+      "value": "Discard failed"
+    },
+    {
+      "name": "git_discard_failed_detail",
+      "value": "Discard failed: %s"
+    },
+    {
+      "name": "git_discard_include_untracked",
+      "value": "Delete untracked file"
+    },
+    {
+      "name": "git_discard_input_placeholder",
+      "value": "Type filename to confirm…"
+    },
+    {
+      "name": "git_discard_success",
+      "value": "Discarded %d file(s)"
+    },
+    {
+      "name": "git_discard_title",
+      "value": "Discard Changes"
+    },
+    {
+      "name": "git_discard_warning",
+      "value": "This permanently reverts local edits to %s. Type the exact filename to confirm:"
+    },
+    {
+      "name": "git_filter_changed_placeholder",
+      "value": "Filter changed files…"
+    },
+    {
+      "name": "git_generate_message",
+      "value": "AI Message"
+    },
+    {
+      "name": "git_loading_staged_diff",
+      "value": "Loading staged diff…"
+    },
+    {
+      "name": "git_loading_unstaged_diff",
+      "value": "Loading unstaged diff…"
+    },
+    {
+      "name": "git_pr_body_placeholder",
+      "value": "Summary of changes…"
+    },
+    {
+      "name": "git_pr_draft",
+      "value": "Draft PR"
+    },
+    {
+      "name": "git_pr_section",
+      "value": "Pull Request"
+    },
+    {
+      "name": "git_pr_title_placeholder",
+      "value": "Pull request title"
+    },
+    {
+      "name": "git_push",
+      "value": "Push"
+    },
+    {
+      "name": "git_push_branch_placeholder",
+      "value": "Branch (default: current)"
+    },
+    {
+      "name": "git_push_failed",
+      "value": "Push failed"
+    },
+    {
+      "name": "git_push_failed_detail",
+      "value": "Push failed: %s"
+    },
+    {
+      "name": "git_push_remote_placeholder",
+      "value": "Remote (default: origin)"
+    },
+    {
+      "name": "git_push_set_upstream",
+      "value": "Set upstream (-u)"
+    },
+    {
+      "name": "git_push_success",
+      "value": "Pushed %1$s → %2$s"
+    },
+    {
+      "name": "git_rebase_abort",
+      "value": "Abort Rebase"
+    },
+    {
+      "name": "git_rebase_continue",
+      "value": "Continue Rebase"
+    },
+    {
+      "name": "git_refresh_diff",
+      "value": "Refresh Diff"
+    },
+    {
+      "name": "git_refresh_review_aria",
+      "value": "Refresh Git review"
+    },
+    {
+      "name": "git_show_all_lines",
+      "value": "Show all %d lines"
+    },
+    {
+      "name": "git_stage",
+      "value": "Stage"
+    },
+    {
+      "name": "git_stage_all",
+      "value": "Stage All"
+    },
+    {
+      "name": "git_staged_unverified",
+      "value": "Staged diff could not be verified for this scope"
+    },
+    {
+      "name": "git_stash_list_title",
+      "value": "Saved Stashes"
+    },
+    {
+      "name": "git_stash_pop",
+      "value": "Pop Stash"
+    },
+    {
+      "name": "git_stash_save",
+      "value": "Stash"
+    },
+    {
+      "name": "git_stashes_count",
+      "value": "Stashes (%d)"
+    },
+    {
+      "name": "git_unstage",
+      "value": "Unstage"
+    },
+    {
+      "name": "git_unstage_all",
+      "value": "Unstage All"
+    },
+    {
+      "name": "git_unstaged_unverified",
+      "value": "Unstaged diff could not be verified for this scope"
+    },
+    {
+      "name": "git_working_tree_clean_scope",
+      "value": "Working tree is clean for this scope"
+    },
+    {
+      "name": "handoff_allow_three_way",
+      "value": "Allow 3-way conflict markers"
+    },
+    {
+      "name": "handoff_backup_ref",
+      "value": "Backup ref: %s"
+    },
+    {
+      "name": "handoff_branch_placeholder",
+      "value": "Target branch (optional)"
+    },
+    {
+      "name": "handoff_capsule",
+      "value": "Worktree"
+    },
+    {
+      "name": "handoff_clean_preview",
+      "value": "Ready to apply cleanly (%d file(s))"
+    },
+    {
+      "name": "handoff_conflicts_warning",
+      "value": "%d file conflict(s) detected"
+    },
+    {
+      "name": "handoff_dir_to_local",
+      "value": "Worktree → Local"
+    },
+    {
+      "name": "handoff_dir_to_worktree",
+      "value": "Local → Worktree"
+    },
+    {
+      "name": "handoff_empty_preview",
+      "value": "No transferable changes detected"
+    },
+    {
+      "name": "handoff_execute",
+      "value": "Execute Handoff"
+    },
+    {
+      "name": "handoff_execute_failed",
+      "value": "Worktree handoff failed"
+    },
+    {
+      "name": "handoff_execute_failed_detail",
+      "value": "Worktree handoff failed: %s"
+    },
+    {
+      "name": "handoff_execute_success",
+      "value": "Worktree handoff complete"
+    },
+    {
+      "name": "handoff_hard_blocker",
+      "value": "Cannot apply cleanly — resolve target workspace state first"
+    },
+    {
+      "name": "handoff_include_committed",
+      "value": "Include committed changes"
+    },
+    {
+      "name": "handoff_mode_apply",
+      "value": "Apply (Keep Source)"
+    },
+    {
+      "name": "handoff_mode_move",
+      "value": "Move (Reset Source)"
+    },
+    {
+      "name": "handoff_preview_failed",
+      "value": "Handoff preview failed"
+    },
+    {
+      "name": "handoff_preview_failed_detail",
+      "value": "Handoff preview failed: %s"
+    },
+    {
+      "name": "handoff_preview_refresh",
+      "value": "Preview"
+    },
+    {
+      "name": "handoff_success_apply",
+      "value": "Applied %d file(s) successfully"
+    },
+    {
+      "name": "handoff_success_apply_branch",
+      "value": "Applied %1$d file(s) to %2$s"
+    },
+    {
+      "name": "handoff_success_move",
+      "value": "Moved %d file(s) successfully"
+    },
+    {
+      "name": "handoff_success_move_branch",
+      "value": "Moved %1$d file(s) to %2$s"
+    },
+    {
+      "name": "handoff_title",
+      "value": "Worktree Handoff"
+    },
+    {
+      "name": "handoff_untracked_conflict",
+      "value": "Untracked file conflict cannot be merged with 3-way markers"
+    },
+    {
+      "name": "model_picker_refresh_a11y",
+      "value": "Refresh Model Catalog"
+    },
+    {
+      "name": "model_picker_thinking",
+      "value": "Thinking"
+    },
+    {
+      "name": "module_desc",
+      "value": "Orbit Multi-Host AI Coding Agent Control Plane (HarmonyOS NEXT)"
+    },
+    {
+      "name": "nav_archived_sessions",
+      "value": "Archived Sessions"
+    },
+    {
+      "name": "nav_automations",
+      "value": "Automations"
+    },
+    {
+      "name": "nav_export_transcript",
+      "value": "Export Transcript"
+    },
+    {
+      "name": "nav_file_explorer",
+      "value": "Files"
+    },
+    {
+      "name": "nav_git_review",
+      "value": "Git Review"
+    },
+    {
+      "name": "nav_new_conversation",
+      "value": "New Conversation"
+    },
+    {
+      "name": "nav_overview",
+      "value": "Overview"
+    },
+    {
+      "name": "nav_personal_router",
+      "value": "Personal Agent & Mesh"
+    },
+    {
+      "name": "nav_search_fleet",
+      "value": "Search Fleet"
+    },
+    {
+      "name": "nav_settings",
+      "value": "Settings"
+    },
+    {
+      "name": "nav_side_question",
+      "value": "Side Question (/btw)"
+    },
+    {
+      "name": "nav_terminal",
+      "value": "Terminal"
+    },
+    {
+      "name": "nav_workspace_board",
+      "value": "Board & Peers"
+    },
+    {
+      "name": "notify_agent_error_body",
+      "value": "An agent stopped with an error."
+    },
+    {
+      "name": "notify_agent_error_title",
+      "value": "Agent Error"
+    },
+    {
+      "name": "notify_goal_finished_body",
+      "value": "An autonomous goal reached a terminal state."
+    },
+    {
+      "name": "notify_goal_finished_title",
+      "value": "Goal Finished"
+    },
+    {
+      "name": "notify_permission_body",
+      "value": "An agent is waiting for your approval."
+    },
+    {
+      "name": "notify_permission_title",
+      "value": "Approval Needed"
+    },
+    {
+      "name": "notify_timer_fired_body",
+      "value": "A scheduled timer triggered."
+    },
+    {
+      "name": "notify_timer_fired_title",
+      "value": "Timer Fired"
+    },
+    {
+      "name": "notify_turn_completed_body",
+      "value": "An agent finished its background turn."
+    },
+    {
+      "name": "notify_turn_completed_title",
+      "value": "Turn Completed"
+    },
+    {
+      "name": "overview_active_sessions",
+      "value": "Active Sessions"
+    },
+    {
+      "name": "overview_all_quiet",
+      "value": "All quiet across your fleet · Ready when you are"
+    },
+    {
+      "name": "overview_archiveDone",
+      "value": "Archive done"
+    },
+    {
+      "name": "overview_archiveSubagent",
+      "value": "Archive subagent"
+    },
+    {
+      "name": "overview_batch_approve_safe",
+      "value": "Approve Safe Batch"
+    },
+    {
+      "name": "overview_focusSession",
+      "value": "Focus session"
+    },
+    {
+      "name": "overview_globalOverviewTooltip",
+      "value": "Personal Agent"
+    },
+    {
+      "name": "overview_live_fleet",
+      "value": "Live Fleet"
+    },
+    {
+      "name": "overview_moreSubagents",
+      "value": "%d more subagents"
+    },
+    {
+      "name": "overview_needs_decision",
+      "value": "Needs Your Decision"
+    },
+    {
+      "name": "overview_no_active_sessions",
+      "value": "No active sessions running right now."
+    },
+    {
+      "name": "overview_no_hosts_body",
+      "value": "Connect to orbit daemon on your workstation, Linux devbox, or Mac mini over LAN, SSH, or E2EE Noise Relay."
+    },
+    {
+      "name": "overview_no_hosts_title",
+      "value": "Pair Your First Host"
+    },
+    {
+      "name": "overview_openSubagent",
+      "value": "Open %s"
+    },
+    {
+      "name": "overview_open_router_settings",
+      "value": "Configure Personal Agent"
+    },
+    {
+      "name": "overview_router_placeholder",
+      "value": "Ask your Personal Agent across any host…"
+    },
+    {
+      "name": "overview_stopSubagent",
+      "value": "Stop subagent"
+    },
+    {
+      "name": "overview_subagentApprovalRequired",
+      "value": "Approval required"
+    },
+    {
+      "name": "overview_subagentFailed",
+      "value": "Failed"
+    },
+    {
+      "name": "overview_subagentFinished",
+      "value": "Finished"
+    },
+    {
+      "name": "overview_subagentIdle",
+      "value": "Idle"
+    },
+    {
+      "name": "overview_subagentReview",
+      "value": "Review"
+    },
+    {
+      "name": "overview_subagentStopped",
+      "value": "Stopped"
+    },
+    {
+      "name": "overview_subagentWorking",
+      "value": "Working…"
+    },
+    {
+      "name": "overview_title",
+      "value": "Overview"
+    },
+    {
+      "name": "overview_viewFileDiff",
+      "value": "View diff"
+    },
+    {
+      "name": "peers_empty_notice",
+      "value": "No active sibling peers in this workspace yet."
+    },
+    {
+      "name": "peers_handle_placeholder",
+      "value": "Optional @handle (e.g. reviewer)"
+    },
+    {
+      "name": "peers_prompt_placeholder",
+      "value": "Task brief for the new peer…"
+    },
+    {
+      "name": "peers_spawn_title",
+      "value": "Spawn Peer"
+    },
+    {
+      "name": "permission_microphone_reason",
+      "value": "Dictate prompts to coding agents using on-device speech recognition."
+    },
+    {
+      "name": "plan_approve_build",
+      "value": "Approve & Build"
+    },
+    {
+      "name": "plan_dismiss",
+      "value": "Dismiss"
+    },
+    {
+      "name": "plan_edit_markdown",
+      "value": "Edit Plan"
+    },
+    {
+      "name": "plan_feedback_placeholder",
+      "value": "Optional feedback or adjustments…"
+    },
+    {
+      "name": "plan_preview_markdown",
+      "value": "Preview"
+    },
+    {
+      "name": "plan_request_changes",
+      "value": "Request Changes"
+    },
+    {
+      "name": "plan_review_title",
+      "value": "Plan Ready for Review"
+    },
+    {
+      "name": "push_pref_errors",
+      "value": "Agent Errors"
+    },
+    {
+      "name": "push_pref_goals",
+      "value": "Goal & Timer Events"
+    },
+    {
+      "name": "push_pref_permissions",
+      "value": "Approval Requests"
+    },
+    {
+      "name": "push_pref_preview",
+      "value": "Include Message Preview"
+    },
+    {
+      "name": "push_pref_turns",
+      "value": "Turn Completed"
+    },
+    {
+      "name": "push_sync_hosts",
+      "value": "Sync Push Registration to Hosts"
+    },
+    {
+      "name": "push_test_button",
+      "value": "Send Test Push"
+    },
+    {
+      "name": "push_title",
+      "value": "Push Kit & Notifications"
+    },
+    {
+      "name": "router_apply",
+      "value": "Save Policy"
+    },
+    {
+      "name": "router_enable_toggle",
+      "value": "Enable Personal Agent"
+    },
+    {
+      "name": "router_mesh_title",
+      "value": "Personal Agent & Mesh"
+    },
+    {
+      "name": "router_section_config",
+      "value": "Personal Agent Policy"
+    },
+    {
+      "name": "router_section_hosts",
+      "value": "Candidate Hosts"
+    },
+    {
+      "name": "router_section_mesh",
+      "value": "Connected Host Peers"
+    },
+    {
+      "name": "router_share_hermes",
+      "value": "Share Host External Memory"
+    },
+    {
+      "name": "scripts_empty",
+      "value": "No scripts configured in orbit.json for this workspace."
+    },
+    {
+      "name": "scripts_start",
+      "value": "Start"
+    },
+    {
+      "name": "scripts_start_failed",
+      "value": "Start script failed"
+    },
+    {
+      "name": "scripts_start_failed_detail",
+      "value": "Start script failed: %s"
+    },
+    {
+      "name": "scripts_status_failed",
+      "value": "Failed"
+    },
+    {
+      "name": "scripts_status_running",
+      "value": "Running"
+    },
+    {
+      "name": "scripts_status_stopped",
+      "value": "Stopped"
+    },
+    {
+      "name": "scripts_status_summary_label",
+      "value": "Status / Endpoint / Command"
+    },
+    {
+      "name": "scripts_stop",
+      "value": "Stop"
+    },
+    {
+      "name": "scripts_stop_failed",
+      "value": "Stop script failed"
+    },
+    {
+      "name": "scripts_stop_failed_detail",
+      "value": "Stop script failed: %s"
+    },
+    {
+      "name": "scripts_title",
+      "value": "Dev Scripts"
+    },
+    {
+      "name": "search_empty_hint",
+      "value": "Type keywords to search full-history FTS5 transcripts across your fleet."
+    },
+    {
+      "name": "search_no_results",
+      "value": "No matching conversations found."
+    },
+    {
+      "name": "search_placeholder",
+      "value": "Search messages across all hosts…"
+    },
+    {
+      "name": "search_remote_action",
+      "value": "Search Remote Daemons"
+    },
+    {
+      "name": "search_title",
+      "value": "Global Search"
+    },
+    {
+      "name": "settings_about_encryption",
+      "value": "Encryption"
+    },
+    {
+      "name": "settings_about_encryption_value",
+      "value": "Noise NK · E2EE"
+    },
+    {
+      "name": "settings_about_platform",
+      "value": "Platform"
+    },
+    {
+      "name": "settings_about_platform_value",
+      "value": "HarmonyOS NEXT · ArkUI V2"
+    },
+    {
+      "name": "settings_acp_add_custom",
+      "value": "Add Custom ACP Agent"
+    },
+    {
+      "name": "settings_acp_args_input_a11y",
+      "value": "Custom ACP arguments input"
+    },
+    {
+      "name": "settings_acp_args_placeholder",
+      "value": "Arguments (space-separated, optional)"
+    },
+    {
+      "name": "settings_acp_cmd_input_a11y",
+      "value": "Custom ACP command input"
+    },
+    {
+      "name": "settings_acp_cmd_placeholder",
+      "value": "Executable command (e.g. npx)"
+    },
+    {
+      "name": "settings_acp_empty",
+      "value": "No ACP agents reported on this host."
+    },
+    {
+      "name": "settings_acp_id_input_a11y",
+      "value": "Custom ACP agent ID input"
+    },
+    {
+      "name": "settings_acp_id_placeholder",
+      "value": "Agent ID (e.g. my-acp)"
+    },
+    {
+      "name": "settings_acp_installed",
+      "value": "Installed"
+    },
+    {
+      "name": "settings_acp_name_input_a11y",
+      "value": "Custom ACP agent name input"
+    },
+    {
+      "name": "settings_acp_name_placeholder",
+      "value": "Display name"
+    },
+    {
+      "name": "settings_acp_not_installed",
+      "value": "Not installed"
+    },
+    {
+      "name": "settings_acp_registry_section",
+      "value": "ACP Registry"
+    },
+    {
+      "name": "settings_acp_test_btn",
+      "value": "Test"
+    },
+    {
+      "name": "settings_acp_test_ok",
+      "value": "%1$s responded in %2$d ms"
+    },
+    {
+      "name": "settings_agents_defaults_section",
+      "value": "Active Defaults"
+    },
+    {
+      "name": "settings_agents_effort_label",
+      "value": "Reasoning Effort"
+    },
+    {
+      "name": "settings_agents_model_count",
+      "value": "%d models available"
+    },
+    {
+      "name": "settings_agents_model_label",
+      "value": "Default Model"
+    },
+    {
+      "name": "settings_agents_models_subtitle",
+      "value": "Providers, default model & ACP registry"
+    },
+    {
+      "name": "settings_agents_no_catalogs",
+      "value": "Connect to a host and refresh to inspect available provider catalogs."
+    },
+    {
+      "name": "settings_agents_no_models",
+      "value": "No models discovered on this host yet."
+    },
+    {
+      "name": "settings_agents_provider_label",
+      "value": "Default Provider"
+    },
+    {
+      "name": "settings_agents_providers_section",
+      "value": "Providers on Host"
+    },
+    {
+      "name": "settings_agents_select_effort_hint",
+      "value": "Tap to choose reasoning effort"
+    },
+    {
+      "name": "settings_agents_select_model_hint",
+      "value": "Tap to choose default model"
+    },
+    {
+      "name": "settings_appearance_a11y_section",
+      "value": "Accessibility & Display"
+    },
+    {
+      "name": "settings_appearance_dark",
+      "value": "Dark"
+    },
+    {
+      "name": "settings_appearance_font_scale_cap",
+      "value": "Chrome Font Scale Cap"
+    },
+    {
+      "name": "settings_appearance_light",
+      "value": "Light"
+    },
+    {
+      "name": "settings_appearance_reduced_motion",
+      "value": "Reduced Motion (System)"
+    },
+    {
+      "name": "settings_appearance_system",
+      "value": "System"
+    },
+    {
+      "name": "settings_appearance_theme_hint",
+      "value": "Switch between System, Light, and Dark palettes. Legacy dark theme preferences automatically migrate to Dark."
+    },
+    {
+      "name": "settings_appearance_theme_section",
+      "value": "Theme Mode"
+    },
+    {
+      "name": "settings_apply_relay_fleet",
+      "value": "Apply Relay to All Hosts"
+    },
+    {
+      "name": "settings_apply_relay_fleet_done",
+      "value": "Updated relay on %d host(s)."
+    },
+    {
+      "name": "settings_copy_pairing_uri",
+      "value": "Copy Pairing URI"
+    },
+    {
+      "name": "settings_direct_endpoint_placeholder",
+      "value": "ws://192.168.1.x:6868/ws"
+    },
+    {
+      "name": "settings_ext_scope_host",
+      "value": "Scope: Host"
+    },
+    {
+      "name": "settings_ext_scope_project",
+      "value": "Scope: Host + Project"
+    },
+    {
+      "name": "settings_ext_scope_toggle_a11y",
+      "value": "Toggle host or project scope"
+    },
+    {
+      "name": "settings_fleet_relay_hint",
+      "value": "Apply a shared BYOR relay URL across every paired host in one step. Leave blank to clear relay."
+    },
+    {
+      "name": "settings_fleet_relay_input_a11y",
+      "value": "Fleet relay URL input"
+    },
+    {
+      "name": "settings_fleet_relay_section",
+      "value": "Fleet Relay Sync"
+    },
+    {
+      "name": "settings_general_default_mode_section",
+      "value": "Default Permission Mode"
+    },
+    {
+      "name": "settings_general_language_hint",
+      "value": "Changes apply immediately where supported and persist across restarts."
+    },
+    {
+      "name": "settings_general_language_section",
+      "value": "Language"
+    },
+    {
+      "name": "settings_general_send_section",
+      "value": "Default Send Behavior While Running"
+    },
+    {
+      "name": "settings_group_about",
+      "value": "About"
+    },
+    {
+      "name": "settings_group_agents_safety",
+      "value": "Agents & Safety"
+    },
+    {
+      "name": "settings_group_context_extensions",
+      "value": "Context & Extensions"
+    },
+    {
+      "name": "settings_group_fleet_sync",
+      "value": "Fleet & Sync"
+    },
+    {
+      "name": "settings_group_preferences",
+      "value": "Preferences"
+    },
+    {
+      "name": "settings_guardian_enable",
+      "value": "Enable Guardian Auto-Approval"
+    },
+    {
+      "name": "settings_guardian_max_risk",
+      "value": "Max Auto-Approve Risk"
+    },
+    {
+      "name": "settings_guardian_read_only",
+      "value": "Auto-Approve Read-Only Tools"
+    },
+    {
+      "name": "settings_guardian_section",
+      "value": "Guardian Policy"
+    },
+    {
+      "name": "settings_guardian_tier2",
+      "value": "Enable Tier-2 AI Risk Classifier"
+    },
+    {
+      "name": "settings_guardian_workspace_tests",
+      "value": "Auto-Approve Workspace Build & Tests"
+    },
+    {
+      "name": "settings_host_connection",
+      "value": "Connection"
+    },
+    {
+      "name": "settings_host_daemon",
+      "value": "Daemon"
+    },
+    {
+      "name": "settings_host_diagnostics",
+      "value": "Diagnostics"
+    },
+    {
+      "name": "settings_host_direct_endpoint",
+      "value": "Direct Endpoint"
+    },
+    {
+      "name": "settings_host_direct_endpoint_a11y",
+      "value": "Direct endpoint URL input"
+    },
+    {
+      "name": "settings_host_display_name",
+      "value": "Display Name"
+    },
+    {
+      "name": "settings_host_display_name_a11y",
+      "value": "Host display name input"
+    },
+    {
+      "name": "settings_host_latency",
+      "value": "Latency"
+    },
+    {
+      "name": "settings_host_not_found",
+      "value": "Host is no longer paired."
+    },
+    {
+      "name": "settings_host_pubkey",
+      "value": "Public Key"
+    },
+    {
+      "name": "settings_host_relay_url",
+      "value": "Relay URL"
+    },
+    {
+      "name": "settings_host_relay_url_a11y",
+      "value": "Host relay URL input"
+    },
+    {
+      "name": "settings_host_route_mode",
+      "value": "Route Mode"
+    },
+    {
+      "name": "settings_hosts_active_badge",
+      "value": "Active"
+    },
+    {
+      "name": "settings_hosts_count_summary",
+      "value": "%d host(s) paired"
+    },
+    {
+      "name": "settings_hosts_empty",
+      "value": "No hosts paired yet."
+    },
+    {
+      "name": "settings_hosts_paired_section",
+      "value": "Paired Hosts"
+    },
+    {
+      "name": "settings_item_agents_models",
+      "value": "Agents & Models"
+    },
+    {
+      "name": "settings_item_appearance",
+      "value": "Appearance"
+    },
+    {
+      "name": "settings_item_cloud_sync",
+      "value": "Cloud Sync"
+    },
+    {
+      "name": "settings_item_general",
+      "value": "General"
+    },
+    {
+      "name": "settings_item_host_detail",
+      "value": "Host Details & Pairing QR"
+    },
+    {
+      "name": "settings_item_hosts",
+      "value": "Hosts"
+    },
+    {
+      "name": "settings_item_mcp",
+      "value": "MCP Servers"
+    },
+    {
+      "name": "settings_item_memory",
+      "value": "Project Memory"
+    },
+    {
+      "name": "settings_item_notifications",
+      "value": "Notifications"
+    },
+    {
+      "name": "settings_item_permissions_guardian",
+      "value": "Permissions & Guardian"
+    },
+    {
+      "name": "settings_item_plugins",
+      "value": "Plugins"
+    },
+    {
+      "name": "settings_item_sandbox",
+      "value": "Sandbox"
+    },
+    {
+      "name": "settings_item_skills",
+      "value": "Skills"
+    },
+    {
+      "name": "settings_item_usage_quotas",
+      "value": "Usage & Quotas"
+    },
+    {
+      "name": "settings_lang_en",
+      "value": "English"
+    },
+    {
+      "name": "settings_lang_ja",
+      "value": "日本語"
+    },
+    {
+      "name": "settings_lang_system",
+      "value": "Follow System"
+    },
+    {
+      "name": "settings_lang_zh",
+      "value": "简体中文"
+    },
+    {
+      "name": "settings_mcp_empty",
+      "value": "No external MCP servers configured on this host."
+    },
+    {
+      "name": "settings_mcp_probe_ok",
+      "value": "%1$d tool(s) · %2$d ms"
+    },
+    {
+      "name": "settings_mcp_subtitle",
+      "value": "List and toggle external MCP servers"
+    },
+    {
+      "name": "settings_memory_confirm_a11y",
+      "value": "Confirm project memory"
+    },
+    {
+      "name": "settings_memory_delete_a11y",
+      "value": "Delete project memory"
+    },
+    {
+      "name": "settings_memory_delete_message",
+      "value": "Delete \"%s\" permanently from this workspace's project memory?"
+    },
+    {
+      "name": "settings_memory_delete_title",
+      "value": "Delete Project Memory?"
+    },
+    {
+      "name": "settings_memory_empty",
+      "value": "No memories recorded for this project yet."
+    },
+    {
+      "name": "settings_memory_no_workspace",
+      "value": "Open or pin a project on this host to inspect its memories."
+    },
+    {
+      "name": "settings_memory_status_confirmed",
+      "value": "Confirmed"
+    },
+    {
+      "name": "settings_memory_status_hypothesis",
+      "value": "Hypothesis"
+    },
+    {
+      "name": "settings_memory_status_recheck",
+      "value": "Needs Recheck"
+    },
+    {
+      "name": "settings_memory_subtitle",
+      "value": "Inspect, confirm, or delete workspace memories"
+    },
+    {
+      "name": "settings_memory_workspace_label",
+      "value": "Workspace Directory"
+    },
+    {
+      "name": "settings_mode_accept_edits",
+      "value": "Accept Edits"
+    },
+    {
+      "name": "settings_mode_auto",
+      "value": "Auto"
+    },
+    {
+      "name": "settings_mode_default",
+      "value": "Default"
+    },
+    {
+      "name": "settings_mode_full_access",
+      "value": "Full Access"
+    },
+    {
+      "name": "settings_no_host_selected",
+      "value": "Pair or select a host first to view host-scoped settings."
+    },
+    {
+      "name": "settings_pa_memory_capable",
+      "value": "Local Memory Engine"
+    },
+    {
+      "name": "settings_pa_mesh_empty",
+      "value": "No daemon-to-daemon mesh peers configured yet."
+    },
+    {
+      "name": "settings_pa_no_hosts",
+      "value": "No eligible hosts discovered yet."
+    },
+    {
+      "name": "settings_pa_prereview_assist",
+      "value": "Assist"
+    },
+    {
+      "name": "settings_pa_prereview_label",
+      "value": "Pre-Review Policy"
+    },
+    {
+      "name": "settings_pa_prereview_medium",
+      "value": "Medium Risk"
+    },
+    {
+      "name": "settings_pa_row_subtitle",
+      "value": "%d mesh peer(s)"
+    },
+    {
+      "name": "settings_pa_scope_fleet",
+      "value": "Global Fleet"
+    },
+    {
+      "name": "settings_pa_scope_label",
+      "value": "Orchestration Scope"
+    },
+    {
+      "name": "settings_pa_scope_local",
+      "value": "Local Host Only"
+    },
+    {
+      "name": "settings_pair_host_submit",
+      "value": "Pair Host"
+    },
+    {
+      "name": "settings_pair_new_host",
+      "value": "Pair New Host"
+    },
+    {
+      "name": "settings_pairing_qr_warning",
+      "value": "This QR code contains the host pairing secret. Share only with your own trusted Orbit devices."
+    },
+    {
+      "name": "settings_pairing_uri_input_a11y",
+      "value": "Pairing URI input"
+    },
+    {
+      "name": "settings_pairing_uri_label",
+      "value": "Pairing URI"
+    },
+    {
+      "name": "settings_pairing_uri_placeholder",
+      "value": "orbit://pair/…"
+    },
+    {
+      "name": "settings_permissions_subtitle",
+      "value": "Default mode, Guardian policy & tool rules"
+    },
+    {
+      "name": "settings_plugins_caps_summary",
+      "value": "%1$d MCP op(s) · %2$d hook(s)"
+    },
+    {
+      "name": "settings_plugins_empty",
+      "value": "No WASM plugins installed on this host."
+    },
+    {
+      "name": "settings_plugins_subtitle",
+      "value": "Inspect and toggle installed WASM plugins"
+    },
+    {
+      "name": "settings_push_master_switch",
+      "value": "Enable Notifications"
+    },
+    {
+      "name": "settings_push_not_registered",
+      "value": "Not registered"
+    },
+    {
+      "name": "settings_push_pref_timers",
+      "value": "Scheduled & Conditional Timers"
+    },
+    {
+      "name": "settings_push_synced_daemons",
+      "value": "Synced Daemons"
+    },
+    {
+      "name": "settings_push_token_label",
+      "value": "Push Kit Token"
+    },
+    {
+      "name": "settings_readonly_badge",
+      "value": "Read-only"
+    },
+    {
+      "name": "settings_relay_url_placeholder",
+      "value": "wss://relay.orbit.dev"
+    },
+    {
+      "name": "settings_remove_host",
+      "value": "Remove Host"
+    },
+    {
+      "name": "settings_remove_host_confirm",
+      "value": "Remove"
+    },
+    {
+      "name": "settings_remove_host_message",
+      "value": "Running remote agent sessions on this host will not be terminated."
+    },
+    {
+      "name": "settings_remove_host_title",
+      "value": "Remove %s?"
+    },
+    {
+      "name": "settings_risk_low",
+      "value": "Low"
+    },
+    {
+      "name": "settings_risk_medium",
+      "value": "Medium"
+    },
+    {
+      "name": "settings_route_auto",
+      "value": "Auto"
+    },
+    {
+      "name": "settings_route_direct",
+      "value": "Direct"
+    },
+    {
+      "name": "settings_route_relay",
+      "value": "Relay"
+    },
+    {
+      "name": "settings_rule_add_title",
+      "value": "Add Permission Rule"
+    },
+    {
+      "name": "settings_rule_decision_a11y",
+      "value": "Rule decision: %s"
+    },
+    {
+      "name": "settings_rule_delete_message",
+      "value": "Remove permission rule matching \"%s\"?"
+    },
+    {
+      "name": "settings_rule_delete_title",
+      "value": "Delete Permission Rule?"
+    },
+    {
+      "name": "settings_rule_pattern_input_a11y",
+      "value": "Permission rule pattern input"
+    },
+    {
+      "name": "settings_rule_pattern_placeholder",
+      "value": "Prefix pattern (e.g. cargo test)"
+    },
+    {
+      "name": "settings_rule_tool_kind_a11y",
+      "value": "Rule tool kind: %s"
+    },
+    {
+      "name": "settings_rules_empty",
+      "value": "No custom tool permission rules configured."
+    },
+    {
+      "name": "settings_rules_section",
+      "value": "Tool Permission Rules"
+    },
+    {
+      "name": "settings_sandbox_default_notice",
+      "value": "No custom sandbox override is active; host default isolation policy applies."
+    },
+    {
+      "name": "settings_sandbox_denied_reads",
+      "value": "Protected Read-Denied Paths"
+    },
+    {
+      "name": "settings_sandbox_mode_label",
+      "value": "Isolation Mode"
+    },
+    {
+      "name": "settings_sandbox_mode_off",
+      "value": "Off"
+    },
+    {
+      "name": "settings_sandbox_mode_readonly",
+      "value": "Strict Read-Only"
+    },
+    {
+      "name": "settings_sandbox_mode_workspace",
+      "value": "Workspace Write"
+    },
+    {
+      "name": "settings_sandbox_network_label",
+      "value": "Network Access"
+    },
+    {
+      "name": "settings_sandbox_subtitle",
+      "value": "Read-only OS sandbox & credential isolation"
+    },
+    {
+      "name": "settings_sandbox_writable_roots",
+      "value": "Additional Writable Roots"
+    },
+    {
+      "name": "settings_save_reconnect",
+      "value": "Save & Reconnect"
+    },
+    {
+      "name": "settings_scan_qr_code",
+      "value": "Scan QR Code"
+    },
+    {
+      "name": "settings_search_a11y",
+      "value": "Search settings"
+    },
+    {
+      "name": "settings_search_clear",
+      "value": "Clear Search"
+    },
+    {
+      "name": "settings_search_clear_a11y",
+      "value": "Clear settings search"
+    },
+    {
+      "name": "settings_search_empty",
+      "value": "No matching settings found."
+    },
+    {
+      "name": "settings_search_placeholder",
+      "value": "Search settings (EN / 中文 / 日本語)…"
+    },
+    {
+      "name": "settings_send_interrupt",
+      "value": "Interrupt & Send"
+    },
+    {
+      "name": "settings_send_interrupt_desc",
+      "value": "Cancel the current turn and send immediately (pending approvals still queue safely)."
+    },
+    {
+      "name": "settings_send_queue",
+      "value": "Queue (Recommended)"
+    },
+    {
+      "name": "settings_send_queue_desc",
+      "value": "Deliver in order once the active turn finishes."
+    },
+    {
+      "name": "settings_send_steer",
+      "value": "Steer Follow-Up"
+    },
+    {
+      "name": "settings_send_steer_desc",
+      "value": "Send follow-up guidance while the agent is working (pending approvals still queue)."
+    },
+    {
+      "name": "settings_share_pairing_desc",
+      "value": "Generate a pairing QR code or URI so another trusted Orbit client can pair with this host."
+    },
+    {
+      "name": "settings_share_pairing_section",
+      "value": "Share Pairing URI / QR"
+    },
+    {
+      "name": "settings_show_pairing_qr",
+      "value": "Show Pairing QR & URI"
+    },
+    {
+      "name": "settings_skills_empty",
+      "value": "No managed skills discovered on this host."
+    },
+    {
+      "name": "settings_skills_subtitle",
+      "value": "Read-only list of discovered SKILL.md skills"
+    },
+    {
+      "name": "settings_skills_tokens",
+      "value": "~%d tokens"
+    },
+    {
+      "name": "settings_state_enabled",
+      "value": "On"
+    },
+    {
+      "name": "settings_state_off",
+      "value": "Off"
+    },
+    {
+      "name": "settings_switch_host",
+      "value": "Switch to This Host"
+    },
+    {
+      "name": "settings_sync_auto_sync",
+      "value": "Auto-Sync"
+    },
+    {
+      "name": "settings_sync_connect_github",
+      "value": "Connect GitHub"
+    },
+    {
+      "name": "settings_sync_connected",
+      "value": "Connected"
+    },
+    {
+      "name": "settings_sync_device_link_desc",
+      "value": "Link instantaneously from another Orbit device with zero passphrase typing."
+    },
+    {
+      "name": "settings_sync_disconnect",
+      "value": "Disconnect Cloud Sync"
+    },
+    {
+      "name": "settings_sync_disconnect_confirm",
+      "value": "Disconnect"
+    },
+    {
+      "name": "settings_sync_disconnect_message",
+      "value": "Your encrypted GitHub Gist vault remains intact, and local hosts are preserved."
+    },
+    {
+      "name": "settings_sync_disconnect_title",
+      "value": "Disconnect Cloud Sync?"
+    },
+    {
+      "name": "settings_sync_error",
+      "value": "Sync error"
+    },
+    {
+      "name": "settings_sync_export_qr_desc",
+      "value": "Scan from another phone, tablet, or desktop to transfer your E2EE vault key securely."
+    },
+    {
+      "name": "settings_sync_fleet_counts",
+      "value": "%1$d host(s) · %2$d project(s)"
+    },
+    {
+      "name": "settings_sync_fleet_label",
+      "value": "Synced Fleet"
+    },
+    {
+      "name": "settings_sync_generate",
+      "value": "Generate"
+    },
+    {
+      "name": "settings_sync_link_uri_input_a11y",
+      "value": "Device link URI input"
+    },
+    {
+      "name": "settings_sync_link_uri_placeholder",
+      "value": "orbit://link/…"
+    },
+    {
+      "name": "settings_sync_locked",
+      "value": "Locked"
+    },
+    {
+      "name": "settings_sync_not_connected",
+      "value": "Not connected"
+    },
+    {
+      "name": "settings_sync_now",
+      "value": "Sync Now"
+    },
+    {
+      "name": "settings_sync_passphrase_input_a11y",
+      "value": "Sync vault passphrase input"
+    },
+    {
+      "name": "settings_sync_passphrase_placeholder",
+      "value": "Enter E2EE passphrase"
+    },
+    {
+      "name": "settings_sync_passphrase_title",
+      "value": "Vault Passphrase"
+    },
+    {
+      "name": "settings_sync_pat_desc",
+      "value": "Requires gist scope. Vault payloads are compressed and AES-256-GCM encrypted locally before upload."
+    },
+    {
+      "name": "settings_sync_pat_input_a11y",
+      "value": "GitHub personal access token input"
+    },
+    {
+      "name": "settings_sync_pat_placeholder",
+      "value": "ghp_…"
+    },
+    {
+      "name": "settings_sync_pat_title",
+      "value": "GitHub Personal Access Token"
+    },
+    {
+      "name": "settings_sync_status_label",
+      "value": "Status"
+    },
+    {
+      "name": "settings_sync_syncing",
+      "value": "Syncing…"
+    },
+    {
+      "name": "settings_sync_unlock",
+      "value": "Unlock & Sync"
+    },
+    {
+      "name": "settings_sync_unlocking",
+      "value": "Unlocking…"
+    },
+    {
+      "name": "settings_sync_verify_signin",
+      "value": "Verify Sign-In"
+    },
+    {
+      "name": "settings_target_host_label",
+      "value": "Host Scope"
+    },
+    {
+      "name": "settings_upgrade_daemon",
+      "value": "Upgrade Daemon Over Wire"
+    },
+    {
+      "name": "settings_usage_30d",
+      "value": "30 Days"
+    },
+    {
+      "name": "settings_usage_7d",
+      "value": "7 Days"
+    },
+    {
+      "name": "settings_usage_by_model",
+      "value": "Breakdown by Model"
+    },
+    {
+      "name": "settings_usage_by_project",
+      "value": "Breakdown by Project"
+    },
+    {
+      "name": "settings_usage_cache_savings",
+      "value": "Cache Savings"
+    },
+    {
+      "name": "settings_usage_daily",
+      "value": "Recent Daily Activity"
+    },
+    {
+      "name": "settings_usage_forecasts",
+      "value": "Quota Burn Forecasts"
+    },
+    {
+      "name": "settings_usage_live_quotas",
+      "value": "Live Provider Quotas"
+    },
+    {
+      "name": "settings_usage_no_quotas",
+      "value": "No active rate-limit windows reported yet."
+    },
+    {
+      "name": "settings_usage_subtitle",
+      "value": "Token ledger, cost insights & rate limits"
+    },
+    {
+      "name": "settings_usage_summary_section",
+      "value": "Period Summary"
+    },
+    {
+      "name": "settings_usage_tokens_turns",
+      "value": "Tokens · Turns"
+    },
+    {
+      "name": "settings_usage_total_cost",
+      "value": "Estimated Cost"
+    },
+    {
+      "name": "side_panel_launchpad_subtitle",
+      "value": "Each conversation remembers its own open tabs independently."
+    },
+    {
+      "name": "side_panel_launchpad_title",
+      "value": "Open in Side Panel"
+    },
+    {
+      "name": "side_panel_reopen_closed",
+      "value": "Reopen recently closed tab"
+    },
+    {
+      "name": "side_panel_resize_a11y",
+      "value": "Resize side panel"
+    },
+    {
+      "name": "side_question_clear",
+      "value": "Clear"
+    },
+    {
+      "name": "side_question_empty_hint",
+      "value": "Ask a side question using this conversation context without interrupting the active turn."
+    },
+    {
+      "name": "side_question_input_placeholder",
+      "value": "Ask without interrupting…"
+    },
+    {
+      "name": "side_question_title",
+      "value": "Side Question (/btw)"
+    },
+    {
+      "name": "sidebar_activeCount",
+      "value": "%d active"
+    },
+    {
+      "name": "sidebar_addProject",
+      "value": "Add project"
+    },
+    {
+      "name": "sidebar_archiveConversation",
+      "value": "Archive conversation"
+    },
+    {
+      "name": "sidebar_archived",
+      "value": "Archived"
+    },
+    {
+      "name": "sidebar_automations",
+      "value": "Automations"
+    },
+    {
+      "name": "sidebar_backgroundTaskRunning",
+      "value": "Background task running"
+    },
+    {
+      "name": "sidebar_browseDirectoryAria",
+      "value": "Browse remote directory"
+    },
+    {
+      "name": "sidebar_clearThreadFilter",
+      "value": "Clear filter"
+    },
+    {
+      "name": "sidebar_closeDrawerAria",
+      "value": "Close navigation drawer"
+    },
+    {
+      "name": "sidebar_collapseAll",
+      "value": "Collapse all"
+    },
+    {
+      "name": "sidebar_collapseSidebarAria",
+      "value": "Collapse fleet sidebar"
+    },
+    {
+      "name": "sidebar_connectHost",
+      "value": "Connect Host"
+    },
+    {
+      "name": "sidebar_connectLocalDaemon",
+      "value": "Connect Local Daemon"
+    },
+    {
+      "name": "sidebar_connectLocalHost",
+      "value": "Connect Local Host"
+    },
+    {
+      "name": "sidebar_connectingToHost",
+      "value": "Connecting to host… · Manage hosts"
+    },
+    {
+      "name": "sidebar_conversationOptions",
+      "value": "Conversation options"
+    },
+    {
+      "name": "sidebar_copiedPath",
+      "value": "Copied path"
+    },
+    {
+      "name": "sidebar_copiedProjectPath",
+      "value": "Copied project path"
+    },
+    {
+      "name": "sidebar_copyPath",
+      "value": "Copy path"
+    },
+    {
+      "name": "sidebar_draft",
+      "value": "Draft"
+    },
+    {
+      "name": "sidebar_error",
+      "value": "Error"
+    },
+    {
+      "name": "sidebar_expandAll",
+      "value": "Expand all"
+    },
+    {
+      "name": "sidebar_expandSidebarAria",
+      "value": "Expand fleet sidebar"
+    },
+    {
+      "name": "sidebar_filesCountMany",
+      "value": "%d files"
+    },
+    {
+      "name": "sidebar_filesCountOne",
+      "value": "1 file"
+    },
+    {
+      "name": "sidebar_filterActiveUnread",
+      "value": "Active & unread"
+    },
+    {
+      "name": "sidebar_filterAll",
+      "value": "All"
+    },
+    {
+      "name": "sidebar_filterThreadsAria",
+      "value": "Filter conversations"
+    },
+    {
+      "name": "sidebar_filterThreadsPlaceholder",
+      "value": "Filter conversations…"
+    },
+    {
+      "name": "sidebar_fullDiff",
+      "value": "Full Diff"
+    },
+    {
+      "name": "sidebar_hideDiffReview",
+      "value": "Hide Diff Review"
+    },
+    {
+      "name": "sidebar_hostLocal",
+      "value": "Local"
+    },
+    {
+      "name": "sidebar_hostOffline",
+      "value": "Host offline · Manage hosts"
+    },
+    {
+      "name": "sidebar_hostRemote",
+      "value": "Remote"
+    },
+    {
+      "name": "sidebar_hostSelectProject",
+      "value": "%s · Select project"
+    },
+    {
+      "name": "sidebar_hostsCount",
+      "value": "%d host(s)"
+    },
+    {
+      "name": "sidebar_hostsOnline",
+      "value": "%d of %d hosts online · Manage hosts"
+    },
+    {
+      "name": "sidebar_manageHosts",
+      "value": "Manage hosts"
+    },
+    {
+      "name": "sidebar_markRead",
+      "value": "Mark read"
+    },
+    {
+      "name": "sidebar_markUnread",
+      "value": "Mark unread"
+    },
+    {
+      "name": "sidebar_moreActionsAria",
+      "value": "More actions"
+    },
+    {
+      "name": "sidebar_needsAttention",
+      "value": "Needs Attention"
+    },
+    {
+      "name": "sidebar_needs_attention",
+      "value": "Needs Attention"
+    },
+    {
+      "name": "sidebar_newConversation",
+      "value": "New Conversation"
+    },
+    {
+      "name": "sidebar_newConversationInTarget",
+      "value": "New conversation in %s"
+    },
+    {
+      "name": "sidebar_newSessionHere",
+      "value": "New Session Here"
+    },
+    {
+      "name": "sidebar_noActiveOrUnread",
+      "value": "No active or unread conversations"
+    },
+    {
+      "name": "sidebar_noHostConnected",
+      "value": "No host connected"
+    },
+    {
+      "name": "sidebar_noHostShort",
+      "value": "No Host"
+    },
+    {
+      "name": "sidebar_noHostsBody",
+      "value": "Pair a remote Orbit daemon or connect a local daemon to browse workspaces and sessions."
+    },
+    {
+      "name": "sidebar_noHostsTitle",
+      "value": "No Hosts Paired"
+    },
+    {
+      "name": "sidebar_noMatchingThreads",
+      "value": "No matching conversations"
+    },
+    {
+      "name": "sidebar_noProjectsYet",
+      "value": "No projects yet"
+    },
+    {
+      "name": "sidebar_offlineReconnect",
+      "value": "Offline · Reconnect %s"
+    },
+    {
+      "name": "sidebar_openDrawerAria",
+      "value": "Open navigation drawer"
+    },
+    {
+      "name": "sidebar_openFolder",
+      "value": "Open folder"
+    },
+    {
+      "name": "sidebar_pairHostAria",
+      "value": "Pair host"
+    },
+    {
+      "name": "sidebar_pairNewHost",
+      "value": "Pair New Host"
+    },
+    {
+      "name": "sidebar_pairRemoteHost",
+      "value": "Pair Remote Host (QR / URI)"
+    },
+    {
+      "name": "sidebar_personalAgentNeedsYou",
+      "value": "%d needs you"
+    },
+    {
+      "name": "sidebar_personalRouter",
+      "value": "Personal Agent"
+    },
+    {
+      "name": "sidebar_pin",
+      "value": "Pin"
+    },
+    {
+      "name": "sidebar_pinProject",
+      "value": "Pin Project"
+    },
+    {
+      "name": "sidebar_pinned",
+      "value": "Pinned"
+    },
+    {
+      "name": "sidebar_projects",
+      "value": "Projects"
+    },
+    {
+      "name": "sidebar_running",
+      "value": "Running"
+    },
+    {
+      "name": "sidebar_search",
+      "value": "Search"
+    },
+    {
+      "name": "sidebar_selectProject",
+      "value": "Select project"
+    },
+    {
+      "name": "sidebar_selectWorkspace",
+      "value": "Select Workspace"
+    },
+    {
+      "name": "sidebar_settings",
+      "value": "Settings"
+    },
+    {
+      "name": "sidebar_settingsAndHostsAria",
+      "value": "Settings and hosts"
+    },
+    {
+      "name": "sidebar_show",
+      "value": "Show"
+    },
+    {
+      "name": "sidebar_showAllConversations",
+      "value": "Show all conversations"
+    },
+    {
+      "name": "sidebar_showingActiveUnread",
+      "value": "Showing active & unread"
+    },
+    {
+      "name": "sidebar_sortAndFilter",
+      "value": "Sort & filter"
+    },
+    {
+      "name": "sidebar_sortAndFilterAria",
+      "value": "Sort and filter projects"
+    },
+    {
+      "name": "sidebar_sortBy",
+      "value": "Sort by"
+    },
+    {
+      "name": "sidebar_sortCustom",
+      "value": "Custom"
+    },
+    {
+      "name": "sidebar_sortName",
+      "value": "Name"
+    },
+    {
+      "name": "sidebar_sortRecent",
+      "value": "Recent"
+    },
+    {
+      "name": "sidebar_startConversation",
+      "value": "Start a conversation"
+    },
+    {
+      "name": "sidebar_subagentRunning",
+      "value": "Subagent running"
+    },
+    {
+      "name": "sidebar_switchHostAria",
+      "value": "Switch active host"
+    },
+    {
+      "name": "sidebar_tapToPairHost",
+      "value": "Tap to pair host"
+    },
+    {
+      "name": "sidebar_timerArmed",
+      "value": "Timer armed"
+    },
+    {
+      "name": "sidebar_unpin",
+      "value": "Unpin"
+    },
+    {
+      "name": "sidebar_unpinProject",
+      "value": "Unpin Project"
+    },
+    {
+      "name": "sidebar_waitingForApproval",
+      "value": "Waiting for approval"
+    },
+    {
+      "name": "stage_delivery_dispatched",
+      "value": "Dispatched"
+    },
+    {
+      "name": "stage_delivery_dropped",
+      "value": "Dropped"
+    },
+    {
+      "name": "stage_delivery_queued",
+      "value": "Queued"
+    },
+    {
+      "name": "stage_delivery_settled",
+      "value": "Settled"
+    },
+    {
+      "name": "stage_interrupt_and_continue",
+      "value": "Interrupt & Continue"
+    },
+    {
+      "name": "stage_interrupt_and_deliver",
+      "value": "Interrupt & Deliver"
+    },
+    {
+      "name": "stage_lineage_parent",
+      "value": "Parent"
+    },
+    {
+      "name": "stage_lineage_peers",
+      "value": "Peers"
+    },
+    {
+      "name": "stage_lineage_subagents",
+      "value": "Subagents"
+    },
+    {
+      "name": "stage_load_older",
+      "value": "Load earlier history"
+    },
+    {
+      "name": "stage_loading_older",
+      "value": "Loading earlier turns…"
+    },
+    {
+      "name": "stage_offline_banner",
+      "value": "Host is offline · Changes will sync when reconnected"
+    },
+    {
+      "name": "stage_pair_first_host_body",
+      "value": "Connect to orbit daemon on your workstation, Linux devbox, or Mac mini over LAN, SSH, or E2EE Noise Relay."
+    },
+    {
+      "name": "stage_pair_first_host_title",
+      "value": "Pair Your First Host"
+    },
+    {
+      "name": "stage_pair_uri_placeholder",
+      "value": "orbit://pair/..."
+    },
+    {
+      "name": "stage_reconnecting_banner",
+      "value": "Reconnecting to host…"
+    },
+    {
+      "name": "stage_stalled_hint",
+      "value": "No visible progress for over 2 minutes"
+    },
+    {
+      "name": "stage_thinking_active",
+      "value": "Thinking…"
+    },
+    {
+      "name": "stage_thinking_prefix",
+      "value": "Thinking"
+    },
+    {
+      "name": "stage_thought_label",
+      "value": "Thought"
+    },
+    {
+      "name": "stage_thought_settled",
+      "value": "Thought"
+    },
+    {
+      "name": "stage_welcome_prompt",
+      "value": "What would you like to build?"
+    },
+    {
+      "name": "sync_device_link_qr",
+      "value": "Device Link QR"
+    },
+    {
+      "name": "sync_export_qr",
+      "value": "Show Device Link QR"
+    },
+    {
+      "name": "sync_github_device_flow",
+      "value": "Sign in with GitHub"
+    },
+    {
+      "name": "sync_huks_fallback",
+      "value": "App Sandbox Key"
+    },
+    {
+      "name": "sync_huks_hardware",
+      "value": "HUKS Hardware AES-256"
+    },
+    {
+      "name": "sync_huks_security",
+      "value": "Key Protection"
+    },
+    {
+      "name": "sync_manual_passphrase",
+      "value": "Require Manual Passphrase"
+    },
+    {
+      "name": "sync_scan_device_link",
+      "value": "Scan Device Link QR"
+    },
+    {
+      "name": "sync_title",
+      "value": "Cloud Sync"
+    },
+    {
+      "name": "sync_zero_passphrase",
+      "value": "Zero-Passphrase Instant Unlock"
+    },
+    {
+      "name": "terminal_buffer_empty",
+      "value": "Terminal buffer is empty"
+    },
+    {
+      "name": "terminal_close_failed",
+      "value": "Failed to close terminal"
+    },
+    {
+      "name": "terminal_closed_toast",
+      "value": "Terminal closed"
+    },
+    {
+      "name": "terminal_copied_toast",
+      "value": "Copied terminal output"
+    },
+    {
+      "name": "terminal_copy_output_a11y",
+      "value": "Copy terminal output"
+    },
+    {
+      "name": "terminal_delta_rev",
+      "value": "rev %d"
+    },
+    {
+      "name": "terminal_empty_slot",
+      "value": "No active terminal buffer in this slot."
+    },
+    {
+      "name": "terminal_line_placeholder",
+      "value": "Send command line…"
+    },
+    {
+      "name": "terminal_mode_line",
+      "value": "Line"
+    },
+    {
+      "name": "terminal_mode_raw",
+      "value": "Raw"
+    },
+    {
+      "name": "terminal_new_shell",
+      "value": "+ New"
+    },
+    {
+      "name": "terminal_no_buffer",
+      "value": "No active terminal buffer in this slot."
+    },
+    {
+      "name": "terminal_pty_ready",
+      "value": "orbit shim detached PTY ready"
+    },
+    {
+      "name": "terminal_quote_output_a11y",
+      "value": "Quote terminal output into composer"
+    },
+    {
+      "name": "terminal_raw_placeholder",
+      "value": "Type raw keystrokes…"
+    },
+    {
+      "name": "terminal_send_input_a11y",
+      "value": "Send terminal input"
+    },
+    {
+      "name": "terminal_slot_label",
+      "value": "S%d"
+    },
+    {
+      "name": "terminal_spawn_a11y",
+      "value": "Spawn new terminal session"
+    },
+    {
+      "name": "terminal_spawn_shell",
+      "value": "Spawn Shell Session"
+    },
+    {
+      "name": "terminal_start_failed",
+      "value": "Failed to start terminal"
+    },
+    {
+      "name": "terminal_title",
+      "value": "PTY Terminal"
+    },
+    {
+      "name": "time_daysShort",
+      "value": "%dd"
+    },
+    {
+      "name": "time_hoursMinutesShort",
+      "value": "%1$dh %2$dm"
+    },
+    {
+      "name": "time_hoursShort",
+      "value": "%dh"
+    },
+    {
+      "name": "time_justNow",
+      "value": "now"
+    },
+    {
+      "name": "time_minutesSecondsShort",
+      "value": "%1$dm %2$ds"
+    },
+    {
+      "name": "time_minutesShort",
+      "value": "%dm"
+    },
+    {
+      "name": "time_secondsShort",
+      "value": "%ds"
+    },
+    {
+      "name": "time_weeksShort",
+      "value": "%dw"
+    },
+    {
+      "name": "toast_clipboard_empty",
+      "value": "Clipboard is empty"
+    },
+    {
+      "name": "toast_clipboard_read_failed",
+      "value": "Unable to read clipboard"
+    },
+    {
+      "name": "toast_connect_host_first",
+      "value": "Connect a host first"
+    },
+    {
+      "name": "toast_copied_clipboard",
+      "value": "Copied to clipboard"
+    },
+    {
+      "name": "toast_copy_failed",
+      "value": "Failed to copy to clipboard"
+    },
+    {
+      "name": "toast_enter_peer_instructions",
+      "value": "Enter instructions for the peer"
+    },
+    {
+      "name": "toast_no_pair_uri_clipboard",
+      "value": "No orbit://pair URI found in clipboard"
+    },
+    {
+      "name": "toast_pair_or_select_host_first",
+      "value": "Pair or select a host first"
+    },
+    {
+      "name": "toast_rebase_aborted",
+      "value": "Aborted rebase"
+    },
+    {
+      "name": "toast_rebase_continued",
+      "value": "Continued rebase"
+    },
+    {
+      "name": "toast_test_push_failed",
+      "value": "Test push failed"
+    },
+    {
+      "name": "toast_test_push_sent",
+      "value": "Test push sent from host"
+    },
+    {
+      "name": "topbar_conversationActions",
+      "value": "Conversation actions"
+    },
+    {
+      "name": "topbar_export",
+      "value": "Export…"
+    },
+    {
+      "name": "topbar_forkConversation",
+      "value": "Fork conversation"
+    },
+    {
+      "name": "topbar_forkInWorktree",
+      "value": "Fork in Worktree"
+    },
+    {
+      "name": "topbar_hideOverview",
+      "value": "Hide overview"
+    },
+    {
+      "name": "topbar_showOverview",
+      "value": "Show overview"
+    },
+    {
+      "name": "workspace_archive",
+      "value": "Archive Workspace"
+    },
+    {
+      "name": "workspace_archive_failed",
+      "value": "Archive workspace failed"
+    },
+    {
+      "name": "workspace_archive_failed_detail",
+      "value": "Archive workspace failed: %s"
+    },
+    {
+      "name": "workspace_archive_keep_unclassified",
+      "value": "Archive (Keep Agents Unclassified)"
+    },
+    {
+      "name": "workspace_archived_toast",
+      "value": "Workspace archived"
+    },
+    {
+      "name": "workspace_base_ref_placeholder",
+      "value": "Base ref (e.g. main)"
+    },
+    {
+      "name": "workspace_branch_placeholder",
+      "value": "Branch name (optional)"
+    },
+    {
+      "name": "workspace_create_dispatched",
+      "value": "Workspace creation dispatched"
+    },
+    {
+      "name": "workspace_create_failed",
+      "value": "Create workspace failed"
+    },
+    {
+      "name": "workspace_create_failed_detail",
+      "value": "Create workspace failed: %s"
+    },
+    {
+      "name": "workspace_isolation_local",
+      "value": "Local"
+    },
+    {
+      "name": "workspace_isolation_worktree",
+      "value": "Git Worktree"
+    },
+    {
+      "name": "workspace_menu_active_group",
+      "value": "Active Workspaces"
+    },
+    {
+      "name": "workspace_menu_archive_item",
+      "value": "Archive · %s"
+    },
+    {
+      "name": "workspace_menu_archive_keep_item",
+      "value": "Archive (Keep Unclassified) · %s"
+    },
+    {
+      "name": "workspace_menu_archived_group",
+      "value": "Archived Workspaces"
+    },
+    {
+      "name": "workspace_menu_rename_item",
+      "value": "Rename · %s"
+    },
+    {
+      "name": "workspace_menu_restore_item",
+      "value": "Restore · %s"
+    },
+    {
+      "name": "workspace_menu_scripts_item",
+      "value": "Dev Scripts · %s"
+    },
+    {
+      "name": "workspace_mode_branch_off",
+      "value": "New Branch"
+    },
+    {
+      "name": "workspace_mode_checkout_branch",
+      "value": "Checkout Branch"
+    },
+    {
+      "name": "workspace_mode_checkout_pr",
+      "value": "Checkout PR"
+    },
+    {
+      "name": "workspace_new_v2",
+      "value": "New Workspace"
+    },
+    {
+      "name": "workspace_pr_number_placeholder",
+      "value": "PR number"
+    },
+    {
+      "name": "workspace_rename_confirm",
+      "value": "Rename"
+    },
+    {
+      "name": "workspace_rename_failed",
+      "value": "Failed to rename workspace"
+    },
+    {
+      "name": "workspace_rename_failed_detail",
+      "value": "Failed to rename workspace: %s"
+    },
+    {
+      "name": "workspace_rename_placeholder",
+      "value": "Workspace title"
+    },
+    {
+      "name": "workspace_rename_title",
+      "value": "Rename Workspace"
+    },
+    {
+      "name": "workspace_renamed_toast",
+      "value": "Workspace renamed"
+    },
+    {
+      "name": "workspace_restore_failed",
+      "value": "Restore workspace failed"
+    },
+    {
+      "name": "workspace_restore_failed_detail",
+      "value": "Restore workspace failed: %s"
+    },
+    {
+      "name": "workspace_restored_toast",
+      "value": "Workspace restored"
+    },
+    {
+      "name": "workspace_title_placeholder",
+      "value": "Workspace title (optional)"
+    },
+    {
+      "name": "workspace_unarchive",
+      "value": "Restore Workspace"
+    }
   ]
 }

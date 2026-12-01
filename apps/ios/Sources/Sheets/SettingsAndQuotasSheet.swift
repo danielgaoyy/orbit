@@ -14,6 +14,7 @@ struct SettingsAndQuotasSheet: View {
     @State private var cloudPassphraseInput = ""
     @State private var cloudConfirmPassphraseInput = ""
     @State private var cloudGeneratedKey: String? = nil
+    @State private var hasMountedBelowFoldSections = false
 
     private var selectedAppearance: OrbitAppearanceMode {
         OrbitAppearanceMode.fromStorage(appearanceRaw)
@@ -36,20 +37,22 @@ struct SettingsAndQuotasSheet: View {
     var body: some View {
         NavigationStack {
             ScrollView(.vertical, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: OrbitSpacing.xl) {
+                LazyVStack(alignment: .leading, spacing: OrbitSpacing.xl) {
                     appearanceSection
                     generalPreferencesSection
-                    pushAndLiveActivitySection
-                    personalAgentAndMeshSection
-                    cloudSyncSection
-                    hostsSection
-                    if store.activeHost != nil {
-                        quotasSection
+                    if hasMountedBelowFoldSections {
+                        pushAndLiveActivitySection
+                        personalAgentAndMeshSection
+                        cloudSyncSection
+                        hostsSection
+                        if store.activeHost != nil {
+                            quotasSection
+                        }
+                        if store.core == nil {
+                            vaultRecoverySection
+                        }
+                        aboutSection
                     }
-                    if store.core == nil {
-                        vaultRecoverySection
-                    }
-                    aboutSection
                 }
                 .padding(.horizontal, OrbitSpacing.lg)
                 .padding(.vertical, OrbitSpacing.lg)
@@ -80,8 +83,13 @@ struct SettingsAndQuotasSheet: View {
             }
         }
         .onAppear {
+            if !hasMountedBelowFoldSections {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                    hasMountedBelowFoldSections = true
+                }
+            }
             Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 60_000_000)
+                try? await Task.sleep(nanoseconds: 320_000_000)
                 store.refreshCloudSyncStatus()
                 if store.activeHost != nil {
                     store.refreshQuotas()
@@ -194,11 +202,15 @@ struct SettingsAndQuotasSheet: View {
                         .font(OrbitTypography.meta(.medium))
                         .foregroundStyle(palette.fgSecondary)
 
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 4), GridItem(.flexible(), spacing: 4)], spacing: 4) {
-                        permissionPrefChip(.default, title: OrbitL10n.tr("Always Ask"), selected: defaultPerm == .default)
-                        permissionPrefChip(.acceptEdits, title: OrbitL10n.tr("Accept Edits"), selected: defaultPerm == .acceptEdits)
-                        permissionPrefChip(.plan, title: OrbitL10n.tr("Plan"), selected: defaultPerm == .plan)
-                        permissionPrefChip(.fullAccess, title: OrbitL10n.tr("Full Access"), selected: defaultPerm == .fullAccess)
+                    VStack(spacing: 4) {
+                        HStack(spacing: 4) {
+                            permissionPrefChip(.default, title: OrbitL10n.tr("Always Ask"), selected: defaultPerm == .default)
+                            permissionPrefChip(.auto, title: OrbitL10n.tr("Auto"), selected: defaultPerm == .auto)
+                        }
+                        HStack(spacing: 4) {
+                            permissionPrefChip(.acceptEdits, title: OrbitL10n.tr("Accept Edits"), selected: defaultPerm == .acceptEdits)
+                            permissionPrefChip(.fullAccess, title: OrbitL10n.tr("Full Access"), selected: defaultPerm == .fullAccess)
+                        }
                     }
                     .padding(3)
                     .background(palette.subtleFill)
@@ -1197,7 +1209,7 @@ struct SettingsAndQuotasSheet: View {
                             .fixedSize()
                     }
                     if let reset = OrbitFormatters.resetCountdown(rfc3339: window.resetsAtRfc3339) {
-                        Text("Resets \(reset)")
+                        Text(reset)
                             .font(OrbitTypography.meta(.regular))
                             .foregroundStyle(palette.fgMuted)
                     }

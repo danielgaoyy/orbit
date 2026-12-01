@@ -78,7 +78,7 @@ export struct StageChangesBar {
         .onClick(() => {
           if (this.turn.turnDiffs.length === 1) {
             this.store.openGitInspector(this.turn.turnDiffs[0].path);
-            this.store.triggerHaptic(6);
+            this.store.triggerHapticPreset('selection');
             return;
           }
           const duration = this.store.reducedMotion ? 0 : 160;
@@ -89,7 +89,7 @@ export struct StageChangesBar {
           } else {
             this.turn.changesExpanded = !this.turn.changesExpanded;
           }
-          this.store.triggerHaptic(6);
+          this.store.triggerHapticPreset('selection');
         })
 
         if (this.turn.turnDiffs.length > 1 && this.turn.changesExpanded) {

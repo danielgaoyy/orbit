@@ -1122,6 +1122,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: None,
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,

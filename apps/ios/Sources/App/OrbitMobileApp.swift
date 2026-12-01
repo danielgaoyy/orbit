@@ -39,6 +39,9 @@ struct OrbitMobileApp: App {
                 store.applyLaunchArguments(CommandLine.arguments) { mode in
                     debugAppearanceOverride = mode
                 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.05) {
+                    OrbitSelectableTextView.prewarmTextSystemIfNeeded()
+                }
             }
         }
         .onChange(of: scenePhase) { newPhase in

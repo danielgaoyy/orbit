@@ -324,6 +324,9 @@ pub struct StartGoalSpec {
     pub dispatch_initial_prompt: bool,
     /// When `true`, cancel any existing active/paused goal on `agent_id` before starting the new one.
     pub replace_existing: bool,
+    /// When `true`, the initial `/goal` prompt originated directly from a human client RPC
+    /// and may advance `last_human_prompt_at`; agent-initiated `orbit_goal` runs set `false`.
+    pub from_human: bool,
 }
 
 /// Request payload for editing an active or paused Goal run mid-flight (Codex-style live editing).
@@ -518,6 +521,7 @@ pub struct GoalUserPromptMessage {
     pub wire_prompt: String,
     pub display_prompt: String,
     pub badges: Vec<PromptBadge>,
+    pub from_human: bool,
 }
 
 /// Abstraction for delivering autonomous continuation / monitor wakeup prompts and initial user
@@ -592,13 +596,14 @@ impl GoalWakeupSink for DeliveryWakeupSink {
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> {
         Box::pin(async move {
             if let Some(orch) = self.orchestrator.upgrade() {
-                orch.send_prompt_with_options(
+                orch.send_prompt_with_options_with_human_flag(
                     &msg.agent_id,
                     msg.wire_prompt,
                     Some(msg.display_prompt),
                     msg.badges,
                     ActiveTurnBehavior::Queue,
                     None,
+                    msg.from_human,
                 )
                 .await
             } else {
@@ -1123,6 +1128,7 @@ impl GoalMonitorEngine {
                         label: "/goal".into(),
                         path: None,
                     }],
+                    from_human: spec.from_human,
                 })
                 .await;
         }
@@ -4107,6 +4113,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: orbit_protocol::AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -4152,6 +4159,7 @@ mod tests {
                 max_duration_secs: Some(300),
                 dispatch_initial_prompt: false,
                 replace_existing: false,
+                from_human: false,
             })
             .await
             .expect("start goal");
@@ -4219,6 +4227,7 @@ mod tests {
                 max_duration_secs: Some(300),
                 dispatch_initial_prompt: false,
                 replace_existing: false,
+                from_human: false,
             })
             .await
             .expect("start goal");
@@ -4295,6 +4304,7 @@ mod tests {
                 max_duration_secs: None,
                 dispatch_initial_prompt: false,
                 replace_existing: false,
+                from_human: false,
             })
             .await
             .expect("start goal");
@@ -4369,6 +4379,7 @@ mod tests {
                 max_duration_secs: Some(300),
                 dispatch_initial_prompt: false,
                 replace_existing: false,
+                from_human: false,
             })
             .await
             .expect("start goal");
@@ -4877,6 +4888,7 @@ mod tests {
                 max_duration_secs: None,
                 dispatch_initial_prompt: false,
                 replace_existing: false,
+                from_human: false,
             })
             .await
             .expect("start g1");
@@ -5000,6 +5012,7 @@ mod tests {
                 max_duration_secs: None,
                 dispatch_initial_prompt: false,
                 replace_existing: true,
+                from_human: false,
             })
             .await
             .expect("replace goal");

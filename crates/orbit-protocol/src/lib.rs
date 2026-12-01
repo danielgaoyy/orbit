@@ -543,6 +543,11 @@ pub struct HostInfo {
     /// Older v4 daemons omit this field (decoding as `false`).
     #[serde(default, skip_serializing_if = "wire_is_false")]
     pub supports_safe_queue_flush: bool,
+    /// True when the daemon enforces authoritative server-side CAS (`expected_revision`)
+    /// on `WireMessage::UpdateWorkspaceBoard` and returns `WorkspaceBoardSnapshot { conflict, .. }`.
+    /// Older daemons omit this field, which deserializes as `false`.
+    #[serde(default)]
+    pub board_cas_supported: bool,
 }
 
 /// Workspace record (either a direct local checkout, isolated git worktree, or multi-agent Mission Workspace).
@@ -636,6 +641,14 @@ pub struct GitStatusSnapshot {
     pub files: Vec<GitFileEntry>,
     #[serde(default)]
     pub nested_git_repos: Vec<NestedGitRepo>,
+    /// Repository-root-relative subdirectory prefix for `cwd` (empty string `""` at repo root,
+    /// e.g. `"pkg"` inside `<repo>/pkg`). `None` only for non-git directories or legacy daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_prefix: Option<String>,
+    /// Canonicalized host-side Git working-tree root (resolving directory symlinks).
+    /// `None` only for non-git directories or legacy daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<String>,
 }
 
 /// Result payload returned after committing staged changes in a Git repository.
@@ -742,6 +755,11 @@ pub struct AgentSummary {
     pub attention: AttentionState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_activity_at: Option<DateTime<Utc>>,
+    /// Authoritative timestamp of the most recent human prompt sent or successfully enqueued.
+    /// Never bumped by assistant streaming, worker notifications, status/permission changes,
+    /// auto-naming, workspace moves, or board edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_human_prompt_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_prompts: Vec<QueuedPromptView>,
     /// Daemon-authoritative highest timeline `seq` read on ANY connected device (strictly monotonic).
@@ -771,6 +789,13 @@ pub struct AgentSummary {
     /// Optional ACP registry agent ID when `provider == ProviderKind::Acp` (e.g. `"opencode"`, `"gemini-cli"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_agent_id: Option<String>,
+}
+
+impl AgentSummary {
+    /// Extract the isolated [`MeshScope`] assigned to this agent via reserved labels.
+    pub fn mesh_scope(&self) -> Option<MeshScope> {
+        MeshScope::from_labels(&self.labels)
+    }
 }
 
 /// Destination workspace strategy when forking/branching an existing conversation.
@@ -1673,6 +1698,10 @@ pub enum WireMessage {
         protocol_version: u32,
         #[serde(default = "wire_default_true")]
         supports_zstd: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesh_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesh_hosts: Option<Vec<String>>,
     },
     Welcome {
         host: HostInfo,
@@ -1962,6 +1991,12 @@ pub enum WireMessage {
         cwd: String,
         path: Option<String>,
         unified_diff: String,
+        /// Canonicalized host-side Git working-tree root (resolving directory symlinks).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_root: Option<String>,
+        /// Repository-root-relative subdirectory prefix for `cwd` (`""` at repo root, `"pkg"` in `<repo>/pkg`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_prefix: Option<String>,
     },
     GitStageFiles {
         request_id: Uuid,
@@ -2160,6 +2195,10 @@ pub enum WireMessage {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_etag: Option<String>,
     },
     WorkspaceFileContentResponse {
         request_id: Uuid,
@@ -2183,6 +2222,15 @@ pub enum WireMessage {
         /// `"lf"` | `"crlf"` | `"mixed"`
         #[serde(default, skip_serializing_if = "Option::is_none")]
         line_ending: Option<String>,
+        /// Starting byte offset of `content` within the source file (`0` for initial/full reads).
+        #[serde(default)]
+        offset_bytes: u64,
+        /// Next byte offset to request for chunked continuation (`offset_bytes + chunk_raw_bytes`).
+        #[serde(default)]
+        next_offset_bytes: u64,
+        /// `true` when `expected_etag` did not match the live disk file during a chunked read.
+        #[serde(default)]
+        etag_mismatch: bool,
     },
     WriteWorkspaceFile {
         request_id: Uuid,
@@ -2305,6 +2353,13 @@ pub enum WireMessage {
         /// Optional ACP registry agent ID when `provider == ProviderKind::Acp`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         acp_agent_id: Option<String>,
+        /// Optional initial labels persisted atomically before the worker driver launches
+        /// (e.g. `orbit.routed_by_agent` and `orbit.routed_by_host` for remote router dispatch).
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        labels: HashMap<String, String>,
+        /// Optional isolated Mesh execution scope (`mesh_id` + host allowlist).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesh_scope: Option<MeshScope>,
     },
     AgentCreated {
         request_id: Uuid,
@@ -2652,6 +2707,8 @@ pub enum WireMessage {
         title: Option<String>,
         cols: u16,
         rows: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slot: Option<u8>,
     },
     AttachTerminal {
         request_id: Uuid,
@@ -2732,6 +2789,8 @@ pub enum WireMessage {
         expires_at: Option<DateTime<Utc>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         created_by_agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesh_scope: Option<MeshScope>,
     },
     ScheduleCreated {
         request_id: Uuid,
@@ -2792,6 +2851,8 @@ pub enum WireMessage {
     // Daemon-to-Daemon Connected Hosts (Cross-Host Orchestration)
     ListConnectedHosts {
         request_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesh_id: Option<String>,
     },
     ConnectedHostsSnapshot {
         request_id: Uuid,
@@ -2806,6 +2867,10 @@ pub enum WireMessage {
         ssh_alias: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remote_daemon_port: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesh_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_id: Option<String>,
     },
     ConnectedHostAdded {
         request_id: Uuid,
@@ -2829,6 +2894,51 @@ pub enum WireMessage {
         request_id: Uuid,
         registration_id: String,
     },
+    /// Declarative LWW synchronization of all peers belonging to a single logical Mesh.
+    SyncMeshMembers {
+        request_id: Uuid,
+        mesh_id: String,
+        #[serde(default)]
+        members: Vec<MeshMemberSpec>,
+        #[serde(default)]
+        removed_hosts: HashMap<String, i64>,
+    },
+    /// Mint a revocable, least-privilege Scoped Mesh Token allowing `peer_host_id` to connect
+    /// as a peer within `mesh_id` without receiving the host's master `pairing_secret`.
+    IssueMeshToken {
+        request_id: Uuid,
+        mesh_id: String,
+        peer_host_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default)]
+        allowed_host_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_secs: Option<u64>,
+    },
+    MeshTokenIssued {
+        request_id: Uuid,
+        token: MeshTokenSummary,
+        secret: String,
+    },
+    ListMeshTokens {
+        request_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesh_id: Option<String>,
+    },
+    MeshTokensSnapshot {
+        request_id: Uuid,
+        tokens: Vec<MeshTokenSummary>,
+    },
+    RevokeMeshToken {
+        request_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesh_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_host_id: Option<String>,
+    },
 
     // Host Orchestration Config & Bundled Skills
     GetOrchestrationConfig {
@@ -2841,6 +2951,16 @@ pub enum WireMessage {
     UpdateOrchestrationConfig {
         request_id: Uuid,
         config: OrchestrationConfig,
+    },
+    /// Synchronize the user's account-wide default session permission mode to this host without
+    /// overwriting host-local orchestration fields (e.g. idle timeout or startup resume).
+    SetAccountDefaultMode {
+        request_id: Uuid,
+        mode: SessionMode,
+        /// Monotonic client timestamp (ms since Unix epoch) for last-write-wins conflict resolution.
+        /// `0` applies only if this host has no persisted default yet.
+        #[serde(default)]
+        updated_at_ms: i64,
     },
 
     // Personal Router ("Chief-of-Staff / 分工师") & Multi-Host Fleet Router Discovery
@@ -3112,6 +3232,10 @@ pub enum WireMessage {
     WorkspaceBoardSnapshot {
         request_id: Uuid,
         board: WorkspaceBoardSnapshot,
+        /// `true` when `UpdateWorkspaceBoard` with `expected_revision` failed CAS and `board`
+        /// returns the authoritative live snapshot without applying the stale write.
+        #[serde(default)]
+        conflict: bool,
     },
     UpdateWorkspaceBoard {
         request_id: Uuid,
@@ -3122,6 +3246,10 @@ pub enum WireMessage {
         section: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         updated_by: Option<String>,
+        /// Optional optimistic concurrency check. Normal saves pass `Some(base_revision)` (including
+        /// `Some(0)`); only explicit force overwrites or legacy clients pass `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<u64>,
     },
     WorkspaceBoardUpdated {
         board: WorkspaceBoardSnapshot,
@@ -4820,6 +4948,8 @@ mod tests {
             auto_cluster: None,
             fast_mode: Some(true),
             acp_agent_id: None,
+            labels: HashMap::new(),
+            mesh_scope: None,
         };
         let raw_json = serde_json::to_vec(&msg).expect("serialize");
         let compressed = msg.encode_zstd(3).expect("compress");
@@ -5000,6 +5130,8 @@ mod tests {
             cwd: "/workspace/orbit".into(),
             path: "README.md".into(),
             max_bytes: Some(1_048_576),
+            offset_bytes: Some(4096),
+            expected_etag: Some("etag-abc".into()),
         };
         let encoded = read_req.encode_zstd(3).expect("encode read request");
         match WireMessage::decode_zstd(&encoded).expect("decode read request") {
@@ -5008,14 +5140,63 @@ mod tests {
                 cwd,
                 path,
                 max_bytes,
+                offset_bytes,
+                expected_etag,
             } => {
                 assert_eq!(request_id, req_id);
                 assert_eq!(cwd, "/workspace/orbit");
                 assert_eq!(path, "README.md");
                 assert_eq!(max_bytes, Some(1_048_576));
+                assert_eq!(offset_bytes, Some(4096));
+                assert_eq!(expected_etag.as_deref(), Some("etag-abc"));
             }
             other => panic!("unexpected variant: {other:?}"),
         }
+
+        // Backward-compat: legacy UpdateWorkspaceBoard / WorkspaceBoardSnapshot / CreateTerminal without new fields
+        let legacy_board_update: WireMessage = serde_json::from_value(serde_json::json!({
+            "op": "update_workspace_board",
+            "request_id": req_id,
+            "workspace_id": "ws-1",
+            "content": "hello"
+        }))
+        .expect("decode legacy update_workspace_board");
+        assert!(matches!(
+            legacy_board_update,
+            WireMessage::UpdateWorkspaceBoard {
+                expected_revision: None,
+                ..
+            }
+        ));
+        let cas_zero_update = WireMessage::UpdateWorkspaceBoard {
+            request_id: req_id,
+            workspace_id: "ws-1".into(),
+            content: "first".into(),
+            section: None,
+            updated_by: Some("user".into()),
+            expected_revision: Some(0),
+        };
+        let cas_zero_encoded = cas_zero_update.encode_zstd(3).expect("encode cas rev 0");
+        assert!(matches!(
+            WireMessage::decode_zstd(&cas_zero_encoded).expect("decode cas rev 0"),
+            WireMessage::UpdateWorkspaceBoard {
+                expected_revision: Some(0),
+                ..
+            }
+        ));
+        let legacy_create_term: WireMessage = serde_json::from_value(serde_json::json!({
+            "op": "create_terminal",
+            "request_id": req_id,
+            "cwd": "/tmp",
+            "title": null,
+            "cols": 80,
+            "rows": 24
+        }))
+        .expect("decode legacy create_terminal");
+        assert!(matches!(
+            legacy_create_term,
+            WireMessage::CreateTerminal { slot: None, .. }
+        ));
 
         let side_req = WireMessage::AskSideQuestion {
             request_id: req_id,
@@ -5242,6 +5423,9 @@ mod tests {
             mtime_unix_ms: Some(1_730_000_000_000),
             writable: true,
             line_ending: Some("lf".into()),
+            offset_bytes: 0,
+            next_offset_bytes: 13,
+            etag_mismatch: false,
         };
         let z = enriched.encode_zstd(3).expect("encode enriched");
         match WireMessage::decode_zstd(&z).expect("decode enriched") {
@@ -5457,6 +5641,7 @@ mod tests {
                 labels: HashMap::new(),
                 attention: AttentionState::None,
                 last_activity_at: Some(now),
+                last_human_prompt_at: None,
                 queued_prompts: Vec::new(),
                 read_seq: 12,
                 is_pinned: false,
@@ -5638,6 +5823,7 @@ mod tests {
                 labels: HashMap::new(),
                 attention: AttentionState::None,
                 last_activity_at: Some(now),
+                last_human_prompt_at: None,
                 queued_prompts: Vec::new(),
                 read_seq: 15,
                 is_pinned: false,
@@ -6943,6 +7129,8 @@ mod tests {
                 untracked: false,
             }],
             nested_git_repos: Vec::new(),
+            repo_prefix: Some(String::new()),
+            repo_root: Some("/workspace/repo".into()),
         };
         let commit_res = GitCommitResult {
             commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
@@ -7517,5 +7705,100 @@ mod tests {
             }
             other => panic!("expected preserved Shell detail, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn scoped_mesh_wire_messages_legacy_and_roundtrip() {
+        // Legacy Hello without mesh_id/mesh_hosts still deserializes
+        let legacy_hello: WireMessage = serde_json::from_str(
+            r#"{"op":"hello","client_id":"c1","client_name":"client","protocol_version":4}"#,
+        )
+        .expect("legacy hello");
+        match legacy_hello {
+            WireMessage::Hello {
+                mesh_id,
+                mesh_hosts,
+                ..
+            } => {
+                assert!(mesh_id.is_none());
+                assert!(mesh_hosts.is_none());
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // Legacy ListConnectedHosts / AddConnectedHost / CreateSchedule still deserialize
+        let req_id = Uuid::new_v4();
+        let legacy_list: WireMessage = serde_json::from_str(&format!(
+            r#"{{"op":"list_connected_hosts","request_id":"{req_id}"}}"#
+        ))
+        .expect("legacy list_connected_hosts");
+        assert!(matches!(
+            legacy_list,
+            WireMessage::ListConnectedHosts { mesh_id: None, .. }
+        ));
+
+        let legacy_add: WireMessage = serde_json::from_str(&format!(
+            r#"{{"op":"add_connected_host","request_id":"{req_id}","pairing_uri":"orbit://pair/x"}}"#
+        ))
+        .expect("legacy add_connected_host");
+        assert!(matches!(
+            legacy_add,
+            WireMessage::AddConnectedHost {
+                mesh_id: None,
+                token_id: None,
+                ..
+            }
+        ));
+
+        // Roundtrip SyncMeshMembers & IssueMeshToken over zstd
+        let sync_msg = WireMessage::SyncMeshMembers {
+            request_id: req_id,
+            mesh_id: "mesh_alice".into(),
+            members: vec![MeshMemberSpec {
+                host_id: "host_spark".into(),
+                label: "Spark".into(),
+                daemon_pubkey_b64: "pk".into(),
+                direct_endpoints: vec!["ws://10.0.0.2:6868/ws".into()],
+                relay_url: Some("wss://relay.example.com".into()),
+                auth_secret: "tok_secret".into(),
+                token_id: Some("mt_1".into()),
+                ssh_alias: None,
+                remote_daemon_port: Some(6868),
+                hostname: Some("spark".into()),
+                available_providers: vec![ProviderKind::ClaudeCode],
+                updated_at_ms: 1_760_000_000_000,
+            }],
+            removed_hosts: HashMap::from([("host_old".into(), 1_759_000_000_000)]),
+        };
+        let encoded = sync_msg.encode_zstd(3).expect("encode SyncMeshMembers");
+        match WireMessage::decode_zstd(&encoded).expect("decode SyncMeshMembers") {
+            WireMessage::SyncMeshMembers {
+                mesh_id,
+                members,
+                removed_hosts,
+                ..
+            } => {
+                assert_eq!(mesh_id, "mesh_alice");
+                assert_eq!(members.len(), 1);
+                assert_eq!(members[0].token_id.as_deref(), Some("mt_1"));
+                assert_eq!(removed_hosts.get("host_old"), Some(&1_759_000_000_000));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let issue_msg = WireMessage::IssueMeshToken {
+            request_id: req_id,
+            mesh_id: "mesh_alice".into(),
+            peer_host_id: "host_devbox".into(),
+            label: Some("Devbox peer".into()),
+            allowed_host_ids: vec!["host_spark".into()],
+            ttl_secs: Some(3600),
+        };
+        let encoded_issue = issue_msg.encode_zstd(3).expect("encode IssueMeshToken");
+        assert!(matches!(
+            WireMessage::decode_zstd(&encoded_issue).expect("decode IssueMeshToken"),
+            WireMessage::IssueMeshToken { mesh_id, peer_host_id, .. }
+            if mesh_id == "mesh_alice" && peer_host_id == "host_devbox"
+        ));
     }
 }

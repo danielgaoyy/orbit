@@ -647,6 +647,7 @@ pub struct FfiHostCard {
     pub pending_approval_count: u32,
     pub supports_server_queue: bool,
     pub is_local: bool,
+    pub mesh_participate: bool,
 }
 
 impl From<HostCardView> for FfiHostCard {
@@ -677,6 +678,7 @@ impl From<HostCardView> for FfiHostCard {
             pending_approval_count: v.pending_approval_count,
             supports_server_queue: v.supports_server_queue,
             is_local: v.is_local,
+            mesh_participate: v.mesh_participate,
         }
     }
 }
@@ -1392,11 +1394,14 @@ pub struct FfiAgentCard {
     pub attention_label: Option<String>,
     pub latest_seq: u64,
     pub created_at_rfc3339: Option<String>,
+    pub last_human_prompt_at_rfc3339: Option<String>,
     pub updated_at_rfc3339: String,
     pub is_pinned: bool,
     pub seen_seq: u64,
     pub is_unread: bool,
     pub queued_prompts: Vec<FfiQueuedPrompt>,
+    pub labels: std::collections::HashMap<String, String>,
+    pub is_personal_router: bool,
 }
 
 impl From<AgentCardView> for FfiAgentCard {
@@ -1408,6 +1413,14 @@ impl From<AgentCardView> for FfiAgentCard {
             AttentionState::Permission => Some("permission".into()),
             AttentionState::ManualUnread => Some("manual_unread".into()),
         };
+        let is_personal_router = v
+            .labels
+            .get(orbit_protocol::LABEL_AGENT_ROLE)
+            .map(|r| r.trim().to_ascii_lowercase())
+            .is_some_and(|r| matches!(r.as_str(), "personal_router" | "router" | "chief_of_staff"))
+            || v.handle
+                .as_deref()
+                .is_some_and(|h| h.trim().eq_ignore_ascii_case("router"));
         Self {
             agent_id: v.agent_id,
             workspace_id: v.workspace_id,
@@ -1437,11 +1450,14 @@ impl From<AgentCardView> for FfiAgentCard {
             attention_label,
             latest_seq: v.latest_seq,
             created_at_rfc3339: v.created_at_rfc3339,
+            last_human_prompt_at_rfc3339: v.last_human_prompt_at_rfc3339,
             updated_at_rfc3339: v.updated_at_rfc3339,
             is_pinned: v.is_pinned,
             seen_seq: v.seen_seq,
             is_unread: v.is_unread,
             queued_prompts: v.queued_prompts.into_iter().map(Into::into).collect(),
+            labels: v.labels,
+            is_personal_router,
         }
     }
 }
@@ -4883,6 +4899,9 @@ impl From<FfiReadWorkspaceFileRequest> for ReadWorkspaceFileRequest {
             host_id: v.host_id,
             cwd: v.cwd,
             path: v.path,
+            offset_bytes: None,
+            max_bytes: None,
+            expected_etag: None,
         }
     }
 }
@@ -5047,6 +5066,7 @@ pub struct FfiGitReview {
     pub ahead: u32,
     pub behind: u32,
     pub selected_path: Option<String>,
+    pub status_reverify_pending: bool,
     pub raw_diff: String,
     pub changed_files: Vec<FfiGitFileEntry>,
     pub diff_files: Vec<FfiDiffFile>,
@@ -5083,6 +5103,7 @@ impl From<GitReviewView> for FfiGitReview {
             ahead,
             behind,
             selected_path: v.selected_path,
+            status_reverify_pending: v.status_reverify_pending,
             raw_diff: v.raw_diff,
             changed_files,
             diff_files: v.diff_files.into_iter().map(Into::into).collect(),
@@ -5689,6 +5710,19 @@ impl OrbitMobileCore {
             })
     }
 
+    pub fn set_host_mesh_participate(
+        &self,
+        host_id: String,
+        participate: bool,
+    ) -> Result<FfiHostCard, FfiOrbitError> {
+        self.inner
+            .set_host_mesh_participate(&host_id, participate)
+            .map(Into::into)
+            .map_err(|e| FfiOrbitError::Core {
+                detail: e.to_string(),
+            })
+    }
+
     pub fn upsert_project(
         &self,
         project_id: Option<String>,
@@ -5721,7 +5755,7 @@ impl OrbitMobileCore {
     }
 
     pub fn connect_host(&self, host_id: String) {
-        self.inner.connect_host_async(host_id);
+        self.inner.reconnect_host_async(host_id);
     }
 
     pub fn refresh_host(&self, host_id: String) {
@@ -5820,6 +5854,11 @@ impl OrbitMobileCore {
 
     pub fn send_prompt(&self, host_id: String, agent_id: String, prompt: String) {
         self.inner.send_prompt(&host_id, &agent_id, &prompt);
+    }
+
+    pub fn set_account_default_mode(&self, mode: FfiSessionMode, updated_at_ms: i64) {
+        self.inner
+            .set_account_default_mode(mode.into(), updated_at_ms);
     }
 
     pub fn send_prompt_with_meta(
@@ -7576,5 +7615,60 @@ mod tests {
         core.unregister_push_token("android_fcm".into())
             .expect("unregister push token");
         assert!(!core.push_registration_status().token_registered);
+    }
+
+    #[test]
+    fn ffi_git_review_projects_status_reverify_pending_true_and_false() {
+        let make_view = |status_reverify_pending: bool| GitReviewView {
+            revision: 7,
+            host_id: "host_1".into(),
+            cwd: "/tmp/repo".into(),
+            status: Some(orbit_protocol::GitStatusSnapshot {
+                cwd: "/tmp/repo".into(),
+                is_git_repo: true,
+                branch: Some("main".into()),
+                upstream: Some("origin/main".into()),
+                ahead: 1,
+                behind: 0,
+                files: vec![orbit_protocol::GitFileEntry {
+                    path: "f".into(),
+                    status: "M".into(),
+                    staged: false,
+                    untracked: false,
+                }],
+                nested_git_repos: Vec::new(),
+                repo_prefix: Some(String::new()),
+                repo_root: Some("/private/tmp/repo".into()),
+            }),
+            selected_path: Some("f".into()),
+            staged: false,
+            diff_revision: 2,
+            diff_in_flight: true,
+            status_revision: 3,
+            status_identity_epoch: 0,
+            status_reverify_pending,
+            cwd_identity_epoch: 0,
+            last_diff_error_revision: 0,
+            last_diff_error_status_revision: 0,
+            raw_diff: "diff --git a/f b/f\n+edited-after-stage\n".into(),
+            diff_files: Vec::new(),
+        };
+
+        let pending = FfiGitReview::from(make_view(true));
+        assert!(pending.status_reverify_pending);
+        assert_eq!(pending.selected_path.as_deref(), Some("f"));
+        assert!(pending.raw_diff.contains("+edited-after-stage"));
+        assert_eq!(pending.changed_files.len(), 1);
+        assert!(pending.is_git_repo);
+
+        let settled = FfiGitReview::from(make_view(false));
+        assert!(!settled.status_reverify_pending);
+        assert_eq!(settled.selected_path.as_deref(), Some("f"));
+        assert!(settled.raw_diff.contains("+edited-after-stage"));
+
+        // Default cold `OrbitMobileCore::git_review` path reports `status_reverify_pending = false`.
+        let core = OrbitMobileCore::open_in_memory().expect("open in-memory");
+        let cold = core.git_review("host_1".into(), "/tmp/repo".into(), Some("f".into()));
+        assert!(!cold.status_reverify_pending);
     }
 }

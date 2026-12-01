@@ -7,12 +7,11 @@ struct OmniComposerView: View {
     private static let controlBarHeight: CGFloat = 36
 
     @ObservedObject var store: OrbitIosStore
+    @ObservedObject private var composer: OrbitComposerState
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.verticalSizeClass) private var verticalSizeClass
-    @State private var isComposerFocused: Bool = false
     @State private var cursorOffset: Int = 0
-    @State private var isSoftwareKeyboardVisible: Bool = false
     @State private var isPhotosPickerPresented: Bool = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var isCameraPickerPresented: Bool = false
@@ -24,55 +23,27 @@ struct OmniComposerView: View {
     @State private var cachedMentionCandidates: [FfiMentionCandidate] = []
     @StateObject private var voiceController = OrbitVoiceDictationController()
 
-    private var hasHomeIndicatorInset: Bool {
-        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-              let window = scene.windows.first(where: \.isKeyWindow) ?? scene.windows.first else {
-            return false
-        }
-        return window.safeAreaInsets.bottom >= 20
-    }
-
-    private var composerBottomPadding: CGFloat {
-        if isSoftwareKeyboardVisible {
-            return OrbitSpacing.sm
-        }
-        return hasHomeIndicatorInset ? 2 : 10
-    }
-
-    private func updateSoftwareKeyboardVisibility(from notification: Notification) {
-        guard let endFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else {
-            return
-        }
-        let windowHeight: CGFloat = {
-            if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-               let window = scene.windows.first(where: \.isKeyWindow) ?? scene.windows.first {
-                return window.bounds.height
-            }
-            return UIScreen.main.bounds.height
-        }()
-        let visibleOverlap = max(0, windowHeight - endFrame.minY)
-        let nextVisible = visibleOverlap > 100
-        if nextVisible != isSoftwareKeyboardVisible {
-            withAnimation(.easeOut(duration: 0.22)) {
-                isSoftwareKeyboardVisible = nextVisible
-            }
-        }
+    init(store: OrbitIosStore) {
+        self.store = store
+        self._composer = ObservedObject(wrappedValue: store.composerState)
     }
 
     private var hasTrayItems: Bool {
-        !store.attachedContexts.isEmpty || !store.quotedDiffSnippets.isEmpty
+        !composer.attachedContexts.isEmpty || !composer.quotedDiffSnippets.isEmpty
     }
 
     private var isRunningWithDraft: Bool {
-        store.isActiveAgentTurnBusy && store.canSubmitComposer && store.selectedAgentId != nil
+        !store.isActiveAgentPersonalAgent && store.isActiveAgentTurnBusy && store.canSubmitComposer && store.selectedAgentId != nil
     }
 
     private var showPrimaryStopButton: Bool {
-        store.isActiveAgentTurnBusy && !store.canSubmitComposer
+        !store.isActiveAgentPersonalAgent && store.isActiveAgentTurnBusy && !store.canSubmitComposer
     }
 
     private var placeholderText: String {
-        "Ask anything, @ to mention, / for actions"
+        store.isActiveAgentPersonalAgent
+            ? OrbitL10n.tr("Message Personal Agent…")
+            : "Ask anything, @ to mention, / for actions"
     }
 
     private var normalizedPermissionMode: FfiSessionMode {
@@ -94,35 +65,56 @@ struct OmniComposerView: View {
     }
 
     private var clampedCursorUtf16: Int {
-        let text = store.composerText
+        let text = composer.text
         let safeOffset = min(max(0, cursorOffset), text.count)
         let idx = text.index(text.startIndex, offsetBy: safeOffset)
         return text.utf16.distance(from: text.utf16.startIndex, to: idx)
     }
 
     private var rawActiveTrigger: OrbitComposerTrigger? {
-        OrbitComposerLogic.findActiveTrigger(in: store.composerText, cursorUtf16Offset: clampedCursorUtf16)
+        OrbitComposerLogic.findActiveTrigger(in: composer.text, cursorUtf16Offset: clampedCursorUtf16)
+    }
+
+    private var autocompleteMaxHeight: CGFloat {
+        if verticalSizeClass == .compact {
+            return 88
+        }
+        if composer.text.contains("\n") || composer.text.count > 85 {
+            return 116
+        }
+        return 176
+    }
+
+    private var isAutocompleteVisible: Bool {
+        activeSlashTrigger != nil || activeMentionTrigger != nil
     }
 
     private var activeSlashTrigger: SlashTriggerMatch? {
-        guard let trig = rawActiveTrigger, trig.kind == .slash,
+        guard (composer.isFocused || store.hasDemoComposerLaunch),
+              let trig = rawActiveTrigger, trig.kind == .slash,
               !cachedSlashCommands.isEmpty,
-              let range = Range(NSRange(location: trig.rangeLocationUtf16, length: trig.rangeLengthUtf16), in: store.composerText) else {
+              let range = Range(NSRange(location: trig.rangeLocationUtf16, length: trig.rangeLengthUtf16), in: composer.text) else {
             return nil
         }
         return SlashTriggerMatch(tokenRange: range, query: trig.query, commands: cachedSlashCommands)
     }
 
     private var activeMentionTrigger: MentionTriggerMatch? {
-        guard let trig = rawActiveTrigger, trig.kind == .mention,
+        guard (composer.isFocused || store.hasDemoComposerLaunch),
+              let trig = rawActiveTrigger, trig.kind == .mention,
               !cachedMentionCandidates.isEmpty,
-              let range = Range(NSRange(location: trig.rangeLocationUtf16, length: trig.rangeLengthUtf16), in: store.composerText) else {
+              let range = Range(NSRange(location: trig.rangeLocationUtf16, length: trig.rangeLengthUtf16), in: composer.text) else {
             return nil
         }
         return MentionTriggerMatch(tokenRange: range, query: trig.query, candidates: cachedMentionCandidates)
     }
 
     private func refreshAutocompleteCache() {
+        guard composer.isFocused || store.hasDemoComposerLaunch else {
+            if !cachedSlashCommands.isEmpty { cachedSlashCommands = [] }
+            if !cachedMentionCandidates.isEmpty { cachedMentionCandidates = [] }
+            return
+        }
         guard let trig = rawActiveTrigger else {
             if !cachedSlashCommands.isEmpty { cachedSlashCommands = [] }
             if !cachedMentionCandidates.isEmpty { cachedMentionCandidates = [] }
@@ -144,41 +136,48 @@ struct OmniComposerView: View {
             if store.gitReview == nil {
                 store.refreshGitReview()
             }
-            cachedMentionCandidates = store.rankMentionCandidates(query: trig.query, limit: 11)
+            let expectedQuery = trig.query
+            store.rankMentionCandidatesAsync(query: expectedQuery, limit: 11) { candidates in
+                guard (composer.isFocused || store.hasDemoComposerLaunch),
+                      let active = rawActiveTrigger,
+                      active.kind == .mention,
+                      active.query == expectedQuery else {
+                    return
+                }
+                cachedMentionCandidates = candidates
+            }
         }
     }
 
     var body: some View {
-        OrbitGlassContainer(spacing: OrbitSpacing.sm) {
-            VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-                if let slashMatch = activeSlashTrigger {
-                    ComposerSlashCommandPanel(commands: slashMatch.commands) { cmd in
-                        executeSlashCommand(cmd, trigger: slashMatch)
-                    }
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                } else if let mentionMatch = activeMentionTrigger {
-                    ComposerMentionPanel(candidates: mentionMatch.candidates) { candidate in
-                        executeMentionSelect(candidate, trigger: mentionMatch)
-                    }
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+            if let slashMatch = activeSlashTrigger {
+                ComposerSlashCommandPanel(commands: slashMatch.commands, maxHeight: autocompleteMaxHeight) { cmd in
+                    executeSlashCommand(cmd, trigger: slashMatch)
                 }
-
-                if !store.activeQueuedPrompts.isEmpty {
-                    queuedPromptsTray
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if let mentionMatch = activeMentionTrigger {
+                ComposerMentionPanel(candidates: mentionMatch.candidates, maxHeight: autocompleteMaxHeight) { candidate in
+                    executeMentionSelect(candidate, trigger: mentionMatch)
                 }
-
-                composerCard
-                    .photosPicker(
-                        isPresented: $isPhotosPickerPresented,
-                        selection: $selectedPhotoItems,
-                        maxSelectionCount: 8,
-                        matching: .images
-                    )
-                    .onChange(of: selectedPhotoItems) { items in
-                        handlePickedPhotos(items)
-                    }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+
+            if !store.activeQueuedPrompts.isEmpty {
+                queuedPromptsTray
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            composerCard
+                .photosPicker(
+                    isPresented: $isPhotosPickerPresented,
+                    selection: $selectedPhotoItems,
+                    maxSelectionCount: 8,
+                    matching: .images
+                )
+                .onChange(of: selectedPhotoItems) { items in
+                    handlePickedPhotos(items)
+                }
         }
         .background {
             Color.clear
@@ -245,25 +244,28 @@ struct OmniComposerView: View {
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .padding(.top, OrbitSpacing.sm)
-        .padding(.bottom, composerBottomPadding)
+        .padding(.bottom, OrbitSpacing.sm)
         .fullScreenCover(isPresented: $isCameraPickerPresented) {
             CameraPickerView { image in
                 handleCapturedPhoto(image)
             }
             .ignoresSafeArea()
         }
+        #if DEBUG
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
-            updateSoftwareKeyboardVisibility(from: note)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-            if isSoftwareKeyboardVisible {
-                withAnimation(.easeOut(duration: 0.22)) {
-                    isSoftwareKeyboardVisible = false
-                }
+            if let endFrame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
+                OrbitPerfProbe.shared.record(event: "keyboard_will_change", detail: [
+                    "end_y": Double(endFrame.minY),
+                    "height": Double(endFrame.height)
+                ])
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            OrbitPerfProbe.shared.record(event: "keyboard_will_hide")
+        }
+        #endif
         .onAppear {
-            cursorOffset = store.composerText.count
+            cursorOffset = composer.text.count
             refreshAutocompleteCache()
         }
         .onDisappear {
@@ -271,8 +273,8 @@ struct OmniComposerView: View {
                 voiceController.stopRecording(discard: false)
             }
         }
-        .onChange(of: store.composerText) { newText in
-            if !isComposerFocused || cursorOffset > newText.count {
+        .onChange(of: composer.text) { newText in
+            if !composer.isFocused || cursorOffset > newText.count {
                 cursorOffset = newText.count
             }
             promoteTrailingSpaceSlashDirectiveIfNeeded(in: newText)
@@ -296,7 +298,7 @@ struct OmniComposerView: View {
     }
 
     private func promoteTrailingSpaceSlashDirectiveIfNeeded(in text: String) {
-        guard store.slashDirective == nil, !text.isEmpty else { return }
+        guard composer.slashDirective == nil, !text.isEmpty else { return }
         let safeOffset = min(max(0, cursorOffset), text.count)
         guard safeOffset > 0 else { return }
         let endIdx = text.index(text.startIndex, offsetBy: safeOffset)
@@ -321,27 +323,27 @@ struct OmniComposerView: View {
             before: String(withoutTrailingSpace[..<tokenStart]),
             after: String(text[endIdx...])
         )
-        store.composerText = collapsed.text
+        composer.text = collapsed.text
         cursorOffset = collapsed.cursor
         store.applyQuickWorkflow(directive)
     }
 
     private func executeSlashCommand(_ cmd: FfiSlashCommand, trigger: SlashTriggerMatch) {
-        let text = store.composerText
+        let text = composer.text
         let collapsed = collapseStrippedToken(
             before: String(text[..<trigger.tokenRange.lowerBound]),
             after: String(text[trigger.tokenRange.upperBound...])
         )
-        store.composerText = collapsed.text
+        composer.text = collapsed.text
         cursorOffset = collapsed.cursor
 
         switch cmd.id {
         case "plan":
             let remaining = collapsed.text.trimmingCharacters(in: .whitespacesAndNewlines)
             store.applySessionMode(.plan)
-            store.slashDirective = .plan
+            composer.slashDirective = .plan
             if !remaining.isEmpty {
-                store.composerText = remaining
+                composer.text = remaining
                 cursorOffset = remaining.count
             }
         case "review":
@@ -374,7 +376,7 @@ struct OmniComposerView: View {
         case "btw":
             let remaining = collapsed.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !remaining.isEmpty {
-                store.composerText = ""
+                composer.text = ""
                 cursorOffset = 0
                 store.openSideQuestion(prefillAndSubmit: remaining)
             } else {
@@ -395,7 +397,7 @@ struct OmniComposerView: View {
     }
 
     private func executeMentionSelect(_ candidate: FfiMentionCandidate, trigger: MentionTriggerMatch) {
-        let text = store.composerText
+        let text = composer.text
         let beforeAt = String(text[..<trigger.tokenRange.lowerBound])
         let afterToken = String(text[trigger.tokenRange.upperBound...])
 
@@ -403,7 +405,7 @@ struct OmniComposerView: View {
             let needsLeadingSpace = !beforeAt.isEmpty && !(beforeAt.last?.isWhitespace ?? true)
             let inserted = "\(needsLeadingSpace ? " " : "")\(token) "
             let trimmedAfter = String(afterToken.drop(while: { $0 == " " || $0 == "\t" }))
-            store.composerText = "\(beforeAt)\(inserted)\(trimmedAfter)"
+            composer.text = "\(beforeAt)\(inserted)\(trimmedAfter)"
             cursorOffset = beforeAt.count + inserted.count
             store.requestComposerFocus()
         }
@@ -436,7 +438,7 @@ struct OmniComposerView: View {
                 insertInlineToken(token)
             } else {
                 let collapsed = collapseStrippedToken(before: beforeAt, after: afterToken)
-                store.composerText = collapsed.text
+                composer.text = collapsed.text
                 cursorOffset = collapsed.cursor
                 store.requestComposerFocus()
                 store.showToast("No active terminal output yet")
@@ -533,7 +535,7 @@ struct OmniComposerView: View {
 
                     Button {
                         store.editQueuedPrompt(item)
-                        isComposerFocused = true
+                        composer.requestFocus()
                     } label: {
                         Text("Edit")
                             .font(OrbitTypography.meta(.medium))
@@ -574,10 +576,11 @@ struct OmniComposerView: View {
                 .frame(minHeight: OrbitSpacing.hitTarget)
             }
         }
-        .orbitGlassSurface(
-            in: RoundedRectangle(cornerRadius: 16, style: .continuous),
-            fallbackFill: palette.elevated,
-            fallbackBorder: palette.hairline
+        .background(palette.elevated)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(palette.hairline, lineWidth: 0.75)
         )
     }
 
@@ -597,10 +600,10 @@ struct OmniComposerView: View {
                 attachmentsTray
             }
 
-            if let directive = store.slashDirective {
+            if let directive = composer.slashDirective {
                 HStack(spacing: OrbitSpacing.xs) {
                     Button {
-                        store.slashDirective = nil
+                        composer.slashDirective = nil
                         store.hapticLight()
                     } label: {
                         HStack(spacing: 5) {
@@ -632,7 +635,7 @@ struct OmniComposerView: View {
 
             // Auto-expanding 1..6 line native TextView
             ZStack(alignment: .topLeading) {
-                if store.composerText.isEmpty {
+                if composer.text.isEmpty {
                     Text(placeholderText)
                         .font(OrbitTypography.body(.regular))
                         .foregroundStyle(palette.fgMuted.opacity(0.58))
@@ -642,19 +645,31 @@ struct OmniComposerView: View {
                 }
 
                 ComposerTextView(
-                    text: $store.composerText,
-                    isFocused: $isComposerFocused,
+                    text: $composer.text,
                     cursorOffset: $cursorOffset,
-                    focusNonce: store.composerFocusNonce,
+                    focusNonce: composer.focusNonce,
+                    blurNonce: composer.blurNonce,
                     firstLineHeadIndent: 0,
                     textColor: UIColor(palette.fgPrimary),
                     tintColor: UIColor(palette.primary),
+                    maxLines: isAutocompleteVisible ? 4 : 6,
                     customMaxHeight: verticalSizeClass == .compact ? 64 : nil,
                     onBackspaceAtStart: {
-                        guard store.slashDirective != nil else { return false }
-                        store.slashDirective = nil
+                        guard composer.slashDirective != nil else { return false }
+                        composer.slashDirective = nil
                         store.hapticLight()
                         return true
+                    },
+                    onFocusChanged: { focused in
+                        composer.isFocused = focused
+                        DispatchQueue.main.async {
+                            if !composer.isFocused && !store.hasDemoComposerLaunch {
+                                if !cachedSlashCommands.isEmpty { cachedSlashCommands = [] }
+                                if !cachedMentionCandidates.isEmpty { cachedMentionCandidates = [] }
+                            } else if !composer.text.isEmpty {
+                                refreshAutocompleteCache()
+                            }
+                        }
                     },
                     onPasteImage: { image in
                         handleCapturedPhoto(image)
@@ -672,7 +687,7 @@ struct OmniComposerView: View {
                 )
             }
             .padding(.horizontal, OrbitSpacing.lg)
-            .padding(.top, (hasTrayItems || store.slashDirective != nil) ? OrbitSpacing.xs : OrbitSpacing.md)
+            .padding(.top, (hasTrayItems || composer.slashDirective != nil) ? OrbitSpacing.xs : OrbitSpacing.md)
             .padding(.bottom, 2)
 
             // Bottom Control Bar — balanced optical spacing (~12pt paired gaps, concentric 10pt Send inset)
@@ -741,7 +756,13 @@ struct OmniComposerView: View {
                     effortDisplayLabel: isRunningWithDraft ? nil : store.composerEffortDisplayLabel,
                     isPresented: $store.isModelPickerPresented,
                     onTap: {
-                        isComposerFocused = false
+                        UIApplication.shared.sendAction(
+                            #selector(UIResponder.resignFirstResponder),
+                            to: nil,
+                            from: nil,
+                            for: nil
+                        )
+                        composer.requestBlur()
                         store.hapticLight()
                         store.isModelPickerPresented.toggle()
                     },
@@ -750,6 +771,7 @@ struct OmniComposerView: View {
                             .environment(\.orbitPalette, palette)
                     }
                 )
+                .accessibilityIdentifier("orbit.composer.modelButton")
 
                 if store.fastModeEnabled {
                     Button {
@@ -777,89 +799,117 @@ struct OmniComposerView: View {
 
                 Spacer(minLength: OrbitSpacing.xs)
 
-                // [Access Permissions] Compact Popover (aligned 1:1 with ModelPickerPopoverView)
-                Button {
-                    isComposerFocused = false
-                    store.hapticLight()
-                    isPermissionPickerPresented.toggle()
-                } label: {
-                    Image(systemName: OrbitFormatters.sessionModeIcon(normalizedPermissionMode))
-                        .font(OrbitTypography.iconSmall)
-                        .foregroundStyle(palette.fgSecondary)
-                        .frame(width: 36, height: Self.controlBarHeight)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Access Permissions: \(OrbitFormatters.sessionModeLabel(normalizedPermissionMode))")
-                .orbitCompactPopover(
-                    isPresented: $isPermissionPickerPresented,
-                    arrowEdge: .bottom,
-                    palette: palette
-                ) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        OrbitPopoverSectionHeader(title: "Access Permissions")
+                // [Access Permissions] Compact Popover (hidden on minimalist Personal Agent chat)
+                if !store.isActiveAgentPersonalAgent {
+                    Button {
+                        composer.requestBlur()
+                        store.hapticLight()
+                        isPermissionPickerPresented.toggle()
+                    } label: {
+                        Image(systemName: OrbitFormatters.sessionModeIcon(normalizedPermissionMode))
+                            .font(OrbitTypography.iconSmall)
+                            .foregroundStyle(palette.fgSecondary)
+                            .frame(width: 36, height: Self.controlBarHeight)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Access Permissions: \(OrbitFormatters.sessionModeLabel(normalizedPermissionMode))")
+                    .orbitCompactPopover(
+                        isPresented: $isPermissionPickerPresented,
+                        arrowEdge: .bottom,
+                        palette: palette
+                    ) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            OrbitPopoverSectionHeader(title: "Access Permissions")
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            OrbitPopoverOptionRow(
-                                title: "Always Ask",
-                                subtitle: "Require approval before file edits and commands",
-                                systemImage: "shield",
-                                isSelected: normalizedPermissionMode == .default
-                            ) {
-                                store.applySessionMode(.default)
-                                isPermissionPickerPresented = false
-                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                OrbitPopoverOptionRow(
+                                    title: "Always Ask",
+                                    subtitle: "Require approval before file edits and commands",
+                                    systemImage: "shield",
+                                    isSelected: normalizedPermissionMode == .default
+                                ) {
+                                    store.applySessionMode(.default)
+                                    isPermissionPickerPresented = false
+                                }
 
-                            OrbitPopoverOptionRow(
-                                title: "Accept Edits",
-                                subtitle: "Auto-approve file edits, ask before commands",
-                                systemImage: "checkmark.shield",
-                                isSelected: normalizedPermissionMode == .acceptEdits
-                            ) {
-                                store.applySessionMode(.acceptEdits)
-                                isPermissionPickerPresented = false
-                            }
+                                OrbitPopoverOptionRow(
+                                    title: "Accept Edits",
+                                    subtitle: "Auto-approve file edits, ask before commands",
+                                    systemImage: "checkmark.shield",
+                                    isSelected: normalizedPermissionMode == .acceptEdits
+                                ) {
+                                    store.applySessionMode(.acceptEdits)
+                                    isPermissionPickerPresented = false
+                                }
 
-                            OrbitPopoverOptionRow(
-                                title: "Plan Mode",
-                                subtitle: "Draft and review a plan before making edits",
-                                systemImage: "list.bullet.clipboard",
-                                isSelected: normalizedPermissionMode == .plan
-                            ) {
-                                store.applySessionMode(.plan)
-                                isPermissionPickerPresented = false
-                            }
+                                OrbitPopoverOptionRow(
+                                    title: "Plan Mode",
+                                    subtitle: "Draft and review a plan before making edits",
+                                    systemImage: "list.bullet.clipboard",
+                                    isSelected: normalizedPermissionMode == .plan
+                                ) {
+                                    store.applySessionMode(.plan)
+                                    isPermissionPickerPresented = false
+                                }
 
-                            OrbitPopoverOptionRow(
-                                title: "Full Access",
-                                subtitle: "Edit files and run commands without prompts",
-                                systemImage: "shield.slash",
-                                isSelected: normalizedPermissionMode == .fullAccess
-                            ) {
-                                store.applySessionMode(.fullAccess)
-                                isPermissionPickerPresented = false
+                                OrbitPopoverOptionRow(
+                                    title: "Full Access",
+                                    subtitle: "Edit files and run commands without prompts",
+                                    systemImage: "shield.slash",
+                                    isSelected: normalizedPermissionMode == .fullAccess
+                                ) {
+                                    store.applySessionMode(.fullAccess)
+                                    isPermissionPickerPresented = false
+                                }
                             }
                         }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 10)
+                        .frame(width: 296)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 10)
-                    .frame(width: 296)
+                } else if store.isActiveAgentTurnBusy {
+                    HStack(spacing: 4) {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(palette.fgMuted)
+                                .frame(width: 5, height: 5)
+                            Text(OrbitL10n.tr("Working…"))
+                                .font(OrbitTypography.meta(.medium))
+                        }
+                        .foregroundStyle(palette.fgMuted)
+                        .padding(.leading, 8)
+                        .padding(.trailing, 4)
+
+                        Button {
+                            store.interruptActiveAgent()
+                        } label: {
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(palette.fgMuted)
+                                .frame(width: 22, height: 22)
+                                .background(palette.subtleFill, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Stop Generation")
+                    }
+                    .frame(minHeight: Self.controlBarHeight)
                 }
 
                 // Borderless Steer/Queue toggle + Stop action when typing during active run
                 if isRunningWithDraft {
                     Button {
                         store.hapticLight()
-                        store.composerBusySubmitMode = (store.composerBusySubmitMode == .queue) ? .steer : .queue
+                        composer.busySubmitMode = (composer.busySubmitMode == .queue) ? .steer : .queue
                     } label: {
-                        Text(store.composerBusySubmitMode == .steer ? "Steer" : "Queue")
+                        Text(composer.busySubmitMode == .steer ? "Steer" : "Queue")
                             .font(OrbitTypography.meta(.semibold))
                             .lineLimit(1)
-                            .foregroundStyle(store.composerBusySubmitMode == .steer ? palette.warning : palette.fgSecondary)
+                            .foregroundStyle(composer.busySubmitMode == .steer ? palette.warning : palette.fgSecondary)
                             .padding(.horizontal, 8)
                             .frame(height: 26)
                             .background(
-                                store.composerBusySubmitMode == .steer ? palette.warning.opacity(0.14) : palette.subtleFill,
+                                composer.busySubmitMode == .steer ? palette.warning.opacity(0.14) : palette.subtleFill,
                                 in: Capsule()
                             )
                             .fixedSize(horizontal: true, vertical: false)
@@ -907,6 +957,7 @@ struct OmniComposerView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(OrbitL10n.tr("Stop Recording"))
+                    .accessibilityIdentifier("orbit.composer.primaryAction")
                 } else if showPrimaryStopButton {
                     Button {
                         store.interruptActiveAgent()
@@ -924,9 +975,10 @@ struct OmniComposerView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(OrbitL10n.tr("Stop Generation"))
+                    .accessibilityIdentifier("orbit.composer.primaryAction")
                 } else if isRunningWithDraft {
                     Button {
-                        if store.composerBusySubmitMode == .steer {
+                        if composer.busySubmitMode == .steer {
                             store.submitComposer()
                         } else {
                             store.enqueueComposerPrompt()
@@ -934,9 +986,9 @@ struct OmniComposerView: View {
                     } label: {
                         ZStack {
                             Circle()
-                                .fill(store.composerBusySubmitMode == .steer ? palette.warning : palette.primary)
+                                .fill(composer.busySubmitMode == .steer ? palette.warning : palette.primary)
                                 .frame(width: 32, height: 32)
-                            Image(systemName: store.composerBusySubmitMode == .steer ? "arrow.up.right" : "arrow.up.to.line")
+                            Image(systemName: composer.busySubmitMode == .steer ? "arrow.up.right" : "arrow.up.to.line")
                                 .font(OrbitTypography.iconSmall)
                                 .foregroundStyle(palette.onPrimary)
                         }
@@ -944,7 +996,8 @@ struct OmniComposerView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(store.composerBusySubmitMode == .steer ? OrbitL10n.tr("Steer Now") : OrbitL10n.tr("Queue Next Prompt"))
+                    .accessibilityLabel(composer.busySubmitMode == .steer ? OrbitL10n.tr("Steer Now") : OrbitL10n.tr("Queue Next Prompt"))
+                    .accessibilityIdentifier("orbit.composer.primaryAction")
                 } else if store.canSubmitComposer {
                     Button {
                         store.submitComposer()
@@ -962,17 +1015,18 @@ struct OmniComposerView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(OrbitL10n.tr("Send Prompt"))
+                    .accessibilityIdentifier("orbit.composer.primaryAction")
                 } else {
                     Button {
                         if store.selectedHostId == nil && !store.hasDemoStageOverlay && !store.isDemoChatMode {
                             store.activeSheet = .qrPair
                         } else {
-                            isComposerFocused = false
+                            composer.requestBlur()
                             store.hapticLight()
                             voiceController.toggleRecording(
-                                currentDraft: store.composerText,
+                                currentDraft: composer.text,
                                 onTranscriptChanged: { updated in
-                                    store.composerText = updated
+                                    composer.text = updated
                                 },
                                 onPermissionDenied: { msg in
                                     store.showToast(msg, isWarning: true)
@@ -993,18 +1047,22 @@ struct OmniComposerView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(OrbitL10n.tr("Voice Input"))
+                    .accessibilityIdentifier("orbit.composer.primaryAction")
                 }
             }
             .padding(.leading, 6)
             .padding(.trailing, 6)
             .padding(.bottom, 6)
         }
-        .orbitGlassSurface(
-            in: RoundedRectangle(cornerRadius: 24, style: .continuous),
-            fallbackFill: palette.elevated,
-            fallbackBorder: palette.hairline,
-            fallbackShadowOpacity: palette.isDark ? 0.22 : 0.06
+        .background(palette.elevated)
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(palette.hairline, lineWidth: 0.75)
         )
+        .shadow(color: Color.black.opacity(palette.isDark ? 0.22 : 0.06), radius: 8, y: 2)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("orbit.composer.card")
     }
 
     private var plusButtonLabel: some View {
@@ -1106,7 +1164,7 @@ struct OmniComposerView: View {
     private var attachmentsTray: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: OrbitSpacing.xs) {
-                ForEach(store.attachedContexts) { ctx in
+                ForEach(composer.attachedContexts) { ctx in
                     let uploadState = store.composerUploadStates[ctx.id]
                     let failedMsg: String? = {
                         if case let .failed(msg)? = uploadState { return msg }
@@ -1170,7 +1228,7 @@ struct OmniComposerView: View {
                     }
                 }
 
-                ForEach(store.quotedDiffSnippets) { snippet in
+                ForEach(composer.quotedDiffSnippets) { snippet in
                     removableChip(
                         icon: "text.quote",
                         label: snippet.chipLabel,

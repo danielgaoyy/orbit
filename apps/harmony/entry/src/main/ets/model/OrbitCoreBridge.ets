@@ -51,12 +51,19 @@ export interface OrbitComposerDraftBridge {
  */
 export class OrbitCoreBridge
   implements OrbitStageBridge, OrbitFleetBridge, OrbitPersonalAgentBridge, OrbitComposerDraftBridge {
-  private readonly core: OrbitHarmonyCore;
+  private readonly coreImpl: OrbitHarmonyCore | null;
   public readonly usedMasterKey: boolean;
 
-  constructor(core: OrbitHarmonyCore, usedMasterKey: boolean) {
-    this.core = core;
+  constructor(core: OrbitHarmonyCore | null, usedMasterKey: boolean) {
+    this.coreImpl = core;
     this.usedMasterKey = usedMasterKey;
+  }
+
+  private get core(): OrbitHarmonyCore {
+    if (this.coreImpl === null) {
+      throw new Error('OrbitCoreBridge native core unavailable');
+    }
+    return this.coreImpl;
   }
 
   public static openWithMasterKeyOrFallback(
@@ -110,6 +117,16 @@ export class OrbitCoreBridge
   }
 
   private traceBoolSync(name: string, fn: () => boolean): boolean {
+    const metric = `ffi.${name}`;
+    OrbitPerfProbe.begin(metric);
+    try {
+      return fn();
+    } finally {
+      OrbitPerfProbe.end(metric, 0);
+    }
+  }
+
+  private traceNumberSync(name: string, fn: () => number): number {
     const metric = `ffi.${name}`;
     OrbitPerfProbe.begin(metric);
     try {
@@ -425,6 +442,12 @@ export class OrbitCoreBridge
     });
   }
 
+  public markAgentRead(hostId: string, agentId: string): void {
+    this.traceVoidSync('markAgentRead', 0, (): void => {
+      this.core.markAgentRead(hostId, agentId);
+    });
+  }
+
   public markAgentUnread(hostId: string, agentId: string): void {
     this.traceVoidSync('markAgentUnread', 0, (): void => {
       this.core.markAgentUnread(hostId, agentId);
@@ -559,6 +582,12 @@ export class OrbitCoreBridge
   public setSessionMode(hostId: string, agentId: string, mode: string): void {
     this.traceVoidSync('setSessionMode', 0, (): void => {
       this.core.setSessionMode(hostId, agentId, mode);
+    });
+  }
+
+  public setAccountDefaultMode(mode: string, updatedAtMs: number = 0): void {
+    this.traceVoidSync('setAccountDefaultMode', 0, (): void => {
+      this.core.setAccountDefaultMode(mode, updatedAtMs);
     });
   }
 
@@ -758,6 +787,12 @@ export class OrbitCoreBridge
   public resizeTerminal(hostId: string, cols: number, rows: number): void {
     this.traceVoidSync('resizeTerminal', 0, (): void => {
       this.core.resizeTerminal(hostId, cols, rows);
+    });
+  }
+
+  public resizeTerminalSlot(hostId: string, slot: number, cols: number, rows: number): void {
+    this.traceVoidSync('resizeTerminalSlot', 0, (): void => {
+      this.core.resizeTerminalSlot(hostId, slot, cols, rows);
     });
   }
 
@@ -974,9 +1009,14 @@ export class OrbitCoreBridge
     });
   }
 
-  public gitReviewJson(hostId: string, cwd: string, path?: string | null): string {
+  public gitReviewJson(
+    hostId: string,
+    cwd: string,
+    path?: string | null,
+    staged?: boolean | null
+  ): string {
     return this.traceJsonSync('gitReviewJson', (): string => {
-      return this.core.gitReviewJson(hostId, cwd, path);
+      return this.core.gitReviewJson(hostId, cwd, path, staged);
     });
   }
 
@@ -1374,6 +1414,269 @@ export class OrbitCoreBridge
   public async upgradeHostDaemonOverWire(hostId: string, targetVersion: string | null): Promise<string> {
     return await this.traceJsonAsync('upgradeHostDaemonOverWire', async (): Promise<string> => {
       return await this.core.upgradeHostDaemonOverWire(hostId, targetVersion);
+    });
+  }
+
+  // PR-5 Tools, Terminal Delta, Highlight, Workspace v2, Dev Scripts & Worktree Handoff
+
+  public async gitPushJson(reqJson: string): Promise<string> {
+    return await this.traceJsonAsync('gitPushJson', async (): Promise<string> => {
+      return await this.core.gitPushJson(reqJson);
+    });
+  }
+
+  public async gitDiscardFilesJson(reqJson: string): Promise<string> {
+    return await this.traceJsonAsync('gitDiscardFilesJson', async (): Promise<string> => {
+      return await this.core.gitDiscardFilesJson(reqJson);
+    });
+  }
+
+  public highlightWorkspaceCodeJson(reqJson: string): string {
+    return this.traceJsonSync('highlightWorkspaceCodeJson', (): string => {
+      return this.core.highlightWorkspaceCodeJson(reqJson);
+    });
+  }
+
+  public terminalScreenDeltaSlotJson(hostId: string, slot: number, sinceRevision: number): string {
+    return this.traceJsonSync('terminalScreenDeltaSlotJson', (): string => {
+      return this.core.terminalScreenDeltaSlotJson(hostId, slot, sinceRevision);
+    });
+  }
+
+  public createWorkspaceV2Json(reqJson: string): void {
+    this.traceVoidSync('createWorkspaceV2Json', reqJson.length, (): void => {
+      this.core.createWorkspaceV2Json(reqJson);
+    });
+  }
+
+  public async archiveWorkspaceV2Json(
+    hostId: string,
+    workspaceId: string,
+    keepAgentsUnclassified: boolean
+  ): Promise<string> {
+    return await this.traceJsonAsync('archiveWorkspaceV2Json', async (): Promise<string> => {
+      return await this.core.archiveWorkspaceV2Json(hostId, workspaceId, keepAgentsUnclassified);
+    });
+  }
+
+  public async unarchiveWorkspaceJson(hostId: string, workspaceId: string): Promise<string> {
+    return await this.traceJsonAsync('unarchiveWorkspaceJson', async (): Promise<string> => {
+      return await this.core.unarchiveWorkspaceJson(hostId, workspaceId);
+    });
+  }
+
+  public async renameWorkspaceConfirmedJson(
+    hostId: string,
+    workspaceId: string,
+    title: string
+  ): Promise<string> {
+    return await this.traceJsonAsync('renameWorkspaceConfirmedJson', async (): Promise<string> => {
+      return await this.core.renameWorkspaceConfirmedJson(hostId, workspaceId, title);
+    });
+  }
+
+  public requestWorkspaceScripts(hostId: string, workspaceId: string): void {
+    this.traceVoidSync('requestWorkspaceScripts', workspaceId.length, (): void => {
+      this.core.requestWorkspaceScripts(hostId, workspaceId);
+    });
+  }
+
+  public startWorkspaceScriptJson(hostId: string, workspaceId: string, scriptName: string): void {
+    this.traceVoidSync('startWorkspaceScriptJson', scriptName.length, (): void => {
+      this.core.startWorkspaceScriptJson(hostId, workspaceId, scriptName);
+    });
+  }
+
+  public stopWorkspaceScriptJson(hostId: string, workspaceId: string, scriptName: string): void {
+    this.traceVoidSync('stopWorkspaceScriptJson', scriptName.length, (): void => {
+      this.core.stopWorkspaceScriptJson(hostId, workspaceId, scriptName);
+    });
+  }
+
+  public async previewWorktreeHandoffJson(reqJson: string): Promise<string> {
+    return await this.traceJsonAsync('previewWorktreeHandoffJson', async (): Promise<string> => {
+      return await this.core.previewWorktreeHandoffJson(reqJson);
+    });
+  }
+
+  public async executeWorktreeHandoffJson(reqJson: string): Promise<string> {
+    return await this.traceJsonAsync('executeWorktreeHandoffJson', async (): Promise<string> => {
+      return await this.core.executeWorktreeHandoffJson(reqJson);
+    });
+  }
+
+  public async readWorkspaceFileRequestJson(reqJson: string): Promise<string> {
+    return await this.traceJsonAsync('readWorkspaceFileRequestJson', async (): Promise<string> => {
+      return await this.core.readWorkspaceFileRequestJson(reqJson);
+    });
+  }
+
+  public async updateWorkspaceBoardCasJson(reqJson: string): Promise<string> {
+    return await this.traceJsonAsync('updateWorkspaceBoardCasJson', async (): Promise<string> => {
+      return await this.core.updateWorkspaceBoardCasJson(reqJson);
+    });
+  }
+
+  public startTerminalSlot(hostId: string, cwd: string, cols: number, rows: number, slot: number): void {
+    this.traceVoidSync('startTerminalSlot', cwd.length, (): void => {
+      this.core.startTerminalSlot(hostId, cwd, cols, rows, slot);
+    });
+  }
+
+  // PR-6 Settings, Fleet Relay, Guardian, Permission Rules, ACP Registry & Tier-2 Extensions
+
+  public applyRelayToFleet(rawRelayUrl: string): number {
+    return this.traceNumberSync('applyRelayToFleet', (): number => {
+      return this.core.applyRelayToFleet(rawRelayUrl);
+    });
+  }
+
+  public exportHostPairingUri(hostId: string): string {
+    return this.traceJsonSync('exportHostPairingUri', (): string => {
+      return this.core.exportHostPairingUri(hostId);
+    });
+  }
+
+  public async getUsageInsightsJson(hostId: string, days: number): Promise<string> {
+    return await this.traceJsonAsync('getUsageInsightsJson', async (): Promise<string> => {
+      return await this.core.getUsageInsightsJson(hostId, days);
+    });
+  }
+
+  public async listExternalMcpServersJson(hostId: string, cwd?: string | null): Promise<string> {
+    return await this.traceJsonAsync('listExternalMcpServersJson', async (): Promise<string> => {
+      return await this.core.listExternalMcpServersJson(hostId, cwd);
+    });
+  }
+
+  public async toggleExternalMcpServerJson(
+    hostId: string,
+    serverId: string,
+    enabled: boolean,
+    cwd?: string | null
+  ): Promise<void> {
+    await this.traceVoidAsync('toggleExternalMcpServerJson', async (): Promise<void> => {
+      await this.core.toggleExternalMcpServerJson(hostId, serverId, enabled, cwd);
+    });
+  }
+
+  public async listManagedSkillsJson(hostId: string, cwd?: string | null): Promise<string> {
+    return await this.traceJsonAsync('listManagedSkillsJson', async (): Promise<string> => {
+      return await this.core.listManagedSkillsJson(hostId, cwd);
+    });
+  }
+
+  public async listProjectMemoriesJson(hostId: string, cwd: string, limit: number): Promise<string> {
+    return await this.traceJsonAsync('listProjectMemoriesJson', async (): Promise<string> => {
+      return await this.core.listProjectMemoriesJson(hostId, cwd, limit);
+    });
+  }
+
+  public async confirmProjectMemoryJson(
+    hostId: string,
+    memoryId: string,
+    cwd?: string | null
+  ): Promise<void> {
+    await this.traceVoidAsync('confirmProjectMemoryJson', async (): Promise<void> => {
+      await this.core.confirmProjectMemoryJson(hostId, memoryId, cwd);
+    });
+  }
+
+  public async deleteProjectMemoryJson(
+    hostId: string,
+    memoryId: string,
+    cwd?: string | null
+  ): Promise<void> {
+    await this.traceVoidAsync('deleteProjectMemoryJson', async (): Promise<void> => {
+      await this.core.deleteProjectMemoryJson(hostId, memoryId, cwd);
+    });
+  }
+
+  public async listPluginsJson(hostId: string): Promise<string> {
+    return await this.traceJsonAsync('listPluginsJson', async (): Promise<string> => {
+      return await this.core.listPluginsJson(hostId);
+    });
+  }
+
+  public async setPluginEnabledJson(hostId: string, pluginId: string, enabled: boolean): Promise<void> {
+    await this.traceVoidAsync('setPluginEnabledJson', async (): Promise<void> => {
+      await this.core.setPluginEnabledJson(hostId, pluginId, enabled);
+    });
+  }
+
+  public async getSandboxConfigJson(hostId: string): Promise<string> {
+    return await this.traceJsonAsync('getSandboxConfigJson', async (): Promise<string> => {
+      return await this.core.getSandboxConfigJson(hostId);
+    });
+  }
+
+  public async getGuardianConfigJson(hostId: string): Promise<string> {
+    return await this.traceJsonAsync('getGuardianConfigJson', async (): Promise<string> => {
+      return await this.core.getGuardianConfigJson(hostId);
+    });
+  }
+
+  public async updateGuardianConfigJson(hostId: string, configJson: string): Promise<string> {
+    return await this.traceJsonAsync('updateGuardianConfigJson', async (): Promise<string> => {
+      return await this.core.updateGuardianConfigJson(hostId, configJson);
+    });
+  }
+
+  public async listPermissionRulesJson(hostId: string, projectCwd?: string | null): Promise<string> {
+    return await this.traceJsonAsync('listPermissionRulesJson', async (): Promise<string> => {
+      return await this.core.listPermissionRulesJson(hostId, projectCwd);
+    });
+  }
+
+  public async upsertPermissionRuleJson(hostId: string, ruleJson: string): Promise<string> {
+    return await this.traceJsonAsync('upsertPermissionRuleJson', async (): Promise<string> => {
+      return await this.core.upsertPermissionRuleJson(hostId, ruleJson);
+    });
+  }
+
+  public async deletePermissionRuleJson(hostId: string, ruleId: string): Promise<string> {
+    return await this.traceJsonAsync('deletePermissionRuleJson', async (): Promise<string> => {
+      return await this.core.deletePermissionRuleJson(hostId, ruleId);
+    });
+  }
+
+  public listAcpAgentsJson(hostId: string): string {
+    return this.traceJsonSync('listAcpAgentsJson', (): string => {
+      return this.core.listAcpAgentsJson(hostId);
+    });
+  }
+
+  public refreshAcpAgents(hostId: string): void {
+    this.traceVoidSync('refreshAcpAgents', hostId.length, (): void => {
+      this.core.refreshAcpAgents(hostId);
+    });
+  }
+
+  public async refreshAcpRegistryJson(hostId: string, registryUrl?: string | null): Promise<string> {
+    return await this.traceJsonAsync('refreshAcpRegistryJson', async (): Promise<string> => {
+      return await this.core.refreshAcpRegistryJson(hostId, registryUrl);
+    });
+  }
+
+  public async testAcpAgentJson(
+    hostId: string,
+    agentId: string,
+    cwd?: string | null
+  ): Promise<string> {
+    return await this.traceJsonAsync('testAcpAgentJson', async (): Promise<string> => {
+      return await this.core.testAcpAgentJson(hostId, agentId, cwd);
+    });
+  }
+
+  public async upsertCustomAcpAgentJson(hostId: string, specJson: string): Promise<string> {
+    return await this.traceJsonAsync('upsertCustomAcpAgentJson', async (): Promise<string> => {
+      return await this.core.upsertCustomAcpAgentJson(hostId, specJson);
+    });
+  }
+
+  public async deleteCustomAcpAgentJson(hostId: string, agentId: string): Promise<string> {
+    return await this.traceJsonAsync('deleteCustomAcpAgentJson', async (): Promise<string> => {
+      return await this.core.deleteCustomAcpAgentJson(hostId, agentId);
     });
   }
 }

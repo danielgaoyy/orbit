@@ -141,7 +141,7 @@ export struct StageTurnView {
     } else {
       seg.stepsExpanded = !seg.stepsExpanded;
     }
-    this.store.triggerHaptic(6);
+    this.store.triggerHapticPreset('selection');
   }
 
   private revealSegmentEarlierSteps(seg: OrbitLiveSegmentModel): void {
@@ -158,7 +158,7 @@ export struct StageTurnView {
     } else {
       this.turn.stepsExpanded = !this.turn.stepsExpanded;
     }
-    this.store.triggerHaptic(6);
+    this.store.triggerHapticPreset('selection');
   }
 
   private revealTurnEarlierSteps(): void {
@@ -261,7 +261,7 @@ export struct StageTurnView {
           OrbitCopyIconButton({
             content: item.rawText,
             toastLabel: 'Copied reply',
-            accessibilityLabel: 'Copy assistant reply',
+            accessibilityLabel: $r('app.string.action_copy'),
             buttonSize: OrbitTokens.HIT_COMPACT
           })
           if (this.turn.turnDurationMs >= 1000) {

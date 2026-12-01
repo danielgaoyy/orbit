@@ -802,6 +802,7 @@ impl WorkflowStepExecutor for OrchestratorStepExecutor {
                 parent_agent_id: req.owner_agent_id.clone(),
                 parent_host_id: None,
                 initial_prompt_source: None,
+                initial_prompt_from_human: false,
                 profile_id: None,
                 background: req.kind == WorkflowKind::BatchCsv,
                 auto_archive: false,
@@ -812,6 +813,7 @@ impl WorkflowStepExecutor for OrchestratorStepExecutor {
                 handle: None,
                 auto_cluster: Some(false),
                 acp_agent_id: None,
+                mesh_scope: None,
             };
 
             let agent = match orch.create_and_start_agent(spec).await {
@@ -2348,11 +2350,10 @@ impl WorkflowEngine {
     }
 
     async fn authorize_cwd(&self, raw_cwd: &str) -> Result<PathBuf, String> {
-        let trimmed = raw_cwd.trim();
-        if trimmed.is_empty() {
+        if raw_cwd.trim().is_empty() {
             return Err("invalid_cwd: workspace cwd must not be empty".into());
         }
-        let expanded = crate::expand_host_path(trimmed);
+        let expanded = crate::expand_host_path(raw_cwd);
         if self.config.enforce_registered_cwd {
             crate::authorize_workspace_mutation_cwd(&self.store, &expanded).await
         } else {
@@ -2964,6 +2965,7 @@ mod tests {
             labels: HashMap::new(),
             attention: orbit_protocol::AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,

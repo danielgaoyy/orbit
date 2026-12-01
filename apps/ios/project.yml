@@ -10,8 +10,8 @@ settings:
   base:
     SWIFT_VERSION: "5.10"
     IPHONEOS_DEPLOYMENT_TARGET: "16.4"
-    MARKETING_VERSION: "0.11.10"
-    CURRENT_PROJECT_VERSION: "11010"
+    MARKETING_VERSION: "0.11.16"
+    CURRENT_PROJECT_VERSION: "11016"
 
 targets:
   OrbitMobile:
@@ -107,6 +107,21 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "5.10"
 
+  OrbitMobileUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "16.4"
+    sources:
+      - path: UITests
+    dependencies:
+      - target: OrbitMobile
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.orbit.app.ui-tests
+        TEST_TARGET_NAME: OrbitMobile
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.10"
+
 schemes:
   OrbitMobile:
     build:
@@ -118,3 +133,14 @@ schemes:
       config: Debug
       targets:
         - OrbitMobileLogicTests
+
+  OrbitMobileChaosUITests:
+    build:
+      targets:
+        OrbitMobile: all
+        OrbitLiveActivityExtension: all
+        OrbitMobileUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - OrbitMobileUITests

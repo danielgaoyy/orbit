@@ -1019,11 +1019,15 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_send_terminal_keys_slot(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_account_default_mode(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_config(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_fast_mode(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_pinned(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_host_mesh_participate(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_session_mode(
     ): Int
@@ -1505,12 +1509,16 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_send_terminal_keys_slot(`ptr`: Long,`hostId`: RustBuffer.ByValue,`slot`: Byte,`keys`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_account_default_mode(`ptr`: Long,`mode`: RustBuffer.ByValue,`updatedAtMs`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_agent_config(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`model`: RustBuffer.ByValue,`effort`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_agent_fast_mode(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`fastMode`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_agent_pinned(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`pinned`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_host_mesh_participate(`ptr`: Long,`hostId`: RustBuffer.ByValue,`participate`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_session_mode(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`mode`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_slash_commands(`ptr`: Long,`platform`: RustBuffer.ByValue,`query`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -2250,6 +2258,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_send_terminal_keys_slot() and 0xFFFF) != 21579) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_account_default_mode() and 0xFFFF) != 41375) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_config() and 0xFFFF) != 45534) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2257,6 +2268,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_pinned() and 0xFFFF) != 42859) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_host_mesh_participate() and 0xFFFF) != 4424) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_session_mode() and 0xFFFF) != 39379) {
@@ -3663,11 +3677,15 @@ public interface OrbitMobileCoreInterface {
     
     fun `sendTerminalKeysSlot`(`hostId`: kotlin.String, `slot`: kotlin.UByte, `keys`: kotlin.String)
     
+    fun `setAccountDefaultMode`(`mode`: FfiSessionMode, `updatedAtMs`: kotlin.Long)
+    
     fun `setAgentConfig`(`hostId`: kotlin.String, `agentId`: kotlin.String, `model`: kotlin.String?, `effort`: FfiReasoningEffort?)
     
     fun `setAgentFastMode`(`hostId`: kotlin.String, `agentId`: kotlin.String, `fastMode`: kotlin.Boolean)
     
     fun `setAgentPinned`(`hostId`: kotlin.String, `agentId`: kotlin.String, `pinned`: kotlin.Boolean)
+    
+    fun `setHostMeshParticipate`(`hostId`: kotlin.String, `participate`: kotlin.Boolean): FfiHostCard
     
     fun `setSessionMode`(`hostId`: kotlin.String, `agentId`: kotlin.String, `mode`: FfiSessionMode)
     
@@ -6034,6 +6052,20 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     
     
 
+    override fun `setAccountDefaultMode`(`mode`: FfiSessionMode, `updatedAtMs`: kotlin.Long)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_account_default_mode(
+        it,
+        
+        FfiConverterTypeFfiSessionMode.lower(`mode`),
+        FfiConverterLong.lower(`updatedAtMs`),_status)
+}
+    }
+    
+    
+
     override fun `setAgentConfig`(`hostId`: kotlin.String, `agentId`: kotlin.String, `model`: kotlin.String?, `effort`: FfiReasoningEffort?)
         = 
     callWithHandle {
@@ -6078,6 +6110,22 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
 }
     }
     
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `setHostMeshParticipate`(`hostId`: kotlin.String, `participate`: kotlin.Boolean): FfiHostCard {
+            return FfiConverterTypeFfiHostCard.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_host_mesh_participate(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterBoolean.lower(`participate`),_status)
+}
+    }
+    )
+    }
     
 
     override fun `setSessionMode`(`hostId`: kotlin.String, `agentId`: kotlin.String, `mode`: FfiSessionMode)
@@ -7718,6 +7766,8 @@ data class AgentSummary (
     , 
     var `lastActivityAt`: Rfc3339Timestamp?
     , 
+    var `lastHumanPromptAt`: Rfc3339Timestamp?
+    , 
     var `queuedPrompts`: List<QueuedPromptView>
     , 
     var `readSeq`: kotlin.ULong
@@ -7776,6 +7826,7 @@ public object FfiConverterTypeAgentSummary: FfiConverterRustBuffer<AgentSummary>
             FfiConverterMapStringString.read(buf),
             FfiConverterTypeAttentionState.read(buf),
             FfiConverterOptionalTypeRfc3339Timestamp.read(buf),
+            FfiConverterOptionalTypeRfc3339Timestamp.read(buf),
             FfiConverterSequenceTypeQueuedPromptView.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterBoolean.read(buf),
@@ -7813,6 +7864,7 @@ public object FfiConverterTypeAgentSummary: FfiConverterRustBuffer<AgentSummary>
             FfiConverterMapStringString.allocationSize(value.`labels`) +
             FfiConverterTypeAttentionState.allocationSize(value.`attention`) +
             FfiConverterOptionalTypeRfc3339Timestamp.allocationSize(value.`lastActivityAt`) +
+            FfiConverterOptionalTypeRfc3339Timestamp.allocationSize(value.`lastHumanPromptAt`) +
             FfiConverterSequenceTypeQueuedPromptView.allocationSize(value.`queuedPrompts`) +
             FfiConverterULong.allocationSize(value.`readSeq`) +
             FfiConverterBoolean.allocationSize(value.`isPinned`) +
@@ -7849,6 +7901,7 @@ public object FfiConverterTypeAgentSummary: FfiConverterRustBuffer<AgentSummary>
             FfiConverterMapStringString.write(value.`labels`, buf)
             FfiConverterTypeAttentionState.write(value.`attention`, buf)
             FfiConverterOptionalTypeRfc3339Timestamp.write(value.`lastActivityAt`, buf)
+            FfiConverterOptionalTypeRfc3339Timestamp.write(value.`lastHumanPromptAt`, buf)
             FfiConverterSequenceTypeQueuedPromptView.write(value.`queuedPrompts`, buf)
             FfiConverterULong.write(value.`readSeq`, buf)
             FfiConverterBoolean.write(value.`isPinned`, buf)
@@ -8455,6 +8508,8 @@ data class FfiAgentCard (
     , 
     var `createdAtRfc3339`: kotlin.String?
     , 
+    var `lastHumanPromptAtRfc3339`: kotlin.String?
+    , 
     var `updatedAtRfc3339`: kotlin.String
     , 
     var `isPinned`: kotlin.Boolean
@@ -8464,6 +8519,10 @@ data class FfiAgentCard (
     var `isUnread`: kotlin.Boolean
     , 
     var `queuedPrompts`: List<FfiQueuedPrompt>
+    , 
+    var `labels`: Map<kotlin.String, kotlin.String>
+    , 
+    var `isPersonalRouter`: kotlin.Boolean
     
 ){
     
@@ -8508,11 +8567,14 @@ public object FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard>
             FfiConverterOptionalString.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterSequenceTypeFfiQueuedPrompt.read(buf),
+            FfiConverterMapStringString.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -8545,11 +8607,14 @@ public object FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard>
             FfiConverterOptionalString.allocationSize(value.`attentionLabel`) +
             FfiConverterULong.allocationSize(value.`latestSeq`) +
             FfiConverterOptionalString.allocationSize(value.`createdAtRfc3339`) +
+            FfiConverterOptionalString.allocationSize(value.`lastHumanPromptAtRfc3339`) +
             FfiConverterString.allocationSize(value.`updatedAtRfc3339`) +
             FfiConverterBoolean.allocationSize(value.`isPinned`) +
             FfiConverterULong.allocationSize(value.`seenSeq`) +
             FfiConverterBoolean.allocationSize(value.`isUnread`) +
-            FfiConverterSequenceTypeFfiQueuedPrompt.allocationSize(value.`queuedPrompts`)
+            FfiConverterSequenceTypeFfiQueuedPrompt.allocationSize(value.`queuedPrompts`) +
+            FfiConverterMapStringString.allocationSize(value.`labels`) +
+            FfiConverterBoolean.allocationSize(value.`isPersonalRouter`)
     )
 
     override fun write(value: FfiAgentCard, buf: ByteBuffer) {
@@ -8581,11 +8646,14 @@ public object FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard>
             FfiConverterOptionalString.write(value.`attentionLabel`, buf)
             FfiConverterULong.write(value.`latestSeq`, buf)
             FfiConverterOptionalString.write(value.`createdAtRfc3339`, buf)
+            FfiConverterOptionalString.write(value.`lastHumanPromptAtRfc3339`, buf)
             FfiConverterString.write(value.`updatedAtRfc3339`, buf)
             FfiConverterBoolean.write(value.`isPinned`, buf)
             FfiConverterULong.write(value.`seenSeq`, buf)
             FfiConverterBoolean.write(value.`isUnread`, buf)
             FfiConverterSequenceTypeFfiQueuedPrompt.write(value.`queuedPrompts`, buf)
+            FfiConverterMapStringString.write(value.`labels`, buf)
+            FfiConverterBoolean.write(value.`isPersonalRouter`, buf)
     }
 }
 
@@ -11138,6 +11206,8 @@ data class FfiGitReview (
     , 
     var `selectedPath`: kotlin.String?
     , 
+    var `statusReverifyPending`: kotlin.Boolean
+    , 
     var `rawDiff`: kotlin.String
     , 
     var `changedFiles`: List<FfiGitFileEntry>
@@ -11168,6 +11238,7 @@ public object FfiConverterTypeFfiGitReview: FfiConverterRustBuffer<FfiGitReview>
             FfiConverterUInt.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterString.read(buf),
             FfiConverterSequenceTypeFfiGitFileEntry.read(buf),
             FfiConverterSequenceTypeFfiDiffFile.read(buf),
@@ -11184,6 +11255,7 @@ public object FfiConverterTypeFfiGitReview: FfiConverterRustBuffer<FfiGitReview>
             FfiConverterUInt.allocationSize(value.`ahead`) +
             FfiConverterUInt.allocationSize(value.`behind`) +
             FfiConverterOptionalString.allocationSize(value.`selectedPath`) +
+            FfiConverterBoolean.allocationSize(value.`statusReverifyPending`) +
             FfiConverterString.allocationSize(value.`rawDiff`) +
             FfiConverterSequenceTypeFfiGitFileEntry.allocationSize(value.`changedFiles`) +
             FfiConverterSequenceTypeFfiDiffFile.allocationSize(value.`diffFiles`)
@@ -11199,6 +11271,7 @@ public object FfiConverterTypeFfiGitReview: FfiConverterRustBuffer<FfiGitReview>
             FfiConverterUInt.write(value.`ahead`, buf)
             FfiConverterUInt.write(value.`behind`, buf)
             FfiConverterOptionalString.write(value.`selectedPath`, buf)
+            FfiConverterBoolean.write(value.`statusReverifyPending`, buf)
             FfiConverterString.write(value.`rawDiff`, buf)
             FfiConverterSequenceTypeFfiGitFileEntry.write(value.`changedFiles`, buf)
             FfiConverterSequenceTypeFfiDiffFile.write(value.`diffFiles`, buf)
@@ -11567,6 +11640,8 @@ data class FfiHostCard (
     var `supportsServerQueue`: kotlin.Boolean
     , 
     var `isLocal`: kotlin.Boolean
+    , 
+    var `meshParticipate`: kotlin.Boolean
     
 ){
     
@@ -11608,6 +11683,7 @@ public object FfiConverterTypeFfiHostCard: FfiConverterRustBuffer<FfiHostCard> {
             FfiConverterUInt.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -11636,7 +11712,8 @@ public object FfiConverterTypeFfiHostCard: FfiConverterRustBuffer<FfiHostCard> {
             FfiConverterUInt.allocationSize(value.`agentCount`) +
             FfiConverterUInt.allocationSize(value.`pendingApprovalCount`) +
             FfiConverterBoolean.allocationSize(value.`supportsServerQueue`) +
-            FfiConverterBoolean.allocationSize(value.`isLocal`)
+            FfiConverterBoolean.allocationSize(value.`isLocal`) +
+            FfiConverterBoolean.allocationSize(value.`meshParticipate`)
     )
 
     override fun write(value: FfiHostCard, buf: ByteBuffer) {
@@ -11665,6 +11742,7 @@ public object FfiConverterTypeFfiHostCard: FfiConverterRustBuffer<FfiHostCard> {
             FfiConverterUInt.write(value.`pendingApprovalCount`, buf)
             FfiConverterBoolean.write(value.`supportsServerQueue`, buf)
             FfiConverterBoolean.write(value.`isLocal`, buf)
+            FfiConverterBoolean.write(value.`meshParticipate`, buf)
     }
 }
 

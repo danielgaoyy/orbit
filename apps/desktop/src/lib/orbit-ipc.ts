@@ -897,6 +897,8 @@ export interface HostCardView {
   agent_count: number;
   pending_approval_count: number;
   supports_server_queue?: boolean;
+  board_cas_supported?: boolean;
+  mesh_participate?: boolean;
 }
 
 export interface FleetOverviewView {
@@ -1227,6 +1229,8 @@ export interface OrchestrationConfig {
   installed_skills: string[];
   auto_cluster_enabled?: boolean;
   keep_awake_while_running?: boolean;
+  default_session_mode?: SessionMode | null;
+  default_session_mode_updated_at_ms?: number;
 }
 
 export interface KeepAwakeStatus {
@@ -1503,6 +1507,7 @@ export interface AgentCardView {
   forked_from_agent_id?: string | null;
   forked_at_seq?: number | null;
   created_at_rfc3339?: string | null;
+  last_human_prompt_at_rfc3339?: string | null;
   updated_at_rfc3339: string;
   is_pinned: boolean;
   seen_seq: number;
@@ -5408,12 +5413,25 @@ export const orbitIpc = {
     return invoke<number>("sync_fleet_connected_hosts", { targetHostId });
   },
 
+  setHostMeshParticipate: async (
+    hostId: string,
+    participate: boolean,
+  ): Promise<HostCardView | null> => {
+    if (!transport()) return null;
+    return invoke<HostCardView>("set_host_mesh_participate", { hostId, participate });
+  },
+
   updateOrchestrationConfig: async (
     hostId: string,
     config: OrchestrationConfig,
   ): Promise<void> => {
     if (!transport()) return;
     await invoke<void>("update_orchestration_config", { hostId, config });
+  },
+
+  setAccountDefaultMode: async (mode: SessionMode, updatedAtMs = 0): Promise<void> => {
+    if (!transport() || mode === "plan") return;
+    await invoke<void>("set_account_default_mode", { mode, updatedAtMs }).catch(() => {});
   },
 
   syncOrchestrationSkills: async (hostId: string, skillIds: string[]): Promise<void> => {
@@ -7136,7 +7154,7 @@ export const orbitIpc = {
   },
 
   getAppVersion: async (): Promise<string> => {
-    if (!transport()) return "0.11.10";
+    if (!transport()) return "0.11.16";
     return invoke<string>("get_app_version");
   },
 

@@ -37,15 +37,16 @@ final class OrbitComposerUITextView: UITextView {
 /// IME composition safety, and 1..6 line auto-sizing.
 struct ComposerTextView: UIViewRepresentable {
     @Binding var text: String
-    @Binding var isFocused: Bool
     @Binding var cursorOffset: Int
     let focusNonce: Int
+    let blurNonce: Int
     let firstLineHeadIndent: CGFloat
     let textColor: UIColor
     let tintColor: UIColor
     var maxLines: Int = 6
     var customMaxHeight: CGFloat? = nil
     let onBackspaceAtStart: () -> Bool
+    var onFocusChanged: ((Bool) -> Void)? = nil
     var onPasteImage: ((UIImage) -> Void)? = nil
     var onLargeTextPaste: ((String) -> Void)? = nil
 
@@ -85,7 +86,7 @@ struct ComposerTextView: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> OrbitComposerUITextView {
-        let view = OrbitComposerUITextView()
+        let view = OrbitComposerUITextView(usingTextLayoutManager: false)
         view.delegate = context.coordinator
         view.backgroundColor = .clear
         view.font = Self.bodyFont
@@ -95,11 +96,12 @@ struct ComposerTextView: UIViewRepresentable {
         view.textContainer.lineFragmentPadding = 0
         view.isScrollEnabled = false
         view.autocorrectionType = .default
-        view.keyboardDismissMode = .interactive
         view.showsVerticalScrollIndicator = false
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.accessibilityLabel = "Prompt input"
+        view.accessibilityIdentifier = "orbit.composer.textView"
 
+        let resolvedCG = textColor.resolvedColor(with: view.traitCollection).cgColor
         let attrs = Self.makeTypingAttributes(indent: firstLineHeadIndent, textColor: textColor)
         view.typingAttributes = attrs
         if !text.isEmpty {
@@ -109,8 +111,9 @@ struct ComposerTextView: UIViewRepresentable {
         view.onPasteImage = onPasteImage
         view.onLargeTextPaste = onLargeTextPaste
         context.coordinator.lastAppliedIndent = firstLineHeadIndent
-        context.coordinator.lastAppliedColor = textColor
+        context.coordinator.lastAppliedCGColor = resolvedCG
         context.coordinator.lastFocusNonce = focusNonce
+        context.coordinator.lastBlurNonce = blurNonce
         return view
     }
 
@@ -130,11 +133,14 @@ struct ComposerTextView: UIViewRepresentable {
                     }
                 }
             }
-        } else if !isFocused && context.coordinator.lastKnownFocused == true && uiView.isFirstResponder && uiView.markedTextRange == nil {
-            context.coordinator.lastKnownFocused = false
-            DispatchQueue.main.async {
-                if !self.isFocused && uiView.isFirstResponder && uiView.markedTextRange == nil {
-                    uiView.resignFirstResponder()
+        }
+        if blurNonce != context.coordinator.lastBlurNonce {
+            context.coordinator.lastBlurNonce = blurNonce
+            if uiView.isFirstResponder {
+                DispatchQueue.main.async {
+                    if uiView.isFirstResponder {
+                        uiView.resignFirstResponder()
+                    }
                 }
             }
         }
@@ -142,16 +148,24 @@ struct ComposerTextView: UIViewRepresentable {
         // Never overwrite attributedText while Chinese/Japanese IME composition is active
         guard uiView.markedTextRange == nil else { return }
 
+        let resolvedCG = textColor.resolvedColor(with: uiView.traitCollection).cgColor
         let textChanged = uiView.text != text
         let indentChanged = abs(context.coordinator.lastAppliedIndent - firstLineHeadIndent) > 0.25
-        let colorChanged = context.coordinator.lastAppliedColor != textColor
+        let colorChanged = context.coordinator.lastAppliedCGColor != resolvedCG
+        let maxHeightChanged = abs(context.coordinator.lastResolvedMaxHeight - resolvedMaxHeight) > 0.5
 
         let attrs = Self.makeTypingAttributes(indent: firstLineHeadIndent, textColor: textColor)
         if text.isEmpty && (textChanged || indentChanged || colorChanged) {
             uiView.typingAttributes = attrs
         }
 
-        guard textChanged || indentChanged || colorChanged else { return }
+        if !textChanged && !indentChanged && !colorChanged {
+            if maxHeightChanged {
+                context.coordinator.lastResolvedMaxHeight = resolvedMaxHeight
+                updateScrollEnabledAndIntrinsicHeightIfNeeded(uiView, coordinator: context.coordinator)
+            }
+            return
+        }
 
         context.coordinator.isUpdatingProgrammatically = true
         defer { context.coordinator.isUpdatingProgrammatically = false }
@@ -172,19 +186,30 @@ struct ComposerTextView: UIViewRepresentable {
         uiView.selectedRange = NSRange(location: targetLoc, length: targetLen)
 
         context.coordinator.lastAppliedIndent = firstLineHeadIndent
-        context.coordinator.lastAppliedColor = textColor
-        updateScrollEnabledIfNeeded(uiView)
-        uiView.invalidateIntrinsicContentSize()
+        context.coordinator.lastAppliedCGColor = resolvedCG
+        context.coordinator.lastResolvedMaxHeight = resolvedMaxHeight
+        updateScrollEnabledAndIntrinsicHeightIfNeeded(uiView, coordinator: context.coordinator)
     }
 
-    private func updateScrollEnabledIfNeeded(_ uiView: OrbitComposerUITextView) {
+    private func updateScrollEnabledAndIntrinsicHeightIfNeeded(
+        _ uiView: OrbitComposerUITextView,
+        coordinator: Coordinator
+    ) {
         let width = uiView.bounds.width
         guard width > 0 else { return }
+        let minHeight = ceil(Self.bodyFont.lineHeight) + 4
         let maxHeight = resolvedMaxHeight
         let contentHeight = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
-        let needsScroll = contentHeight > maxHeight + 1
+        let needsScroll = uiView.isScrollEnabled
+            ? (contentHeight > maxHeight - 1)
+            : (contentHeight > maxHeight + 2)
         if uiView.isScrollEnabled != needsScroll {
             uiView.isScrollEnabled = needsScroll
+        }
+        let clamped = min(max(contentHeight, minHeight), maxHeight)
+        if abs(clamped - coordinator.lastIntrinsicHeight) > 0.5 {
+            coordinator.lastIntrinsicHeight = clamped
+            uiView.invalidateIntrinsicContentSize()
         }
     }
 
@@ -234,9 +259,11 @@ struct ComposerTextView: UIViewRepresentable {
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: ComposerTextView
         var lastAppliedIndent: CGFloat = 0
-        var lastAppliedColor: UIColor = .label
+        var lastAppliedCGColor: CGColor? = nil
+        var lastIntrinsicHeight: CGFloat = 0
+        var lastResolvedMaxHeight: CGFloat = 0
         var lastFocusNonce: Int = 0
-        var lastKnownFocused: Bool = false
+        var lastBlurNonce: Int = 0
         var isUpdatingProgrammatically: Bool = false
 
         init(_ parent: ComposerTextView) {
@@ -244,21 +271,17 @@ struct ComposerTextView: UIViewRepresentable {
         }
 
         func textViewDidBeginEditing(_ textView: UITextView) {
-            lastKnownFocused = true
-            DispatchQueue.main.async {
-                if !self.parent.isFocused {
-                    self.parent.isFocused = true
-                }
-            }
+            #if DEBUG
+            OrbitPerfProbe.shared.record(event: "composer_focus_begin")
+            #endif
+            parent.onFocusChanged?(true)
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
-            lastKnownFocused = false
-            DispatchQueue.main.async {
-                if self.parent.isFocused {
-                    self.parent.isFocused = false
-                }
-            }
+            #if DEBUG
+            OrbitPerfProbe.shared.record(event: "composer_focus_end")
+            #endif
+            parent.onFocusChanged?(false)
         }
 
         func textViewDidChange(_ textView: UITextView) {
@@ -278,28 +301,29 @@ struct ComposerTextView: UIViewRepresentable {
                 fromUtf16Location: textView.selectedRange.location,
                 in: nextText
             )
-            if parent.text != nextText {
-                parent.text = nextText
-            }
-            if parent.cursorOffset != nextOffset {
-                parent.cursorOffset = nextOffset
-            }
             DispatchQueue.main.async {
-                if let tv = textView as? OrbitComposerUITextView {
-                    self.parent.updateScrollEnabledIfNeeded(tv)
+                guard (textView.text ?? "") == nextText else { return }
+                if self.parent.cursorOffset != nextOffset {
+                    self.parent.cursorOffset = nextOffset
                 }
-                textView.invalidateIntrinsicContentSize()
+                if self.parent.text != nextText {
+                    self.parent.text = nextText
+                }
+                if let tv = textView as? OrbitComposerUITextView {
+                    self.parent.updateScrollEnabledAndIntrinsicHeightIfNeeded(tv, coordinator: self)
+                }
             }
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
-            guard !isUpdatingProgrammatically else { return }
+            guard !isUpdatingProgrammatically, textView.markedTextRange == nil else { return }
             let currentText = textView.text ?? ""
             let nextOffset = ComposerTextView.stringOffset(
                 fromUtf16Location: textView.selectedRange.location,
                 in: currentText
             )
             DispatchQueue.main.async {
+                guard textView.isFirstResponder, (textView.text ?? "") == currentText else { return }
                 if self.parent.cursorOffset != nextOffset {
                     self.parent.cursorOffset = nextOffset
                 }

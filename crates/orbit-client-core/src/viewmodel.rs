@@ -63,7 +63,13 @@ pub struct SavedHostProfile {
     pub pairing_secret: String,
     #[serde(default)]
     pub pairing_secret_updated_at_ms: i64,
+    #[serde(default = "default_true")]
+    pub mesh_participate: bool,
     pub state: HostConnectionState,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl SavedHostProfile {
@@ -98,7 +104,7 @@ pub struct DirectoryListingView {
     pub entries: Vec<DirectoryEntry>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostCardView {
     pub host_id: String,
     pub display_name: String,
@@ -130,7 +136,46 @@ pub struct HostCardView {
     #[serde(default)]
     pub supports_safe_queue_flush: bool,
     #[serde(default)]
+    pub board_cas_supported: bool,
+    #[serde(default)]
     pub is_local: bool,
+    #[serde(default = "default_true")]
+    pub mesh_participate: bool,
+}
+
+impl Default for HostCardView {
+    fn default() -> Self {
+        Self {
+            host_id: String::new(),
+            display_name: String::new(),
+            hostname: String::new(),
+            custom_name: None,
+            ssh_alias: None,
+            route_mode: HostRouteMode::default(),
+            remote_daemon_port: 0,
+            custom_direct_endpoint: None,
+            via_ssh_tunnel: false,
+            last_ping_ms: None,
+            daemon_version: None,
+            daemon_protocol_version: None,
+            client_protocol_version: 0,
+            os_arch: None,
+            daemon_pubkey_b64: String::new(),
+            direct_endpoints: Vec::new(),
+            relay_url: None,
+            connection_state: HostConnectionState::default(),
+            last_error: None,
+            available_providers: Vec::new(),
+            workspace_count: 0,
+            agent_count: 0,
+            pending_approval_count: 0,
+            supports_server_queue: false,
+            supports_safe_queue_flush: false,
+            board_cas_supported: false,
+            is_local: false,
+            mesh_participate: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,6 +254,8 @@ pub struct AgentCardView {
     pub latest_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at_rfc3339: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_human_prompt_at_rfc3339: Option<String>,
     pub updated_at_rfc3339: String,
     #[serde(default)]
     pub is_pinned: bool,
@@ -500,11 +547,13 @@ pub struct AskSideQuestionRequest {
 }
 
 pub(crate) fn normalize_cwd_trim(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if trimmed == "/" {
+    if raw.trim().is_empty() {
+        return "";
+    }
+    if raw == "/" {
         "/"
     } else {
-        trimmed.trim_end_matches('/')
+        raw.trim_end_matches('/')
     }
 }
 
@@ -527,6 +576,122 @@ pub(crate) fn cwd_paths_equivalent(stored_cwd: &str, query_cwd: &str) -> bool {
         }
     }
     false
+}
+
+/// Collapses consecutive `/` characters into a single `/` without trimming spaces or touching `\`.
+#[cfg(all(feature = "native", test))]
+fn collapse_slashes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    out
+}
+
+/// Normalizes a filesystem path for strict Git cache lookups WITHOUT calling `.trim()`:
+/// - Preserves significant leading/trailing spaces in legal POSIX directory names
+///   (e.g. `/tmp/project` vs `/tmp/project ` remain distinct).
+/// - Preserves POSIX literal backslashes (`team\project` vs `team/project`).
+/// - Normalizes Windows UNC paths (`\\server\share\p` and `//server/share/p` -> `//server/share/p`)
+///   idempotently.
+/// - Preserves Windows drive roots (`C:\` and `C:/` -> `C:/`) distinct from drive-relative `C:`.
+#[cfg(all(feature = "native", test))]
+fn normalize_git_cache_path(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let bytes = raw.as_bytes();
+    let is_unc = (raw.starts_with("\\\\") || raw.starts_with("//"))
+        && bytes.len() >= 3
+        && bytes[2] != b'/'
+        && bytes[2] != b'\\';
+    let is_win_drive = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/');
+
+    if is_unc {
+        let slashed = raw.replace('\\', "/");
+        let rest = collapse_slashes(&slashed[2..]);
+        let trimmed = rest.trim_end_matches('/');
+        if trimmed.is_empty() {
+            "//".to_string()
+        } else {
+            format!("//{trimmed}")
+        }
+    } else if is_win_drive {
+        let slashed = raw.replace('\\', "/");
+        let drive_prefix = &slashed[..2];
+        if slashed.len() == 2 {
+            return drive_prefix.to_string();
+        }
+        let rest = collapse_slashes(&slashed[2..]);
+        if rest == "/" {
+            format!("{drive_prefix}/")
+        } else {
+            let trimmed = rest.trim_end_matches('/');
+            format!("{drive_prefix}{trimmed}")
+        }
+    } else {
+        let collapsed = collapse_slashes(raw);
+        if collapsed == "/" {
+            "/".to_string()
+        } else {
+            collapsed.trim_end_matches('/').to_string()
+        }
+    }
+}
+
+/// Strict path equivalence for Git diff/status cache lookups.
+///
+/// Unlike display-oriented `cwd_paths_equivalent`, this NEVER fuzzy-matches `~/rel` against an
+/// arbitrary absolute path ending in `/rel` (which would falsely equate daemon `~/project` with
+/// `/home/worker/project`) and NEVER trims significant filesystem spaces (such as `/tmp/project `).
+/// Leading `~` is expanded ONLY when `authoritative_home_dir` for that host is explicitly known.
+/// POSIX literal backslashes (`team\project`) are preserved verbatim.
+#[cfg(all(feature = "native", test))]
+pub(crate) fn git_cache_paths_equivalent(
+    stored_cwd: &str,
+    query_cwd: &str,
+    authoritative_home_dir: Option<&str>,
+) -> bool {
+    let a = normalize_git_cache_path(stored_cwd);
+    let b = normalize_git_cache_path(query_cwd);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let Some(home) = authoritative_home_dir
+        .map(normalize_git_cache_path)
+        .filter(|h| !h.is_empty() && h != "~")
+    else {
+        return false;
+    };
+    let expand = |p: &str| -> String {
+        if p == "~" {
+            home.clone()
+        } else if let Some(rel) = p.strip_prefix("~/") {
+            if home == "/" {
+                format!("/{rel}")
+            } else {
+                format!("{home}/{rel}")
+            }
+        } else {
+            p.to_string()
+        }
+    };
+    normalize_git_cache_path(&expand(&a)) == normalize_git_cache_path(&expand(&b))
 }
 
 pub(crate) fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> String {
@@ -827,6 +992,7 @@ pub(crate) struct AgentMessageDeliveryFold {
     pub(crate) delivery_status: Option<AgentMessageDeliveryStatus>,
     pub(crate) delivery_turn_id: Option<String>,
     pub(crate) blocking_turn_id: Option<String>,
+    pub(crate) blocking_turn_cleared: bool,
     pub(crate) queued_at_ms: Option<i64>,
     pub(crate) dispatched_at_ms: Option<i64>,
     pub(crate) settled_at_ms: Option<i64>,
@@ -867,7 +1033,20 @@ pub(crate) fn collect_delivery_updates(
                 if entry.delivery_turn_id.is_none() && delivery_turn_id.is_some() {
                     entry.delivery_turn_id = delivery_turn_id.clone();
                 }
-                if entry.blocking_turn_id.is_none() && blocking_turn_id.is_some() {
+                if matches!(
+                    delivery_status,
+                    Some(
+                        AgentMessageDeliveryStatus::Dispatched
+                            | AgentMessageDeliveryStatus::Settled
+                            | AgentMessageDeliveryStatus::Dropped
+                    )
+                ) {
+                    entry.blocking_turn_id = None;
+                    entry.blocking_turn_cleared = true;
+                } else if !entry.blocking_turn_cleared
+                    && entry.blocking_turn_id.is_none()
+                    && blocking_turn_id.is_some()
+                {
                     entry.blocking_turn_id = blocking_turn_id.clone();
                 }
                 if entry.queued_at_ms.is_none() {
@@ -897,7 +1076,18 @@ pub(crate) fn collect_delivery_updates(
                 if delivery_turn_id.is_some() {
                     entry.delivery_turn_id = delivery_turn_id.clone();
                 }
-                if entry.blocking_turn_id.is_none() && blocking_turn_id.is_some() {
+                if matches!(
+                    status,
+                    AgentMessageDeliveryStatus::Dispatched
+                        | AgentMessageDeliveryStatus::Settled
+                        | AgentMessageDeliveryStatus::Dropped
+                ) {
+                    entry.blocking_turn_id = None;
+                    entry.blocking_turn_cleared = true;
+                } else if !entry.blocking_turn_cleared
+                    && entry.blocking_turn_id.is_none()
+                    && blocking_turn_id.is_some()
+                {
                     entry.blocking_turn_id = blocking_turn_id.clone();
                 }
                 match status {
@@ -1228,9 +1418,13 @@ pub(crate) fn render_timeline_event_view(
                 delivery_turn_id: folded
                     .and_then(|f| f.delivery_turn_id.clone())
                     .or_else(|| delivery_turn_id.clone()),
-                blocking_turn_id: folded
-                    .and_then(|f| f.blocking_turn_id.clone())
-                    .or_else(|| blocking_turn_id.clone()),
+                blocking_turn_id: if folded.is_some_and(|f| f.blocking_turn_cleared) {
+                    None
+                } else {
+                    folded
+                        .and_then(|f| f.blocking_turn_id.clone())
+                        .or_else(|| blocking_turn_id.clone())
+                },
                 queued_at_ms: queued_at_ms.or_else(|| folded.and_then(|f| f.queued_at_ms)),
                 dispatched_at_ms: folded
                     .and_then(|f| f.dispatched_at_ms)
@@ -1473,6 +1667,7 @@ pub fn project_agent_card(
         labels: a.labels.clone(),
         latest_seq: a.latest_seq,
         created_at_rfc3339: Some(a.created_at.to_rfc3339()),
+        last_human_prompt_at_rfc3339: a.last_human_prompt_at.map(|ts| ts.to_rfc3339()),
         updated_at_rfc3339: a.updated_at.to_rfc3339(),
         is_pinned,
         seen_seq: effective_seen_seq,
@@ -1540,6 +1735,232 @@ pub fn project_fleet_overview(
     }
 }
 
+/// Target host path semantics for canonical Git `cwd` cache key normalization (R14-P1-4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitPathFlavor {
+    /// Confirmed POSIX host (macOS / Linux): `\` is always a literal filename character and
+    /// leading `//` collapses to `/` (matching the single-slash spelling of the same inode).
+    Posix,
+    /// Confirmed Windows host: `\` is a path separator and `\\server\share` / `//server/share`
+    /// normalize identically to `//server/share`.
+    Windows,
+    /// No authoritative platform evidence: convert `\` to `/` ONLY on explicit Windows drive
+    /// (`C:\...`) or backslash UNC (`\\server\share`) paths; NEVER convert `\` on `/` or `//`
+    /// paths, and conservatively preserve leading `//` distinct from single `/`.
+    Unknown,
+}
+
+fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn is_windows_backslash_unc(path: &str) -> bool {
+    path.starts_with(r"\\")
+}
+
+fn is_double_slash_prefix(path: &str) -> bool {
+    path.starts_with("//") && !path.starts_with("///")
+}
+
+fn normalize_slash_segments(raw: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    parts.join("/")
+}
+
+/// Strictly normalize a host-local Git `cwd` cache key, inferring platform flavor only when
+/// `authoritative_home_dir` provides explicit platform evidence (R13-P1-3 / R14-P1-4).
+pub fn canonical_git_cwd_key(raw_cwd: &str, authoritative_home_dir: Option<&str>) -> String {
+    let flavor = match authoritative_home_dir {
+        Some(h) if is_windows_drive_path(h) || is_windows_backslash_unc(h) => {
+            GitPathFlavor::Windows
+        }
+        Some(h) if h.starts_with('/') && !is_double_slash_prefix(h) => GitPathFlavor::Posix,
+        _ => GitPathFlavor::Unknown,
+    };
+    canonical_git_cwd_key_for_flavor(raw_cwd, authoritative_home_dir, flavor)
+}
+
+/// Strictly normalize a host-local Git `cwd` cache key using explicit host path semantics:
+/// - Collapses redundant `/` and `.` segments (e.g. `/repo/.` -> `/repo`, `/a/./b/` -> `/a/b`).
+/// - Preserves trailing spaces and POSIX literal backslashes (never converting `\` on POSIX or
+///   unknown-platform `/` / `//` paths; `\\server\share` & `C:\...` stay idempotent with
+///   `//server/share` & `C:/...`).
+/// - Expands `~` / `~/rel` **ONLY** when an explicit `authoritative_home_dir` is provided for the
+///   host; otherwise keeps `~` / `~/rel` as its own isolated key and NEVER suffix-matches other
+///   users' absolute directories.
+pub fn canonical_git_cwd_key_for_flavor(
+    raw_cwd: &str,
+    authoritative_home_dir: Option<&str>,
+    flavor: GitPathFlavor,
+) -> String {
+    if raw_cwd.is_empty() {
+        return String::new();
+    }
+
+    let clean_home = authoritative_home_dir.and_then(|h| {
+        if h.is_empty() {
+            return None;
+        }
+        if h.starts_with('/') || is_windows_drive_path(h) || is_windows_backslash_unc(h) {
+            Some(canonical_git_cwd_key_for_flavor(h, None, flavor))
+        } else {
+            None
+        }
+    });
+
+    if raw_cwd == "~" {
+        return clean_home.unwrap_or_else(|| "~".to_string());
+    }
+    if let Some(rest) = raw_cwd.strip_prefix("~/") {
+        let is_win_home = flavor == GitPathFlavor::Windows
+            || clean_home
+                .as_deref()
+                .is_some_and(|h| is_windows_drive_path(h) || is_double_slash_prefix(h));
+        let norm_rest = if is_win_home {
+            normalize_slash_segments(&rest.replace('\\', "/"))
+        } else {
+            normalize_slash_segments(rest)
+        };
+        if let Some(home) = clean_home {
+            if norm_rest.is_empty() {
+                return home;
+            }
+            if home == "/" || home.ends_with('/') {
+                return format!("{home}{norm_rest}");
+            }
+            return format!("{home}/{norm_rest}");
+        }
+        return if norm_rest.is_empty() {
+            "~".to_string()
+        } else {
+            format!("~/{norm_rest}")
+        };
+    }
+    if let Some(rest) = raw_cwd.strip_prefix(r"~\")
+        && let Some(home) = clean_home
+        && (flavor == GitPathFlavor::Windows
+            || is_windows_drive_path(&home)
+            || is_double_slash_prefix(&home))
+    {
+        let norm_rest = normalize_slash_segments(&rest.replace('\\', "/"));
+        if norm_rest.is_empty() {
+            return home;
+        }
+        if home.ends_with('/') {
+            return format!("{home}{norm_rest}");
+        }
+        return format!("{home}/{norm_rest}");
+    }
+
+    if flavor != GitPathFlavor::Posix && is_windows_drive_path(raw_cwd) {
+        let converted = raw_cwd.replace('\\', "/");
+        let drive = &converted[..2];
+        let tail = normalize_slash_segments(&converted[2..]);
+        return if tail.is_empty() {
+            format!("{drive}/")
+        } else {
+            format!("{drive}/{tail}")
+        };
+    }
+
+    if flavor != GitPathFlavor::Posix && is_windows_backslash_unc(raw_cwd) {
+        let converted = raw_cwd.replace('\\', "/");
+        let tail = normalize_slash_segments(converted.trim_start_matches('/'));
+        return if tail.is_empty() {
+            "//".to_string()
+        } else {
+            format!("//{tail}")
+        };
+    }
+
+    if is_double_slash_prefix(raw_cwd) {
+        return match flavor {
+            GitPathFlavor::Posix => {
+                // On confirmed POSIX hosts (Linux/macOS), `//tmp/aa\bb` addresses the same inode
+                // as `/tmp/aa\bb` and `\` is ALWAYS a literal directory character.
+                let tail = normalize_slash_segments(&raw_cwd[2..]);
+                if tail.is_empty() {
+                    "/".to_string()
+                } else {
+                    format!("/{tail}")
+                }
+            }
+            GitPathFlavor::Windows => {
+                let converted = raw_cwd.replace('\\', "/");
+                let tail = normalize_slash_segments(converted.trim_start_matches('/'));
+                if tail.is_empty() {
+                    "//".to_string()
+                } else {
+                    format!("//{tail}")
+                }
+            }
+            GitPathFlavor::Unknown => {
+                // Without platform evidence, NEVER convert `\` to `/` (keeps POSIX `//tmp/aa\bb`
+                // strictly distinct from `//tmp/aa/bb`) while preserving leading `//` so
+                // previously normalized Windows UNC strings (`//server/share/dir`) stay idempotent.
+                let tail = normalize_slash_segments(&raw_cwd[2..]);
+                if tail.is_empty() {
+                    "//".to_string()
+                } else {
+                    format!("//{tail}")
+                }
+            }
+        };
+    }
+
+    if let Some(stripped) = raw_cwd.strip_prefix('/') {
+        let tail = if flavor == GitPathFlavor::Windows {
+            normalize_slash_segments(&stripped.replace('\\', "/"))
+        } else {
+            normalize_slash_segments(stripped)
+        };
+        return if tail.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{tail}")
+        };
+    }
+
+    let rel = if flavor == GitPathFlavor::Windows {
+        normalize_slash_segments(&raw_cwd.replace('\\', "/"))
+    } else {
+        normalize_slash_segments(raw_cwd)
+    };
+    if rel.is_empty() { ".".to_string() } else { rel }
+}
+
+/// Normalize a cwd-relative Git path by stripping redundant `./` and empty path segments while
+/// preserving every literal character (including leading/trailing spaces, `[...]`, and UTF-8).
+pub fn normalize_git_rel_path(raw: &str) -> String {
+    if raw.starts_with('/') {
+        return raw.to_string();
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    parts.join("/")
+}
+
+pub fn canonical_git_rel_path(path: Option<&str>) -> Option<String> {
+    let raw = path?;
+    let norm = normalize_git_rel_path(raw);
+    (!norm.is_empty()).then_some(norm)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitReviewView {
     pub revision: u64,
@@ -1547,6 +1968,24 @@ pub struct GitReviewView {
     pub cwd: String,
     pub status: Option<GitStatusSnapshot>,
     pub selected_path: Option<String>,
+    #[serde(default)]
+    pub staged: bool,
+    #[serde(default)]
+    pub diff_revision: u64,
+    #[serde(default)]
+    pub diff_in_flight: bool,
+    #[serde(default)]
+    pub status_revision: u64,
+    #[serde(default)]
+    pub status_identity_epoch: u64,
+    #[serde(default)]
+    pub status_reverify_pending: bool,
+    #[serde(default)]
+    pub cwd_identity_epoch: u64,
+    #[serde(default)]
+    pub last_diff_error_revision: u64,
+    #[serde(default)]
+    pub last_diff_error_status_revision: u64,
     pub raw_diff: String,
     pub diff_files: Vec<DiffFileView>,
 }
@@ -1559,6 +1998,90 @@ pub fn project_git_review(
     raw_diff: &str,
     status: Option<GitStatusSnapshot>,
 ) -> GitReviewView {
+    project_git_review_for_mode_with_meta(
+        rev, host_id, cwd, path, raw_diff, status, false, 0, false, 0, 0, false, 0, 0, 0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn project_git_review_for_mode(
+    rev: u64,
+    host_id: &str,
+    cwd: &str,
+    path: Option<&str>,
+    raw_diff: &str,
+    status: Option<GitStatusSnapshot>,
+    staged: bool,
+    diff_revision: u64,
+) -> GitReviewView {
+    project_git_review_for_mode_with_meta(
+        rev,
+        host_id,
+        cwd,
+        path,
+        raw_diff,
+        status,
+        staged,
+        diff_revision,
+        false,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn project_git_review_for_mode_with_in_flight(
+    rev: u64,
+    host_id: &str,
+    cwd: &str,
+    path: Option<&str>,
+    raw_diff: &str,
+    status: Option<GitStatusSnapshot>,
+    staged: bool,
+    diff_revision: u64,
+    diff_in_flight: bool,
+) -> GitReviewView {
+    project_git_review_for_mode_with_meta(
+        rev,
+        host_id,
+        cwd,
+        path,
+        raw_diff,
+        status,
+        staged,
+        diff_revision,
+        diff_in_flight,
+        0,
+        0,
+        false,
+        0,
+        0,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn project_git_review_for_mode_with_meta(
+    rev: u64,
+    host_id: &str,
+    cwd: &str,
+    path: Option<&str>,
+    raw_diff: &str,
+    status: Option<GitStatusSnapshot>,
+    staged: bool,
+    diff_revision: u64,
+    diff_in_flight: bool,
+    status_revision: u64,
+    status_identity_epoch: u64,
+    status_reverify_pending: bool,
+    cwd_identity_epoch: u64,
+    last_diff_error_revision: u64,
+    last_diff_error_status_revision: u64,
+) -> GitReviewView {
     let diff_files = crate::render::parse_unified_diff(raw_diff);
     let capped_raw_diff = truncate_utf8_prefix(raw_diff, 32_768);
     GitReviewView {
@@ -1567,6 +2090,15 @@ pub fn project_git_review(
         cwd: cwd.to_string(),
         status,
         selected_path: path.map(ToOwned::to_owned),
+        staged,
+        diff_revision,
+        diff_in_flight,
+        status_revision,
+        status_identity_epoch,
+        status_reverify_pending,
+        cwd_identity_epoch,
+        last_diff_error_revision,
+        last_diff_error_status_revision,
         raw_diff: capped_raw_diff,
         diff_files,
     }

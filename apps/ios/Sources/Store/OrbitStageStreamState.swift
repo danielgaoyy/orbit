@@ -16,7 +16,27 @@ public final class OrbitStageStreamState: ObservableObject {
     public init() {}
 
     func setAgentStage(_ next: FfiAgentStage?) {
-        if agentStage != next {
+        switch (agentStage, next) {
+        case (nil, nil):
+            return
+        case let (lhs?, rhs?):
+            let unchanged = lhs.revision == rhs.revision
+                && lhs.hostId == rhs.hostId
+                && lhs.agent?.agentId == rhs.agent?.agentId
+                && lhs.agent?.statusLabel == rhs.agent?.statusLabel
+                && lhs.agent?.isRunning == rhs.agent?.isRunning
+                && lhs.agent?.isAwaitingPermission == rhs.agent?.isAwaitingPermission
+                && lhs.turns.count == rhs.turns.count
+                && lhs.latestSeq == rhs.latestSeq
+                && lhs.pendingPermissions.count == rhs.pendingPermissions.count
+                && lhs.pendingQuestions.count == rhs.pendingQuestions.count
+                && lhs.sessionTurnDiffs.count == rhs.sessionTurnDiffs.count
+                && lhs.insights.backgroundTasks.count == rhs.insights.backgroundTasks.count
+            if unchanged {
+                return
+            }
+            agentStage = rhs
+        default:
             agentStage = next
         }
     }

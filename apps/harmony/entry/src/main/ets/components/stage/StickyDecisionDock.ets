@@ -9,6 +9,7 @@ import {
   PermissionDiffPreviewData,
   PermissionDiffPreviewLine
 } from '../../model/viewmodels/OrbitStageModels';
+import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import { OrbitStageStore } from '../../model/stores/OrbitStageStore';
@@ -27,6 +28,10 @@ import {
   areAllQuestionsAnswered,
   updateQuestionOptionSelection
 } from './DecisionDockLogic';
+import {
+  QueuedDecisionCard,
+  findFocusedDecisionQueueIndex
+} from '../../model/OrbitDecisionFocusModel';
 
 export {
   OrbitCustomAnswerDraftModel,
@@ -35,14 +40,14 @@ export {
   updateQuestionOptionSelection
 };
 
-const COLLAPSED_DIFF_PREVIEW_LINES: number = 12;
+export {
+  DecisionFocusTarget,
+  QueuedDecisionCard,
+  buildDecisionFocusTarget,
+  findFocusedDecisionQueueIndex
+} from '../../model/OrbitDecisionFocusModel';
 
-interface QueuedDecisionCard {
-  key: string;
-  kind: string; // 'permission' | 'question'
-  seq: number;
-  item: OrbitTimelineItemModel;
-}
+const COLLAPSED_DIFF_PREVIEW_LINES: number = 12;
 
 @ComponentV2
 struct CustomAnswerInputRow {
@@ -55,7 +60,7 @@ struct CustomAnswerInputRow {
   build() {
     Row({ space: OrbitTokens.SPACE_SM }) {
       TextInput({
-        placeholder: 'Custom answer…',
+        placeholder: $r('app.string.decision_custom_answer_placeholder'),
         text: this.draft.text
       })
         .attributeModifier(
@@ -112,12 +117,53 @@ export struct StickyDecisionDock {
   @Local isPreviewExpanded: boolean = false;
   @Local isDiffExpanded: boolean = false;
 
-  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
-  @Local private fleetStore: OrbitFleetStore = OrbitHarmonyStore.getInstance().fleetStore;
-  @Local private stageStore: OrbitStageStore = OrbitHarmonyStore.getInstance().stageStore;
+  @Local private store: OrbitHarmonyStore = orbitRuntime();
+  @Local private fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
+  @Local private stageStore: OrbitStageStore = orbitRuntime().stageStore;
 
   aboutToAppear(): void {
     this.rebuildDecisionQueue();
+    this.syncFocusedDecisionCard();
+  }
+
+  @Monitor(
+    'store.decisionFocusRevision',
+    'store.pendingFocusDecisionHostId',
+    'store.pendingFocusDecisionAgentId',
+    'store.pendingFocusDecisionEventKind',
+    'store.pendingFocusDecisionRequestId',
+    'store.pendingFocusDecisionSeq',
+    'stageStore.activeRevision'
+  )
+  onDecisionFocusChanged(_mon: IMonitor): void {
+    this.syncFocusedDecisionCard();
+  }
+
+  private syncFocusedDecisionCard(): void {
+    if (this.store.pendingFocusDecisionEventKind !== 'permission_required') {
+      return;
+    }
+    const targetHost = this.store.pendingFocusDecisionHostId.trim();
+    const targetAgent = this.store.pendingFocusDecisionAgentId.trim();
+    const reqId = this.store.pendingFocusDecisionRequestId;
+    const seq = this.store.pendingFocusDecisionSeq;
+    // Require complete (host, agent) scope before consuming any decision-card focus.
+    if (targetHost.length === 0 || targetAgent.length === 0 || (reqId.length === 0 && seq <= 0)) {
+      return;
+    }
+    const matched = findFocusedDecisionQueueIndex(
+      this.sortedDecisionQueue,
+      reqId,
+      seq,
+      targetHost,
+      targetAgent,
+      this.store.selectedHostId,
+      this.store.selectedAgentId
+    );
+    if (matched >= 0) {
+      this.activeQueueIndex = matched;
+      this.store.clearPendingDecisionFocus();
+    }
   }
 
   @Monitor('fleetStore.selectedHostId', 'store.selectedAgentId')
@@ -252,7 +298,7 @@ export struct StickyDecisionDock {
 
   private selectOption(reqId: string, q: QuestionItemDto, opt: string): void {
     this.store.questionDrafts.selectOption(this.currentScopePrefix(), reqId, q, opt);
-    this.store.triggerHaptic(8);
+    this.store.triggerHapticPreset('selection');
   }
 
   private canSubmitQuestionForm(req: OrbitTimelineItemModel): boolean {
@@ -323,12 +369,12 @@ export struct StickyDecisionDock {
         .height(OrbitTokens.HIT_COMPACT)
         .padding(0)
         .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText('Previous pending decision')
+        .accessibilityText($r('app.string.a11y_prev_decision'))
         .onClick(() => {
           this.activeQueueIndex = (currentIdx - 1 + total) % total;
           this.isPreviewExpanded = false;
           this.isDiffExpanded = false;
-          this.store.triggerHaptic(6);
+          this.store.triggerHapticPreset('selection');
         })
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
@@ -341,12 +387,12 @@ export struct StickyDecisionDock {
         .height(OrbitTokens.HIT_COMPACT)
         .padding(0)
         .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText('Next pending decision')
+        .accessibilityText($r('app.string.a11y_next_decision'))
         .onClick(() => {
           this.activeQueueIndex = (currentIdx + 1) % total;
           this.isPreviewExpanded = false;
           this.isDiffExpanded = false;
-          this.store.triggerHaptic(6);
+          this.store.triggerHapticPreset('selection');
         })
       }
       .alignItems(VerticalAlign.Center)
@@ -426,7 +472,7 @@ export struct StickyDecisionDock {
           .padding({ top: 2 })
           .onClick(() => {
             this.isDiffExpanded = !this.isDiffExpanded;
-            this.store.triggerHaptic(6);
+            this.store.triggerHapticPreset('selection');
           })
       }
     }

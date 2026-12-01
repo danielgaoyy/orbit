@@ -50,6 +50,8 @@ async fn browser_json_rpc_over_direct_and_relay() -> anyhow::Result<()> {
                 client_name: "web".into(),
                 protocol_version: PROTOCOL_VERSION,
                 supports_zstd: false,
+                mesh_id: None,
+                mesh_hosts: None,
             };
             for msg in [hello, WireMessage::Ping { ts_ms: 123 }] {
                 ws.send(Message::Binary(

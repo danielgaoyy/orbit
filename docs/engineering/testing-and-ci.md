@@ -18,8 +18,8 @@
 2. **`e2e-regression-matrix`**（4 分片并发执行，共享 `Swatinem/rust-cache@v2` `shared-key: "orbit-rust-e2e"`，固定使用 `TMPDIR=/tmp ... -- --test-threads=4`）：
    - `Pitfall Regressions`：`-p orbit-cli --test e2e_pitfall_regressions`
    - `Relay E2EE & Isolation`：`-p orbit-cli --test e2e_relay_and_pty --test e2e_multi_user_isolation --test e2e_browser_noise`
-   - `Orchestration & Fleet Mesh`：`-p orbit-cli --test e2e_orchestration --test e2e_voice`
-     此分片同时验证插件安装/启停/调用/条件 MCP 目录以及本地离线语音控制面端到端流程。
+   - `Orchestration & Fleet Mesh`：`-p orbit-cli --test e2e_orchestration --test e2e_scoped_mesh --test e2e_voice`
+     此分片同时验证多用户共享宿主的 Mesh 隔离/Scoped Token 安全边界、插件安装/启停/调用/条件 MCP 目录以及本地离线语音控制面端到端流程。
    - `Workspace Sync & Worktree`：`-p orbit-cli --test e2e_workspace_sync_and_worktree`
 3. **跨端构建与烟测任务**：
    - `desktop-frontend-build`（`Desktop Frontend Typecheck & Build`）：Node unit tests + `npm run build` + `npm run test:smoke` + `apps/docs` Astro Starlight 双语文档站构建校验
@@ -43,7 +43,7 @@ In Release ([`release.yml`](../../.github/workflows/release.yml)) 与 TestFlight
 
 ## 2. `e2e_pitfall_regressions` 历史踩坑回归清单
 
-[`crates/orbit-cli/tests/e2e_pitfall_regressions.rs`](../../crates/orbit-cli/tests/e2e_pitfall_regressions.rs) 固化了过往生产故障的自动化端到端拦截（其中基于 Unix Python mock / 进程组的 11 条通过 `#[cfg(unix)]` 门控，跨平台 3 条在 Linux/macOS/Windows 均运行）：
+[`crates/orbit-cli/tests/e2e_pitfall_regressions.rs`](../../crates/orbit-cli/tests/e2e_pitfall_regressions.rs) 固化了过往生产故障的自动化端到端拦截（其中基于 Unix Python mock / 进程组的 12 条通过 `#[cfg(unix)]` 门控，跨平台 4 条在 Linux/macOS/Windows 均运行）：
 
 | 用例名 | 平台 | 覆盖的历史生产故障 |
 | --- | --- | --- |
@@ -61,6 +61,8 @@ In Release ([`release.yml`](../../.github/workflows/release.yml)) 与 TestFlight
 | `pitfall_12_antigravity_event_driven_wakeup_late_reply_and_acp_replay_dedup` | Unix | Antigravity OS 事件驱动（`notify`）监听唤醒：`WAKEUP_IDLE_SETTLE_GRACE` 回落后迟到 `PLANNER_RESPONSE` 零等待自动冲刷恢复、以及新一轮提示词触发 `agy` ACP 重放历史唤醒消息/思考/工具/运行中后台任务的幂等去重与真实回复保留 |
 | `pitfall_13_antigravity_watcher_no_deadlock_initializing_reattach_and_archive_ack` | Unix | `AgyBrainWatcher` 并发文件写入与 watch 变更无 AB-BA 死锁、重启重连 `Initializing` 会话恢复 `Idle` 并提示未送达首条消息、以及 `archive_workspace_confirmed` 真实 Ack 与错误透传 |
 | `pitfall_14_cross_provider_bg_wait_synthetic_plan_gate_and_permission_steer` | Unix | 跨 Provider 交互语义对齐：Claude `bgwait_*` 后台任务等待态 Stage 持久展示、Codex 合成计划审批门（`plan_approval`）排队队列冲刷零死锁、以及待审批门期间人类 Steer 走 Option A 无损排队不丢失 |
+| `pitfall_15_stale_cursor_subscribe_timeline_tail_jumps_and_pages_backward` | 全平台 | 客户端持过期游标重连订阅长会话时 `SubscribeTimeline` 按尾预算直跳最新页而非 `O(N)` 全量追帧，并与 `FetchTimelineBefore` 向前分页衔接不丢段 |
+| `pitfall_16_daemon_restart_clears_wedged_awaiting_permission_shim_and_preserves_siblings` | Unix | Daemon 热升级重启时仅终止卡在 `AwaitingPermission` 无法应答的 `shim`、结算时间线未决审批并清零 `Personal Agent` `needs_you` 角标、后续发消息无损续跑，同时保持同机健康 `Idle` 兄弟 `shim` 进程原 PID 无损重连 |
 
 > **编写规则**：凡修复涉及消息流转、分端状态同步、Relay 建连或并行协作的生产 Bug，必须在同一 PR 中新增最小复现回归用例。
 
@@ -68,7 +70,7 @@ In Release ([`release.yml`](../../.github/workflows/release.yml)) 与 TestFlight
 
 `cargo test -p orbit-cli --test e2e_voice` 使用临时目录和已配对的 Daemon 验证语音配置持久化、CLI WAV 转写、客户端回退与缺失授权请求的拒绝。模型完整性与兼容音频端点测试使用本地数据和回环服务。
 
-## 3. Desktop Chrome Runtime Smoke（防前端白屏/React `#185`）
+## 3. Desktop Chrome Runtime Smoke & iOS Chaos Perf UI 套件
 
 [`apps/desktop/scripts/smoke-render.mjs`](../../apps/desktop/scripts/smoke-render.mjs) 启动真实静态资源服务器与无头 Chrome CDP，校验 0 console/pageerror 与非空 UI 渲染，当前固定验证 5 个场景：
 
@@ -77,6 +79,13 @@ In Release ([`release.yml`](../../.github/workflows/release.yml)) 与 TestFlight
 3. `mocked-tauri-paginated-large-session`（模拟 `total_turn_count: 120` 仅下发尾部 3 轮窗口 `turn_index` 117..119 的分页大图渲染）
 4. `mocked-tauri-local-settings`（全窗布局、键盘搜索与重置、抽屉关闭、草稿和焦点恢复）
 5. `mocked-tauri-multi-host-settings`（主机切换保留当前设置页、MCP 配置按主机隔离）
+
+### iOS Chaos Perf & Ghosting UI Suite（`OrbitMobileChaosUITests`）
+
+[`apps/ios/UITests/OrbitMobileChaosUITests.swift`](../../apps/ios/UITests/OrbitMobileChaosUITests.swift) 通过独立 Scheme `OrbitMobileChaosUITests` 针对长会话加载、高速切换、暴力纵横滚动、`Load earlier turns` 锚点固定、25Hz 实时流式锁屏、键盘弹出/收起残影与冻屏、以及抽屉/设置表单切换做高压 UI 回归：
+
+- `#if DEBUG` 下内置 `OrbitPerfProbe`（main-queue watchdog + `CADisplayLink` + FFI 埋点）与调试启动参数 `-orbitResetData`、`-orbitPairUri <uri>`、`-orbitSelectAgent <id>`、`-orbitPerfProbe <jsonl>`。
+- 设置环境变量 `TEST_RUNNER_ORBIT_STRICT_GATES=1` 时启用硬门禁：要求 `main_thread_ffi == 0`、`steady_state_hangs (>= 250ms) == 0`、`in_flight_stalls (>= 500ms) == 0`、`freezes (>= 1000ms) == 0`、Composer 收起零位移零假死，以及滚动位置/抽屉手势严格隔离。
 
 ---
 
@@ -89,9 +98,14 @@ In Release ([`release.yml`](../../.github/workflows/release.yml)) 与 TestFlight
 
 Rust 质量任务通过 `bash scripts/check-ohos-dts-sync.sh --print-count` 核对 N-API 声明。脚本先读 crate 根文件，再按路径字典序读取 `src/napi/**/*.rs`。同一类重名或签名漂移会导致失败。修改导出后使用 `--write` 重新生成声明。
 
-[HarmonyOS PR Build](../../.github/workflows/harmony-ci.yml) 在鸿蒙相关 PR 上检查 Rust fixture 可再生性、ArkTS DTO 顶层字段与 d.ts，在宿主验证 500 帧回放后，交叉编译 x86_64 并组装 unsigned debug HAP。工具链沿用 Release 的 Temurin 17 与 API 26（26.0.0.821），关闭 SDK 缓存。该任务独立显示结果，稳定运行两周后再评估纳入 Ruleset。
+[HarmonyOS PR Build](../../.github/workflows/harmony-ci.yml)（Job `harmony-build`）在鸿蒙相关 PR 上依次执行：N-API 声明同步（`bash scripts/check-ohos-dts-sync.sh --print-count`，当前基线 **264** 导出）、Rust DTO fixture 可再生性（`export_dto_fixtures --check`）与 ArkTS 契约比对（`node scripts/check-harmony-dto-contract.mjs`，24 份 fixture 覆盖 17 个接口）、三项 HarmonyOS 资源与文案门禁（均运行于 Node 24）及 500 帧宿主回放测试（`cargo test -p orbit-ffi-ohos --features perf-hooks --test stage_replay`），随后交叉编译 `x86_64` `.so` 并组装 unsigned debug HAP（`entry@default`）。工具链沿用 Release 的 Temurin 17 与 API 26（26.0.0.821），关闭 SDK 缓存。该任务独立显示结果，稳定运行两周后再评估纳入 Ruleset。
 
-本机双 ABI 构建使用 `bash apps/harmony/scripts/build-rust-ohos.sh`。该脚本与 Swift/Kotlin 绑定检查 `bash scripts/sync-bindings.sh --check` 均支持 `CARGO_TARGET_DIR`。绑定检查生成到临时目录并比较两端生成树。
+- **`node scripts/gen-harmony-strings.mjs --check`**：以 `apps/desktop/src/lib/i18n/locales/{en,zh-CN,ja}.ts`、`apps/harmony/i18n-keys.txt`（桌面 key 白名单）与 `apps/harmony/i18n-harmony-only.json`（鸿蒙独有文案）为输入，在内存中重新生成 `resources/{base,zh_CN,ja_JP}/element/string.json` 并逐字节比对，防止三语资源漂移或 key 冲突。
+- **`bash scripts/check-harmony-i18n.sh`**：校验三套 `string.json` 的 key 集合、每个槽位的占位符类型与出现次数（拦截混用、空槽与同槽冲突）、禁用术语（如旧“个人路由/机群网/Personal Router/Hermes/パーソナルルーター”），并对渐进式覆盖清单（已涵盖 `shell/`、`personal-agent/`、`settings/`、核心面板与模态组件）执行单行及跨行裸英文扫描（支持 `--all` 扫描全仓）。
+- **`node scripts/gen-harmony-avatars.mjs --check`**：直接通过 Node 24 原生 TS 剥离导入 `apps/desktop/src/lib/subagent-avatar.ts` 的 `SUBAGENT_AVATAR_ROSTER`，在内存中校验 24 个无背景静态 SVG（`orbit_avatar_*.svg`）、浅/深色 `color.json` 背景色条目与 `OrbitAvatarRoster.ets` 是否与桌面端保持逐项一致。
+- **Mate80 真机烟测与 Hypium 真机门槛**：合入或发版前在 Mate80（HarmonyOS 7+ API 26）连接 `hdc` 后，分别以两条独立非增量命令编译 `entry@default` 与 `entry@ohosTest` Debug HAP（`hvigorw assembleHap --mode module -p module=entry@default -p product=default -p buildMode=debug --no-daemon --no-incremental` 与 `hvigorw assembleHap --mode module -p module=entry@ohosTest -p product=default -p buildMode=debug --no-daemon --no-incremental`），执行 `hdc shell aa test -b dev.orbit.harmony -m entry_test -s unittest OpenHarmonyTestRunner` 跑通全套 Hypium 测试（`OrbitSmoke` / `OrbitStatePr1` / `OrbitPr2` / `OrbitPr4` / `OrbitPr5` / `OrbitPr6`），并通过 `./apps/harmony/scripts/smoke.sh` 与 `./apps/harmony/scripts/perf/run-stream-replay.sh` 核验冷启动布局、流式帧率、深浅色切换与 0 崩溃日志。
+
+本机双 ABI 构建使用 `bash apps/harmony/scripts/build-rust-ohos.sh`。该脚本与 Swift/Kotlin 绑定检查 `bash scripts/sync-bindings.sh --check` 均支持 `CARGO_TARGET_DIR`。绑定检查生成到临时目录并使用 Node 逐字节比对两端生成树（不受 DevEco `toolchains/diff` 路径遮蔽影响）。
 
 [Orbit Patrol’s opt-in workflow](../../.github/workflows/orbit-pr-review.yml.example) runs on read-only pull request events. It builds the reviewer at the trusted base SHA and reads the fork head as Git objects. Download the JSON report from the run artifacts.
 

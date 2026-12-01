@@ -5,7 +5,7 @@
 //! supports correlated single-hop `WireMessage` RPC forwarding, and broadcasts remote
 //! `AgentUpdated` / `TimelineLive` events for cross-host Finish Subscriptions.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,11 +14,11 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use orbit_crypto::{ClientHandshake, PairingOffer};
 use orbit_protocol::{
-    AgentSummary, ConnectedHostStatus, ConnectedHostSummary, HostInfo, PROTOCOL_VERSION,
-    TimelineEvent, WireMessage,
+    AgentSummary, ConnectedHostStatus, ConnectedHostSummary, HostInfo, MeshMemberSpec, MeshScope,
+    PROTOCOL_VERSION, TimelineEvent, WireMessage,
 };
 use orbit_relay_transport::{RelayConnector, RelayWsStream};
-use orbit_store::{OrbitStore, StoredConnectedHost};
+use orbit_store::{DEFAULT_MESH_ID, OrbitStore, StoredConnectedHost};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio_tungstenite::{
@@ -39,23 +39,28 @@ const DIRECT_BIN_ZSTD_WIRE: u8 = 0x00;
 #[derive(Debug, Clone)]
 pub enum RemoteHostEvent {
     AgentUpdated {
+        mesh_id: String,
         host_id: String,
         agent: Box<AgentSummary>,
     },
     TimelineLive {
+        mesh_id: String,
         host_id: String,
         event: Box<TimelineEvent>,
     },
     HostDisconnected {
+        mesh_id: String,
         host_id: String,
         reason: String,
     },
     HostRemoved {
+        mesh_id: String,
         host_id: String,
     },
 }
 
 struct LiveHostLink {
+    mesh_id: String,
     host_id: Option<String>,
     status: ConnectedHostStatus,
     last_error: Option<String>,
@@ -71,7 +76,21 @@ pub struct ConnectedHostsManager {
     store: Arc<OrbitStore>,
     links: RwLock<HashMap<String, LiveHostLink>>,
     pub remote_events_tx: broadcast::Sender<RemoteHostEvent>,
-    pub status_updates_tx: broadcast::Sender<ConnectedHostSummary>,
+    pub status_updates_tx: broadcast::Sender<(String, ConnectedHostSummary)>,
+}
+
+fn normalize_mesh_id_or_default(raw: Option<&str>) -> String {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_MESH_ID)
+        .to_string()
+}
+
+fn clean_endpoints(raw: Vec<String>) -> Vec<String> {
+    raw.into_iter()
+        .map(|ep| orbit_crypto::normalize_ws_endpoint(&ep))
+        .filter(|ep| !ep.is_empty() && !orbit_crypto::is_tun_benchmark_endpoint(ep))
+        .collect()
 }
 
 impl ConnectedHostsManager {
@@ -97,13 +116,65 @@ impl ConnectedHostsManager {
         }
     }
 
+    /// Resolve an explicit `mesh_id` or infer the sole configured mesh (failing closed if >=2
+    /// independent meshes are registered on this daemon and the caller is unscoped).
+    pub fn resolve_effective_mesh_id(
+        &self,
+        requested_mesh_id: Option<&str>,
+    ) -> anyhow::Result<String> {
+        if let Some(clean) = requested_mesh_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(clean.to_string());
+        }
+        let meshes = self.store.list_distinct_connected_host_meshes()?;
+        if meshes.len() >= 2 {
+            anyhow::bail!(
+                "multiple isolated meshes configured on this daemon ({}); specify explicit mesh_id",
+                meshes.join(", ")
+            );
+        }
+        Ok(meshes
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| DEFAULT_MESH_ID.to_string()))
+    }
+
     pub async fn list_summaries(&self) -> Vec<ConnectedHostSummary> {
-        let saved = self.store.list_connected_hosts().unwrap_or_default();
+        self.list_summaries_for_scope(None).await
+    }
+
+    pub async fn list_summaries_for_mesh(&self, mesh_id: &str) -> Vec<ConnectedHostSummary> {
+        let saved = self
+            .store
+            .list_connected_hosts_for_mesh(mesh_id)
+            .unwrap_or_default();
         let links = self.links.read().await;
         saved
             .into_iter()
             .map(|row| build_summary(&row, links.get(&row.registration_id)))
             .collect()
+    }
+
+    pub async fn try_list_summaries_for_scope(
+        &self,
+        scope: Option<&MeshScope>,
+    ) -> anyhow::Result<Vec<ConnectedHostSummary>> {
+        let mesh_id = self.resolve_effective_mesh_id(scope.map(|s| s.mesh_id.as_str()))?;
+        let mut summaries = self.list_summaries_for_mesh(&mesh_id).await;
+        if let Some(sc) = scope
+            && !sc.allowed_host_ids.is_empty()
+        {
+            summaries.retain(|s| s.host_id.as_deref().is_some_and(|hid| sc.allows_host(hid)));
+        }
+        Ok(summaries)
+    }
+
+    pub async fn list_summaries_for_scope(
+        &self,
+        scope: Option<&MeshScope>,
+    ) -> Vec<ConnectedHostSummary> {
+        self.try_list_summaries_for_scope(scope)
+            .await
+            .unwrap_or_default()
     }
 
     pub async fn add_from_pairing_uri(
@@ -115,6 +186,24 @@ impl ConnectedHostsManager {
             .await
     }
 
+    pub async fn add_from_pairing_uri_scoped(
+        self: &Arc<Self>,
+        mesh_id: &str,
+        label: Option<String>,
+        pairing_uri: &str,
+    ) -> anyhow::Result<ConnectedHostSummary> {
+        self.add_from_pairing_uri_with_transport_scoped(
+            mesh_id,
+            label,
+            pairing_uri,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
     pub async fn add_from_pairing_uri_with_transport(
         self: &Arc<Self>,
         label: Option<String>,
@@ -122,60 +211,100 @@ impl ConnectedHostsManager {
         ssh_alias: Option<String>,
         remote_daemon_port: Option<u16>,
     ) -> anyhow::Result<ConnectedHostSummary> {
+        let mesh_id = self.resolve_effective_mesh_id(None)?;
+        self.add_from_pairing_uri_with_transport_scoped(
+            &mesh_id,
+            label,
+            pairing_uri,
+            None,
+            ssh_alias,
+            remote_daemon_port,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_from_pairing_uri_with_transport_scoped(
+        self: &Arc<Self>,
+        mesh_id: &str,
+        label: Option<String>,
+        pairing_uri: &str,
+        token_id: Option<String>,
+        ssh_alias: Option<String>,
+        remote_daemon_port: Option<u16>,
+        updated_at_ms: Option<i64>,
+    ) -> anyhow::Result<ConnectedHostSummary> {
         let offer = PairingOffer::from_qr_uri(pairing_uri)
             .map_err(|e| anyhow::anyhow!("invalid pairing URI: {e}"))?;
         if offer.host_id == self.self_host_id {
             anyhow::bail!("cannot register this daemon as its own connected host");
         }
+        let effective_mesh_id = normalize_mesh_id_or_default(Some(mesh_id));
         let clean_ssh_alias = ssh_alias
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        // Check if already registered for the same pubkey/host_id -> update endpoints idempotently
-        let existing = self.store.list_connected_hosts()?.into_iter().find(|h| {
-            h.daemon_pubkey_b64 == offer.daemon_pubkey_b64
-                || h.host_id.as_deref() == Some(&offer.host_id)
-        });
+        let endpoints = clean_endpoints(offer.direct_endpoints);
+        // Check if already registered INSIDE this mesh -> update idempotently without leaking across users
+        let existing = self
+            .store
+            .list_connected_hosts_for_mesh(&effective_mesh_id)?
+            .into_iter()
+            .find(|h| {
+                h.daemon_pubkey_b64 == offer.daemon_pubkey_b64
+                    || h.host_id.as_deref() == Some(&offer.host_id)
+            });
 
         let now = Utc::now();
+        let now_ms = updated_at_ms.unwrap_or_else(|| now.timestamp_millis().max(0));
+        let _ = self
+            .store
+            .clear_mesh_tombstone(&effective_mesh_id, &offer.host_id);
+        let offer_hostname = Some(offer.hostname.clone()).filter(|s| !s.is_empty());
+
         let record = if let Some(mut ex) = existing {
             if let Some(l) = label.filter(|s| !s.trim().is_empty()) {
                 ex.label = l;
             }
-            ex.direct_endpoints = offer
-                .direct_endpoints
-                .into_iter()
-                .map(|ep| orbit_crypto::normalize_ws_endpoint(&ep))
-                .filter(|ep| !ep.is_empty())
-                .collect();
+            ex.host_id = Some(offer.host_id);
+            ex.daemon_pubkey_b64 = offer.daemon_pubkey_b64;
+            ex.direct_endpoints = endpoints;
             ex.relay_url = offer.relay_url;
             ex.pairing_secret = offer.pairing_secret;
+            if token_id.is_some() {
+                ex.token_id = token_id;
+            }
             if clean_ssh_alias.is_some() {
                 ex.ssh_alias = clean_ssh_alias;
             }
             if remote_daemon_port.is_some() {
                 ex.remote_daemon_port = remote_daemon_port;
             }
+            if ex.cached_hostname.is_none() {
+                ex.cached_hostname = offer_hostname;
+            }
+            ex.updated_at_ms = (ex.updated_at_ms + 1).max(now_ms);
             ex.enabled = true;
             ex.updated_at = now;
             ex
         } else {
             StoredConnectedHost {
                 registration_id: format!("ch_{}", Uuid::new_v4().simple()),
+                mesh_id: effective_mesh_id.clone(),
                 host_id: Some(offer.host_id),
                 label: label
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(offer.hostname),
                 daemon_pubkey_b64: offer.daemon_pubkey_b64,
-                direct_endpoints: offer
-                    .direct_endpoints
-                    .into_iter()
-                    .map(|ep| orbit_crypto::normalize_ws_endpoint(&ep))
-                    .filter(|ep| !ep.is_empty())
-                    .collect(),
+                direct_endpoints: endpoints,
                 relay_url: offer.relay_url,
                 pairing_secret: offer.pairing_secret,
+                token_id,
                 ssh_alias: clean_ssh_alias,
                 remote_daemon_port,
+                cached_hostname: offer_hostname,
+                cached_providers: Vec::new(),
+                updated_at_ms: now_ms,
                 enabled: true,
                 created_at: now,
                 updated_at: now,
@@ -186,7 +315,11 @@ impl ConnectedHostsManager {
         self.restart_link_task(record.clone()).await;
 
         let links = self.links.read().await;
-        Ok(build_summary(&record, links.get(&record.registration_id)))
+        let summary = build_summary(&record, links.get(&record.registration_id));
+        let _ = self
+            .status_updates_tx
+            .send((record.mesh_id.clone(), summary.clone()));
+        Ok(summary)
     }
 
     pub async fn update_registration(
@@ -195,23 +328,46 @@ impl ConnectedHostsManager {
         label: Option<String>,
         enabled: Option<bool>,
     ) -> anyhow::Result<ConnectedHostSummary> {
+        self.update_registration_scoped(None, registration_id, label, enabled)
+            .await
+    }
+
+    pub async fn update_registration_scoped(
+        self: &Arc<Self>,
+        expected_mesh_id: Option<&str>,
+        registration_id: &str,
+        label: Option<String>,
+        enabled: Option<bool>,
+    ) -> anyhow::Result<ConnectedHostSummary> {
         let mut row = self
             .store
             .get_connected_host(registration_id)?
             .ok_or_else(|| anyhow::anyhow!("connected host `{registration_id}` not found"))?;
+        if let Some(exp) = expected_mesh_id.map(str::trim).filter(|s| !s.is_empty())
+            && row.mesh_id != exp
+        {
+            anyhow::bail!("connected host `{registration_id}` not found in mesh `{exp}`");
+        }
         if let Some(l) = label.filter(|s| !s.trim().is_empty()) {
             row.label = l;
         }
+        let enabled_changed = enabled.is_some_and(|en| en != row.enabled);
         if let Some(en) = enabled {
             row.enabled = en;
         }
-        row.updated_at = Utc::now();
+        let now = Utc::now();
+        row.updated_at = now;
+        row.updated_at_ms = (row.updated_at_ms + 1).max(now.timestamp_millis().max(0));
         self.store.upsert_connected_host(&row)?;
-        self.restart_link_task(row.clone()).await;
+        if enabled_changed {
+            self.restart_link_task(row.clone()).await;
+        }
 
         let links = self.links.read().await;
         let summary = build_summary(&row, links.get(&row.registration_id));
-        let _ = self.status_updates_tx.send(summary.clone());
+        let _ = self
+            .status_updates_tx
+            .send((row.mesh_id.clone(), summary.clone()));
         Ok(summary)
     }
 
@@ -219,8 +375,27 @@ impl ConnectedHostsManager {
         &self,
         registration_id: &str,
     ) -> anyhow::Result<Option<String>> {
-        let existing = self.store.get_connected_host(registration_id)?;
-        let old_host_id = existing.as_ref().and_then(|r| r.host_id.clone());
+        Ok(self
+            .remove_registration_scoped(None, registration_id)
+            .await?
+            .and_then(|(_, host_id)| host_id))
+    }
+
+    pub async fn remove_registration_scoped(
+        &self,
+        expected_mesh_id: Option<&str>,
+        registration_id: &str,
+    ) -> anyhow::Result<Option<(String, Option<String>)>> {
+        let Some(existing) = self.store.get_connected_host(registration_id)? else {
+            return Ok(None);
+        };
+        if let Some(exp) = expected_mesh_id.map(str::trim).filter(|s| !s.is_empty())
+            && existing.mesh_id != exp
+        {
+            anyhow::bail!("connected host `{registration_id}` not found in mesh `{exp}`");
+        }
+        let mesh_id = existing.mesh_id.clone();
+        let old_host_id = existing.host_id.clone();
         if let Some(link) = self.links.write().await.remove(registration_id)
             && let Some(abort) = link.abort_handle
         {
@@ -228,40 +403,317 @@ impl ConnectedHostsManager {
         }
         self.store.delete_connected_host(registration_id)?;
         if let Some(ref hid) = old_host_id {
+            let now_ms = Utc::now().timestamp_millis().max(1);
+            let _ = self.store.upsert_mesh_tombstone(&mesh_id, hid, now_ms);
             let _ = self.remote_events_tx.send(RemoteHostEvent::HostRemoved {
+                mesh_id: mesh_id.clone(),
                 host_id: hid.clone(),
             });
         }
-        Ok(old_host_id)
+        Ok(Some((mesh_id, old_host_id)))
+    }
+
+    /// Declaratively reconcile the peer list for one isolated `mesh_id` using Last-Write-Wins
+    /// timestamps (`updated_at_ms`) and persistent per-(mesh, host) deletion tombstones.
+    pub async fn sync_mesh_members(
+        self: &Arc<Self>,
+        mesh_id: &str,
+        members: Vec<MeshMemberSpec>,
+        removed_hosts: HashMap<String, i64>,
+    ) -> anyhow::Result<(Vec<ConnectedHostSummary>, Vec<String>)> {
+        let effective_mesh_id = normalize_mesh_id_or_default(Some(mesh_id));
+        let now = Utc::now();
+
+        // Deduplicate incoming members by trimmed host_id keeping newest updated_at_ms
+        let mut incoming_by_host: BTreeMap<String, MeshMemberSpec> = BTreeMap::new();
+        for mut m in members {
+            let hid = m.host_id.trim().to_string();
+            if hid.is_empty() || hid == self.self_host_id {
+                continue;
+            }
+            m.host_id = hid.clone();
+            match incoming_by_host.get(&hid) {
+                Some(prev) if prev.updated_at_ms > m.updated_at_ms => {}
+                _ => {
+                    incoming_by_host.insert(hid, m);
+                }
+            }
+        }
+
+        let existing_rows = self
+            .store
+            .list_connected_hosts_for_mesh(&effective_mesh_id)?;
+        let mut by_host: HashMap<String, StoredConnectedHost> = HashMap::new();
+        let mut unpinned_rows: Vec<StoredConnectedHost> = Vec::new();
+        for row in existing_rows {
+            if let Some(ref hid) = row.host_id {
+                by_host.insert(hid.clone(), row);
+            } else {
+                unpinned_rows.push(row);
+            }
+        }
+
+        let mut removed_reg_ids = Vec::new();
+
+        // 1. Process explicit tombstones first (delete wins over equal timestamp; add > delete wins)
+        for (raw_hid, raw_del_ts) in removed_hosts {
+            let hid = raw_hid.trim();
+            if hid.is_empty() || hid == self.self_host_id {
+                continue;
+            }
+            let del_ts = raw_del_ts.max(1);
+            let existing_tomb = self
+                .store
+                .get_mesh_tombstone(&effective_mesh_id, hid)?
+                .unwrap_or(0);
+            let effective_del_ts = del_ts.max(existing_tomb);
+
+            if let Some(inc) = incoming_by_host.get(hid) {
+                if inc.updated_at_ms > effective_del_ts {
+                    continue;
+                }
+                incoming_by_host.remove(hid);
+            }
+
+            if let Some(existing) = by_host.get(hid)
+                && existing.updated_at_ms > effective_del_ts
+            {
+                continue;
+            }
+
+            self.store
+                .upsert_mesh_tombstone(&effective_mesh_id, hid, effective_del_ts)?;
+            if let Some(existing) = by_host.remove(hid) {
+                if let Some(link) = self.links.write().await.remove(&existing.registration_id)
+                    && let Some(abort) = link.abort_handle
+                {
+                    abort.abort();
+                }
+                self.store
+                    .delete_connected_host(&existing.registration_id)?;
+                removed_reg_ids.push(existing.registration_id);
+                let _ = self.remote_events_tx.send(RemoteHostEvent::HostRemoved {
+                    mesh_id: effective_mesh_id.clone(),
+                    host_id: hid.to_string(),
+                });
+            }
+        }
+
+        // 2. Upsert non-stale members
+        for (hid, m) in incoming_by_host {
+            if let Some(tomb_ts) = self.store.get_mesh_tombstone(&effective_mesh_id, &hid)? {
+                if m.updated_at_ms <= tomb_ts {
+                    continue;
+                }
+                self.store.clear_mesh_tombstone(&effective_mesh_id, &hid)?;
+            }
+
+            let existing = by_host.remove(&hid).or_else(|| {
+                unpinned_rows
+                    .iter()
+                    .position(|r| r.daemon_pubkey_b64 == m.daemon_pubkey_b64)
+                    .map(|idx| unpinned_rows.remove(idx))
+            });
+
+            let endpoints = clean_endpoints(m.direct_endpoints);
+            let clean_ssh_alias = m
+                .ssh_alias
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let clean_pubkey = m.daemon_pubkey_b64.trim().to_string();
+            let clean_hostname = m
+                .hostname
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            if let Some(ex) = existing {
+                if ex.updated_at_ms > m.updated_at_ms {
+                    continue;
+                }
+                let effective_label = if m.label.trim().is_empty() {
+                    ex.label.clone()
+                } else {
+                    m.label.trim().to_string()
+                };
+                let effective_secret = if m.auth_secret.trim().is_empty() {
+                    ex.pairing_secret.clone()
+                } else {
+                    m.auth_secret.clone()
+                };
+                let effective_token_id = m.token_id.or_else(|| {
+                    if m.auth_secret.trim().is_empty() {
+                        ex.token_id.clone()
+                    } else {
+                        None
+                    }
+                });
+                let effective_pubkey = if clean_pubkey.is_empty() {
+                    ex.daemon_pubkey_b64.clone()
+                } else {
+                    clean_pubkey
+                };
+                let effective_hostname = clean_hostname.or_else(|| ex.cached_hostname.clone());
+                let effective_providers = if m.available_providers.is_empty() {
+                    ex.cached_providers.clone()
+                } else {
+                    m.available_providers
+                };
+
+                let transport_changed = ex.daemon_pubkey_b64 != effective_pubkey
+                    || ex.direct_endpoints != endpoints
+                    || ex.relay_url != m.relay_url
+                    || ex.pairing_secret != effective_secret
+                    || ex.token_id != effective_token_id
+                    || ex.ssh_alias != clean_ssh_alias
+                    || ex.remote_daemon_port != m.remote_daemon_port;
+
+                let metadata_changed = ex.label != effective_label
+                    || ex.cached_hostname != effective_hostname
+                    || ex.cached_providers != effective_providers
+                    || ex.host_id.as_deref() != Some(hid.as_str());
+
+                if !transport_changed && !metadata_changed && m.updated_at_ms <= ex.updated_at_ms {
+                    continue;
+                }
+
+                let updated = StoredConnectedHost {
+                    registration_id: ex.registration_id,
+                    mesh_id: effective_mesh_id.clone(),
+                    host_id: Some(hid),
+                    label: effective_label,
+                    daemon_pubkey_b64: effective_pubkey,
+                    direct_endpoints: endpoints,
+                    relay_url: m.relay_url,
+                    pairing_secret: effective_secret,
+                    token_id: effective_token_id,
+                    ssh_alias: clean_ssh_alias,
+                    remote_daemon_port: m.remote_daemon_port,
+                    cached_hostname: effective_hostname,
+                    cached_providers: effective_providers,
+                    updated_at_ms: m.updated_at_ms.max(ex.updated_at_ms),
+                    enabled: ex.enabled,
+                    created_at: ex.created_at,
+                    updated_at: now,
+                };
+                self.store.upsert_connected_host(&updated)?;
+                if transport_changed {
+                    self.restart_link_task(updated.clone()).await;
+                }
+                let links = self.links.read().await;
+                let summary = build_summary(&updated, links.get(&updated.registration_id));
+                let _ = self
+                    .status_updates_tx
+                    .send((effective_mesh_id.clone(), summary));
+            } else {
+                if clean_pubkey.is_empty() || m.auth_secret.trim().is_empty() {
+                    continue;
+                }
+                let effective_label = if m.label.trim().is_empty() {
+                    clean_hostname.clone().unwrap_or_else(|| hid.clone())
+                } else {
+                    m.label.trim().to_string()
+                };
+                let created = StoredConnectedHost {
+                    registration_id: format!("ch_{}", Uuid::new_v4().simple()),
+                    mesh_id: effective_mesh_id.clone(),
+                    host_id: Some(hid),
+                    label: effective_label,
+                    daemon_pubkey_b64: clean_pubkey,
+                    direct_endpoints: endpoints,
+                    relay_url: m.relay_url,
+                    pairing_secret: m.auth_secret,
+                    token_id: m.token_id,
+                    ssh_alias: clean_ssh_alias,
+                    remote_daemon_port: m.remote_daemon_port,
+                    cached_hostname: clean_hostname,
+                    cached_providers: m.available_providers,
+                    updated_at_ms: m.updated_at_ms.max(0),
+                    enabled: true,
+                    created_at: now,
+                    updated_at: now,
+                };
+                self.store.upsert_connected_host(&created)?;
+                self.restart_link_task(created.clone()).await;
+                let links = self.links.read().await;
+                let summary = build_summary(&created, links.get(&created.registration_id));
+                let _ = self
+                    .status_updates_tx
+                    .send((effective_mesh_id.clone(), summary));
+            }
+        }
+
+        let summaries = self.list_summaries_for_mesh(&effective_mesh_id).await;
+        Ok((summaries, removed_reg_ids))
     }
 
     pub async fn is_host_registered(&self, host_id: &str) -> bool {
+        let Ok(mesh_id) = self.resolve_effective_mesh_id(None) else {
+            return false;
+        };
+        self.is_host_registered_in_mesh(&mesh_id, host_id).await
+    }
+
+    pub async fn is_host_registered_in_mesh(&self, mesh_id: &str, host_id: &str) -> bool {
         self.store
-            .get_connected_host_by_host_id(host_id)
+            .get_connected_host_in_mesh(mesh_id, host_id)
             .ok()
             .flatten()
             .is_some_and(|h| h.enabled)
     }
 
-    /// Resolve a target host by `host_id`, `registration_id`, or `label` (case-insensitive).
-    pub async fn resolve_host_id(&self, query: &str) -> Option<String> {
+    /// Resolve a target host by exact `host_id`, exact `registration_id`, or `label`
+    /// (case-insensitive) within `scope` (failing closed when unscoped across multiple meshes).
+    pub async fn resolve_host_id_for_scope(
+        &self,
+        scope: Option<&MeshScope>,
+        query: &str,
+    ) -> anyhow::Result<Option<String>> {
         let q = query.trim();
-        let saved = self.store.list_connected_hosts().ok()?;
-        for row in saved {
-            if !row.enabled {
-                continue;
-            }
-            if row.host_id.as_deref() == Some(q)
-                || row.registration_id == q
-                || row.label.eq_ignore_ascii_case(q)
-            {
-                return row.host_id;
-            }
+        if q.is_empty() {
+            return Ok(None);
         }
-        None
+        let mesh_id = self.resolve_effective_mesh_id(scope.map(|s| s.mesh_id.as_str()))?;
+        let saved: Vec<StoredConnectedHost> = self
+            .store
+            .list_connected_hosts_for_mesh(&mesh_id)?
+            .into_iter()
+            .filter(|row| {
+                row.enabled
+                    && row
+                        .host_id
+                        .as_deref()
+                        .is_some_and(|hid| scope.is_none_or(|sc| sc.allows_host(hid)))
+            })
+            .collect();
+
+        if let Some(row) = saved.iter().find(|r| r.host_id.as_deref() == Some(q)) {
+            return Ok(row.host_id.clone());
+        }
+        if let Some(row) = saved.iter().find(|r| r.registration_id == q) {
+            return Ok(row.host_id.clone());
+        }
+        let label_matches: Vec<String> = saved
+            .into_iter()
+            .filter(|r| r.label.eq_ignore_ascii_case(q))
+            .filter_map(|r| r.host_id)
+            .collect();
+        if label_matches.len() > 1 {
+            anyhow::bail!(
+                "host label `{q}` matches multiple peers in mesh `{mesh_id}`; specify an exact host_id"
+            );
+        }
+        Ok(label_matches.into_iter().next())
     }
 
-    /// Send a single-hop correlated RPC to a connected remote Daemon and await its reply.
+    /// Legacy host resolution helper (fails closed if multiple independent meshes exist).
+    pub async fn resolve_host_id(&self, query: &str) -> Option<String> {
+        self.resolve_host_id_for_scope(None, query)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Legacy unscoped RPC helper (fails closed if multiple independent meshes exist).
     pub async fn send_rpc(
         &self,
         target_host_id: &str,
@@ -269,29 +721,93 @@ impl ConnectedHostsManager {
         msg: WireMessage,
         timeout: Duration,
     ) -> anyhow::Result<WireMessage> {
-        let (tx, pending_rpcs) = {
-            let links = self.links.read().await;
-            let found = links
-                .values()
-                .find(|l| l.host_id.as_deref() == Some(target_host_id));
-            let Some(link) = found else {
-                anyhow::bail!("connected host `{target_host_id}` is not registered");
+        let mesh_id = self.resolve_effective_mesh_id(None)?;
+        self.send_rpc_in_mesh(&mesh_id, target_host_id, request_id, msg, timeout)
+            .await
+    }
+
+    /// Send a single-hop correlated RPC to a connected remote Daemon inside `mesh_id` and await its
+    /// reply, briefly waiting if the link is still completing its initial handshake (`Connecting`).
+    pub async fn send_rpc_in_mesh(
+        &self,
+        mesh_id: &str,
+        target_host_id: &str,
+        request_id: Uuid,
+        msg: WireMessage,
+        timeout: Duration,
+    ) -> anyhow::Result<WireMessage> {
+        let eff_mesh = normalize_mesh_id_or_default(Some(mesh_id));
+        let started = tokio::time::Instant::now();
+        let wait_budget = timeout.min(Duration::from_secs(6)) / 2;
+        let wait_deadline = started + wait_budget;
+
+        let (tx, pending_rpcs) = loop {
+            let mut status_rx = self.status_updates_tx.subscribe();
+            let state = {
+                let links = self.links.read().await;
+                let found = links.values().find(|l| {
+                    l.mesh_id == eff_mesh && l.host_id.as_deref() == Some(target_host_id)
+                });
+                match found {
+                    None => Err(anyhow::anyhow!(
+                        "connected host `{target_host_id}` is not registered in mesh `{eff_mesh}`"
+                    )),
+                    Some(link) if link.status == ConnectedHostStatus::Online => {
+                        if let Some(tx) = link.tx.clone() {
+                            Ok(Ok((tx, Arc::clone(&link.pending_rpcs))))
+                        } else {
+                            Err(anyhow::anyhow!(
+                                "connected host `{target_host_id}` transport unavailable"
+                            ))
+                        }
+                    }
+                    Some(link) if link.status == ConnectedHostStatus::Connecting => {
+                        Ok(Err(link.last_error.clone()))
+                    }
+                    Some(link) => Err(anyhow::anyhow!(
+                        "connected host `{target_host_id}` is not online (status: {:?}{})",
+                        link.status,
+                        link.last_error
+                            .as_deref()
+                            .map(|e| format!(", {e}"))
+                            .unwrap_or_default()
+                    )),
+                }
             };
-            if link.status != ConnectedHostStatus::Online {
-                anyhow::bail!(
-                    "connected host `{target_host_id}` is not online (status: {:?}{})",
-                    link.status,
-                    link.last_error
-                        .as_deref()
-                        .map(|e| format!(", {e}"))
-                        .unwrap_or_default()
-                );
+
+            match state? {
+                Ok(ready) => break ready,
+                Err(last_err) => {
+                    let now = tokio::time::Instant::now();
+                    if now >= wait_deadline || wait_budget.is_zero() {
+                        anyhow::bail!(
+                            "connected host `{target_host_id}` is not online (status: Connecting{})",
+                            last_err
+                                .as_deref()
+                                .map(|e| format!(", {e}"))
+                                .unwrap_or_default()
+                        );
+                    }
+                    let wait_for = wait_deadline.saturating_duration_since(now);
+                    let _ = tokio::time::timeout(wait_for, async {
+                        while let Ok((ev_mesh, summary)) = status_rx.recv().await {
+                            if ev_mesh == eff_mesh
+                                && summary.host_id.as_deref() == Some(target_host_id)
+                                && summary.status != ConnectedHostStatus::Connecting
+                            {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+                }
             }
-            let Some(tx) = link.tx.clone() else {
-                anyhow::bail!("connected host `{target_host_id}` transport unavailable");
-            };
-            (tx, Arc::clone(&link.pending_rpcs))
         };
+
+        let remaining_timeout = timeout.saturating_sub(started.elapsed());
+        if remaining_timeout.is_zero() {
+            anyhow::bail!("RPC to connected host `{target_host_id}` timed out before send");
+        }
 
         let (resp_tx, resp_rx) = oneshot::channel();
         pending_rpcs.lock().await.insert(request_id, resp_tx);
@@ -300,7 +816,7 @@ impl ConnectedHostsManager {
             anyhow::bail!("failed to send RPC to host `{target_host_id}`: link closed");
         }
 
-        match tokio::time::timeout(timeout, resp_rx).await {
+        match tokio::time::timeout(remaining_timeout, resp_rx).await {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(_)) => {
                 pending_rpcs.lock().await.remove(&request_id);
@@ -328,6 +844,7 @@ impl ConnectedHostsManager {
             self.links.write().await.insert(
                 reg_id.clone(),
                 LiveHostLink {
+                    mesh_id: row.mesh_id,
                     host_id: row.host_id.clone(),
                     status: ConnectedHostStatus::Disabled,
                     last_error: None,
@@ -351,6 +868,7 @@ impl ConnectedHostsManager {
         self.links.write().await.insert(
             reg_id,
             LiveHostLink {
+                mesh_id: row.mesh_id,
                 host_id: row.host_id,
                 status: ConnectedHostStatus::Connecting,
                 last_error: None,
@@ -423,12 +941,15 @@ impl ConnectedHostsManager {
                     )
                     .await;
 
-                    // Keepalive ping loop + inbound frame demuxer
+                    // Keepalive ping loop + inbound frame demuxer + liveness watchdog
+                    const MESH_INBOUND_LIVENESS_TIMEOUT: Duration = Duration::from_secs(50);
                     let mut ping_interval = tokio::time::interval(Duration::from_secs(15));
+                    let mut last_inbound = tokio::time::Instant::now();
                     loop {
                         tokio::select! {
                             maybe_msg = rx.recv() => {
                                 let Some(msg) = maybe_msg else { break; };
+                                last_inbound = tokio::time::Instant::now();
                                 if let Some(req_id) = extract_response_request_id(&msg)
                                     && let Some(waiter) = pending_rpcs.lock().await.remove(&req_id)
                                 {
@@ -438,12 +959,14 @@ impl ConnectedHostsManager {
                                 match msg {
                                     WireMessage::AgentUpdated { agent } => {
                                         let _ = self.remote_events_tx.send(RemoteHostEvent::AgentUpdated {
+                                            mesh_id: row.mesh_id.clone(),
                                             host_id: remote_host_id.clone(),
                                             agent: Box::new(agent),
                                         });
                                     }
                                     WireMessage::TimelineLive { event } => {
                                         let _ = self.remote_events_tx.send(RemoteHostEvent::TimelineLive {
+                                            mesh_id: row.mesh_id.clone(),
                                             host_id: remote_host_id.clone(),
                                             event: Box::new(event),
                                         });
@@ -457,6 +980,14 @@ impl ConnectedHostsManager {
                                     break;
                                 }
                             }
+                            _ = tokio::time::sleep_until(last_inbound + MESH_INBOUND_LIVENESS_TIMEOUT) => {
+                                warn!(
+                                    reg_id = %row.registration_id,
+                                    remote_host = %remote_host_id,
+                                    "Daemon-to-Daemon fleet mesh link timed out without inbound traffic; reconnecting"
+                                );
+                                break;
+                            }
                         }
                     }
 
@@ -465,6 +996,7 @@ impl ConnectedHostsManager {
                     let _ = self
                         .remote_events_tx
                         .send(RemoteHostEvent::HostDisconnected {
+                            mesh_id: row.mesh_id.clone(),
                             host_id: remote_host_id,
                             reason: "connection dropped".into(),
                         });
@@ -510,19 +1042,39 @@ impl ConnectedHostsManager {
                 if let Some(ref info) = remote_info {
                     link.host_id = Some(info.host_id.clone());
                 }
-                link.remote_info = remote_info;
+                link.remote_info = remote_info.clone();
                 link.tx = tx;
             }
         }
-        if let Ok(Some(row)) = self.store.get_connected_host(registration_id) {
+        if let Ok(Some(mut row)) = self.store.get_connected_host(registration_id) {
+            if let Some(ref info) = remote_info {
+                let next_hostname = Some(info.hostname.clone()).filter(|s| !s.is_empty());
+                if row.cached_hostname != next_hostname
+                    || row.cached_providers != info.available_providers
+                {
+                    row.cached_hostname = next_hostname;
+                    row.cached_providers = info.available_providers.clone();
+                    let _ = self.store.upsert_connected_host(&row);
+                }
+            }
             let links = self.links.read().await;
             let summary = build_summary(&row, links.get(registration_id));
-            let _ = self.status_updates_tx.send(summary);
+            let _ = self.status_updates_tx.send((row.mesh_id.clone(), summary));
         }
     }
 }
 
 fn build_summary(row: &StoredConnectedHost, link: Option<&LiveHostLink>) -> ConnectedHostSummary {
+    let available_providers = link
+        .and_then(|l| l.remote_info.as_ref())
+        .map(|i| i.available_providers.clone())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| row.cached_providers.clone());
+    let hostname = link
+        .and_then(|l| l.remote_info.as_ref())
+        .map(|i| i.hostname.clone())
+        .or_else(|| row.cached_hostname.clone());
+
     ConnectedHostSummary {
         registration_id: row.registration_id.clone(),
         host_id: link
@@ -539,13 +1091,8 @@ fn build_summary(row: &StoredConnectedHost, link: Option<&LiveHostLink>) -> Conn
             ConnectedHostStatus::Disabled
         }),
         last_error: link.and_then(|l| l.last_error.clone()),
-        available_providers: link
-            .and_then(|l| l.remote_info.as_ref())
-            .map(|i| i.available_providers.clone())
-            .unwrap_or_default(),
-        hostname: link
-            .and_then(|l| l.remote_info.as_ref())
-            .map(|i| i.hostname.clone()),
+        available_providers,
+        hostname,
         daemon_version: link
             .and_then(|l| l.remote_info.as_ref())
             .map(|i| i.daemon_version.clone()),
@@ -596,6 +1143,8 @@ fn extract_response_request_id(msg: &WireMessage) -> Option<Uuid> {
         | WireMessage::ScheduleRunsSnapshot { request_id, .. }
         | WireMessage::ConnectedHostsSnapshot { request_id, .. }
         | WireMessage::ConnectedHostAdded { request_id, .. }
+        | WireMessage::MeshTokenIssued { request_id, .. }
+        | WireMessage::MeshTokensSnapshot { request_id, .. }
         | WireMessage::OrchestrationConfigSnapshot { request_id, .. }
         | WireMessage::OrchestrationSkillsSnapshot { request_id, .. }
         | WireMessage::PluginsList { request_id, .. }
@@ -742,6 +1291,21 @@ fn direct_ws_to_e2ee_url(ep: &str) -> String {
     orbit_crypto::normalize_e2ee_ws_endpoint(ep)
 }
 
+fn prepare_direct_peer_endpoints(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for ep in raw {
+        let norm = orbit_crypto::normalize_ws_endpoint(ep);
+        if norm.is_empty() || orbit_crypto::is_tun_benchmark_endpoint(&norm) {
+            continue;
+        }
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out.sort_by_key(|ep| orbit_crypto::direct_endpoint_priority_tier(ep));
+    out
+}
+
 /// Dial an upstream peer's raw Noise_NK E2EE WebSocket stream (used by Peer-Bridged tunneling)
 /// via LAN direct endpoints (`/ws/e2ee`), intranet/configured Relay, or ephemeral SSH tunnel.
 pub(crate) async fn connect_peer_e2ee_ws(
@@ -752,19 +1316,48 @@ pub(crate) async fn connect_peer_e2ee_ws(
     ws_cfg.max_frame_size = Some(orbit_protocol::MAX_WS_FRAME_BYTES);
     ws_cfg.max_message_size = Some(orbit_protocol::MAX_WS_FRAME_BYTES);
 
-    // 1. Direct LAN / intranet `/ws/e2ee`
-    for ep in &row.direct_endpoints {
-        let e2ee_url = direct_ws_to_e2ee_url(ep);
-        match tokio::time::timeout(
-            Duration::from_secs(2),
-            connect_async_with_config(&e2ee_url, Some(ws_cfg), false),
-        )
-        .await
-        {
-            Ok(Ok((ws, _))) => return Ok((RelayWsStream::Direct(Box::new(ws)), None)),
-            Ok(Err(e)) => last_err = e.into(),
-            Err(_) => last_err = anyhow::anyhow!("timeout connecting to peer {e2ee_url}"),
+    // 1. Direct LAN / intranet `/ws/e2ee` (Happy-Eyeballs concurrent race capped at 2.2s so
+    //    stale/blackhole endpoints never exhaust the client's 10s PeerBridgeOpen timeout)
+    let direct_endpoints = prepare_direct_peer_endpoints(&row.direct_endpoints);
+    if !direct_endpoints.is_empty() {
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, ep) in direct_endpoints.into_iter().enumerate() {
+            let e2ee_url = direct_ws_to_e2ee_url(&ep);
+            let stagger_ms = (idx as u64) * 60;
+            set.spawn(async move {
+                if stagger_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
+                }
+                match tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    connect_async_with_config(&e2ee_url, Some(ws_cfg), false),
+                )
+                .await
+                {
+                    Ok(Ok((ws, _))) => Ok(ws),
+                    Ok(Err(e)) => Err(anyhow::Error::from(e)),
+                    Err(_) => Err(anyhow::anyhow!("timeout connecting to peer {e2ee_url}")),
+                }
+            });
         }
+
+        let direct_deadline = tokio::time::Instant::now() + Duration::from_millis(2200);
+        loop {
+            match tokio::time::timeout_at(direct_deadline, set.join_next()).await {
+                Ok(Some(Ok(Ok(ws)))) => {
+                    set.abort_all();
+                    return Ok((RelayWsStream::Direct(Box::new(ws)), None));
+                }
+                Ok(Some(Ok(Err(e)))) => last_err = e,
+                Ok(Some(Err(_))) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    last_err = anyhow::anyhow!("timed out probing peer direct /ws/e2ee endpoints");
+                    break;
+                }
+            }
+        }
+        set.abort_all();
     }
 
     // 2. Relay endpoint reachable by this bridge host
@@ -823,23 +1416,59 @@ async fn connect_to_peer_daemon(
 )> {
     let mut last_err = anyhow::anyhow!("no reachable endpoints");
 
-    // 1. Direct WebSocket endpoints (only explicitly registered endpoints with stored Bearer secret)
-    for ep in &row.direct_endpoints {
-        match connect_direct_peer(ep, &row.pairing_secret, self_host_id, None).await {
-            Ok((info, tx, rx)) => {
-                if let Some(ref pinned) = row.host_id
-                    && pinned != &info.host_id
-                {
-                    last_err = anyhow::anyhow!(
-                        "direct endpoint `{ep}` belongs to `{}` instead of pinned `{pinned}`",
-                        info.host_id
-                    );
-                    continue;
+    // 1. Direct WebSocket endpoints (Happy-Eyeballs concurrent racing capped at 2.5s)
+    let direct_endpoints = prepare_direct_peer_endpoints(&row.direct_endpoints);
+    let peer_mesh_id = (!row.mesh_id.trim().is_empty()).then(|| row.mesh_id.clone());
+    if !direct_endpoints.is_empty() {
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, ep) in direct_endpoints.into_iter().enumerate() {
+            let secret = row.pairing_secret.clone();
+            let self_id = self_host_id.to_string();
+            let mid = peer_mesh_id.clone();
+            let stagger_ms = (idx as u64) * 60;
+            set.spawn(async move {
+                if stagger_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
                 }
-                return Ok((info, tx, rx));
-            }
-            Err(e) => last_err = e,
+                let res = match tokio::time::timeout(
+                    Duration::from_millis(1500),
+                    connect_direct_peer(&ep, &secret, &self_id, mid.as_deref(), None),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(anyhow::anyhow!("timeout connecting direct peer `{ep}`")),
+                };
+                (ep, res)
+            });
         }
+
+        let direct_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+        loop {
+            match tokio::time::timeout_at(direct_deadline, set.join_next()).await {
+                Ok(Some(Ok((ep, Ok((info, tx, rx)))))) => {
+                    if let Some(ref pinned) = row.host_id
+                        && pinned != &info.host_id
+                    {
+                        last_err = anyhow::anyhow!(
+                            "direct endpoint `{ep}` belongs to `{}` instead of pinned `{pinned}`",
+                            info.host_id
+                        );
+                        continue;
+                    }
+                    set.abort_all();
+                    return Ok((info, tx, rx));
+                }
+                Ok(Some(Ok((_, Err(e))))) => last_err = e,
+                Ok(Some(Err(_))) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    last_err = anyhow::anyhow!("timed out probing peer direct endpoints");
+                    break;
+                }
+            }
+        }
+        set.abort_all();
     }
 
     // 2. Noise NKpsk0 E2EE Relay fallback (supports `ws://`, `wss://`, and zero-port `ssh+relay://`)
@@ -849,6 +1478,7 @@ async fn connect_to_peer_daemon(
             &row.daemon_pubkey_b64,
             &row.pairing_secret,
             self_host_id,
+            peer_mesh_id.as_deref(),
         )
         .await
         {
@@ -867,8 +1497,14 @@ async fn connect_to_peer_daemon(
         match open_ssh_forward_tunnel(alias, row.remote_daemon_port.unwrap_or(6868)).await {
             Ok((local_port, guard)) => {
                 let url = format!("ws://127.0.0.1:{local_port}/ws");
-                match connect_direct_peer(&url, &row.pairing_secret, self_host_id, Some(guard))
-                    .await
+                match connect_direct_peer(
+                    &url,
+                    &row.pairing_secret,
+                    self_host_id,
+                    peer_mesh_id.as_deref(),
+                    Some(guard),
+                )
+                .await
                 {
                     Ok((info, tx, rx)) => return Ok((info, tx, rx)),
                     Err(e) => last_err = e,
@@ -885,6 +1521,7 @@ async fn connect_direct_peer(
     ws_url: &str,
     pairing_secret: &str,
     self_host_id: &str,
+    mesh_id: Option<&str>,
     ssh_guard: Option<SshForwardGuard>,
 ) -> anyhow::Result<(
     HostInfo,
@@ -917,9 +1554,17 @@ async fn connect_direct_peer(
         client_name: format!("Orbit Daemon Mesh ({self_host_id})"),
         protocol_version: PROTOCOL_VERSION,
         supports_zstd: true,
+        mesh_id: mesh_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        mesh_hosts: None,
     };
-    sink.send(TungMsg::Text(serde_json::to_string(&hello)?.into()))
-        .await?;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        sink.send(TungMsg::Text(serde_json::to_string(&hello)?.into())),
+    )
+    .await??;
 
     let host_info = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(Ok(msg)) = stream.next().await {
@@ -957,19 +1602,29 @@ async fn connect_direct_peer(
     });
 
     tokio::spawn(async move {
-        while let Some(Ok(msg)) = stream.next().await {
-            let decoded = match msg {
-                TungMsg::Text(t) => serde_json::from_str::<WireMessage>(&t).ok(),
-                TungMsg::Binary(b) if !b.is_empty() && b[0] == DIRECT_BIN_ZSTD_WIRE => {
-                    WireMessage::decode_zstd(&b[1..]).ok()
+        loop {
+            tokio::select! {
+                _ = in_tx.closed() => break,
+                item = stream.next() => {
+                    match item {
+                        Some(Ok(msg)) => {
+                            let decoded = match msg {
+                                TungMsg::Text(t) => serde_json::from_str::<WireMessage>(&t).ok(),
+                                TungMsg::Binary(b) if !b.is_empty() && b[0] == DIRECT_BIN_ZSTD_WIRE => {
+                                    WireMessage::decode_zstd(&b[1..]).ok()
+                                }
+                                TungMsg::Close(_) => break,
+                                _ => None,
+                            };
+                            if let Some(wire) = decoded
+                                && in_tx.send(wire).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Some(Err(_)) | None => break,
+                    }
                 }
-                TungMsg::Close(_) => break,
-                _ => None,
-            };
-            if let Some(wire) = decoded
-                && in_tx.send(wire).await.is_err()
-            {
-                break;
             }
         }
     });
@@ -982,6 +1637,7 @@ async fn connect_relay_peer(
     daemon_pubkey_b64: &str,
     pairing_secret: &str,
     self_host_id: &str,
+    mesh_id: Option<&str>,
 ) -> anyhow::Result<(
     HostInfo,
     mpsc::Sender<WireMessage>,
@@ -998,7 +1654,12 @@ async fn connect_relay_peer(
     let ws = connector.open_ws(&path).await?;
     let (mut sink, mut stream) = ws.split();
 
-    sink.send(TungMsg::Binary(msg1.into())).await?;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        sink.send(TungMsg::Binary(msg1.into())),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out sending Noise msg1"))??;
 
     let msg2 = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(item) = stream.next().await {
@@ -1033,10 +1694,20 @@ async fn connect_relay_peer(
         client_name: format!("Orbit Daemon Mesh ({self_host_id})"),
         protocol_version: PROTOCOL_VERSION,
         supports_zstd: true,
+        mesh_id: mesh_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        mesh_hosts: None,
     };
     let plain = hello.encode_e2ee(true)?;
     let ct = chan.lock().await.seal_record(&plain)?;
-    sink.send(TungMsg::Binary(ct.into())).await?;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        sink.send(TungMsg::Binary(ct.into())),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out sending E2EE Hello"))??;
 
     let host_info = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(Ok(m)) = stream.next().await {
@@ -1073,18 +1744,23 @@ async fn connect_relay_peer(
     });
 
     tokio::spawn(async move {
-        while let Some(Ok(m)) = stream.next().await {
-            match m {
-                TungMsg::Binary(ct) => {
-                    if let Ok(p) = chan.lock().await.open_record(&ct)
-                        && let Ok(wire) = WireMessage::decode_e2ee(&p)
-                        && in_tx.send(wire).await.is_err()
-                    {
-                        break;
+        loop {
+            tokio::select! {
+                _ = in_tx.closed() => break,
+                item = stream.next() => {
+                    match item {
+                        Some(Ok(TungMsg::Binary(ct))) => {
+                            if let Ok(p) = chan.lock().await.open_record(&ct)
+                                && let Ok(wire) = WireMessage::decode_e2ee(&p)
+                                && in_tx.send(wire).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Some(Ok(TungMsg::Close(_))) | Some(Err(_)) | None => break,
+                        Some(Ok(_)) => {}
                     }
                 }
-                TungMsg::Close(_) => break,
-                _ => {}
             }
         }
     });
@@ -1138,7 +1814,29 @@ pub async fn upgrade_all_saved_connected_hosts(
     target_version: &str,
     force: bool,
 ) -> anyhow::Result<Vec<RemotePeerUpgradeReport>> {
-    let saved = store.list_connected_hosts()?;
+    let meshes = store.list_distinct_connected_host_meshes()?;
+    if meshes.len() >= 2 {
+        anyhow::bail!(
+            "multiple meshes configured on this daemon ({}); pass explicit --mesh-id to upgrade",
+            meshes.join(", ")
+        );
+    }
+    let mesh_id = meshes
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| DEFAULT_MESH_ID.to_string());
+    upgrade_all_saved_connected_hosts_for_mesh(store, self_host_id, &mesh_id, target_version, force)
+        .await
+}
+
+pub async fn upgrade_all_saved_connected_hosts_for_mesh(
+    store: &OrbitStore,
+    self_host_id: &str,
+    mesh_id: &str,
+    target_version: &str,
+    force: bool,
+) -> anyhow::Result<Vec<RemotePeerUpgradeReport>> {
+    let saved = store.list_connected_hosts_for_mesh(mesh_id)?;
     let target = target_version
         .trim()
         .trim_start_matches(['v', 'V'])
@@ -1310,6 +2008,7 @@ mod tests {
                 labels: HashMap::new(),
                 attention: orbit_protocol::AttentionState::None,
                 last_activity_at: Some(now),
+                last_human_prompt_at: None,
                 queued_prompts: Vec::new(),
                 read_seq: 2,
                 is_pinned: false,
@@ -1343,6 +2042,9 @@ mod tests {
             mtime_unix_ms: Some(1),
             writable: true,
             line_ending: Some("lf".into()),
+            offset_bytes: 0,
+            next_offset_bytes: 13,
+            etag_mismatch: false,
         };
         let write_resp = WireMessage::WorkspaceFileWritten {
             request_id: req_id,
@@ -1516,5 +2218,185 @@ mod tests {
             }),
             Some(req_id)
         );
+    }
+
+    #[test]
+    fn prepare_direct_peer_endpoints_filters_tun_benchmark_and_orders_tiers() {
+        let prepared = prepare_direct_peer_endpoints(&[
+            "ws://198.18.0.1:6868/ws".into(),
+            "192.168.139.5:6868".into(),
+            "ws://192.168.50.50:6868/ws".into(),
+            "ws://198.19.10.1:6868/ws".into(),
+            "127.0.0.1:6868".into(),
+            "ws://192.168.50.50:6868/ws".into(),
+            "".into(),
+        ]);
+        assert_eq!(
+            prepared,
+            vec![
+                "ws://127.0.0.1:6868/ws",
+                "ws://192.168.50.50:6868/ws",
+                "ws://192.168.139.5:6868/ws",
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_response_request_id_recognizes_mesh_token_responses() {
+        let req_id = Uuid::new_v4();
+        let summary = orbit_protocol::MeshTokenSummary {
+            token_id: "mt_test".into(),
+            mesh_id: "mesh_alice".into(),
+            peer_host_id: "host_devbox".into(),
+            label: "Devbox".into(),
+            allowed_host_ids: vec![],
+            created_at: Utc::now(),
+            expires_at: None,
+            revoked_at: None,
+            last_used_at: None,
+        };
+        assert_eq!(
+            extract_response_request_id(&WireMessage::MeshTokenIssued {
+                request_id: req_id,
+                token: summary.clone(),
+                secret: "tok_secret".into(),
+            }),
+            Some(req_id)
+        );
+        assert_eq!(
+            extract_response_request_id(&WireMessage::MeshTokensSnapshot {
+                request_id: req_id,
+                tokens: vec![summary],
+            }),
+            Some(req_id)
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_mesh_members_lww_tombstones_colliding_labels_and_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(OrbitStore::open(dir.path().join("orbit.sqlite")).expect("open"));
+        let mgr = ConnectedHostsManager::new("host_devbox".into(), Arc::clone(&store));
+
+        // 1. Alice and Bob both register peers labeled "MacBook Pro" with distinct host_ids
+        let alice_members = vec![MeshMemberSpec {
+            host_id: "host_mac_alice".into(),
+            label: "MacBook Pro".into(),
+            daemon_pubkey_b64: "pk_alice".into(),
+            direct_endpoints: vec![],
+            relay_url: Some("wss://relay.example.com".into()),
+            auth_secret: "tok_alice".into(),
+            token_id: Some("mt_alice".into()),
+            ssh_alias: None,
+            remote_daemon_port: None,
+            hostname: Some("alice-mac.local".into()),
+            available_providers: vec![orbit_protocol::ProviderKind::ClaudeCode],
+            updated_at_ms: 100,
+        }];
+        let bob_members = vec![MeshMemberSpec {
+            host_id: "host_mac_bob".into(),
+            label: "MacBook Pro".into(),
+            daemon_pubkey_b64: "pk_bob".into(),
+            direct_endpoints: vec![],
+            relay_url: Some("wss://relay.example.com".into()),
+            auth_secret: "tok_bob".into(),
+            token_id: Some("mt_bob".into()),
+            ssh_alias: None,
+            remote_daemon_port: None,
+            hostname: Some("bob-mac.local".into()),
+            available_providers: vec![orbit_protocol::ProviderKind::Codex],
+            updated_at_ms: 100,
+        }];
+
+        let (alice_sum, _) = mgr
+            .sync_mesh_members("mesh_alice", alice_members, HashMap::new())
+            .await
+            .expect("sync alice");
+        assert_eq!(alice_sum.len(), 1);
+        assert_eq!(
+            alice_sum[0].available_providers,
+            vec![orbit_protocol::ProviderKind::ClaudeCode]
+        );
+        assert_eq!(alice_sum[0].hostname.as_deref(), Some("alice-mac.local"));
+
+        let (bob_sum, _) = mgr
+            .sync_mesh_members("mesh_bob", bob_members, HashMap::new())
+            .await
+            .expect("sync bob");
+        assert_eq!(bob_sum.len(), 1);
+
+        // Unscoped resolve must fail closed when >= 2 meshes exist
+        assert!(mgr.resolve_effective_mesh_id(None).is_err());
+        assert!(mgr.resolve_host_id("MacBook Pro").await.is_none());
+
+        // Scoped resolution disambiguates identical labels cleanly
+        let alice_scope = MeshScope::new("mesh_alice", []).expect("scope");
+        let bob_scope = MeshScope::new("mesh_bob", []).expect("scope");
+        assert_eq!(
+            mgr.resolve_host_id_for_scope(Some(&alice_scope), "MacBook Pro")
+                .await
+                .expect("resolve alice host")
+                .as_deref(),
+            Some("host_mac_alice")
+        );
+        assert_eq!(
+            mgr.resolve_host_id_for_scope(Some(&bob_scope), "MacBook Pro")
+                .await
+                .expect("resolve bob host")
+                .as_deref(),
+            Some("host_mac_bob")
+        );
+
+        // 2. Delete Alice's member at ts=200; stale iPhone sync at ts=150 MUST NOT resurrect it
+        let mut removals = HashMap::new();
+        removals.insert("host_mac_alice".to_string(), 200);
+        let (after_del, removed_regs) = mgr
+            .sync_mesh_members("mesh_alice", vec![], removals)
+            .await
+            .expect("delete");
+        assert!(after_del.is_empty());
+        assert_eq!(removed_regs.len(), 1);
+
+        let stale_iphone = vec![MeshMemberSpec {
+            host_id: "host_mac_alice".into(),
+            label: "MacBook Pro".into(),
+            daemon_pubkey_b64: "pk_alice".into(),
+            direct_endpoints: vec![],
+            relay_url: Some("wss://relay.example.com".into()),
+            auth_secret: "tok_old".into(),
+            token_id: Some("mt_old".into()),
+            ssh_alias: None,
+            remote_daemon_port: None,
+            hostname: Some("alice-mac.local".into()),
+            available_providers: vec![],
+            updated_at_ms: 150,
+        }];
+        let (after_stale, _) = mgr
+            .sync_mesh_members("mesh_alice", stale_iphone, HashMap::new())
+            .await
+            .expect("stale sync");
+        assert!(after_stale.is_empty());
+
+        // 3. Re-add at ts=300 clears tombstone cleanly
+        let re_add = vec![MeshMemberSpec {
+            host_id: "host_mac_alice".into(),
+            label: "Alice Mac Rebuilt".into(),
+            daemon_pubkey_b64: "pk_alice".into(),
+            direct_endpoints: vec![],
+            relay_url: Some("wss://relay.example.com".into()),
+            auth_secret: "tok_new".into(),
+            token_id: Some("mt_new".into()),
+            ssh_alias: None,
+            remote_daemon_port: None,
+            hostname: Some("alice-mac.local".into()),
+            available_providers: vec![],
+            updated_at_ms: 300,
+        }];
+        let (after_readd, _) = mgr
+            .sync_mesh_members("mesh_alice", re_add, HashMap::new())
+            .await
+            .expect("readd");
+        assert_eq!(after_readd.len(), 1);
+        assert_eq!(after_readd[0].label, "Alice Mac Rebuilt");
     }
 }

@@ -23,7 +23,7 @@ use orbit_client_core::{
 };
 use orbit_crypto::PairingOffer;
 use orbit_daemon::{
-    DaemonConfig, DaemonPersistedConfig, DaemonRuntime, discover_lan_ws_endpoints,
+    DaemonConfig, DaemonPersistedConfig, DaemonRuntime, advertised_direct_endpoints_for_listen,
     run_daemon_until_with_web,
 };
 use orbit_protocol::{
@@ -308,6 +308,9 @@ enum Commands {
         /// Also upgrade all connected remote Orbit hosts in the fleet mesh before upgrading this machine.
         #[arg(long)]
         all: bool,
+        /// Scope remote peer upgrades to a specific mesh_id (required if the daemon hosts multiple meshes).
+        #[arg(long)]
+        mesh_id: Option<String>,
     },
 
     /// Auto-discover `~/.ssh/config` or attach to an E2EE Relay, auto-deploy via SSH if given an SSH alias, and print Pairing Code.
@@ -1045,8 +1048,12 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             }
         }
 
-        Commands::Upgrade { force, all } => {
-            self_upgrade_cli(&home_dir, force, all).await?;
+        Commands::Upgrade {
+            force,
+            all,
+            mesh_id,
+        } => {
+            self_upgrade_cli(&home_dir, force, all, mesh_id.as_deref()).await?;
         }
 
         Commands::Quotas => {
@@ -1900,6 +1907,8 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                         handle: None,
                         auto_cluster: None,
                         acp_agent_id: acp_agent,
+                        labels: std::collections::HashMap::new(),
+                        mesh_scope: None,
                     },
                     Duration::from_secs(45),
                     |w| {
@@ -2546,13 +2555,7 @@ async fn wait_for_trycloudflare_host(log_path: &std::path::Path) -> anyhow::Resu
 }
 
 pub(crate) fn advertised_direct_endpoints(bind_ip: std::net::IpAddr, port: u16) -> Vec<String> {
-    if bind_ip.is_unspecified() {
-        discover_lan_ws_endpoints(port)
-    } else if bind_ip.is_ipv6() {
-        vec![format!("ws://[{bind_ip}]:{port}/ws")]
-    } else {
-        vec![format!("ws://{bind_ip}:{port}/ws")]
-    }
+    advertised_direct_endpoints_for_listen(SocketAddr::new(bind_ip, port))
 }
 
 /// Extract `(host, port)` from a plain `ws://` URL (`127.0.0.1`, `localhost`, `[::1]`, or explicit IP).
@@ -2674,6 +2677,7 @@ pub(crate) async fn connect_cli_server(
             relay_url: offer.relay_url,
             pairing_secret: offer.pairing_secret,
             pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
             state: HostConnectionState::Disconnected,
         };
         Ok(connect_smart(&profile, None).await?)

@@ -714,6 +714,18 @@ fn update_host_config(
 }
 
 #[tauri::command]
+fn set_host_mesh_participate(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    participate: bool,
+) -> Result<HostCardView, String> {
+    state
+        .core
+        .set_host_mesh_participate(&host_id, participate)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn update_host_relay(
     state: State<'_, DesktopAppState>,
     host_id: String,
@@ -834,7 +846,7 @@ fn list_directory(state: State<'_, DesktopAppState>, host_id: String, path: Opti
 
 #[tauri::command]
 fn connect_host(state: State<'_, DesktopAppState>, host_id: String) {
-    state.core.connect_host_async(host_id);
+    state.core.reconnect_host_async(host_id);
 }
 
 #[tauri::command]
@@ -1763,6 +1775,17 @@ fn update_orchestration_config(
     config: OrchestrationConfig,
 ) {
     state.core.update_orchestration_config(&host_id, config);
+}
+
+#[tauri::command]
+fn set_account_default_mode(
+    state: State<'_, DesktopAppState>,
+    mode: SessionMode,
+    updated_at_ms: Option<i64>,
+) {
+    state
+        .core
+        .set_account_default_mode(mode, updated_at_ms.unwrap_or(0));
 }
 
 #[tauri::command]
@@ -5321,6 +5344,7 @@ pub fn run() {
             pair_local_host,
             remove_host,
             update_host_config,
+            set_host_mesh_participate,
             update_host_relay,
             apply_relay_to_all_hosts,
             upgrade_remote_daemon,
@@ -5413,6 +5437,7 @@ pub fn run() {
             sync_fleet_connected_hosts,
             export_host_pairing_uri,
             update_orchestration_config,
+            set_account_default_mode,
             sync_orchestration_skills,
             list_managed_skills,
             read_managed_skill,

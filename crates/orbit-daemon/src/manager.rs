@@ -89,6 +89,8 @@ pub struct ForkAgentSpec {
     pub target: ForkTarget,
     pub title: Option<String>,
     pub initial_prompt: Option<String>,
+    /// True only when the fork's `initial_prompt` was submitted directly by a human (never MCP/router).
+    pub initial_prompt_from_human: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -135,7 +137,10 @@ pub enum DaemonBroadcast {
     WorkspaceScriptUpdated(WorkspaceScriptInfo),
     ScheduleUpdated(ScheduleSpec),
     ScheduleDeleted(String),
-    ConnectedHostRemoved(String),
+    ConnectedHostRemoved {
+        mesh_id: String,
+        registration_id: String,
+    },
     ProviderSubagentUpdated(ProviderSubagentDescriptor),
     ProviderSubagentTimelineLive(ProviderSubagentEvent),
     AgentRewound {
@@ -275,6 +280,7 @@ pub struct CreateAgentSpec {
     pub parent_agent_id: Option<String>,
     pub parent_host_id: Option<String>,
     pub initial_prompt_source: Option<crate::messaging::AgentPromptSource>,
+    pub initial_prompt_from_human: bool,
     pub profile_id: Option<String>,
     pub background: bool,
     pub auto_archive: bool,
@@ -285,6 +291,26 @@ pub struct CreateAgentSpec {
     pub handle: Option<String>,
     pub auto_cluster: Option<bool>,
     pub acp_agent_id: Option<String>,
+    pub mesh_scope: Option<orbit_protocol::MeshScope>,
+}
+
+/// Monotonically combine two optional [`orbit_protocol::MeshScope`]s, rejecting cross-mesh switches
+/// or empty host-allowlist intersections.
+pub(crate) fn attenuate_mesh_scope(
+    base: Option<&orbit_protocol::MeshScope>,
+    requested: Option<&orbit_protocol::MeshScope>,
+) -> anyhow::Result<Option<orbit_protocol::MeshScope>> {
+    match (base, requested) {
+        (None, None) => Ok(None),
+        (None, Some(req)) => Ok(orbit_protocol::MeshScope::new(
+            req.mesh_id.clone(),
+            req.allowed_host_ids.clone(),
+        )),
+        (Some(b), req) => b
+            .attenuate(req)
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("{e}")),
+    }
 }
 
 /// RAII guard tracking an in-flight `DriverEvent::PermissionRequest` while `PreToolUse` hooks
@@ -2720,7 +2746,9 @@ impl AgentOrchestrator {
         *self.personal_router.write().await = Some(router);
     }
 
-    async fn personal_router(&self) -> Option<Arc<crate::personal_router::PersonalRouterManager>> {
+    pub(crate) async fn personal_router(
+        &self,
+    ) -> Option<Arc<crate::personal_router::PersonalRouterManager>> {
         self.personal_router.read().await.clone()
     }
 
@@ -4348,6 +4376,12 @@ impl AgentOrchestrator {
             }
             let was_running = ag.status.is_foreground_busy();
             let was_initializing = matches!(ag.status, AgentStatus::Initializing);
+            let was_awaiting_permission =
+                matches!(ag.status, AgentStatus::AwaitingPermission { .. });
+            let persisted_perm_request_id = match &ag.status {
+                AgentStatus::AwaitingPermission { request_id, .. } => Some(request_id.clone()),
+                _ => None,
+            };
 
             match liveness {
                 StartupShimLiveness::AliveButBusy => {
@@ -4366,99 +4400,166 @@ impl AgentOrchestrator {
                     continue;
                 }
                 StartupShimLiveness::Attachable(surviving_sock) => {
-                    self.reconcile_pending_permissions_against_shim(&ag.agent_id, &surviving_sock)
+                    let reconciled_perms = self
+                        .reconcile_pending_permissions_against_shim(&ag.agent_id, &surviving_sock)
                         .await;
-                    self.hydrate_pending_permissions_from_store(Some(&ag.agent_id))
-                        .await;
-                    if let Ok((executable, _)) = self
-                        .resolve_launch_executable(ag.provider, ag.acp_agent_id.as_deref())
-                        .await
-                    {
-                        let aid = ag.agent_id.clone();
-                        let resume_ref = self
-                            .try_store(move |s| s.get_persistence_ref(&aid))
-                            .await
-                            .ok()
-                            .flatten();
-                        let launch_gen = self.bump_generation(&ag.agent_id).await;
-                        self.keep_awake
-                            .notify_agent_status(&ag.agent_id, &ag.status);
-                        if self
-                            .spawn_and_wire_driver(
-                                &ag, executable, resume_ref, None, false, None, true, launch_gen,
-                            )
-                            .await
-                            .is_ok()
-                        {
-                            if was_initializing {
-                                let aid_notice = ag.agent_id.clone();
-                                if let Ok(Some(ev)) = self
-                                    .with_store(move |s| {
-                                        let recent = s.fetch_recent_timeline(&aid_notice, 5).ok()?;
-                                        let latest_non_status = recent.iter().rev().find(|ev| {
-                                            !matches!(
-                                                ev.payload,
-                                                TimelinePayload::StatusChanged { .. }
-                                            )
-                                        });
-                                        if matches!(
-                                            latest_non_status.map(|ev| &ev.payload),
-                                            Some(
-                                                TimelinePayload::UserPrompt { .. }
-                                                    | TimelinePayload::AgentMessage {
-                                                        kind: orbit_protocol::AgentMessageKind::DirectMessage,
-                                                        ..
-                                                    }
-                                            )
-                                        ) {
-                                            let notice = TimelinePayload::Notice {
-                                                level: "warning".into(),
-                                                message: "Daemon restarted while this session was still initializing; the previous message was not delivered. Please resend it.".into(),
-                                            };
-                                            if let Ok((ev, true)) = s
-                                                .append_timeline_event_deduped(
-                                                    &aid_notice,
-                                                    1,
-                                                    None,
-                                                    notice,
-                                                )
-                                            {
-                                                return Some(ev);
-                                            }
-                                        }
-                                        None
-                                    })
-                                    .await
+                    let has_durable_perm_route = if was_awaiting_permission {
+                        if !reconciled_perms.is_empty() {
+                            true
+                        } else {
+                            let aid_perm = ag.agent_id.clone();
+                            let persisted_req_chk = persisted_perm_request_id.clone();
+                            self.try_store(move |s| {
+                                if !s
+                                    .list_pending_permission_requests(Some(&aid_perm))?
+                                    .is_empty()
                                 {
-                                    let _ =
-                                        self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+                                    return Ok::<bool, orbit_store::StoreError>(true);
                                 }
+                                if let Some(ref req_id) = persisted_req_chk {
+                                    let (_, gen_id) =
+                                        s.get_agent_shim_cursor_with_generation(&aid_perm);
+                                    if !gen_id.is_empty()
+                                        && s.list_resolved_permission_requests_for_generation(
+                                            &aid_perm, &gen_id,
+                                        )?
+                                        .iter()
+                                        .any(|r| r.request_id == *req_id)
+                                    {
+                                        return Ok(true);
+                                    }
+                                }
+                                Ok(false)
+                            })
+                            .await
+                            .unwrap_or(false)
+                        }
+                    } else {
+                        false
+                    };
+                    // #116 + PR-3 (R20-03/R21-04): If a surviving shim paused in
+                    // `AwaitingPermission` has NO durable `pending_permission_requests` route in
+                    // SQLite (e.g., upgraded from a pre-durable-route daemon), its JSON-RPC /
+                    // control correlation IDs are permanently gone. Stop only that legacy wedged
+                    // shim and fall through to settle its stale gates and normalize status to
+                    // `Closed` (preserving `persistence_ref`). When durable routes ARE present,
+                    // hydrate and reattach normally so the live gate remains answerable!
+                    if was_awaiting_permission && !has_durable_perm_route {
+                        if let Some(ref p) = primary {
+                            kill_existing_shim(p).await;
+                        }
+                        kill_existing_shim(&legacy).await;
+                        let still_on_disk = primary
+                            .as_ref()
+                            .is_none_or(|p| p.exists() || orbit_shim::pid_file_path(p).exists())
+                            || legacy.exists()
+                            || orbit_shim::pid_file_path(&legacy).exists();
+                        if !still_on_disk {
+                            protected_agents.remove(&ag.agent_id);
+                        }
+                        warn!(
+                            agent_id = %ag.agent_id,
+                            request_id = ?persisted_perm_request_id,
+                            "Stopped wedged legacy shim paused in AwaitingPermission with no durable route across daemon restart; settling stale gate"
+                        );
+                    } else {
+                        self.hydrate_pending_permissions_from_store(Some(&ag.agent_id))
+                            .await;
+                        if let Ok((executable, _)) = self
+                            .resolve_launch_executable(ag.provider, ag.acp_agent_id.as_deref())
+                            .await
+                        {
+                            let aid = ag.agent_id.clone();
+                            let resume_ref = self
+                                .try_store(move |s| s.get_persistence_ref(&aid))
+                                .await
+                                .ok()
+                                .flatten();
+                            let launch_gen = self.bump_generation(&ag.agent_id).await;
+                            self.keep_awake
+                                .notify_agent_status(&ag.agent_id, &ag.status);
+                            if self
+                                .spawn_and_wire_driver(
+                                    &ag, executable, resume_ref, None, false, None, true,
+                                    launch_gen,
+                                )
+                                .await
+                                .is_ok()
+                            {
+                                if was_initializing {
+                                    let aid_notice = ag.agent_id.clone();
+                                    if let Ok(Some(ev)) = self
+                                        .with_store(move |s| {
+                                            let recent =
+                                                s.fetch_recent_timeline(&aid_notice, 5).ok()?;
+                                            let latest_non_status = recent.iter().rev().find(|ev| {
+                                                !matches!(
+                                                    ev.payload,
+                                                    TimelinePayload::StatusChanged { .. }
+                                                )
+                                            });
+                                            if matches!(
+                                                latest_non_status.map(|ev| &ev.payload),
+                                                Some(
+                                                    TimelinePayload::UserPrompt { .. }
+                                                        | TimelinePayload::AgentMessage {
+                                                            kind: orbit_protocol::AgentMessageKind::DirectMessage,
+                                                            ..
+                                                        }
+                                                )
+                                            ) {
+                                                let notice = TimelinePayload::Notice {
+                                                    level: "warning".into(),
+                                                    message: "Daemon restarted while this session was still initializing; the previous message was not delivered. Please resend it.".into(),
+                                                };
+                                                if let Ok((ev, true)) = s
+                                                    .append_timeline_event_deduped(
+                                                        &aid_notice,
+                                                        1,
+                                                        None,
+                                                        notice,
+                                                    )
+                                                {
+                                                    return Some(ev);
+                                                }
+                                            }
+                                            None
+                                        })
+                                        .await
+                                    {
+                                        let _ = self
+                                            .broadcast_tx
+                                            .send(DaemonBroadcast::TimelineLive(ev));
+                                    }
+                                }
+                                info!(agent_id = %ag.agent_id, "Reattached surviving agent shim across daemon restart");
+                                continue;
                             }
-                            info!(agent_id = %ag.agent_id, "Reattached surviving agent shim across daemon restart");
+                        }
+                        // R18-01 / R19-02: If the surviving shim is STILL ALIVE (`AliveButBusy`
+                        // under stdin/channel saturation or transient executable/attach error),
+                        // preserve its process, status, attention, open segments, and cursor
+                        // generation for retry!
+                        let shim_still_alive = probe_existing_shim(&surviving_sock).await
+                            || orbit_shim::is_recorded_shim_alive(&surviving_sock);
+                        if shim_still_alive {
+                            tracing::warn!(
+                                agent_id = %ag.agent_id,
+                                "Surviving agent shim is alive but transiently busy during cold reattach; preserving session state and cursor generation"
+                            );
                             continue;
                         }
+                        self.keep_awake.mark_agent_idle(&ag.agent_id);
                     }
-                    // R18-01 / R19-02: If the surviving shim is STILL ALIVE (`AliveButBusy` under
-                    // stdin/channel saturation or transient executable/attach error), preserve its
-                    // process, status, attention, open segments, and cursor generation for retry!
-                    let shim_still_alive = probe_existing_shim(&surviving_sock).await
-                        || orbit_shim::is_recorded_shim_alive(&surviving_sock);
-                    if shim_still_alive {
-                        tracing::warn!(
-                            agent_id = %ag.agent_id,
-                            "Surviving agent shim is alive but transiently busy during cold reattach; preserving session state and cursor generation"
-                        );
-                        continue;
-                    }
-                    self.keep_awake.mark_agent_idle(&ag.agent_id);
                 }
                 StartupShimLiveness::ConfirmedDead => {}
             }
 
-            // R39-03 / R39-04: Only confirmed-dead instances reach here (`AliveButBusy` and
-            // still-alive `Attachable` shims hit `continue` above). Replay any persisted peer
-            // control receipts first, then converge truly orphaned pending ops to terminal state
-            // (`write_failed` / `cancelled`) regardless of whether `ag.status` was already Closed.
+            // R39-03 / R39-04: Only confirmed-dead instances (or wedged legacy AwaitingPermission
+            // shims stopped above) reach here (`AliveButBusy` and still-alive `Attachable` shims
+            // hit `continue` above). Replay any persisted peer control receipts first, then
+            // converge truly orphaned pending ops to terminal state (`write_failed` / `cancelled`)
+            // regardless of whether `ag.status` was already Closed.
             self.finalize_dead_agent_control_ops(
                 &ag.agent_id,
                 None,
@@ -4466,9 +4567,11 @@ impl AgentOrchestrator {
             )
             .await;
 
-            // No surviving live shim -> normalize stale transient statuses to `Closed`, clear any
-            // orphaned `Permission` attention (no live gate can survive without a shim), and settle
-            // any orphaned `Running` background-task tool calls in place so they never resurrect.
+            // No surviving live shim (or wedged legacy AwaitingPermission shim stopped above) ->
+            // normalize stale transient statuses to `Closed`, settle any orphaned timeline
+            // permission/question gates, clear orphaned `Permission` attention, and settle
+            // orphaned `Running` background tool calls in place so ghost approvals or running
+            // cards never resurrect.
             let should_close_status = matches!(
                 ag.status,
                 AgentStatus::Running { .. }
@@ -4476,8 +4579,10 @@ impl AgentOrchestrator {
                     | AgentStatus::AwaitingPermission { .. }
                     | AgentStatus::AutonomousWakeup { .. }
             );
-            let clear_stale_permission = ag.attention == AttentionState::Permission;
+            let clear_stale_permission =
+                ag.attention == AttentionState::Permission || was_awaiting_permission;
             let aid_cleanup = ag.agent_id.clone();
+            let epoch_cleanup = u32::try_from(ag.timeline_epoch.max(1)).unwrap_or(u32::MAX);
             let _ = self
                 .with_store(move |s| {
                     if let Ok(stale_bg) = s.list_running_background_tool_calls(&aid_cleanup)
@@ -4488,6 +4593,49 @@ impl AgentOrchestrator {
                             .map(|(cid, _, _)| (cid, ToolCallStatus::Failed))
                             .collect();
                         let _ = s.settle_timeline_tool_calls_in_place(&aid_cleanup, &settlements);
+                    }
+                    if let Ok((mut open_perms, open_questions)) =
+                        s.list_unresolved_timeline_gates(&aid_cleanup)
+                    {
+                        if let Some(ref persisted_req_id) = persisted_perm_request_id
+                            && !open_perms.iter().any(|id| id == persisted_req_id)
+                            && !open_questions.iter().any(|id| id == persisted_req_id)
+                        {
+                            open_perms.push(persisted_req_id.clone());
+                        }
+                        for request_id in open_perms {
+                            let _ = s.append_timeline_event(
+                                &aid_cleanup,
+                                epoch_cleanup,
+                                None,
+                                TimelinePayload::PermissionResolved {
+                                    request_id,
+                                    decision: "cancelled".into(),
+                                },
+                            );
+                        }
+                        for request_id in open_questions {
+                            let _ = s.append_timeline_event(
+                                &aid_cleanup,
+                                epoch_cleanup,
+                                None,
+                                TimelinePayload::QuestionResolved {
+                                    request_id,
+                                    answers: Vec::new(),
+                                },
+                            );
+                        }
+                    }
+                    if was_awaiting_permission {
+                        let _ = s.append_timeline_event_deduped(
+                            &aid_cleanup,
+                            epoch_cleanup,
+                            None,
+                            TimelinePayload::Notice {
+                                level: "warning".into(),
+                                message: "Daemon restarted while awaiting approval; the pending request was cancelled. Send a follow-up message to continue.".into(),
+                            },
+                        );
                     }
                     if should_close_status {
                         let _ = s.update_agent_status(&aid_cleanup, &AgentStatus::Closed);
@@ -4510,7 +4658,18 @@ impl AgentOrchestrator {
                     let ag_id = ag.agent_id.clone();
                     let resume_prompt = cfg.resume_prompt.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = mgr.send_prompt(&ag_id, resume_prompt).await {
+                        if let Err(e) = mgr
+                            .send_prompt_with_options_with_human_flag(
+                                &ag_id,
+                                resume_prompt,
+                                None,
+                                Vec::new(),
+                                ActiveTurnBehavior::Steer,
+                                None,
+                                false,
+                            )
+                            .await
+                        {
                             warn!(agent_id = %ag_id, error = %e, "Startup resume failed");
                         }
                     });
@@ -5545,6 +5704,7 @@ impl AgentOrchestrator {
 
         // Inherit workspace & background visibility when invoked by a parent agent
         let mut routed_by_local_router: Option<String> = None;
+        let mut parent_mesh_scope: Option<orbit_protocol::MeshScope> = None;
         let parent_agent = match spec.parent_agent_id.clone() {
             Some(pid) if spec.parent_host_id.is_none() => {
                 let p = self
@@ -5552,6 +5712,7 @@ impl AgentOrchestrator {
                     .await
                     .ok()
                     .flatten();
+                parent_mesh_scope = p.as_ref().and_then(AgentSummary::mesh_scope);
                 if let Some(ref ag) = p
                     && ag.is_personal_router()
                 {
@@ -5566,6 +5727,11 @@ impl AgentOrchestrator {
             }
             _ => None,
         };
+        let labels_scope = orbit_protocol::MeshScope::from_labels(&initial_labels);
+        let scope_after_labels =
+            attenuate_mesh_scope(parent_mesh_scope.as_ref(), labels_scope.as_ref())?;
+        let effective_mesh_scope =
+            attenuate_mesh_scope(scope_after_labels.as_ref(), spec.mesh_scope.as_ref())?;
         let effective_background =
             spec.background || parent_agent.as_ref().is_some_and(|p| p.background);
 
@@ -5589,6 +5755,9 @@ impl AgentOrchestrator {
 
         let mut agent_cwd_override: Option<String> = None;
         let mut agent_labels: HashMap<String, String> = initial_labels;
+        if let Some(ref sc) = effective_mesh_scope {
+            sc.write_labels(&mut agent_labels);
+        }
         if let Some(router_id) = routed_by_local_router {
             agent_labels.insert(orbit_protocol::LABEL_ROUTED_BY_AGENT.into(), router_id);
         }
@@ -5886,6 +6055,7 @@ impl AgentOrchestrator {
             labels: agent_labels,
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -5990,6 +6160,9 @@ impl AgentOrchestrator {
             let tid_p = tid.clone();
             let badges_p = spec.initial_badges;
             let initial_prompt_source = spec.initial_prompt_source;
+            let record_initial_human_prompt = spec.initial_prompt_from_human
+                && summary.parent_agent_id.is_none()
+                && initial_prompt_source.is_none();
             let mark_read = summary.parent_agent_id.is_none() && initial_prompt_source.is_none();
             let dispatched_ms = Utc::now().timestamp_millis();
             let (ev, final_ag) = self
@@ -6020,6 +6193,9 @@ impl AgentOrchestrator {
                     };
                     let ev = s.append_timeline_event(&aid_p, 1, Some(&tid_p), payload)?;
                     let prompt_seq = ev.seq;
+                    if record_initial_human_prompt {
+                        let _ = s.touch_agent_human_prompt_at(&aid_p, ev.timestamp);
+                    }
                     // Authoritative multi-device sync: human's own prompt is already read by the creator.
                     if mark_read {
                         let _ = s.mark_agent_read_seq(&aid_p, Some(prompt_seq));
@@ -6208,16 +6384,17 @@ impl AgentOrchestrator {
     ) -> anyhow::Result<ForkAgentOutcome> {
         let norm_parent_host =
             caller_parent_host_id.filter(|h| !h.trim().is_empty() && h != &self.host_id);
+        let mut caller_mesh_scope: Option<orbit_protocol::MeshScope> = None;
         let (effective_parent_agent, local_routed_by) = if norm_parent_host.is_none()
             && let Some(ref pid) = caller_parent_agent_id
-            && self
-                .store
-                .get_agent(pid)
-                .ok()
-                .flatten()
-                .is_some_and(|p| p.is_personal_router())
+            && let Some(parent_ag) = self.store.get_agent(pid).ok().flatten()
         {
-            (None, Some(pid.clone()))
+            caller_mesh_scope = parent_ag.mesh_scope();
+            if parent_ag.is_personal_router() {
+                (None, Some(pid.clone()))
+            } else {
+                (caller_parent_agent_id, None)
+            }
         } else {
             (caller_parent_agent_id, None)
         };
@@ -6237,6 +6414,8 @@ impl AgentOrchestrator {
                 Ok((source, source_ws))
             })
             .await?;
+        let inherited_fork_mesh_scope =
+            attenuate_mesh_scope(caller_mesh_scope.as_ref(), source.mesh_scope().as_ref())?;
 
         let initial_prompt_text = spec
             .initial_prompt
@@ -6447,6 +6626,9 @@ impl AgentOrchestrator {
         );
 
         let mut labels = HashMap::new();
+        if let Some(ref sc) = inherited_fork_mesh_scope {
+            sc.write_labels(&mut labels);
+        }
         if explicit_title.is_some() {
             labels.insert("orbit.title_locked".into(), "1".into());
         }
@@ -6522,6 +6704,7 @@ impl AgentOrchestrator {
             labels,
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -6555,6 +6738,7 @@ impl AgentOrchestrator {
             let new_agent_id_db = new_agent_id.clone();
             let up_to_seq_db = spec.up_to_seq;
             let initial_prompt_db = initial_prompt_text.clone();
+            let initial_prompt_from_human_db = spec.initial_prompt_from_human;
             self.try_store(move |s| -> anyhow::Result<ForkDbSetup> {
                 s.upsert_agent(&initial_summary_db, None)?;
 
@@ -6598,6 +6782,10 @@ impl AgentOrchestrator {
                         },
                     )?;
                     let prompt_seq = ev.seq;
+                    if initial_prompt_from_human_db && initial_summary_db.parent_agent_id.is_none()
+                    {
+                        let _ = s.touch_agent_human_prompt_at(&new_agent_id_db, ev.timestamp);
+                    }
                     let _ = s.mark_agent_read_seq(&new_agent_id_db, Some(prompt_seq));
                     Some(ForkInitialPromptEvent {
                         turn_id,
@@ -6956,12 +7144,57 @@ impl AgentOrchestrator {
         behavior: ActiveTurnBehavior,
         message_id: Option<String>,
     ) -> anyhow::Result<()> {
+        self.send_prompt_with_options_with_human_flag(
+            agent_id,
+            prompt,
+            display_prompt,
+            badges,
+            behavior,
+            message_id,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_prompt_with_options_with_human_flag(
+        self: &Arc<Self>,
+        agent_id: &str,
+        prompt: String,
+        display_prompt: Option<String>,
+        badges: Vec<PromptBadge>,
+        behavior: ActiveTurnBehavior,
+        message_id: Option<String>,
+        record_human_prompt: bool,
+    ) -> anyhow::Result<()> {
         let aid = agent_id.to_string();
         let existing_agent = self
             .try_store(move |s| s.get_agent(&aid))
             .await
             .ok()
             .flatten();
+        // Server-authoritative non-destructive queueing guard:
+        // 1. Option A: Never interrupt or scramble timeline while a human permission/question gate is live.
+        // 2. Personal Router: Follow-ups sent while a turn is active queue non-destructively so
+        //    Claude Code / Hermes ACP turns are never killed or misattributed even across fast double-texts.
+        if matches!(behavior, ActiveTurnBehavior::Steer)
+            && let Some(ref ag) = existing_agent
+        {
+            let awaiting_gate = matches!(ag.status, AgentStatus::AwaitingPermission { .. })
+                || self.has_pending_human_gates(agent_id).await;
+            let pa_busy = ag.is_personal_router() && ag.status.is_foreground_busy();
+            if awaiting_gate || pa_busy {
+                return Box::pin(self.enqueue_user_prompt_with_human_flag(
+                    agent_id,
+                    prompt,
+                    display_prompt,
+                    badges,
+                    message_id,
+                    record_human_prompt,
+                ))
+                .await;
+            }
+        }
         let checked_prompt = self
             .run_pre_prompt_submit_hook(agent_id, existing_agent.as_ref(), prompt)
             .await?;
@@ -6976,6 +7209,8 @@ impl AgentOrchestrator {
             behavior,
             message_id,
             existing_agent,
+            record_human_prompt,
+            false,
         )
         .await
     }
@@ -6990,6 +7225,8 @@ impl AgentOrchestrator {
         behavior: ActiveTurnBehavior,
         message_id: Option<String>,
         existing_agent: Option<AgentSummary>,
+        record_human_prompt: bool,
+        _allow_redeliver_if_persisted: bool,
     ) -> anyhow::Result<()> {
         // Sending a human prompt acknowledges unread attention and unarchives if needed
         if let Some(ref ag) = existing_agent
@@ -7003,6 +7240,7 @@ impl AgentOrchestrator {
             .await
             .get(agent_id)
             .is_some_and(|e| !e.cmd_tx.is_closed());
+        let has_pending_gates = self.has_pending_human_gates(agent_id).await;
         // R27-03 / N28-02: When an explicit `message_id` is provided, inspect durable settlement
         // and dead-shim recovery BEFORE calling `get_or_resume_driver` so:
         // 1. Already-settled retries (UserPrompt committed, zero pending dispatch/checkpoint/
@@ -7015,7 +7253,9 @@ impl AgentOrchestrator {
             let mid_chk = retry_mid.clone();
             let (has_up, pre_row_opt, has_cp) = self
                 .try_store(move |s| -> anyhow::Result<_> {
-                    let has_up = s.has_user_prompt_message_id(&aid_chk, &mid_chk)?;
+                    let has_up = s.has_user_prompt_message_id(&aid_chk, &mid_chk)?
+                        || (!mid_chk.starts_with("u_q_")
+                            && s.has_user_prompt_message_id(&aid_chk, &format!("u_q_{mid_chk}"))?);
                     let row = s.get_pending_prompt_dispatch(&aid_chk, &mid_chk)?;
                     let has_cp = s.get_turn_replay_checkpoint(&aid_chk, &mid_chk)?.is_some();
                     Ok((has_up, row, has_cp))
@@ -7063,7 +7303,9 @@ impl AgentOrchestrator {
         let aid_db = agent_id.to_string();
         let handoff_context = self
             .try_store(move |s| -> anyhow::Result<Option<String>> {
-                let _ = s.set_agent_attention(&aid_db, AttentionState::None);
+                if !has_pending_gates {
+                    let _ = s.set_agent_attention(&aid_db, AttentionState::None);
+                }
                 let _ = s.touch_agent_activity(&aid_db, Utc::now());
                 let needs_handoff = !is_live && s.get_persistence_ref(&aid_db)?.is_none();
                 Ok(if needs_handoff {
@@ -7082,6 +7324,8 @@ impl AgentOrchestrator {
             handoff_context,
             behavior,
             message_id,
+            record_human_prompt,
+            false,
         )
         .await
     }
@@ -7096,6 +7340,26 @@ impl AgentOrchestrator {
         display_prompt: Option<String>,
         badges: Vec<PromptBadge>,
         queue_id: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.enqueue_user_prompt_with_human_flag(
+            agent_id,
+            prompt,
+            display_prompt,
+            badges,
+            queue_id,
+            true,
+        )
+        .await
+    }
+
+    async fn enqueue_user_prompt_with_human_flag(
+        self: &Arc<Self>,
+        agent_id: &str,
+        prompt: String,
+        display_prompt: Option<String>,
+        badges: Vec<PromptBadge>,
+        queue_id: Option<String>,
+        record_human_prompt: bool,
     ) -> anyhow::Result<()> {
         let aid = agent_id.to_string();
         let ag = self
@@ -7114,13 +7378,14 @@ impl AgentOrchestrator {
             || self.has_pending_human_gates(agent_id).await;
         if !is_busy {
             return self
-                .send_prompt_with_options(
+                .send_prompt_with_options_with_human_flag(
                     agent_id,
                     prompt,
                     display_prompt,
                     badges,
                     ActiveTurnBehavior::Steer,
                     Some(stable_msg_id),
+                    record_human_prompt,
                 )
                 .await;
         }
@@ -7131,7 +7396,14 @@ impl AgentOrchestrator {
             let queue_lock = self.agent_queue_lock(agent_id).await;
             let _queue_guard = queue_lock.lock().await;
             self.try_store(move |s| -> anyhow::Result<_> {
-                let saved = s.enqueue_agent_prompt(&aid_enq, &qid, &prompt, &visible, &badges)?;
+                let saved = s.enqueue_agent_prompt_with_human_flag(
+                    &aid_enq,
+                    &qid,
+                    &prompt,
+                    &visible,
+                    &badges,
+                    record_human_prompt,
+                )?;
                 let busy = s.get_agent(&aid_enq)?.is_some_and(|cur| {
                     cur.status.is_foreground_busy()
                         || matches!(cur.status, AgentStatus::AwaitingPermission { .. })
@@ -7163,14 +7435,17 @@ impl AgentOrchestrator {
                     .send(DaemonBroadcast::AgentUpdated(updated));
             }
             if let Some(item) = taken {
+                // `enqueue_agent_prompt_with_human_flag` already recorded `last_human_prompt_at`
+                // atomically when persisting the queue entry; do not double-advance on immediate drain.
                 return self
-                    .send_prompt_with_options(
+                    .send_prompt_with_options_with_human_flag(
                         agent_id,
                         item.wire_prompt,
                         Some(item.display_prompt),
                         item.badges,
                         ActiveTurnBehavior::Steer,
                         Some(format!("u_q_{}", item.queue_id)),
+                        false,
                     )
                     .await;
             }
@@ -9222,7 +9497,7 @@ impl AgentOrchestrator {
         // Legacy desktop explicit flush contract (`steer_only_if_no_pending_gates == false`):
         // consumes the queued prompt, cancels any blocking permission/question gates with
         // `ActiveTurnBehavior::Interrupt` (or steers a normally running turn with `Steer`),
-        // and preserves original failure semantics without auto-requeueing on dispatch error.
+        // and re-queues the prompt at the front on dispatch failure (#106/#118).
         let aid_take = agent_id.to_string();
         let qid_take = queue_id.to_string();
         let (item_opt, updated_opt) = {
@@ -9272,6 +9547,8 @@ impl AgentOrchestrator {
         } else {
             ActiveTurnBehavior::Steer
         };
+        // Do not re-advance `last_human_prompt_at` when flushing an already-enqueued prompt.
+        let restore_item = item.clone();
         let res = self
             .send_prompt_with_options_after_hook(
                 agent_id,
@@ -9281,10 +9558,26 @@ impl AgentOrchestrator {
                 behavior,
                 Some(format!("u_q_{}", item.queue_id)),
                 existing_agent,
+                false,
+                true,
             )
             .await;
-        if res.is_err() && should_interrupt {
-            self.suppress_auto_drain.write().await.remove(agent_id);
+        if res.is_err() {
+            if should_interrupt {
+                self.suppress_auto_drain.write().await.remove(agent_id);
+            }
+            let aid_requeue = agent_id.to_string();
+            if let Ok(Some(restored_ag)) = self
+                .with_store(move |s| {
+                    let _ = s.requeue_agent_prompt_front(&aid_requeue, &restore_item);
+                    s.get_agent(&aid_requeue).ok().flatten()
+                })
+                .await
+            {
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::AgentUpdated(restored_ag));
+            }
         }
         res
     }
@@ -10140,7 +10433,7 @@ impl AgentOrchestrator {
                 .entries
                 .first()
                 .map_or("", |entry| entry.body.as_str());
-            self.with_first_turn_memory(&ag.cwd, query, batch.wire_prompt)
+            self.with_first_turn_memory_for_agent(&ag, query, batch.wire_prompt)
                 .await
         } else {
             batch.wire_prompt
@@ -10320,13 +10613,13 @@ impl AgentOrchestrator {
         let prompt_state = self
             .try_store(move |s| -> anyhow::Result<_> {
                 let first_turn = !s.has_prompt_history(&aid_cwd)?;
-                Ok(s.get_agent(&aid_cwd)?.map(|ag| (ag.cwd, first_turn)))
+                Ok(s.get_agent(&aid_cwd)?.map(|ag| (ag, first_turn)))
             })
             .await
             .ok()
             .flatten();
-        let tree_oid = if let Some((cwd_str, _)) = &prompt_state {
-            capture_git_tree_snapshot(Path::new(cwd_str)).await
+        let tree_oid = if let Some((ag, _)) = &prompt_state {
+            capture_git_tree_snapshot(Path::new(&ag.cwd)).await
         } else {
             None
         };
@@ -10335,8 +10628,8 @@ impl AgentOrchestrator {
             None => sanitized.clone(),
         };
         let with_handoff = match prompt_state {
-            Some((cwd, true)) => {
-                self.with_first_turn_memory(&cwd, &prompt, with_handoff)
+            Some((ag, true)) => {
+                self.with_first_turn_memory_for_agent(&ag, &prompt, with_handoff)
                     .await
             }
             _ => with_handoff,
@@ -10363,6 +10656,7 @@ impl AgentOrchestrator {
         agent_id: &str,
         prepared: PreparedUserPromptDispatch,
         behavior: ActiveTurnBehavior,
+        record_human_prompt: bool,
     ) -> anyhow::Result<(
         Option<(TimelineEvent, Option<AgentSummary>)>,
         Option<orbit_store::StoredDriverDeferredPrompt>,
@@ -10372,7 +10666,11 @@ impl AgentOrchestrator {
         let aid_dup = agent_id.to_string();
         let msg_id_check = prepared.msg_id.clone();
         let duplicate_prompt = self
-            .try_store(move |s| s.has_user_prompt_message_id(&aid_dup, &msg_id_check))
+            .try_store(move |s| -> anyhow::Result<bool> {
+                Ok(s.has_user_prompt_message_id(&aid_dup, &msg_id_check)?
+                    || (!msg_id_check.starts_with("u_q_")
+                        && s.has_user_prompt_message_id(&aid_dup, &format!("u_q_{msg_id_check}"))?))
+            })
             .await
             .unwrap_or(false);
         if duplicate_prompt {
@@ -10835,6 +11133,11 @@ impl AgentOrchestrator {
                         tree_oid: tree_oid.as_deref(),
                     },
                 )?;
+                if record_human_prompt
+                    && let orbit_store::ProtectiveQueueCommitOutcome::Committed(ref ev) = outcome
+                {
+                    let _ = s.touch_agent_human_prompt_at(&aid_persist, ev.timestamp);
+                }
                 let read_ag = s.get_agent(&aid_persist).ok().flatten();
                 Ok((outcome, read_ag))
             })
@@ -10864,6 +11167,8 @@ impl AgentOrchestrator {
         handoff_context: Option<String>,
         behavior: ActiveTurnBehavior,
         message_id: Option<String>,
+        record_human_prompt: bool,
+        _allow_redeliver_if_persisted: bool,
     ) -> anyhow::Result<()> {
         let prepared = self
             .prepare_user_prompt_dispatch(
@@ -10878,7 +11183,7 @@ impl AgentOrchestrator {
         let committed_msg_id = prepared.msg_id.clone();
         let committed_turn_id = prepared.turn_id.clone();
         let (committed_opt, deferred_driver_prompt) = self
-            .commit_prepared_user_prompt_dispatch(agent_id, prepared, behavior)
+            .commit_prepared_user_prompt_dispatch(agent_id, prepared, behavior, record_human_prompt)
             .await?;
         if let Some((ev, read_ag_opt)) = committed_opt {
             if let Some(read_ag) = read_ag_opt {
@@ -11005,7 +11310,7 @@ impl AgentOrchestrator {
     }
 
     async fn cancel_pending_permissions_and_questions(&self, agent_id: &str) {
-        let cancelled_perms: Vec<String> = {
+        let mut cancelled_perms: Vec<String> = {
             let mut guard = self.pending_permissions.write().await;
             let req_ids: Vec<String> = guard
                 .keys()
@@ -11015,24 +11320,48 @@ impl AgentOrchestrator {
             guard.retain(|(aid, _), _| aid != agent_id);
             req_ids
         };
-        let cancelled_questions = self
+        let mut cancelled_questions = self
             .pending_questions
             .write()
             .await
             .remove(agent_id)
             .unwrap_or_default();
         let clear_attn = !self.has_pending_human_gates(agent_id).await;
-        if cancelled_perms.is_empty() && cancelled_questions.is_empty() && !clear_attn {
-            return;
-        }
         let aid = agent_id.to_string();
         if let Ok((evs, updated_opt)) = self
             .with_store(move |s| {
+                let persisted_ag = s.get_agent(&aid).ok().flatten();
+                let epoch = persisted_ag
+                    .as_ref()
+                    .map(|a| u32::try_from(a.timeline_epoch.max(1)).unwrap_or(u32::MAX))
+                    .unwrap_or(1);
+                if let Ok((open_perms, open_questions)) = s.list_unresolved_timeline_gates(&aid) {
+                    for req_id in open_perms {
+                        if !cancelled_perms.iter().any(|id| id == &req_id) {
+                            cancelled_perms.push(req_id);
+                        }
+                    }
+                    for req_id in open_questions {
+                        if !cancelled_questions.iter().any(|id| id == &req_id) {
+                            cancelled_questions.push(req_id);
+                        }
+                    }
+                }
+                if let Some(AgentStatus::AwaitingPermission { request_id, .. }) =
+                    persisted_ag.as_ref().map(|a| &a.status)
+                    && !cancelled_perms.iter().any(|id| id == request_id)
+                    && !cancelled_questions.iter().any(|id| id == request_id)
+                {
+                    cancelled_perms.push(request_id.clone());
+                }
+                if cancelled_perms.is_empty() && cancelled_questions.is_empty() && !clear_attn {
+                    return (Vec::new(), None);
+                }
                 let mut out = Vec::new();
                 for request_id in cancelled_perms {
                     if let Ok(ev) = s.append_timeline_event(
                         &aid,
-                        1,
+                        epoch,
                         None,
                         TimelinePayload::PermissionResolved {
                             request_id,
@@ -11045,7 +11374,7 @@ impl AgentOrchestrator {
                 for request_id in cancelled_questions {
                     if let Ok(ev) = s.append_timeline_event(
                         &aid,
-                        1,
+                        epoch,
                         None,
                         TimelinePayload::QuestionResolved {
                             request_id,
@@ -11087,25 +11416,38 @@ impl AgentOrchestrator {
         agent_id: &str,
         preserve_queue: bool,
     ) -> anyhow::Result<()> {
+        let aid_status = agent_id.to_string();
+        let persisted_before = self
+            .try_store(move |s| s.get_agent(&aid_status))
+            .await
+            .ok()
+            .flatten();
+        let has_live_gates = self.has_pending_human_gates(agent_id).await;
+        let has_evaluating_perm = self
+            .evaluating_permissions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|(aid, _)| aid == agent_id);
+        let ghost_awaiting_gate = !has_live_gates
+            && !has_evaluating_perm
+            && persisted_before
+                .as_ref()
+                .is_some_and(|ag| matches!(ag.status, AgentStatus::AwaitingPermission { .. }));
+
         if preserve_queue {
             self.suppress_auto_drain.write().await.remove(agent_id);
         } else {
-            let aid_chk = agent_id.to_string();
-            let has_active_or_gate = self.has_pending_human_gates(agent_id).await
-                || self
-                    .try_store(move |s| s.get_agent(&aid_chk))
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|ag| {
-                        matches!(
-                            ag.status,
-                            AgentStatus::Initializing
-                                | AgentStatus::Running { .. }
-                                | AgentStatus::AwaitingPermission { .. }
-                                | AgentStatus::AutonomousWakeup { .. }
-                        )
-                    });
+            let has_active_or_gate = has_live_gates
+                || persisted_before.as_ref().is_some_and(|ag| {
+                    matches!(
+                        ag.status,
+                        AgentStatus::Initializing
+                            | AgentStatus::Running { .. }
+                            | AgentStatus::AwaitingPermission { .. }
+                            | AgentStatus::AutonomousWakeup { .. }
+                    )
+                });
             if has_active_or_gate {
                 self.suppress_auto_drain
                     .write()
@@ -11126,14 +11468,27 @@ impl AgentOrchestrator {
             .unwrap_or_else(|p| p.into_inner())
             .remove(agent_id);
         if let Some(tx) = self.live_agent_tx(agent_id).await {
-            let cmd = if preserve_queue {
-                DriverCommand::InterruptAndDrainQueue
-            } else {
-                DriverCommand::Interrupt
-            };
-            let _ = tx.send(cmd).await;
-            if had_pending_initial {
+            if ghost_awaiting_gate {
+                // Persisted status is `AwaitingPermission` with zero live pending/evaluating gates
+                // in daemon memory — the driver cannot satisfy a missing gate on `Interrupt`. Tear
+                // down the wedged runtime cleanly and settle to `Idle` so the user can continue.
+                let _ = self
+                    .stop_and_wait_driver_with_cleanup(
+                        agent_id,
+                        PendingGateCleanup::ResolveInTimeline,
+                    )
+                    .await;
                 self.settle_initializing_agent_idle(agent_id).await;
+            } else {
+                let cmd = if preserve_queue {
+                    DriverCommand::InterruptAndDrainQueue
+                } else {
+                    DriverCommand::Interrupt
+                };
+                let _ = tx.send(cmd).await;
+                if had_pending_initial {
+                    self.settle_initializing_agent_idle(agent_id).await;
+                }
             }
         } else {
             let aid = agent_id.to_string();
@@ -11746,6 +12101,12 @@ impl AgentOrchestrator {
 
         let clean_handle = handle.map(|h| sanitize_handle(&h));
         let mut effective_labels = labels;
+        if let Some(ref mut map) = effective_labels {
+            // `orbit.mesh_id` and `orbit.mesh_hosts` define security isolation and are immutable
+            // after agent creation.
+            map.remove(orbit_protocol::LABEL_MESH_ID);
+            map.remove(orbit_protocol::LABEL_MESH_HOSTS);
+        }
         // Explicit user/API title edits automatically lock the title against future AI auto-naming
         // unless the caller explicitly sets `orbit.title_locked` (e.g. `""` to unlock).
         if title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
@@ -12650,11 +13011,86 @@ impl AgentOrchestrator {
                 return Err(sql_err);
             }
         } else {
-            // R20-03: Never silently report `Ok(())` or wipe a pending permission gate / attention
-            // state when no live driver is attached to deliver the decision to the upstream peer!
-            anyhow::bail!(
-                "agent session `{agent_id}` is not attached; permission decision `{request_id}` could not be delivered (retryable)"
-            );
+            let aid_route = agent_id.to_string();
+            let rid_route = request_id.clone();
+            let has_durable_route = self.pending_permissions.read().await.contains_key(&key)
+                || self
+                    .try_store(move |s| {
+                        Ok::<bool, orbit_store::StoreError>(
+                            s.list_pending_permission_requests(Some(&aid_route))?
+                                .into_iter()
+                                .any(|r| r.request_id == rid_route),
+                        )
+                    })
+                    .await
+                    .unwrap_or(false);
+            let primary = self.shim_socket_path("a", agent_id).ok();
+            let legacy = self.legacy_shim_socket_path("agent", agent_id);
+            let has_surviving_shim = primary
+                .as_ref()
+                .is_some_and(|p| orbit_shim::is_recorded_shim_alive(p))
+                || orbit_shim::is_recorded_shim_alive(&legacy);
+            if has_durable_route || has_surviving_shim {
+                // R20-03: Never silently report `Ok(())` or wipe a pending permission gate /
+                // attention state when a live shim or durable permission route exists but no
+                // driver is currently attached to deliver the decision to the upstream peer!
+                anyhow::bail!(
+                    "agent session `{agent_id}` is not attached; permission decision `{request_id}` could not be delivered (retryable)"
+                );
+            }
+            // #116: Truly dead/orphaned non-live agent with no surviving shim or durable route ->
+            // settle the open timeline gate & normalize stale AwaitingPermission to Closed.
+            self.pending_permissions.write().await.remove(&key);
+            let clear_attn = !self.has_pending_human_gates(agent_id).await;
+            let aid = agent_id.to_string();
+            if let Ok((ev_opt, updated_opt)) = self
+                .with_store(move |s| {
+                    let persisted = s.get_agent(&aid).ok().flatten();
+                    let epoch = persisted
+                        .as_ref()
+                        .map(|a| u32::try_from(a.timeline_epoch.max(1)).unwrap_or(u32::MAX))
+                        .unwrap_or(1);
+                    let ev = s
+                        .append_timeline_event(
+                            &aid,
+                            epoch,
+                            None,
+                            TimelinePayload::PermissionResolved {
+                                request_id,
+                                decision: "cancelled".into(),
+                            },
+                        )
+                        .ok();
+                    let mut mutated = false;
+                    if clear_attn {
+                        if persisted.as_ref().is_some_and(|a| {
+                            matches!(a.status, AgentStatus::AwaitingPermission { .. })
+                        }) {
+                            let _ = s.update_agent_status(&aid, &AgentStatus::Closed);
+                            mutated = true;
+                        }
+                        if Self::clear_permission_attention_in_store(s, &aid).is_some() {
+                            mutated = true;
+                        }
+                    }
+                    let updated = if mutated {
+                        s.get_agent(&aid).ok().flatten()
+                    } else {
+                        None
+                    };
+                    (ev, updated)
+                })
+                .await
+            {
+                if let Some(ev) = ev_opt {
+                    let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+                }
+                if let Some(updated) = updated_opt {
+                    let _ = self
+                        .broadcast_tx
+                        .send(DaemonBroadcast::AgentUpdated(updated));
+                }
+            }
         }
         Ok(())
     }
@@ -13538,13 +13974,14 @@ impl AgentOrchestrator {
             feedback.as_deref(),
             driver_is_live,
         ) {
-            self.send_prompt_with_options(
+            self.send_prompt_with_options_with_human_flag(
                 agent_id,
                 followup.wire_prompt,
                 Some(followup.display_prompt),
                 Vec::new(),
                 followup.behavior,
                 None,
+                false,
             )
             .await?;
         }
@@ -13823,14 +14260,31 @@ impl AgentOrchestrator {
 
     pub async fn delete_agent(self: &Arc<Self>, agent_id: &str) -> anyhow::Result<()> {
         let aid_get = agent_id.to_string();
-        let existing = self
-            .try_store(move |s| s.get_agent(&aid_get))
+        let (existing, local_children) = self
+            .try_store(move |s| {
+                let ag = s.get_agent(&aid_get)?;
+                let children = s.list_child_agents(&aid_get).unwrap_or_default();
+                Ok::<_, orbit_store::StoreError>((ag, children))
+            })
             .await
-            .ok()
-            .flatten();
+            .unwrap_or((None, Vec::new()));
         let prev_parent_id = existing.as_ref().and_then(|a| a.parent_agent_id.clone());
         let prev_ws_id = existing.map(|a| a.workspace_id);
         let _ = self.kill_agent(agent_id).await;
+        // Mirror `archive_agent`: cascade-archive same-workspace non-open-tab local managed
+        // subagents before deleting the parent so they never linger as orphaned awaiting workers.
+        for child in local_children {
+            let cross_ws = prev_ws_id
+                .as_deref()
+                .is_some_and(|pws| pws != child.workspace_id);
+            let has_open_tab = child
+                .labels
+                .iter()
+                .any(|(k, v)| k.starts_with("orbit.open_tab.") && v == "true");
+            if !cross_ws && !has_open_tab {
+                let _ = self.archive_agent(&child.agent_id).await;
+            }
+        }
         if let Some(timers) = self.conditional_timers().await {
             timers.cancel_all_for_agent(agent_id, "Agent deleted").await;
         }
@@ -14559,6 +15013,11 @@ impl AgentOrchestrator {
             .lock()
             .await
             .insert(aid.clone(), (std::time::Instant::now(), last_prompt));
+        if agent.is_personal_router()
+            && let Some(router) = self.personal_router().await
+        {
+            router.reset_fleet_context_state().await;
+        }
         let ev = self
             .try_store(move |s| -> anyhow::Result<_> {
                 s.append_audit_event(
@@ -14893,6 +15352,50 @@ impl AgentOrchestrator {
         }
     }
 
+    async fn with_first_turn_memory_for_agent(
+        &self,
+        agent: &AgentSummary,
+        query: &str,
+        prompt: String,
+    ) -> String {
+        if !agent.is_personal_router() {
+            return self.with_first_turn_memory(&agent.cwd, query, prompt).await;
+        }
+        let router_mem_dir = self.home_dir.join("router_memory");
+        let mut sections: Vec<String> = Vec::new();
+        if router_mem_dir.is_dir() {
+            let root = router_mem_dir.to_string_lossy().to_string();
+            if let Ok(ctx) = self
+                .memory
+                .build_confirmed_memory_context(
+                    &root,
+                    query,
+                    self.memory.config.auto_inject_budget_tokens,
+                )
+                .await
+                && !ctx.is_empty()
+            {
+                sections.push(ctx);
+            }
+        }
+        let share_hermes = if let Some(router) = self.personal_router().await {
+            router.config().await.share_host_hermes_memory
+        } else {
+            true
+        };
+        if share_hermes && let Some(home) = crate::platform::resolve_user_home_dir() {
+            let hermes_memories_dir = home.join(".hermes/memories");
+            if let Some(hermes_ctx) = read_hermes_personal_memories(&hermes_memories_dir).await {
+                sections.push(hermes_ctx);
+            }
+        }
+        if sections.is_empty() {
+            prompt
+        } else {
+            format!("{}\n\n{prompt}", sections.join("\n\n"))
+        }
+    }
+
     async fn with_first_turn_memory(&self, cwd: &str, query: &str, prompt: String) -> String {
         match self
             .memory
@@ -14911,7 +15414,85 @@ impl AgentOrchestrator {
             _ => prompt,
         }
     }
+}
 
+/// Read bounded markdown personal memories from Hermes (`~/.hermes/memories/*.md`) when
+/// `share_host_hermes_memory` is enabled on the Personal Router.
+async fn read_hermes_personal_memories(memories_dir: &Path) -> Option<String> {
+    if !memories_dir.is_dir() {
+        return None;
+    }
+    const MAX_TOTAL_BYTES: usize = 4096;
+    let mut ordered_paths: Vec<PathBuf> = Vec::new();
+    for priority in ["USER.md", "MEMORY.md"] {
+        let p = memories_dir.join(priority);
+        if p.is_file() {
+            ordered_paths.push(p);
+        }
+    }
+    if let Ok(mut entries) = tokio::fs::read_dir(memories_dir).await {
+        let mut extras: Vec<PathBuf> = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                && !ordered_paths.iter().any(|existing| existing == &p)
+            {
+                extras.push(p);
+            }
+        }
+        extras.sort();
+        ordered_paths.extend(extras);
+    }
+    if ordered_paths.is_empty() {
+        return None;
+    }
+    let mut out = String::from("<hermes-personal-memory>\n");
+    let mut used = 0usize;
+    for path in ordered_paths {
+        let Ok(raw) = tokio::fs::read_to_string(&path).await else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("memory.md");
+        let header = format!("## {fname}\n");
+        let remaining = MAX_TOTAL_BYTES.saturating_sub(used);
+        if remaining <= header.len() + 32 {
+            break;
+        }
+        out.push_str(&header);
+        used += header.len();
+        let body_budget = MAX_TOTAL_BYTES.saturating_sub(used);
+        if trimmed.len() <= body_budget {
+            out.push_str(trimmed);
+            out.push('\n');
+            used += trimmed.len() + 1;
+        } else {
+            let mut cut = body_budget;
+            while cut > 0 && !trimmed.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.push_str(&trimmed[..cut]);
+            out.push_str("\n…[truncated]\n");
+            break;
+        }
+    }
+    if used == 0 {
+        return None;
+    }
+    out.push_str("</hermes-personal-memory>");
+    Some(out)
+}
+
+impl AgentOrchestrator {
     /// Prepend either the full `<orbit-workspace>` block (Turn 1) or a compact `<orbit-workspace-delta>`
     /// block (Turn 2+) whenever structural peers, shared board, or high-signal events change.
     async fn augment_prompt_with_workspace_context(
@@ -18965,6 +19546,54 @@ impl AgentOrchestrator {
                     inst_guard.remove(&ag_id);
                 }
             }
+            if mgr.current_generation(&ag_id).await == expected_gen {
+                let primary = mgr.shim_socket_path("a", &ag_id).ok();
+                let legacy = mgr.legacy_shim_socket_path("agent", &ag_id);
+                let shim_still_alive = primary
+                    .as_ref()
+                    .is_some_and(|p| orbit_shim::is_recorded_shim_alive(p))
+                    || orbit_shim::is_recorded_shim_alive(&legacy);
+                if !shim_still_alive {
+                    mgr.cancel_pending_permissions_and_questions(&ag_id).await;
+                    mgr.clear_pending_requests(&ag_id).await;
+                    mgr.keep_awake.mark_agent_idle(&ag_id);
+                    let aid_orphan = ag_id.clone();
+                    if let Ok(Some(updated)) = mgr
+                        .with_store(move |s| {
+                            let ag = s.get_agent(&aid_orphan).ok().flatten()?;
+                            let transient = matches!(
+                                ag.status,
+                                AgentStatus::Running { .. }
+                                    | AgentStatus::Initializing
+                                    | AgentStatus::AwaitingPermission { .. }
+                                    | AgentStatus::AutonomousWakeup { .. }
+                            );
+                            if !transient && ag.attention != AttentionState::Permission {
+                                return None;
+                            }
+                            if transient {
+                                let _ = s.update_agent_status(&aid_orphan, &AgentStatus::Closed);
+                            }
+                            let _ = Self::clear_permission_attention_in_store(s, &aid_orphan);
+                            s.get_agent(&aid_orphan).ok().flatten()
+                        })
+                        .await
+                    {
+                        let parent_id = updated.parent_agent_id.clone();
+                        let ws_id = updated.workspace_id.clone();
+                        let _ = mgr
+                            .broadcast_tx
+                            .send(DaemonBroadcast::AgentUpdated(updated));
+                        if let Some(timers) = mgr.conditional_timers().await {
+                            if let Some(ref pid) = parent_id {
+                                let all_settled = mgr.are_all_subagents_settled_async(pid).await;
+                                timers.notify_subagent_settled(pid, all_settled).await;
+                            }
+                            timers.notify_workspace_peer_settled(&ws_id, &ag_id).await;
+                        }
+                    }
+                }
+            }
             done_notify_bg.notify_waiters();
         });
 
@@ -21174,6 +21803,8 @@ impl AgentOrchestrator {
                         message,
                         recoverable,
                     } => {
+                        self.cancel_pending_permissions_and_questions(agent_id)
+                            .await;
                         self.clear_pending_requests(agent_id).await;
                         self.suppress_auto_drain.write().await.remove(agent_id);
                         self.turn_usage_recorded.write().await.remove(agent_id);
@@ -21291,6 +21922,8 @@ impl AgentOrchestrator {
                         should_touch_activity = true;
                     }
                     AgentStatus::Closed => {
+                        self.cancel_pending_permissions_and_questions(agent_id)
+                            .await;
                         self.clear_pending_requests(agent_id).await;
                         if prev_was_permission {
                             next_attention = Some(AttentionState::None);
@@ -21977,8 +22610,13 @@ impl AgentOrchestrator {
                     } else if !pre_hook_blocked
                         && plan_approval.is_none()
                         && let Some(ref ag) = agent_opt
-                        && matches!(ag.mode, SessionMode::Auto)
+                        && (matches!(ag.mode, SessionMode::Auto)
+                            || (!ag.is_personal_router()
+                                && (ag.routed_by_agent_id().is_some()
+                                    || ag.parent_agent_id.is_some())
+                                && !matches!(ag.mode, SessionMode::FullAccess)))
                     {
+                        let started_in_auto = matches!(ag.mode, SessionMode::Auto);
                         let eval_req = crate::guardian::GuardianEvalRequest {
                             agent_id,
                             request_id: &request_id,
@@ -21996,22 +22634,25 @@ impl AgentOrchestrator {
                             return Ok(());
                         }
                         let aid_auto = agent_id.to_string();
-                        let still_auto = self
-                            .try_store(move |s| s.get_agent(&aid_auto))
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_some_and(|fresh| matches!(fresh.mode, SessionMode::Auto));
+                        let still_auto = started_in_auto
+                            && self
+                                .try_store(move |s| s.get_agent(&aid_auto))
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|fresh| matches!(fresh.mode, SessionMode::Auto));
                         let (_, target_summary) =
                             crate::guardian::summarize_tool_request(&detail, &title);
 
                         if !still_auto {
                             let mut escalated = assessment;
                             escalated.decision = orbit_protocol::GuardianDecision::RequireHuman;
-                            escalated.classifier_tier = "fail_closed".into();
-                            escalated.reason =
-                            "Session mode changed during Guardian evaluation; requires approval"
-                                .into();
+                            if started_in_auto {
+                                escalated.classifier_tier = "fail_closed".into();
+                                escalated.reason =
+                                    "Session mode changed during Guardian evaluation; requires approval"
+                                        .into();
+                            }
                             guardian_assessment = Some(escalated);
                         } else {
                             match assessment.decision {
@@ -22428,6 +23069,12 @@ impl AgentOrchestrator {
                         "Agent emitted runtime notice"
                     );
                 }
+                if (level == "compaction" || level == "compaction_live")
+                    && let Some(router) = self.personal_router().await
+                    && router.active_router_agent_id().await.as_deref() == Some(agent_id)
+                {
+                    router.reset_fleet_context_state().await;
+                }
                 TimelinePayload::Notice { level, message }
             }
             DriverEvent::Exited { code } => {
@@ -22444,6 +23091,8 @@ impl AgentOrchestrator {
                         "Agent driver process exited cleanly"
                     );
                 }
+                self.cancel_pending_permissions_and_questions(agent_id)
+                    .await;
                 self.clear_pending_requests(agent_id).await;
                 self.post_tool_hook_dispatched
                     .write()
@@ -23158,6 +23807,8 @@ impl AgentOrchestrator {
                             None,
                             ActiveTurnBehavior::Steer,
                             Some(format!("u_q_{}", next_item.queue_id)),
+                            false,
+                            true,
                         )
                         .await
                     {
@@ -25023,6 +25674,8 @@ mod streaming_buffer_tests {
                 None,
                 ActiveTurnBehavior::Steer,
                 None,
+                true,
+                false,
             )
             .await?;
             let Some(DriverCommand::SendPrompt { prompt, .. }) = cmd_rx.recv().await else {
@@ -25117,6 +25770,7 @@ mod streaming_buffer_tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -25231,6 +25885,7 @@ mod streaming_buffer_tests {
                 target: ForkTarget::SameDirectory,
                 title: None,
                 initial_prompt: None,
+                initial_prompt_from_human: true,
             })
             .await
             .expect("same-dir full fork");
@@ -25285,6 +25940,7 @@ mod streaming_buffer_tests {
                 target: ForkTarget::SameDirectory,
                 title: None,
                 initial_prompt: None,
+                initial_prompt_from_human: true,
             })
             .await
             .expect("curated same-dir fork");
@@ -25313,6 +25969,7 @@ mod streaming_buffer_tests {
                 target: ForkTarget::SameDirectory,
                 title: Some("Alt Auth Branch".into()),
                 initial_prompt: None,
+                initial_prompt_from_human: true,
             })
             .await
             .expect("mid-thread fork");
@@ -25368,6 +26025,7 @@ mod streaming_buffer_tests {
                 },
                 title: None,
                 initial_prompt: None,
+                initial_prompt_from_human: true,
             })
             .await
             .expect_err("leading-dash branch must be rejected");
@@ -25386,6 +26044,7 @@ mod streaming_buffer_tests {
                 },
                 title: None,
                 initial_prompt: None,
+                initial_prompt_from_human: true,
             })
             .await
             .expect_err("leading-dash base_ref must be rejected");
@@ -25411,6 +26070,7 @@ mod streaming_buffer_tests {
                 },
                 title: None,
                 initial_prompt: None,
+                initial_prompt_from_human: true,
             })
             .await
             .expect("new worktree fork");
@@ -25460,6 +26120,7 @@ mod streaming_buffer_tests {
                 },
                 title: None,
                 initial_prompt: None,
+                initial_prompt_from_human: true,
             })
             .await
             .expect("nested worktree fork");
@@ -25485,6 +26146,7 @@ mod streaming_buffer_tests {
                 },
                 title: None,
                 initial_prompt: None,
+                initial_prompt_from_human: true,
             })
             .await
             .expect_err("non-git worktree fork must fail cleanly");
@@ -25574,6 +26236,7 @@ mod streaming_buffer_tests {
                 },
                 title: None,
                 initial_prompt: None,
+                initial_prompt_from_human: true,
             })
             .await
             .expect("curated worktree fork");
@@ -25750,6 +26413,7 @@ mod fast_mode_orchestrator_tests {
             parent_agent_id: None,
             parent_host_id: None,
             initial_prompt_source: None,
+            initial_prompt_from_human: false,
             profile_id: profile_id.map(ToOwned::to_owned),
             background: false,
             auto_archive: false,
@@ -25760,6 +26424,7 @@ mod fast_mode_orchestrator_tests {
             handle: None,
             auto_cluster: Some(false),
             acp_agent_id: None,
+            mesh_scope: None,
         }
     }
 
@@ -25908,6 +26573,7 @@ mod fast_mode_orchestrator_tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -26457,6 +27123,7 @@ mod fast_mode_orchestrator_tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -26655,6 +27322,7 @@ mod fast_mode_orchestrator_tests {
                 labels: HashMap::new(),
                 attention: AttentionState::None,
                 last_activity_at: Some(now),
+                last_human_prompt_at: None,
                 queued_prompts: Vec::new(),
                 read_seq: 0,
                 is_pinned: false,
@@ -26832,6 +27500,7 @@ mod fast_mode_orchestrator_tests {
                         labels,
                         attention: AttentionState::None,
                         last_activity_at: Some(now),
+                        last_human_prompt_at: None,
                         queued_prompts: Vec::new(),
                         read_seq: 0,
                         is_pinned: false,
@@ -26992,6 +27661,7 @@ mod fast_mode_orchestrator_tests {
                         labels: HashMap::new(),
                         attention: AttentionState::None,
                         last_activity_at: Some(now),
+                        last_human_prompt_at: None,
                         queued_prompts: Vec::new(),
                         read_seq: 0,
                         is_pinned: false,
@@ -27104,6 +27774,7 @@ mod fast_mode_orchestrator_tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -27412,6 +28083,7 @@ mod fast_mode_orchestrator_tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     read_seq: 0,
                     is_pinned: false,
                     pinned_order: 0,
@@ -27607,8 +28279,8 @@ mod fast_mode_orchestrator_tests {
             .collect();
         assert_eq!(
             legacy_ids,
-            vec![q2.queue_id, q3.queue_id],
-            "legacy flush failure must match baseline desktop semantics without auto-requeue"
+            vec![q1.queue_id, q2.queue_id, q3.queue_id],
+            "legacy flush failure must re-queue prompt at front matching #106/#118 desktop semantics"
         );
 
         dummy_task.abort();
@@ -27670,6 +28342,7 @@ mod fast_mode_orchestrator_tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -27949,6 +28622,7 @@ mod fast_mode_orchestrator_tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -28212,6 +28886,7 @@ mod fast_mode_orchestrator_tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -28789,6 +29464,7 @@ mod fast_mode_orchestrator_tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -29495,6 +30171,7 @@ mod fast_mode_orchestrator_tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -30297,6 +30974,7 @@ mod fast_mode_orchestrator_tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -31129,6 +31807,7 @@ mod fast_mode_orchestrator_tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -32222,6 +32901,7 @@ mod fast_mode_orchestrator_tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -33413,6 +34093,7 @@ mod fast_mode_orchestrator_tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -33900,6 +34581,7 @@ mod fast_mode_orchestrator_tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -34441,6 +35123,7 @@ mod fast_mode_orchestrator_tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -35086,6 +35769,7 @@ mod fast_mode_orchestrator_tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     read_seq: 0,
                     is_pinned: false,
                     pinned_order: 0,
@@ -35305,6 +35989,7 @@ mod fast_mode_orchestrator_tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     read_seq: 0,
                     is_pinned: false,
                     pinned_order: 0,
@@ -35614,6 +36299,7 @@ mod fast_mode_orchestrator_tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -36033,6 +36719,7 @@ mod fast_mode_orchestrator_tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -37235,6 +37922,7 @@ mod fast_mode_orchestrator_tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -38580,6 +39268,7 @@ for raw in sys.stdin:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -39854,6 +40543,7 @@ while True:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -41117,6 +41807,7 @@ while True:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -42074,9 +42765,21 @@ while True:
             }
             drop(flood_c);
 
-            let flooded_ack = ShimClient::query_reattach_state(&sock)
-                .await
-                .expect("flooded ack");
+            let flooded_ack = {
+                let mut ack = ShimClient::query_reattach_state(&sock)
+                    .await
+                    .expect("flooded ack");
+                for _ in 0..100 {
+                    if ack.tracking_truncated {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    ack = ShimClient::query_reattach_state(&sock)
+                        .await
+                        .expect("flooded ack poll");
+                }
+                ack
+            };
             assert!(flooded_ack.prompt_tracking);
             assert!(flooded_ack.tracking_truncated);
             assert_eq!(flooded_ack.dispatched_prompts.len(), 4096);
@@ -42497,6 +43200,7 @@ while True:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -43579,6 +44283,7 @@ while True:
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -43985,6 +44690,7 @@ while True:
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -44523,6 +45229,7 @@ while True:
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -44812,6 +45519,7 @@ while True:
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -45022,6 +45730,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
             relay_url: None,
             direct_endpoints: Vec::new(),
             supports_safe_queue_flush: true,
+            board_cas_supported: true,
         };
         let connected = crate::connected_hosts::ConnectedHostsManager::new(
             host_info.host_id.clone(),
@@ -45089,6 +45798,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -45274,6 +45984,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                         labels: HashMap::new(),
                         attention: AttentionState::None,
                         last_activity_at: Some(now),
+                        last_human_prompt_at: None,
                         queued_prompts: Vec::new(),
                         read_seq: 0,
                         is_pinned: false,
@@ -45672,6 +46383,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     labels: HashMap::new(),
                     attention: AttentionState::Permission,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -45988,6 +46700,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     labels: HashMap::new(),
                     attention: AttentionState::Permission,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -46329,6 +47042,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -46443,6 +47157,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -46598,6 +47313,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -46824,6 +47540,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -47068,6 +47785,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -47273,6 +47991,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -47646,6 +48365,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                 event: Some("initial_prompt".into()),
                 permission_context: None,
             }),
+            initial_prompt_from_human: false,
             profile_id: None,
             background: false,
             auto_archive: false,
@@ -47656,6 +48376,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
             handle: None,
             auto_cluster: Some(false),
             acp_agent_id: None,
+            mesh_scope: None,
         };
         let ag = orch
             .create_and_start_agent(sourced_spec)
@@ -47972,6 +48693,7 @@ for raw in sys.stdin:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -49296,6 +50018,7 @@ for raw in sys.stdin:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -50503,6 +51226,7 @@ for raw in sys.stdin:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -51853,6 +52577,7 @@ while True:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -52836,6 +53561,7 @@ while True:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -53911,6 +54637,7 @@ while True:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -55553,6 +56280,7 @@ while True:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -56836,6 +57564,7 @@ for raw in sys.stdin:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -58302,6 +59031,7 @@ for raw in sys.stdin:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -59616,6 +60346,7 @@ for raw in sys.stdin:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -61249,6 +61980,7 @@ for raw in sys.stdin:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -62743,6 +63475,7 @@ for raw in sys.stdin:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -64406,6 +65139,7 @@ for raw in sys.stdin:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -65352,6 +66086,7 @@ for raw in sys.stdin:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -66461,6 +67196,7 @@ for raw in sys.stdin:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -67684,6 +68420,7 @@ for raw in sys.stdin:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -68535,6 +69272,7 @@ c.close()
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -68570,6 +69308,7 @@ c.close()
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -69882,6 +70621,7 @@ for raw in sys.stdin:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -71252,6 +71992,7 @@ except Exception:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -72742,6 +73483,7 @@ for raw in sys.stdin:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now_ts),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -74138,6 +74880,7 @@ for raw in sys.stdin:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now_ts),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -75695,6 +76438,7 @@ while True:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now_ts),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -77149,6 +77893,7 @@ while True:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now_ts),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -78043,6 +78788,7 @@ while True:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now_ts),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -78831,6 +79577,7 @@ while True:
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now_ts),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -79702,6 +80449,1027 @@ while True:
                 );
             }
         }
+
+        let _ = std::fs::remove_dir_all(&home_dir);
+    }
+
+    #[tokio::test]
+    async fn read_hermes_personal_memories_reads_user_and_memory_markdown_with_bounds() {
+        let dir = std::env::temp_dir().join(format!("orbit-hermes-mem-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(
+            dir.join("USER.md"),
+            "Name: Zicheng\nPrefers concise Chinese replies.",
+        )
+        .expect("write USER.md");
+        std::fs::write(
+            dir.join("MEMORY.md"),
+            "Default mode: Full Access on Mac Studio.",
+        )
+        .expect("write MEMORY.md");
+
+        let rendered = read_hermes_personal_memories(&dir)
+            .await
+            .expect("must read ~/.hermes/memories/*.md");
+        assert!(rendered.starts_with("<hermes-personal-memory>"));
+        assert!(rendered.contains("## USER.md"));
+        assert!(rendered.contains("Zicheng"));
+        assert!(rendered.contains("## MEMORY.md"));
+        assert!(rendered.contains("Full Access"));
+        assert!(rendered.ends_with("</hermes-personal-memory>"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_and_self_healing_clear_stale_awaiting_permission_gates() {
+        let (home_dir, store, orch) = test_orchestrator("stale_awaiting_perm").await;
+        let ws_dir = home_dir.join("repo");
+        std::fs::create_dir_all(&ws_dir).expect("mkdir ws");
+        let now = Utc::now();
+
+        let make_ws = |id: &str| WorkspaceSummary {
+            workspace_id: id.into(),
+            title: "Repo".into(),
+            cwd: ws_dir.to_string_lossy().to_string(),
+            git_branch: None,
+            is_worktree: false,
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: WorkspaceSetupStatus::Idle,
+            mission_goal: None,
+            project_root: Some(ws_dir.to_string_lossy().to_string()),
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        };
+        let make_ag =
+            |id: &str, ws_id: &str, status: AgentStatus, attn: AttentionState| AgentSummary {
+                agent_id: id.into(),
+                workspace_id: ws_id.into(),
+                cwd: ws_dir.to_string_lossy().to_string(),
+                title: id.into(),
+                provider: ProviderKind::Antigravity,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode: SessionMode::Default,
+                status,
+                parent_agent_id: None,
+                parent_host_id: None,
+                latest_seq: 0,
+                timeline_epoch: 1,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+                background: false,
+                auto_archive: false,
+                profile_id: None,
+                labels: HashMap::new(),
+                attention: attn,
+                last_activity_at: Some(now),
+                last_human_prompt_at: None,
+                queued_prompts: Vec::new(),
+                read_seq: 0,
+                is_pinned: false,
+                pinned_order: 0,
+                handle: None,
+                cluster_suggestion: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                acp_agent_id: None,
+            };
+
+        store.upsert_workspace(&make_ws("ws_1")).expect("ws_1");
+
+        // 1. Startup recovery settles persisted AwaitingPermission + open timeline permission &
+        //    question gates + AttentionState::Permission + warning notice cleanly to Closed.
+        store
+            .upsert_agent(
+                &make_ag(
+                    "ag_restart_perm",
+                    "ws_1",
+                    AgentStatus::AwaitingPermission {
+                        turn_id: "t_1".into(),
+                        request_id: "perm_restart_1".into(),
+                    },
+                    AttentionState::Permission,
+                ),
+                Some("sess_resume_1"),
+            )
+            .expect("ag_restart_perm");
+        store
+            .append_timeline_event(
+                "ag_restart_perm",
+                1,
+                Some("t_1"),
+                TimelinePayload::PermissionRequest {
+                    request_id: "perm_restart_1".into(),
+                    title: "ls -la".into(),
+                    detail: ToolCallDetail::Generic {
+                        tool_name: "shell".into(),
+                        arguments_json: "{}".into(),
+                    },
+                    allowed_decisions: vec!["allow".into(), "deny".into()],
+                    guardian_assessment: None,
+                    plan_approval: None,
+                },
+            )
+            .expect("append perm");
+        store
+            .append_timeline_event(
+                "ag_restart_perm",
+                1,
+                Some("t_1"),
+                TimelinePayload::QuestionRequest {
+                    request_id: "q_restart_1".into(),
+                    questions: vec![],
+                },
+            )
+            .expect("append question");
+
+        let _ = orch.reattach_or_recover_agents().await;
+
+        let recovered = store
+            .get_agent("ag_restart_perm")
+            .expect("get")
+            .expect("present");
+        assert_eq!(recovered.status, AgentStatus::Closed);
+        assert_eq!(recovered.attention, AttentionState::None);
+        assert_eq!(
+            store.get_persistence_ref("ag_restart_perm").expect("ref"),
+            Some("sess_resume_1".to_string()),
+            "persistence_ref must remain intact so next prompt resumes seamlessly"
+        );
+        let (open_p, open_q) = store
+            .list_unresolved_timeline_gates("ag_restart_perm")
+            .expect("unresolved");
+        assert!(open_p.is_empty(), "open permission must be settled");
+        assert!(open_q.is_empty(), "open question must be settled");
+        let events = store
+            .fetch_recent_timeline("ag_restart_perm", 20)
+            .expect("timeline");
+        assert!(events.iter().any(|e| matches!(
+            &e.payload,
+            TimelinePayload::Notice { level, message }
+                if level == "warning" && message.contains("Daemon restarted while awaiting approval")
+        )));
+
+        // 2. Interrupting a live agent stuck in ghost AwaitingPermission (empty daemon gate maps)
+        //    must tear down the wedged runtime, resolve timeline gates, and settle to Idle.
+        store
+            .upsert_agent(
+                &make_ag(
+                    "ag_ghost_int",
+                    "ws_1",
+                    AgentStatus::AwaitingPermission {
+                        turn_id: "t_g".into(),
+                        request_id: "perm_ghost_1".into(),
+                    },
+                    AttentionState::Permission,
+                ),
+                None,
+            )
+            .expect("ag_ghost_int");
+        store
+            .append_timeline_event(
+                "ag_ghost_int",
+                1,
+                Some("t_g"),
+                TimelinePayload::PermissionRequest {
+                    request_id: "perm_ghost_1".into(),
+                    title: "git push".into(),
+                    detail: ToolCallDetail::Generic {
+                        tool_name: "shell".into(),
+                        arguments_json: "{}".into(),
+                    },
+                    allowed_decisions: vec!["allow".into(), "deny".into()],
+                    guardian_assessment: None,
+                    plan_approval: None,
+                },
+            )
+            .expect("append ghost perm");
+        let (cmd_tx, _cmd_rx) = mpsc::channel(4);
+        let ghost_gen = orch.bump_generation("ag_ghost_int").await;
+        let dummy = tokio::spawn(async {});
+        orch.live_agents.write().await.insert(
+            "ag_ghost_int".into(),
+            LiveAgentEntry {
+                generation: ghost_gen,
+                cmd_tx,
+                evt_tx: None,
+                done_notify: Arc::new(tokio::sync::Notify::new()),
+                ingest_abort: dummy.abort_handle(),
+                shim_generation_id: String::new(),
+                persisted_shim_seq: Arc::new(AtomicU64::new(0)),
+                deferred_shim_seq: Arc::new(AtomicU64::new(0)),
+                persist_error_latched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                control_settlement_fence_seq: Arc::new(AtomicU64::new(0)),
+                ingest_progress: Arc::new(AtomicU64::new(0)),
+            },
+        );
+        orch.interrupt_agent("ag_ghost_int")
+            .await
+            .expect("interrupt ghost");
+        let after_int = store
+            .get_agent("ag_ghost_int")
+            .expect("get")
+            .expect("present");
+        assert_eq!(after_int.status, AgentStatus::Idle);
+        assert_eq!(after_int.attention, AttentionState::None);
+        assert!(
+            store
+                .list_unresolved_timeline_gates("ag_ghost_int")
+                .expect("gates")
+                .0
+                .is_empty(),
+            "interrupt on ghost approval must resolve persisted PermissionRequest"
+        );
+
+        // 3. Resolving permission on a non-live agent must settle open timeline gate & Closed status.
+        store
+            .upsert_agent(
+                &make_ag(
+                    "ag_dead_perm",
+                    "ws_1",
+                    AgentStatus::AwaitingPermission {
+                        turn_id: "t_d".into(),
+                        request_id: "perm_dead_1".into(),
+                    },
+                    AttentionState::Permission,
+                ),
+                None,
+            )
+            .expect("ag_dead_perm");
+        store
+            .append_timeline_event(
+                "ag_dead_perm",
+                1,
+                Some("t_d"),
+                TimelinePayload::PermissionRequest {
+                    request_id: "perm_dead_1".into(),
+                    title: "rm -rf".into(),
+                    detail: ToolCallDetail::Generic {
+                        tool_name: "shell".into(),
+                        arguments_json: "{}".into(),
+                    },
+                    allowed_decisions: vec!["allow".into(), "deny".into()],
+                    guardian_assessment: None,
+                    plan_approval: None,
+                },
+            )
+            .expect("append dead perm");
+        orch.resolve_permission("ag_dead_perm", "perm_dead_1".into(), "deny".into())
+            .await
+            .expect("resolve dead perm");
+        let after_dead = store
+            .get_agent("ag_dead_perm")
+            .expect("get")
+            .expect("present");
+        assert_eq!(after_dead.status, AgentStatus::Closed);
+        assert_eq!(after_dead.attention, AttentionState::None);
+        assert!(
+            store
+                .list_unresolved_timeline_gates("ag_dead_perm")
+                .expect("gates")
+                .0
+                .is_empty()
+        );
+
+        // 4. delete_agent must cascade-archive same-workspace non-open-tab local managed subagents.
+        store
+            .upsert_agent(
+                &make_ag(
+                    "ag_del_parent",
+                    "ws_1",
+                    AgentStatus::Idle,
+                    AttentionState::None,
+                ),
+                None,
+            )
+            .expect("parent");
+        let mut local_child = make_ag(
+            "ag_del_child",
+            "ws_1",
+            AgentStatus::AwaitingPermission {
+                turn_id: "t_c".into(),
+                request_id: "perm_child_1".into(),
+            },
+            AttentionState::Permission,
+        );
+        local_child.parent_agent_id = Some("ag_del_parent".into());
+        store.upsert_agent(&local_child, None).expect("child");
+
+        orch.delete_agent("ag_del_parent")
+            .await
+            .expect("delete parent");
+        assert!(store.get_agent("ag_del_parent").expect("get").is_none());
+        let child_after = store
+            .get_agent("ag_del_child")
+            .expect("get child")
+            .expect("child preserved as archived");
+        assert!(child_after.archived_at.is_some());
+        assert_eq!(child_after.status, AgentStatus::Closed);
+        assert_eq!(child_after.attention, AttentionState::None);
+
+        let _ = std::fs::remove_dir_all(&home_dir);
+    }
+
+    #[tokio::test]
+    async fn human_prompt_timestamp_advances_only_on_trusted_human_send_and_enqueue_not_worker_streaming_drain_or_moves()
+     {
+        let (home_dir, store, orch) = test_orchestrator("human_prompt_mgr").await;
+
+        let t0 = Utc::now() - chrono::Duration::hours(1);
+        for (ws_id, title) in [("ws_a", "Group A"), ("ws_b", "Group B")] {
+            store
+                .upsert_workspace(&WorkspaceSummary {
+                    workspace_id: ws_id.into(),
+                    title: title.into(),
+                    cwd: home_dir.to_string_lossy().into_owned(),
+                    git_branch: None,
+                    is_worktree: false,
+                    updated_at: t0,
+                    source_cwd: None,
+                    base_ref: None,
+                    parent_workspace_id: None,
+                    archived_at: None,
+                    background: false,
+                    setup_status: WorkspaceSetupStatus::Idle,
+                    mission_goal: None,
+                    project_root: Some(home_dir.to_string_lossy().into_owned()),
+                    board_revision: 0,
+                    title_locked: false,
+                    auto_clustered: false,
+                    is_curated: true,
+                })
+                .expect("upsert ws");
+        }
+
+        let ag = AgentSummary {
+            agent_id: "ag_hp".into(),
+            workspace_id: "ws_a".into(),
+            cwd: home_dir.to_string_lossy().into_owned(),
+            title: "Human Prompt Test".into(),
+            provider: ProviderKind::ClaudeCode,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::AcceptEdits,
+            status: AgentStatus::Idle,
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 0,
+            timeline_epoch: 0,
+            created_at: t0,
+            updated_at: t0,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::None,
+            last_activity_at: Some(t0),
+            last_human_prompt_at: None,
+            queued_prompts: Vec::new(),
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: Some("lead".into()),
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        };
+        store.upsert_agent(&ag, Some("pers_hp")).expect("upsert ag");
+
+        let (cmd_tx, mut raw_rx) = mpsc::channel(32);
+        let (fwd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let _mock_driver = tokio::spawn(async move {
+            while let Some(cmd) = raw_rx.recv().await {
+                let ack = match &cmd {
+                    DriverCommand::SendPrompt {
+                        message_id,
+                        delivery_receipt,
+                        ..
+                    } => delivery_receipt.clone().map(|r| (r, message_id.clone())),
+                    _ => None,
+                };
+                let _ = fwd_tx.send(cmd);
+                if let Some((receipt, msg_id)) = ack {
+                    receipt.acknowledge(msg_id);
+                }
+            }
+        });
+        let agent_gen = orch.bump_generation("ag_hp").await;
+        orch.live_agents.write().await.insert(
+            "ag_hp".into(),
+            LiveAgentEntry {
+                generation: agent_gen,
+                cmd_tx,
+                evt_tx: None,
+                done_notify: Arc::new(tokio::sync::Notify::new()),
+                ingest_abort: tokio::spawn(async {}).abort_handle(),
+                shim_generation_id: String::new(),
+                persisted_shim_seq: Arc::new(AtomicU64::new(0)),
+                deferred_shim_seq: Arc::new(AtomicU64::new(0)),
+                persist_error_latched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                control_settlement_fence_seq: Arc::new(AtomicU64::new(0)),
+                ingest_progress: Arc::new(AtomicU64::new(0)),
+            },
+        );
+
+        // 1. Direct human send advances last_human_prompt_at; duplicate message_id retry does not.
+        orch.send_prompt_with_options(
+            "ag_hp",
+            "First real user prompt".into(),
+            None,
+            vec![],
+            ActiveTurnBehavior::Steer,
+            Some("msg_hp_1".into()),
+        )
+        .await
+        .expect("send 1");
+        let _ = cmd_rx.recv().await;
+        let ts_after_send = store
+            .get_agent("ag_hp")
+            .expect("get")
+            .expect("some")
+            .last_human_prompt_at
+            .expect("set after human send");
+
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.send_prompt_with_options(
+            "ag_hp",
+            "First real user prompt".into(),
+            None,
+            vec![],
+            ActiveTurnBehavior::Steer,
+            Some("msg_hp_1".into()),
+        )
+        .await
+        .expect("dup send");
+        assert_eq!(
+            store
+                .get_agent("ag_hp")
+                .expect("get")
+                .expect("some")
+                .last_human_prompt_at,
+            Some(ts_after_send),
+            "duplicate message_id retry must not re-advance last_human_prompt_at"
+        );
+
+        // 2. Worker completion / peer message, streaming output, status transitions, and move workspace
+        //    must NOT advance last_human_prompt_at (while still updating updated_at / last_activity_at).
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.dispatch_coalesced_batch(crate::messaging::CoalescedDispatchBatch {
+            recipient_id: "ag_hp".into(),
+            wire_prompt: "Worker finished".into(),
+            active_turn_behavior: ActiveTurnBehavior::Queue,
+            session_mode: None,
+            unarchive: false,
+            entries: vec![crate::messaging::QueuedAgentMessage {
+                recipient_id: "ag_hp".into(),
+                message_id: "am_worker_1".into(),
+                body: "Worker finished".into(),
+                active_turn_behavior: ActiveTurnBehavior::Queue,
+                session_mode: None,
+                unarchive: false,
+                source: crate::messaging::AgentPromptSource {
+                    kind: orbit_protocol::AgentMessageKind::FinishNotification,
+                    source_agent_id: Some("ag_worker".into()),
+                    source_host_id: None,
+                    source_title: Some("Worker".into()),
+                    event: Some("finished".into()),
+                    permission_context: None,
+                },
+            }],
+        })
+        .await
+        .expect("worker batch");
+        let _ = cmd_rx.recv().await;
+
+        orch.ingest_driver_event(
+            "ag_hp",
+            agent_gen,
+            DriverEvent::StatusChanged(AgentStatus::Running {
+                turn_id: "t_run".into(),
+            }),
+        )
+        .await;
+        orch.ingest_driver_event(
+            "ag_hp",
+            agent_gen,
+            DriverEvent::AssistantText {
+                item_id: "m_stream".into(),
+                text: "streaming reply".into(),
+                streaming: false,
+            },
+        )
+        .await;
+        orch.ingest_driver_event(
+            "ag_hp",
+            agent_gen,
+            DriverEvent::StatusChanged(AgentStatus::Idle),
+        )
+        .await;
+        orch.move_agent_to_workspace_v2("ag_hp", Some("ws_b".to_string()), None, false)
+            .await
+            .expect("move ws");
+
+        let after_non_human = store.get_agent("ag_hp").expect("get").expect("some");
+        assert_eq!(
+            after_non_human.last_human_prompt_at,
+            Some(ts_after_send),
+            "worker receipt, streaming, status transitions, and moving workspace must not alter last_human_prompt_at"
+        );
+        assert!(after_non_human.updated_at > ts_after_send);
+
+        // 3. Enqueue while busy advances last_human_prompt_at once; flushing/draining later does NOT re-advance.
+        store
+            .update_agent_status(
+                "ag_hp",
+                &AgentStatus::Running {
+                    turn_id: "t_busy".into(),
+                },
+            )
+            .expect("set running");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.enqueue_user_prompt(
+            "ag_hp",
+            "Queued human follow-up".into(),
+            None,
+            vec![],
+            Some("q_hp_1".into()),
+        )
+        .await
+        .expect("enqueue");
+        let ts_after_enqueue = store
+            .get_agent("ag_hp")
+            .expect("get")
+            .expect("some")
+            .last_human_prompt_at
+            .expect("set on enqueue");
+        assert!(
+            ts_after_enqueue > ts_after_send,
+            "successful enqueue while busy must advance last_human_prompt_at"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.flush_queued_user_prompt_now("ag_hp", "q_hp_1")
+            .await
+            .expect("flush queued");
+        let _ = cmd_rx.recv().await;
+        assert_eq!(
+            store
+                .get_agent("ag_hp")
+                .expect("get")
+                .expect("some")
+                .last_human_prompt_at,
+            Some(ts_after_enqueue),
+            "flushing an already-enqueued human prompt must not double-advance last_human_prompt_at"
+        );
+
+        // 4. Post-flush retry with the same queue_id (via enqueue_user_prompt OR send_prompt_with_options)
+        //    must remain idempotent and NOT re-advance last_human_prompt_at.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.enqueue_user_prompt(
+            "ag_hp",
+            "Queued human follow-up".into(),
+            None,
+            vec![],
+            Some("q_hp_1".into()),
+        )
+        .await
+        .expect("post-flush enqueue retry");
+        let ag_post_flush = store.get_agent("ag_hp").expect("get").expect("some");
+        assert!(
+            ag_post_flush.queued_prompts.is_empty(),
+            "post-flush retry of consumed queue_id must not re-enqueue"
+        );
+        assert_eq!(
+            ag_post_flush.last_human_prompt_at,
+            Some(ts_after_enqueue),
+            "post-flush enqueue retry must not re-advance last_human_prompt_at"
+        );
+
+        // 5. Option A redirect (SendPrompt while AwaitingPermission) preserves message_id as queue_id
+        //    and deduplicates retries while queued.
+        store
+            .update_agent_status(
+                "ag_hp",
+                &AgentStatus::AwaitingPermission {
+                    turn_id: "t_gate".into(),
+                    request_id: "req_gate_1".into(),
+                },
+            )
+            .expect("set awaiting perm");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.send_prompt_with_options(
+            "ag_hp",
+            "Option A queued prompt".into(),
+            None,
+            vec![],
+            ActiveTurnBehavior::Steer,
+            Some("msg_opt_a_1".into()),
+        )
+        .await
+        .expect("option a redirect");
+        let ag_opt_a = store.get_agent("ag_hp").expect("get").expect("some");
+        let ts_after_opt_a = ag_opt_a.last_human_prompt_at.expect("set after option a");
+        assert!(ts_after_opt_a > ts_after_enqueue);
+        assert_eq!(
+            ag_opt_a.queued_prompts[0].queue_id, "msg_opt_a_1",
+            "Option A redirect must preserve message_id as queue_id"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.send_prompt_with_options(
+            "ag_hp",
+            "Option A queued prompt".into(),
+            None,
+            vec![],
+            ActiveTurnBehavior::Steer,
+            Some("msg_opt_a_1".into()),
+        )
+        .await
+        .expect("option a retry");
+        let ag_opt_a_retry = store.get_agent("ag_hp").expect("get").expect("some");
+        assert_eq!(
+            ag_opt_a_retry.queued_prompts.len(),
+            1,
+            "Option A retry with same message_id must not create duplicate queue item"
+        );
+        assert_eq!(
+            ag_opt_a_retry.last_human_prompt_at,
+            Some(ts_after_opt_a),
+            "Option A retry with same message_id must not re-advance last_human_prompt_at"
+        );
+        let _ = store.remove_queued_prompt("ag_hp", "msg_opt_a_1");
+
+        // 6. Idle enqueue_user_prompt preserves queue_id as message_id so retries deduplicate.
+        store
+            .update_agent_status("ag_hp", &AgentStatus::Idle)
+            .expect("set idle");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.enqueue_user_prompt(
+            "ag_hp",
+            "Idle fast-path prompt".into(),
+            None,
+            vec![],
+            Some("q_idle_fast_1".into()),
+        )
+        .await
+        .expect("idle enqueue");
+        let _ = cmd_rx.recv().await;
+        let ts_after_idle_q = store
+            .get_agent("ag_hp")
+            .expect("get")
+            .expect("some")
+            .last_human_prompt_at
+            .expect("set after idle enqueue");
+        assert!(ts_after_idle_q > ts_after_opt_a);
+
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.enqueue_user_prompt(
+            "ag_hp",
+            "Idle fast-path prompt".into(),
+            None,
+            vec![],
+            Some("q_idle_fast_1".into()),
+        )
+        .await
+        .expect("idle enqueue retry");
+        assert_eq!(
+            store
+                .get_agent("ag_hp")
+                .expect("get")
+                .expect("some")
+                .last_human_prompt_at,
+            Some(ts_after_idle_q),
+            "idle enqueue retry with same queue_id must not re-advance last_human_prompt_at"
+        );
+
+        // 7. Blocked PrePromptSubmit hook rejects prompt and leaves last_human_prompt_at unchanged.
+        #[cfg(unix)]
+        {
+            orch.hooks
+                .upsert_hook(
+                    None,
+                    orbit_protocol::LifecycleHookRule {
+                        id: "hk_block_hp".into(),
+                        name: "Block Prompt".into(),
+                        scope: orbit_protocol::HookScope::UserGlobal,
+                        event: orbit_protocol::HookEventKind::PrePromptSubmit,
+                        matcher: None,
+                        action: orbit_protocol::HookAction::Command {
+                            command: "/bin/sh".into(),
+                            args: vec!["-c".into(), "echo blocked >&2; exit 2".into()],
+                            env: std::collections::BTreeMap::new(),
+                        },
+                        timeout_ms: 5_000,
+                        enabled: true,
+                        trusted: true,
+                        description: None,
+                    },
+                )
+                .await
+                .expect("upsert hook");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let blocked_res = orch
+                .send_prompt_with_options(
+                    "ag_hp",
+                    "Should be blocked by hook".into(),
+                    None,
+                    vec![],
+                    ActiveTurnBehavior::Steer,
+                    Some("msg_blocked_1".into()),
+                )
+                .await;
+            assert!(
+                blocked_res.is_err(),
+                "blocking PrePromptSubmit hook must reject prompt"
+            );
+            assert_eq!(
+                store
+                    .get_agent("ag_hp")
+                    .expect("get")
+                    .expect("some")
+                    .last_human_prompt_at,
+                Some(ts_after_idle_q),
+                "rejected PrePromptSubmit hook must not advance last_human_prompt_at"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home_dir);
+    }
+
+    #[tokio::test]
+    async fn queued_prompt_post_persistence_channel_failure_requeues_and_redelivers_exactly_once() {
+        let (home_dir, store, orch) = test_orchestrator("redeliver").await;
+        let t0 = Utc::now() - chrono::Duration::hours(1);
+
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_r".into(),
+                title: "Redeliver WS".into(),
+                cwd: home_dir.to_string_lossy().into_owned(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: t0,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: Some(home_dir.to_string_lossy().into_owned()),
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("ws");
+        store
+            .upsert_agent(
+                &AgentSummary {
+                    agent_id: "ag_redeliver".into(),
+                    workspace_id: "ws_r".into(),
+                    cwd: home_dir.to_string_lossy().into_owned(),
+                    title: "Redeliver Agent".into(),
+                    provider: ProviderKind::ClaudeCode,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::AcceptEdits,
+                    status: AgentStatus::Running {
+                        turn_id: "t_busy".into(),
+                    },
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    latest_seq: 0,
+                    timeline_epoch: 0,
+                    created_at: t0,
+                    updated_at: t0,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: AttentionState::None,
+                    last_activity_at: Some(t0),
+                    last_human_prompt_at: None,
+                    queued_prompts: Vec::new(),
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                },
+                None,
+            )
+            .expect("agent");
+
+        // 1. Enqueue while busy -> stamps last_human_prompt_at once.
+        orch.enqueue_user_prompt(
+            "ag_redeliver",
+            "Recoverable queued prompt".into(),
+            None,
+            vec![],
+            Some("q_fail_1".into()),
+        )
+        .await
+        .expect("enqueue");
+        let ts_enqueued = store
+            .get_agent("ag_redeliver")
+            .expect("get")
+            .expect("some")
+            .last_human_prompt_at
+            .expect("stamped on enqueue");
+
+        // 2. Trigger failure directly via production `flush_queued_user_prompt_now` with a full
+        //    capacity-1 channel whose receiver drops mid-send. Production flush must return Err,
+        //    persist ZERO ghost `UserPrompt` rows before confirmed delivery, AND keep/restore
+        //    the queued item at front!
+        let (full_tx, full_rx) = mpsc::channel::<DriverCommand>(1);
+        full_tx
+            .try_send(DriverCommand::Interrupt)
+            .expect("fill capacity-1 channel");
+        orch.live_agents.write().await.insert(
+            "ag_redeliver".into(),
+            LiveAgentEntry {
+                generation: orch.bump_generation("ag_redeliver").await,
+                cmd_tx: full_tx,
+                evt_tx: None,
+                done_notify: Arc::new(tokio::sync::Notify::new()),
+                ingest_abort: tokio::spawn(async {}).abort_handle(),
+                shim_generation_id: String::new(),
+                persisted_shim_seq: Arc::new(AtomicU64::new(0)),
+                deferred_shim_seq: Arc::new(AtomicU64::new(0)),
+                persist_error_latched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                control_settlement_fence_seq: Arc::new(AtomicU64::new(0)),
+                ingest_progress: Arc::new(AtomicU64::new(0)),
+            },
+        );
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            drop(full_rx);
+        });
+        let first_err = orch
+            .flush_queued_user_prompt_now("ag_redeliver", "q_fail_1")
+            .await;
+        assert!(
+            first_err.is_err(),
+            "closing channel mid-send must return Err from flush_queued_user_prompt_now"
+        );
+        assert!(
+            store
+                .find_user_prompt_turn_id("ag_redeliver", "u_q_q_fail_1")
+                .expect("find turn id")
+                .is_none(),
+            "two-phase commit must not persist a ghost UserPrompt before confirmed delivery"
+        );
+        assert_eq!(
+            store
+                .get_agent("ag_redeliver")
+                .expect("get")
+                .expect("some")
+                .queued_prompts
+                .iter()
+                .map(|q| q.queue_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["q_fail_1"],
+            "failed flush_queued_user_prompt_now must automatically preserve/restore the queued item"
+        );
+
+        // 3. Recover live driver and flush/retry -> must deliver EXACTLY ONCE, persist one
+        //    UserPrompt timeline row, and NOT re-advance last_human_prompt_at.
+        let (recovered_tx, mut recovered_raw_rx) = mpsc::channel::<DriverCommand>(8);
+        let (recovered_fwd_tx, mut recovered_rx) = mpsc::unbounded_channel::<DriverCommand>();
+        let _recovered_mock = tokio::spawn(async move {
+            while let Some(cmd) = recovered_raw_rx.recv().await {
+                let ack = match &cmd {
+                    DriverCommand::SendPrompt {
+                        message_id,
+                        delivery_receipt,
+                        ..
+                    } => delivery_receipt.clone().map(|r| (r, message_id.clone())),
+                    _ => None,
+                };
+                let _ = recovered_fwd_tx.send(cmd);
+                if let Some((receipt, msg_id)) = ack {
+                    receipt.acknowledge(msg_id);
+                }
+            }
+        });
+        orch.live_agents.write().await.insert(
+            "ag_redeliver".into(),
+            LiveAgentEntry {
+                generation: orch.bump_generation("ag_redeliver").await,
+                cmd_tx: recovered_tx,
+                evt_tx: None,
+                done_notify: Arc::new(tokio::sync::Notify::new()),
+                ingest_abort: tokio::spawn(async {}).abort_handle(),
+                shim_generation_id: String::new(),
+                persisted_shim_seq: Arc::new(AtomicU64::new(0)),
+                deferred_shim_seq: Arc::new(AtomicU64::new(0)),
+                persist_error_latched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                control_settlement_fence_seq: Arc::new(AtomicU64::new(0)),
+                ingest_progress: Arc::new(AtomicU64::new(0)),
+            },
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.flush_queued_user_prompt_now("ag_redeliver", "q_fail_1")
+            .await
+            .expect("redeliver after driver recovery");
+        let delivered_turn_id = match recovered_rx.try_recv() {
+            Ok(DriverCommand::SendPrompt {
+                turn_id, prompt, ..
+            }) => {
+                assert!(prompt.contains("Recoverable queued prompt"));
+                turn_id
+            }
+            other => panic!("expected SendPrompt redelivery, got {other:?}"),
+        };
+        assert_eq!(
+            store
+                .find_user_prompt_turn_id("ag_redeliver", "u_q_q_fail_1")
+                .expect("find turn id")
+                .flatten()
+                .as_deref(),
+            Some(delivered_turn_id.as_str()),
+            "committed UserPrompt row must record the exact delivered turn_id"
+        );
+        assert!(
+            recovered_rx.try_recv().is_err(),
+            "must deliver exactly once"
+        );
+
+        let (events, _) = store
+            .fetch_timeline_since("ag_redeliver", 0, 50)
+            .expect("timeline");
+        let matching_prompts = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    &e.payload,
+                    TimelinePayload::UserPrompt { message_id, .. }
+                        if message_id == "u_q_q_fail_1" || message_id == "q_fail_1"
+                )
+            })
+            .count();
+        assert_eq!(
+            matching_prompts, 1,
+            "redelivery must commit exactly one UserPrompt row without duplicates"
+        );
+        assert_eq!(
+            store
+                .get_agent("ag_redeliver")
+                .expect("get")
+                .expect("some")
+                .last_human_prompt_at,
+            Some(ts_enqueued),
+            "redelivery must not re-advance last_human_prompt_at"
+        );
+
+        // 4. Subsequent retries after successful delivery must be idempotent no-ops.
+        store
+            .update_agent_status("ag_redeliver", &AgentStatus::Idle)
+            .expect("idle");
+        orch.send_prompt_with_options(
+            "ag_redeliver",
+            "Recoverable queued prompt".into(),
+            None,
+            vec![],
+            ActiveTurnBehavior::Steer,
+            Some("q_fail_1".into()),
+        )
+        .await
+        .expect("post-success retry");
+        assert!(
+            recovered_rx.try_recv().is_err(),
+            "already-delivered message_id must not redeliver again"
+        );
+        assert_eq!(
+            store
+                .get_agent("ag_redeliver")
+                .expect("get")
+                .expect("some")
+                .last_human_prompt_at,
+            Some(ts_enqueued)
+        );
 
         let _ = std::fs::remove_dir_all(&home_dir);
     }

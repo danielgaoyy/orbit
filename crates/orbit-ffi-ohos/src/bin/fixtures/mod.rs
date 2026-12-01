@@ -1,6 +1,7 @@
-use orbit_client_core::contract::{RewindPreviewFileView, RewindPreviewView};
+mod extra;
+
 use orbit_client_core::personal_agent::PersonalAgentBriefingView;
-use orbit_client_core::render::{DiffFileView, DiffLineKind, DiffLineView, TerminalScreenView};
+use orbit_client_core::render::TerminalScreenView;
 use orbit_client_core::sidebar::FleetSidebarView;
 use orbit_client_core::stage::{
     AgentStageDeltaView, PendingPlanApprovalView, StageTurnView, process_timeline_turns_slice,
@@ -8,16 +9,13 @@ use orbit_client_core::stage::{
 use orbit_client_core::viewmodel::{
     FleetOverviewView, HostDetailView, TimelineItemView, project_timeline_items,
 };
-use orbit_ohos::dto::OhosUpdateAgentPayload;
 use orbit_protocol::{
-    AgentMessageDeliveryStatus, AgentMessageKind, BackgroundTaskInfo, ContextOccupancyBreakdown,
-    ContextSegment, ControlOperationItemView, ControlOperationStatusView, GuardianAssessment,
+    AgentMessageDeliveryStatus, AgentMessageKind, BackgroundTaskInfo, GuardianAssessment,
     GuardianDecision, GuardianRiskLevel, PermissionCheckpointRef, PlanApprovalPayload, PromptBadge,
-    QuestionItem, RewindCheckpointKind, TimelineEvent, TimelinePayload, ToolCallDetail,
-    ToolCallStatus,
+    QuestionItem, TimelineEvent, TimelinePayload, ToolCallDetail, ToolCallStatus,
+    WorkspaceScriptInfo, WorkspaceScriptKind, WorkspaceScriptStatus,
 };
 use serde_json::{Value, to_value};
-use std::collections::HashMap;
 use std::error::Error;
 
 const HOST: &str = "replay-host";
@@ -224,7 +222,7 @@ fn timeline_examples() -> Vec<TimelineItemView> {
                     detail,
                     allowed_decisions: vec!["allow_once".into()],
                 }),
-                delivery_status: Some(AgentMessageDeliveryStatus::Settled),
+                delivery_status: Some(AgentMessageDeliveryStatus::Queued),
                 delivery_turn_id: Some("turn".into()),
                 blocking_turn_id: Some("prior-turn".into()),
                 queued_at_ms: Some(150),
@@ -321,104 +319,9 @@ pub(super) fn contracts() -> Result<Vec<(String, Value)>, Box<dyn Error>> {
         blocks: vec![],
         timestamp_ms: Some(50),
     });
-    let rewind_preview = RewindPreviewView {
-        agent_id: "ag_1".into(),
-        to_seq: 6,
-        checkpoint_kind: RewindCheckpointKind::GitTree,
-        files: vec![RewindPreviewFileView {
-            path: "README.md".into(),
-            action: "modify".into(),
-            additions: 1,
-            deletions: 1,
-            reverse_unified_diff: "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-new\n+old\n"
-                .into(),
-            has_external_conflict: true,
-            diff_file: Some(DiffFileView {
-                path: "README.md".into(),
-                additions: 1,
-                deletions: 1,
-                lines: vec![DiffLineView {
-                    kind: DiffLineKind::Added,
-                    old_line: None,
-                    new_line: Some(1),
-                    content: "old".into(),
-                    tokens: vec![],
-                    inline_changes: vec![],
-                }],
-            }),
-        }],
-        external_conflicts: vec!["README.md".into()],
-    };
-    let context_occupancy = ContextOccupancyBreakdown {
-        agent_id: "ag_1".into(),
-        model: "claude-opus-5-5".into(),
-        context_window_tokens: 200_000,
-        total_used_tokens: 140_000,
-        occupancy_percent: 70.0,
-        segments: vec![ContextSegment {
-            category: "history".into(),
-            label: "Conversation".into(),
-            tokens: 140_000,
-            percent: 70.0,
-        }],
-    };
-    let mut labels = HashMap::new();
-    labels.insert("role".into(), "reviewer".into());
-    let update_agent_req = OhosUpdateAgentPayload {
-        host_id: HOST.into(),
-        agent_id: "ag_1".into(),
-        title: Some("Renamed".into()),
-        model: Some("claude-opus-5-5".into()),
-        effort: Some("high".into()),
-        fast_mode: Some(false),
-        mode: Some("accept_edits".into()),
-        labels: Some(labels),
-        handle: Some("reviewer".into()),
-    };
-    let control_op_status = ControlOperationStatusView {
-        found: true,
-        op_id: "ctrl_sample_01".into(),
-        agent_id: Some("ag_1".into()),
-        aggregate_status: "partially_applied".into(),
-        error: Some("session/set_model rejected (-32602): model unavailable".into()),
-        items: vec![
-            ControlOperationItemView {
-                item_index: 0,
-                method: "session/set_mode".into(),
-                field: "mode".into(),
-                target_value: "\"plan\"".into(),
-                rpc_id: "101".into(),
-                rpc_id_num: 101,
-                status: "applied".into(),
-                error: None,
-                resolved_at_shim_seq: 42,
-            },
-            ControlOperationItemView {
-                item_index: 1,
-                method: "session/set_model".into(),
-                field: "model".into(),
-                target_value: "bad-model".into(),
-                rpc_id: "102".into(),
-                rpc_id_num: 102,
-                status: "rejected".into(),
-                error: Some("session/set_model rejected (-32602): model unavailable".into()),
-                resolved_at_shim_seq: 43,
-            },
-        ],
-    };
     let mut result = vec![
         ("AgentStageDeltaView".into(), to_value(frame)?),
         ("StageTurnView".into(), to_value(stage_turn)?),
-        ("RewindPreviewView".into(), to_value(rewind_preview)?),
-        (
-            "ContextOccupancyBreakdownView".into(),
-            to_value(context_occupancy)?,
-        ),
-        ("UpdateAgentRequestView".into(), to_value(update_agent_req)?),
-        (
-            "ControlOperationStatusView".into(),
-            to_value(control_op_status)?,
-        ),
         (
             "FleetOverviewView".into(),
             to_value(FleetOverviewView {
@@ -431,7 +334,24 @@ pub(super) fn contracts() -> Result<Vec<(String, Value)>, Box<dyn Error>> {
         ),
         (
             "HostDetailView".into(),
-            to_value(HostDetailView::default())?,
+            to_value({
+                let mut detail = HostDetailView::default();
+                detail.workspace_scripts.insert(
+                    "ws-1".into(),
+                    vec![WorkspaceScriptInfo {
+                        workspace_id: "ws-1".into(),
+                        name: "dev".into(),
+                        command: "npm run dev".into(),
+                        kind: WorkspaceScriptKind::Service,
+                        status: WorkspaceScriptStatus::Running,
+                        terminal_id: Some("term-1".into()),
+                        port: Some(5173),
+                        proxy_url: Some("http://127.0.0.1:5173".into()),
+                        last_error: None,
+                    }],
+                );
+                detail
+            })?,
         ),
         (
             "FleetSidebarView".into(),
@@ -458,6 +378,7 @@ pub(super) fn contracts() -> Result<Vec<(String, Value)>, Box<dyn Error>> {
             })?,
         ),
     ];
+    result.extend(extra::extra_contracts(HOST)?);
     for item in timeline_examples() {
         let value = to_value(item)?;
         let tag = value["item_type"]

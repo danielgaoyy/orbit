@@ -1,187 +1,3800 @@
 {
   "string": [
-    { "name": "module_desc", "value": "Orbit マルチホスト AI コーディングエージェント制御プレーン (HarmonyOS NEXT)" },
-    { "name": "EntryAbility_desc", "value": "Orbit ネイティブ ArkUI V2 制御プレーン" },
-    { "name": "EntryAbility_label", "value": "Orbit" },
-    { "name": "permission_microphone_reason", "value": "デバイス上の音声認識を使用してエージェントへプロンプトを入力します。" },
-
-    { "name": "nav_overview", "value": "概要" },
-    { "name": "nav_new_conversation", "value": "新しい会話" },
-    { "name": "nav_settings", "value": "設定" },
-    { "name": "nav_search_fleet", "value": "フリート検索" },
-    { "name": "nav_file_explorer", "value": "ファイル" },
-    { "name": "nav_git_review", "value": "Git レビュー" },
-    { "name": "nav_terminal", "value": "ターミナル" },
-    { "name": "nav_automations", "value": "オートメーション" },
-    { "name": "nav_workspace_board", "value": "ボードとピア" },
-    { "name": "nav_side_question", "value": "サイド質問 (/btw)" },
-    { "name": "nav_personal_router", "value": "パーソナルルーター＆メッシュ" },
-    { "name": "nav_archived_sessions", "value": "アーカイブ済み" },
-    { "name": "nav_export_transcript", "value": "履歴をエクスポート" },
-
-    { "name": "overview_title", "value": "概要" },
-    { "name": "overview_all_quiet", "value": "すべてのホストは安定稼働中 · いつでも指示できます" },
-    { "name": "overview_needs_decision", "value": "承認が必要です" },
-    { "name": "overview_batch_approve_safe", "value": "低リスクを一括承認" },
-    { "name": "overview_live_fleet", "value": "オンラインホスト" },
-    { "name": "overview_active_sessions", "value": "アクティブなセッション" },
-    { "name": "overview_no_active_sessions", "value": "現在実行中のセッションはありません。" },
-    { "name": "overview_router_placeholder", "value": "パーソナルエージェントに任意のホストで依頼…" },
-    { "name": "overview_open_router_settings", "value": "ルーター設定" },
-    { "name": "overview_no_hosts_title", "value": "最初のホストをペアリング" },
-    { "name": "overview_no_hosts_body", "value": "LAN、SSH、または E2EE Noise リレー経由でワークステーションや Mac mini の orbit daemon に接続します。" },
-
-    { "name": "action_cancel", "value": "キャンセル" },
-    { "name": "action_confirm", "value": "確認" },
-    { "name": "action_save", "value": "保存" },
-    { "name": "action_delete", "value": "削除" },
-    { "name": "action_rename", "value": "名前変更" },
-    { "name": "action_create", "value": "作成" },
-    { "name": "action_refresh", "value": "更新" },
-    { "name": "action_reconnect", "value": "再接続" },
-    { "name": "action_copy", "value": "コピー" },
-    { "name": "action_quote", "value": "引用" },
-    { "name": "action_open", "value": "開く" },
-    { "name": "action_close", "value": "閉じる" },
-    { "name": "action_send", "value": "送信" },
-    { "name": "action_stop", "value": "停止" },
-    { "name": "action_edit", "value": "編集" },
-    { "name": "action_done", "value": "完了" },
-    { "name": "action_pause", "value": "一時停止" },
-    { "name": "action_resume", "value": "再開" },
-    { "name": "action_run_now", "value": "実行" },
-    { "name": "action_allow_once", "value": "1回のみ許可" },
-    { "name": "action_allow_session", "value": "セッション中許可" },
-    { "name": "action_decline", "value": "拒否" },
-
-    { "name": "composer_placeholder", "value": "質問や指示を入力、@ で参照、/ で操作" },
-    { "name": "composer_voice_listening", "value": "聞き取り中…" },
-    { "name": "composer_voice_tap_done", "value": "チェックを押してテキストを挿入" },
-    { "name": "composer_voice_start", "value": "音声入力を開始" },
-    { "name": "composer_voice_stop", "value": "音声入力を完了" },
-    { "name": "composer_voice_cancel", "value": "音声入力をキャンセル" },
-    { "name": "composer_plan_progress", "value": "プラン進捗" },
-
-    { "name": "stage_load_older", "value": "以前の履歴を読み込む" },
-    { "name": "stage_loading_older", "value": "以前のターンを読み込み中…" },
-    { "name": "stage_offline_banner", "value": "ホストはオフラインです · 再接続時に同期されます" },
-    { "name": "stage_reconnecting_banner", "value": "ホストへ再接続中…" },
-    { "name": "stage_lineage_parent", "value": "親スレッド" },
-    { "name": "stage_lineage_subagents", "value": "サブエージェント" },
-    { "name": "stage_lineage_peers", "value": "ピア" },
-    { "name": "stage_delivery_queued", "value": "待機中" },
-    { "name": "stage_delivery_dispatched", "value": "配信済み" },
-    { "name": "stage_delivery_settled", "value": "完了" },
-    { "name": "stage_delivery_dropped", "value": "破棄" },
-    { "name": "stage_interrupt_and_continue", "value": "中断して続行" },
-    { "name": "stage_interrupt_and_deliver", "value": "中断して配信" },
-
-    { "name": "plan_review_title", "value": "実装プランのレビュー" },
-    { "name": "plan_approve_build", "value": "承認してビルド開始" },
-    { "name": "plan_request_changes", "value": "修正を依頼" },
-    { "name": "plan_dismiss", "value": "却下" },
-    { "name": "plan_edit_markdown", "value": "プラン編集" },
-    { "name": "plan_preview_markdown", "value": "プレビュー" },
-    { "name": "plan_feedback_placeholder", "value": "修正指示やコメント（任意）…" },
-
-    { "name": "terminal_title", "value": "PTY ターミナル" },
-    { "name": "terminal_mode_raw", "value": "Raw" },
-    { "name": "terminal_mode_line", "value": "行入力" },
-    { "name": "terminal_raw_placeholder", "value": "生のキー入力を送信…" },
-    { "name": "terminal_line_placeholder", "value": "コマンドを入力して送信…" },
-    { "name": "terminal_spawn_shell", "value": "シェルセッションを開始" },
-
-    { "name": "files_title", "value": "ファイルエクスプローラー" },
-    { "name": "files_search_placeholder", "value": "ワークスペースのファイルを絞り込む…" },
-    { "name": "files_new_entry", "value": "新規" },
-    { "name": "files_empty", "value": "このワークスペースに読み込まれたファイルはありません。" },
-    { "name": "files_truncated_notice", "value": "先頭プレビューを表示中（ファイルは省略されました）" },
-    { "name": "files_edit_mode", "value": "編集" },
-    { "name": "files_save_file", "value": "ファイルを保存" },
-    { "name": "files_new_path_placeholder", "value": "相対パス（例: src/main.ts）" },
-    { "name": "files_create_as_dir", "value": "ディレクトリを作成" },
-
-    { "name": "git_stage_all", "value": "すべてステージ" },
-    { "name": "git_unstage_all", "value": "すべて解除" },
-    { "name": "git_stage", "value": "ステージ" },
-    { "name": "git_unstage", "value": "解除" },
-    { "name": "git_commit", "value": "コミット" },
-    { "name": "git_commit_placeholder", "value": "コミットメッセージ…" },
-    { "name": "git_generate_message", "value": "AI 生成" },
-    { "name": "git_amend", "value": "直前のコミットを修正 (Amend)" },
-    { "name": "git_pr_section", "value": "Pull Request" },
-    { "name": "git_create_pr", "value": "PR を作成" },
-    { "name": "git_pr_title_placeholder", "value": "Pull Request タイトル" },
-    { "name": "git_pr_body_placeholder", "value": "変更の概要…" },
-    { "name": "git_pr_draft", "value": "ドラフト PR" },
-    { "name": "git_stash_save", "value": "スタッシュ" },
-    { "name": "git_stash_pop", "value": "スタッシュ適用" },
-    { "name": "git_rebase_continue", "value": "リベース続行" },
-    { "name": "git_rebase_abort", "value": "リベース中止" },
-    { "name": "git_conflicts_detected", "value": "マージ競合を検出" },
-
-    { "name": "search_title", "value": "グローバル検索" },
-    { "name": "search_placeholder", "value": "全ホストのメッセージを検索…" },
-    { "name": "search_remote_action", "value": "リモートホストも検索" },
-    { "name": "search_empty_hint", "value": "キーワードを入力して全フリートの FTS5 履歴を検索します。" },
-    { "name": "search_no_results", "value": "一致する会話は見つかりませんでした。" },
-
-    { "name": "automations_schedules", "value": "スケジュール" },
-    { "name": "automations_timers", "value": "タイマー" },
-    { "name": "automations_goals", "value": "ゴール" },
-    { "name": "automations_monitors", "value": "モニター" },
-    { "name": "automations_workflows", "value": "ワークフロー" },
-    { "name": "automations_new_timer", "value": "新規タイマー" },
-    { "name": "automations_new_goal", "value": "新規ゴール" },
-    { "name": "automations_new_monitor", "value": "新規モニター" },
-    { "name": "automations_new_workflow", "value": "新規ワークフロー" },
-    { "name": "automations_verify_now", "value": "今すぐ検証" },
-
-    { "name": "router_mesh_title", "value": "パーソナルルーター＆メッシュ" },
-    { "name": "router_section_hosts", "value": "ルーター候補ホスト" },
-    { "name": "router_section_config", "value": "ルーターポリシー" },
-    { "name": "router_section_mesh", "value": "フリートメッシュピア" },
-    { "name": "router_enable_toggle", "value": "パーソナルルーターを有効化" },
-    { "name": "router_share_hermes", "value": "ホストの Hermes メモリを共有" },
-    { "name": "router_apply", "value": "ポリシーを保存" },
-
-    { "name": "sync_title", "value": "クラウド同期" },
-    { "name": "sync_device_link_qr", "value": "デバイス連携 QR" },
-    { "name": "sync_scan_device_link", "value": "連携 QR をスキャン" },
-    { "name": "sync_export_qr", "value": "デバイス連携 QR を表示" },
-    { "name": "sync_zero_passphrase", "value": "パスフレーズ不要の即時解除" },
-    { "name": "sync_manual_passphrase", "value": "手動パスフレーズを必須にする" },
-    { "name": "sync_github_device_flow", "value": "GitHub でサインイン" },
-    { "name": "sync_huks_security", "value": "鍵保護" },
-    { "name": "sync_huks_hardware", "value": "HUKS ハードウェア AES-256" },
-    { "name": "sync_huks_fallback", "value": "アプリサンドボックス鍵" },
-
-    { "name": "push_title", "value": "Push Kit と通知" },
-    { "name": "push_test_button", "value": "テスト通知を送信" },
-    { "name": "push_sync_hosts", "value": "全ホストへトークン同期" },
-    { "name": "push_pref_permissions", "value": "承認リクエスト" },
-    { "name": "push_pref_turns", "value": "ターン完了" },
-    { "name": "push_pref_errors", "value": "エージェントエラー" },
-    { "name": "push_pref_goals", "value": "ゴール・タイマー通知" },
-    { "name": "push_pref_preview", "value": "メッセージ概要を含める" },
-
-    { "name": "export_title", "value": "履歴をエクスポート" },
-    { "name": "export_format_md", "value": "Markdown" },
-    { "name": "export_format_json", "value": "JSON" },
-    { "name": "export_format_html", "value": "HTML" },
-    { "name": "export_include_thinking", "value": "思考ログを含める" },
-    { "name": "export_include_tools", "value": "ツール呼び出しを含める" },
-    { "name": "export_include_timestamps", "value": "タイムスタンプを含める" },
-    { "name": "export_copy_action", "value": "エクスポート結果をコピー" },
-
-    { "name": "sidebar_search", "value": "検索" },
-    { "name": "sidebar_needs_attention", "value": "要確認" },
-    { "name": "sidebar_pinned", "value": "ピン留め" },
-    { "name": "sidebar_projects", "value": "プロジェクト" },
-    { "name": "settings_upgrade_daemon", "value": "デーモンをリモート更新" },
-    { "name": "stage_stalled_hint", "value": "2分以上進捗がありません" },
-    { "name": "stage_thinking_active", "value": "思考中…" },
-    { "name": "stage_thinking_prefix", "value": "思考中" },
-    { "name": "stage_thought_settled", "value": "思考" }
+    {
+      "name": "EntryAbility_desc",
+      "value": "Orbit ネイティブ ArkUI V2 制御プレーン"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Orbit"
+    },
+    {
+      "name": "a11y_access_permissions",
+      "value": "アクセス権限：%s"
+    },
+    {
+      "name": "a11y_attach_media_files",
+      "value": "写真・カメラ・ファイルを添付"
+    },
+    {
+      "name": "a11y_close_side_panel",
+      "value": "サイドパネルを閉じる"
+    },
+    {
+      "name": "a11y_close_tab",
+      "value": "%s を閉じる"
+    },
+    {
+      "name": "a11y_exec_env_local",
+      "value": "実行環境：ローカル"
+    },
+    {
+      "name": "a11y_exec_env_worktree",
+      "value": "実行環境：Worktree"
+    },
+    {
+      "name": "a11y_fast_mode_off",
+      "value": "高速モード：オフ"
+    },
+    {
+      "name": "a11y_fast_mode_on",
+      "value": "高速モード：オン"
+    },
+    {
+      "name": "a11y_move_queued_prompt_down",
+      "value": "キューのプロンプトを下に移動"
+    },
+    {
+      "name": "a11y_move_queued_prompt_up",
+      "value": "キューのプロンプトを上に移動"
+    },
+    {
+      "name": "a11y_next_decision",
+      "value": "次の保留中の確認へ"
+    },
+    {
+      "name": "a11y_open_formula_lightbox",
+      "value": "ライトボックスで数式を開く"
+    },
+    {
+      "name": "a11y_open_panel_launchpad",
+      "value": "パネルランチャーを開く"
+    },
+    {
+      "name": "a11y_prev_decision",
+      "value": "前の保留中の確認へ"
+    },
+    {
+      "name": "a11y_queue_prompt",
+      "value": "プロンプトを送信またはキュー追加"
+    },
+    {
+      "name": "a11y_remove_queued_prompt",
+      "value": "キューのプロンプトを削除"
+    },
+    {
+      "name": "a11y_scroll_latest_message",
+      "value": "最新のメッセージへ移動"
+    },
+    {
+      "name": "a11y_scroll_latest_streaming",
+      "value": "最新のストリーミング出力へ移動"
+    },
+    {
+      "name": "a11y_stop_agent",
+      "value": "エージェントを停止"
+    },
+    {
+      "name": "action_allow_once",
+      "value": "1回のみ許可"
+    },
+    {
+      "name": "action_allow_session",
+      "value": "セッション中許可"
+    },
+    {
+      "name": "action_cancel",
+      "value": "キャンセル"
+    },
+    {
+      "name": "action_close",
+      "value": "閉じる"
+    },
+    {
+      "name": "action_confirm",
+      "value": "確認"
+    },
+    {
+      "name": "action_copy",
+      "value": "コピー"
+    },
+    {
+      "name": "action_create",
+      "value": "作成"
+    },
+    {
+      "name": "action_decline",
+      "value": "拒否"
+    },
+    {
+      "name": "action_delete",
+      "value": "削除"
+    },
+    {
+      "name": "action_done",
+      "value": "完了"
+    },
+    {
+      "name": "action_edit",
+      "value": "編集"
+    },
+    {
+      "name": "action_open",
+      "value": "開く"
+    },
+    {
+      "name": "action_pause",
+      "value": "一時停止"
+    },
+    {
+      "name": "action_quote",
+      "value": "引用"
+    },
+    {
+      "name": "action_reconnect",
+      "value": "再接続"
+    },
+    {
+      "name": "action_refresh",
+      "value": "更新"
+    },
+    {
+      "name": "action_rename",
+      "value": "名前変更"
+    },
+    {
+      "name": "action_resume",
+      "value": "再開"
+    },
+    {
+      "name": "action_run_now",
+      "value": "実行"
+    },
+    {
+      "name": "action_save",
+      "value": "保存"
+    },
+    {
+      "name": "action_send",
+      "value": "送信"
+    },
+    {
+      "name": "action_stop",
+      "value": "停止"
+    },
+    {
+      "name": "approval_allow",
+      "value": "許可"
+    },
+    {
+      "name": "approval_alwaysAllow",
+      "value": "常に許可"
+    },
+    {
+      "name": "approval_approveSafeBatch",
+      "value": "安全な項目を許可 (%d)"
+    },
+    {
+      "name": "approval_approveSafeBatchDone",
+      "value": "%d 件の権限リクエストを許可しました"
+    },
+    {
+      "name": "approval_approveSafeBatchNone",
+      "value": "許可可能なリクエストはありませんでした（%d 件スキップ）"
+    },
+    {
+      "name": "approval_approveSafeBatchPartial",
+      "value": "%d 件許可 · 高リスクまたは制限対象 %d 件をスキップ"
+    },
+    {
+      "name": "approval_approveSafeBatchSubmitting",
+      "value": "許可中…"
+    },
+    {
+      "name": "approval_approveSafeBatchTooltip",
+      "value": "キュー内の安全な権限リクエストを一括許可します。高リスク操作・質問・計画は除外されます。"
+    },
+    {
+      "name": "approval_criticalRisk",
+      "value": "重大リスク"
+    },
+    {
+      "name": "approval_decline",
+      "value": "辞退"
+    },
+    {
+      "name": "approval_deny",
+      "value": "拒否"
+    },
+    {
+      "name": "approval_highRisk",
+      "value": "高リスク"
+    },
+    {
+      "name": "approval_mediumRisk",
+      "value": "中リスク"
+    },
+    {
+      "name": "approval_permissionFailed",
+      "value": "権限操作に失敗しました：%s"
+    },
+    {
+      "name": "approval_viewDiff",
+      "value": "Diff を表示"
+    },
+    {
+      "name": "automations_create_schedule",
+      "value": "スケジュールを作成"
+    },
+    {
+      "name": "automations_goals",
+      "value": "ゴール"
+    },
+    {
+      "name": "automations_monitors",
+      "value": "モニター"
+    },
+    {
+      "name": "automations_new_goal",
+      "value": "新規ゴール"
+    },
+    {
+      "name": "automations_new_monitor",
+      "value": "新規モニター"
+    },
+    {
+      "name": "automations_new_timer",
+      "value": "新規タイマー"
+    },
+    {
+      "name": "automations_new_workflow",
+      "value": "新規ワークフロー"
+    },
+    {
+      "name": "automations_no_run_history",
+      "value": "実行履歴はまだありません。"
+    },
+    {
+      "name": "automations_ph_cron",
+      "value": "Cron（例: 0 9 * * *）"
+    },
+    {
+      "name": "automations_ph_goal_objective",
+      "value": "自律ゴールの目的…"
+    },
+    {
+      "name": "automations_ph_max",
+      "value": "上限"
+    },
+    {
+      "name": "automations_ph_monitor_name",
+      "value": "モニター名"
+    },
+    {
+      "name": "automations_ph_regex",
+      "value": "正規表現 / パターン（任意）"
+    },
+    {
+      "name": "automations_ph_schedule_name",
+      "value": "スケジュール名"
+    },
+    {
+      "name": "automations_ph_seconds",
+      "value": "秒数"
+    },
+    {
+      "name": "automations_ph_seconds_example",
+      "value": "秒数（例: 300）"
+    },
+    {
+      "name": "automations_ph_timer_prompt",
+      "value": "タイマー発火時のフォローアッププロンプト…"
+    },
+    {
+      "name": "automations_ph_trigger_prompt",
+      "value": "トリガーごとに実行するプロンプト…"
+    },
+    {
+      "name": "automations_ph_verify_cmd",
+      "value": "検証コマンド（任意）"
+    },
+    {
+      "name": "automations_ph_workflow_name",
+      "value": "ワークフロー名"
+    },
+    {
+      "name": "automations_ph_workflow_steps",
+      "value": "メインステップの指示…"
+    },
+    {
+      "name": "automations_refresh_a11y",
+      "value": "オートメーションを更新"
+    },
+    {
+      "name": "automations_run_in_worktree",
+      "value": "隔離された Git ワークツリーで実行"
+    },
+    {
+      "name": "automations_schedules",
+      "value": "スケジュール"
+    },
+    {
+      "name": "automations_timers",
+      "value": "タイマー"
+    },
+    {
+      "name": "automations_title",
+      "value": "オートメーション"
+    },
+    {
+      "name": "automations_verify_now",
+      "value": "今すぐ検証"
+    },
+    {
+      "name": "automations_winner_badge",
+      "value": "採用"
+    },
+    {
+      "name": "automations_workflows",
+      "value": "ワークフロー"
+    },
+    {
+      "name": "avatar_name_arctic_fox",
+      "value": "ホッキョクギツネ"
+    },
+    {
+      "name": "avatar_name_barn_owl",
+      "value": "メンフクロウ"
+    },
+    {
+      "name": "avatar_name_capybara",
+      "value": "カピバラ"
+    },
+    {
+      "name": "avatar_name_corgi",
+      "value": "コーギー"
+    },
+    {
+      "name": "avatar_name_cream_alpaca",
+      "value": "アルパカ"
+    },
+    {
+      "name": "avatar_name_emperor_penguin",
+      "value": "コウテイペンギン"
+    },
+    {
+      "name": "avatar_name_european_hedgehog",
+      "value": "ハリネズミ"
+    },
+    {
+      "name": "avatar_name_giant_panda",
+      "value": "ジャイアントパンダ"
+    },
+    {
+      "name": "avatar_name_gray_chinchilla",
+      "value": "チンチラ"
+    },
+    {
+      "name": "avatar_name_harbor_seal",
+      "value": "ゼニガタアザラシ"
+    },
+    {
+      "name": "avatar_name_holland_lop",
+      "value": "ホーランドロップ"
+    },
+    {
+      "name": "avatar_name_husky",
+      "value": "ハスキー"
+    },
+    {
+      "name": "avatar_name_koala",
+      "value": "コアラ"
+    },
+    {
+      "name": "avatar_name_mallard_duck",
+      "value": "マガモ"
+    },
+    {
+      "name": "avatar_name_orange_tabby",
+      "value": "茶トラ猫"
+    },
+    {
+      "name": "avatar_name_raccoon",
+      "value": "アライグマ"
+    },
+    {
+      "name": "avatar_name_red_fox",
+      "value": "アカギツネ"
+    },
+    {
+      "name": "avatar_name_red_panda",
+      "value": "レッサーパンダ"
+    },
+    {
+      "name": "avatar_name_red_squirrel",
+      "value": "キタリス"
+    },
+    {
+      "name": "avatar_name_russian_blue",
+      "value": "ロシアンブルー"
+    },
+    {
+      "name": "avatar_name_sea_otter",
+      "value": "ラッコ"
+    },
+    {
+      "name": "avatar_name_shiba_inu",
+      "value": "柴犬"
+    },
+    {
+      "name": "avatar_name_sika_deer",
+      "value": "ニホンジカ"
+    },
+    {
+      "name": "avatar_name_snowy_owl",
+      "value": "シロフクロウ"
+    },
+    {
+      "name": "board_cas_conflict_body",
+      "value": "編集中にリモートボードが rev %1$d へ更新されました（編集中は rev %2$d 基準）。解決方法を選択してください："
+    },
+    {
+      "name": "board_cas_conflict_title",
+      "value": "BOARD.md リビジョン競合"
+    },
+    {
+      "name": "board_cas_force_overwrite",
+      "value": "強制上書き"
+    },
+    {
+      "name": "board_cas_reload_merge",
+      "value": "再読込してマージ"
+    },
+    {
+      "name": "board_cas_unsupported_banner",
+      "value": "接続中のデーモンは競合安全な保存（CAS）に未対応です。更新するか強制上書きを使用してください。"
+    },
+    {
+      "name": "board_cas_unsupported_toast",
+      "value": "旧デーモンでは通常保存が無効です（下書き保持）。更新または強制上書きしてください"
+    },
+    {
+      "name": "board_dev_scripts",
+      "value": "スクリプト"
+    },
+    {
+      "name": "board_editor_placeholder",
+      "value": "## 目標\n\n## 契約\n\n## 知見"
+    },
+    {
+      "name": "board_empty_hint",
+      "value": "BOARD.md は空です。編集をタップして共有目標や契約、知見を記録してください。"
+    },
+    {
+      "name": "board_empty_notice",
+      "value": "このワークスペースの BOARD.md は空です。"
+    },
+    {
+      "name": "board_loading_metadata",
+      "value": "ワークスペース情報を読み込み中…"
+    },
+    {
+      "name": "board_loading_metadata_hint",
+      "value": "ホストがワークスペース帰属を確認するまで編集はロックされます。"
+    },
+    {
+      "name": "board_loading_snapshot",
+      "value": "BOARD.md スナップショットを読み込み中…"
+    },
+    {
+      "name": "board_loading_snapshot_hint",
+      "value": "ホストから初期スナップショットを読み込むと編集できます。"
+    },
+    {
+      "name": "board_no_peers_subtitle",
+      "value": "下からピアを起動して同じ共有ボードで協働できます。"
+    },
+    {
+      "name": "board_no_peers_title",
+      "value": "このワークスペースにピアはいません"
+    },
+    {
+      "name": "board_peer_aliases",
+      "value": "旧名 %s"
+    },
+    {
+      "name": "board_peer_brief_placeholder",
+      "value": "新しいピアへのタスク概要…"
+    },
+    {
+      "name": "board_peer_handle_placeholder",
+      "value": "任意の @ハンドル（例: reviewer）"
+    },
+    {
+      "name": "board_peers_tab_count",
+      "value": "ピア (%d)"
+    },
+    {
+      "name": "board_recent_activity",
+      "value": "最近のアクティビティ"
+    },
+    {
+      "name": "board_refresh_a11y",
+      "value": "ボードを更新"
+    },
+    {
+      "name": "board_refresh_aria",
+      "value": "BOARD.md を更新"
+    },
+    {
+      "name": "board_revision_badge",
+      "value": "rev %d"
+    },
+    {
+      "name": "board_save_failed",
+      "value": "BOARD.md の保存に失敗しました"
+    },
+    {
+      "name": "board_save_failed_detail",
+      "value": "BOARD.md の保存に失敗しました: %s"
+    },
+    {
+      "name": "board_saved_toast",
+      "value": "BOARD.md を保存しました"
+    },
+    {
+      "name": "board_sheet_title",
+      "value": "共有ボードとピア"
+    },
+    {
+      "name": "board_snapshot_not_loaded",
+      "value": "BOARD.md スナップショットの読み込みが完了していません"
+    },
+    {
+      "name": "board_spawn_peer_action",
+      "value": "ワークスペースピアを起動"
+    },
+    {
+      "name": "board_unbound_hint",
+      "value": "ホスト上のワークスペースに一致するまで BOARD.md 編集とピア起動は無効です。"
+    },
+    {
+      "name": "board_unbound_title",
+      "value": "このディレクトリに紐づくワークスペースがありません"
+    },
+    {
+      "name": "board_workspace_changed",
+      "value": "ワークスペースが変更されたかタブと一致しません"
+    },
+    {
+      "name": "board_workspace_loading",
+      "value": "ワークスペース情報を読み込み中です"
+    },
+    {
+      "name": "board_workspace_unbound",
+      "value": "このタブにワークスペースが紐づいていません"
+    },
+    {
+      "name": "briefing_actorGuardian",
+      "value": "Guardian"
+    },
+    {
+      "name": "briefing_actorPersonalAgent",
+      "value": "パーソナルエージェント"
+    },
+    {
+      "name": "briefing_actorRule",
+      "value": "ルール"
+    },
+    {
+      "name": "briefing_agentFallback",
+      "value": "エージェント"
+    },
+    {
+      "name": "briefing_agentStoppedError",
+      "value": "エージェントがエラーで停止しました"
+    },
+    {
+      "name": "briefing_allQuiet",
+      "value": "すべて正常です。現在対応が必要な項目はありません。"
+    },
+    {
+      "name": "briefing_approvalWaiting",
+      "value": "承認の確認待ちです"
+    },
+    {
+      "name": "briefing_approveAll",
+      "value": "すべて許可 (%d)"
+    },
+    {
+      "name": "briefing_approveLowRiskBatch",
+      "value": "低リスク %d 件を一括許可"
+    },
+    {
+      "name": "briefing_ariaLabel",
+      "value": "パーソナルエージェントブリーフィング"
+    },
+    {
+      "name": "briefing_batchAllSkipped",
+      "value": "%d 件スキップされ、許可された項目はありません"
+    },
+    {
+      "name": "briefing_batchApprovedCount",
+      "value": "%d 件の安全なリクエストを許可しました"
+    },
+    {
+      "name": "briefing_batchApprovedToast",
+      "value": "低リスクのリクエストを %d 件許可しました。"
+    },
+    {
+      "name": "briefing_batchApprovedWithSkipped",
+      "value": "%d 件を許可 · %d 件は手動確認が必要です。"
+    },
+    {
+      "name": "briefing_batchFailed",
+      "value": "一括許可に失敗しました"
+    },
+    {
+      "name": "briefing_batchNothingEligible",
+      "value": "確認済みの対象リクエストは残っていません"
+    },
+    {
+      "name": "briefing_batchPartialFailure",
+      "value": "%1$d 件許可・%2$d 件スキップ（%3$d 台のホストで失敗）"
+    },
+    {
+      "name": "briefing_batchSkippedAndFailed",
+      "value": "%1$d 件スキップ（%2$d 台のホストで失敗）"
+    },
+    {
+      "name": "briefing_collapseSection",
+      "value": "セクションを折りたたむ"
+    },
+    {
+      "name": "briefing_completedTitle",
+      "value": "完了"
+    },
+    {
+      "name": "briefing_confirmBatchMessage",
+      "value": "一括承認対象の低リスク権限リクエストをすべて許可します。高リスクや手動確認必須の項目は除外されます。"
+    },
+    {
+      "name": "briefing_confirmBatchTitle",
+      "value": "低リスクのリクエスト %d 件を一括許可しますか？"
+    },
+    {
+      "name": "briefing_decisionAllowed",
+      "value": "許可"
+    },
+    {
+      "name": "briefing_decisionDenied",
+      "value": "拒否"
+    },
+    {
+      "name": "briefing_diffTargetUnavailable",
+      "value": "このリクエストのワークスペースパスを特定できません"
+    },
+    {
+      "name": "briefing_errorBadge",
+      "value": "エラー"
+    },
+    {
+      "name": "briefing_expandSection",
+      "value": "セクションを展開"
+    },
+    {
+      "name": "briefing_handledForYouTitle",
+      "value": "自動処理済み"
+    },
+    {
+      "name": "briefing_hideBriefing",
+      "value": "ブリーフィングを隠す"
+    },
+    {
+      "name": "briefing_hostsOnlineSummary",
+      "value": "%d/%d オンライン"
+    },
+    {
+      "name": "briefing_hostsTitle",
+      "value": "ホスト"
+    },
+    {
+      "name": "briefing_inProgressTitle",
+      "value": "進行中"
+    },
+    {
+      "name": "briefing_lowRisk",
+      "value": "低リスク"
+    },
+    {
+      "name": "briefing_needsYouTitle",
+      "value": "対応が必要"
+    },
+    {
+      "name": "briefing_openDiffPreview",
+      "value": "差分"
+    },
+    {
+      "name": "briefing_openSession",
+      "value": "セッションを開く"
+    },
+    {
+      "name": "briefing_openSettings",
+      "value": "パーソナルエージェント設定"
+    },
+    {
+      "name": "briefing_openWorkerHint",
+      "value": "クリックで会話を開く · Cmd/Ctrl+クリックでサイドパネル表示"
+    },
+    {
+      "name": "briefing_otherActiveLabel",
+      "value": "その他実行中"
+    },
+    {
+      "name": "briefing_paHostTooltip",
+      "value": "%s · パーソナルエージェントホスト"
+    },
+    {
+      "name": "briefing_paRecommendAllow",
+      "value": "パーソナルエージェントの提案：許可"
+    },
+    {
+      "name": "briefing_paRecommendDeny",
+      "value": "パーソナルエージェントの提案：拒否"
+    },
+    {
+      "name": "briefing_planReviewBadge",
+      "value": "プラン確認"
+    },
+    {
+      "name": "briefing_reviewAction",
+      "value": "確認"
+    },
+    {
+      "name": "briefing_sessionNotFound",
+      "value": "セッションが見つかりません"
+    },
+    {
+      "name": "briefing_settingsSaved",
+      "value": "パーソナルエージェント設定を保存しました"
+    },
+    {
+      "name": "briefing_setupCreateOneClick",
+      "value": "ワンクリックで作成して有効化"
+    },
+    {
+      "name": "briefing_setupCustomSettings",
+      "value": "詳細設定"
+    },
+    {
+      "name": "briefing_setupDefaultModel",
+      "value": "プロバイダー既定"
+    },
+    {
+      "name": "briefing_setupDescription",
+      "value": "常駐ホスト上で 1 つのコーディネーターを動かし、ホスト横断でワーカーを指揮して中リスク操作を事前審査し、重要な判断だけをあなたに届けます。"
+    },
+    {
+      "name": "briefing_setupDiscovering",
+      "value": "接続中のホストを確認中…"
+    },
+    {
+      "name": "briefing_setupEnableDefault",
+      "value": "ワンクリック有効化"
+    },
+    {
+      "name": "briefing_setupEnableOnHost",
+      "value": "%s でワンクリック有効化"
+    },
+    {
+      "name": "briefing_setupEnabling",
+      "value": "有効化中…"
+    },
+    {
+      "name": "briefing_setupLoadConfigFailed",
+      "value": "対象ホストの既存設定の読み込みに失敗しました。上書きを防ぐため再試行してください。"
+    },
+    {
+      "name": "briefing_setupNoHosts",
+      "value": "利用可能なオンラインホストがありません。ホストを接続するか設定で構成してください。"
+    },
+    {
+      "name": "briefing_setupRecommendedHost",
+      "value": "%s での有効化を推奨"
+    },
+    {
+      "name": "briefing_setupSelectHost",
+      "value": "プライマリホスト"
+    },
+    {
+      "name": "briefing_setupSelectModel",
+      "value": "モデル"
+    },
+    {
+      "name": "briefing_setupSelectProvider",
+      "value": "プロバイダー"
+    },
+    {
+      "name": "briefing_setupTagAlwaysOn",
+      "value": "常駐ホスト"
+    },
+    {
+      "name": "briefing_setupTagLocal",
+      "value": "このマシン"
+    },
+    {
+      "name": "briefing_setupTitle",
+      "value": "パーソナルエージェントを設定"
+    },
+    {
+      "name": "briefing_showBriefing",
+      "value": "ブリーフィングを表示"
+    },
+    {
+      "name": "briefing_title",
+      "value": "ブリーフィング"
+    },
+    {
+      "name": "briefing_viewAction",
+      "value": "表示"
+    },
+    {
+      "name": "briefing_waitingTitle",
+      "value": "待機中"
+    },
+    {
+      "name": "briefing_whileAwayBoth",
+      "value": "不在の間：%d 件完了 · %d 件の判断を自動処理"
+    },
+    {
+      "name": "briefing_whileAwayCompletedOnly",
+      "value": "不在の間：%d 件完了"
+    },
+    {
+      "name": "briefing_whileAwayHandledOnly",
+      "value": "不在の間：%d 件の判断を自動処理"
+    },
+    {
+      "name": "common_actionFailed",
+      "value": "操作に失敗しました。もう一度お試しください。"
+    },
+    {
+      "name": "common_archive",
+      "value": "アーカイブ"
+    },
+    {
+      "name": "common_automations",
+      "value": "オートメーション"
+    },
+    {
+      "name": "common_cancel",
+      "value": "キャンセル"
+    },
+    {
+      "name": "common_close",
+      "value": "閉じる"
+    },
+    {
+      "name": "common_confirm",
+      "value": "確認"
+    },
+    {
+      "name": "common_connecting",
+      "value": "接続中"
+    },
+    {
+      "name": "common_conversation",
+      "value": "会話"
+    },
+    {
+      "name": "common_copied",
+      "value": "コピーしました"
+    },
+    {
+      "name": "common_copy",
+      "value": "コピー"
+    },
+    {
+      "name": "common_default",
+      "value": "デフォルト"
+    },
+    {
+      "name": "common_delete",
+      "value": "削除"
+    },
+    {
+      "name": "common_direct",
+      "value": "直接接続"
+    },
+    {
+      "name": "common_edit",
+      "value": "編集"
+    },
+    {
+      "name": "common_hide",
+      "value": "折りたたむ"
+    },
+    {
+      "name": "common_loading",
+      "value": "読み込み中…"
+    },
+    {
+      "name": "common_local",
+      "value": "ローカル"
+    },
+    {
+      "name": "common_more",
+      "value": "その他"
+    },
+    {
+      "name": "common_newConversation",
+      "value": "新しい会話"
+    },
+    {
+      "name": "common_newSession",
+      "value": "新しいセッション"
+    },
+    {
+      "name": "common_offline",
+      "value": "オフライン"
+    },
+    {
+      "name": "common_online",
+      "value": "オンライン"
+    },
+    {
+      "name": "common_recommended",
+      "value": "推奨"
+    },
+    {
+      "name": "common_refresh",
+      "value": "更新"
+    },
+    {
+      "name": "common_relay",
+      "value": "Relay"
+    },
+    {
+      "name": "common_remote",
+      "value": "リモート"
+    },
+    {
+      "name": "common_rename",
+      "value": "名前を変更"
+    },
+    {
+      "name": "common_retry",
+      "value": "再試行"
+    },
+    {
+      "name": "common_save",
+      "value": "保存"
+    },
+    {
+      "name": "common_send",
+      "value": "送信"
+    },
+    {
+      "name": "common_settings",
+      "value": "設定"
+    },
+    {
+      "name": "common_showLess",
+      "value": "折りたたむ"
+    },
+    {
+      "name": "common_showMore",
+      "value": "さらに %d 件表示…"
+    },
+    {
+      "name": "common_start",
+      "value": "開始"
+    },
+    {
+      "name": "composer_attach_camera",
+      "value": "カメラ"
+    },
+    {
+      "name": "composer_attach_files",
+      "value": "ファイル"
+    },
+    {
+      "name": "composer_attach_photos",
+      "value": "写真"
+    },
+    {
+      "name": "composer_placeholder",
+      "value": "質問や指示を入力、@ で参照、/ で操作"
+    },
+    {
+      "name": "composer_plan_progress",
+      "value": "プラン進捗"
+    },
+    {
+      "name": "composer_queue_hint",
+      "value": "タップして編集 · スワイプして削除"
+    },
+    {
+      "name": "composer_queue_waiting",
+      "value": "待機中"
+    },
+    {
+      "name": "composer_voice_cancel",
+      "value": "音声入力をキャンセル"
+    },
+    {
+      "name": "composer_voice_listening",
+      "value": "聞き取り中…"
+    },
+    {
+      "name": "composer_voice_start",
+      "value": "音声入力を開始"
+    },
+    {
+      "name": "composer_voice_stop",
+      "value": "音声入力を完了"
+    },
+    {
+      "name": "composer_voice_tap_done",
+      "value": "チェックを押してテキストを挿入"
+    },
+    {
+      "name": "conn_connecting",
+      "value": "接続中"
+    },
+    {
+      "name": "conn_direct",
+      "value": "直接"
+    },
+    {
+      "name": "conn_offline",
+      "value": "オフライン"
+    },
+    {
+      "name": "conn_relay",
+      "value": "リレー"
+    },
+    {
+      "name": "conn_ssh",
+      "value": "SSH"
+    },
+    {
+      "name": "decision_custom_answer_placeholder",
+      "value": "カスタム回答を入力…"
+    },
+    {
+      "name": "diagram_code_view",
+      "value": "コード表示"
+    },
+    {
+      "name": "diagram_copy_source_a11y",
+      "value": "図のソースをコピー"
+    },
+    {
+      "name": "diagram_expand_a11y",
+      "value": "図を全画面で表示"
+    },
+    {
+      "name": "diagram_open_fullscreen",
+      "value": "図を全画面で見る"
+    },
+    {
+      "name": "diagram_preview_unavailable",
+      "value": "コード表示 · 図のプレビューは利用できません"
+    },
+    {
+      "name": "diagram_ready_summary",
+      "value": "%1$s を生成済み · %2$d × %3$d · タップして拡大"
+    },
+    {
+      "name": "diagram_rendering",
+      "value": "%s をレンダリング中…"
+    },
+    {
+      "name": "diagram_tab_code",
+      "value": "コード"
+    },
+    {
+      "name": "diagram_tab_preview",
+      "value": "プレビュー"
+    },
+    {
+      "name": "dir_cancel_path_a11y",
+      "value": "パス入力をキャンセル"
+    },
+    {
+      "name": "dir_enter_path_a11y",
+      "value": "パスを手動入力"
+    },
+    {
+      "name": "dir_filter_placeholder",
+      "value": "フォルダやリポジトリを絞り込み…"
+    },
+    {
+      "name": "dir_git_badge",
+      "value": "git"
+    },
+    {
+      "name": "dir_loading",
+      "value": "ディレクトリを読み込み中…"
+    },
+    {
+      "name": "dir_parent_a11y",
+      "value": "親ディレクトリ"
+    },
+    {
+      "name": "dir_path_placeholder",
+      "value": "/ワークスペースのパス"
+    },
+    {
+      "name": "export_copy_action",
+      "value": "エクスポート結果をコピー"
+    },
+    {
+      "name": "export_format_html",
+      "value": "HTML"
+    },
+    {
+      "name": "export_format_json",
+      "value": "JSON"
+    },
+    {
+      "name": "export_format_md",
+      "value": "Markdown"
+    },
+    {
+      "name": "export_include_thinking",
+      "value": "思考ログを含める"
+    },
+    {
+      "name": "export_include_timestamps",
+      "value": "タイムスタンプを含める"
+    },
+    {
+      "name": "export_include_tools",
+      "value": "ツール呼び出しを含める"
+    },
+    {
+      "name": "export_title",
+      "value": "履歴をエクスポート"
+    },
+    {
+      "name": "files_action_quote",
+      "value": "引用"
+    },
+    {
+      "name": "files_chunk_binary_tail_locked",
+      "value": "後続チャンクにバイナリデータを検出したため、切り詰め防止のため読み取り専用にロックしました。"
+    },
+    {
+      "name": "files_chunk_etag_conflict",
+      "value": "続きの読み込み中にホスト側のファイルが変更されました。最新を再読み込みしてください。"
+    },
+    {
+      "name": "files_chunk_incomplete_locked",
+      "value": "チャンクの整合性を確認できないため、読み取り専用にロックしました。"
+    },
+    {
+      "name": "files_chunk_limit_reached",
+      "value": "読み込み上限に達しました（%1$s / %2$s 読込済・読み取り専用）"
+    },
+    {
+      "name": "files_chunk_load_failed",
+      "value": "ファイル分塊の読み込みに失敗しました"
+    },
+    {
+      "name": "files_create_as_dir",
+      "value": "ディレクトリを作成"
+    },
+    {
+      "name": "files_edit_mode",
+      "value": "編集"
+    },
+    {
+      "name": "files_empty",
+      "value": "このワークスペースに読み込まれたファイルはありません。"
+    },
+    {
+      "name": "files_empty_indexed",
+      "value": "このディレクトリにインデックス済みファイルがありません"
+    },
+    {
+      "name": "files_filter_placeholder",
+      "value": "ファイルを絞り込む…"
+    },
+    {
+      "name": "files_load_full",
+      "value": "全文を読み込む"
+    },
+    {
+      "name": "files_load_next_chunk",
+      "value": "続きを読み込む"
+    },
+    {
+      "name": "files_loading_chunk",
+      "value": "読み込み中…"
+    },
+    {
+      "name": "files_new_entry",
+      "value": "新規"
+    },
+    {
+      "name": "files_new_path_placeholder",
+      "value": "相対パス（例: src/main.ts）"
+    },
+    {
+      "name": "files_overwrite_anyway",
+      "value": "強制上書き"
+    },
+    {
+      "name": "files_panel_title",
+      "value": "ワークスペースファイル"
+    },
+    {
+      "name": "files_preview_capped",
+      "value": "全 %2$d 行中、先頭 %1$d 行をハイライト表示中"
+    },
+    {
+      "name": "files_preview_capped_lower_bound",
+      "value": "%2$d+ 行中、先頭 %1$d 行をハイライト表示中"
+    },
+    {
+      "name": "files_readonly_notice",
+      "value": "読み取り専用ファイル（編集無効）"
+    },
+    {
+      "name": "files_refresh_list_aria",
+      "value": "ファイル一覧を更新"
+    },
+    {
+      "name": "files_reload_disk",
+      "value": "ディスクから再読込"
+    },
+    {
+      "name": "files_reload_file_aria",
+      "value": "ファイルを再読み込み"
+    },
+    {
+      "name": "files_save_file",
+      "value": "ファイルを保存"
+    },
+    {
+      "name": "files_search_placeholder",
+      "value": "ワークスペースのファイルを絞り込む…"
+    },
+    {
+      "name": "files_showing_full",
+      "value": "全文を表示中（全 %d 行）"
+    },
+    {
+      "name": "files_showing_full_lower_bound",
+      "value": "全文を表示中（%d+ 行）"
+    },
+    {
+      "name": "files_showing_partial",
+      "value": "読込済み先頭を表示中（%1$s / %2$s・ソース省略あり）"
+    },
+    {
+      "name": "files_source_truncated_banner",
+      "value": "ソースファイルは省略されています（%1$s / %2$s 読込済・読み取り専用）"
+    },
+    {
+      "name": "files_title",
+      "value": "ファイルエクスプローラー"
+    },
+    {
+      "name": "files_truncated_notice",
+      "value": "先頭プレビューを表示中（ファイルは省略されました）"
+    },
+    {
+      "name": "files_unavailable_scope",
+      "value": "このタブスコープではファイルを利用できません"
+    },
+    {
+      "name": "git_amend",
+      "value": "直前のコミットを修正 (Amend)"
+    },
+    {
+      "name": "git_commit",
+      "value": "コミット"
+    },
+    {
+      "name": "git_commit_placeholder",
+      "value": "コミットメッセージ…"
+    },
+    {
+      "name": "git_conflicts_detected",
+      "value": "マージ競合を検出"
+    },
+    {
+      "name": "git_create_pr",
+      "value": "PR を作成"
+    },
+    {
+      "name": "git_diff_clean_subtitle",
+      "value": "アクティブなワークスペースに未ステージまたはセッションの変更はありません。"
+    },
+    {
+      "name": "git_diff_clean_title",
+      "value": "作業ツリーはクリーンです"
+    },
+    {
+      "name": "git_diff_close_a11y",
+      "value": "Git 差分インスペクタを閉じる"
+    },
+    {
+      "name": "git_diff_filter_placeholder",
+      "value": "変更ファイルを絞り込み…"
+    },
+    {
+      "name": "git_diff_generated_badge",
+      "value": "生成済み"
+    },
+    {
+      "name": "git_diff_no_matching_subtitle",
+      "value": "上のフィルタをクリアしてすべての変更ファイルを表示します。"
+    },
+    {
+      "name": "git_diff_no_matching_title",
+      "value": "一致する変更ファイルがありません"
+    },
+    {
+      "name": "git_diff_refresh_a11y",
+      "value": "Git 差分を更新"
+    },
+    {
+      "name": "git_diff_unconfirmed_notice",
+      "value": "並列切替または状態更新により Diff の帰属が未確定です。"
+    },
+    {
+      "name": "git_discard",
+      "value": "変更を破棄"
+    },
+    {
+      "name": "git_discard_confirm_action",
+      "value": "破棄を確定"
+    },
+    {
+      "name": "git_discard_failed",
+      "value": "変更の破棄に失敗しました"
+    },
+    {
+      "name": "git_discard_failed_detail",
+      "value": "変更の破棄に失敗しました: %s"
+    },
+    {
+      "name": "git_discard_include_untracked",
+      "value": "未追跡ファイルも削除"
+    },
+    {
+      "name": "git_discard_input_placeholder",
+      "value": "確認のためファイル名を入力…"
+    },
+    {
+      "name": "git_discard_success",
+      "value": "%d 件のファイル変更を破棄しました"
+    },
+    {
+      "name": "git_discard_title",
+      "value": "変更の破棄を確認"
+    },
+    {
+      "name": "git_discard_warning",
+      "value": "%s のローカル変更を完全に破棄します。確定するにはファイル名を正確に入力してください："
+    },
+    {
+      "name": "git_filter_changed_placeholder",
+      "value": "変更ファイルを絞り込む…"
+    },
+    {
+      "name": "git_generate_message",
+      "value": "AI 生成"
+    },
+    {
+      "name": "git_loading_staged_diff",
+      "value": "ステージ済み差分を読み込み中…"
+    },
+    {
+      "name": "git_loading_unstaged_diff",
+      "value": "未ステージ差分を読み込み中…"
+    },
+    {
+      "name": "git_pr_body_placeholder",
+      "value": "変更の概要…"
+    },
+    {
+      "name": "git_pr_draft",
+      "value": "ドラフト PR"
+    },
+    {
+      "name": "git_pr_section",
+      "value": "Pull Request"
+    },
+    {
+      "name": "git_pr_title_placeholder",
+      "value": "Pull Request タイトル"
+    },
+    {
+      "name": "git_push",
+      "value": "プッシュ"
+    },
+    {
+      "name": "git_push_branch_placeholder",
+      "value": "ブランチ（既定: 現在のブランチ）"
+    },
+    {
+      "name": "git_push_failed",
+      "value": "プッシュに失敗しました"
+    },
+    {
+      "name": "git_push_failed_detail",
+      "value": "プッシュに失敗しました: %s"
+    },
+    {
+      "name": "git_push_remote_placeholder",
+      "value": "リモート（既定: origin）"
+    },
+    {
+      "name": "git_push_set_upstream",
+      "value": "アップストリームを設定 (-u)"
+    },
+    {
+      "name": "git_push_success",
+      "value": "%1$s → %2$s をプッシュしました"
+    },
+    {
+      "name": "git_rebase_abort",
+      "value": "リベース中止"
+    },
+    {
+      "name": "git_rebase_continue",
+      "value": "リベース続行"
+    },
+    {
+      "name": "git_refresh_diff",
+      "value": "Diff を更新"
+    },
+    {
+      "name": "git_refresh_review_aria",
+      "value": "Git レビューを更新"
+    },
+    {
+      "name": "git_show_all_lines",
+      "value": "全 %d 行を表示"
+    },
+    {
+      "name": "git_stage",
+      "value": "ステージ"
+    },
+    {
+      "name": "git_stage_all",
+      "value": "すべてステージ"
+    },
+    {
+      "name": "git_staged_unverified",
+      "value": "このスコープのステージ済み差分を確認できませんでした"
+    },
+    {
+      "name": "git_stash_list_title",
+      "value": "保存済みスタッシュ"
+    },
+    {
+      "name": "git_stash_pop",
+      "value": "スタッシュ適用"
+    },
+    {
+      "name": "git_stash_save",
+      "value": "スタッシュ"
+    },
+    {
+      "name": "git_stashes_count",
+      "value": "スタッシュ (%d)"
+    },
+    {
+      "name": "git_unstage",
+      "value": "解除"
+    },
+    {
+      "name": "git_unstage_all",
+      "value": "すべて解除"
+    },
+    {
+      "name": "git_unstaged_unverified",
+      "value": "このスコープの未ステージ差分を確認できませんでした"
+    },
+    {
+      "name": "git_working_tree_clean_scope",
+      "value": "このスコープの作業ツリーはクリーンです"
+    },
+    {
+      "name": "handoff_allow_three_way",
+      "value": "3-way コンフリクトマーカーを許可"
+    },
+    {
+      "name": "handoff_backup_ref",
+      "value": "バックアップ参照: %s"
+    },
+    {
+      "name": "handoff_branch_placeholder",
+      "value": "対象ブランチ（任意）"
+    },
+    {
+      "name": "handoff_capsule",
+      "value": "Worktree"
+    },
+    {
+      "name": "handoff_clean_preview",
+      "value": "競合なしで適用可能（%d ファイル）"
+    },
+    {
+      "name": "handoff_conflicts_warning",
+      "value": "%d 件のファイル競合を検出"
+    },
+    {
+      "name": "handoff_dir_to_local",
+      "value": "Worktree → ローカル"
+    },
+    {
+      "name": "handoff_dir_to_worktree",
+      "value": "ローカル → Worktree"
+    },
+    {
+      "name": "handoff_empty_preview",
+      "value": "引き継ぎ可能な変更はありません"
+    },
+    {
+      "name": "handoff_execute",
+      "value": "引き継ぎを実行"
+    },
+    {
+      "name": "handoff_execute_failed",
+      "value": "Worktree の引き継ぎに失敗しました"
+    },
+    {
+      "name": "handoff_execute_failed_detail",
+      "value": "Worktree の引き継ぎに失敗しました: %s"
+    },
+    {
+      "name": "handoff_execute_success",
+      "value": "Worktree の引き継ぎが完了しました"
+    },
+    {
+      "name": "handoff_hard_blocker",
+      "value": "安全に適用できません。先に対象ワークスペースの状態を確認してください"
+    },
+    {
+      "name": "handoff_include_committed",
+      "value": "コミット済み変更を含める"
+    },
+    {
+      "name": "handoff_mode_apply",
+      "value": "適用（元を維持）"
+    },
+    {
+      "name": "handoff_mode_move",
+      "value": "移動（元をリセット）"
+    },
+    {
+      "name": "handoff_preview_failed",
+      "value": "引き継ぎプレビューに失敗しました"
+    },
+    {
+      "name": "handoff_preview_failed_detail",
+      "value": "引き継ぎプレビューに失敗しました: %s"
+    },
+    {
+      "name": "handoff_preview_refresh",
+      "value": "プレビュー"
+    },
+    {
+      "name": "handoff_success_apply",
+      "value": "%d 件のファイル変更を適用しました"
+    },
+    {
+      "name": "handoff_success_apply_branch",
+      "value": "%1$d 件のファイル変更を %2$s に適用しました"
+    },
+    {
+      "name": "handoff_success_move",
+      "value": "%d 件のファイル変更を移動しました"
+    },
+    {
+      "name": "handoff_success_move_branch",
+      "value": "%1$d 件のファイル変更を %2$s に移動しました"
+    },
+    {
+      "name": "handoff_title",
+      "value": "ワークツリー引き継ぎ"
+    },
+    {
+      "name": "handoff_untracked_conflict",
+      "value": "未追跡ファイルの競合は 3-way マージで解決できません"
+    },
+    {
+      "name": "model_picker_refresh_a11y",
+      "value": "モデル一覧を更新"
+    },
+    {
+      "name": "model_picker_thinking",
+      "value": "思考"
+    },
+    {
+      "name": "module_desc",
+      "value": "Orbit マルチホスト AI コーディングエージェント制御プレーン (HarmonyOS NEXT)"
+    },
+    {
+      "name": "nav_archived_sessions",
+      "value": "アーカイブ済み"
+    },
+    {
+      "name": "nav_automations",
+      "value": "オートメーション"
+    },
+    {
+      "name": "nav_export_transcript",
+      "value": "履歴をエクスポート"
+    },
+    {
+      "name": "nav_file_explorer",
+      "value": "ファイル"
+    },
+    {
+      "name": "nav_git_review",
+      "value": "Git レビュー"
+    },
+    {
+      "name": "nav_new_conversation",
+      "value": "新しい会話"
+    },
+    {
+      "name": "nav_overview",
+      "value": "概要"
+    },
+    {
+      "name": "nav_personal_router",
+      "value": "パーソナルエージェント＆メッシュ"
+    },
+    {
+      "name": "nav_search_fleet",
+      "value": "フリート検索"
+    },
+    {
+      "name": "nav_settings",
+      "value": "設定"
+    },
+    {
+      "name": "nav_side_question",
+      "value": "サイド質問 (/btw)"
+    },
+    {
+      "name": "nav_terminal",
+      "value": "ターミナル"
+    },
+    {
+      "name": "nav_workspace_board",
+      "value": "ボードとピア"
+    },
+    {
+      "name": "notify_agent_error_body",
+      "value": "エージェントがエラーで停止しました。"
+    },
+    {
+      "name": "notify_agent_error_title",
+      "value": "エージェントエラー"
+    },
+    {
+      "name": "notify_goal_finished_body",
+      "value": "自律ゴールが終了状態に到達しました。"
+    },
+    {
+      "name": "notify_goal_finished_title",
+      "value": "ゴールが完了しました"
+    },
+    {
+      "name": "notify_permission_body",
+      "value": "エージェントが承認を待っています。"
+    },
+    {
+      "name": "notify_permission_title",
+      "value": "承認が必要です"
+    },
+    {
+      "name": "notify_timer_fired_body",
+      "value": "スケジュールされたタイマーが作動しました。"
+    },
+    {
+      "name": "notify_timer_fired_title",
+      "value": "タイマーが作動しました"
+    },
+    {
+      "name": "notify_turn_completed_body",
+      "value": "エージェントのバックグラウンドターンが完了しました。"
+    },
+    {
+      "name": "notify_turn_completed_title",
+      "value": "ターンが完了しました"
+    },
+    {
+      "name": "overview_active_sessions",
+      "value": "アクティブなセッション"
+    },
+    {
+      "name": "overview_all_quiet",
+      "value": "すべてのホストは安定稼働中 · いつでも指示できます"
+    },
+    {
+      "name": "overview_archiveDone",
+      "value": "完了をアーカイブ"
+    },
+    {
+      "name": "overview_archiveSubagent",
+      "value": "サブエージェントをアーカイブ"
+    },
+    {
+      "name": "overview_batch_approve_safe",
+      "value": "低リスクを一括承認"
+    },
+    {
+      "name": "overview_focusSession",
+      "value": "セッションへ移動"
+    },
+    {
+      "name": "overview_globalOverviewTooltip",
+      "value": "パーソナルエージェント"
+    },
+    {
+      "name": "overview_live_fleet",
+      "value": "オンラインホスト"
+    },
+    {
+      "name": "overview_moreSubagents",
+      "value": "他 %d 件のサブエージェント"
+    },
+    {
+      "name": "overview_needs_decision",
+      "value": "承認が必要です"
+    },
+    {
+      "name": "overview_no_active_sessions",
+      "value": "現在実行中のセッションはありません。"
+    },
+    {
+      "name": "overview_no_hosts_body",
+      "value": "LAN、SSH、または E2EE Noise リレー経由でワークステーションや Mac mini の orbit daemon に接続します。"
+    },
+    {
+      "name": "overview_no_hosts_title",
+      "value": "最初のホストをペアリング"
+    },
+    {
+      "name": "overview_openSubagent",
+      "value": "%s を開く"
+    },
+    {
+      "name": "overview_open_router_settings",
+      "value": "パーソナルエージェント設定"
+    },
+    {
+      "name": "overview_router_placeholder",
+      "value": "パーソナルエージェントに任意のホストで依頼…"
+    },
+    {
+      "name": "overview_stopSubagent",
+      "value": "サブエージェントを停止"
+    },
+    {
+      "name": "overview_subagentApprovalRequired",
+      "value": "承認待ち"
+    },
+    {
+      "name": "overview_subagentFailed",
+      "value": "失敗"
+    },
+    {
+      "name": "overview_subagentFinished",
+      "value": "完了"
+    },
+    {
+      "name": "overview_subagentIdle",
+      "value": "待機中"
+    },
+    {
+      "name": "overview_subagentReview",
+      "value": "確認"
+    },
+    {
+      "name": "overview_subagentStopped",
+      "value": "停止"
+    },
+    {
+      "name": "overview_subagentWorking",
+      "value": "実行中…"
+    },
+    {
+      "name": "overview_title",
+      "value": "概要"
+    },
+    {
+      "name": "overview_viewFileDiff",
+      "value": "差分を表示"
+    },
+    {
+      "name": "peers_empty_notice",
+      "value": "このワークスペースにアクティブなピアはいません。"
+    },
+    {
+      "name": "peers_handle_placeholder",
+      "value": "任意の @handle（例: reviewer）"
+    },
+    {
+      "name": "peers_prompt_placeholder",
+      "value": "新しいピアへのタスク説明…"
+    },
+    {
+      "name": "peers_spawn_title",
+      "value": "ピアを起動"
+    },
+    {
+      "name": "permission_microphone_reason",
+      "value": "デバイス上の音声認識を使用してエージェントへプロンプトを入力します。"
+    },
+    {
+      "name": "plan_approve_build",
+      "value": "承認してビルド開始"
+    },
+    {
+      "name": "plan_dismiss",
+      "value": "却下"
+    },
+    {
+      "name": "plan_edit_markdown",
+      "value": "プラン編集"
+    },
+    {
+      "name": "plan_feedback_placeholder",
+      "value": "修正指示やコメント（任意）…"
+    },
+    {
+      "name": "plan_preview_markdown",
+      "value": "プレビュー"
+    },
+    {
+      "name": "plan_request_changes",
+      "value": "修正を依頼"
+    },
+    {
+      "name": "plan_review_title",
+      "value": "実装プランのレビュー"
+    },
+    {
+      "name": "push_pref_errors",
+      "value": "エージェントエラー"
+    },
+    {
+      "name": "push_pref_goals",
+      "value": "ゴール・タイマー通知"
+    },
+    {
+      "name": "push_pref_permissions",
+      "value": "承認リクエスト"
+    },
+    {
+      "name": "push_pref_preview",
+      "value": "メッセージ概要を含める"
+    },
+    {
+      "name": "push_pref_turns",
+      "value": "ターン完了"
+    },
+    {
+      "name": "push_sync_hosts",
+      "value": "全ホストへトークン同期"
+    },
+    {
+      "name": "push_test_button",
+      "value": "テスト通知を送信"
+    },
+    {
+      "name": "push_title",
+      "value": "Push Kit と通知"
+    },
+    {
+      "name": "router_apply",
+      "value": "ポリシーを保存"
+    },
+    {
+      "name": "router_enable_toggle",
+      "value": "パーソナルエージェントを有効化"
+    },
+    {
+      "name": "router_mesh_title",
+      "value": "パーソナルエージェント＆メッシュ"
+    },
+    {
+      "name": "router_section_config",
+      "value": "パーソナルエージェントポリシー"
+    },
+    {
+      "name": "router_section_hosts",
+      "value": "候補ホスト"
+    },
+    {
+      "name": "router_section_mesh",
+      "value": "接続済みホストピア"
+    },
+    {
+      "name": "router_share_hermes",
+      "value": "ホストの外部メモリを共有"
+    },
+    {
+      "name": "scripts_empty",
+      "value": "このワークスペースの orbit.json にスクリプト設定がありません。"
+    },
+    {
+      "name": "scripts_start",
+      "value": "開始"
+    },
+    {
+      "name": "scripts_start_failed",
+      "value": "スクリプトの開始に失敗しました"
+    },
+    {
+      "name": "scripts_start_failed_detail",
+      "value": "スクリプトの開始に失敗しました: %s"
+    },
+    {
+      "name": "scripts_status_failed",
+      "value": "失敗"
+    },
+    {
+      "name": "scripts_status_running",
+      "value": "実行中"
+    },
+    {
+      "name": "scripts_status_stopped",
+      "value": "停止中"
+    },
+    {
+      "name": "scripts_status_summary_label",
+      "value": "状態 / エンドポイント / コマンド"
+    },
+    {
+      "name": "scripts_stop",
+      "value": "停止"
+    },
+    {
+      "name": "scripts_stop_failed",
+      "value": "スクリプトの停止に失敗しました"
+    },
+    {
+      "name": "scripts_stop_failed_detail",
+      "value": "スクリプトの停止に失敗しました: %s"
+    },
+    {
+      "name": "scripts_title",
+      "value": "開発スクリプト"
+    },
+    {
+      "name": "search_empty_hint",
+      "value": "キーワードを入力して全フリートの FTS5 履歴を検索します。"
+    },
+    {
+      "name": "search_no_results",
+      "value": "一致する会話は見つかりませんでした。"
+    },
+    {
+      "name": "search_placeholder",
+      "value": "全ホストのメッセージを検索…"
+    },
+    {
+      "name": "search_remote_action",
+      "value": "リモートホストも検索"
+    },
+    {
+      "name": "search_title",
+      "value": "グローバル検索"
+    },
+    {
+      "name": "settings_about_encryption",
+      "value": "暗号化"
+    },
+    {
+      "name": "settings_about_encryption_value",
+      "value": "Noise NK · E2EE"
+    },
+    {
+      "name": "settings_about_platform",
+      "value": "プラットフォーム"
+    },
+    {
+      "name": "settings_about_platform_value",
+      "value": "HarmonyOS NEXT · ArkUI V2"
+    },
+    {
+      "name": "settings_acp_add_custom",
+      "value": "カスタム ACP エージェントを追加"
+    },
+    {
+      "name": "settings_acp_args_input_a11y",
+      "value": "カスタム ACP 引数入力欄"
+    },
+    {
+      "name": "settings_acp_args_placeholder",
+      "value": "引数（スペース区切り・任意）"
+    },
+    {
+      "name": "settings_acp_cmd_input_a11y",
+      "value": "カスタム ACP コマンド入力欄"
+    },
+    {
+      "name": "settings_acp_cmd_placeholder",
+      "value": "実行コマンド（例：npx）"
+    },
+    {
+      "name": "settings_acp_empty",
+      "value": "このホストに ACP エージェントはありません。"
+    },
+    {
+      "name": "settings_acp_id_input_a11y",
+      "value": "カスタム ACP エージェント ID 入力欄"
+    },
+    {
+      "name": "settings_acp_id_placeholder",
+      "value": "エージェント ID（例：my-acp）"
+    },
+    {
+      "name": "settings_acp_installed",
+      "value": "インストール済み"
+    },
+    {
+      "name": "settings_acp_name_input_a11y",
+      "value": "カスタム ACP エージェント名入力欄"
+    },
+    {
+      "name": "settings_acp_name_placeholder",
+      "value": "表示名"
+    },
+    {
+      "name": "settings_acp_not_installed",
+      "value": "未インストール"
+    },
+    {
+      "name": "settings_acp_registry_section",
+      "value": "ACP レジストリ"
+    },
+    {
+      "name": "settings_acp_test_btn",
+      "value": "テスト"
+    },
+    {
+      "name": "settings_acp_test_ok",
+      "value": "%1$s が %2$d ms で応答しました"
+    },
+    {
+      "name": "settings_agents_defaults_section",
+      "value": "現在のデフォルト"
+    },
+    {
+      "name": "settings_agents_effort_label",
+      "value": "推論レベル"
+    },
+    {
+      "name": "settings_agents_model_count",
+      "value": "%d 件のモデルが利用可能"
+    },
+    {
+      "name": "settings_agents_model_label",
+      "value": "デフォルトモデル"
+    },
+    {
+      "name": "settings_agents_models_subtitle",
+      "value": "プロバイダー・既定モデル・ACP レジストリ"
+    },
+    {
+      "name": "settings_agents_no_catalogs",
+      "value": "ホストに接続して更新するとプロバイダーのモデル一覧を確認できます。"
+    },
+    {
+      "name": "settings_agents_no_models",
+      "value": "このホストでモデルがまだ検出されていません。"
+    },
+    {
+      "name": "settings_agents_provider_label",
+      "value": "デフォルトプロバイダー"
+    },
+    {
+      "name": "settings_agents_providers_section",
+      "value": "ホストのプロバイダー"
+    },
+    {
+      "name": "settings_agents_select_effort_hint",
+      "value": "タップして推論の深さを選択"
+    },
+    {
+      "name": "settings_agents_select_model_hint",
+      "value": "タップしてデフォルトモデルを選択"
+    },
+    {
+      "name": "settings_appearance_a11y_section",
+      "value": "アクセシビリティと表示"
+    },
+    {
+      "name": "settings_appearance_dark",
+      "value": "ダーク"
+    },
+    {
+      "name": "settings_appearance_font_scale_cap",
+      "value": "UI 文字拡大上限"
+    },
+    {
+      "name": "settings_appearance_light",
+      "value": "ライト"
+    },
+    {
+      "name": "settings_appearance_reduced_motion",
+      "value": "視差効果を減らす（システム）"
+    },
+    {
+      "name": "settings_appearance_system",
+      "value": "システム"
+    },
+    {
+      "name": "settings_appearance_theme_hint",
+      "value": "システム・ライト・ダークの3段階から選択できます。旧ダーク設定は自動的にダークへ移行されます。"
+    },
+    {
+      "name": "settings_appearance_theme_section",
+      "value": "テーマモード"
+    },
+    {
+      "name": "settings_apply_relay_fleet",
+      "value": "全ホストへリレーを一括適用"
+    },
+    {
+      "name": "settings_apply_relay_fleet_done",
+      "value": "%d 台のホストのリレー設定を更新しました。"
+    },
+    {
+      "name": "settings_copy_pairing_uri",
+      "value": "ペアリング URI をコピー"
+    },
+    {
+      "name": "settings_direct_endpoint_placeholder",
+      "value": "ws://192.168.1.x:6868/ws"
+    },
+    {
+      "name": "settings_ext_scope_host",
+      "value": "スコープ：ホスト全体"
+    },
+    {
+      "name": "settings_ext_scope_project",
+      "value": "スコープ：ホスト + プロジェクト"
+    },
+    {
+      "name": "settings_ext_scope_toggle_a11y",
+      "value": "ホスト・プロジェクトのスコープ切替"
+    },
+    {
+      "name": "settings_fleet_relay_hint",
+      "value": "すべてのペアリング済みホストへ共通のリレー URL を一括適用します。空欄で解除します。"
+    },
+    {
+      "name": "settings_fleet_relay_input_a11y",
+      "value": "フリートリレー URL 入力欄"
+    },
+    {
+      "name": "settings_fleet_relay_section",
+      "value": "フリートリレー同期"
+    },
+    {
+      "name": "settings_general_default_mode_section",
+      "value": "デフォルト権限モード"
+    },
+    {
+      "name": "settings_general_language_hint",
+      "value": "変更は保存され、対応画面に即時反映されます。"
+    },
+    {
+      "name": "settings_general_language_section",
+      "value": "表示言語"
+    },
+    {
+      "name": "settings_general_send_section",
+      "value": "実行中のデフォルト送信動作"
+    },
+    {
+      "name": "settings_group_about",
+      "value": "このアプリについて"
+    },
+    {
+      "name": "settings_group_agents_safety",
+      "value": "エージェントと安全"
+    },
+    {
+      "name": "settings_group_context_extensions",
+      "value": "コンテキストと拡張"
+    },
+    {
+      "name": "settings_group_fleet_sync",
+      "value": "フリートと同期"
+    },
+    {
+      "name": "settings_group_preferences",
+      "value": "環境設定"
+    },
+    {
+      "name": "settings_guardian_enable",
+      "value": "Guardian 自動承認を有効化"
+    },
+    {
+      "name": "settings_guardian_max_risk",
+      "value": "自動承認の最大リスク"
+    },
+    {
+      "name": "settings_guardian_read_only",
+      "value": "読み取り専用ツールを自動承認"
+    },
+    {
+      "name": "settings_guardian_section",
+      "value": "Guardian ポリシー"
+    },
+    {
+      "name": "settings_guardian_tier2",
+      "value": "Tier-2 AI リスク分類を有効化"
+    },
+    {
+      "name": "settings_guardian_workspace_tests",
+      "value": "ワークスペースのビルドとテストを自動承認"
+    },
+    {
+      "name": "settings_host_connection",
+      "value": "接続設定"
+    },
+    {
+      "name": "settings_host_daemon",
+      "value": "デーモン"
+    },
+    {
+      "name": "settings_host_diagnostics",
+      "value": "診断"
+    },
+    {
+      "name": "settings_host_direct_endpoint",
+      "value": "ダイレクトエンドポイント"
+    },
+    {
+      "name": "settings_host_direct_endpoint_a11y",
+      "value": "ダイレクト接続先入力欄"
+    },
+    {
+      "name": "settings_host_display_name",
+      "value": "表示名"
+    },
+    {
+      "name": "settings_host_display_name_a11y",
+      "value": "ホスト表示名入力欄"
+    },
+    {
+      "name": "settings_host_latency",
+      "value": "レイテンシ"
+    },
+    {
+      "name": "settings_host_not_found",
+      "value": "このホストはペアリング解除されています。"
+    },
+    {
+      "name": "settings_host_pubkey",
+      "value": "公開鍵"
+    },
+    {
+      "name": "settings_host_relay_url",
+      "value": "リレー URL"
+    },
+    {
+      "name": "settings_host_relay_url_a11y",
+      "value": "ホストリレー URL 入力欄"
+    },
+    {
+      "name": "settings_host_route_mode",
+      "value": "ルートモード"
+    },
+    {
+      "name": "settings_hosts_active_badge",
+      "value": "使用中"
+    },
+    {
+      "name": "settings_hosts_count_summary",
+      "value": "%d 台のホストをペアリング済み"
+    },
+    {
+      "name": "settings_hosts_empty",
+      "value": "ペアリング済みのホストはありません。"
+    },
+    {
+      "name": "settings_hosts_paired_section",
+      "value": "ペアリング済みホスト"
+    },
+    {
+      "name": "settings_item_agents_models",
+      "value": "エージェントとモデル"
+    },
+    {
+      "name": "settings_item_appearance",
+      "value": "外観"
+    },
+    {
+      "name": "settings_item_cloud_sync",
+      "value": "クラウド同期"
+    },
+    {
+      "name": "settings_item_general",
+      "value": "一般"
+    },
+    {
+      "name": "settings_item_host_detail",
+      "value": "ホスト詳細とペアリングQR"
+    },
+    {
+      "name": "settings_item_hosts",
+      "value": "ホスト"
+    },
+    {
+      "name": "settings_item_mcp",
+      "value": "MCP サーバー"
+    },
+    {
+      "name": "settings_item_memory",
+      "value": "プロジェクトメモリ"
+    },
+    {
+      "name": "settings_item_notifications",
+      "value": "通知"
+    },
+    {
+      "name": "settings_item_permissions_guardian",
+      "value": "権限と Guardian"
+    },
+    {
+      "name": "settings_item_plugins",
+      "value": "プラグイン"
+    },
+    {
+      "name": "settings_item_sandbox",
+      "value": "サンドボックス"
+    },
+    {
+      "name": "settings_item_skills",
+      "value": "スキル"
+    },
+    {
+      "name": "settings_item_usage_quotas",
+      "value": "使用量とクォータ"
+    },
+    {
+      "name": "settings_lang_en",
+      "value": "English"
+    },
+    {
+      "name": "settings_lang_ja",
+      "value": "日本語"
+    },
+    {
+      "name": "settings_lang_system",
+      "value": "システムに従う"
+    },
+    {
+      "name": "settings_lang_zh",
+      "value": "简体中文"
+    },
+    {
+      "name": "settings_mcp_empty",
+      "value": "このホストに外部 MCP サーバーは設定されていません。"
+    },
+    {
+      "name": "settings_mcp_probe_ok",
+      "value": "%1$d ツール · %2$d ms"
+    },
+    {
+      "name": "settings_mcp_subtitle",
+      "value": "外部 MCP サーバーの一覧と有効/無効切替"
+    },
+    {
+      "name": "settings_memory_confirm_a11y",
+      "value": "プロジェクトメモリを確認済みにする"
+    },
+    {
+      "name": "settings_memory_delete_a11y",
+      "value": "プロジェクトメモリを削除"
+    },
+    {
+      "name": "settings_memory_delete_message",
+      "value": "プロジェクトメモリ「%s」を完全に削除しますか？"
+    },
+    {
+      "name": "settings_memory_delete_title",
+      "value": "プロジェクトメモリを削除しますか？"
+    },
+    {
+      "name": "settings_memory_empty",
+      "value": "このプロジェクトにはまだメモリが記録されていません。"
+    },
+    {
+      "name": "settings_memory_no_workspace",
+      "value": "このホストでプロジェクトを開くか固定するとメモリを確認できます。"
+    },
+    {
+      "name": "settings_memory_status_confirmed",
+      "value": "確認済み"
+    },
+    {
+      "name": "settings_memory_status_hypothesis",
+      "value": "仮説"
+    },
+    {
+      "name": "settings_memory_status_recheck",
+      "value": "再確認が必要"
+    },
+    {
+      "name": "settings_memory_subtitle",
+      "value": "ワークスペースメモリの確認・削除"
+    },
+    {
+      "name": "settings_memory_workspace_label",
+      "value": "ワークスペースディレクトリ"
+    },
+    {
+      "name": "settings_mode_accept_edits",
+      "value": "編集を自動承認"
+    },
+    {
+      "name": "settings_mode_auto",
+      "value": "自動"
+    },
+    {
+      "name": "settings_mode_default",
+      "value": "デフォルト"
+    },
+    {
+      "name": "settings_mode_full_access",
+      "value": "フルアクセス"
+    },
+    {
+      "name": "settings_no_host_selected",
+      "value": "ホスト設定を表示するには先にホストをペアリングまたは選択してください。"
+    },
+    {
+      "name": "settings_pa_memory_capable",
+      "value": "ローカルメモリ対応"
+    },
+    {
+      "name": "settings_pa_mesh_empty",
+      "value": "メッシュピアはまだ構成されていません。"
+    },
+    {
+      "name": "settings_pa_no_hosts",
+      "value": "利用可能な候補ホストがまだ見つかりません。"
+    },
+    {
+      "name": "settings_pa_prereview_assist",
+      "value": "アシスト"
+    },
+    {
+      "name": "settings_pa_prereview_label",
+      "value": "事前審査ポリシー"
+    },
+    {
+      "name": "settings_pa_prereview_medium",
+      "value": "中リスクのみ"
+    },
+    {
+      "name": "settings_pa_row_subtitle",
+      "value": "メッシュピア %d 件"
+    },
+    {
+      "name": "settings_pa_scope_fleet",
+      "value": "フリート全体"
+    },
+    {
+      "name": "settings_pa_scope_label",
+      "value": "オーケストレーション範囲"
+    },
+    {
+      "name": "settings_pa_scope_local",
+      "value": "ローカルホストのみ"
+    },
+    {
+      "name": "settings_pair_host_submit",
+      "value": "ホストをペアリング"
+    },
+    {
+      "name": "settings_pair_new_host",
+      "value": "新しいホストをペアリング"
+    },
+    {
+      "name": "settings_pairing_qr_warning",
+      "value": "この QR コードにはペアリングシークレットが含まれます。信頼できるご自身の Orbit 端末のみに共有してください。"
+    },
+    {
+      "name": "settings_pairing_uri_input_a11y",
+      "value": "ペアリング URI 入力欄"
+    },
+    {
+      "name": "settings_pairing_uri_label",
+      "value": "ペアリング URI"
+    },
+    {
+      "name": "settings_pairing_uri_placeholder",
+      "value": "orbit://pair/…"
+    },
+    {
+      "name": "settings_permissions_subtitle",
+      "value": "既定モード・Guardian ポリシー・ツールルール"
+    },
+    {
+      "name": "settings_plugins_caps_summary",
+      "value": "MCP 操作 %1$d 件 · フック %2$d 件"
+    },
+    {
+      "name": "settings_plugins_empty",
+      "value": "このホストに WASM プラグインはインストールされていません。"
+    },
+    {
+      "name": "settings_plugins_subtitle",
+      "value": "WASM プラグインの確認と有効/無効切替"
+    },
+    {
+      "name": "settings_push_master_switch",
+      "value": "通知を有効にする"
+    },
+    {
+      "name": "settings_push_not_registered",
+      "value": "未登録"
+    },
+    {
+      "name": "settings_push_pref_timers",
+      "value": "スケジュール・条件タイマー発火"
+    },
+    {
+      "name": "settings_push_synced_daemons",
+      "value": "同期済みデーモン"
+    },
+    {
+      "name": "settings_push_token_label",
+      "value": "Push Kit トークン"
+    },
+    {
+      "name": "settings_readonly_badge",
+      "value": "読み取り専用"
+    },
+    {
+      "name": "settings_relay_url_placeholder",
+      "value": "wss://relay.orbit.dev"
+    },
+    {
+      "name": "settings_remove_host",
+      "value": "ホストを削除"
+    },
+    {
+      "name": "settings_remove_host_confirm",
+      "value": "削除"
+    },
+    {
+      "name": "settings_remove_host_message",
+      "value": "このホストで実行中のリモートエージェントセッションは終了されません。"
+    },
+    {
+      "name": "settings_remove_host_title",
+      "value": "%s を削除しますか？"
+    },
+    {
+      "name": "settings_risk_low",
+      "value": "低リスク"
+    },
+    {
+      "name": "settings_risk_medium",
+      "value": "中リスク"
+    },
+    {
+      "name": "settings_route_auto",
+      "value": "自動"
+    },
+    {
+      "name": "settings_route_direct",
+      "value": "ダイレクト"
+    },
+    {
+      "name": "settings_route_relay",
+      "value": "リレー"
+    },
+    {
+      "name": "settings_rule_add_title",
+      "value": "権限ルールを追加"
+    },
+    {
+      "name": "settings_rule_decision_a11y",
+      "value": "ルール判定：%s"
+    },
+    {
+      "name": "settings_rule_delete_message",
+      "value": "「%s」に一致する権限ルールを削除しますか？"
+    },
+    {
+      "name": "settings_rule_delete_title",
+      "value": "権限ルールを削除しますか？"
+    },
+    {
+      "name": "settings_rule_pattern_input_a11y",
+      "value": "権限ルールパターン入力欄"
+    },
+    {
+      "name": "settings_rule_pattern_placeholder",
+      "value": "プレフィックスパターン（例：cargo test）"
+    },
+    {
+      "name": "settings_rule_tool_kind_a11y",
+      "value": "ルールツール種別：%s"
+    },
+    {
+      "name": "settings_rules_empty",
+      "value": "カスタム権限ルールは設定されていません。"
+    },
+    {
+      "name": "settings_rules_section",
+      "value": "ツール権限ルール"
+    },
+    {
+      "name": "settings_sandbox_default_notice",
+      "value": "カスタムサンドボックス設定はなく、ホストの既定隔離ポリシーが適用されています。"
+    },
+    {
+      "name": "settings_sandbox_denied_reads",
+      "value": "読み取り禁止の保護パス"
+    },
+    {
+      "name": "settings_sandbox_mode_label",
+      "value": "隔離モード"
+    },
+    {
+      "name": "settings_sandbox_mode_off",
+      "value": "オフ"
+    },
+    {
+      "name": "settings_sandbox_mode_readonly",
+      "value": "厳格な読み取り専用"
+    },
+    {
+      "name": "settings_sandbox_mode_workspace",
+      "value": "ワークスペース書込のみ"
+    },
+    {
+      "name": "settings_sandbox_network_label",
+      "value": "ネットワークアクセス"
+    },
+    {
+      "name": "settings_sandbox_subtitle",
+      "value": "OS サンドボックスと認証情報保護（閲覧専用）"
+    },
+    {
+      "name": "settings_sandbox_writable_roots",
+      "value": "追加の書き込み許可パス"
+    },
+    {
+      "name": "settings_save_reconnect",
+      "value": "保存して再接続"
+    },
+    {
+      "name": "settings_scan_qr_code",
+      "value": "QR コードをスキャン"
+    },
+    {
+      "name": "settings_search_a11y",
+      "value": "設定を検索"
+    },
+    {
+      "name": "settings_search_clear",
+      "value": "検索をクリア"
+    },
+    {
+      "name": "settings_search_clear_a11y",
+      "value": "設定検索をクリア"
+    },
+    {
+      "name": "settings_search_empty",
+      "value": "一致する設定が見つかりません。"
+    },
+    {
+      "name": "settings_search_placeholder",
+      "value": "設定を検索（日 / 英 / 中 対応）…"
+    },
+    {
+      "name": "settings_send_interrupt",
+      "value": "中断して送信"
+    },
+    {
+      "name": "settings_send_interrupt_desc",
+      "value": "現在のターンを中断して即時送信します（承認待ち中は安全にキューされます）。"
+    },
+    {
+      "name": "settings_send_queue",
+      "value": "キューに追加（推奨）"
+    },
+    {
+      "name": "settings_send_queue_desc",
+      "value": "実行中のターン完了後に順番に送信します。"
+    },
+    {
+      "name": "settings_send_steer",
+      "value": "ステア送信"
+    },
+    {
+      "name": "settings_send_steer_desc",
+      "value": "エージェント実行中に追加指示を送信します（承認待ち中はキューされます）。"
+    },
+    {
+      "name": "settings_share_pairing_desc",
+      "value": "他の信頼できる Orbit クライアントからこのホストへペアリングするための QR コードまたは URI を生成します。"
+    },
+    {
+      "name": "settings_share_pairing_section",
+      "value": "ペアリング URI / QR を共有"
+    },
+    {
+      "name": "settings_show_pairing_qr",
+      "value": "ペアリング QR・URI を表示"
+    },
+    {
+      "name": "settings_skills_empty",
+      "value": "このホストにスキルは見つかりませんでした。"
+    },
+    {
+      "name": "settings_skills_subtitle",
+      "value": "検出された SKILL.md スキルの一覧（閲覧専用）"
+    },
+    {
+      "name": "settings_skills_tokens",
+      "value": "約 %d トークン"
+    },
+    {
+      "name": "settings_state_enabled",
+      "value": "オン"
+    },
+    {
+      "name": "settings_state_off",
+      "value": "オフ"
+    },
+    {
+      "name": "settings_switch_host",
+      "value": "このホストへ切替"
+    },
+    {
+      "name": "settings_sync_auto_sync",
+      "value": "自動同期"
+    },
+    {
+      "name": "settings_sync_connect_github",
+      "value": "GitHub に接続"
+    },
+    {
+      "name": "settings_sync_connected",
+      "value": "接続済み"
+    },
+    {
+      "name": "settings_sync_device_link_desc",
+      "value": "別の Orbit 端末のリンク QR をスキャンしてパスフレーズ入力なしで即座に連携します。"
+    },
+    {
+      "name": "settings_sync_disconnect",
+      "value": "クラウド同期を解除"
+    },
+    {
+      "name": "settings_sync_disconnect_confirm",
+      "value": "解除する"
+    },
+    {
+      "name": "settings_sync_disconnect_message",
+      "value": "暗号化された GitHub Gist ボールトとローカルのホスト設定はそのまま保持されます。"
+    },
+    {
+      "name": "settings_sync_disconnect_title",
+      "value": "クラウド同期を解除しますか？"
+    },
+    {
+      "name": "settings_sync_error",
+      "value": "同期エラー"
+    },
+    {
+      "name": "settings_sync_export_qr_desc",
+      "value": "別の端末からスキャンして E2EE ボールト鍵を安全に引き継ぎます。"
+    },
+    {
+      "name": "settings_sync_fleet_counts",
+      "value": "%1$d ホスト · %2$d プロジェクト"
+    },
+    {
+      "name": "settings_sync_fleet_label",
+      "value": "同期済みフリート"
+    },
+    {
+      "name": "settings_sync_generate",
+      "value": "生成"
+    },
+    {
+      "name": "settings_sync_link_uri_input_a11y",
+      "value": "デバイスリンク URI 入力欄"
+    },
+    {
+      "name": "settings_sync_link_uri_placeholder",
+      "value": "orbit://link/…"
+    },
+    {
+      "name": "settings_sync_locked",
+      "value": "ロック中"
+    },
+    {
+      "name": "settings_sync_not_connected",
+      "value": "未接続"
+    },
+    {
+      "name": "settings_sync_now",
+      "value": "今すぐ同期"
+    },
+    {
+      "name": "settings_sync_passphrase_input_a11y",
+      "value": "クラウド同期パスフレーズ入力欄"
+    },
+    {
+      "name": "settings_sync_passphrase_placeholder",
+      "value": "E2EE パスフレーズを入力"
+    },
+    {
+      "name": "settings_sync_passphrase_title",
+      "value": "ボールトパスフレーズ"
+    },
+    {
+      "name": "settings_sync_pat_desc",
+      "value": "gist スコープが必要です。データはアップロード前にローカルで圧縮・AES-256-GCM 暗号化されます。"
+    },
+    {
+      "name": "settings_sync_pat_input_a11y",
+      "value": "GitHub パーソナルアクセストークン入力欄"
+    },
+    {
+      "name": "settings_sync_pat_placeholder",
+      "value": "ghp_…"
+    },
+    {
+      "name": "settings_sync_pat_title",
+      "value": "GitHub パーソナルアクセストークン"
+    },
+    {
+      "name": "settings_sync_status_label",
+      "value": "ステータス"
+    },
+    {
+      "name": "settings_sync_syncing",
+      "value": "同期中…"
+    },
+    {
+      "name": "settings_sync_unlock",
+      "value": "ロック解除して同期"
+    },
+    {
+      "name": "settings_sync_unlocking",
+      "value": "ロック解除中…"
+    },
+    {
+      "name": "settings_sync_verify_signin",
+      "value": "サインインを確認"
+    },
+    {
+      "name": "settings_target_host_label",
+      "value": "設定対象ホスト"
+    },
+    {
+      "name": "settings_upgrade_daemon",
+      "value": "デーモンをリモート更新"
+    },
+    {
+      "name": "settings_usage_30d",
+      "value": "30日間"
+    },
+    {
+      "name": "settings_usage_7d",
+      "value": "7日間"
+    },
+    {
+      "name": "settings_usage_by_model",
+      "value": "モデル別内訳"
+    },
+    {
+      "name": "settings_usage_by_project",
+      "value": "プロジェクト別内訳"
+    },
+    {
+      "name": "settings_usage_cache_savings",
+      "value": "キャッシュ節約額"
+    },
+    {
+      "name": "settings_usage_daily",
+      "value": "日別アクティビティ"
+    },
+    {
+      "name": "settings_usage_forecasts",
+      "value": "クォータ消費予測"
+    },
+    {
+      "name": "settings_usage_live_quotas",
+      "value": "プロバイダー別クォータ"
+    },
+    {
+      "name": "settings_usage_no_quotas",
+      "value": "アクティブなレート制限ウィンドウはありません。"
+    },
+    {
+      "name": "settings_usage_subtitle",
+      "value": "トークン履歴・コスト分析・クォータ"
+    },
+    {
+      "name": "settings_usage_summary_section",
+      "value": "期間サマリー"
+    },
+    {
+      "name": "settings_usage_tokens_turns",
+      "value": "トークン・ターン数"
+    },
+    {
+      "name": "settings_usage_total_cost",
+      "value": "推定コスト"
+    },
+    {
+      "name": "side_panel_launchpad_subtitle",
+      "value": "各会話は開いているタブを個別に記憶します。"
+    },
+    {
+      "name": "side_panel_launchpad_title",
+      "value": "サイドパネルで開く"
+    },
+    {
+      "name": "side_panel_reopen_closed",
+      "value": "最近閉じたタブを再度開く"
+    },
+    {
+      "name": "side_panel_resize_a11y",
+      "value": "サイドパネルの幅を変更"
+    },
+    {
+      "name": "side_question_clear",
+      "value": "クリア"
+    },
+    {
+      "name": "side_question_empty_hint",
+      "value": "現在の会話コンテキストを使って進行中のターンを中断せずに質問します。"
+    },
+    {
+      "name": "side_question_input_placeholder",
+      "value": "中断せずに質問を入力…"
+    },
+    {
+      "name": "side_question_title",
+      "value": "サイド質問 (/btw)"
+    },
+    {
+      "name": "sidebar_activeCount",
+      "value": "%d 件実行中"
+    },
+    {
+      "name": "sidebar_addProject",
+      "value": "プロジェクトを追加"
+    },
+    {
+      "name": "sidebar_archiveConversation",
+      "value": "会話をアーカイブ"
+    },
+    {
+      "name": "sidebar_archived",
+      "value": "アーカイブ済み"
+    },
+    {
+      "name": "sidebar_automations",
+      "value": "オートメーション"
+    },
+    {
+      "name": "sidebar_backgroundTaskRunning",
+      "value": "バックグラウンドタスク実行中"
+    },
+    {
+      "name": "sidebar_browseDirectoryAria",
+      "value": "リモートディレクトリを参照"
+    },
+    {
+      "name": "sidebar_clearThreadFilter",
+      "value": "フィルタをクリア"
+    },
+    {
+      "name": "sidebar_closeDrawerAria",
+      "value": "ナビゲーションドロワーを閉じる"
+    },
+    {
+      "name": "sidebar_collapseAll",
+      "value": "すべて折りたたむ"
+    },
+    {
+      "name": "sidebar_collapseSidebarAria",
+      "value": "サイドバーを折りたたむ"
+    },
+    {
+      "name": "sidebar_connectHost",
+      "value": "ホストを接続"
+    },
+    {
+      "name": "sidebar_connectLocalDaemon",
+      "value": "ローカルデーモンに接続"
+    },
+    {
+      "name": "sidebar_connectLocalHost",
+      "value": "ローカルホストに接続"
+    },
+    {
+      "name": "sidebar_connectingToHost",
+      "value": "ホストに接続中… · ホスト管理"
+    },
+    {
+      "name": "sidebar_conversationOptions",
+      "value": "会話オプション"
+    },
+    {
+      "name": "sidebar_copiedPath",
+      "value": "パスをコピーしました"
+    },
+    {
+      "name": "sidebar_copiedProjectPath",
+      "value": "プロジェクトパスをコピーしました"
+    },
+    {
+      "name": "sidebar_copyPath",
+      "value": "パスをコピー"
+    },
+    {
+      "name": "sidebar_draft",
+      "value": "下書き"
+    },
+    {
+      "name": "sidebar_error",
+      "value": "エラー"
+    },
+    {
+      "name": "sidebar_expandAll",
+      "value": "すべて展開"
+    },
+    {
+      "name": "sidebar_expandSidebarAria",
+      "value": "サイドバーを展開"
+    },
+    {
+      "name": "sidebar_filesCountMany",
+      "value": "%d 件のファイル"
+    },
+    {
+      "name": "sidebar_filesCountOne",
+      "value": "1 件のファイル"
+    },
+    {
+      "name": "sidebar_filterActiveUnread",
+      "value": "実行中と未読"
+    },
+    {
+      "name": "sidebar_filterAll",
+      "value": "すべて"
+    },
+    {
+      "name": "sidebar_filterThreadsAria",
+      "value": "会話を絞り込む"
+    },
+    {
+      "name": "sidebar_filterThreadsPlaceholder",
+      "value": "会話を絞り込む…"
+    },
+    {
+      "name": "sidebar_fullDiff",
+      "value": "フル差分"
+    },
+    {
+      "name": "sidebar_hideDiffReview",
+      "value": "差分レビューを隠す"
+    },
+    {
+      "name": "sidebar_hostLocal",
+      "value": "ローカル"
+    },
+    {
+      "name": "sidebar_hostOffline",
+      "value": "ホストがオフライン · ホスト管理"
+    },
+    {
+      "name": "sidebar_hostRemote",
+      "value": "リモート"
+    },
+    {
+      "name": "sidebar_hostSelectProject",
+      "value": "%s · プロジェクトを選択"
+    },
+    {
+      "name": "sidebar_hostsCount",
+      "value": "%d 台のホスト"
+    },
+    {
+      "name": "sidebar_hostsOnline",
+      "value": "%2$d 台中 %1$d 台オンライン · ホスト管理"
+    },
+    {
+      "name": "sidebar_manageHosts",
+      "value": "ホストを管理"
+    },
+    {
+      "name": "sidebar_markRead",
+      "value": "既読にする"
+    },
+    {
+      "name": "sidebar_markUnread",
+      "value": "未読にする"
+    },
+    {
+      "name": "sidebar_moreActionsAria",
+      "value": "その他の操作"
+    },
+    {
+      "name": "sidebar_needsAttention",
+      "value": "要確認"
+    },
+    {
+      "name": "sidebar_needs_attention",
+      "value": "要確認"
+    },
+    {
+      "name": "sidebar_newConversation",
+      "value": "新しい会話"
+    },
+    {
+      "name": "sidebar_newConversationInTarget",
+      "value": "%s で新しい会話を開始"
+    },
+    {
+      "name": "sidebar_newSessionHere",
+      "value": "ここで新規セッション"
+    },
+    {
+      "name": "sidebar_noActiveOrUnread",
+      "value": "実行中または未読の会話はありません"
+    },
+    {
+      "name": "sidebar_noHostConnected",
+      "value": "ホストが接続されていません"
+    },
+    {
+      "name": "sidebar_noHostShort",
+      "value": "ホストなし"
+    },
+    {
+      "name": "sidebar_noHostsBody",
+      "value": "リモートの Orbit デーモンをペアリングするかローカルデーモンに接続してワークスペースとセッションを表示します。"
+    },
+    {
+      "name": "sidebar_noHostsTitle",
+      "value": "ホスト未ペアリング"
+    },
+    {
+      "name": "sidebar_noMatchingThreads",
+      "value": "一致する会話がありません"
+    },
+    {
+      "name": "sidebar_noProjectsYet",
+      "value": "プロジェクトはまだありません"
+    },
+    {
+      "name": "sidebar_offlineReconnect",
+      "value": "オフライン · %s に再接続"
+    },
+    {
+      "name": "sidebar_openDrawerAria",
+      "value": "ナビゲーションドロワーを開く"
+    },
+    {
+      "name": "sidebar_openFolder",
+      "value": "フォルダを開く"
+    },
+    {
+      "name": "sidebar_pairHostAria",
+      "value": "ホストをペアリング"
+    },
+    {
+      "name": "sidebar_pairNewHost",
+      "value": "新しいホストをペアリング"
+    },
+    {
+      "name": "sidebar_pairRemoteHost",
+      "value": "リモートホストをペアリング (QR / URI)"
+    },
+    {
+      "name": "sidebar_personalAgentNeedsYou",
+      "value": "%d 件要対応"
+    },
+    {
+      "name": "sidebar_personalRouter",
+      "value": "パーソナルエージェント"
+    },
+    {
+      "name": "sidebar_pin",
+      "value": "ピン留め"
+    },
+    {
+      "name": "sidebar_pinProject",
+      "value": "プロジェクトをピン留め"
+    },
+    {
+      "name": "sidebar_pinned",
+      "value": "ピン留め"
+    },
+    {
+      "name": "sidebar_projects",
+      "value": "プロジェクト"
+    },
+    {
+      "name": "sidebar_running",
+      "value": "実行中"
+    },
+    {
+      "name": "sidebar_search",
+      "value": "検索"
+    },
+    {
+      "name": "sidebar_selectProject",
+      "value": "プロジェクトを選択"
+    },
+    {
+      "name": "sidebar_selectWorkspace",
+      "value": "ワークスペースを選択"
+    },
+    {
+      "name": "sidebar_settings",
+      "value": "設定"
+    },
+    {
+      "name": "sidebar_settingsAndHostsAria",
+      "value": "設定とホスト"
+    },
+    {
+      "name": "sidebar_show",
+      "value": "表示"
+    },
+    {
+      "name": "sidebar_showAllConversations",
+      "value": "すべての会話を表示"
+    },
+    {
+      "name": "sidebar_showingActiveUnread",
+      "value": "実行中と未読のみ表示"
+    },
+    {
+      "name": "sidebar_sortAndFilter",
+      "value": "並び替えとフィルタ"
+    },
+    {
+      "name": "sidebar_sortAndFilterAria",
+      "value": "プロジェクトの並び替えとフィルタ"
+    },
+    {
+      "name": "sidebar_sortBy",
+      "value": "並び替え"
+    },
+    {
+      "name": "sidebar_sortCustom",
+      "value": "カスタム"
+    },
+    {
+      "name": "sidebar_sortName",
+      "value": "名前"
+    },
+    {
+      "name": "sidebar_sortRecent",
+      "value": "最近"
+    },
+    {
+      "name": "sidebar_startConversation",
+      "value": "会話を開始"
+    },
+    {
+      "name": "sidebar_subagentRunning",
+      "value": "サブエージェント実行中"
+    },
+    {
+      "name": "sidebar_switchHostAria",
+      "value": "アクティブホストを切り替え"
+    },
+    {
+      "name": "sidebar_tapToPairHost",
+      "value": "タップしてホストをペアリング"
+    },
+    {
+      "name": "sidebar_timerArmed",
+      "value": "タイマー待機中"
+    },
+    {
+      "name": "sidebar_unpin",
+      "value": "ピン留めを外す"
+    },
+    {
+      "name": "sidebar_unpinProject",
+      "value": "プロジェクトのピン留めを解除"
+    },
+    {
+      "name": "sidebar_waitingForApproval",
+      "value": "承認待ち"
+    },
+    {
+      "name": "stage_delivery_dispatched",
+      "value": "配信済み"
+    },
+    {
+      "name": "stage_delivery_dropped",
+      "value": "破棄"
+    },
+    {
+      "name": "stage_delivery_queued",
+      "value": "待機中"
+    },
+    {
+      "name": "stage_delivery_settled",
+      "value": "完了"
+    },
+    {
+      "name": "stage_interrupt_and_continue",
+      "value": "中断して続行"
+    },
+    {
+      "name": "stage_interrupt_and_deliver",
+      "value": "中断して配信"
+    },
+    {
+      "name": "stage_lineage_parent",
+      "value": "親スレッド"
+    },
+    {
+      "name": "stage_lineage_peers",
+      "value": "ピア"
+    },
+    {
+      "name": "stage_lineage_subagents",
+      "value": "サブエージェント"
+    },
+    {
+      "name": "stage_load_older",
+      "value": "以前の履歴を読み込む"
+    },
+    {
+      "name": "stage_loading_older",
+      "value": "以前のターンを読み込み中…"
+    },
+    {
+      "name": "stage_offline_banner",
+      "value": "ホストはオフラインです · 再接続時に同期されます"
+    },
+    {
+      "name": "stage_pair_first_host_body",
+      "value": "LAN、SSH、または E2EE Noise Relay 経由でワークステーション、Linux 開発機、Mac mini 上の orbit daemon に接続します。"
+    },
+    {
+      "name": "stage_pair_first_host_title",
+      "value": "最初のホストをペアリング"
+    },
+    {
+      "name": "stage_pair_uri_placeholder",
+      "value": "orbit://pair/..."
+    },
+    {
+      "name": "stage_reconnecting_banner",
+      "value": "ホストへ再接続中…"
+    },
+    {
+      "name": "stage_stalled_hint",
+      "value": "2分以上進捗がありません"
+    },
+    {
+      "name": "stage_thinking_active",
+      "value": "思考中…"
+    },
+    {
+      "name": "stage_thinking_prefix",
+      "value": "思考中"
+    },
+    {
+      "name": "stage_thought_label",
+      "value": "思考"
+    },
+    {
+      "name": "stage_thought_settled",
+      "value": "思考"
+    },
+    {
+      "name": "stage_welcome_prompt",
+      "value": "何を作りましょうか？"
+    },
+    {
+      "name": "sync_device_link_qr",
+      "value": "デバイス連携 QR"
+    },
+    {
+      "name": "sync_export_qr",
+      "value": "デバイス連携 QR を表示"
+    },
+    {
+      "name": "sync_github_device_flow",
+      "value": "GitHub でサインイン"
+    },
+    {
+      "name": "sync_huks_fallback",
+      "value": "アプリサンドボックス鍵"
+    },
+    {
+      "name": "sync_huks_hardware",
+      "value": "HUKS ハードウェア AES-256"
+    },
+    {
+      "name": "sync_huks_security",
+      "value": "鍵保護"
+    },
+    {
+      "name": "sync_manual_passphrase",
+      "value": "手動パスフレーズを必須にする"
+    },
+    {
+      "name": "sync_scan_device_link",
+      "value": "連携 QR をスキャン"
+    },
+    {
+      "name": "sync_title",
+      "value": "クラウド同期"
+    },
+    {
+      "name": "sync_zero_passphrase",
+      "value": "パスフレーズ不要の即時解除"
+    },
+    {
+      "name": "terminal_buffer_empty",
+      "value": "ターミナルバッファが空です"
+    },
+    {
+      "name": "terminal_close_failed",
+      "value": "ターミナルの終了に失敗しました"
+    },
+    {
+      "name": "terminal_closed_toast",
+      "value": "ターミナルを閉じました"
+    },
+    {
+      "name": "terminal_copied_toast",
+      "value": "ターミナル出力をコピーしました"
+    },
+    {
+      "name": "terminal_copy_output_a11y",
+      "value": "端末出力をコピー"
+    },
+    {
+      "name": "terminal_delta_rev",
+      "value": "rev %d"
+    },
+    {
+      "name": "terminal_empty_slot",
+      "value": "このスロットにアクティブな端末バッファはありません。"
+    },
+    {
+      "name": "terminal_line_placeholder",
+      "value": "コマンドを入力して送信…"
+    },
+    {
+      "name": "terminal_mode_line",
+      "value": "行入力"
+    },
+    {
+      "name": "terminal_mode_raw",
+      "value": "Raw"
+    },
+    {
+      "name": "terminal_new_shell",
+      "value": "+ 新規"
+    },
+    {
+      "name": "terminal_no_buffer",
+      "value": "このスロットにアクティブな出力がありません。"
+    },
+    {
+      "name": "terminal_pty_ready",
+      "value": "orbit shim 独立 PTY 準備完了"
+    },
+    {
+      "name": "terminal_quote_output_a11y",
+      "value": "端末出力を入力欄に引用"
+    },
+    {
+      "name": "terminal_raw_placeholder",
+      "value": "生のキー入力を送信…"
+    },
+    {
+      "name": "terminal_send_input_a11y",
+      "value": "端末入力を送信"
+    },
+    {
+      "name": "terminal_slot_label",
+      "value": "S%d"
+    },
+    {
+      "name": "terminal_spawn_a11y",
+      "value": "新しい端末セッションを作成"
+    },
+    {
+      "name": "terminal_spawn_shell",
+      "value": "シェルセッションを開始"
+    },
+    {
+      "name": "terminal_start_failed",
+      "value": "ターミナルの起動に失敗しました"
+    },
+    {
+      "name": "terminal_title",
+      "value": "PTY ターミナル"
+    },
+    {
+      "name": "time_daysShort",
+      "value": "%d日"
+    },
+    {
+      "name": "time_hoursMinutesShort",
+      "value": "%1$d時間%2$d分"
+    },
+    {
+      "name": "time_hoursShort",
+      "value": "%d時間"
+    },
+    {
+      "name": "time_justNow",
+      "value": "たった今"
+    },
+    {
+      "name": "time_minutesSecondsShort",
+      "value": "%1$d分%2$d秒"
+    },
+    {
+      "name": "time_minutesShort",
+      "value": "%d分"
+    },
+    {
+      "name": "time_secondsShort",
+      "value": "%d秒"
+    },
+    {
+      "name": "time_weeksShort",
+      "value": "%d週間"
+    },
+    {
+      "name": "toast_clipboard_empty",
+      "value": "クリップボードは空です"
+    },
+    {
+      "name": "toast_clipboard_read_failed",
+      "value": "クリップボードを読み取れません"
+    },
+    {
+      "name": "toast_connect_host_first",
+      "value": "先にホストに接続してください"
+    },
+    {
+      "name": "toast_copied_clipboard",
+      "value": "クリップボードにコピーしました"
+    },
+    {
+      "name": "toast_copy_failed",
+      "value": "クリップボードへのコピーに失敗しました"
+    },
+    {
+      "name": "toast_enter_peer_instructions",
+      "value": "ピアへの指示を入力してください"
+    },
+    {
+      "name": "toast_no_pair_uri_clipboard",
+      "value": "クリップボードに orbit://pair URI が見つかりません"
+    },
+    {
+      "name": "toast_pair_or_select_host_first",
+      "value": "先にホストをペアリングまたは選択してください"
+    },
+    {
+      "name": "toast_rebase_aborted",
+      "value": "リベースを中止しました"
+    },
+    {
+      "name": "toast_rebase_continued",
+      "value": "リベースを再開しました"
+    },
+    {
+      "name": "toast_test_push_failed",
+      "value": "テスト通知の送信に失敗しました"
+    },
+    {
+      "name": "toast_test_push_sent",
+      "value": "ホストからテスト通知を送信しました"
+    },
+    {
+      "name": "topbar_conversationActions",
+      "value": "会話アクション"
+    },
+    {
+      "name": "topbar_export",
+      "value": "エクスポート…"
+    },
+    {
+      "name": "topbar_forkConversation",
+      "value": "会話をフォーク"
+    },
+    {
+      "name": "topbar_forkInWorktree",
+      "value": "Worktree でフォーク"
+    },
+    {
+      "name": "topbar_hideOverview",
+      "value": "概要を非表示"
+    },
+    {
+      "name": "topbar_showOverview",
+      "value": "概要を表示"
+    },
+    {
+      "name": "workspace_archive",
+      "value": "ワークスペースをアーカイブ"
+    },
+    {
+      "name": "workspace_archive_failed",
+      "value": "ワークスペースのアーカイブに失敗しました"
+    },
+    {
+      "name": "workspace_archive_failed_detail",
+      "value": "ワークスペースのアーカイブに失敗しました: %s"
+    },
+    {
+      "name": "workspace_archive_keep_unclassified",
+      "value": "アーカイブ（エージェントを未分類で維持）"
+    },
+    {
+      "name": "workspace_archived_toast",
+      "value": "ワークスペースをアーカイブしました"
+    },
+    {
+      "name": "workspace_base_ref_placeholder",
+      "value": "ベース参照（例: main）"
+    },
+    {
+      "name": "workspace_branch_placeholder",
+      "value": "ブランチ名（任意）"
+    },
+    {
+      "name": "workspace_create_dispatched",
+      "value": "ワークスペース作成を送信しました"
+    },
+    {
+      "name": "workspace_create_failed",
+      "value": "ワークスペースの作成に失敗しました"
+    },
+    {
+      "name": "workspace_create_failed_detail",
+      "value": "ワークスペースの作成に失敗しました: %s"
+    },
+    {
+      "name": "workspace_isolation_local",
+      "value": "ローカル"
+    },
+    {
+      "name": "workspace_isolation_worktree",
+      "value": "Git Worktree"
+    },
+    {
+      "name": "workspace_menu_active_group",
+      "value": "アクティブなワークスペース"
+    },
+    {
+      "name": "workspace_menu_archive_item",
+      "value": "アーカイブ · %s"
+    },
+    {
+      "name": "workspace_menu_archive_keep_item",
+      "value": "アーカイブ（未分類維持）· %s"
+    },
+    {
+      "name": "workspace_menu_archived_group",
+      "value": "アーカイブ済みワークスペース"
+    },
+    {
+      "name": "workspace_menu_rename_item",
+      "value": "名前変更 · %s"
+    },
+    {
+      "name": "workspace_menu_restore_item",
+      "value": "復元 · %s"
+    },
+    {
+      "name": "workspace_menu_scripts_item",
+      "value": "開発スクリプト · %s"
+    },
+    {
+      "name": "workspace_mode_branch_off",
+      "value": "新規ブランチ"
+    },
+    {
+      "name": "workspace_mode_checkout_branch",
+      "value": "既存ブランチ"
+    },
+    {
+      "name": "workspace_mode_checkout_pr",
+      "value": "PR をチェックアウト"
+    },
+    {
+      "name": "workspace_new_v2",
+      "value": "新規ワークスペース"
+    },
+    {
+      "name": "workspace_pr_number_placeholder",
+      "value": "PR 番号"
+    },
+    {
+      "name": "workspace_rename_confirm",
+      "value": "名前を変更"
+    },
+    {
+      "name": "workspace_rename_failed",
+      "value": "ワークスペース名の変更に失敗しました"
+    },
+    {
+      "name": "workspace_rename_failed_detail",
+      "value": "ワークスペース名の変更に失敗しました: %s"
+    },
+    {
+      "name": "workspace_rename_placeholder",
+      "value": "ワークスペース名を入力"
+    },
+    {
+      "name": "workspace_rename_title",
+      "value": "ワークスペース名を変更"
+    },
+    {
+      "name": "workspace_renamed_toast",
+      "value": "ワークスペース名を変更しました"
+    },
+    {
+      "name": "workspace_restore_failed",
+      "value": "ワークスペースの復元に失敗しました"
+    },
+    {
+      "name": "workspace_restore_failed_detail",
+      "value": "ワークスペースの復元に失敗しました: %s"
+    },
+    {
+      "name": "workspace_restored_toast",
+      "value": "ワークスペースを復元しました"
+    },
+    {
+      "name": "workspace_title_placeholder",
+      "value": "ワークスペース名（任意）"
+    },
+    {
+      "name": "workspace_unarchive",
+      "value": "ワークスペースを復元"
+    }
   ]
 }

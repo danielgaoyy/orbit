@@ -798,6 +798,7 @@ impl TriggerDispatcher for OrchestratorTriggerDispatcher {
                         parent_agent_id: None,
                         parent_host_id: None,
                         initial_prompt_source: None,
+                        initial_prompt_from_human: false,
                         profile_id: None,
                         background: false,
                         auto_archive: false,
@@ -808,6 +809,7 @@ impl TriggerDispatcher for OrchestratorTriggerDispatcher {
                         handle: None,
                         auto_cluster: Some(false),
                         acp_agent_id: None,
+                        mesh_scope: None,
                     };
                     let agent = self
                         .orchestrator
@@ -830,11 +832,10 @@ pub(crate) async fn authorize_trigger_cwd(
     store: &Arc<OrbitStore>,
     raw_cwd: &str,
 ) -> Result<String, String> {
-    let trimmed = raw_cwd.trim();
-    if trimmed.is_empty() || trimmed == "~" {
+    if raw_cwd.trim().is_empty() || raw_cwd == "~" {
         return Err("SpawnWorkspaceAgent requires a registered project workspace path".to_string());
     }
-    let expanded = crate::expand_host_path(trimmed);
+    let expanded = crate::expand_host_path(raw_cwd);
     if expanded
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -2508,6 +2509,7 @@ mod tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: None,
+            last_human_prompt_at: None,
             queued_prompts: vec![],
             read_seq: 0,
             is_pinned: false,

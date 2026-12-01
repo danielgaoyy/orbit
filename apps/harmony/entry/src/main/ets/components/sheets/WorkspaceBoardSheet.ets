@@ -6,7 +6,6 @@ import {
 import {
   AgentCardDto,
   WorkspaceEventRecordDto,
-  formatAgentStatusLabel,
   formatCompactRelativeTime,
   formatProviderLabel
 } from '../../model/OrbitTypes';
@@ -28,6 +27,12 @@ import {
   OrbitSectionHeader,
   dismissHarmonyKeyboard
 } from '../common/OrbitCommonControls';
+import {
+  OrbitAgentListItem,
+  mapAgentCardToListStatus,
+  resolveAgentEffortDisplay,
+  resolveCompactAgentModelLabel
+} from '../common/OrbitAgentListItem';
 
 @ComponentV2
 export struct WorkspaceBoardSheet {
@@ -65,7 +70,7 @@ export struct WorkspaceBoardSheet {
   private beginEditing(): void {
     this.boardDraft = this.store.workspaceBoardContent;
     this.isEditingBoard = true;
-    this.store.triggerHaptic(6);
+    this.store.triggerHapticPreset('selection');
   }
 
   private saveBoardDraft(): void {
@@ -77,7 +82,7 @@ export struct WorkspaceBoardSheet {
   private submitSpawnPeer(): void {
     dismissHarmonyKeyboard(this.getUIContext());
     if (this.peerPromptDraft.trim().length === 0) {
-      this.store.showToast('Enter instructions for the peer', true);
+      this.store.showToastResource($r('app.string.toast_enter_peer_instructions'), true);
       return;
     }
     const ok = this.store.spawnWorkspacePeer(
@@ -155,7 +160,7 @@ export struct WorkspaceBoardSheet {
 
       if (this.isEditingBoard) {
         TextArea({
-          placeholder: '## Goal\n\n## Contracts\n\n## Findings',
+          placeholder: $r('app.string.board_editor_placeholder'),
           text: this.boardDraft
         })
           .fontSize(OrbitTokens.FONT_META_RES)
@@ -174,7 +179,7 @@ export struct WorkspaceBoardSheet {
         Scroll() {
           Column({ space: OrbitTokens.SPACE_SM }) {
             if (this.store.workspaceBoardContent.trim().length === 0) {
-              Text('BOARD.md is empty. Tap Edit to record shared goals, API contracts, or findings for sibling agents.')
+              Text($r('app.string.board_empty_hint'))
                 .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
                 .width('100%')
             } else {
@@ -210,9 +215,9 @@ export struct WorkspaceBoardSheet {
       if (this.peerList.length === 0) {
         ListItem() {
           Column({ space: OrbitTokens.SPACE_XS }) {
-            Text('No sibling peers in this workspace')
+            Text($r('app.string.board_no_peers_title'))
               .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
-            Text('Spawn a peer below to collaborate on the same Shared Blackboard.')
+            Text($r('app.string.board_no_peers_subtitle'))
               .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
           }
           .width('100%')
@@ -226,65 +231,30 @@ export struct WorkspaceBoardSheet {
           this.peerList,
           (peer: AgentCardDto) => {
             ListItem() {
-              Button({ type: ButtonType.Normal, stateEffect: true }) {
-                Row({ space: OrbitTokens.SPACE_SM }) {
-                  Row()
-                    .width(8)
-                    .height(8)
-                    .borderRadius(4)
-                    .backgroundColor(
-                      peer.is_awaiting_permission
-                        ? this.store.palette.statusWarning
-                        : (peer.is_running ? this.store.palette.accentPrimary : this.store.palette.statusDirect)
-                    )
-
-                  Column({ space: 2 }) {
-                    Row({ space: 6 }) {
-                      if (peer.handle !== undefined && peer.handle !== null && peer.handle.length > 0) {
-                        Text(`@${peer.handle}`)
-                          .attributeModifier(orbitTextMono(this.store.palette.accentPrimary, FontWeight.Medium))
-                      }
-                      Text(peer.title.trim().length > 0 ? peer.title : peer.provider_label)
-                        .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        .layoutWeight(1)
-                    }
-                    .width('100%')
-                    .alignItems(VerticalAlign.Center)
-
-                    Text(`${formatProviderLabel(peer.provider)} · ${formatAgentStatusLabel(peer)}`)
-                      .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                  }
-                  .alignItems(HorizontalAlign.Start)
-                  .layoutWeight(1)
-
-                  if (peer.agent_id === this.store.selectedAgentId) {
-                    Text('Current')
-                      .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-                      .padding({ left: 8, right: 8, top: 2, bottom: 2 })
-                      .borderRadius(OrbitTokens.RADIUS_SM)
-                      .backgroundColor(this.store.palette.subtleSurface)
-                  } else {
-                    SymbolGlyph($r('sys.symbol.chevron_right'))
-                      .fontSize(13)
-                      .fontColor([this.store.palette.fgMuted])
-                  }
+              OrbitAgentListItem({
+                variant: 'card',
+                title: (peer.handle !== undefined && peer.handle !== null && peer.handle.length > 0)
+                  ? `@${peer.handle} · ${peer.title.trim().length > 0 ? peer.title : peer.provider_label}`
+                  : (peer.title.trim().length > 0 ? peer.title : peer.provider_label),
+                status: mapAgentCardToListStatus(peer),
+                avatarSeedKey: peer.agent_id,
+                provider: peer.provider,
+                modelLabel: resolveCompactAgentModelLabel(
+                  peer,
+                  this.store.currentHostDetail?.provider_catalogs ?? []
+                ),
+                effortLabel: resolveAgentEffortDisplay(peer),
+                agentLabel: formatProviderLabel(peer.provider),
+                isSelected: peer.agent_id === this.store.selectedAgentId,
+                titleTrailingText: peer.agent_id === this.store.selectedAgentId ? 'Current' : '',
+                onItemClick: () => {
+                  this.store.selectAgent(peer.agent_id);
+                  this.store.showWorkspaceBoardSheet = false;
                 }
-                .width('100%')
-                .alignItems(VerticalAlign.Center)
-              }
-              .width('100%')
-              .padding(OrbitTokens.SPACE_LG)
-              .backgroundColor(this.store.palette.listCard)
-              .borderRadius(OrbitTokens.RADIUS_LG)
-              .onClick(() => {
-                this.store.selectAgent(peer.agent_id);
-                this.store.showWorkspaceBoardSheet = false;
               })
             }
           },
-          (peer: AgentCardDto): string => `peer_${peer.agent_id}_${peer.status.state}`
+          (peer: AgentCardDto): string => `peer_${peer.agent_id}`
         )
       }
 
@@ -294,7 +264,7 @@ export struct WorkspaceBoardSheet {
 
       ListItem() {
         Column({ space: OrbitTokens.SPACE_SM }) {
-          TextInput({ placeholder: 'Optional @handle (e.g. reviewer)', text: this.peerHandleDraft })
+          TextInput({ placeholder: $r('app.string.board_peer_handle_placeholder'), text: this.peerHandleDraft })
             .attributeModifier(
               orbitInputSubhead(
                 this.store.palette.fgPrimary,
@@ -310,7 +280,7 @@ export struct WorkspaceBoardSheet {
               this.peerHandleDraft = val;
             })
 
-          TextArea({ placeholder: 'Task brief for the new peer…', text: this.peerPromptDraft })
+          TextArea({ placeholder: $r('app.string.board_peer_brief_placeholder'), text: this.peerPromptDraft })
             .fontSize(OrbitTokens.FONT_SUBHEAD_RES)
             .fontColor(this.store.palette.fgPrimary)
             .placeholderColor(this.store.palette.fgMuted)
@@ -394,7 +364,7 @@ export struct WorkspaceBoardSheet {
             .attributeModifier(orbitTextTitle(this.store.palette.fgPrimary, FontWeight.Bold))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text('Shared Blackboard & Peers')
+          Text($r('app.string.board_sheet_title'))
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
         }
         .alignItems(HorizontalAlign.Start)
@@ -409,10 +379,10 @@ export struct WorkspaceBoardSheet {
         .height(OrbitTokens.HIT_COMPACT)
         .padding(0)
         .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText('Refresh board')
+        .accessibilityText($r('app.string.board_refresh_a11y'))
         .onClick(() => {
           this.store.refreshWorkspaceBoard();
-          this.store.triggerHaptic(6);
+          this.store.triggerHapticPreset('selection');
         })
       }
       .width('100%')
@@ -423,7 +393,7 @@ export struct WorkspaceBoardSheet {
         selectedIndex: this.activeTabIndex,
         onItemClicked: (idx: number) => {
           this.activeTabIndex = idx;
-          this.store.triggerHaptic(6);
+          this.store.triggerHapticPreset('selection');
         },
         itemFontSize: LengthMetrics.fp(OrbitTokens.FONT_META),
         itemSelectedFontSize: LengthMetrics.fp(OrbitTokens.FONT_META),

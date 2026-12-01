@@ -69,7 +69,7 @@ export struct StageToolRow {
     } else {
       this.item.detailExpanded = nextState;
     }
-    this.store.triggerHaptic(6);
+    this.store.triggerHapticPreset('selection');
   }
 
   @Computed
@@ -387,7 +387,7 @@ export struct StageToolRow {
           OrbitCopyIconButton({
             content: this.fullStepSnippet,
             toastLabel: 'Copied diff snippet',
-            accessibilityLabel: 'Copy diff snippet',
+            accessibilityLabel: $r('app.string.action_copy'),
             buttonSize: OrbitTokens.HIT_COMPACT
           })
           Button('Inspect Full Diff', { type: ButtonType.Capsule, stateEffect: true })
@@ -432,7 +432,7 @@ export struct StageToolRow {
           OrbitCopyIconButton({
             content: this.fullStepSnippet,
             toastLabel: 'Copied step detail',
-            accessibilityLabel: 'Copy step detail',
+            accessibilityLabel: $r('app.string.action_copy'),
             buttonSize: OrbitTokens.HIT_COMPACT
           })
         }

@@ -1,5 +1,6 @@
 import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
 import { OrbitTokens, orbitSpanMetaFont, orbitTextMeta } from '../../theme/OrbitTokens';
 import { formatElapsedDurationSec } from './StageFoldLogic';
 
@@ -11,18 +12,19 @@ export struct StageThinkingRow {
 
   @Local private pulseOpacity: number = 1.0;
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  @Local private shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
 
   aboutToAppear(): void {
     this.syncPulseAnimation();
   }
 
-  @Monitor('item.isActiveThinking', 'store.reducedMotion')
+  @Monitor('item.isActiveThinking', 'shellStore.reducedMotion')
   onPulseInputChanged(_mon: IMonitor): void {
     this.syncPulseAnimation();
   }
 
   private syncPulseAnimation(): void {
-    if (this.item.isActiveThinking && !this.store.reducedMotion) {
+    if (this.item.isActiveThinking && !this.shellStore.reducedMotion) {
       this.pulseOpacity = 1.0;
       this.getUIContext().animateTo(
         {
@@ -49,7 +51,7 @@ export struct StageThinkingRow {
     } else {
       this.item.detailExpanded = !this.item.detailExpanded;
     }
-    this.store.triggerHaptic(6);
+    this.store.triggerHapticPreset('selection');
   }
 
   @Computed

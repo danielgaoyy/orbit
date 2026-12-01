@@ -204,7 +204,8 @@ import {
   isStageScopeVisibleForEvent
 } from './OrbitEventFrameScheduler';
 import {
-  orbitApplySystemBarTheme,
+  orbitApplyAppColorMode,
+  orbitApplyWindowSystemBars,
   orbitBindThemeApplicationContext,
   orbitNormalizeThemeMode,
   orbitSetThemeModePreference
@@ -2040,7 +2041,11 @@ export class OrbitHarmonyStore {
     this.themeMode = saved;
     this.palette = resolveOrbitPalette(this.themeMode, this.systemIsDark);
     orbitSetThemeModePreference(saved);
-    orbitApplySystemBarTheme(this.palette.isDark);
+    orbitApplyAppColorMode();
+    // Read `this.palette.isDark` after `orbitApplyAppColorMode()` because
+    // `setColorMode()` can synchronously trigger `onConfigurationUpdate()` and
+    // update `this.palette` to the resolved system color mode.
+    orbitApplyWindowSystemBars(this.palette.isDark);
     if (this.appLanguage !== 'system') {
       applyNativeAppLanguage(this.appLanguage, this.appContext);
     }
@@ -2052,7 +2057,8 @@ export class OrbitHarmonyStore {
     this.palette = resolveOrbitPalette(this.themeMode, this.systemIsDark);
     this.prefsStore.setThemeMode(normalized);
     orbitSetThemeModePreference(normalized);
-    orbitApplySystemBarTheme(this.palette.isDark);
+    orbitApplyAppColorMode();
+    orbitApplyWindowSystemBars(this.palette.isDark);
     this.triggerHaptic('selection');
   }
 

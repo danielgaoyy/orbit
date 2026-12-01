@@ -1,3 +1,5 @@
+import { ConfigurationConstant } from '@kit.AbilityKit';
+import { window } from '@kit.ArkUI';
 import { describe, expect, it } from '@ohos/hypium';
 import { OrbitCoreBridge } from '../../../main/ets/model/OrbitCoreBridge';
 import { OrbitHarmonyStore } from '../../../main/ets/model/OrbitHarmonyStore';
@@ -12,9 +14,15 @@ import {
   triggerNativeHapticWithDriver
 } from '../../../main/ets/model/OrbitDeviceBridge';
 import {
+  orbitApplyAppColorMode,
+  orbitApplySystemBarTheme,
+  orbitApplyWindowSystemBars,
+  orbitBindThemeHandlersForTest,
   orbitIsLegacyThemeMode,
-  orbitNormalizeThemeMode
+  orbitNormalizeThemeMode,
+  orbitSetThemeModePreference
 } from '../../../main/ets/model/OrbitWindowTheme';
+import { DARK_PALETTE, LIGHT_PALETTE } from '../../../main/ets/theme/OrbitTokens';
 import { OrbitTheme, OrbitTokens } from '../../../main/ets/theme/OrbitTheme';
 import {
   ORBIT_APPEARANCE_MODES,
@@ -456,6 +464,84 @@ export default function orbitPr6Test(): void {
       expect(resolveOrbitAppearanceIndex('dark')).assertEqual(2);
       expect(resolveOrbitAppearanceIndex('graphite')).assertEqual(2);
       expect(resolveOrbitAppearanceIndex('oled')).assertEqual(2);
+    });
+
+    it('guards setColorMode against synchronous onConfigurationUpdate re-entry and stale system bar colors', 0, () => {
+      const bridge = new FakePr6CoreBridge();
+      const store = createPr6TestStore(bridge);
+      store.bindPreferencesBackendForTest(new InMemoryPr6PrefsBackend());
+      const colorModeCalls: ConfigurationConstant.ColorMode[] = [];
+      const barColors: string[] = [];
+
+      // Simulate HarmonyOS synchronously invoking onConfigurationUpdate inside setColorMode,
+      // and verify both: (1) re-entering orbitApplySystemBarTheme never recurses infinitely, and
+      // (2) switching dark -> system on a light OS finishes with light status bar icons.
+      let simulatedSystemIsDark = false;
+      orbitBindThemeHandlersForTest(
+        (mode: ConfigurationConstant.ColorMode): void => {
+          colorModeCalls.push(mode);
+          const resolvedDark = mode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK
+            ? true
+            : (mode === ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT ? false : simulatedSystemIsDark);
+          store.setSystemDark(resolvedDark);
+          // Even if a re-entrant callback calls orbitApplySystemBarTheme, it must not recurse.
+          orbitApplySystemBarTheme(store.palette.isDark);
+        },
+        (props: window.SystemBarProperties): Promise<void> => {
+          barColors.push(props.statusBarContentColor ?? '');
+          return Promise.resolve();
+        }
+      );
+
+      try {
+        // Cold start in system mode on light OS
+        store.applyPersistedThemeMode();
+        expect(colorModeCalls.length).assertEqual(1);
+        expect(colorModeCalls[0]).assertEqual(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
+        expect(store.palette.isDark).assertFalse();
+        expect(barColors[barColors.length - 1]).assertEqual(LIGHT_PALETTE.statusBarContentHex);
+
+        // Window bar sync alone never re-invokes setColorMode
+        orbitApplyWindowSystemBars(store.palette.isDark);
+        expect(colorModeCalls.length).assertEqual(1);
+
+        // Explicit dark mode dispatches COLOR_MODE_DARK once
+        store.setThemeMode('dark');
+        expect(colorModeCalls.length).assertEqual(2);
+        expect(colorModeCalls[1]).assertEqual(ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
+        expect(store.palette.isDark).assertTrue();
+        expect(barColors[barColors.length - 1]).assertEqual(DARK_PALETTE.statusBarContentHex);
+
+        // Redundant same-mode call skips duplicate setColorMode
+        expect(orbitApplyAppColorMode()).assertFalse();
+        expect(colorModeCalls.length).assertEqual(2);
+
+        // Switching dark -> system on a light OS must resolve back to light bars (no stale dark overwrite)
+        simulatedSystemIsDark = false;
+        store.setThemeMode('system');
+        expect(colorModeCalls.length).assertEqual(3);
+        expect(colorModeCalls[2]).assertEqual(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
+        expect(store.palette.isDark).assertFalse();
+        expect(barColors[barColors.length - 1]).assertEqual(LIGHT_PALETTE.statusBarContentHex);
+
+        // Throwing setColorMode does not lock out retries
+        let shouldThrow = true;
+        orbitBindThemeHandlersForTest(
+          (mode: ConfigurationConstant.ColorMode): void => {
+            colorModeCalls.push(mode);
+            if (shouldThrow) {
+              throw new Error('transient setColorMode error');
+            }
+          },
+          null
+        );
+        orbitSetThemeModePreference('light');
+        expect(orbitApplyAppColorMode()).assertFalse();
+        shouldThrow = false;
+        expect(orbitApplyAppColorMode()).assertTrue();
+      } finally {
+        orbitBindThemeHandlersForTest(null, null);
+      }
     });
 
     it('supports trilingual EN / zh_CN / ja_JP settings search with empty-state and host filtering', 0, () => {

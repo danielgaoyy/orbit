@@ -1994,6 +1994,7 @@ mod tests {
                 available_providers: vec![],
                 relay_url: None,
                 direct_endpoints: vec![],
+                supports_safe_queue_flush: true,
                 board_cas_supported: true,
             };
             let listen_port = Arc::new(RwLock::new(6868));

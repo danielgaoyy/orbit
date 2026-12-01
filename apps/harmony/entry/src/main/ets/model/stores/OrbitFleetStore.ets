@@ -314,6 +314,23 @@ export class OrbitFleetStore {
   private bridge: OrbitFleetBridge | null = null;
   private fleetGen: number = 0;
   private hostGen: number = 0;
+
+  public bumpHostDetailGeneration(hostId: string): number {
+    if (hostId.length === 0) {
+      return 0;
+    }
+    const next = this.bumpHostGen(hostId);
+    this.inFlightHostDetailGenById.delete(hostId);
+    this.inFlightHostDetailPromiseById.delete(hostId);
+    if (hostId === this.selectedHostId) {
+      this.hostGen += 1;
+    }
+    return next;
+  }
+
+  public getHostDetailGeneration(hostId: string): number {
+    return this.hostGenById.get(hostId) ?? 0;
+  }
   private sidebarGen: number = 0;
 
   private bumpHostGen(hostId: string): number {
@@ -698,13 +715,7 @@ export class OrbitFleetStore {
       return null;
     }
     this.removedHostIds.delete(hostId);
-    this.bumpHostGen(hostId);
-    // Clear any stale in-flight async marker superseded by this synchronous reload (P1-12).
-    this.inFlightHostDetailGenById.delete(hostId);
-    this.inFlightHostDetailPromiseById.delete(hostId);
-    if (hostId === this.selectedHostId) {
-      this.hostGen += 1;
-    }
+    this.bumpHostDetailGeneration(hostId);
     try {
       const detail = JSON.parse(this.bridge.hostDetailJson(hostId)) as HostDetailDto | null;
       if (detail !== null) {

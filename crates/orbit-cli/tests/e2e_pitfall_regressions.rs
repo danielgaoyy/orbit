@@ -5756,6 +5756,17 @@ async fn pitfall_16_daemon_restart_clears_wedged_awaiting_permission_shim_and_pr
     let _ = &shims_dir;
     tokio::time::sleep(Duration::from_millis(150)).await;
 
+    // Simulate a legacy / unroutable wedged `AwaitingPermission` shim (no durable SQLite
+    // `pending_permission_requests` route, e.g., upgraded from a pre-durable-route daemon).
+    // Modern durable routes are reattached and remain answerable (covered by R20-03/R21-04/R22-04);
+    // here we verify `#116`'s isolation & cleanup for unroutable wedged shims.
+    {
+        let store = OrbitStore::open(home.join("orbit.db")).expect("open orbit.db");
+        store
+            .clear_pending_permission_requests_for_agent(&perm_agent_id)
+            .expect("clear durable permission route to simulate legacy wedged shim");
+    }
+
     // Daemon #2 starts on the same `$ORBIT_HOME`:
     // - Must NOT reattach the wedged `AwaitingPermission` shim into a ghost-approval deadlock.
     // - Must settle its status -> `Closed`, clear `AttentionState::Permission`, resolve the open

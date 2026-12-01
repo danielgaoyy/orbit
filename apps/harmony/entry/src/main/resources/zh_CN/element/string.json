@@ -41,8 +41,20 @@
       "value": "快速模式已开启"
     },
     {
+      "name": "a11y_move_queued_prompt_down",
+      "value": "下移排队提示"
+    },
+    {
+      "name": "a11y_move_queued_prompt_up",
+      "value": "上移排队提示"
+    },
+    {
       "name": "a11y_next_decision",
       "value": "下一条待处理决策"
+    },
+    {
+      "name": "a11y_open_formula_lightbox",
+      "value": "在灯箱中打开公式"
     },
     {
       "name": "a11y_open_panel_launchpad",
@@ -989,12 +1001,32 @@
       "value": "开始"
     },
     {
+      "name": "composer_attach_camera",
+      "value": "拍照"
+    },
+    {
+      "name": "composer_attach_files",
+      "value": "文件"
+    },
+    {
+      "name": "composer_attach_photos",
+      "value": "照片"
+    },
+    {
       "name": "composer_placeholder",
       "value": "输入指令，@ 引用上下文，/ 执行操作"
     },
     {
       "name": "composer_plan_progress",
       "value": "计划进度"
+    },
+    {
+      "name": "composer_queue_hint",
+      "value": "点击编辑 · 左滑删除"
+    },
+    {
+      "name": "composer_queue_waiting",
+      "value": "等待中"
     },
     {
       "name": "composer_voice_cancel",
@@ -1055,6 +1087,10 @@
     {
       "name": "diagram_open_fullscreen",
       "value": "全屏查看图表"
+    },
+    {
+      "name": "diagram_preview_unavailable",
+      "value": "代码视图 · 图表预览不可用"
     },
     {
       "name": "diagram_ready_summary",
@@ -3121,6 +3157,10 @@
       "value": "待处理"
     },
     {
+      "name": "sidebar_needs_attention",
+      "value": "待处理"
+    },
+    {
       "name": "sidebar_newConversation",
       "value": "新建对话"
     },
@@ -3365,8 +3405,24 @@
       "value": "正在重连主机…"
     },
     {
+      "name": "stage_stalled_hint",
+      "value": "超过 2 分钟无可见进展"
+    },
+    {
+      "name": "stage_thinking_active",
+      "value": "思考中…"
+    },
+    {
+      "name": "stage_thinking_prefix",
+      "value": "思考中"
+    },
+    {
       "name": "stage_thought_label",
       "value": "思考过程"
+    },
+    {
+      "name": "stage_thought_settled",
+      "value": "思考"
     },
     {
       "name": "stage_welcome_prompt",

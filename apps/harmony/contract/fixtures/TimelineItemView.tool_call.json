@@ -27,6 +27,7 @@
     "target": "README.md",
     "verb": "Read"
   },
-  "summary_title": "Read file",
-  "timestamp_ms": 100
+  "summary_title": "Read README.md",
+  "timestamp_ms": 100,
+  "turn_id": "turn-0"
 }

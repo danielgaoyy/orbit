@@ -41,8 +41,20 @@
       "value": "高速モード：オン"
     },
     {
+      "name": "a11y_move_queued_prompt_down",
+      "value": "キューのプロンプトを下に移動"
+    },
+    {
+      "name": "a11y_move_queued_prompt_up",
+      "value": "キューのプロンプトを上に移動"
+    },
+    {
       "name": "a11y_next_decision",
       "value": "次の保留中の確認へ"
+    },
+    {
+      "name": "a11y_open_formula_lightbox",
+      "value": "ライトボックスで数式を開く"
     },
     {
       "name": "a11y_open_panel_launchpad",
@@ -989,12 +1001,32 @@
       "value": "開始"
     },
     {
+      "name": "composer_attach_camera",
+      "value": "カメラ"
+    },
+    {
+      "name": "composer_attach_files",
+      "value": "ファイル"
+    },
+    {
+      "name": "composer_attach_photos",
+      "value": "写真"
+    },
+    {
       "name": "composer_placeholder",
       "value": "質問や指示を入力、@ で参照、/ で操作"
     },
     {
       "name": "composer_plan_progress",
       "value": "プラン進捗"
+    },
+    {
+      "name": "composer_queue_hint",
+      "value": "タップして編集 · スワイプして削除"
+    },
+    {
+      "name": "composer_queue_waiting",
+      "value": "待機中"
     },
     {
       "name": "composer_voice_cancel",
@@ -1055,6 +1087,10 @@
     {
       "name": "diagram_open_fullscreen",
       "value": "図を全画面で見る"
+    },
+    {
+      "name": "diagram_preview_unavailable",
+      "value": "コード表示 · 図のプレビューは利用できません"
     },
     {
       "name": "diagram_ready_summary",
@@ -3121,6 +3157,10 @@
       "value": "要確認"
     },
     {
+      "name": "sidebar_needs_attention",
+      "value": "要確認"
+    },
+    {
       "name": "sidebar_newConversation",
       "value": "新しい会話"
     },
@@ -3365,7 +3405,23 @@
       "value": "ホストへ再接続中…"
     },
     {
+      "name": "stage_stalled_hint",
+      "value": "2分以上進捗がありません"
+    },
+    {
+      "name": "stage_thinking_active",
+      "value": "思考中…"
+    },
+    {
+      "name": "stage_thinking_prefix",
+      "value": "思考中"
+    },
+    {
       "name": "stage_thought_label",
+      "value": "思考"
+    },
+    {
+      "name": "stage_thought_settled",
       "value": "思考"
     },
     {

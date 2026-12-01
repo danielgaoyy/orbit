@@ -369,7 +369,8 @@ pub use acp_registry::{
 };
 pub use claude::{reap_snapshotted_claude_mcp_configs, snapshot_claude_mcp_config_files};
 pub use driver::{
-    DriverCommand, DriverEvent, OrbitMcpLaunchSpec, PersistedBackgroundTask, PromptOrigin,
+    DeferredPromptPriority, DriverCommand, DriverEvent, OrbitMcpLaunchSpec,
+    PersistedBackgroundTask, PersistedDeferredPrompt, PromptDeliveryReceipt, PromptOrigin,
     ProviderSessionHandle, SessionLaunchConfig,
 };
 pub use pi::{reap_snapshotted_pi_mcp_configs, snapshot_pi_mcp_config_files};
@@ -935,7 +936,7 @@ pub fn catalogs_to_model_map(
 /// Enforces a strict boundary between one-shot `allow_once` and persistent
 /// `allow_always` options so `"allow"` NEVER escalates to an `allow_always`
 /// provider grant when `allow_once` is absent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AcpPermissionOptions {
     pub allow_once: Option<String>,
     pub allow_always: Option<String>,
@@ -1677,5 +1678,249 @@ mod capability_tests {
                 "title": "Confirm workspace migration"
             })
         ));
+    }
+
+    /// R29-01 / R29-03: Across ALL 6 production shim-backed providers (`Acp`, `OpenCode`, `Pi`,
+    /// `ClaudeCode`, `Codex`, `Antigravity`), a persisted attribution journal covering `1..=513`
+    /// with frame `401` mutated against the live shim ring `258..=513` MUST fail closed in strict
+    /// lock-step AT frame `401` BEFORE emitting frame `401` or any subsequent boundary (`402..=513`),
+    /// emitting structured `DriverEvent::ReattachFrameConflict` (with `conflict_seq == 401`,
+    /// non-empty `shim_instance_id`, and both SHA-256 digests) + `[reattach_frame_gap_detected]`
+    /// `Notice` + `Exited`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r29_01_all_six_providers_lockstep_frame_401_conflict_blocks_before_402_513() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "o_r29_6p_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let providers = [
+            ("acp_generic", ProviderKind::Acp),
+            ("acp_providers", ProviderKind::OpenCode),
+            ("pi", ProviderKind::Pi),
+            ("claude", ProviderKind::ClaudeCode),
+            ("codex", ProviderKind::Codex),
+            ("antigravity", ProviderKind::Antigravity),
+        ];
+
+        for (slug, kind) in providers {
+            let sock = dir.join(format!("{slug}.sock"));
+            let journal_path = dir.join(format!("pending_attr_{slug}_1.jsonl"));
+            let gen_id = format!("sgen_r29_{slug}");
+            let inst_id = format!("shinst_r29_{slug}");
+
+            let mut j_buf = serde_json::to_string(&driver::AttributionJournalLine::Header(
+                driver::AttributionJournalHeader {
+                    version: driver::ATTRIBUTION_JOURNAL_VERSION,
+                    agent_id: format!("ag_r29_{slug}"),
+                    shim_generation_id: gen_id.clone(),
+                    shim_instance_id: Some(inst_id.clone()),
+                    exit_ledger_path: None,
+                },
+            ))
+            .expect("hdr");
+            j_buf.push('\n');
+            for seq in 1..=513u64 {
+                let payload = if seq == 401 {
+                    format!("{{\"r29_conflict\":\"DIFFBAD_{seq}\"}}")
+                } else {
+                    format!("{{\"r29_noop\":{seq}}}")
+                };
+                let rec = serde_json::to_string(&driver::AttributionJournalLine::Frame {
+                    frame: orbit_shim::ShimFrame::StdoutLine {
+                        line: payload,
+                        seq: Some(seq),
+                    },
+                })
+                .expect("jframe");
+                j_buf.push_str(&rec);
+                j_buf.push('\n');
+            }
+            std::fs::write(&journal_path, j_buf).expect("write journal");
+
+            let listener = UnixListener::bind(&sock).expect("bind mock shim");
+            let inst_srv = inst_id.clone();
+            let srv = tokio::spawn(async move {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let (r, mut w) = stream.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    while let Ok(Some(raw)) = lines.next_line().await {
+                        if let Ok(orbit_shim::ShimFrame::Attach { .. }) =
+                            serde_json::from_str::<orbit_shim::ShimFrame>(&raw)
+                        {
+                            let ack = orbit_shim::ShimFrame::AttachAck {
+                                latest_seq: 513,
+                                earliest_buffered_seq: 258,
+                                dispatched_prompts: Vec::new(),
+                                prompt_tracking: true,
+                                tracking_truncated: false,
+                                evicted_through_seq: None,
+                                write_stdin_ack_supported: true,
+                                write_idempotency_supported: true,
+                                shim_instance_id: Some(inst_srv.clone()),
+                                exit_ledger_path: None,
+                                dispatched_control_ids: Vec::new(),
+                                control_tracking: false,
+                            };
+                            let mut s = serde_json::to_string(&ack).expect("ack");
+                            s.push('\n');
+                            let _ = w.write_all(s.as_bytes()).await;
+                            let _ = w.flush().await;
+                            for seq in 258..=513u64 {
+                                let frame = orbit_shim::ShimFrame::StdoutLine {
+                                    line: format!("{{\"r29_noop\":{seq}}}"),
+                                    seq: Some(seq),
+                                };
+                                let mut fs = serde_json::to_string(&frame).expect("frame");
+                                fs.push('\n');
+                                if w.write_all(fs.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = w.flush().await;
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let acp_spec = if kind == ProviderKind::Acp {
+                Some(orbit_protocol::AcpAgentSpec {
+                    id: "r29_mock".into(),
+                    name: "R29 Mock".into(),
+                    description: String::new(),
+                    command: "true".into(),
+                    args: Vec::new(),
+                    env: HashMap::new(),
+                    install_hint: None,
+                    homepage: None,
+                    version: None,
+                    source: orbit_protocol::AcpAgentSource::Custom,
+                    enabled: true,
+                })
+            } else {
+                None
+            };
+            let mut handle = spawn_provider_session(driver::SessionLaunchConfig {
+                sandbox: None,
+                egress_proxy_url: None,
+                agent_id: format!("ag_r29_{slug}"),
+                provider: kind,
+                executable: PathBuf::from("true"),
+                orbit_exe: PathBuf::from("true"),
+                shim_socket: sock.clone(),
+                runtime_dir: dir.clone(),
+                cwd: dir.clone(),
+                extra_dirs: Vec::new(),
+                attachments_dir: None,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode: orbit_protocol::SessionMode::Default,
+                resume_session_id: Some("r29_sess_6p".into()),
+                fork_from_session_id: None,
+                native_fork_only: false,
+                mcp_spec: None,
+                system_prompt_append: None,
+                extra_env: HashMap::new(),
+                reattach_existing_shim: true,
+                shim_after_seq: Some(0),
+                shim_seq_tracker: Arc::new(AtomicU64::new(0)),
+                persisted_active_turn_id: None,
+                persisted_turn_step_seq: 0,
+                persisted_open_assistant_segments: Vec::new(),
+                persisted_deferred_prompts: Vec::new(),
+                persisted_settled_turn_ids: HashSet::new(),
+                persisted_reattach_state: driver::ReattachPersistenceContext {
+                    shim_generation_id: gen_id.clone(),
+                    persisted_attribution_journals: vec![journal_path.clone()],
+                    persisted_attribution_earliest_seq: Some(1),
+                    persisted_attribution_dedup_through_seq: 513,
+                    ..Default::default()
+                },
+                fallback_handoff_context: None,
+                persisted_running_bg_tasks: Vec::new(),
+                persisted_bg_wait: false,
+                persisted_initializing: false,
+                acp_agent_id: (kind == ProviderKind::Acp).then(|| "r29_mock".into()),
+                acp_spec,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("spawn {slug} failed: {e}"));
+
+            let mut max_boundary_seq: u64 = 0;
+            let mut saw_structured_401 = false;
+            let mut saw_conflict_notice = false;
+            let mut saw_exited = false;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(rem, handle.evt_rx.recv()).await {
+                    Ok(Some(driver::DriverEvent::ShimFrameBoundary { seq })) => {
+                        max_boundary_seq = max_boundary_seq.max(seq);
+                    }
+                    Ok(Some(driver::DriverEvent::ReattachFrameConflict {
+                        conflict_seq,
+                        shim_generation_id,
+                        shim_instance_id,
+                        journal_sha256,
+                        live_sha256,
+                        ..
+                    })) => {
+                        assert_eq!(
+                            conflict_seq, 401,
+                            "{slug}: expected exact conflict_seq 401, got {conflict_seq}"
+                        );
+                        assert_eq!(shim_generation_id, gen_id);
+                        assert_eq!(shim_instance_id, inst_id);
+                        assert!(journal_sha256.as_deref().is_some_and(|h| h.len() == 64));
+                        assert!(live_sha256.as_deref().is_some_and(|h| h.len() == 64));
+                        assert_ne!(journal_sha256, live_sha256);
+                        saw_structured_401 = true;
+                    }
+                    Ok(Some(driver::DriverEvent::Notice { message, .. }))
+                        if message.contains("[reattach_frame_gap_detected]") =>
+                    {
+                        saw_conflict_notice = true;
+                    }
+                    Ok(Some(driver::DriverEvent::Exited { .. })) => {
+                        saw_exited = true;
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            assert!(
+                saw_structured_401,
+                "R29-01/R29-03 ({slug}): must emit structured ReattachFrameConflict(401)"
+            );
+            assert!(
+                saw_conflict_notice,
+                "R29-01 ({slug}): must emit [reattach_frame_gap_detected] Notice"
+            );
+            assert!(saw_exited, "R29-01 ({slug}): must fail-closed with Exited");
+            assert!(
+                max_boundary_seq < 401,
+                "R29-01 ({slug}): MUST block BEFORE emitting frame 401..=513, got max_boundary_seq={max_boundary_seq}"
+            );
+            assert_eq!(
+                max_boundary_seq, 400,
+                "R29-01 ({slug}): expected clean lock-step progression through 400 then immediate block at 401"
+            );
+            srv.abort();
+            let _ = std::fs::remove_file(&sock);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

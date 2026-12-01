@@ -8,23 +8,7 @@ struct Index {
   private readonly store: OrbitHarmonyStore = orbitRuntime();
 
   onBackPress(): boolean {
-    if (this.store.shellStore.isModalSheetPresented) {
-      this.store.shellStore.closeModal();
-      return true;
-    }
-    if (this.store.showModelPickerSheet) {
-      this.store.showModelPickerSheet = false;
-      return true;
-    }
-    if (this.store.shellStore.breakpoint === 'sm' && this.store.sidePanelStore.isOpen) {
-      this.store.sidePanelStore.dismissPanel();
-      return true;
-    }
-    if (this.store.shellStore.breakpoint === 'sm' && this.store.shellStore.sidebarOpen) {
-      this.store.shellStore.sidebarOpen = false;
-      return true;
-    }
-    return false;
+    return this.store.handlePageBackPress();
   }
 
   build() {

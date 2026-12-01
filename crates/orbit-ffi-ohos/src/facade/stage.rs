@@ -1,4 +1,5 @@
-use super::OhosCoreFacade;
+use super::{OhosCoreFacade, block_on_core_rpc, parse_effort_opt, parse_mode_str};
+use crate::dto::OhosUpdateAgentPayload;
 use orbit_client_core::app_core::TimelineItemView;
 use orbit_client_core::contract::{AgentStageDeltaRequest, ForkAgentRequest, RenderDiagramRequest};
 use orbit_client_core::diagram::{
@@ -271,5 +272,51 @@ impl OhosCoreFacade {
         let r: orbit_client_core::contract::RewindAgentRequest =
             serde_json::from_str(&req_json).map_err(|e| e.to_string())?;
         self.rewind_agent_json(&r.host_id, &r.agent_id, r.to_before_seq, r.restore_files)
+    }
+
+    pub fn compact_agent_context_json(&self, host_id: &str, agent_id: &str) -> Result<(), String> {
+        block_on_core_rpc(self.inner.compact_agent_context(host_id, agent_id))
+    }
+
+    pub fn get_context_occupancy_json(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+    ) -> Result<String, String> {
+        let breakdown =
+            block_on_core_rpc(self.inner.get_context_occupancy_on_host(host_id, agent_id))?;
+        serde_json::to_string(&breakdown).map_err(|e| e.to_string())
+    }
+
+    pub fn preview_rewind_agent_json(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        to_seq: u64,
+    ) -> Result<String, String> {
+        let preview = block_on_core_rpc(
+            self.inner
+                .preview_rewind_agent_on_host(host_id, agent_id, to_seq),
+        )?;
+        serde_json::to_string(&preview).map_err(|e| e.to_string())
+    }
+
+    pub fn update_agent_json(&self, req_json: &str) -> Result<(), String> {
+        let payload: OhosUpdateAgentPayload = serde_json::from_str(req_json)
+            .map_err(|e| format!("invalid update_agent payload: {e}"))?;
+        let effort = parse_effort_opt(payload.effort.as_deref());
+        let mode = payload.mode.as_deref().map(parse_mode_str);
+        self.inner.update_agent_full(
+            &payload.host_id,
+            &payload.agent_id,
+            payload.title,
+            payload.model,
+            effort,
+            payload.fast_mode,
+            mode,
+            payload.labels,
+            payload.handle,
+        );
+        Ok(())
     }
 }

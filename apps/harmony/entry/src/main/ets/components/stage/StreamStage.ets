@@ -1,4 +1,4 @@
-import { SymbolGlyphModifier } from '@kit.ArkUI';
+import { FrameCallback, SymbolGlyphModifier } from '@kit.ArkUI';
 import {
   AgentCardDto,
   HostCardDto,
@@ -52,6 +52,19 @@ interface StageCrewAvatarSeed extends OrbitAvatarSeedKeyed {
   readonly seed: string;
 }
 
+class OlderAnchorFrameCallback extends FrameCallback {
+  private readonly runner: () => void;
+
+  constructor(runner: () => void) {
+    super();
+    this.runner = runner;
+  }
+
+  onFrame(_frameTimeInNano: number): void {
+    this.runner();
+  }
+}
+
 @ComponentV2
 export struct StreamStage {
   @Local firstVisibleIndex: number = 0;
@@ -61,11 +74,17 @@ export struct StreamStage {
   @Local isRefreshing: boolean = false;
 
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
-  @Local private stageStore: OrbitStageStore = OrbitHarmonyStore.getInstance().stageStore;
   @Local private fleetStore: OrbitFleetStore = OrbitHarmonyStore.getInstance().fleetStore;
+  @Local private stageStore: OrbitStageStore = OrbitHarmonyStore.getInstance().stageStore;
   private listScroller: Scroller = new Scroller();
   private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
   private isAutoAnchoringResize: boolean = false;
+  private pendingOlderHostId: string = '';
+  private pendingOlderAgentId: string = '';
+  private pendingOlderAnchorKey: string = '';
+  private pendingOlderPrevFirstKey: string = '';
+  private pendingOlderOffsetY: number = 0;
+  private pendingOlderGen: number = 0;
   private refreshTimerId: number = -1;
   private resizeTimerId: number = -1;
 
@@ -141,17 +160,169 @@ export struct StreamStage {
     );
   }
 
+  @Computed
+  get resolvedActiveTurnKey(): string {
+    return this.stageStore.activeTurnKey;
+  }
+
+  private isApplyingOlderAnchor: boolean = false;
+
+  private clearPendingOlderAnchor(): void {
+    this.pendingOlderGen += 1;
+    this.pendingOlderHostId = '';
+    this.pendingOlderAgentId = '';
+    this.pendingOlderAnchorKey = '';
+    this.pendingOlderPrevFirstKey = '';
+    this.pendingOlderOffsetY = 0;
+  }
+
+  private captureFirstVisibleAnchor(): void {
+    const turns = this.store.stageTurns;
+    if (turns.length === 0) {
+      this.clearPendingOlderAnchor();
+      return;
+    }
+    const headerOffset = this.store.stageHasOlderHistory ? 1 : 0;
+    // Measure the first REAL turn item, never the "Load older" header ListItem at index 0.
+    const targetListIdx = Math.max(headerOffset, this.firstVisibleIndex);
+    const safeTurnIdx = Math.max(0, Math.min(targetListIdx - headerOffset, turns.length - 1));
+    const measuredListIdx = safeTurnIdx + headerOffset;
+    this.pendingOlderGen += 1;
+    this.pendingOlderHostId = this.store.selectedHostId;
+    this.pendingOlderAgentId = this.store.selectedAgentId;
+    this.pendingOlderAnchorKey = turns[safeTurnIdx].turnKey;
+    this.pendingOlderPrevFirstKey = turns[0].turnKey;
+    let offsetY = 0;
+    try {
+      const rect = this.listScroller.getItemRect(measuredListIdx);
+      if (rect !== undefined && Number.isFinite(rect.y)) {
+        offsetY = rect.y;
+      }
+    } catch (_err) {
+      offsetY = 0;
+    }
+    this.pendingOlderOffsetY = offsetY;
+  }
+
+  private restoreCapturedOlderAnchor(forceApply: boolean): boolean {
+    const anchorKey = this.pendingOlderAnchorKey;
+    if (anchorKey.length === 0) {
+      return false;
+    }
+    if (
+      this.pendingOlderHostId !== this.store.selectedHostId ||
+      this.pendingOlderAgentId !== this.store.selectedAgentId
+    ) {
+      this.clearPendingOlderAnchor();
+      return false;
+    }
+    const turns = this.store.stageTurns;
+    if (turns.length === 0) {
+      this.clearPendingOlderAnchor();
+      return false;
+    }
+    const headChanged = turns[0].turnKey !== this.pendingOlderPrevFirstKey;
+    if (!forceApply && !headChanged) {
+      // Unrelated bottom streaming delta while older page is still in flight — keep anchor pending.
+      return false;
+    }
+    let hasAnchor = false;
+    for (let i = 0; i < turns.length; i++) {
+      if (turns[i].turnKey === anchorKey) {
+        hasAnchor = true;
+        break;
+      }
+    }
+    const offsetY = this.pendingOlderOffsetY;
+    const expectedHost = this.pendingOlderHostId;
+    const expectedAgent = this.pendingOlderAgentId;
+    const restoreGen = this.pendingOlderGen + 1;
+    this.pendingOlderGen = restoreGen;
+    this.pendingOlderHostId = '';
+    this.pendingOlderAgentId = '';
+    this.pendingOlderAnchorKey = '';
+    this.pendingOlderPrevFirstKey = '';
+    this.pendingOlderOffsetY = 0;
+    if (!hasAnchor) {
+      return false;
+    }
+    const applyScroll = (): void => {
+      if (
+        this.pendingOlderGen !== restoreGen ||
+        this.store.selectedHostId !== expectedHost ||
+        this.store.selectedAgentId !== expectedAgent
+      ) {
+        return;
+      }
+      // Re-locate `anchorKey` and recompute `headerOffset` INSIDE the frame callback so any
+      // intervening prepends or header-visibility changes between scheduling and frame execution
+      // always land on the exact live index (P1-8).
+      const liveTurns = this.store.stageTurns;
+      let freshTurnIdx = -1;
+      for (let i = 0; i < liveTurns.length; i++) {
+        if (liveTurns[i].turnKey === anchorKey) {
+          freshTurnIdx = i;
+          break;
+        }
+      }
+      if (freshTurnIdx < 0) {
+        return;
+      }
+      const freshHeaderOffset = this.store.stageHasOlderHistory ? 1 : 0;
+      const freshListIdx = freshTurnIdx + freshHeaderOffset;
+      this.isApplyingOlderAnchor = true;
+      try {
+        this.listScroller.scrollToIndex(freshListIdx, false, ScrollAlign.START);
+        if (Math.abs(offsetY) > 0.5) {
+          this.listScroller.scrollBy(0, -offsetY);
+        }
+      } finally {
+        this.isApplyingOlderAnchor = false;
+      }
+    };
+    try {
+      this.getUIContext().postFrameCallback(new OlderAnchorFrameCallback(applyScroll));
+    } catch (_err) {
+      applyScroll();
+    }
+    return true;
+  }
+
+  private triggerLoadOlderPreservingAnchor(): void {
+    if (
+      !this.store.stageHasOlderHistory ||
+      this.store.stageLoadingOlder ||
+      this.store.stageTurns.length === 0
+    ) {
+      return;
+    }
+    this.captureFirstVisibleAnchor();
+    const inserted = this.store.loadOlderHistory();
+    if (inserted > 0) {
+      this.restoreCapturedOlderAnchor(true);
+    } else if (!this.store.stageLoadingOlder) {
+      // Load-older did not start an async fetch and inserted nothing — cancel pending anchor (P1-8).
+      this.clearPendingOlderAnchor();
+    }
+  }
+
   @Monitor('stageStore.activeRevision')
   onStageUpdated(_mon: IMonitor): void {
+    if (this.pendingOlderAnchorKey.length > 0 && !this.store.stageLoadingOlder) {
+      if (this.restoreCapturedOlderAnchor(false)) {
+        return;
+      }
+    }
     const totalItems = this.store.stageTurns.length;
     if (this.atBottomEdge && totalItems > 0) {
-      this.lastVisibleIndex = totalItems - 1;
+      this.lastVisibleIndex = this.lastListItemIndex();
       this.listScroller.scrollEdge(Edge.Bottom);
     }
   }
 
   @Monitor('store.selectedAgentId', 'fleetStore.selectedHostId')
   onSelectedAgentChanged(_mon: IMonitor): void {
+    this.clearPendingOlderAnchor();
     const scope = `${this.fleetStore.selectedHostId}::${this.store.selectedAgentId}`;
     if (this.pullRefreshCtrl.onScopeChanged(scope)) {
       this.isRefreshing = false;
@@ -905,7 +1076,7 @@ export struct StreamStage {
                         .padding({ left: 14, right: 14 })
                         .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
                         .onClick(() => {
-                          this.store.loadOlderHistory();
+                          this.triggerLoadOlderPreservingAnchor();
                         })
                     }
                   }
@@ -922,10 +1093,8 @@ export struct StreamStage {
                       StageTurnView({
                         turn: ri.item,
                         isTurnActive:
-                          (this.store.stageStore.activeTurnKey.length > 0 &&
-                            ri.item.turnKey === this.store.stageStore.activeTurnKey) ||
-                          ri.item.hasActiveItem ||
-                          (this.store.isActiveAgentRunning() && ri.index === this.store.stageTurns.length - 1)
+                          this.resolvedActiveTurnKey.length > 0 &&
+                          ri.item.turnKey === this.resolvedActiveTurnKey
                       })
                         .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
                     }
@@ -936,6 +1105,7 @@ export struct StreamStage {
                 .key((t: OrbitStageTurnModel): string => t.turnKey)
                 .virtualScroll()
             }
+            .cachedCount(3)
             .width('100%')
             .height('100%')
             .padding({
@@ -947,15 +1117,12 @@ export struct StreamStage {
             .scrollBar(BarState.Auto)
             .edgeEffect(EdgeEffect.Spring)
             .onReachStart(() => {
-              if (
-                this.store.stageHasOlderHistory &&
-                !this.store.stageLoadingOlder &&
-                this.store.stageTurns.length > 0
-              ) {
-                this.store.loadOlderHistory();
-              }
+              this.triggerLoadOlderPreservingAnchor();
             })
             .onScrollStart(() => {
+              if (!this.isApplyingOlderAnchor) {
+                this.clearPendingOlderAnchor();
+              }
               if (this.store.keyboardHeightVp > 0) {
                 dismissHarmonyKeyboard(this.getUIContext());
               }
@@ -972,7 +1139,10 @@ export struct StreamStage {
               this.atBottomEdge = true;
               this.lastVisibleIndex = this.lastListItemIndex();
             })
-            .onScrollFrameBegin((offset: number, _state: ScrollState) => {
+            .onScrollFrameBegin((offset: number, state: ScrollState) => {
+              if (!this.isApplyingOlderAnchor && state === ScrollState.Scroll && Math.abs(offset) > 0.5) {
+                this.clearPendingOlderAnchor();
+              }
               if (offset < -2 && this.store.stageTurns.length > 0) {
                 this.atBottomEdge = false;
               }

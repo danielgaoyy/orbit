@@ -10,53 +10,100 @@ import {
   orbitTextMono
 } from '../../theme/OrbitTokens';
 import { OrbitCopyIconButton } from '../common/OrbitCommonControls';
+import { OrbitDiagramSvgCache } from './DiagramSvgCache';
 import { CodeHighlightBox } from './RichMarkdownView';
 
 /**
- * Lightweight native diagram block rendered inside the virtualized conversation list.
+ * Zero-WebView inline diagram renderer.
+ * Fetches pre-rendered SVG from core, writes it to `<cacheDir>/diagrams/<sha1>.svg`
+ * via the 48-entry LRU `OrbitDiagramSvgCache`, and renders with native `Image('file://...')`.
  *
  * Architectural invariant (§8.2 P5 / `apps/harmony/AGENTS.md`):
  * NEVER instantiates ArkWeb (`<Web>`) inside `List` / `Repeat` conversation items.
- * Interactive SVG rendering lives exclusively in the single on-demand full-screen Lightbox
- * (`OrbitDiagramLightboxContent` inside `OrbitModalContentRouter`) with `javaScriptAccess(false)`.
+ * Tapping the diagram opens the globally unique lazy Lightbox host (`OrbitWebviewHost`)
+ * with `javaScriptAccess(false)`.
  */
 @ComponentV2
 export struct DiagramBlockView {
   @Param diagramKind: string = 'mermaid';
   @Param diagramLanguage: string = '';
   @Param diagramSource: string = '';
+  @Param diagramRawCodeLines: string[] = [];
   @Param diagramLines: HighlightedLineDto[] = [];
 
   @Local renderedView: RenderDiagramViewDto | null = null;
+  @Local svgFilePath: string = '';
+  @Local renderFailed: boolean = false;
   @Local isLoading: boolean = true;
   @Local viewMode: string = 'diagram'; // 'diagram' | 'code'
 
   private requestSeq: number = 0;
+  private lastInputSignature: string = '';
 
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
   aboutToAppear(): void {
-    void this.requestRender();
+    void this.requestRender(false);
   }
 
   @Monitor('diagramKind', 'diagramSource', 'store.palette')
-  onDiagramInputsChanged(): void {
-    void this.requestRender();
+  onDiagramInputsChanged(_mon: IMonitor): void {
+    void this.requestRender(false);
   }
 
-  private async requestRender(): Promise<void> {
-    this.requestSeq++;
+  private async requestRender(forceRetry: boolean): Promise<void> {
+    this.requestSeq += 1;
     const curSeq = this.requestSeq;
+    const inputSig = `${this.diagramKind}::${this.diagramSource}`;
+    const sourceChanged = inputSig !== this.lastInputSignature;
+    this.lastInputSignature = inputSig;
     this.isLoading = true;
+    this.renderFailed = false;
+    const isDark = this.store.palette.isDark;
+    const themeKey = isDark ? 'dark' : 'light';
+
+    if (forceRetry && this.renderedView !== null && this.renderedView.svg !== null) {
+      OrbitDiagramSvgCache.getInstance().invalidateEntry(this.renderedView.svg, themeKey);
+    }
+
     const view = await this.store.renderDiagram(
       this.diagramKind,
       this.diagramSource,
-      this.store.palette.isDark
+      isDark
     );
     if (curSeq !== this.requestSeq) {
       return;
     }
     this.renderedView = view;
+    if (
+      view !== null &&
+      view.error === null &&
+      view.svg !== null &&
+      view.svg.trim().length > 0
+    ) {
+      const path = await OrbitDiagramSvgCache.getInstance().getOrWriteSvgFileAsync(
+        view.svg,
+        themeKey
+      );
+      if (curSeq !== this.requestSeq) {
+        return;
+      }
+      if (path !== null && path.length > 0) {
+        this.svgFilePath = path;
+        this.renderFailed = false;
+        if (forceRetry || sourceChanged) {
+          this.viewMode = 'diagram';
+        }
+      } else {
+        this.svgFilePath = '';
+        this.renderFailed = true;
+        this.viewMode = 'code';
+      }
+    } else {
+      this.svgFilePath = '';
+      this.renderFailed = true;
+      this.viewMode = 'code';
+    }
     this.isLoading = false;
   }
 
@@ -81,8 +128,10 @@ export struct DiagramBlockView {
   }
 
   @Computed
-  get hasValidSvg(): boolean {
+  get hasRenderableImage(): boolean {
     return (
+      !this.renderFailed &&
+      this.svgFilePath.length > 0 &&
       this.renderedView !== null &&
       this.renderedView.error === null &&
       this.renderedView.svg !== null &&
@@ -103,13 +152,26 @@ export struct DiagramBlockView {
     return kept.join('\n');
   }
 
+  @Computed
+  get inlineCardHeightVp(): number {
+    if (this.renderedView === null || this.renderedView.height <= 0 || this.renderedView.width <= 0) {
+      return 180;
+    }
+    const ratio = this.renderedView.width / Math.max(1, this.renderedView.height);
+    const est = Math.round(320 / Math.max(0.45, Math.min(2.8, ratio)));
+    return Math.max(130, Math.min(400, est));
+  }
+
   private openLightbox(): void {
-    this.store.triggerHapticPreset('action');
+    const svg = this.renderedView?.svg ?? '';
+    if (svg.length === 0) {
+      return;
+    }
     this.store.openDiagramViewerModal(
       this.diagramKind,
       this.diagramLanguage,
       this.diagramSource,
-      this.renderedView?.svg ?? '',
+      svg,
       this.headerLabel
     );
   }
@@ -128,7 +190,7 @@ export struct DiagramBlockView {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
 
-        if (this.hasValidSvg) {
+        if (this.hasRenderableImage) {
           Row({ space: 2 }) {
             Button($r('app.string.diagram_tab_preview'), { type: ButtonType.Normal, stateEffect: true })
               .constraintSize({ minHeight: 26 })
@@ -186,11 +248,17 @@ export struct DiagramBlockView {
           .onClick(() => {
             this.openLightbox();
           })
-        } else if (this.renderedView !== null && this.renderedView.error !== null) {
-          Text($r('app.string.diagram_code_view'))
-            .attributeModifier(orbitTextMeta(this.store.palette.statusWarning, FontWeight.Medium))
-            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-            .padding({ left: 6, right: 6 })
+        } else if (!this.isLoading) {
+          Button('Render', { type: ButtonType.Capsule, stateEffect: true })
+            .attributeModifier(
+              orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft)
+            )
+            .constraintSize({ minHeight: 26 })
+            .padding({ left: 10, right: 10 })
+            .onClick(() => {
+              void this.requestRender(true);
+              this.store.triggerHapticPreset('selection');
+            })
         }
 
         OrbitCopyIconButton({
@@ -208,59 +276,22 @@ export struct DiagramBlockView {
         color: this.store.palette.hairline
       })
 
-      if (this.viewMode === 'diagram' && this.hasValidSvg && this.renderedView !== null) {
-        Column({ space: OrbitTokens.SPACE_SM }) {
-          Row({ space: OrbitTokens.SPACE_SM }) {
-            SymbolGlyph($r('sys.symbol.picture'))
-              .fontSize(18)
-              .fontColor([this.store.palette.accentPrimary])
-            Text(
-              $r(
-                'app.string.diagram_ready_summary',
-                this.headerLabel,
-                Math.max(0, Math.round(this.renderedView.width)),
-                Math.max(0, Math.round(this.renderedView.height))
-              )
-            )
-              .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .layoutWeight(1)
-              .maxLines(2)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-
-          if (this.previewSnippet.length > 0) {
-            Text(this.previewSnippet)
-              .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .maxLines(4)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .width('100%')
-              .padding(OrbitTokens.SPACE_SM)
-              .backgroundColor(this.store.palette.subtleSurface)
-              .borderRadius(OrbitTokens.RADIUS_SM)
-          }
-
-          Row() {
-            Button($r('app.string.diagram_open_fullscreen'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft)
-              )
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-              .accessibilityText($r('app.string.diagram_expand_a11y'))
-              .onClick(() => {
-                this.openLightbox();
-              })
-          }
-          .width('100%')
-          .justifyContent(FlexAlign.End)
+      if (this.viewMode === 'diagram' && this.hasRenderableImage) {
+        Column({ space: OrbitTokens.SPACE_XS }) {
+          Image(`file://${this.svgFilePath}`)
+            .width('100%')
+            .height(this.inlineCardHeightVp)
+            .objectFit(ImageFit.Contain)
+            .draggable(false)
+            .padding(OrbitTokens.SPACE_SM)
+            .onError(() => {
+              this.renderFailed = true;
+              this.viewMode = 'code';
+            })
         }
         .width('100%')
-        .padding(OrbitTokens.SPACE_MD)
-        .alignItems(HorizontalAlign.Start)
+        .padding(OrbitTokens.SPACE_SM)
+        .alignItems(HorizontalAlign.Center)
         .onClick(() => {
           this.openLightbox();
         })
@@ -278,10 +309,30 @@ export struct DiagramBlockView {
         .constraintSize({ minHeight: 88 })
         .justifyContent(FlexAlign.Center)
       } else {
-        Column() {
+        Column({ space: OrbitTokens.SPACE_XS }) {
+          if (this.renderFailed) {
+            Row({ space: OrbitTokens.SPACE_SM }) {
+              Text($r('app.string.diagram_preview_unavailable'))
+                .attributeModifier(orbitTextMeta(this.store.palette.statusWarning, FontWeight.Medium))
+                .layoutWeight(1)
+              Button('Retry', { type: ButtonType.Capsule, stateEffect: true })
+                .attributeModifier(
+                  orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
+                )
+                .height(26)
+                .padding({ left: 10, right: 10 })
+                .onClick(() => {
+                  void this.requestRender(true);
+                })
+            }
+            .width('100%')
+            .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: OrbitTokens.SPACE_XS })
+            .alignItems(VerticalAlign.Center)
+          }
           CodeHighlightBox({
             language: this.diagramLanguage,
             rawCode: this.diagramSource,
+            rawCodeLines: this.diagramRawCodeLines,
             lines: this.diagramLines
           })
         }

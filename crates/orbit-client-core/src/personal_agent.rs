@@ -1226,6 +1226,7 @@ mod tests {
             read_seq: 0,
             is_unread: false,
             queued_prompts: Vec::new(),
+            rejected_queue_ids: Vec::new(),
             handle: None,
             cluster_suggestion: None,
             worktree_branch: None,

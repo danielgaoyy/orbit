@@ -514,15 +514,29 @@ export class OrbitCoreBridge
     });
   }
 
-  public sendPromptWithMeta(
+  public async sendPromptWithMeta(
     hostId: string,
     agentId: string,
     prompt: string,
     displayPrompt?: string | null,
-    badgesJson?: string | null
-  ): void {
-    this.traceVoidSync('sendPromptWithMeta', prompt.length, (): void => {
-      this.core.sendPromptWithMeta(hostId, agentId, prompt, displayPrompt, badgesJson);
+    badgesJson?: string | null,
+    messageId?: string | null
+  ): Promise<void> {
+    await this.traceVoidAsync('sendPromptWithMeta', async (): Promise<void> => {
+      await this.core.sendPromptWithMeta(
+        hostId,
+        agentId,
+        prompt,
+        displayPrompt,
+        badgesJson,
+        messageId
+      );
+    });
+  }
+
+  public async sendPromptWithBehaviorJson(reqJson: string): Promise<void> {
+    await this.traceVoidAsync('sendPromptWithBehaviorJson', async (): Promise<void> => {
+      await this.core.sendPromptWithBehaviorJson(reqJson);
     });
   }
 
@@ -539,16 +553,18 @@ export class OrbitCoreBridge
     });
   }
 
-  public removeQueuedPrompt(hostId: string, agentId: string, queueId: string): void {
-    this.traceVoidSync('removeQueuedPrompt', 0, (): void => {
-      this.core.removeQueuedPrompt(hostId, agentId, queueId);
+  public async removeQueuedPrompt(hostId: string, agentId: string, queueId: string): Promise<void> {
+    await this.traceVoidAsync('removeQueuedPrompt', async (): Promise<void> => {
+      await this.core.removeQueuedPrompt(hostId, agentId, queueId);
     });
   }
 
-  public flushQueuedPromptNow(hostId: string, agentId: string, queueId: string): void {
-    this.traceVoidSync('flushQueuedPromptNow', 0, (): void => {
-      this.core.flushQueuedPromptNow(hostId, agentId, queueId);
-    });
+  public async flushQueuedPromptNow(hostId: string, agentId: string, queueId: string): Promise<void> {
+    await this.core.flushQueuedPromptNow(hostId, agentId, queueId);
+  }
+
+  public async reorderQueuedPrompts(hostId: string, agentId: string, queueIdsJson: string): Promise<void> {
+    await this.core.reorderQueuedPrompts(hostId, agentId, queueIdsJson);
   }
 
   public interruptAgent(hostId: string, agentId: string): void {
@@ -634,14 +650,14 @@ export class OrbitCoreBridge
     });
   }
 
-  public answerQuestion(
+  public async answerQuestion(
     hostId: string,
     agentId: string,
     questionRequestId: string,
     answersJson: string
-  ): void {
-    this.traceVoidSync('answerQuestion', answersJson.length, (): void => {
-      this.core.answerQuestion(hostId, agentId, questionRequestId, answersJson);
+  ): Promise<void> {
+    await this.traceVoidAsync('answerQuestion', async (): Promise<void> => {
+      await this.core.answerQuestion(hostId, agentId, questionRequestId, answersJson);
     });
   }
 
@@ -664,6 +680,40 @@ export class OrbitCoreBridge
   ): Promise<string> {
     return await this.traceJsonAsync('rewindAgentJson', async (): Promise<string> => {
       return await this.core.rewindAgentJson(hostId, agentId, toBeforeSeq, restoreFiles);
+    });
+  }
+
+  public async previewRewindAgentJson(
+    hostId: string,
+    agentId: string,
+    toSeq: number
+  ): Promise<string> {
+    return await this.traceJsonAsync('previewRewindAgentJson', async (): Promise<string> => {
+      return await this.core.previewRewindAgentJson(hostId, agentId, toSeq);
+    });
+  }
+
+  public async compactAgentContextJson(hostId: string, agentId: string): Promise<void> {
+    await this.traceVoidAsync('compactAgentContextJson', async (): Promise<void> => {
+      await this.core.compactAgentContextJson(hostId, agentId);
+    });
+  }
+
+  public async getContextOccupancyJson(hostId: string, agentId: string): Promise<string> {
+    return await this.traceJsonAsync('getContextOccupancyJson', async (): Promise<string> => {
+      return await this.core.getContextOccupancyJson(hostId, agentId);
+    });
+  }
+
+  public async getControlOperationStatusJson(hostId: string, opId: string): Promise<string> {
+    return await this.traceJsonAsync('getControlOperationStatusJson', async (): Promise<string> => {
+      return await this.core.getControlOperationStatusJson(hostId, opId);
+    });
+  }
+
+  public updateAgentJson(reqJson: string): void {
+    this.traceVoidSync('updateAgentJson', reqJson.length, (): void => {
+      this.core.updateAgentJson(reqJson);
     });
   }
 
@@ -1298,6 +1348,12 @@ export class OrbitCoreBridge
   public async controlGoalRunJson(reqJson: string): Promise<string> {
     return await this.traceJsonAsync('controlGoalRunJson', async (): Promise<string> => {
       return await this.core.controlGoalRunJson(reqJson);
+    });
+  }
+
+  public async updateGoalRunJson(reqJson: string): Promise<string> {
+    return await this.traceJsonAsync('updateGoalRunJson', async (): Promise<string> => {
+      return await this.core.updateGoalRunJson(reqJson);
     });
   }
 

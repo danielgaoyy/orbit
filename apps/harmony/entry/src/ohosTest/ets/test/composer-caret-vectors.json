@@ -1,0 +1,20 @@
+{
+  "vectors": [
+    "/plan",
+    "  /goal",
+    "\n/review",
+    "prefix /plan suffix",
+    "see /src/main.rs then type here",
+    "\\/goal escaped",
+    "如何实现 /goal 命令",
+    "如何实现 \\/goal 命令",
+    "@file",
+    "read @src/main.rs next",
+    "mail@host a@b/c",
+    "/x@y @x/y @a@b //",
+    "x\t/@\n@file  /",
+    "你好　/计划 接续　@文件",
+    "前缀@无效 🪐 /计划",
+    ""
+  ]
+}

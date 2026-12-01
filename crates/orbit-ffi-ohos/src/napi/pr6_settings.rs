@@ -119,4 +119,26 @@ impl OrbitHarmonyCore {
             facade.get_sandbox_config_json(&host_id)
         })
     }
+
+    #[napi]
+    pub fn upsert_custom_acp_agent_json(
+        &self,
+        host_id: String,
+        spec_json: String,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.upsert_custom_acp_agent_json(&host_id, &spec_json)
+        })
+    }
+
+    #[napi]
+    pub fn upsert_permission_rule_json(
+        &self,
+        host_id: String,
+        rule_json: String,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.upsert_permission_rule_json(host_id, rule_json)
+        })
+    }
 }

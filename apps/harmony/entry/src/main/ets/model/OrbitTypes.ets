@@ -68,6 +68,7 @@ export interface HostCardDto {
   agent_count: number;
   pending_approval_count: number;
   supports_server_queue?: boolean;
+  supports_safe_queue_flush?: boolean;
   board_cas_supported?: boolean;
   is_local?: boolean;
   mesh_participate?: boolean;
@@ -99,6 +100,7 @@ export interface QueuedPromptDto {
   display_text: string;
   badges?: PromptBadgeDto[];
   created_at?: string;
+  is_optimistic?: boolean;
 }
 
 export interface AgentCardDto {
@@ -133,6 +135,7 @@ export interface AgentCardDto {
   seen_seq?: number;
   is_unread?: boolean;
   queued_prompts?: QueuedPromptDto[];
+  rejected_queue_ids?: string[];
 }
 
 export interface ThinkingOptionSpecDto {
@@ -324,6 +327,16 @@ export interface ControlGoalRunRequestDto {
   host_id: string;
   goal_id: string;
   action: string; // 'pause' | 'resume' | 'cancel' | 'verify_now'
+}
+
+export interface UpdateGoalRunRequestDto {
+  host_id: string;
+  goal_id: string;
+  objective?: string | null;
+  criteria?: string[] | null;
+  verify_command?: string | null;
+  max_iterations?: number | null;
+  max_duration_secs?: number | null;
 }
 
 export interface MonitorKindDto {
@@ -787,6 +800,9 @@ export interface InlineSpanDto {
   strikethrough: boolean;
   inline_code: boolean;
   link_url: string | null;
+  math_ml?: string | null;
+  math_unicode?: string | null;
+  math_complex?: boolean;
 }
 
 export interface HighlightedTokenDto {
@@ -827,12 +843,17 @@ export interface RichBlockDto {
   language?: string;
   raw_code?: string;
   lines?: HighlightedLineDto[];
+  diagram_kind?: string | null;
   ordered?: boolean;
   index?: number;
   checked?: boolean | null;
+  depth?: number;
   alignments?: string[];
   headers?: (string | TableCellDto)[];
   rows?: (string[] | TableRowDto)[];
+  tex?: string;
+  math_ml?: string;
+  unicode_fallback?: string | null;
 }
 
 export interface DiffLineDto {
@@ -909,11 +930,15 @@ export interface PermissionCheckpointRefDto {
 export interface TimelineItemDto {
   item_type: string;
   seq: number;
+  turn_id?: string | null;
   timestamp_ms?: number | null;
   message_id?: string;
   item_id?: string;
   text?: string;
+  display_text?: string;
+  slash_directive?: string | null;
   badges?: PromptBadgeDto[];
+  inferred_badges?: PromptBadgeDto[];
   streaming?: boolean;
   blocks?: RichBlockDto[];
   call_id?: string;
@@ -938,6 +963,10 @@ export interface TimelineItemDto {
   source_host_id?: string | null;
   source_title?: string | null;
   event?: string | null;
+  display_source_agent_id?: string | null;
+  display_source_host_id?: string | null;
+  display_source_title?: string | null;
+  display_event?: string | null;
   permission_context?: PermissionCheckpointRefDto | null;
   delivery_status?: 'queued' | 'dispatched' | 'settled' | 'dropped' | null;
   delivery_turn_id?: string | null;
@@ -945,6 +974,93 @@ export interface TimelineItemDto {
   queued_at_ms?: number | null;
   dispatched_at_ms?: number | null;
   settled_at_ms?: number | null;
+  visibility?: 'hidden' | 'direct_prompt_bubble' | 'inline_card';
+  clean_text?: string | null;
+}
+
+export interface TurnFoldHintDto {
+  threshold: number;
+  recent_visible: number;
+  hidden_count: number;
+  is_worked_only_foldable: boolean;
+  trailing_failure_start?: number | null;
+}
+
+export interface ContextOccupancySegmentDto {
+  category: string;
+  label: string;
+  tokens: number;
+  percent: number;
+}
+
+export interface ContextOccupancyBreakdownDto {
+  agent_id: string;
+  model: string;
+  context_window_tokens: number;
+  total_used_tokens: number;
+  occupancy_percent: number;
+  segments: ContextOccupancySegmentDto[];
+}
+
+export interface RewindPreviewFileDto {
+  path: string;
+  action: string;
+  additions: number;
+  deletions: number;
+  reverse_unified_diff: string;
+  has_external_conflict: boolean;
+  diff_file?: DiffFileDto | null;
+}
+
+export interface RewindPreviewDto {
+  agent_id: string;
+  to_seq: number;
+  checkpoint_kind: string;
+  files: RewindPreviewFileDto[];
+  external_conflicts: string[];
+}
+
+export interface SendPromptWithBehaviorRequestDto {
+  host_id: string;
+  agent_id: string;
+  prompt: string;
+  display_prompt?: string | null;
+  badges_json?: string | null;
+  behavior: 'steer' | 'queue' | 'interrupt';
+  message_id?: string | null;
+}
+
+export interface UpdateAgentRequestDto {
+  host_id: string;
+  agent_id: string;
+  title?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  fast_mode?: boolean | null;
+  mode?: string | null;
+  labels?: Record<string, string> | null;
+  handle?: string | null;
+}
+
+export interface ControlOperationItemDto {
+  item_index: number;
+  method: string;
+  field: string;
+  target_value: string;
+  rpc_id: string;
+  rpc_id_num: number;
+  status: string;
+  error?: string | null;
+  resolved_at_shim_seq: number;
+}
+
+export interface ControlOperationStatusDto {
+  found: boolean;
+  op_id: string;
+  agent_id?: string | null;
+  aggregate_status: string;
+  error?: string | null;
+  items: ControlOperationItemDto[];
 }
 
 export interface TurnFileDiffSummaryDto {
@@ -986,8 +1102,16 @@ export interface TurnCompactionItemDto {
   label: string;
 }
 
+export type TurnLiveSegmentKind =
+  | 'step_group'
+  | 'assistant_message'
+  | 'agent_message'
+  | 'notice'
+  | 'compaction'
+  | 'wakeup';
+
 export interface TurnLiveSegmentDto {
-  kind: string;
+  kind: TurnLiveSegmentKind | string;
   key: string;
   first_seq?: number;
   items?: TimelineItemDto[];
@@ -998,6 +1122,8 @@ export interface TurnLiveSegmentDto {
   latest_activity_ms?: number | null;
   has_following_content?: boolean;
   has_running_step?: boolean;
+  work_ordinal?: number;
+  fold_hint?: TurnFoldHintDto | null;
   item?: TimelineItemDto;
   label?: string;
 }
@@ -1023,6 +1149,7 @@ export interface StageTurnDto {
   notices: TimelineItemDto[];
   compactions?: TurnCompactionItemDto[];
   live_segments: TurnLiveSegmentDto[];
+  display_segments?: TurnLiveSegmentDto[] | null;
   turn_diffs: TurnFileDiffSummaryDto[];
   has_error: boolean;
   has_unrecovered_error: boolean;
@@ -1031,6 +1158,7 @@ export interface StageTurnDto {
   completed_at_ms: number | null;
   latest_activity_ms?: number | null;
   latest_visible_progress_ms?: number | null;
+  fold_hint?: TurnFoldHintDto | null;
 }
 
 export interface SessionPlanStepDto {
@@ -1684,6 +1812,7 @@ export interface SlashCommandItem {
 
 export interface QueuedPromptItem {
   id: string;
+  messageId?: string;
   hostKey: string;
   rawText: string;
   displayPrompt: string;

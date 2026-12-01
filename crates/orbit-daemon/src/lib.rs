@@ -905,6 +905,7 @@ impl DaemonRuntime {
             available_providers,
             relay_url: persisted_relay.clone(),
             direct_endpoints: advertised_direct_endpoints_for_listen(advertised_listen),
+            supports_safe_queue_flush: true,
             board_cas_supported: true,
         };
 
@@ -6836,6 +6837,7 @@ async fn handle_wire_rpc(
             request_id,
             agent_id,
             queue_id,
+            steer_only_if_no_pending_gates,
         } => {
             subscribed_agents
                 .lock()
@@ -6843,7 +6845,11 @@ async fn handle_wire_rpc(
                 .insert(agent_id.clone());
             match runtime
                 .orchestrator
-                .flush_queued_user_prompt_now(&agent_id, &queue_id)
+                .flush_queued_user_prompt_now_with_policy(
+                    &agent_id,
+                    &queue_id,
+                    steer_only_if_no_pending_gates,
+                )
                 .await
             {
                 Ok(()) => Some(WireMessage::Ack { request_id }),
@@ -11167,6 +11173,33 @@ async fn handle_wire_rpc(
             });
             None
         }
+        WireMessage::GetControlOperationStatus { request_id, op_id } => {
+            let orchestrator = Arc::clone(&runtime.orchestrator);
+            let tx = out_tx.clone();
+            let zstd = *use_zstd;
+            tokio::spawn(async move {
+                let reply = match orchestrator.get_control_operation_status(&op_id).await {
+                    Ok(Some(status)) => WireMessage::ControlOperationStatus {
+                        request_id,
+                        status: status.into_protocol_view(),
+                    },
+                    Ok(None) => WireMessage::ControlOperationStatus {
+                        request_id,
+                        status: orbit_protocol::ControlOperationStatusView {
+                            op_id,
+                            found: false,
+                            agent_id: None,
+                            aggregate_status: "not_found".into(),
+                            error: None,
+                            items: Vec::new(),
+                        },
+                    },
+                    Err(e) => rpc_err(request_id, "control_operation_status_failed", e),
+                };
+                let _ = tx.send(SessionFrame::Wire { msg: reply, zstd }).await;
+            });
+            None
+        }
         WireMessage::ListProviderModels {
             request_id,
             force_refresh,
@@ -14650,6 +14683,354 @@ mod self_upgrade_tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn r38_05_ws_get_control_operation_status_enforces_auth_and_reports_all_aggregate_states()
+    {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{
+            connect_async,
+            tungstenite::{
+                Error as WsError, Message as WsMessage,
+                client::IntoClientRequest,
+                http::{HeaderValue, header::AUTHORIZATION},
+            },
+        };
+
+        let home = std::env::temp_dir().join(format!("orbit_r38_05_ws_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&home).expect("mkdir");
+        let (addr, runtime) = spawn_embedded_daemon(home.clone(), None)
+            .await
+            .expect("spawn daemon");
+        let ws_url = format!("ws://{addr}/ws");
+
+        // Seed workspace + agent + 4 control operations covering applied / partially_applied / write_failed / reserved.
+        let now = chrono::Utc::now();
+        runtime
+            .store
+            .upsert_workspace(&orbit_protocol::WorkspaceSummary {
+                workspace_id: "ws_r38_05".into(),
+                title: "R38-05 WS".into(),
+                cwd: home.to_string_lossy().into_owned(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: orbit_protocol::WorkspaceSetupStatus::default(),
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("upsert ws");
+        let ag = orbit_protocol::AgentSummary {
+            agent_id: "ag_r38_05".into(),
+            workspace_id: "ws_r38_05".into(),
+            cwd: home.to_string_lossy().into_owned(),
+            title: "R38-05".into(),
+            provider: orbit_protocol::ProviderKind::Acp,
+            acp_agent_id: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: orbit_protocol::SessionMode::Default,
+            status: orbit_protocol::AgentStatus::Idle,
+            parent_agent_id: None,
+            parent_host_id: None,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: orbit_protocol::AttentionState::None,
+            last_activity_at: Some(now),
+            last_human_prompt_at: None,
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            queued_prompts: Vec::new(),
+            latest_seq: 0,
+            timeline_epoch: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        runtime.store.upsert_agent(&ag, None).expect("upsert agent");
+
+        // 1. op_applied
+        let a_alloc = runtime
+            .store
+            .reserve_and_persist_control_op_batch_with_payloads(
+                "ag_r38_05",
+                "gen_ws",
+                "inst_ws",
+                10,
+                Some("ctrl_ws_applied"),
+                &[orbit_store::ControlOpBatchItem {
+                    kind: "control",
+                    turn_id: "",
+                    method: "session/set_model",
+                    target_field: "model",
+                    target_value: "m-ws-1",
+                    wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                }],
+            )
+            .expect("reserve applied");
+        runtime
+            .store
+            .mark_shim_control_op_item_dispatched("ctrl_ws_applied", 0)
+            .expect("dispatch applied");
+        runtime
+            .store
+            .settle_shim_control_op_item(
+                "ag_r38_05",
+                "gen_ws",
+                "inst_ws",
+                &a_alloc[0].1,
+                "applied",
+                "",
+                12,
+            )
+            .expect("settle applied");
+
+        // 2. op_partial (step 0 applied, step 1 rejected -> step 2 auto-cancelled!)
+        let p_alloc = runtime
+            .store
+            .reserve_and_persist_control_op_batch_with_payloads(
+                "ag_r38_05",
+                "gen_ws",
+                "inst_ws",
+                20,
+                Some("ctrl_ws_partial"),
+                &[
+                    orbit_store::ControlOpBatchItem {
+                        kind: "control",
+                        turn_id: "",
+                        method: "session/set_mode",
+                        target_field: "mode",
+                        target_value: "\"plan\"",
+                        wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_mode"}"#,
+                    },
+                    orbit_store::ControlOpBatchItem {
+                        kind: "control",
+                        turn_id: "",
+                        method: "session/set_model",
+                        target_field: "model",
+                        target_value: "bad-ws",
+                        wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                    },
+                    orbit_store::ControlOpBatchItem {
+                        kind: "control",
+                        turn_id: "",
+                        method: "session/set_config_option",
+                        target_field: "effort",
+                        target_value: "\"high\"",
+                        wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_config_option"}"#,
+                    },
+                ],
+            )
+            .expect("reserve partial");
+        runtime
+            .store
+            .mark_shim_control_op_item_dispatched("ctrl_ws_partial", 0)
+            .expect("dispatch p0");
+        runtime
+            .store
+            .settle_shim_control_op_item(
+                "ag_r38_05",
+                "gen_ws",
+                "inst_ws",
+                &p_alloc[0].1,
+                "applied",
+                "",
+                21,
+            )
+            .expect("settle p0");
+        runtime
+            .store
+            .mark_shim_control_op_item_dispatched("ctrl_ws_partial", 1)
+            .expect("dispatch p1");
+        runtime
+            .store
+            .settle_shim_control_op_item(
+                "ag_r38_05",
+                "gen_ws",
+                "inst_ws",
+                &p_alloc[1].1,
+                "rejected",
+                "session/set_model rejected (-32602): model unavailable",
+                22,
+            )
+            .expect("settle p1");
+
+        // 3. op_write_failed
+        let wf_alloc = runtime
+            .store
+            .reserve_and_persist_control_op_batch_with_payloads(
+                "ag_r38_05",
+                "gen_ws",
+                "inst_ws",
+                30,
+                Some("ctrl_ws_wf"),
+                &[orbit_store::ControlOpBatchItem {
+                    kind: "control",
+                    turn_id: "",
+                    method: "session/set_model",
+                    target_field: "model",
+                    target_value: "m-wf",
+                    wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                }],
+            )
+            .expect("reserve wf");
+        runtime
+            .store
+            .mark_shim_control_op_item_dispatched("ctrl_ws_wf", 0)
+            .expect("dispatch wf");
+        runtime
+            .store
+            .settle_shim_control_op_item(
+                "ag_r38_05",
+                "gen_ws",
+                "inst_ws",
+                &wf_alloc[0].1,
+                "write_failed",
+                "broken pipe",
+                0,
+            )
+            .expect("settle wf");
+
+        // 4. op_reserved
+        runtime
+            .store
+            .reserve_and_persist_control_op_batch_with_payloads(
+                "ag_r38_05",
+                "gen_ws",
+                "inst_ws",
+                40,
+                Some("ctrl_ws_reserved"),
+                &[orbit_store::ControlOpBatchItem {
+                    kind: "control",
+                    turn_id: "",
+                    method: "session/set_model",
+                    target_field: "model",
+                    target_value: "m-res",
+                    wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                }],
+            )
+            .expect("reserve res");
+
+        // (a) Unauthenticated /ws MUST be rejected with HTTP 401!
+        match connect_async(&ws_url)
+            .await
+            .expect_err("unauth ws must fail")
+        {
+            WsError::Http(resp) => assert_eq!(resp.status().as_u16(), 401),
+            other => panic!("expected HTTP 401 for unauthenticated /ws, got {other:?}"),
+        }
+
+        // (b) Authenticated /ws connects and queries all 5 cases via WireMessage::GetControlOperationStatus!
+        let mut req = ws_url.as_str().into_client_request().expect("ws req");
+        req.headers_mut().insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", runtime.pairing_secret)).expect("hdr"),
+        );
+        let (mut ws, _) = connect_async(req).await.expect("auth ws connect");
+        // Send Hello and consume Welcome
+        let hello = serde_json::to_string(&WireMessage::Hello {
+            protocol_version: orbit_protocol::PROTOCOL_VERSION,
+            client_id: "r38_05_test_client".into(),
+            client_name: "R38-05 Test".into(),
+            supports_zstd: false,
+            mesh_hosts: None,
+            mesh_id: None,
+        })
+        .expect("ser hello");
+        ws.send(WsMessage::Text(hello.into()))
+            .await
+            .expect("send hello");
+
+        async fn query_op(
+            ws: &mut tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+            op_id: &str,
+        ) -> orbit_protocol::ControlOperationStatusView {
+            let rid = Uuid::new_v4();
+            let payload = serde_json::to_string(&WireMessage::GetControlOperationStatus {
+                request_id: rid,
+                op_id: op_id.to_string(),
+            })
+            .expect("ser get");
+            ws.send(WsMessage::Text(payload.into()))
+                .await
+                .expect("send get");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let msg = tokio::time::timeout_at(deadline, ws.next())
+                    .await
+                    .expect("ws recv timeout")
+                    .expect("ws stream open")
+                    .expect("ws frame ok");
+                if let WsMessage::Text(txt) = msg
+                    && let Ok(WireMessage::ControlOperationStatus { request_id, status }) =
+                        serde_json::from_str::<WireMessage>(&txt)
+                    && request_id == rid
+                {
+                    return status;
+                }
+            }
+        }
+
+        let st_applied = query_op(&mut ws, "ctrl_ws_applied").await;
+        assert!(st_applied.found);
+        assert_eq!(st_applied.aggregate_status, "applied");
+        assert_eq!(st_applied.agent_id.as_deref(), Some("ag_r38_05"));
+        assert_eq!(st_applied.items.len(), 1);
+        assert_eq!(st_applied.items[0].status, "applied");
+        assert_eq!(st_applied.items[0].resolved_at_shim_seq, 12);
+
+        let st_partial = query_op(&mut ws, "ctrl_ws_partial").await;
+        assert!(st_partial.found);
+        assert_eq!(st_partial.aggregate_status, "partially_applied");
+        assert_eq!(st_partial.items.len(), 3);
+        assert_eq!(st_partial.items[0].status, "applied");
+        assert_eq!(st_partial.items[1].status, "rejected");
+        assert_eq!(st_partial.items[2].status, "cancelled");
+        assert!(
+            st_partial
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("model unavailable"))
+        );
+
+        let st_wf = query_op(&mut ws, "ctrl_ws_wf").await;
+        assert!(st_wf.found);
+        assert_eq!(st_wf.aggregate_status, "write_failed");
+        assert_eq!(st_wf.items[0].status, "write_failed");
+
+        let st_res = query_op(&mut ws, "ctrl_ws_reserved").await;
+        assert!(st_res.found);
+        assert_eq!(st_res.aggregate_status, "reserved");
+        assert_eq!(st_res.items[0].status, "reserved");
+
+        let st_missing = query_op(&mut ws, "ctrl_unknown_missing_999").await;
+        assert!(!st_missing.found);
+        assert_eq!(st_missing.aggregate_status, "not_found");
+        assert!(st_missing.items.is_empty());
+
+        let _ = ws.close(None).await;
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[tokio::test]

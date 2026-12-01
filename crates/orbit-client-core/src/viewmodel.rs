@@ -134,6 +134,8 @@ pub struct HostCardView {
     #[serde(default)]
     pub supports_server_queue: bool,
     #[serde(default)]
+    pub supports_safe_queue_flush: bool,
+    #[serde(default)]
     pub board_cas_supported: bool,
     #[serde(default)]
     pub is_local: bool,
@@ -168,6 +170,7 @@ impl Default for HostCardView {
             agent_count: 0,
             pending_approval_count: 0,
             supports_server_queue: false,
+            supports_safe_queue_flush: false,
             board_cas_supported: false,
             is_local: false,
             mesh_participate: true,
@@ -183,6 +186,31 @@ pub struct FleetOverviewView {
     pub projects: Vec<ClientProjectView>,
     #[serde(default)]
     pub project_order: Vec<String>,
+}
+
+/// Projected queued prompt row on `AgentCardView`, distinguishing client-local optimistic
+/// projections (`is_optimistic = true`) from daemon-confirmed authoritative rows (`false`) (R5-05).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentQueuedPromptView {
+    pub queue_id: String,
+    pub display_text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub badges: Vec<PromptBadge>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_optimistic: bool,
+}
+
+impl From<QueuedPromptView> for AgentQueuedPromptView {
+    fn from(q: QueuedPromptView) -> Self {
+        Self {
+            queue_id: q.queue_id,
+            display_text: q.display_text,
+            badges: q.badges,
+            created_at: q.created_at,
+            is_optimistic: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,7 +266,9 @@ pub struct AgentCardView {
     #[serde(default)]
     pub is_unread: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub queued_prompts: Vec<QueuedPromptView>,
+    pub queued_prompts: Vec<AgentQueuedPromptView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_queue_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -350,16 +380,26 @@ pub struct HostDetailView {
 pub enum TimelineItemView {
     UserPrompt {
         seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
         message_id: String,
         text: String,
         #[serde(default)]
+        display_text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slash_directive: Option<String>,
+        #[serde(default)]
         badges: Vec<PromptBadge>,
+        #[serde(default)]
+        inferred_badges: Vec<PromptBadge>,
         blocks: Vec<RichBlockView>,
         #[serde(default)]
         timestamp_ms: Option<i64>,
     },
     AssistantThinking {
         seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
         item_id: String,
         text: String,
         #[serde(default)]
@@ -367,6 +407,8 @@ pub enum TimelineItemView {
     },
     AssistantMessage {
         seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
         item_id: String,
         text: String,
         streaming: bool,
@@ -376,6 +418,8 @@ pub enum TimelineItemView {
     },
     ToolCall {
         seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
         call_id: String,
         status: ToolCallStatus,
         summary_title: String,
@@ -390,6 +434,8 @@ pub enum TimelineItemView {
     },
     PermissionRequest {
         seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
         request_id: String,
         title: String,
         detail: ToolCallDetail,
@@ -404,6 +450,8 @@ pub enum TimelineItemView {
     },
     QuestionRequest {
         seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
         request_id: String,
         questions: Vec<QuestionItem>,
         resolved_answers: Option<Vec<Vec<String>>>,
@@ -412,6 +460,8 @@ pub enum TimelineItemView {
     },
     Notice {
         seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
         level: String,
         message: String,
         #[serde(default)]
@@ -419,6 +469,8 @@ pub enum TimelineItemView {
     },
     AgentMessage {
         seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
         message_id: String,
         kind: AgentMessageKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -429,6 +481,14 @@ pub enum TimelineItemView {
         source_title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         event: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_source_agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_source_host_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_source_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_event: Option<String>,
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission_context: Option<PermissionCheckpointRef>,
@@ -444,10 +504,32 @@ pub enum TimelineItemView {
         dispatched_at_ms: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         settled_at_ms: Option<i64>,
+        #[serde(default)]
+        visibility: crate::stage::AgentMessageVisibility,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clean_text: Option<String>,
         blocks: Vec<RichBlockView>,
         #[serde(default)]
         timestamp_ms: Option<i64>,
     },
+}
+
+impl TimelineItemView {
+    /// Returns the authoritative daemon/driver `turn_id` associated with this timeline item,
+    /// if present (R8-02).
+    pub fn turn_id(&self) -> Option<&str> {
+        let tid = match self {
+            Self::UserPrompt { turn_id, .. }
+            | Self::AssistantThinking { turn_id, .. }
+            | Self::AssistantMessage { turn_id, .. }
+            | Self::ToolCall { turn_id, .. }
+            | Self::PermissionRequest { turn_id, .. }
+            | Self::QuestionRequest { turn_id, .. }
+            | Self::Notice { turn_id, .. }
+            | Self::AgentMessage { turn_id, .. } => turn_id.as_deref(),
+        };
+        tid.map(str::trim).filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1064,6 +1146,12 @@ pub(crate) fn render_timeline_event_view(
     streaming_markdown_cache: &mut HashMap<(String, String), (usize, Vec<RichBlockView>)>,
 ) -> Option<TimelineItemView> {
     let ts_ms = Some(ev.timestamp.timestamp_millis());
+    let turn_id = ev
+        .turn_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     match &ev.payload {
         TimelinePayload::UserPrompt {
             message_id,
@@ -1079,6 +1167,8 @@ pub(crate) fn render_timeline_event_view(
             } else {
                 None
             };
+            let (display_text, slash_directive, inferred_badges) =
+                crate::stage::clean_user_prompt_presentation_with_badges(text, badges);
             let parse_src = cleaned_for_blocks.as_deref().unwrap_or(text.as_str());
             let key = (agent_id.to_string(), ev.seq, parse_src.len());
             if markdown_cache.len() > 2048 {
@@ -1092,9 +1182,13 @@ pub(crate) fn render_timeline_event_view(
                 .clone();
             Some(TimelineItemView::UserPrompt {
                 seq: ev.seq,
+                turn_id,
                 message_id: message_id.clone(),
                 text: text.clone(),
+                display_text,
+                slash_directive,
                 badges: badges.clone(),
+                inferred_badges,
                 blocks,
                 timestamp_ms: ts_ms,
             })
@@ -1102,6 +1196,7 @@ pub(crate) fn render_timeline_event_view(
         TimelinePayload::AssistantThinking { item_id, text } => {
             Some(TimelineItemView::AssistantThinking {
                 seq: ev.seq,
+                turn_id,
                 item_id: item_id.clone(),
                 text: text.trim().to_string(),
                 timestamp_ms: ts_ms,
@@ -1115,6 +1210,7 @@ pub(crate) fn render_timeline_event_view(
             if let Some(warning_msg) = extract_legacy_provider_warning_text(text) {
                 Some(TimelineItemView::Notice {
                     seq: ev.seq,
+                    turn_id,
                     level: "warning".into(),
                     message: warning_msg,
                     timestamp_ms: ts_ms,
@@ -1143,6 +1239,7 @@ pub(crate) fn render_timeline_event_view(
                 };
                 Some(TimelineItemView::AssistantMessage {
                     seq: ev.seq,
+                    turn_id,
                     item_id: item_id.clone(),
                     text: text.clone(),
                     streaming: true,
@@ -1163,6 +1260,7 @@ pub(crate) fn render_timeline_event_view(
                     .clone();
                 Some(TimelineItemView::AssistantMessage {
                     seq: ev.seq,
+                    turn_id,
                     item_id: item_id.clone(),
                     text: text.clone(),
                     streaming: false,
@@ -1187,6 +1285,7 @@ pub(crate) fn render_timeline_event_view(
             ));
             Some(TimelineItemView::ToolCall {
                 seq: ev.seq,
+                turn_id,
                 call_id: call_id.clone(),
                 status: *status,
                 summary_title,
@@ -1206,6 +1305,7 @@ pub(crate) fn render_timeline_event_view(
             plan_approval,
         } => Some(TimelineItemView::PermissionRequest {
             seq: ev.seq,
+            turn_id,
             request_id: request_id.clone(),
             title: title.clone(),
             detail: detail.clone(),
@@ -1220,6 +1320,7 @@ pub(crate) fn render_timeline_event_view(
             questions,
         } => Some(TimelineItemView::QuestionRequest {
             seq: ev.seq,
+            turn_id,
             request_id: request_id.clone(),
             questions: questions.clone(),
             resolved_answers: all_resolved_questions.get(request_id).cloned(),
@@ -1227,6 +1328,7 @@ pub(crate) fn render_timeline_event_view(
         }),
         TimelinePayload::Notice { level, message } => Some(TimelineItemView::Notice {
             seq: ev.seq,
+            turn_id,
             level: level.clone(),
             message: message.clone(),
             timestamp_ms: ts_ms,
@@ -1278,14 +1380,38 @@ pub(crate) fn render_timeline_event_view(
                 (None, Some(b)) => Some(b),
                 (None, None) => None,
             };
+            let env_meta = crate::stage::parse_orbit_system_envelope_meta(text);
+            let display_source_agent_id = source_agent_id
+                .clone()
+                .or_else(|| env_meta.as_ref().and_then(|m| m.source_agent_id.clone()));
+            let display_source_host_id = source_host_id
+                .clone()
+                .or_else(|| env_meta.as_ref().and_then(|m| m.source_host_id.clone()));
+            let display_source_title = source_title
+                .clone()
+                .or_else(|| env_meta.as_ref().and_then(|m| m.source_title.clone()));
+            let display_event = event
+                .clone()
+                .or_else(|| env_meta.as_ref().and_then(|m| m.event.clone()));
+            let (visibility, clean_text) = crate::stage::classify_agent_message(
+                *kind,
+                text,
+                display_event.as_deref(),
+                permission_context.is_some(),
+            );
             Some(TimelineItemView::AgentMessage {
                 seq: ev.seq,
+                turn_id,
                 message_id: message_id.clone(),
                 kind: *kind,
                 source_agent_id: source_agent_id.clone(),
                 source_host_id: source_host_id.clone(),
                 source_title: source_title.clone(),
                 event: event.clone(),
+                display_source_agent_id,
+                display_source_host_id,
+                display_source_title,
+                display_event,
                 text: text.clone(),
                 permission_context: permission_context.clone(),
                 delivery_status: resolved_status,
@@ -1304,6 +1430,8 @@ pub(crate) fn render_timeline_event_view(
                     .and_then(|f| f.dispatched_at_ms)
                     .or(*dispatched_at_ms),
                 settled_at_ms: folded.and_then(|f| f.settled_at_ms).or(*settled_at_ms),
+                visibility,
+                clean_text,
                 blocks,
                 timestamp_ms: ts_ms,
             })
@@ -1312,6 +1440,7 @@ pub(crate) fn render_timeline_event_view(
             status: AgentStatus::Error { message, .. },
         } => (!message.trim().is_empty()).then(|| TimelineItemView::Notice {
             seq: ev.seq,
+            turn_id,
             level: "error".into(),
             message: message.clone(),
             timestamp_ms: ts_ms,
@@ -1328,6 +1457,7 @@ pub(crate) fn render_timeline_event_view(
             } else {
                 Some(TimelineItemView::Notice {
                     seq: ev.seq,
+                    turn_id,
                     level: "wakeup".into(),
                     message: format_autonomous_wakeup_notice(source),
                     timestamp_ms: ts_ms,
@@ -1543,7 +1673,13 @@ pub fn project_agent_card(
         seen_seq: effective_seen_seq,
         read_seq: a.read_seq,
         is_unread,
-        queued_prompts: a.queued_prompts.clone(),
+        queued_prompts: a
+            .queued_prompts
+            .iter()
+            .cloned()
+            .map(AgentQueuedPromptView::from)
+            .collect(),
+        rejected_queue_ids: Vec::new(),
         handle: a.handle.clone(),
         cluster_suggestion: a.cluster_suggestion.clone(),
         worktree_branch,

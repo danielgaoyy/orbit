@@ -538,6 +538,11 @@ pub struct HostInfo {
     pub relay_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct_endpoints: Vec<String>,
+    /// Whether this daemon enforces `FlushQueuedPromptNow.steer_only_if_no_pending_gates`
+    /// atomically without cancelling pending human permission or question gates.
+    /// Older v4 daemons omit this field (decoding as `false`).
+    #[serde(default, skip_serializing_if = "wire_is_false")]
+    pub supports_safe_queue_flush: bool,
     /// True when the daemon enforces authoritative server-side CAS (`expected_revision`)
     /// on `WireMessage::UpdateWorkspaceBoard` and returns `WorkspaceBoardSnapshot { conflict, .. }`.
     /// Older daemons omit this field, which deserializes as `false`.
@@ -1639,6 +1644,49 @@ pub struct PrPatrolReport {
     pub duration_ms: u64,
 }
 
+/// Single persisted sub-operation inside a runtime control batch (`R38-03` / `R38-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlOperationItemView {
+    pub item_index: u32,
+    pub method: String,
+    pub field: String,
+    pub target_value: String,
+    pub rpc_id: String,
+    #[serde(default)]
+    pub rpc_id_num: i64,
+    /// `"reserved"` | `"dispatched"` | `"applied"` | `"rejected"` | `"write_failed"` | `"cancelled"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub resolved_at_shim_seq: u64,
+}
+
+/// Aggregated read-only status for a runtime control operation `op_id` (`ctrl_...`), returned
+/// over authenticated client RPC (`WireMessage::ControlOperationStatus`) and HarmonyOS N-API
+/// (`R38-05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlOperationStatusView {
+    pub found: bool,
+    pub op_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// `"reserved"` | `"dispatched"` | `"applied"` | `"partially_applied"` | `"rejected"` |
+    /// `"write_failed"` | `"cancelled"` | `"not_found"`.
+    pub aggregate_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub items: Vec<ControlOperationItemView>,
+}
+
+fn deserialize_uuid_or_null<'de, D>(deserializer: D) -> Result<Uuid, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Uuid>::deserialize(deserializer)?.unwrap_or_else(Uuid::nil))
+}
+
 /// Client-to-Daemon and Daemon-to-Client RPC envelope over WebSocket / E2EE Relay.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -2387,6 +2435,8 @@ pub enum WireMessage {
         request_id: Uuid,
         agent_id: String,
         queue_id: String,
+        #[serde(default, skip_serializing_if = "wire_is_false")]
+        steer_only_if_no_pending_gates: bool,
     },
     ReorderQueuedPrompts {
         request_id: Uuid,
@@ -3888,6 +3938,21 @@ pub enum WireMessage {
     ContextOccupancyResponse {
         request_id: Uuid,
         breakdown: ContextOccupancyBreakdown,
+    },
+    /// Authenticated read-only reconciliation query for a runtime control operation `op_id`
+    /// (`ctrl_...`) returned in control timeout/reconciliation errors (`R38-05`).
+    GetControlOperationStatus {
+        #[serde(default, deserialize_with = "deserialize_uuid_or_null")]
+        request_id: Uuid,
+        op_id: String,
+    },
+    /// Authenticated read-only response carrying the aggregate and per-sub-item state of a
+    /// persisted runtime control operation (`R38-05`).
+    ControlOperationStatus {
+        #[serde(default, deserialize_with = "deserialize_uuid_or_null")]
+        request_id: Uuid,
+        #[serde(flatten)]
+        status: ControlOperationStatusView,
     },
 
     // Deterministic Lifecycle Hooks (`$ORBIT_HOME/hooks.json` & `<cwd>/.orbit/hooks.json`)
@@ -6237,6 +6302,46 @@ mod tests {
             WireMessage::GetContextOccupancy {
                 request_id: req_id,
                 agent_id: "ag_ctx".into(),
+            },
+            WireMessage::GetControlOperationStatus {
+                request_id: req_id,
+                op_id: "ctrl_r38_05".into(),
+            },
+            WireMessage::ControlOperationStatus {
+                request_id: req_id,
+                status: ControlOperationStatusView {
+                    found: true,
+                    op_id: "ctrl_r38_05".into(),
+                    agent_id: Some("ag_ctx".into()),
+                    aggregate_status: "partially_applied".into(),
+                    error: Some("session/set_model rejected (-32602): model unavailable".into()),
+                    items: vec![
+                        ControlOperationItemView {
+                            item_index: 0,
+                            method: "session/set_mode".into(),
+                            field: "mode".into(),
+                            target_value: "\"plan\"".into(),
+                            rpc_id: "n:4".into(),
+                            rpc_id_num: 4,
+                            status: "applied".into(),
+                            error: None,
+                            resolved_at_shim_seq: 5,
+                        },
+                        ControlOperationItemView {
+                            item_index: 1,
+                            method: "session/set_model".into(),
+                            field: "model".into(),
+                            target_value: "bad-model".into(),
+                            rpc_id: "n:5".into(),
+                            rpc_id_num: 5,
+                            status: "rejected".into(),
+                            error: Some(
+                                "session/set_model rejected (-32602): model unavailable".into(),
+                            ),
+                            resolved_at_shim_seq: 6,
+                        },
+                    ],
+                },
             },
             WireMessage::ContextOccupancyResponse {
                 request_id: req_id,

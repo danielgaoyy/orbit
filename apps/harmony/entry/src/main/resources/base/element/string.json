@@ -41,8 +41,20 @@
       "value": "Fast mode on"
     },
     {
+      "name": "a11y_move_queued_prompt_down",
+      "value": "Move queued prompt down"
+    },
+    {
+      "name": "a11y_move_queued_prompt_up",
+      "value": "Move queued prompt up"
+    },
+    {
       "name": "a11y_next_decision",
       "value": "Next pending decision"
+    },
+    {
+      "name": "a11y_open_formula_lightbox",
+      "value": "Open formula in Lightbox"
     },
     {
       "name": "a11y_open_panel_launchpad",
@@ -989,12 +1001,32 @@
       "value": "Start"
     },
     {
+      "name": "composer_attach_camera",
+      "value": "Camera"
+    },
+    {
+      "name": "composer_attach_files",
+      "value": "Files"
+    },
+    {
+      "name": "composer_attach_photos",
+      "value": "Photos"
+    },
+    {
       "name": "composer_placeholder",
       "value": "Ask anything, @ to mention, / for actions"
     },
     {
       "name": "composer_plan_progress",
       "value": "Plan Progress"
+    },
+    {
+      "name": "composer_queue_hint",
+      "value": "Tap to edit · Swipe to remove"
+    },
+    {
+      "name": "composer_queue_waiting",
+      "value": "Waiting"
     },
     {
       "name": "composer_voice_cancel",
@@ -1055,6 +1087,10 @@
     {
       "name": "diagram_open_fullscreen",
       "value": "View Full Diagram"
+    },
+    {
+      "name": "diagram_preview_unavailable",
+      "value": "Code view · diagram preview unavailable"
     },
     {
       "name": "diagram_ready_summary",
@@ -3121,6 +3157,10 @@
       "value": "Needs Attention"
     },
     {
+      "name": "sidebar_needs_attention",
+      "value": "Needs Attention"
+    },
+    {
       "name": "sidebar_newConversation",
       "value": "New Conversation"
     },
@@ -3365,7 +3405,23 @@
       "value": "Reconnecting to host…"
     },
     {
+      "name": "stage_stalled_hint",
+      "value": "No visible progress for over 2 minutes"
+    },
+    {
+      "name": "stage_thinking_active",
+      "value": "Thinking…"
+    },
+    {
+      "name": "stage_thinking_prefix",
+      "value": "Thinking"
+    },
+    {
       "name": "stage_thought_label",
+      "value": "Thought"
+    },
+    {
+      "name": "stage_thought_settled",
       "value": "Thought"
     },
     {

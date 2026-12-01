@@ -1,4 +1,5 @@
 use super::core::OrbitHarmonyCore;
+use super::{MobileRpcTask, run_mobile_job};
 use napi_derive_ohos::napi;
 use napi_ohos::bindgen_prelude::*;
 use napi_ohos::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
@@ -170,6 +171,7 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
+    #[allow(clippy::too_many_arguments)]
     pub fn send_prompt_with_meta(
         &self,
         host_id: String,
@@ -177,16 +179,25 @@ impl OrbitHarmonyCore {
         prompt: String,
         display_prompt: Option<String>,
         badges_json: Option<String>,
-    ) -> Result<()> {
-        self.facade
-            .send_prompt_with_meta(
+        message_id: Option<String>,
+    ) -> AsyncTask<MobileRpcTask<()>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.send_prompt_with_meta(
                 &host_id,
                 &agent_id,
                 &prompt,
                 display_prompt,
                 badges_json.as_deref(),
+                message_id,
             )
-            .map_err(Error::from_reason)
+        })
+    }
+
+    #[napi]
+    pub fn send_prompt_with_behavior_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<()>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.send_prompt_with_behavior_json(&req_json)
+        })
     }
 
     #[napi]
@@ -212,15 +223,27 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
-    pub fn remove_queued_prompt(&self, host_id: String, agent_id: String, queue_id: String) {
-        self.facade
-            .remove_queued_prompt(&host_id, &agent_id, &queue_id);
+    pub fn remove_queued_prompt(
+        &self,
+        host_id: String,
+        agent_id: String,
+        queue_id: String,
+    ) -> AsyncTask<MobileRpcTask<()>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.remove_queued_prompt(&host_id, &agent_id, &queue_id)
+        })
     }
 
     #[napi]
-    pub fn flush_queued_prompt_now(&self, host_id: String, agent_id: String, queue_id: String) {
-        self.facade
-            .flush_queued_prompt_now(&host_id, &agent_id, &queue_id);
+    pub fn flush_queued_prompt_now(
+        &self,
+        host_id: String,
+        agent_id: String,
+        queue_id: String,
+    ) -> AsyncTask<MobileRpcTask<()>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.flush_queued_prompt_now(&host_id, &agent_id, &queue_id)
+        })
     }
 
     #[napi]
@@ -229,10 +252,21 @@ impl OrbitHarmonyCore {
         host_id: String,
         agent_id: String,
         queue_ids_json: String,
-    ) -> Result<()> {
-        self.facade
-            .reorder_queued_prompts(&host_id, &agent_id, &queue_ids_json)
-            .map_err(Error::from_reason)
+    ) -> AsyncTask<MobileRpcTask<()>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.reorder_queued_prompts(&host_id, &agent_id, &queue_ids_json)
+        })
+    }
+
+    #[napi]
+    pub fn get_control_operation_status_json(
+        &self,
+        host_id: String,
+        op_id: String,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.get_control_operation_status_json(&host_id, &op_id)
+        })
     }
 
     #[napi]

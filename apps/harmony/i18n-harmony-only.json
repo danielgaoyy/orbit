@@ -3828,5 +3828,75 @@
     "en": "Aborted rebase",
     "zh-CN": "已中止变基",
     "ja": "リベースを中止しました"
+  },
+  "sidebar_needs_attention": {
+    "en": "Needs Attention",
+    "zh-CN": "待处理",
+    "ja": "要確認"
+  },
+  "stage_stalled_hint": {
+    "en": "No visible progress for over 2 minutes",
+    "zh-CN": "超过 2 分钟无可见进展",
+    "ja": "2分以上進捗がありません"
+  },
+  "stage_thinking_active": {
+    "en": "Thinking…",
+    "zh-CN": "思考中…",
+    "ja": "思考中…"
+  },
+  "stage_thinking_prefix": {
+    "en": "Thinking",
+    "zh-CN": "思考中",
+    "ja": "思考中"
+  },
+  "stage_thought_settled": {
+    "en": "Thought",
+    "zh-CN": "思考",
+    "ja": "思考"
+  },
+  "composer_attach_photos": {
+    "en": "Photos",
+    "zh-CN": "照片",
+    "ja": "写真"
+  },
+  "composer_attach_camera": {
+    "en": "Camera",
+    "zh-CN": "拍照",
+    "ja": "カメラ"
+  },
+  "composer_attach_files": {
+    "en": "Files",
+    "zh-CN": "文件",
+    "ja": "ファイル"
+  },
+  "composer_queue_hint": {
+    "en": "Tap to edit · Swipe to remove",
+    "zh-CN": "点击编辑 · 左滑删除",
+    "ja": "タップして編集 · スワイプして削除"
+  },
+  "composer_queue_waiting": {
+    "en": "Waiting",
+    "zh-CN": "等待中",
+    "ja": "待機中"
+  },
+  "a11y_move_queued_prompt_up": {
+    "en": "Move queued prompt up",
+    "zh-CN": "上移排队提示",
+    "ja": "キューのプロンプトを上に移動"
+  },
+  "a11y_move_queued_prompt_down": {
+    "en": "Move queued prompt down",
+    "zh-CN": "下移排队提示",
+    "ja": "キューのプロンプトを下に移動"
+  },
+  "diagram_preview_unavailable": {
+    "en": "Code view · diagram preview unavailable",
+    "zh-CN": "代码视图 · 图表预览不可用",
+    "ja": "コード表示 · 図のプレビューは利用できません"
+  },
+  "a11y_open_formula_lightbox": {
+    "en": "Open formula in Lightbox",
+    "zh-CN": "在灯箱中打开公式",
+    "ja": "ライトボックスで数式を開く"
   }
 }

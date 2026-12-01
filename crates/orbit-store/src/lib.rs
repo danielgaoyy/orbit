@@ -152,10 +152,584 @@ pub struct RewoundTimeline {
 pub struct StoredQueuedPrompt {
     pub queue_id: String,
     pub agent_id: String,
+    pub sort_order: i64,
     pub wire_prompt: String,
     pub display_prompt: String,
     pub badges: Vec<PromptBadge>,
     pub created_at: DateTime<Utc>,
+}
+
+/// Result of an atomic protective queued-prompt commit (`commit_protective_queued_prompt_atomic`).
+#[derive(Debug, Clone)]
+pub enum ProtectiveQueueCommitOutcome {
+    QueueItemMissing,
+    DuplicatePrompt,
+    Committed(Box<TimelineEvent>),
+}
+
+/// Parameters for `OrbitStore::commit_protective_queued_prompt_atomic`.
+#[derive(Debug, Clone)]
+pub struct ProtectiveQueueCommitRequest<'a> {
+    pub agent_id: &'a str,
+    pub queue_id: &'a str,
+    pub turn_id: &'a str,
+    pub message_id: &'a str,
+    pub visible_text: &'a str,
+    pub badges: Vec<PromptBadge>,
+    pub tree_oid: Option<&'a str>,
+}
+
+/// Snapshot of a confirmed open (`streaming == true`) assistant/thinking segment captured at the
+/// last continuous confirmed shim cursor (`reconcile_after_shim_seq`) BEFORE any unconfirmed
+/// post-gap ring frames mutate the row (`R31-02`). Ensures cross-gap rebuilds of the SAME open
+/// segment preserve its exact original `item_id`, `timeline_seq`, `segment_index`, and confirmed
+/// prefix bytes while replacing only the damaged suffix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmedOpenSegmentSnapshot {
+    pub item_id: String,
+    pub timeline_seq: u64,
+    pub segment_index: u64,
+    pub item_kind: String,
+    pub confirmed_text: String,
+    pub confirmed_shim_seq: u64,
+    pub first_source_shim_seq: u64,
+}
+
+/// Explicit sentinel stored in `unrecovered_turn_frame_gaps.confirmed_open_segment_json` when a
+/// snapshot-aware build confirmed ZERO open assistant segments at `reconcile_after_shim_seq`
+/// (`R32-01`), distinguishing it from `NULL` / `""` rows migrated from pre-R31 schemas.
+pub const GAP_OPEN_SEGMENT_NONE_SENTINEL: &str = "none";
+
+/// Explicit three-state open-segment snapshot persisted on `unrecovered_turn_frame_gaps`
+/// (`R31-02` / `R32-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GapOpenSegmentSnapshotState {
+    /// Confirmed open assistant segment existed at gap detection and its exact pre-gap prefix was
+    /// captured before any degraded post-gap frames mutated the row.
+    Captured(ConfirmedOpenSegmentSnapshot),
+    /// Gap was recorded by a snapshot-aware build and confirmed ZERO open assistant segments at
+    /// `reconcile_after_shim_seq`.
+    ConfirmedNone,
+    /// Gap row predates `confirmed_open_segment_json` (`NULL` / empty after schema upgrade) or has
+    /// an unrecognized payload; rebuild MUST verify/recover any watermark-straddling open row via
+    /// independent frame evidence or fail closed without deleting the existing open row.
+    LegacyMissing,
+}
+
+impl GapOpenSegmentSnapshotState {
+    pub fn from_option(opt: Option<ConfirmedOpenSegmentSnapshot>) -> Self {
+        match opt {
+            Some(snap) => Self::Captured(snap),
+            None => Self::ConfirmedNone,
+        }
+    }
+
+    pub fn captured(&self) -> Option<&ConfirmedOpenSegmentSnapshot> {
+        match self {
+            Self::Captured(snap) => Some(snap),
+            Self::ConfirmedNone | Self::LegacyMissing => None,
+        }
+    }
+
+    pub fn is_legacy_missing(&self) -> bool {
+        matches!(self, Self::LegacyMissing)
+    }
+
+    pub fn to_db_column(&self) -> Option<String> {
+        match self {
+            Self::Captured(snap) => serde_json::to_string(snap).ok(),
+            Self::ConfirmedNone => Some(GAP_OPEN_SEGMENT_NONE_SENTINEL.to_string()),
+            Self::LegacyMissing => None,
+        }
+    }
+
+    pub fn from_db_column(raw: Option<&str>) -> Self {
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::LegacyMissing;
+        };
+        if trimmed == GAP_OPEN_SEGMENT_NONE_SENTINEL || trimmed == "{\"kind\":\"none\"}" {
+            return Self::ConfirmedNone;
+        }
+        match serde_json::from_str::<ConfirmedOpenSegmentSnapshot>(trimmed) {
+            Ok(snap) => Self::Captured(snap),
+            Err(_) => Self::LegacyMissing,
+        }
+    }
+}
+
+/// Persisted unrecovered shim frame gap interval `[gap_start_seq, gap_end_seq]` for a turn
+/// (`R28-02` / `R30-01` / `R30-02` / `R31-01` / `R31-02` / `R31-03` / `R32-01`). Survives
+/// unlimited daemon restarts and subsequent turns, blocking premature `streaming = false`
+/// finalization of the affected turn until valid frames covering the range — and matching any
+/// persisted authoritative conflict digest — are recovered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTurnFrameGap {
+    pub agent_id: String,
+    pub turn_id: String,
+    pub shim_generation_id: String,
+    pub shim_instance_id: String,
+    pub gap_start_seq: u64,
+    pub gap_end_seq: u64,
+    pub reason: String,
+    /// Authoritative live-ring frame SHA-256 captured from the same physical shim instance when
+    /// a journal-vs-ring conflict was detected (`R30-01`). `None` for missing-frame gaps or
+    /// journal-only conflicts.
+    pub expected_frame_sha256: Option<String>,
+    /// Comma-separated rejected/disputed frame SHA-256 digest(s) observed during a frame conflict
+    /// (`R30-01` / `R31-03`), preventing an unmodified or disputed journal from resolving the
+    /// conflict even after the authoritative frame naturally exits the live shim ring.
+    pub rejected_frame_sha256: Option<String>,
+    /// Continuous confirmed shim cursor watermark immediately preceding this gap (`R30-02`),
+    /// bounding rebuild segment recovery and atomic row/FTS replacement strictly to
+    /// `source_shim_seq > reconcile_after_shim_seq`.
+    pub reconcile_after_shim_seq: u64,
+    /// Explicit three-state open-segment snapshot (`Captured` / `ConfirmedNone` / `LegacyMissing`)
+    /// at `reconcile_after_shim_seq` (`R31-02` / `R32-01`).
+    pub confirmed_open_segment: GapOpenSegmentSnapshotState,
+}
+
+impl StoredTurnFrameGap {
+    fn extract_hex64_after(haystack: &str, key: &str) -> Option<String> {
+        let mut rest = haystack;
+        while let Some(pos) = rest.find(key) {
+            let after = &rest[pos + key.len()..];
+            let hex: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_hexdigit())
+                .collect();
+            if hex.len() == 64 {
+                return Some(hex.to_ascii_lowercase());
+            }
+            rest = after;
+        }
+        None
+    }
+
+    /// Parses structured legacy conflict SHA-256 digests (`journal_sha256=...`, `live_sha256=...`)
+    /// from pre-R30 `reason` strings during database migration and read fallback (`R31-01`).
+    /// Returns `(expected_frame_sha256, rejected_frame_sha256)`.
+    pub fn parse_legacy_conflict_digests_from_reason(
+        reason: &str,
+    ) -> (Option<String>, Option<String>) {
+        let j_sha = Self::extract_hex64_after(reason, "journal_sha256=");
+        let l_sha = Self::extract_hex64_after(reason, "live_sha256=");
+        if j_sha.is_none() && l_sha.is_none() {
+            return (None, None);
+        }
+        let lower = reason.to_ascii_lowercase();
+        let live_is_authoritative = l_sha.is_some()
+            && (lower.contains("live shim ring")
+                || lower.contains("authoritative conflict digest")
+                || (!lower.contains("duplicate frame")
+                    && !lower.contains("across attribution journals")
+                    && !lower.contains("in attribution journal")));
+        if live_is_authoritative {
+            let exp = l_sha;
+            let rej = j_sha.filter(|j| exp.as_deref() != Some(j.as_str()));
+            (exp, rej)
+        } else {
+            let mut disputed: Vec<String> = Vec::new();
+            if let Some(j) = j_sha {
+                disputed.push(j);
+            }
+            if let Some(l) = l_sha
+                && !disputed.contains(&l)
+            {
+                disputed.push(l);
+            }
+            (None, (!disputed.is_empty()).then(|| disputed.join(",")))
+        }
+    }
+
+    pub fn rejected_digests(&self) -> Vec<&str> {
+        self.rejected_frame_sha256
+            .as_deref()
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn is_conflict_gap(&self) -> bool {
+        self.expected_frame_sha256
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || !self.rejected_digests().is_empty()
+            || self.reason.to_ascii_lowercase().contains("conflict")
+    }
+
+    /// Returns effective `(expected_frame_sha256, rejected_digests)`, applying legacy `reason`
+    /// fallback (`R31-01`) and filtering out any stale rejected entry equal to the authoritative
+    /// `expected_frame_sha256` (`R31-03`).
+    pub fn effective_conflict_digests(&self) -> (Option<String>, Vec<String>) {
+        let mut exp = self
+            .expected_frame_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let mut rej: Vec<String> = self
+            .rejected_digests()
+            .into_iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        if exp.is_none() && rej.is_empty() && self.is_conflict_gap() {
+            let (parsed_exp, parsed_rej) =
+                Self::parse_legacy_conflict_digests_from_reason(&self.reason);
+            exp = parsed_exp;
+            if let Some(r_csv) = parsed_rej {
+                for part in r_csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let lc = part.to_ascii_lowercase();
+                    if !rej.contains(&lc) {
+                        rej.push(lc);
+                    }
+                }
+            }
+        }
+        if let Some(ref auth) = exp {
+            rej.retain(|r| r != auth);
+        }
+        (exp, rej)
+    }
+
+    /// Evaluates whether a verified candidate frame digest (`candidate_sha256`, optionally confirmed
+    /// directly against the surviving live shim ring of the same physical instance when
+    /// `from_live_ring == true`) legally resolves this gap (`R30-01` / `R31-01` / `R31-03`).
+    pub fn digest_satisfies(&self, candidate_sha256: &str, from_live_ring: bool) -> bool {
+        let cand = candidate_sha256.trim().to_ascii_lowercase();
+        if cand.is_empty() {
+            return false;
+        }
+        let (exp_eff, rej_eff) = self.effective_conflict_digests();
+        if let Some(ref expected) = exp_eff {
+            // R31-03: Authoritative expected digest from the same physical shim instance NEVER
+            // self-locks against a stale same-value entry in the disputed list.
+            return cand == expected.as_str();
+        }
+        if !rej_eff.is_empty() {
+            return from_live_ring || !rej_eff.iter().any(|r| r == &cand);
+        }
+        if self.is_conflict_gap() {
+            // R31-01: Unparseable/anonymous legacy conflict row with ZERO recoverable digests MUST
+            // fail closed for plain journal replays; only authoritative same-instance live-ring
+            // evidence (`from_live_ring == true`) can clear it!
+            return from_live_ring;
+        }
+        true
+    }
+}
+
+/// Verified frame digest supplied to [`OrbitStore::commit_rebuilt_gap_turn_atomic`] so the SQLite
+/// transaction itself re-enforces [`StoredTurnFrameGap::digest_satisfies`] before clearing any
+/// conflict gap row (`R30-01`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedGapDigest {
+    pub seq: u64,
+    pub frame_sha256: String,
+    pub from_live_ring: bool,
+}
+
+/// Persisted two-phase prompt dispatch record in `pending_prompt_dispatches` (R6-01 / R6-02 / R8-01).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPendingPromptDispatch {
+    pub agent_id: String,
+    pub message_id: String,
+    pub queue_id: Option<String>,
+    pub turn_id: String,
+    pub visible_text: String,
+    pub badges: Vec<PromptBadge>,
+    pub tree_oid: Option<String>,
+    pub state: String,
+    /// Surviving shim generation token active when Phase A prepared this intent, so live retry
+    /// reconciliation (`R17-03`) only probes the exact same shim generation.
+    pub shim_generation_id: String,
+    /// Physical `shim_instance_id` of the surviving shim process active when Phase A prepared this
+    /// intent, so a freshly spawned shim process can NEVER use its empty ledger to cancel this row
+    /// (`R27-03`).
+    pub shim_instance_id: String,
+    /// Consumer-confirmed shim cursor sequence at the moment Phase A prepared this intent, used
+    /// with `AttachAck.evicted_through_seq` to distinguish provably unsent vs truncated (R17-02).
+    pub prepared_at_shim_seq: u64,
+    /// `true` when this row already existed prior to the current Phase A claim; `false` when
+    /// freshly inserted by the current call (R7-03 / R8-01).
+    pub already_existed: bool,
+}
+
+impl StoredPendingPromptDispatch {
+    /// Returns true ONLY when durable post-send delivery evidence (`'delivered'` or legacy
+    /// post-send `'sent'`) was persisted after Phase B receiver acknowledgment succeeded. Pre-send
+    /// states (`'prepared'` and legacy dev-build `'pending'` / `'dispatched'`) return `false` so
+    /// recovery NEVER commits a visible `UserPrompt` without delivery proof (R8-01 / N8-01 / R10-01).
+    pub fn is_delivered(&self) -> bool {
+        matches!(self.state.as_str(), "delivered" | "sent")
+    }
+}
+
+pub const REPLAY_CHECKPOINT_STATE_REPLAYING: &str = "replaying";
+pub const REPLAY_CHECKPOINT_STATE_COMPLETED_PENDING_CLEANUP: &str = "completed_pending_cleanup";
+
+/// Persisted outbound JSON-RPC binding scoped strictly to `(agent_id, shim_generation_id,
+/// shim_instance_id, rpc_key)` (`R34-01`). Retained throughout active turn execution and while
+/// any unrecovered frame gap covers the turn/generation, and pruned once `confirmed_shim_cursor`
+/// advances past `resolved_at_shim_seq`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredShimRpcBinding {
+    pub agent_id: String,
+    pub shim_generation_id: String,
+    pub shim_instance_id: String,
+    pub rpc_key: String,
+    pub rpc_id_num: i64,
+    /// `"prompt"` or `"control"`.
+    pub kind: String,
+    pub turn_id: String,
+    pub method: String,
+    pub resolved_at_shim_seq: u64,
+}
+
+/// Persisted durable control-operation sub-item scoped by `(op_id, sub_index)` and bound to a
+/// physical shim RPC (`R37-01` / `R37-02`). Enables caller-independent settlement and cross-restart
+/// reconciliation by `op_id` whenever a control RPC completes (or fails) after caller timeout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredShimControlOperationItem {
+    pub op_id: String,
+    pub sub_index: i64,
+    pub agent_id: String,
+    pub shim_generation_id: String,
+    pub shim_instance_id: String,
+    pub rpc_key: String,
+    pub rpc_id_num: i64,
+    pub method: String,
+    /// `"mode"` | `"model"` | `"effort"` | `"fast_mode"` | `"config_option"`.
+    pub target_field: String,
+    /// Serialized target value (JSON for `mode`/`effort`, raw string for `model`, `"true"`/`"false"` for `fast_mode`).
+    pub target_value: String,
+    /// Complete wire request JSON line stamped with the reserved monotonic request ID so a
+    /// restarted daemon can resume still-`reserved` batch steps deterministically (`R38-03`).
+    #[serde(default)]
+    pub request_payload: String,
+    /// `"reserved"` | `"dispatched"` | `"applied"` | `"rejected"` | `"write_failed"` | `"cancelled"`.
+    pub status: String,
+    pub error_message: String,
+    pub resolved_at_shim_seq: u64,
+}
+
+/// Input specification for one sub-item in an atomic runtime control operation batch (`R38-01`/`R38-03`).
+#[derive(Debug, Clone, Copy)]
+pub struct ControlOpBatchItem<'a> {
+    /// `"prompt"` | `"control"` | `"control_pi"` | `"control_claude"`.
+    pub kind: &'a str,
+    pub turn_id: &'a str,
+    pub method: &'a str,
+    pub target_field: &'a str,
+    pub target_value: &'a str,
+    /// JSON object template without `"id"` / `"request_id"`, stamped atomically with the reserved
+    /// monotonic ID inside the same `IMMEDIATE` transaction.
+    pub wire_template_json: &'a str,
+}
+
+/// Atomic settlement outcome returned by [`OrbitStore::settle_shim_control_op_item`] (`R38-02`/`R38-03`/`R38-04`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlOpSettleOutcome {
+    pub item: StoredShimControlOperationItem,
+    /// `true` iff `status == "applied"` AND this item was NOT superseded by a strictly newer
+    /// applied operation (`rpc_id_num > item.rpc_id_num`) for the same `(agent_id, target_field)`.
+    pub applied_to_agent: bool,
+    /// When `status == "applied"`, the next still-`reserved` sub-item of the same `op_id` ready
+    /// for deduplicated continuation across both online execution and cold reattach (`R38-03`).
+    pub next_reserved_item: Option<StoredShimControlOperationItem>,
+}
+
+/// Canonical error-message prefix applied when a pre-reserved control sub-item is atomically
+/// cancelled before physical dispatch because a strictly newer control operation on the same
+/// `(agent_id, shim_generation_id, shim_instance_id, target_field)` is already `'dispatched'` or
+/// `'applied'` (`R39-01`).
+pub const CONTROL_OP_SUPERSEDED_PREFIX: &str = "superseded by newer control operation ";
+
+/// Atomic pre-dispatch claim result returned by
+/// [`OrbitStore::claim_shim_control_op_item_for_dispatch`] (`R39-01` / `R39-02`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlOpDispatchClaim {
+    /// Atomically claimed for physical dispatch to `shim.stdin`.
+    Claimed,
+    /// Item was not in a claimable state (already settled or already dispatched).
+    NotClaimable,
+    /// Atomically cancelled inside the SAME `IMMEDIATE` transaction because a strictly newer
+    /// operation on the same field already entered physical dispatch or applied (`R39-01`).
+    Superseded {
+        newer_op_id: String,
+        reason: String,
+        next_reserved_item: Option<Box<StoredShimControlOperationItem>>,
+    },
+}
+
+/// Durable `0600` peer-confirmed control settlement handoff record persisted strictly alongside
+/// `<db_path>.control-settlement.jsonl` whenever a real peer control response (`applied` or
+/// `rejected`) fails its SQLite settlement transaction (`R39-04`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableControlSettlementRecord {
+    pub version: u32,
+    pub agent_id: String,
+    pub shim_generation_id: String,
+    pub shim_instance_id: String,
+    pub op_id: String,
+    pub sub_index: i64,
+    pub rpc_key: String,
+    pub frame_seq: u64,
+    pub target_field: String,
+    pub target_value: String,
+    pub status: String,
+    pub error_message: String,
+}
+
+/// Fail-closed inspection result of all `R39-04` / `R40-05` DB-bound control settlement handoff
+/// files (`<db_path>.control-settlement.jsonl` plus any `.spill-*.jsonl` overflow files).
+/// When `had_io_error == true`, callers MUST pause dead-instance `write_failed` cleanup so an
+/// unreadable handoff file can NEVER cause a false terminal failure or overwrite.
+#[derive(Debug, Clone, Default)]
+pub struct ControlHandoffInspection {
+    pub records: Vec<DurableControlSettlementRecord>,
+    pub had_io_error: bool,
+}
+
+/// Replay summary returned by [`OrbitStore::replay_control_settlement_handoff_report`] (`R40-05`).
+#[derive(Debug, Clone, Default)]
+pub struct ControlHandoffReplayReport {
+    pub settled_count: usize,
+    pub updated_agents: Vec<String>,
+    pub had_io_error: bool,
+}
+
+/// Computes the canonical aggregate status across all sub-items of a runtime control operation
+/// (`R38-03` / `R38-05`).
+pub fn compute_control_op_aggregate_status(
+    items: &[StoredShimControlOperationItem],
+) -> &'static str {
+    if items.is_empty() {
+        return "not_found";
+    }
+    if items.iter().any(|i| i.status == "dispatched") {
+        return "dispatched";
+    }
+    if items.iter().any(|i| i.status == "reserved") {
+        return "reserved";
+    }
+    if items.iter().all(|i| i.status == "applied") {
+        return "applied";
+    }
+    if items.iter().any(|i| i.status == "applied") {
+        return "partially_applied";
+    }
+    if items.iter().any(|i| i.status == "rejected") {
+        return "rejected";
+    }
+    if items.iter().any(|i| i.status == "write_failed") {
+        return "write_failed";
+    }
+    "cancelled"
+}
+
+/// Durable per-`(agent_id, message_id)` spill-replay checkpoint persisted atomically inside the
+/// same SQLite transaction as each replayed event, plus the C3a `'completed_pending_cleanup'`
+/// tombstone preventing duplicate replay if the process crashes between C3a commit and C3b disk
+/// file removal (R10-02 / R10-03 / R11-03 / R12-03).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTurnReplayCheckpoint {
+    pub agent_id: String,
+    pub message_id: String,
+    pub turn_id: String,
+    pub committed_spill_count: u64,
+    pub committed_byte_offset: u64,
+    pub required_spill_count: u64,
+    pub state: String,
+}
+
+impl StoredTurnReplayCheckpoint {
+    pub fn is_completed_pending_cleanup(&self) -> bool {
+        self.state == REPLAY_CHECKPOINT_STATE_COMPLETED_PENDING_CLEANUP
+    }
+}
+
+/// Durable provider-deferred prompt persisted in `driver_deferred_prompts` when a driver accepts
+/// a busy `Steer`/`Queue`/`Interrupt` prompt into its internal in-memory queue (`pending_human_steers`,
+/// `pending_prompts`, or `pending_interrupt_replacement`) before the upstream peer has received it.
+/// Cleared strictly when `DriverEvent::TurnActivated` confirms actual peer delivery (R15-01).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredDriverDeferredPrompt {
+    pub agent_id: String,
+    pub message_id: String,
+    pub turn_id: String,
+    /// `"interrupt_replacement"` | `"human_steer"` | `"queue"`
+    pub priority_kind: String,
+    pub prompt_text: String,
+    pub origin_json: String,
+    pub behavior_json: String,
+    pub message_ids: Vec<String>,
+    pub seq_order: i64,
+    pub created_at: String,
+}
+
+/// Durable persisted pending permission gate and provider-side RPC routing metadata surviving
+/// daemon cold restarts & `AliveButBusy` transient outages (R20-03).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredPendingPermissionRequest {
+    pub agent_id: String,
+    pub request_id: String,
+    pub shim_generation_id: String,
+    pub source_shim_seq: u64,
+    pub turn_id: Option<String>,
+    pub provider_rpc_id_json: String,
+    pub provider_routing_json: String,
+    pub summary_json: String,
+    pub created_at: String,
+}
+
+/// Durably persisted terminal identity for a resolved permission request within a live shim
+/// generation so lagged-cursor replays NEVER mint a second UUID or reopen a pending gate (R21-03).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredResolvedPermissionRequest {
+    pub agent_id: String,
+    pub request_id: String,
+    pub shim_generation_id: String,
+    pub source_shim_seq: u64,
+    pub turn_id: Option<String>,
+    pub provider_rpc_id_json: String,
+    pub decision: String,
+    pub resolved_at: String,
+}
+
+/// Open (`streaming == true`) assistant message segment recovered from main `timeline_events`
+/// along with its persisted shim frame provenance `(source_shim_seq, source_shim_gen)` (R18-04).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredOpenStreamingSegment {
+    pub timeline_seq: u64,
+    pub item_id: String,
+    pub text: String,
+    pub source_shim_seq: u64,
+    pub source_shim_gen: String,
+    pub first_source_shim_seq: u64,
+    /// `true` iff SQLite stored an explicit positive `first_source_shim_seq` (as opposed to `NULL`
+    /// or `0` falling back to `source_shim_seq`), needed by `R32-01` to detect unsequenced legacy
+    /// open rows fail-closed.
+    pub has_explicit_first_source_shim_seq: bool,
+}
+
+/// Durable SQLite fallback record for buffered turn events that could not yet be appended to disk
+/// JSONL (e.g. spill file/directory unwritable across first flush and restart) (R12-03 / R17-05).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTurnReplayTailRecord {
+    pub spill_index: u64,
+    pub seq: u64,
+    pub expected_gen: u64,
+    pub payload_json: String,
+    /// Source shim output frame sequence that produced this event (`0` if unknown / non-shim), so
+    /// cold reattach never preloads into provider accumulators frames that the surviving shim will
+    /// replay again (R17-05).
+    pub source_shim_seq: u64,
+    /// Source shim generation token corresponding to `source_shim_seq` (R17-05).
+    pub source_shim_gen: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -332,6 +906,8 @@ pub struct OrbitStore {
     audit_identity: std::sync::OnceLock<(String, ed25519_dalek::SigningKey)>,
     conn: Mutex<Connection>,
     secrets: secrets::SecretEnvelope,
+    db_path: Option<std::path::PathBuf>,
+    control_handoff_io_lock: Mutex<()>,
 }
 
 #[cfg(unix)]
@@ -408,7 +984,7 @@ impl OrbitStore {
         #[cfg(unix)]
         harden_sqlite_parent_and_precreate(path)?;
         let conn = Connection::open(path)?;
-        let store = Self::init_connection(conn, key)?;
+        let store = Self::init_connection(conn, key, Some(path.to_path_buf()))?;
         #[cfg(unix)]
         harden_sqlite_db_and_sidecars(path)?;
         Ok(store)
@@ -416,10 +992,19 @@ impl OrbitStore {
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        Self::init_connection(conn, None)
+        Self::init_connection(conn, None, None)
     }
 
-    fn init_connection(mut conn: Connection, key: Option<[u8; 32]>) -> Result<Self, StoreError> {
+    /// Returns the filesystem path of the backing SQLite database, or `None` for in-memory stores.
+    pub fn db_path(&self) -> Option<&Path> {
+        self.db_path.as_deref()
+    }
+
+    fn init_connection(
+        mut conn: Connection,
+        key: Option<[u8; 32]>,
+        db_path: Option<std::path::PathBuf>,
+    ) -> Result<Self, StoreError> {
         conn.busy_timeout(std::time::Duration::from_millis(4000))?;
         conn.execute_batch(
             "
@@ -469,14 +1054,16 @@ impl OrbitStore {
             );
 
             CREATE TABLE IF NOT EXISTS timeline_events (
-                seq          INTEGER PRIMARY KEY AUTOINCREMENT,
-                epoch        INTEGER NOT NULL,
-                agent_id     TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
-                turn_id      TEXT,
-                timestamp    TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                event_type   TEXT,
-                coalesce_key TEXT
+                seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+                epoch           INTEGER NOT NULL,
+                agent_id        TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
+                turn_id         TEXT,
+                timestamp       TEXT NOT NULL,
+                payload_json    TEXT NOT NULL,
+                event_type      TEXT,
+                coalesce_key    TEXT,
+                source_shim_seq INTEGER NOT NULL DEFAULT 0,
+                source_shim_gen TEXT NOT NULL DEFAULT ''
             );
 
             CREATE INDEX IF NOT EXISTS idx_timeline_agent_seq
@@ -579,9 +1166,463 @@ impl OrbitStore {
                 draft_json    TEXT NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS pending_prompt_dispatches (
+                agent_id             TEXT NOT NULL,
+                message_id           TEXT NOT NULL,
+                queue_id             TEXT,
+                turn_id              TEXT NOT NULL,
+                visible_text         TEXT NOT NULL,
+                badges_json          TEXT NOT NULL DEFAULT '[]',
+                tree_oid             TEXT,
+                state                TEXT NOT NULL DEFAULT 'pending',
+                created_at           TEXT NOT NULL,
+                shim_generation_id   TEXT NOT NULL DEFAULT '',
+                shim_instance_id     TEXT NOT NULL DEFAULT '',
+                prepared_at_shim_seq INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (agent_id, message_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_turn_replay_checkpoints (
+                agent_id              TEXT NOT NULL,
+                message_id            TEXT NOT NULL,
+                turn_id               TEXT NOT NULL,
+                committed_spill_count INTEGER NOT NULL DEFAULT 0,
+                committed_byte_offset INTEGER NOT NULL DEFAULT 0,
+                required_spill_count  INTEGER NOT NULL DEFAULT 0,
+                state                 TEXT NOT NULL DEFAULT 'replaying',
+                PRIMARY KEY (agent_id, message_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_turn_replay_tail (
+                agent_id        TEXT NOT NULL,
+                message_id      TEXT NOT NULL,
+                spill_index     INTEGER NOT NULL,
+                seq             INTEGER NOT NULL,
+                expected_gen    INTEGER NOT NULL,
+                payload_json    TEXT NOT NULL,
+                source_shim_seq INTEGER NOT NULL DEFAULT 0,
+                source_shim_gen TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (agent_id, message_id, spill_index)
+            );
+
+            CREATE TABLE IF NOT EXISTS driver_deferred_prompts (
+                agent_id         TEXT NOT NULL,
+                message_id       TEXT NOT NULL,
+                turn_id          TEXT NOT NULL,
+                priority_kind    TEXT NOT NULL,
+                prompt_text      TEXT NOT NULL,
+                origin_json      TEXT NOT NULL DEFAULT '\"human\"',
+                behavior_json    TEXT NOT NULL DEFAULT '\"steer\"',
+                message_ids_json TEXT NOT NULL DEFAULT '[]',
+                state            TEXT NOT NULL DEFAULT 'queued',
+                seq_order        INTEGER NOT NULL,
+                created_at       TEXT NOT NULL,
+                PRIMARY KEY (agent_id, message_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_driver_deferred_prompts_agent
+                ON driver_deferred_prompts (agent_id, state, seq_order);
+
+            CREATE TABLE IF NOT EXISTS pending_permission_requests (
+                agent_id              TEXT NOT NULL,
+                request_id            TEXT NOT NULL,
+                shim_generation_id    TEXT NOT NULL DEFAULT '',
+                source_shim_seq       INTEGER NOT NULL DEFAULT 0,
+                turn_id               TEXT,
+                provider_rpc_id_json  TEXT NOT NULL DEFAULT 'null',
+                provider_routing_json TEXT NOT NULL DEFAULT '{}',
+                summary_json          TEXT NOT NULL,
+                created_at            TEXT NOT NULL,
+                PRIMARY KEY (agent_id, request_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_pending_permission_requests_agent
+                ON pending_permission_requests (agent_id, created_at);
+
+            CREATE TABLE IF NOT EXISTS unrecovered_turn_frame_gaps (
+                agent_id                    TEXT NOT NULL,
+                turn_id                     TEXT NOT NULL,
+                shim_generation_id          TEXT NOT NULL DEFAULT '',
+                shim_instance_id            TEXT NOT NULL DEFAULT '',
+                gap_start_seq               INTEGER NOT NULL,
+                gap_end_seq                 INTEGER NOT NULL,
+                reason                      TEXT NOT NULL DEFAULT '',
+                expected_frame_sha256       TEXT NOT NULL DEFAULT '',
+                rejected_frame_sha256       TEXT NOT NULL DEFAULT '',
+                reconcile_after_shim_seq    INTEGER NOT NULL DEFAULT 0,
+                confirmed_open_segment_json TEXT,
+                created_at                  TEXT NOT NULL,
+                PRIMARY KEY (agent_id, turn_id, gap_start_seq, gap_end_seq)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_unrecovered_turn_frame_gaps_agent
+                ON unrecovered_turn_frame_gaps (agent_id, turn_id);
+
+            CREATE TABLE IF NOT EXISTS resolved_permission_requests (
+                agent_id              TEXT NOT NULL,
+                request_id            TEXT NOT NULL,
+                shim_generation_id    TEXT NOT NULL DEFAULT '',
+                source_shim_seq       INTEGER NOT NULL DEFAULT 0,
+                turn_id               TEXT,
+                provider_rpc_id_json  TEXT NOT NULL DEFAULT 'null',
+                decision              TEXT NOT NULL DEFAULT '',
+                resolved_at           TEXT NOT NULL,
+                PRIMARY KEY (agent_id, request_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_resolved_permission_requests_agent_gen
+                ON resolved_permission_requests (agent_id, shim_generation_id, source_shim_seq);
+
+            CREATE TABLE IF NOT EXISTS ambiguous_legacy_segments (
+                agent_id              TEXT NOT NULL,
+                item_id               TEXT NOT NULL,
+                turn_id               TEXT,
+                confirmed_cursor      INTEGER NOT NULL DEFAULT 0,
+                earliest_buffered_seq INTEGER NOT NULL DEFAULT 0,
+                created_at            TEXT NOT NULL,
+                PRIMARY KEY (agent_id, item_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS shim_rpc_bindings (
+                agent_id             TEXT NOT NULL,
+                shim_generation_id   TEXT NOT NULL,
+                shim_instance_id     TEXT NOT NULL DEFAULT '',
+                rpc_key              TEXT NOT NULL,
+                rpc_id_num           INTEGER NOT NULL DEFAULT 0,
+                kind                 TEXT NOT NULL,
+                turn_id              TEXT NOT NULL DEFAULT '',
+                method               TEXT NOT NULL DEFAULT '',
+                resolved_at_shim_seq INTEGER NOT NULL DEFAULT 0,
+                created_at           TEXT NOT NULL,
+                PRIMARY KEY (agent_id, shim_generation_id, shim_instance_id, rpc_key)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_shim_rpc_bindings_lookup
+                ON shim_rpc_bindings (agent_id, shim_generation_id, shim_instance_id, kind);
+
+            CREATE TABLE IF NOT EXISTS shim_rpc_id_watermarks (
+                agent_id           TEXT NOT NULL,
+                shim_generation_id TEXT NOT NULL,
+                shim_instance_id   TEXT NOT NULL DEFAULT '',
+                next_rpc_id        INTEGER NOT NULL,
+                updated_at         TEXT NOT NULL,
+                PRIMARY KEY (agent_id, shim_generation_id, shim_instance_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS shim_control_operations (
+                op_id                TEXT NOT NULL,
+                sub_index            INTEGER NOT NULL DEFAULT 0,
+                agent_id             TEXT NOT NULL,
+                shim_generation_id   TEXT NOT NULL,
+                shim_instance_id     TEXT NOT NULL DEFAULT '',
+                rpc_key              TEXT NOT NULL,
+                rpc_id_num           INTEGER NOT NULL DEFAULT 0,
+                op_seq               INTEGER NOT NULL DEFAULT 0,
+                method               TEXT NOT NULL DEFAULT '',
+                target_field         TEXT NOT NULL DEFAULT '',
+                target_value         TEXT NOT NULL DEFAULT '',
+                request_payload      TEXT NOT NULL DEFAULT '',
+                status                  TEXT NOT NULL DEFAULT 'reserved',
+                error_message           TEXT NOT NULL DEFAULT '',
+                resolved_at_shim_seq    INTEGER NOT NULL DEFAULT 0,
+                shim_response_reclaimed INTEGER NOT NULL DEFAULT 0,
+                created_at              TEXT NOT NULL,
+                updated_at              TEXT NOT NULL,
+                PRIMARY KEY (op_id, sub_index)
+            );
+
+            CREATE TABLE IF NOT EXISTS agent_field_versions (
+                agent_id     TEXT NOT NULL,
+                field        TEXT NOT NULL,
+                version      INTEGER NOT NULL DEFAULT 0,
+                updated_at   TEXT NOT NULL,
+                source_op_id TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (agent_id, field)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_shim_control_ops_agent_rpc
+                ON shim_control_operations (agent_id, shim_generation_id, shim_instance_id, rpc_key);
+
+            CREATE INDEX IF NOT EXISTS idx_shim_control_ops_agent_status
+                ON shim_control_operations (agent_id, status);
+
+            CREATE INDEX IF NOT EXISTS idx_timeline_events_unseq_open_assistant
+                ON timeline_events (agent_id, event_type, source_shim_seq, seq)
+                WHERE event_type = 'assistant_message'
+                  AND source_shim_seq = 0
+                  AND json_extract(payload_json, '$.streaming') = 1;
             ",
         )?;
         // Non-destructive forward-compatible column migrations for pre-existing databases
+        let _ = conn.execute(
+            "ALTER TABLE pending_turn_replay_checkpoints ADD COLUMN state TEXT NOT NULL DEFAULT 'replaying'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE pending_turn_replay_checkpoints ADD COLUMN required_spill_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE pending_prompt_dispatches ADD COLUMN shim_generation_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE pending_prompt_dispatches ADD COLUMN shim_instance_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE pending_prompt_dispatches ADD COLUMN prepared_at_shim_seq INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE pending_turn_replay_tail ADD COLUMN source_shim_seq INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE pending_turn_replay_tail ADD COLUMN source_shim_gen TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE shim_control_operations ADD COLUMN op_seq INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE shim_control_operations ADD COLUMN shim_response_reclaimed INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE agent_field_versions ADD COLUMN source_op_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        // R41-03 / R42-02: Deterministic positive monotonic `op_seq` backfill for upgraded pre-R40
+        // databases where legacy rows migrated with `op_seq = 0`. Cross-instance order follows
+        // each physical instance's earliest `MIN(rowid) ASC` (preserving older-instance <
+        // newer-instance guards), while same-instance order follows `rpc_id_num ASC, sub_index
+        // ASC, rowid ASC`. Existing `agent_field_versions` entries are remapped by true provenance
+        // rather than blindly shifted by `+K` so a previously settled legacy op (`op_seq=0,
+        // version=1`) maps to its exact backfilled `op_seq` (allowing subsequent in-flight legacy
+        // RPCs on the same field to settle) while genuinely newer local writes and cross-instance
+        // newer ops remain strictly above all legacy `op_seq` values!
+        let has_legacy_zero_op_seq: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM shim_control_operations WHERE op_seq <= 0)",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            != 0;
+        if has_legacy_zero_op_seq {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let legacy_rows: Vec<(String, i64)> = {
+                let mut stmt = tx.prepare(
+                    "WITH inst_order AS (
+                         SELECT agent_id, shim_generation_id, shim_instance_id,
+                                MIN(rowid) AS first_inst_rowid
+                         FROM shim_control_operations
+                         WHERE op_seq <= 0
+                         GROUP BY agent_id, shim_generation_id, shim_instance_id
+                     )
+                     SELECT o.op_id, o.sub_index
+                     FROM shim_control_operations o
+                     JOIN inst_order io
+                       ON o.agent_id = io.agent_id
+                      AND o.shim_generation_id = io.shim_generation_id
+                      AND o.shim_instance_id = io.shim_instance_id
+                     WHERE o.op_seq <= 0
+                     ORDER BY io.first_inst_rowid ASC,
+                              o.rpc_id_num ASC,
+                              o.sub_index ASC,
+                              o.rowid ASC",
+                )?;
+                let mut out = Vec::new();
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    out.push((row.get::<_, String>(0)?, row.get::<_, i64>(1)?));
+                }
+                out
+            };
+            if !legacy_rows.is_empty() {
+                let shift = legacy_rows.len() as i64;
+                // Snapshot pre-migration `op_seq > 0` applied maxima and existing field versions
+                // BEFORE renumbering so provenance decisions are exact.
+                let mut pre_pos_applied: HashMap<(String, String), i64> = HashMap::new();
+                {
+                    let mut stmt = tx.prepare(
+                        "SELECT agent_id, target_field, MAX(op_seq)
+                         FROM shim_control_operations
+                         WHERE op_seq > 0 AND status = 'applied' AND target_field != ''
+                         GROUP BY agent_id, target_field",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        pre_pos_applied.insert(
+                            (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+                            row.get::<_, i64>(2)?,
+                        );
+                    }
+                }
+                let existing_versions: Vec<(String, String, i64, String, String)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT agent_id, field, version, updated_at, source_op_id
+                         FROM agent_field_versions
+                         WHERE version > 0",
+                    )?;
+                    let mut out = Vec::new();
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        out.push((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                        ));
+                    }
+                    out
+                };
+
+                tx.execute(
+                    "UPDATE shim_control_operations SET op_seq = op_seq + ?1 WHERE op_seq > 0",
+                    params![shift],
+                )?;
+                for (idx, (op_id, sub_index)) in legacy_rows.iter().enumerate() {
+                    let seq = (idx as i64) + 1;
+                    tx.execute(
+                        "UPDATE shim_control_operations
+                         SET op_seq = ?1
+                         WHERE op_id = ?2 AND sub_index = ?3",
+                        params![seq, op_id, sub_index],
+                    )?;
+                }
+
+                struct LegacyAppliedFieldInfo {
+                    max_seq: i64,
+                    op_ids: std::collections::HashSet<String>,
+                    applied_ops: Vec<(String, String, String)>,
+                }
+                let mut legacy_applied: HashMap<(String, String), LegacyAppliedFieldInfo> =
+                    HashMap::new();
+                {
+                    let mut stmt = tx.prepare(
+                        "SELECT agent_id, target_field, op_id, op_seq, target_value, updated_at
+                         FROM shim_control_operations
+                         WHERE op_seq BETWEEN 1 AND ?1
+                           AND status = 'applied'
+                           AND target_field != ''
+                         ORDER BY op_seq ASC",
+                    )?;
+                    let mut rows = stmt.query(params![shift])?;
+                    while let Some(row) = rows.next()? {
+                        let aid: String = row.get(0)?;
+                        let field: String = row.get(1)?;
+                        let op_id: String = row.get(2)?;
+                        let seq: i64 = row.get(3)?;
+                        let val: String = row.get(4)?;
+                        let upd: String = row.get(5)?;
+                        let entry = legacy_applied.entry((aid, field)).or_insert_with(|| {
+                            LegacyAppliedFieldInfo {
+                                max_seq: seq,
+                                op_ids: std::collections::HashSet::new(),
+                                applied_ops: Vec::new(),
+                            }
+                        });
+                        entry.op_ids.insert(op_id.clone());
+                        if seq >= entry.max_seq {
+                            entry.max_seq = seq;
+                        }
+                        entry.applied_ops.push((op_id, val, upd));
+                    }
+                }
+
+                for (aid, field, old_ver, ver_updated_at, source_op_id) in existing_versions {
+                    let key = (aid.clone(), field.clone());
+                    let (new_ver, new_source_op_id) =
+                        if let Some(&old_max_pos) = pre_pos_applied.get(&key) {
+                            // Case A: Pre-migration positive `op_seq` applied rows exist for this
+                            // field; preserve ordering relative to shifted positive ops.
+                            (old_ver.max(old_max_pos) + shift, source_op_id)
+                        } else if let Some(info) = legacy_applied.get(&key) {
+                            // Case B (`R42-02` / `R43-01` / `R44-01`): Legacy applied op(s) exist
+                            // for this field. NEVER compare globally allocated `old_ver` against a
+                            // single field's applied-row count (writes on other fields or agents
+                            // legitimately advance the global sequence). When explicit
+                            // `source_op_id` is absent (pre-R42 schema or local write), ONLY map
+                            // back to `info.max_seq` when ALL field-scoped provenance witnesses
+                            // match simultaneously:
+                            //   1. No pre-existing `op_seq > 0` applied op for `(aid, field)`
+                            //   2. `old_ver > 0` and an applied legacy op for `(aid, field)` has
+                            //      exact RFC3339 timestamp equality `ver_updated_at ==
+                            //      op.updated_at` (same transaction that wrote both rows; strictly
+                            //      monotonic +1ns per-field transaction timestamps guarantee any
+                            //      subsequent local write—including same-value re-selection—or any
+                            //      mismatched replay timestamp fails equality!)
+                            //   3. `agents.<field>` equals that matched op's `target_value`
+                            // Any ambiguity fails safe by preserving `old_ver + shift > shift`.
+                            let matched_legacy_op = if !source_op_id.is_empty() {
+                                info.op_ids
+                                    .contains(&source_op_id)
+                                    .then(|| source_op_id.clone())
+                            } else if old_ver > 0 && !ver_updated_at.trim().is_empty() {
+                                let mut found: Option<String> = None;
+                                for (op_id, target_val, op_upd) in info.applied_ops.iter().rev() {
+                                    if Self::rfc3339_exact_eq(&ver_updated_at, op_upd)
+                                        && Self::agent_current_field_matches_target_tx(
+                                            &tx, &aid, &field, target_val,
+                                        )?
+                                    {
+                                        found = Some(op_id.clone());
+                                        break;
+                                    }
+                                }
+                                found
+                            } else {
+                                None
+                            };
+                            if let Some(matched_op_id) = matched_legacy_op {
+                                (info.max_seq, matched_op_id)
+                            } else {
+                                (old_ver + shift, source_op_id)
+                            }
+                        } else {
+                            // Case C: Pure local write with no applied control ops; shift above
+                            // all backfilled legacy rows so older pending ops never regress it.
+                            (old_ver + shift, source_op_id)
+                        };
+                    tx.execute(
+                        "UPDATE agent_field_versions
+                         SET version = ?1, source_op_id = ?2
+                         WHERE agent_id = ?3 AND field = ?4",
+                        params![new_ver, new_source_op_id, aid, field],
+                    )?;
+                }
+
+                let now_str = Utc::now().to_rfc3339();
+                let mut applied_maxes: HashMap<(String, String), (i64, String)> = HashMap::new();
+                {
+                    let mut stmt = tx.prepare(
+                        "SELECT agent_id, target_field, op_id, op_seq
+                         FROM shim_control_operations
+                         WHERE status = 'applied' AND target_field != ''
+                         ORDER BY op_seq ASC",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let aid: String = row.get(0)?;
+                        let field: String = row.get(1)?;
+                        let op_id: String = row.get(2)?;
+                        let seq: i64 = row.get(3)?;
+                        applied_maxes.insert((aid, field), (seq, op_id));
+                    }
+                }
+                for ((aid, field), (max_seq, op_id)) in applied_maxes {
+                    Self::advance_agent_field_version_tx(
+                        &tx, &aid, &field, max_seq, &now_str, &op_id,
+                    )?;
+                }
+            }
+            tx.commit()?;
+        }
         let _ = conn.execute("ALTER TABLE agents ADD COLUMN effort_json TEXT", []);
         let _ = conn.execute(
             "ALTER TABLE agents ADD COLUMN timeline_epoch INTEGER NOT NULL DEFAULT 0",
@@ -591,6 +1632,10 @@ impl OrbitStore {
         let _ = conn.execute("ALTER TABLE timeline_events ADD COLUMN event_type TEXT", []);
         let _ = conn.execute(
             "ALTER TABLE timeline_events ADD COLUMN coalesce_key TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE timeline_events ADD COLUMN first_source_shim_seq INTEGER NOT NULL DEFAULT 0",
             [],
         );
         let _ = conn.execute(
@@ -605,6 +1650,69 @@ impl OrbitStore {
             "ALTER TABLE client_replica_cursors ADD COLUMN has_older INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE unrecovered_turn_frame_gaps ADD COLUMN expected_frame_sha256 TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE unrecovered_turn_frame_gaps ADD COLUMN rejected_frame_sha256 TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE unrecovered_turn_frame_gaps ADD COLUMN reconcile_after_shim_seq INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE unrecovered_turn_frame_gaps ADD COLUMN confirmed_open_segment_json TEXT",
+            [],
+        );
+        // R31-01 / R31-03: Backfill legacy pre-R30 conflict gap rows whose `reason` already
+        // encodes `journal_sha256=` / `live_sha256=` into structured columns, and strip any stale
+        // authoritative digest accidentally left inside `rejected_frame_sha256`.
+        let legacy_gap_rows: Vec<(String, String, i64, i64, String, String, String)> = conn
+            .prepare(
+                "SELECT agent_id, turn_id, gap_start_seq, gap_end_seq, reason,
+                        COALESCE(expected_frame_sha256, ''),
+                        COALESCE(rejected_frame_sha256, '')
+                 FROM unrecovered_turn_frame_gaps
+                 WHERE (COALESCE(expected_frame_sha256, '') = '' AND COALESCE(rejected_frame_sha256, '') = '' AND LOWER(reason) LIKE '%conflict%')
+                    OR (COALESCE(expected_frame_sha256, '') != '' AND COALESCE(rejected_frame_sha256, '') != '')",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })
+                .ok()
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        for (ag_id, t_id, gs, ge, reason, cur_exp, cur_rej) in legacy_gap_rows {
+            let (new_exp, new_rej) = if cur_exp.trim().is_empty() && cur_rej.trim().is_empty() {
+                let (p_exp, p_rej) =
+                    StoredTurnFrameGap::parse_legacy_conflict_digests_from_reason(&reason);
+                (p_exp.unwrap_or_default(), p_rej.unwrap_or_default())
+            } else {
+                let cleaned = Self::filter_out_authoritative_digest(&cur_rej, cur_exp.trim());
+                (cur_exp.clone(), cleaned)
+            };
+            if new_exp != cur_exp || new_rej != cur_rej {
+                let _ = conn.execute(
+                    "UPDATE unrecovered_turn_frame_gaps
+                     SET expected_frame_sha256 = ?1, rejected_frame_sha256 = ?2
+                     WHERE agent_id = ?3 AND turn_id = ?4 AND gap_start_seq = ?5 AND gap_end_seq = ?6",
+                    params![new_exp, new_rej, ag_id, t_id, gs, ge],
+                );
+            }
+        }
         // One-time schema v2 migration: self-heal legacy pre-v0.2.4 client replica caches once
         let user_ver: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -707,6 +1815,12 @@ impl OrbitStore {
             ("agents", "forked_at_seq", "INTEGER"),
             ("agents", "fast_mode", "INTEGER NOT NULL DEFAULT 0"),
             ("agents", "acp_agent_id", "TEXT"),
+            (
+                "agents",
+                "shim_cursor_generation",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            ("agents", "shim_instance_id", "TEXT NOT NULL DEFAULT ''"),
             ("agents", "last_human_prompt_at", "TEXT"),
             ("client_replica_agents", "forked_from_agent_id", "TEXT"),
             ("client_replica_agents", "forked_at_seq", "INTEGER"),
@@ -720,6 +1834,21 @@ impl OrbitStore {
             ("agent_profiles", "fast_mode", "INTEGER NOT NULL DEFAULT 0"),
             ("agent_profiles", "acp_agent_id", "TEXT"),
             ("client_hosts", "pairing_secret", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "timeline_events",
+                "source_shim_seq",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "timeline_events",
+                "source_shim_gen",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "shim_control_operations",
+                "request_payload",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
             (
                 "client_hosts",
                 "mesh_participate",
@@ -750,6 +1879,8 @@ impl OrbitStore {
             audit_identity: Default::default(),
             secrets,
             conn: Mutex::new(conn),
+            db_path,
+            control_handoff_io_lock: Mutex::new(()),
         })
     }
 
@@ -1032,11 +2163,18 @@ impl OrbitStore {
             });
         }
         // If this `queue_id` was already drained/dispatched and persisted as a `UserPrompt`
-        // (with `message_id == queue_id`), treat late client retries as an idempotent no-op
-        // so we neither re-enqueue a duplicate turn nor re-advance `last_human_prompt_at`.
-        if let Some((_turn_id, existing_text, existing_badges, existing_ts)) =
-            find_user_prompt_by_message_id_conn(&tx, agent_id, queue_id)?
-        {
+        // (with `message_id == queue_id` or PR-3's `u_q_<queue_id>`), treat late client retries
+        // as an idempotent no-op so we neither re-enqueue a duplicate turn nor re-advance
+        // `last_human_prompt_at`.
+        let existing_dispatched =
+            match find_user_prompt_by_message_id_conn(&tx, agent_id, queue_id)? {
+                Some(found) => Some(found),
+                None if !queue_id.starts_with("u_q_") => {
+                    find_user_prompt_by_message_id_conn(&tx, agent_id, &format!("u_q_{queue_id}"))?
+                }
+                None => None,
+            };
+        if let Some((_turn_id, existing_text, existing_badges, existing_ts)) = existing_dispatched {
             tx.commit()?;
             return Ok(QueuedPromptView {
                 queue_id: queue_id.to_string(),
@@ -1126,6 +2264,74 @@ impl OrbitStore {
         })
     }
 
+    /// Restore a previously taken queued prompt at its exact original `sort_order` and
+    /// `created_at`, preserving both FIFO position and idempotent `queue_id`.
+    pub fn restore_queued_prompt(
+        &self,
+        agent_id: &str,
+        item: &StoredQueuedPrompt,
+    ) -> Result<QueuedPromptView, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let existing_owner: Option<String> = tx
+            .query_row(
+                "SELECT agent_id FROM agent_queued_prompts WHERE queue_id = ?1",
+                params![item.queue_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(owner) = existing_owner
+            && owner != agent_id
+        {
+            return Err(StoreError::InvalidArgument(format!(
+                "queue_id `{}` belongs to another agent",
+                item.queue_id
+            )));
+        }
+        // If a concurrent reorder already reassigned another item onto `item.sort_order`,
+        // shift existing items at or after `item.sort_order` up by 1 so `sort_order` values
+        // remain strictly unique and `item` restores cleanly at its original slot without
+        // colliding or drifting to the tail (R3-04).
+        let collision: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM agent_queued_prompts
+                WHERE agent_id = ?1 AND sort_order = ?2 AND queue_id != ?3
+            )",
+            params![agent_id, item.sort_order, item.queue_id],
+            |r| r.get::<_, i64>(0),
+        )? != 0;
+        if collision {
+            tx.execute(
+                "UPDATE agent_queued_prompts
+                 SET sort_order = sort_order + 1
+                 WHERE agent_id = ?1 AND sort_order >= ?2 AND queue_id != ?3",
+                params![agent_id, item.sort_order, item.queue_id],
+            )?;
+        }
+        let badges_json = serde_json::to_string(&item.badges)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO agent_queued_prompts
+             (queue_id, agent_id, sort_order, wire_prompt, display_prompt, badges_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                item.queue_id,
+                agent_id,
+                item.sort_order,
+                item.wire_prompt,
+                item.display_prompt,
+                badges_json,
+                item.created_at.to_rfc3339(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(QueuedPromptView {
+            queue_id: item.queue_id.clone(),
+            display_text: item.display_prompt.clone(),
+            badges: item.badges.clone(),
+            created_at: item.created_at,
+        })
+    }
+
     pub fn remove_queued_prompt(&self, agent_id: &str, queue_id: &str) -> Result<bool, StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let affected = conn.execute(
@@ -1143,7 +2349,7 @@ impl OrbitStore {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let item = conn
             .query_row(
-                "SELECT queue_id, agent_id, wire_prompt, display_prompt, badges_json, created_at
+                "SELECT queue_id, agent_id, sort_order, wire_prompt, display_prompt, badges_json, created_at
                  FROM agent_queued_prompts
                  WHERE agent_id = ?1 AND queue_id = ?2",
                 params![agent_id, queue_id],
@@ -1162,7 +2368,7 @@ impl OrbitStore {
         let tx = conn.transaction()?;
         let item = tx
             .query_row(
-                "SELECT queue_id, agent_id, wire_prompt, display_prompt, badges_json, created_at
+                "SELECT queue_id, agent_id, sort_order, wire_prompt, display_prompt, badges_json, created_at
                  FROM agent_queued_prompts
                  WHERE agent_id = ?1 AND queue_id = ?2",
                 params![agent_id, queue_id],
@@ -1187,7 +2393,7 @@ impl OrbitStore {
     ) -> Result<Option<StoredQueuedPrompt>, StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         conn.query_row(
-            "SELECT queue_id, agent_id, wire_prompt, display_prompt, badges_json, created_at
+            "SELECT queue_id, agent_id, sort_order, wire_prompt, display_prompt, badges_json, created_at
              FROM agent_queued_prompts
              WHERE agent_id = ?1
              ORDER BY sort_order ASC, rowid ASC
@@ -1207,7 +2413,7 @@ impl OrbitStore {
         let tx = conn.transaction()?;
         let item = tx
             .query_row(
-                "SELECT queue_id, agent_id, wire_prompt, display_prompt, badges_json, created_at
+                "SELECT queue_id, agent_id, sort_order, wire_prompt, display_prompt, badges_json, created_at
                  FROM agent_queued_prompts
                  WHERE agent_id = ?1
                  ORDER BY sort_order ASC, rowid ASC
@@ -1286,13 +2492,192 @@ impl OrbitStore {
         Ok(true)
     }
 
-    pub fn update_agent_mode(&self, agent_id: &str, mode: &SessionMode) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let mode_json = serde_json::to_string(mode)?;
-        conn.execute(
-            "UPDATE agents SET mode_json = ?1, updated_at = ?2 WHERE agent_id = ?3",
-            params![mode_json, Utc::now().to_rfc3339(), agent_id],
+    /// Allocates a strictly globally monotonic cross-instance field write version inside an active
+    /// SQLite transaction without changing `PRAGMA user_version` (`R40-04`).
+    pub(crate) fn allocate_next_field_version_tx(
+        tx: &rusqlite::Transaction<'_>,
+    ) -> Result<i64, StoreError> {
+        let cur: i64 = tx
+            .query_row(
+                "SELECT COALESCE(CAST(value_json AS INTEGER), 0)
+                 FROM host_kv
+                 WHERE key = 'agent_field_version_seq'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let max_ops: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(op_seq), 0) FROM shim_control_operations",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let max_vers: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(version), 0) FROM agent_field_versions",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let next = cur.max(max_ops).max(max_vers).saturating_add(1);
+        let now_ms = Utc::now().timestamp_millis();
+        tx.execute(
+            "INSERT INTO host_kv (key, value_json, updated_at_ms)
+             VALUES ('agent_field_version_seq', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at_ms = excluded.updated_at_ms",
+            params![next.to_string(), now_ms],
         )?;
+        Ok(next)
+    }
+
+    fn rfc3339_exact_eq(candidate: &str, baseline: &str) -> bool {
+        let c = candidate.trim();
+        let b = baseline.trim();
+        if c.is_empty() || b.is_empty() {
+            return false;
+        }
+        if c == b {
+            return true;
+        }
+        match (
+            chrono::DateTime::parse_from_rfc3339(c),
+            chrono::DateTime::parse_from_rfc3339(b),
+        ) {
+            (Ok(ct), Ok(bt)) => ct == bt,
+            _ => false,
+        }
+    }
+
+    /// Allocates a strictly monotonic RFC3339 transaction timestamp for `(agent_id, fields)`
+    /// (`R44-01`): guarantees every distinct SQLite write transaction touching any field in
+    /// `fields` receives a timestamp strictly greater (`>= +1ns`) than any prior
+    /// `agent_field_versions.updated_at` or applied `shim_control_operations.updated_at` for those
+    /// fields, while a single control settlement transaction writes the exact same timestamp into
+    /// both `shim_control_operations.updated_at` and `agent_field_versions.updated_at`.
+    pub(crate) fn next_monotonic_field_timestamp_tx(
+        tx: &rusqlite::Transaction<'_>,
+        agent_id: &str,
+        fields: &[&str],
+    ) -> Result<String, StoreError> {
+        let mut candidate = Utc::now();
+        for &field in fields {
+            if field.is_empty() {
+                continue;
+            }
+            let prev_ver_ts: Option<String> = tx
+                .query_row(
+                    "SELECT updated_at FROM agent_field_versions
+                     WHERE agent_id = ?1 AND field = ?2",
+                    params![agent_id, field],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(ref ts) = prev_ver_ts
+                && let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(ts.trim())
+            {
+                let prev_utc = parsed.with_timezone(&Utc);
+                if candidate <= prev_utc {
+                    candidate = prev_utc + chrono::Duration::nanoseconds(1);
+                }
+            }
+            let mut stmt = tx.prepare(
+                "SELECT updated_at FROM shim_control_operations
+                 WHERE agent_id = ?1 AND target_field = ?2 AND status = 'applied'",
+            )?;
+            let mut rows = stmt.query(params![agent_id, field])?;
+            while let Some(row) = rows.next()? {
+                let ts: String = row.get(0)?;
+                if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(ts.trim()) {
+                    let prev_utc = parsed.with_timezone(&Utc);
+                    if candidate <= prev_utc {
+                        candidate = prev_utc + chrono::Duration::nanoseconds(1);
+                    }
+                }
+            }
+        }
+        Ok(candidate.to_rfc3339())
+    }
+
+    fn agent_current_field_matches_target_tx(
+        tx: &rusqlite::Transaction<'_>,
+        agent_id: &str,
+        field: &str,
+        target_value: &str,
+    ) -> Result<bool, StoreError> {
+        let row: Option<(String, Option<String>, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT mode_json, model, effort_json, fast_mode FROM agents WHERE agent_id = ?1",
+                params![agent_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((mode_json, model, effort_json, fast_mode)) = row else {
+            return Ok(false);
+        };
+        let matches = match field {
+            "mode" => mode_json == target_value,
+            "model" => model.as_deref().unwrap_or("") == target_value,
+            "effort" => effort_json.as_deref().unwrap_or("") == target_value,
+            "fast_mode" => {
+                let expected = target_value == "true" || target_value == "1";
+                (fast_mode != 0) == expected
+            }
+            _ => false,
+        };
+        Ok(matches)
+    }
+
+    /// Monotonically advances the current projected write version for `(agent_id, field)` so an
+    /// older physical shim instance's delayed confirmation can NEVER regress a newer instance's
+    /// adopted setting (`R40-04` / `R42-02`). Records `source_op_id` (`""` for local writes).
+    pub(crate) fn advance_agent_field_version_tx(
+        tx: &rusqlite::Transaction<'_>,
+        agent_id: &str,
+        field: &str,
+        version: i64,
+        now_str: &str,
+        source_op_id: &str,
+    ) -> Result<(), StoreError> {
+        if field.is_empty() || version <= 0 {
+            return Ok(());
+        }
+        tx.execute(
+            "INSERT INTO agent_field_versions (agent_id, field, version, updated_at, source_op_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(agent_id, field) DO UPDATE SET
+                version = CASE
+                    WHEN excluded.version > agent_field_versions.version THEN excluded.version
+                    ELSE agent_field_versions.version
+                END,
+                updated_at = CASE
+                    WHEN excluded.version > agent_field_versions.version THEN excluded.updated_at
+                    ELSE agent_field_versions.updated_at
+                END,
+                source_op_id = CASE
+                    WHEN excluded.version > agent_field_versions.version THEN excluded.source_op_id
+                    ELSE agent_field_versions.source_op_id
+                END",
+            params![agent_id, field, version, now_str, source_op_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_agent_mode(&self, agent_id: &str, mode: &SessionMode) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mode_json = serde_json::to_string(mode)?;
+        let now = Self::next_monotonic_field_timestamp_tx(&tx, agent_id, &["mode"])?;
+        tx.execute(
+            "UPDATE agents SET mode_json = ?1, updated_at = ?2 WHERE agent_id = ?3",
+            params![mode_json, now, agent_id],
+        )?;
+        let ver = Self::allocate_next_field_version_tx(&tx)?;
+        Self::advance_agent_field_version_tx(&tx, agent_id, "mode", ver, &now, "")?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1303,20 +2688,33 @@ impl OrbitStore {
         effort: Option<ReasoningEffort>,
         fast_mode: Option<bool>,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let effort_json = effort.as_ref().map(serde_json::to_string).transpose()?;
-        let now = Utc::now().to_rfc3339();
+        let fields: &[&str] = if fast_mode.is_some() {
+            &["model", "effort", "fast_mode"]
+        } else {
+            &["model", "effort"]
+        };
+        let now = Self::next_monotonic_field_timestamp_tx(&tx, agent_id, fields)?;
         if let Some(fm) = fast_mode {
-            conn.execute(
+            tx.execute(
                 "UPDATE agents SET model = ?1, effort_json = ?2, fast_mode = ?3, updated_at = ?4 WHERE agent_id = ?5",
                 params![model, effort_json, i64::from(fm), now, agent_id],
             )?;
         } else {
-            conn.execute(
+            tx.execute(
                 "UPDATE agents SET model = ?1, effort_json = ?2, updated_at = ?3 WHERE agent_id = ?4",
                 params![model, effort_json, now, agent_id],
             )?;
         }
+        let ver = Self::allocate_next_field_version_tx(&tx)?;
+        Self::advance_agent_field_version_tx(&tx, agent_id, "model", ver, &now, "")?;
+        Self::advance_agent_field_version_tx(&tx, agent_id, "effort", ver, &now, "")?;
+        if fast_mode.is_some() {
+            Self::advance_agent_field_version_tx(&tx, agent_id, "fast_mode", ver, &now, "")?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1326,19 +2724,31 @@ impl OrbitStore {
         model: Option<&str>,
         fast_mode: Option<bool>,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let fields: &[&str] = if fast_mode.is_some() {
+            &["model", "fast_mode"]
+        } else {
+            &["model"]
+        };
+        let now = Self::next_monotonic_field_timestamp_tx(&tx, agent_id, fields)?;
         if let Some(fm) = fast_mode {
-            conn.execute(
+            tx.execute(
                 "UPDATE agents SET model = ?1, fast_mode = ?2, updated_at = ?3 WHERE agent_id = ?4",
                 params![model, i64::from(fm), now, agent_id],
             )?;
         } else {
-            conn.execute(
+            tx.execute(
                 "UPDATE agents SET model = ?1, updated_at = ?2 WHERE agent_id = ?3",
                 params![model, now, agent_id],
             )?;
         }
+        let ver = Self::allocate_next_field_version_tx(&tx)?;
+        Self::advance_agent_field_version_tx(&tx, agent_id, "model", ver, &now, "")?;
+        if fast_mode.is_some() {
+            Self::advance_agent_field_version_tx(&tx, agent_id, "fast_mode", ver, &now, "")?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1351,10 +2761,16 @@ impl OrbitStore {
         fast_mode: bool,
         acp_agent_id: Option<&str>,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let provider_json = serde_json::to_string(&provider)?;
         let effort_json = effort.as_ref().map(serde_json::to_string).transpose()?;
         let status_json = serde_json::to_string(&AgentStatus::Idle)?;
+        let now = Self::next_monotonic_field_timestamp_tx(
+            &tx,
+            agent_id,
+            &["model", "effort", "fast_mode"],
+        )?;
         let clean_acp_id = if provider == ProviderKind::Acp {
             acp_agent_id
                 .map(str::trim)
@@ -1363,7 +2779,7 @@ impl OrbitStore {
         } else {
             None
         };
-        conn.execute(
+        tx.execute(
             "UPDATE agents
              SET provider_json = ?1, model = ?2, effort_json = ?3, fast_mode = ?4,
                  persistence_ref = NULL, status_json = ?5, updated_at = ?6, acp_agent_id = ?7
@@ -1374,11 +2790,16 @@ impl OrbitStore {
                 effort_json,
                 i64::from(fast_mode),
                 status_json,
-                Utc::now().to_rfc3339(),
+                now,
                 clean_acp_id,
                 agent_id
             ],
         )?;
+        let ver = Self::allocate_next_field_version_tx(&tx)?;
+        Self::advance_agent_field_version_tx(&tx, agent_id, "model", ver, &now, "")?;
+        Self::advance_agent_field_version_tx(&tx, agent_id, "effort", ver, &now, "")?;
+        Self::advance_agent_field_version_tx(&tx, agent_id, "fast_mode", ver, &now, "")?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1449,6 +2870,4765 @@ impl OrbitStore {
         Ok(())
     }
 
+    /// Reads both the persisted shim cursor and `shim_cursor_generation` for `agent_id` (R14-03).
+    pub fn get_agent_shim_cursor_with_generation(&self, agent_id: &str) -> (Option<u64>, String) {
+        let key = format!("shim_cursor:{agent_id}");
+        let Ok(conn) = self.conn.lock() else {
+            return (None, String::new());
+        };
+        let gen_id: String = conn
+            .query_row(
+                "SELECT COALESCE(shim_cursor_generation, '') FROM agents WHERE agent_id = ?1",
+                params![agent_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let seq = conn
+            .query_row(
+                "SELECT value_json FROM host_kv WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<u64>(&s).ok());
+        (seq, gen_id)
+    }
+
+    /// Atomically binds `agent_id` to a brand-new shim generation and clears its shim cursor to 0
+    /// inside ONE SQLite transaction so any late shutdown/flush snapshot from an older shim
+    /// generation is strictly rejected (R14-03).
+    pub fn reset_agent_shim_generation(
+        &self,
+        agent_id: &str,
+        new_generation_id: &str,
+    ) -> Result<(), StoreError> {
+        self.reset_agent_shim_generation_with_instance(agent_id, new_generation_id, "")
+    }
+
+    /// Variant of [`Self::reset_agent_shim_generation`] that also records the physical
+    /// `shim_instance_id` of the newly spawned shim process inside the same transaction (R27-03).
+    pub fn reset_agent_shim_generation_with_instance(
+        &self,
+        agent_id: &str,
+        new_generation_id: &str,
+        new_instance_id: &str,
+    ) -> Result<(), StoreError> {
+        let key = format!("shim_cursor:{agent_id}");
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE agents SET shim_cursor_generation = ?1, shim_instance_id = ?2 WHERE agent_id = ?3",
+            params![new_generation_id, new_instance_id, agent_id],
+        )?;
+        tx.execute("DELETE FROM host_kv WHERE key = ?1", params![key])?;
+        // R15-01: A brand-new shim generation starts with fresh driver queues; clear any stale
+        // deferred prompts left behind by a previously exited shim so a future cold reattach on
+        // the new shim never resurrects prompts from the dead generation.
+        tx.execute(
+            "DELETE FROM driver_deferred_prompts WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reads the persisted physical `shim_instance_id` bound to `agent_id`, if any (R27-03).
+    pub fn get_agent_shim_instance_id(&self, agent_id: &str) -> String {
+        let Ok(conn) = self.conn.lock() else {
+            return String::new();
+        };
+        conn.query_row(
+            "SELECT COALESCE(shim_instance_id, '') FROM agents WHERE agent_id = ?1",
+            params![agent_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+    }
+
+    /// Persists the verified physical `shim_instance_id` for `agent_id` when `shim_cursor_generation`
+    /// matches `expected_generation_id` (R27-03).
+    pub fn set_agent_shim_instance_id_for_generation(
+        &self,
+        agent_id: &str,
+        expected_generation_id: &str,
+        shim_instance_id: &str,
+    ) -> Result<(), StoreError> {
+        if shim_instance_id.trim().is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            "UPDATE agents SET shim_instance_id = ?1
+             WHERE agent_id = ?2 AND COALESCE(shim_cursor_generation, '') = ?3",
+            params![shim_instance_id, agent_id, expected_generation_id],
+        )?;
+        Ok(())
+    }
+
+    fn merge_rejected_digest_lists(existing: &str, incoming: &str) -> String {
+        let mut out: Vec<String> = Vec::new();
+        for part in existing.split(',').chain(incoming.split(',')) {
+            let trimmed = part.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() && !out.contains(&trimmed) {
+                out.push(trimmed);
+            }
+        }
+        out.join(",")
+    }
+
+    /// Removes the authoritative `expected_frame_sha256` from the comma-separated disputed/rejected
+    /// digest list (`R31-03`) so promoting an initially disputed frame to authoritative NEVER leaves
+    /// the row mutually contradictory and self-locked.
+    fn filter_out_authoritative_digest(rejected_csv: &str, authoritative_exp: &str) -> String {
+        let auth = authoritative_exp.trim().to_ascii_lowercase();
+        let mut out: Vec<String> = Vec::new();
+        for part in rejected_csv.split(',') {
+            let trimmed = part.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() && trimmed != auth && !out.contains(&trimmed) {
+                out.push(trimmed);
+            }
+        }
+        out.join(",")
+    }
+
+    fn enrich_existing_gap_metadata_in_conn(
+        conn: &Connection,
+        gap: &StoredTurnFrameGap,
+    ) -> Result<(), StoreError> {
+        let inc_exp = gap
+            .expected_frame_sha256
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let inc_rej = gap
+            .rejected_frame_sha256
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        let inc_snap_state = &gap.confirmed_open_segment;
+        let inc_snap_col = inc_snap_state.to_db_column();
+        if inc_exp.is_empty()
+            && inc_rej.is_empty()
+            && gap.reconcile_after_shim_seq == 0
+            && !matches!(inc_snap_state, GapOpenSegmentSnapshotState::Captured(_))
+        {
+            return Ok(());
+        }
+        let existing: Option<(String, String, i64, Option<String>)> = conn
+            .query_row(
+                "SELECT COALESCE(expected_frame_sha256, ''),
+                        COALESCE(rejected_frame_sha256, ''),
+                        COALESCE(reconcile_after_shim_seq, 0),
+                        confirmed_open_segment_json
+                 FROM unrecovered_turn_frame_gaps
+                 WHERE agent_id = ?1
+                   AND turn_id = ?2
+                   AND gap_start_seq = ?3
+                   AND gap_end_seq = ?4",
+                params![
+                    gap.agent_id,
+                    gap.turn_id,
+                    gap.gap_start_seq as i64,
+                    gap.gap_end_seq as i64
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((cur_exp, cur_rej, cur_rec, cur_snap)) = existing else {
+            return Ok(());
+        };
+        let new_exp = if cur_exp.trim().is_empty() && !inc_exp.is_empty() {
+            inc_exp
+        } else {
+            cur_exp.trim().to_ascii_lowercase()
+        };
+        let merged_rej = Self::merge_rejected_digest_lists(&cur_rej, inc_rej);
+        // R31-03: Whenever `new_exp` is non-empty (authoritative same-instance live ring verdict),
+        // atomically remove `new_exp` from `rejected_frame_sha256` inside the SAME transaction!
+        let new_rej = Self::filter_out_authoritative_digest(&merged_rej, &new_exp);
+        let new_rec = if cur_rec == 0 && gap.reconcile_after_shim_seq > 0 {
+            gap.reconcile_after_shim_seq as i64
+        } else {
+            cur_rec
+        };
+        // R31-02 / R32-01: NEVER overwrite an already-captured pre-gap confirmed open segment
+        // snapshot, AND NEVER overwrite a `LegacyMissing` (`NULL`/`""`) row with `"none"` on a
+        // later degraded reattach! Only upgrade `LegacyMissing` when incoming is a real `Captured`.
+        let cur_snap_state = GapOpenSegmentSnapshotState::from_db_column(cur_snap.as_deref());
+        let new_snap = if cur_snap_state.is_legacy_missing()
+            && matches!(inc_snap_state, GapOpenSegmentSnapshotState::Captured(_))
+        {
+            inc_snap_col
+        } else {
+            cur_snap.clone()
+        };
+        if new_exp != cur_exp || new_rej != cur_rej || new_rec != cur_rec || new_snap != cur_snap {
+            conn.execute(
+                "UPDATE unrecovered_turn_frame_gaps
+                 SET expected_frame_sha256 = ?1,
+                     rejected_frame_sha256 = ?2,
+                     reconcile_after_shim_seq = ?3,
+                     confirmed_open_segment_json = ?4
+                 WHERE agent_id = ?5
+                   AND turn_id = ?6
+                   AND gap_start_seq = ?7
+                   AND gap_end_seq = ?8",
+                params![
+                    new_exp,
+                    new_rej,
+                    new_rec,
+                    new_snap,
+                    gap.agent_id,
+                    gap.turn_id,
+                    gap.gap_start_seq as i64,
+                    gap.gap_end_seq as i64
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Persists an unrecovered missing/conflicting shim frame interval `[gap_start_seq, gap_end_seq]`
+    /// for `(agent_id, turn_id)` so subsequent daemon restarts and later completed turns NEVER
+    /// finalize this turn's truncated reply as `streaming = false` until covering valid frames arrive
+    /// (R28-02 / R29-02 / R30-01 / R30-02 / R31-02 / R31-03 / R32-01). Uses `ON CONFLICT(...) DO NOTHING`
+    /// rather than `INSERT OR IGNORE` so any SQLite trigger, disk, or schema error is propagated.
+    pub fn record_unrecovered_turn_frame_gap(
+        &self,
+        gap: &StoredTurnFrameGap,
+    ) -> Result<bool, StoreError> {
+        if gap.turn_id.trim().is_empty() || gap.gap_start_seq > gap.gap_end_seq {
+            return Ok(false);
+        }
+        let exp_str = gap
+            .expected_frame_sha256
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let rej_str = Self::filter_out_authoritative_digest(
+            gap.rejected_frame_sha256
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or(""),
+            &exp_str,
+        );
+        let snap_col = gap.confirmed_open_segment.to_db_column();
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let inserted = conn.execute(
+            "INSERT INTO unrecovered_turn_frame_gaps
+             (agent_id, turn_id, shim_generation_id, shim_instance_id, gap_start_seq, gap_end_seq,
+              reason, expected_frame_sha256, rejected_frame_sha256, reconcile_after_shim_seq,
+              confirmed_open_segment_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(agent_id, turn_id, gap_start_seq, gap_end_seq) DO NOTHING",
+            params![
+                gap.agent_id,
+                gap.turn_id,
+                gap.shim_generation_id,
+                gap.shim_instance_id,
+                gap.gap_start_seq as i64,
+                gap.gap_end_seq as i64,
+                gap.reason,
+                exp_str,
+                rej_str,
+                gap.reconcile_after_shim_seq as i64,
+                snap_col,
+                Utc::now().to_rfc3339(),
+            ],
+        )?;
+        if inserted == 0 {
+            Self::enrich_existing_gap_metadata_in_conn(&conn, gap)?;
+        }
+        Ok(inserted > 0)
+    }
+
+    /// Atomically persists a batch of newly detected unrecovered frame gaps inside ONE SQLite
+    /// transaction, returning only the newly inserted records (`R29-02` / `R30-01` / `R30-02` /
+    /// `R31-02` / `R31-03` / `R32-01`). Any write error rolls back the entire batch and propagates directly.
+    pub fn record_unrecovered_turn_frame_gaps_atomic(
+        &self,
+        gaps: &[StoredTurnFrameGap],
+    ) -> Result<Vec<StoredTurnFrameGap>, StoreError> {
+        if gaps.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let now_str = Utc::now().to_rfc3339();
+        let mut newly_inserted = Vec::new();
+        for gap in gaps {
+            if gap.turn_id.trim().is_empty() || gap.gap_start_seq > gap.gap_end_seq {
+                continue;
+            }
+            let exp_str = gap
+                .expected_frame_sha256
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let rej_str = Self::filter_out_authoritative_digest(
+                gap.rejected_frame_sha256
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or(""),
+                &exp_str,
+            );
+            let snap_col = gap.confirmed_open_segment.to_db_column();
+            let inserted = tx.execute(
+                "INSERT INTO unrecovered_turn_frame_gaps
+                 (agent_id, turn_id, shim_generation_id, shim_instance_id, gap_start_seq, gap_end_seq,
+                  reason, expected_frame_sha256, rejected_frame_sha256, reconcile_after_shim_seq,
+                  confirmed_open_segment_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                 ON CONFLICT(agent_id, turn_id, gap_start_seq, gap_end_seq) DO NOTHING",
+                params![
+                    gap.agent_id,
+                    gap.turn_id,
+                    gap.shim_generation_id,
+                    gap.shim_instance_id,
+                    gap.gap_start_seq as i64,
+                    gap.gap_end_seq as i64,
+                    gap.reason,
+                    exp_str,
+                    rej_str,
+                    gap.reconcile_after_shim_seq as i64,
+                    snap_col,
+                    now_str,
+                ],
+            )?;
+            if inserted > 0 {
+                newly_inserted.push(gap.clone());
+            } else {
+                Self::enrich_existing_gap_metadata_in_conn(&tx, gap)?;
+            }
+        }
+        tx.commit()?;
+        Ok(newly_inserted)
+    }
+
+    /// Lists all persisted unrecovered frame gaps for `agent_id` in ascending `(turn_id, gap_start_seq)`
+    /// order (`R28-02` / `R30-01` / `R30-02` / `R31-01` / `R31-02` / `R31-03` / `R32-01`).
+    pub fn list_unrecovered_turn_frame_gaps(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<StoredTurnFrameGap>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT agent_id, turn_id, shim_generation_id, shim_instance_id,
+                    gap_start_seq, gap_end_seq, reason,
+                    COALESCE(expected_frame_sha256, ''),
+                    COALESCE(rejected_frame_sha256, ''),
+                    COALESCE(reconcile_after_shim_seq, 0),
+                    confirmed_open_segment_json
+             FROM unrecovered_turn_frame_gaps
+             WHERE agent_id = ?1
+             ORDER BY turn_id ASC, gap_start_seq ASC, gap_end_seq ASC",
+        )?;
+        let rows = stmt.query_map(params![agent_id], |r| {
+            let reason: String = r.get(6)?;
+            let exp: String = r.get(7)?;
+            let rej: String = r.get(8)?;
+            let rec: i64 = r.get(9)?;
+            let snap_opt: Option<String> = r.get(10)?;
+            let mut gap = StoredTurnFrameGap {
+                agent_id: r.get(0)?,
+                turn_id: r.get(1)?,
+                shim_generation_id: r.get(2)?,
+                shim_instance_id: r.get(3)?,
+                gap_start_seq: r.get::<_, i64>(4)?.max(0) as u64,
+                gap_end_seq: r.get::<_, i64>(5)?.max(0) as u64,
+                reason,
+                expected_frame_sha256: (!exp.trim().is_empty()).then_some(exp),
+                rejected_frame_sha256: (!rej.trim().is_empty()).then_some(rej),
+                reconcile_after_shim_seq: rec.max(0) as u64,
+                confirmed_open_segment: GapOpenSegmentSnapshotState::from_db_column(
+                    snap_opt.as_deref(),
+                ),
+            };
+            // R31-01 / R31-03 read-side defense-in-depth: apply legacy reason fallback & remove
+            // any stale self-locking authoritative digest from rejected list.
+            let (exp_eff, rej_eff) = gap.effective_conflict_digests();
+            gap.expected_frame_sha256 = exp_eff;
+            gap.rejected_frame_sha256 = (!rej_eff.is_empty()).then(|| rej_eff.join(","));
+            Ok(gap)
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Returns `true` iff `(agent_id, turn_id)` currently has at least one persisted unrecovered
+    /// frame gap (R28-02).
+    pub fn has_unrecovered_turn_frame_gap(
+        &self,
+        agent_id: &str,
+        turn_id: &str,
+    ) -> Result<bool, StoreError> {
+        if turn_id.trim().is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let found: bool = conn
+            .query_row(
+                "SELECT 1 FROM unrecovered_turn_frame_gaps
+                 WHERE agent_id = ?1 AND turn_id = ?2
+                 LIMIT 1",
+                params![agent_id, turn_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        Ok(found)
+    }
+
+    /// Returns `true` iff `agent_id` still has at least one unrecovered frame gap belonging to
+    /// `shim_generation_id` (or legacy empty generation).
+    pub fn has_unrecovered_turn_frame_gap_for_generation(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let found: bool = conn
+            .query_row(
+                "SELECT 1 FROM unrecovered_turn_frame_gaps
+                 WHERE agent_id = ?1
+                   AND (shim_generation_id = '' OR shim_generation_id = ?2)
+                 LIMIT 1",
+                params![agent_id, shim_generation_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        Ok(found)
+    }
+
+    /// Clears persisted unrecovered frame gaps strictly scoped to `(agent_id, turn_id,
+    /// shim_generation_id, shim_instance_id)` covered by a verified contiguous interval
+    /// `[covered_start, covered_end]` (`R28-02` / `R29-06`). Refuses to match or delete rows when
+    /// `shim_generation_id` or `shim_instance_id` is empty or differs, isolating physical instances.
+    pub fn clear_unrecovered_turn_frame_gap_covered(
+        &self,
+        agent_id: &str,
+        turn_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+        covered_start: u64,
+        covered_end: u64,
+    ) -> Result<usize, StoreError> {
+        let tid = turn_id.trim();
+        let sgen = shim_generation_id.trim();
+        let sinst = shim_instance_id.trim();
+        if tid.is_empty() || sgen.is_empty() || sinst.is_empty() || covered_start > covered_end {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let deleted = conn.execute(
+            "DELETE FROM unrecovered_turn_frame_gaps
+             WHERE agent_id = ?1
+               AND turn_id = ?2
+               AND shim_generation_id = ?3
+               AND shim_instance_id = ?4
+               AND gap_start_seq >= ?5
+               AND gap_end_seq <= ?6",
+            params![
+                agent_id,
+                tid,
+                sgen,
+                sinst,
+                covered_start as i64,
+                covered_end as i64
+            ],
+        )?;
+        Ok(deleted)
+    }
+
+    /// Atomically replaces a previously truncated gap turn's post-watermark (`source_shim_seq >
+    /// reconcile_after_shim_seq`) assistant/thinking draft with its complete verified rebuild,
+    /// verifies every persisted conflict digest before deleting the exact matching `(agent_id,
+    /// turn_id, shim_generation_id, shim_instance_id, gap_start_seq, gap_end_seq)` rows, and
+    /// optionally advances the generation-scoped shim cursor inside ONE SQLite transaction
+    /// (`R29-04` / `R29-06` / `R30-01` / `R30-02`). Any earlier confirmed segments and tool rows
+    /// (`source_shim_seq <= reconcile_after_shim_seq`) and their FTS entries are NEVER touched;
+    /// any error rolls back everything cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_rebuilt_gap_turn_atomic(
+        &self,
+        agent_id: &str,
+        turn_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+        covered_gaps: &[(u64, u64)],
+        reconcile_after_shim_seq: u64,
+        verified_gap_digests: &[VerifiedGapDigest],
+        confirmed_open_segment: Option<&ConfirmedOpenSegmentSnapshot>,
+        staged_events: &[(TimelinePayload, u64)],
+        advance_cursor_to: Option<u64>,
+    ) -> Result<(Vec<TimelineEvent>, bool), StoreError> {
+        let tid = turn_id.trim();
+        let sgen = shim_generation_id.trim();
+        let sinst = shim_instance_id.trim();
+        if tid.is_empty() || sgen.is_empty() || sinst.is_empty() || covered_gaps.is_empty() {
+            return Err(StoreError::InvalidArgument(
+                "commit_rebuilt_gap_turn_atomic requires non-empty turn_id, shim_generation_id, shim_instance_id, and covered_gaps".into(),
+            ));
+        }
+        // R31-02 safety invariant: if a confirmed open segment crossed the gap watermark, any
+        // rebuilt AssistantMessage carrying that item_id MUST preserve its exact confirmed prefix!
+        if let Some(snap) = confirmed_open_segment {
+            for (payload, _) in staged_events {
+                if let TimelinePayload::AssistantMessage { item_id, text, .. } = payload
+                    && item_id == &snap.item_id
+                    && !text.starts_with(&snap.confirmed_text)
+                {
+                    return Err(StoreError::InvalidArgument(format!(
+                        "rebuilt segment `{item_id}` for turn `{tid}` lost confirmed prefix (expected prefix len {}, got total len {})",
+                        snap.confirmed_text.len(),
+                        text.len()
+                    )));
+                }
+            }
+        }
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+
+        // 1. Verify persisted conflict frame digests (R30-01 / R31-01 / R31-03) and delete ONLY
+        //    the exact matching gap rows for this physical shim instance & generation.
+        for &(gs, ge) in covered_gaps {
+            let persisted_row: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT reason,
+                            COALESCE(expected_frame_sha256, ''),
+                            COALESCE(rejected_frame_sha256, '')
+                     FROM unrecovered_turn_frame_gaps
+                     WHERE agent_id = ?1
+                       AND turn_id = ?2
+                       AND shim_generation_id = ?3
+                       AND shim_instance_id = ?4
+                       AND gap_start_seq = ?5
+                       AND gap_end_seq = ?6",
+                    params![agent_id, tid, sgen, sinst, gs as i64, ge as i64],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some((reason, exp, rej)) = persisted_row {
+                let probe = StoredTurnFrameGap {
+                    agent_id: agent_id.to_string(),
+                    turn_id: tid.to_string(),
+                    shim_generation_id: sgen.to_string(),
+                    shim_instance_id: sinst.to_string(),
+                    gap_start_seq: gs,
+                    gap_end_seq: ge,
+                    reason,
+                    expected_frame_sha256: (!exp.trim().is_empty()).then_some(exp),
+                    rejected_frame_sha256: (!rej.trim().is_empty()).then_some(rej),
+                    reconcile_after_shim_seq,
+                    confirmed_open_segment: GapOpenSegmentSnapshotState::LegacyMissing,
+                };
+                if probe.is_conflict_gap() {
+                    let Some(vd) = verified_gap_digests.iter().find(|d| d.seq == gs) else {
+                        return Err(StoreError::InvalidArgument(format!(
+                            "missing verified conflict frame digest at seq {gs} for turn `{tid}`"
+                        )));
+                    };
+                    if !probe.digest_satisfies(&vd.frame_sha256, vd.from_live_ring) {
+                        return Err(StoreError::InvalidArgument(format!(
+                            "conflict frame digest mismatch at seq {gs} for turn `{tid}` (candidate={}, from_live_ring={})",
+                            vd.frame_sha256, vd.from_live_ring
+                        )));
+                    }
+                }
+            }
+            tx.execute(
+                "DELETE FROM unrecovered_turn_frame_gaps
+                 WHERE agent_id = ?1
+                   AND turn_id = ?2
+                   AND shim_generation_id = ?3
+                   AND shim_instance_id = ?4
+                   AND gap_start_seq = ?5
+                   AND gap_end_seq = ?6",
+                params![agent_id, tid, sgen, sinst, gs as i64, ge as i64],
+            )?;
+        }
+
+        // 2. Refuse to finalize if ANY unrecovered gap row still remains for `(agent_id, tid)`.
+        let remaining_turn_gap: bool = tx
+            .query_row(
+                "SELECT 1 FROM unrecovered_turn_frame_gaps
+                 WHERE agent_id = ?1 AND turn_id = ?2
+                 LIMIT 1",
+                params![agent_id, tid],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if remaining_turn_gap {
+            return Err(StoreError::InvalidArgument(format!(
+                "turn `{tid}` still has uncovered persisted frame gaps; aborting atomic rebuild"
+            )));
+        }
+
+        // 2b. R32-01 defense-in-depth transaction invariant: BEFORE mutating or deleting ANY row
+        //     in `timeline_events`, inspect ALL open (`streaming == true`) assistant_message rows
+        //     for `(agent_id, tid)`. ANY open row whose `first_source_shim_seq <=
+        //     reconcile_after_shim_seq` OR missing/NULL `first_source_shim_seq` (`<= 0`) MUST be
+        //     explicitly bound to a verified `confirmed_open_segment` snapshot whose replacement in
+        //     `staged_events` preserves `snap.confirmed_text` as an exact prefix! Otherwise refuse
+        //     and roll back the entire SQLite transaction so pre-gap confirmed text is NEVER lost.
+        if reconcile_after_shim_seq > 0 {
+            let open_rows: Vec<(i64, Option<String>, i64, String)> = {
+                let mut open_chk_stmt = tx.prepare(
+                    "SELECT seq, coalesce_key, COALESCE(first_source_shim_seq, 0), payload_json
+                     FROM timeline_events
+                     WHERE agent_id = ?1
+                       AND turn_id = ?2
+                       AND event_type = 'assistant_message'
+                       AND (source_shim_gen = '' OR source_shim_gen = ?3)
+                     ORDER BY seq ASC",
+                )?;
+                let mapped = open_chk_stmt.query_map(params![agent_id, tid, sgen], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?;
+                let mut rows = Vec::new();
+                for row in mapped {
+                    rows.push(row?);
+                }
+                rows
+            };
+            for (row_seq, row_ckey, raw_first, row_payload_json) in open_rows {
+                let Ok(TimelinePayload::AssistantMessage {
+                    item_id: row_item_id,
+                    streaming: true,
+                    ..
+                }) = serde_json::from_str::<TimelinePayload>(&row_payload_json)
+                else {
+                    continue;
+                };
+                if row_item_id.ends_with("__reconcile_replay") {
+                    continue;
+                }
+                if raw_first <= 0 || (raw_first as u64) <= reconcile_after_shim_seq {
+                    let bound_snap = confirmed_open_segment.filter(|s| {
+                        s.item_id == row_item_id
+                            || row_ckey.as_deref()
+                                == Some(format!("item_id:{}", s.item_id).as_str())
+                    });
+                    let Some(snap) = bound_snap else {
+                        return Err(StoreError::InvalidArgument(format!(
+                            "refusing atomic gap rebuild for turn `{tid}`: open assistant row seq={row_seq} (`{row_item_id}`, first_source_shim_seq={raw_first}) straddles/predates watermark {reconcile_after_shim_seq} without verified confirmed_open_segment snapshot"
+                        )));
+                    };
+                    let has_valid_replacement = staged_events.iter().any(|(p, _)| {
+                        matches!(
+                            p,
+                            TimelinePayload::AssistantMessage { item_id, text, .. }
+                                if item_id == &snap.item_id && text.starts_with(&snap.confirmed_text)
+                        )
+                    });
+                    if !has_valid_replacement {
+                        return Err(StoreError::InvalidArgument(format!(
+                            "refusing atomic gap rebuild for turn `{tid}`: staged rebuild lacks prefix-preserving replacement for protected open segment `{}`",
+                            snap.item_id
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 3. Collect ONLY damaged/unconfirmed assistant & thinking rows strictly AFTER
+        //    `reconcile_after_shim_seq` (`R30-02`), plus any confirmed cross-gap open segment
+        //    (`R31-02`, marked `protected_confirmed_prefix = true` so it updates in place with its
+        //    original `seq`/`item_id` and is NEVER deleted as obsolete!). Confirmed finalized pre-
+        //    gap segments and tool rows (`<= reconcile_after_shim_seq`) and their FTS entries are
+        //    NEVER overwritten, deleted, or re-indexed!
+        struct ExistingDraftRow {
+            seq: i64,
+            epoch: u32,
+            timestamp: String,
+            coalesce_key: Option<String>,
+            event_type: String,
+            reused: bool,
+            protected_confirmed_prefix: bool,
+        }
+        let mut existing_rows: Vec<ExistingDraftRow> = {
+            let mut stmt = tx.prepare(
+                "SELECT seq, epoch, timestamp, coalesce_key, COALESCE(event_type, '')
+                 FROM timeline_events
+                 WHERE agent_id = ?1
+                   AND turn_id = ?2
+                   AND event_type IN ('assistant_message', 'assistant_thinking')
+                   AND (source_shim_gen = '' OR source_shim_gen = ?4)
+                   AND (
+                        source_shim_seq > ?3
+                        OR (?3 = 0 AND source_shim_seq = 0)
+                   )
+                 ORDER BY seq ASC",
+            )?;
+            let mapped = stmt.query_map(
+                params![agent_id, tid, reconcile_after_shim_seq as i64, sgen],
+                |r| {
+                    Ok(ExistingDraftRow {
+                        seq: r.get::<_, i64>(0)?,
+                        epoch: r.get::<_, i64>(1)? as u32,
+                        timestamp: r.get::<_, String>(2)?,
+                        coalesce_key: r.get::<_, Option<String>>(3)?,
+                        event_type: r.get::<_, String>(4)?,
+                        reused: false,
+                        protected_confirmed_prefix: false,
+                    })
+                },
+            )?;
+            let mut out = Vec::new();
+            for row in mapped {
+                out.push(row?);
+            }
+            out
+        };
+        if let Some(snap) = confirmed_open_segment {
+            let snap_ckey = format!("item_id:{}", snap.item_id);
+            let mut found = false;
+            for r in &mut existing_rows {
+                if r.coalesce_key.as_deref() == Some(snap_ckey.as_str())
+                    || (snap.timeline_seq > 0 && r.seq == snap.timeline_seq as i64)
+                {
+                    r.protected_confirmed_prefix = true;
+                    found = true;
+                }
+            }
+            if !found {
+                let extra: Option<ExistingDraftRow> = tx
+                    .query_row(
+                        "SELECT seq, epoch, timestamp, coalesce_key, COALESCE(event_type, '')
+                         FROM timeline_events
+                         WHERE agent_id = ?1
+                           AND turn_id = ?2
+                           AND coalesce_key = ?3
+                         ORDER BY seq ASC
+                         LIMIT 1",
+                        params![agent_id, tid, snap_ckey],
+                        |r| {
+                            Ok(ExistingDraftRow {
+                                seq: r.get::<_, i64>(0)?,
+                                epoch: r.get::<_, i64>(1)? as u32,
+                                timestamp: r.get::<_, String>(2)?,
+                                coalesce_key: r.get::<_, Option<String>>(3)?,
+                                event_type: r.get::<_, String>(4)?,
+                                reused: false,
+                                protected_confirmed_prefix: true,
+                            })
+                        },
+                    )
+                    .optional()?;
+                if let Some(row) = extra {
+                    existing_rows.push(row);
+                    existing_rows.sort_by_key(|r| r.seq);
+                }
+            }
+        }
+
+        let now_str = Utc::now().to_rfc3339();
+        let rebuilt_first_seq = if reconcile_after_shim_seq > 0 {
+            reconcile_after_shim_seq.saturating_add(1)
+        } else {
+            covered_gaps.iter().map(|(lo, _)| *lo).min().unwrap_or(0)
+        };
+        let mut committed_events: Vec<TimelineEvent> = Vec::with_capacity(staged_events.len());
+        let mut bumped_epoch = false;
+
+        for (payload, src_seq) in staged_events {
+            if reconcile_after_shim_seq > 0 && *src_seq > 0 && *src_seq <= reconcile_after_shim_seq
+            {
+                continue;
+            }
+            let ev_type = payload_event_type(payload);
+            let ckey = coalesce_key(payload);
+            let matched_idx = if matches!(
+                payload,
+                TimelinePayload::AssistantMessage { .. }
+                    | TimelinePayload::AssistantThinking { .. }
+            ) && let Some(ref ck) = ckey
+            {
+                existing_rows.iter().position(|r| {
+                    !r.reused
+                        && r.event_type == ev_type
+                        && r.coalesce_key.as_deref() == Some(ck.as_str())
+                })
+            } else {
+                None
+            };
+
+            if let Some(idx) = matched_idx {
+                existing_rows[idx].reused = true;
+                let ex_seq = existing_rows[idx].seq;
+                let ex_epoch = existing_rows[idx].epoch;
+                let ex_ts = existing_rows[idx].timestamp.clone();
+                let payload_json = serde_json::to_string(payload)?;
+                let snap_first = confirmed_open_segment
+                    .filter(|s| {
+                        ckey.as_deref() == Some(format!("item_id:{}", s.item_id).as_str())
+                            && s.first_source_shim_seq > 0
+                    })
+                    .map(|s| s.first_source_shim_seq);
+                let eff_first = if let Some(sf) = snap_first {
+                    sf
+                } else if rebuilt_first_seq > 0 && (*src_seq == 0 || rebuilt_first_seq <= *src_seq)
+                {
+                    rebuilt_first_seq
+                } else {
+                    *src_seq
+                };
+                tx.execute(
+                    "UPDATE timeline_events
+                     SET payload_json = ?1,
+                         source_shim_seq = ?2,
+                         source_shim_gen = ?3,
+                         first_source_shim_seq = ?4
+                     WHERE seq = ?5",
+                    params![
+                        payload_json,
+                        *src_seq as i64,
+                        sgen,
+                        eff_first as i64,
+                        ex_seq
+                    ],
+                )?;
+                search::delete_daemon_fts_by_seqs(&tx, &[ex_seq])?;
+                search::sync_daemon_fts_upsert(&tx, ex_seq, agent_id, payload)?;
+                bumped_epoch = true;
+                committed_events.push(TimelineEvent {
+                    seq: ex_seq as u64,
+                    epoch: ex_epoch,
+                    agent_id: agent_id.to_string(),
+                    turn_id: Some(tid.to_string()),
+                    timestamp: parse_ts(&ex_ts),
+                    payload: payload.clone(),
+                });
+            } else {
+                let (saved_ev, mutated) = self.append_timeline_event_in_tx_with_shim_source(
+                    &tx,
+                    agent_id,
+                    1,
+                    Some(tid),
+                    payload.clone(),
+                    if *src_seq > 0 {
+                        Some((*src_seq, sgen))
+                    } else {
+                        None
+                    },
+                )?;
+                if mutated {
+                    committed_events.push(saved_ev);
+                }
+            }
+        }
+
+        let obsolete_seqs: Vec<i64> = existing_rows
+            .iter()
+            .filter(|r| !r.reused && !r.protected_confirmed_prefix)
+            .map(|r| r.seq)
+            .collect();
+        if !obsolete_seqs.is_empty() {
+            search::delete_daemon_fts_by_seqs(&tx, &obsolete_seqs)?;
+            for seq in &obsolete_seqs {
+                tx.execute("DELETE FROM timeline_events WHERE seq = ?1", params![seq])?;
+            }
+            bumped_epoch = true;
+        }
+        if bumped_epoch {
+            tx.execute(
+                "UPDATE agents
+                 SET timeline_epoch = timeline_epoch + 1, updated_at = ?1
+                 WHERE agent_id = ?2",
+                params![now_str, agent_id],
+            )?;
+        }
+
+        // 4. Advance generation-scoped shim cursor inside the SAME transaction ONLY when zero
+        //    remaining unrecovered frame gaps exist for this generation.
+        let remaining_gen_gap: bool = tx
+            .query_row(
+                "SELECT 1 FROM unrecovered_turn_frame_gaps
+                 WHERE agent_id = ?1
+                   AND (shim_generation_id = '' OR shim_generation_id = ?2)
+                 LIMIT 1",
+                params![agent_id, sgen],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        let cursor_advanced = if !remaining_gen_gap
+            && let Some(target_seq) = advance_cursor_to
+            && target_seq > 0
+        {
+            Self::set_agent_shim_cursor_for_generation_in_tx(&tx, agent_id, sgen, target_seq)?
+        } else {
+            false
+        };
+
+        tx.commit()?;
+        Ok((committed_events, cursor_advanced))
+    }
+
+    /// Updates `agents.status_json` and `updated_at` WITHOUT inserting a `timeline_events` row
+    /// (`R30-03`), allowing a conflict-fenced turn to settle the live agent back to `Idle` so
+    /// unrelated subsequent turns can run normally while keeping zero post-conflict rows in
+    /// `timeline_events`.
+    pub fn update_agent_status_without_timeline(
+        &self,
+        agent_id: &str,
+        status: &AgentStatus,
+    ) -> Result<Option<AgentSummary>, StoreError> {
+        let now_str = Utc::now().to_rfc3339();
+        let status_json = serde_json::to_string(status)?;
+        {
+            let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+            conn.execute(
+                "UPDATE agents SET status_json = ?1, updated_at = ?2 WHERE agent_id = ?3",
+                params![status_json, now_str, agent_id],
+            )?;
+        }
+        self.get_agent(agent_id)
+    }
+
+    /// Ensures a reattaching shim inherits its persisted `shim_cursor_generation` (or promotes a
+    /// legacy empty generation to `fallback_generation_id` without clearing the cursor) inside ONE
+    /// SQLite transaction, returning `(existing_cursor, effective_generation_id)` (R14-03).
+    pub fn ensure_agent_shim_generation(
+        &self,
+        agent_id: &str,
+        fallback_generation_id: &str,
+    ) -> Result<(Option<u64>, String), StoreError> {
+        let key = format!("shim_cursor:{agent_id}");
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let existing_gen: Option<String> = tx
+            .query_row(
+                "SELECT COALESCE(shim_cursor_generation, '') FROM agents WHERE agent_id = ?1",
+                params![agent_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let effective_gen = match existing_gen {
+            Some(g) if !g.is_empty() => g,
+            Some(_) => {
+                tx.execute(
+                    "UPDATE agents SET shim_cursor_generation = ?1 WHERE agent_id = ?2",
+                    params![fallback_generation_id, agent_id],
+                )?;
+                fallback_generation_id.to_string()
+            }
+            None => fallback_generation_id.to_string(),
+        };
+        let seq = tx
+            .query_row(
+                "SELECT value_json FROM host_kv WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| serde_json::from_str::<u64>(&s).ok());
+        tx.commit()?;
+        Ok((seq, effective_gen))
+    }
+
+    fn set_agent_shim_cursor_for_generation_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        agent_id: &str,
+        expected_generation_id: &str,
+        seq: u64,
+    ) -> Result<bool, StoreError> {
+        let key = format!("shim_cursor:{agent_id}");
+        let val = serde_json::to_string(&seq)?;
+        let now_ms = Utc::now().timestamp_millis();
+        let current_gen: Option<String> = tx
+            .query_row(
+                "SELECT COALESCE(shim_cursor_generation, '') FROM agents WHERE agent_id = ?1",
+                params![agent_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(current_gen) = current_gen else {
+            return Ok(false);
+        };
+        if current_gen != expected_generation_id {
+            return Ok(false);
+        }
+        let current_seq = tx
+            .query_row(
+                "SELECT value_json FROM host_kv WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| serde_json::from_str::<u64>(&s).ok())
+            .unwrap_or(0);
+        if current_seq >= seq {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO host_kv (key, value_json, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at_ms = excluded.updated_at_ms",
+            params![key, val, now_ms],
+        )?;
+        // R21-05 / N22-01: Whenever the continuous confirmed cursor advances cleanly on a known
+        // shim generation, backfill `(source_shim_gen, source_shim_seq)` ONLY on still-open
+        // (`streaming = true`) unsequenced (`source_shim_seq = 0`) legacy `assistant_message` rows
+        // using the dedicated partial index `idx_timeline_events_unseq_open_assistant`, completely
+        // skipping already-finalized legacy history so cursor advancement stays O(open_segments).
+        if !expected_generation_id.is_empty() && seq > 0 {
+            let unseq_open_seqs: Vec<i64> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT seq, payload_json
+                     FROM timeline_events
+                     WHERE agent_id = ?1
+                       AND event_type = 'assistant_message'
+                       AND source_shim_seq = 0
+                       AND json_extract(payload_json, '$.streaming') = 1",
+                )?;
+                let mut hits = Vec::new();
+                let rows = stmt.query_map(params![agent_id], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in rows.flatten() {
+                    if let Ok(TimelinePayload::AssistantMessage {
+                        item_id,
+                        streaming: true,
+                        ..
+                    }) = serde_json::from_str::<TimelinePayload>(&row.1)
+                        && !item_id.ends_with("__reconcile_replay")
+                    {
+                        let is_ambig: bool = tx
+                            .query_row(
+                                "SELECT EXISTS(
+                                    SELECT 1 FROM ambiguous_legacy_segments
+                                    WHERE agent_id = ?1 AND item_id = ?2
+                                )",
+                                params![agent_id, item_id],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(false);
+                        if !is_ambig {
+                            hits.push(row.0);
+                        }
+                    }
+                }
+                hits
+            };
+            for row_seq in unseq_open_seqs {
+                tx.execute(
+                    "UPDATE timeline_events
+                     SET source_shim_seq = ?1, source_shim_gen = ?2
+                     WHERE agent_id = ?3 AND seq = ?4 AND source_shim_seq = 0",
+                    params![seq as i64, expected_generation_id, agent_id, row_seq],
+                )?;
+            }
+            // R34-01: Prune resolved JSON-RPC bindings strictly AFTER the continuous confirmed
+            // shim cursor advances past `resolved_at_shim_seq` AND zero unrecovered frame gaps
+            // remain for the generation / turn (so gap-affected turns & in-flight control RPCs
+            // retain authoritative RPC ownership across every cold reattach & gap rebuild).
+            tx.execute(
+                "DELETE FROM shim_rpc_bindings
+                 WHERE agent_id = ?1
+                   AND shim_generation_id = ?2
+                   AND resolved_at_shim_seq > 0
+                   AND resolved_at_shim_seq <= ?3
+                   AND (
+                       (kind = 'control' AND NOT EXISTS (
+                           SELECT 1 FROM unrecovered_turn_frame_gaps g
+                           WHERE g.agent_id = shim_rpc_bindings.agent_id
+                             AND g.shim_generation_id = shim_rpc_bindings.shim_generation_id
+                       ))
+                       OR (kind = 'prompt' AND NOT EXISTS (
+                           SELECT 1 FROM unrecovered_turn_frame_gaps g
+                           WHERE g.agent_id = shim_rpc_bindings.agent_id
+                             AND g.shim_generation_id = shim_rpc_bindings.shim_generation_id
+                             AND (shim_rpc_bindings.turn_id = '' OR g.turn_id = shim_rpc_bindings.turn_id)
+                       ))
+                   )",
+                params![agent_id, expected_generation_id, seq as i64],
+            )?;
+        }
+        Ok(true)
+    }
+
+    fn compute_next_rpc_id_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        agent_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+        min_id: i64,
+    ) -> Result<i64, StoreError> {
+        let existing_wm: Option<i64> = tx
+            .query_row(
+                "SELECT next_rpc_id FROM shim_rpc_id_watermarks
+                 WHERE agent_id = ?1
+                   AND shim_generation_id = ?2
+                   AND shim_instance_id = ?3",
+                params![agent_id, shim_generation_id, shim_instance_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let max_binding: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(rpc_id_num), 0) FROM shim_rpc_bindings
+                 WHERE agent_id = ?1
+                   AND shim_generation_id = ?2
+                   AND shim_instance_id = ?3",
+                params![agent_id, shim_generation_id, shim_instance_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        Ok(min_id
+            .max(1)
+            .max(existing_wm.unwrap_or(1))
+            .max(max_binding.saturating_add(1)))
+    }
+
+    /// Reads the durable monotonic next JSON-RPC request ID watermark scoped strictly to
+    /// `(agent_id, shim_generation_id, shim_instance_id)` (`R35-01`). Returns `None` on pre-R35
+    /// databases that have not yet persisted a watermark for this physical shim instance.
+    pub fn get_shim_rpc_id_watermark(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+    ) -> Option<i64> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT next_rpc_id FROM shim_rpc_id_watermarks
+             WHERE agent_id = ?1
+               AND shim_generation_id = ?2
+               AND shim_instance_id = ?3",
+            params![agent_id, shim_generation_id, shim_instance_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Atomically reserves the next strictly monotonic JSON-RPC request ID (`>= min_id`,
+    /// `>= persisted_watermark`, `> max(shim_rpc_bindings.rpc_id_num)`) and advances
+    /// `shim_rpc_id_watermarks.next_rpc_id` BEFORE writing a non-bound handshake request to shim
+    /// stdin (`R35-01`). Never decremented when settled `shim_rpc_bindings` are pruned.
+    pub fn reserve_shim_rpc_id(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+        min_id: i64,
+    ) -> Result<i64, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let allocated = Self::compute_next_rpc_id_in_tx(
+            &tx,
+            agent_id,
+            shim_generation_id,
+            shim_instance_id,
+            min_id,
+        )?;
+        let next_wm = allocated.saturating_add(1);
+        let now_str = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO shim_rpc_id_watermarks (
+                agent_id, shim_generation_id, shim_instance_id, next_rpc_id, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(agent_id, shim_generation_id, shim_instance_id) DO UPDATE SET
+                next_rpc_id = MAX(shim_rpc_id_watermarks.next_rpc_id, excluded.next_rpc_id),
+                updated_at = excluded.updated_at",
+            params![
+                agent_id,
+                shim_generation_id,
+                shim_instance_id,
+                next_wm,
+                now_str,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(allocated)
+    }
+
+    /// Atomically reserves the next strictly monotonic JSON-RPC request ID, inserts its durable
+    /// `shim_rpc_bindings` row (`kind = "prompt"` or `"control"`), and advances
+    /// `shim_rpc_id_watermarks` inside ONE SQLite transaction BEFORE writing to shim stdin
+    /// (`R35-01` / `R35-02`). If the binding insert is rejected (e.g., DB error or SQLite trigger),
+    /// the entire transaction rolls back and returns `Err`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reserve_and_persist_shim_rpc_binding(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+        min_id: i64,
+        kind: &str,
+        turn_id: &str,
+        method: &str,
+    ) -> Result<i64, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let allocated = Self::compute_next_rpc_id_in_tx(
+            &tx,
+            agent_id,
+            shim_generation_id,
+            shim_instance_id,
+            min_id,
+        )?;
+        let rpc_key = format!("n:{allocated}");
+        let now_str = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO shim_rpc_bindings (
+                agent_id, shim_generation_id, shim_instance_id, rpc_key, rpc_id_num,
+                kind, turn_id, method, resolved_at_shim_seq, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)
+             ON CONFLICT(agent_id, shim_generation_id, shim_instance_id, rpc_key) DO UPDATE SET
+                rpc_id_num = excluded.rpc_id_num,
+                kind = excluded.kind,
+                turn_id = CASE WHEN excluded.turn_id != '' THEN excluded.turn_id ELSE shim_rpc_bindings.turn_id END,
+                method = CASE WHEN excluded.method != '' THEN excluded.method ELSE shim_rpc_bindings.method END",
+            params![
+                agent_id,
+                shim_generation_id,
+                shim_instance_id,
+                rpc_key,
+                allocated,
+                kind,
+                turn_id,
+                method,
+                now_str,
+            ],
+        )?;
+        let next_wm = allocated.saturating_add(1);
+        tx.execute(
+            "INSERT INTO shim_rpc_id_watermarks (
+                agent_id, shim_generation_id, shim_instance_id, next_rpc_id, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(agent_id, shim_generation_id, shim_instance_id) DO UPDATE SET
+                next_rpc_id = MAX(shim_rpc_id_watermarks.next_rpc_id, excluded.next_rpc_id),
+                updated_at = excluded.updated_at",
+            params![
+                agent_id,
+                shim_generation_id,
+                shim_instance_id,
+                next_wm,
+                now_str,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(allocated)
+    }
+
+    /// Atomically reserves contiguous strictly monotonic JSON-RPC request IDs, inserts ALL
+    /// requested `shim_rpc_bindings` rows (`(kind, turn_id, method)`), and advances
+    /// `shim_rpc_id_watermarks` inside ONE SQLite transaction BEFORE writing ANY bytes to shim
+    /// stdin (`R36-02`). If ANY item in the batch is rejected (e.g., DB error or SQLite trigger on
+    /// the 1st or N-th sub-operation), the entire transaction rolls back: 0 rows are inserted,
+    /// `shim_rpc_id_watermarks` stays unchanged, and the exact underlying `StoreError` is returned.
+    pub fn reserve_and_persist_shim_rpc_bindings_batch(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+        min_id: i64,
+        items: &[(&str, &str, &str)],
+    ) -> Result<Vec<i64>, StoreError> {
+        let wrapped: Vec<(&str, &str, &str, &str, &str)> =
+            items.iter().map(|(k, t, m)| (*k, *t, *m, "", "")).collect();
+        self.reserve_and_persist_control_op_batch(
+            agent_id,
+            shim_generation_id,
+            shim_instance_id,
+            min_id,
+            None,
+            &wrapped,
+        )
+    }
+
+    /// Atomically reserves contiguous strictly monotonic JSON-RPC / control request IDs, inserts
+    /// ALL `shim_rpc_bindings` rows, optionally records ALL `shim_control_operations` rows under
+    /// `op_id` (`status = 'reserved'` with stamped `request_payload` for crash-safe resumption),
+    /// and advances `shim_rpc_id_watermarks` inside ONE `IMMEDIATE` SQLite transaction BEFORE
+    /// writing ANY bytes to shim stdin (`R36-02` / `R37-01` / `R37-02` / `R38-01` / `R38-03`).
+    pub fn reserve_and_persist_control_op_batch(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+        min_id: i64,
+        op_id: Option<&str>,
+        items: &[(&str, &str, &str, &str, &str)],
+    ) -> Result<Vec<i64>, StoreError> {
+        let wrapped: Vec<ControlOpBatchItem<'_>> = items
+            .iter()
+            .map(
+                |(kind, turn_id, method, target_field, target_value)| ControlOpBatchItem {
+                    kind,
+                    turn_id,
+                    method,
+                    target_field,
+                    target_value,
+                    wire_template_json: "",
+                },
+            )
+            .collect();
+        self.reserve_and_persist_control_op_batch_with_payloads(
+            agent_id,
+            shim_generation_id,
+            shim_instance_id,
+            min_id,
+            op_id,
+            &wrapped,
+        )
+        .map(|rows| rows.into_iter().map(|(id, _, _)| id).collect())
+    }
+
+    /// Full batch reservation with canonical stamped `request_payload` persistence (`R38-01` /
+    /// `R38-03`). Returns `(allocated_id, rpc_key, stamped_request_payload)` for each item.
+    /// Every row persisted into `shim_control_operations` starts in `status = 'reserved'`.
+    pub fn reserve_and_persist_control_op_batch_with_payloads(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+        min_id: i64,
+        op_id: Option<&str>,
+        items: &[ControlOpBatchItem<'_>],
+    ) -> Result<Vec<(i64, String, String)>, StoreError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let start_id = Self::compute_next_rpc_id_in_tx(
+            &tx,
+            agent_id,
+            shim_generation_id,
+            shim_instance_id,
+            min_id,
+        )?;
+        let now_str = Utc::now().to_rfc3339();
+        let clean_op_id = op_id.map(str::trim).filter(|s| !s.is_empty());
+        let mut out = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            let allocated = start_id.saturating_add(idx as i64);
+            let (binding_kind, rpc_key, stamped_payload) = match item.kind {
+                "control_claude" => {
+                    let key = format!("ctrl_{allocated}");
+                    let payload = if item.wire_template_json.is_empty() {
+                        String::new()
+                    } else {
+                        let mut val: serde_json::Value =
+                            serde_json::from_str(item.wire_template_json)?;
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert(
+                                "request_id".to_string(),
+                                serde_json::Value::String(key.clone()),
+                            );
+                        }
+                        serde_json::to_string(&val)?
+                    };
+                    ("control", key, payload)
+                }
+                "control_pi" => {
+                    let key = format!("n:{allocated}");
+                    let cmd_id = format!("pi_cmd_{allocated}");
+                    let payload = if item.wire_template_json.is_empty() {
+                        String::new()
+                    } else {
+                        let mut val: serde_json::Value =
+                            serde_json::from_str(item.wire_template_json)?;
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("id".to_string(), serde_json::Value::String(cmd_id));
+                        }
+                        serde_json::to_string(&val)?
+                    };
+                    ("control", key, payload)
+                }
+                other => {
+                    let key = format!("n:{allocated}");
+                    let payload = if item.wire_template_json.is_empty() {
+                        String::new()
+                    } else {
+                        let mut val: serde_json::Value =
+                            serde_json::from_str(item.wire_template_json)?;
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("id".to_string(), serde_json::json!(allocated));
+                        }
+                        serde_json::to_string(&val)?
+                    };
+                    (other, key, payload)
+                }
+            };
+            tx.execute(
+                "INSERT INTO shim_rpc_bindings (
+                    agent_id, shim_generation_id, shim_instance_id, rpc_key, rpc_id_num,
+                    kind, turn_id, method, resolved_at_shim_seq, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)
+                 ON CONFLICT(agent_id, shim_generation_id, shim_instance_id, rpc_key) DO UPDATE SET
+                    rpc_id_num = excluded.rpc_id_num,
+                    kind = excluded.kind,
+                    turn_id = CASE WHEN excluded.turn_id != '' THEN excluded.turn_id ELSE shim_rpc_bindings.turn_id END,
+                    method = CASE WHEN excluded.method != '' THEN excluded.method ELSE shim_rpc_bindings.method END",
+                params![
+                    agent_id,
+                    shim_generation_id,
+                    shim_instance_id,
+                    rpc_key,
+                    allocated,
+                    binding_kind,
+                    item.turn_id,
+                    item.method,
+                    now_str,
+                ],
+            )?;
+            if let Some(oid) = clean_op_id {
+                let op_seq = Self::allocate_next_field_version_tx(&tx)?;
+                tx.execute(
+                    "INSERT INTO shim_control_operations (
+                        op_id, sub_index, agent_id, shim_generation_id, shim_instance_id,
+                        rpc_key, rpc_id_num, op_seq, method, target_field, target_value,
+                        request_payload, status, error_message, resolved_at_shim_seq,
+                        created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'reserved', '', 0, ?13, ?13)
+                     ON CONFLICT(op_id, sub_index) DO UPDATE SET
+                        rpc_key = excluded.rpc_key,
+                        rpc_id_num = excluded.rpc_id_num,
+                        op_seq = MAX(shim_control_operations.op_seq, excluded.op_seq),
+                        method = excluded.method,
+                        target_field = excluded.target_field,
+                        target_value = excluded.target_value,
+                        request_payload = excluded.request_payload,
+                        status = 'reserved',
+                        error_message = '',
+                        updated_at = excluded.updated_at",
+                    params![
+                        oid,
+                        idx as i64,
+                        agent_id,
+                        shim_generation_id,
+                        shim_instance_id,
+                        rpc_key,
+                        allocated,
+                        op_seq,
+                        item.method,
+                        item.target_field,
+                        item.target_value,
+                        stamped_payload,
+                        now_str,
+                    ],
+                )?;
+            }
+            out.push((allocated, rpc_key, stamped_payload));
+        }
+        let next_wm = start_id.saturating_add(items.len() as i64);
+        tx.execute(
+            "INSERT INTO shim_rpc_id_watermarks (
+                agent_id, shim_generation_id, shim_instance_id, next_rpc_id, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(agent_id, shim_generation_id, shim_instance_id) DO UPDATE SET
+                next_rpc_id = MAX(shim_rpc_id_watermarks.next_rpc_id, excluded.next_rpc_id),
+                updated_at = excluded.updated_at",
+            params![
+                agent_id,
+                shim_generation_id,
+                shim_instance_id,
+                next_wm,
+                now_str,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Atomically claims `(op_id, sub_index)` for physical dispatch to `shim.stdin` inside ONE
+    /// `IMMEDIATE` transaction (`R38-03` / `R39-01` / `R39-02`):
+    /// - Checks whether any strictly newer control sub-item (`rpc_id_num > item.rpc_id_num`) for
+    ///   the SAME `(agent_id, shim_generation_id, shim_instance_id, target_field)` is already
+    ///   `'dispatched'` or `'applied'`.
+    /// - If superseded: atomically marks `(op_id, sub_index)` `'cancelled'` with
+    ///   `"superseded by newer control operation <newer_op_id>"`, deletes its unsent
+    ///   `shim_rpc_bindings` row, and returns the next still-`'reserved'` sub-item of `op_id`
+    ///   (if any) so later non-superseded fields in the same batch keep advancing.
+    /// - Otherwise: transitions `'reserved' -> 'dispatched'` (or re-confirms `'dispatched'` when
+    ///   `allow_dispatched_resend == true` after physical shim evidence proved 0 writes).
+    pub fn claim_shim_control_op_item_for_dispatch(
+        &self,
+        op_id: &str,
+        sub_index: i64,
+        allow_dispatched_resend: bool,
+    ) -> Result<ControlOpDispatchClaim, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<StoredShimControlOperationItem> = tx
+            .query_row(
+                "SELECT op_id, sub_index, agent_id, shim_generation_id, shim_instance_id,
+                        rpc_key, rpc_id_num, method, target_field, target_value, request_payload,
+                        status, error_message, resolved_at_shim_seq
+                 FROM shim_control_operations
+                 WHERE op_id = ?1 AND sub_index = ?2
+                 LIMIT 1",
+                params![op_id, sub_index],
+                Self::read_control_op_row,
+            )
+            .optional()?;
+        let Some(item) = row else {
+            return Ok(ControlOpDispatchClaim::NotClaimable);
+        };
+        let claimable =
+            item.status == "reserved" || (allow_dispatched_resend && item.status == "dispatched");
+        if !claimable {
+            return Ok(ControlOpDispatchClaim::NotClaimable);
+        }
+        let now_str = Utc::now().to_rfc3339();
+        if !item.target_field.is_empty() {
+            let newer_op: Option<String> = tx
+                .query_row(
+                    "SELECT op_id FROM shim_control_operations
+                     WHERE agent_id = ?1
+                       AND shim_generation_id = ?2
+                       AND shim_instance_id = ?3
+                       AND target_field = ?4
+                       AND rpc_id_num > ?5
+                       AND status IN ('dispatched', 'applied')
+                     ORDER BY rpc_id_num DESC
+                     LIMIT 1",
+                    params![
+                        item.agent_id,
+                        item.shim_generation_id,
+                        item.shim_instance_id,
+                        item.target_field,
+                        item.rpc_id_num,
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(newer_op_id) = newer_op {
+                let reason = format!("{CONTROL_OP_SUPERSEDED_PREFIX}{newer_op_id}");
+                tx.execute(
+                    "UPDATE shim_control_operations
+                     SET status = 'cancelled', error_message = ?3, updated_at = ?4
+                     WHERE op_id = ?1 AND sub_index = ?2",
+                    params![op_id, sub_index, reason, now_str],
+                )?;
+                tx.execute(
+                    "DELETE FROM shim_rpc_bindings
+                     WHERE agent_id = ?1
+                       AND shim_generation_id = ?2
+                       AND shim_instance_id = ?3
+                       AND rpc_key = ?4",
+                    params![
+                        item.agent_id,
+                        item.shim_generation_id,
+                        item.shim_instance_id,
+                        item.rpc_key,
+                    ],
+                )?;
+                let next_reserved_item = tx
+                    .query_row(
+                        "SELECT op_id, sub_index, agent_id, shim_generation_id, shim_instance_id,
+                                rpc_key, rpc_id_num, method, target_field, target_value, request_payload,
+                                status, error_message, resolved_at_shim_seq
+                         FROM shim_control_operations
+                         WHERE op_id = ?1
+                           AND sub_index > ?2
+                           AND status = 'reserved'
+                         ORDER BY sub_index ASC
+                         LIMIT 1",
+                        params![op_id, sub_index],
+                        Self::read_control_op_row,
+                    )
+                    .optional()?;
+                tx.commit()?;
+                return Ok(ControlOpDispatchClaim::Superseded {
+                    newer_op_id,
+                    reason,
+                    next_reserved_item: next_reserved_item.map(Box::new),
+                });
+            }
+        }
+        if item.status == "reserved" {
+            let changed = tx.execute(
+                "UPDATE shim_control_operations
+                 SET status = 'dispatched', updated_at = ?3
+                 WHERE op_id = ?1 AND sub_index = ?2 AND status = 'reserved'",
+                params![op_id, sub_index, now_str],
+            )?;
+            tx.commit()?;
+            return Ok(if changed > 0 {
+                ControlOpDispatchClaim::Claimed
+            } else {
+                ControlOpDispatchClaim::NotClaimable
+            });
+        }
+        tx.execute(
+            "UPDATE shim_control_operations
+             SET updated_at = ?3
+             WHERE op_id = ?1 AND sub_index = ?2 AND status = 'dispatched'",
+            params![op_id, sub_index, now_str],
+        )?;
+        tx.commit()?;
+        Ok(ControlOpDispatchClaim::Claimed)
+    }
+
+    /// Atomically transitions a single persisted control sub-item from `'reserved'` to
+    /// `'dispatched'` right before writing its `request_payload` to `shim.stdin` (`R38-03`).
+    /// Returns `Ok(true)` iff this call claimed the transition (deduplicated at-most-once guard).
+    pub fn mark_shim_control_op_item_dispatched(
+        &self,
+        op_id: &str,
+        sub_index: i64,
+    ) -> Result<bool, StoreError> {
+        Ok(matches!(
+            self.claim_shim_control_op_item_for_dispatch(op_id, sub_index, false)?,
+            ControlOpDispatchClaim::Claimed
+        ))
+    }
+
+    fn read_control_op_row(
+        r: &rusqlite::Row<'_>,
+    ) -> rusqlite::Result<StoredShimControlOperationItem> {
+        Ok(StoredShimControlOperationItem {
+            op_id: r.get(0)?,
+            sub_index: r.get(1)?,
+            agent_id: r.get(2)?,
+            shim_generation_id: r.get(3)?,
+            shim_instance_id: r.get(4)?,
+            rpc_key: r.get(5)?,
+            rpc_id_num: r.get(6)?,
+            method: r.get(7)?,
+            target_field: r.get(8)?,
+            target_value: r.get(9)?,
+            request_payload: r.get(10)?,
+            status: r.get(11)?,
+            error_message: r.get(12)?,
+            resolved_at_shim_seq: r.get::<_, i64>(13)?.max(0) as u64,
+        })
+    }
+
+    /// Verifies that `(op_id, sub_index)` exists in `shim_control_operations` AND matches the
+    /// complete `(agent_id, shim_generation_id, shim_instance_id, rpc_key)` identity tuple
+    /// (`R44-02`). Returns `Ok(false)` when `(op_id, sub_index)` is missing or any column differs.
+    pub fn verify_control_op_item_binding(
+        &self,
+        op_id: &str,
+        sub_index: i64,
+        agent_id: &str,
+        shim_generation_id: Option<&str>,
+        shim_instance_id: &str,
+        rpc_key: &str,
+    ) -> Result<bool, StoreError> {
+        if op_id.trim().is_empty()
+            || sub_index < 0
+            || agent_id.trim().is_empty()
+            || shim_instance_id.trim().is_empty()
+            || rpc_key.trim().is_empty()
+            || shim_generation_id.is_some_and(|g| g.trim().is_empty())
+        {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let row: Option<(String, String, String, String)> = conn
+            .query_row(
+                "SELECT agent_id, shim_generation_id, shim_instance_id, rpc_key
+                 FROM shim_control_operations
+                 WHERE op_id = ?1 AND sub_index = ?2
+                 LIMIT 1",
+                params![op_id, sub_index],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((db_aid, db_gen, db_inst, db_rpc)) => {
+                db_aid == agent_id
+                    && db_inst == shim_instance_id
+                    && db_rpc == rpc_key
+                    && shim_generation_id.is_none_or(|g| db_gen == g)
+            }
+            None => false,
+        })
+    }
+
+    /// Atomically settles a persisted `shim_control_operations` item (`applied` | `rejected` |
+    /// `write_failed`) inside ONE `IMMEDIATE` SQLite transaction (`R37-01` / `R37-02` / `R38-02` /
+    /// `R38-03` / `R38-04`).
+    ///
+    /// - On `status == "applied"`: commits confirmed `(target_field, target_value)` onto `agents`
+    ///   ONLY when no strictly newer `rpc_id_num` for `(agent_id, target_field)` is already
+    ///   `applied` (`R38-02`), and returns the next still-`reserved` sub-item of the same `op_id`
+    ///   (if any) for crash-safe continuation (`R38-03`).
+    /// - On `status == "rejected"` or `"write_failed"`: atomically transitions ALL subsequent
+    ///   still-`reserved` sub-items (`sub_index > item.sub_index`) of the same `op_id` to
+    ///   `'cancelled'` and deletes their unsent `shim_rpc_bindings` inside the SAME transaction
+    ///   (`R38-03`).
+    /// - Any SQLite error rolls back the ENTIRE transaction cleanly (`R38-04`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_shim_control_op_item(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+        rpc_key: &str,
+        status: &str,
+        error_message: &str,
+        resolved_at_shim_seq: u64,
+    ) -> Result<Option<ControlOpSettleOutcome>, StoreError> {
+        self.settle_shim_control_op_item_inner(
+            None,
+            agent_id,
+            shim_generation_id,
+            shim_instance_id,
+            rpc_key,
+            status,
+            error_message,
+            resolved_at_shim_seq,
+        )
+    }
+
+    /// Strictly settles a control operation sub-item ONLY when the complete 6-tuple
+    /// `(op_id, sub_index, agent_id, shim_generation_id, shim_instance_id, rpc_key)` matches
+    /// verbatim in `shim_control_operations` (`R44-02`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_shim_control_op_item_verified(
+        &self,
+        op_id: &str,
+        sub_index: i64,
+        agent_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+        rpc_key: &str,
+        status: &str,
+        error_message: &str,
+        resolved_at_shim_seq: u64,
+    ) -> Result<Option<ControlOpSettleOutcome>, StoreError> {
+        if op_id.trim().is_empty() || sub_index < 0 {
+            return Ok(None);
+        }
+        self.settle_shim_control_op_item_inner(
+            Some((op_id, sub_index)),
+            agent_id,
+            shim_generation_id,
+            shim_instance_id,
+            rpc_key,
+            status,
+            error_message,
+            resolved_at_shim_seq,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_shim_control_op_item_inner(
+        &self,
+        expected_op: Option<(&str, i64)>,
+        agent_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+        rpc_key: &str,
+        status: &str,
+        error_message: &str,
+        resolved_at_shim_seq: u64,
+    ) -> Result<Option<ControlOpSettleOutcome>, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row: Option<StoredShimControlOperationItem> =
+            if let Some((exp_op_id, exp_sub_index)) = expected_op {
+                tx.query_row(
+                    "SELECT op_id, sub_index, agent_id, shim_generation_id, shim_instance_id,
+                        rpc_key, rpc_id_num, method, target_field, target_value, request_payload,
+                        status, error_message, resolved_at_shim_seq
+                 FROM shim_control_operations
+                 WHERE op_id = ?1
+                   AND sub_index = ?2
+                   AND agent_id = ?3
+                   AND shim_generation_id = ?4
+                   AND shim_instance_id = ?5
+                   AND rpc_key = ?6
+                 LIMIT 1",
+                    params![
+                        exp_op_id,
+                        exp_sub_index,
+                        agent_id,
+                        shim_generation_id,
+                        shim_instance_id,
+                        rpc_key,
+                    ],
+                    Self::read_control_op_row,
+                )
+                .optional()?
+            } else {
+                tx.query_row(
+                    "SELECT op_id, sub_index, agent_id, shim_generation_id, shim_instance_id,
+                        rpc_key, rpc_id_num, method, target_field, target_value, request_payload,
+                        status, error_message, resolved_at_shim_seq
+                 FROM shim_control_operations
+                 WHERE agent_id = ?1
+                   AND shim_generation_id = ?2
+                   AND shim_instance_id = ?3
+                   AND rpc_key = ?4
+                 LIMIT 1",
+                    params![agent_id, shim_generation_id, shim_instance_id, rpc_key],
+                    Self::read_control_op_row,
+                )
+                .optional()?
+            };
+        let Some(mut item) = row else {
+            return Ok(None);
+        };
+        let now_str = if item.target_field.is_empty() {
+            Utc::now().to_rfc3339()
+        } else {
+            Self::next_monotonic_field_timestamp_tx(&tx, agent_id, &[item.target_field.as_str()])?
+        };
+        let next_seq = item.resolved_at_shim_seq.max(resolved_at_shim_seq);
+        tx.execute(
+            "UPDATE shim_control_operations
+             SET status = ?1,
+                 error_message = ?2,
+                 resolved_at_shim_seq = MAX(resolved_at_shim_seq, ?3),
+                 shim_response_reclaimed = CASE
+                     WHEN status IN ('applied', 'rejected') AND ?1 IN ('applied', 'rejected')
+                     THEN shim_response_reclaimed
+                     ELSE 0
+                 END,
+                 updated_at = CASE
+                     WHEN status IN ('applied', 'rejected', 'write_failed', 'cancelled')
+                     THEN updated_at
+                     ELSE ?4
+                 END
+             WHERE op_id = ?5 AND sub_index = ?6",
+            params![
+                status,
+                error_message,
+                next_seq as i64,
+                now_str,
+                item.op_id,
+                item.sub_index,
+            ],
+        )?;
+        if next_seq > 0 {
+            tx.execute(
+                "UPDATE shim_rpc_bindings
+                 SET resolved_at_shim_seq = MAX(resolved_at_shim_seq, ?5)
+                 WHERE agent_id = ?1
+                   AND shim_generation_id = ?2
+                   AND shim_instance_id = ?3
+                   AND rpc_key = ?4",
+                params![
+                    agent_id,
+                    shim_generation_id,
+                    shim_instance_id,
+                    rpc_key,
+                    next_seq as i64,
+                ],
+            )?;
+        }
+        let mut applied_to_agent = false;
+        let mut next_reserved_item = None;
+        if status == "applied" {
+            if !item.target_field.is_empty() {
+                let item_op_seq: i64 = tx
+                    .query_row(
+                        "SELECT op_seq FROM shim_control_operations
+                         WHERE op_id = ?1 AND sub_index = ?2",
+                        params![item.op_id, item.sub_index],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0);
+                let current_field_ver: i64 = tx
+                    .query_row(
+                        "SELECT version FROM agent_field_versions
+                         WHERE agent_id = ?1 AND field = ?2",
+                        params![agent_id, item.target_field],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(0);
+                let superseded_same_instance: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM shim_control_operations
+                        WHERE agent_id = ?1
+                          AND shim_generation_id = ?2
+                          AND shim_instance_id = ?3
+                          AND target_field = ?4
+                          AND status = 'applied'
+                          AND rpc_id_num > ?5
+                     )",
+                    params![
+                        agent_id,
+                        shim_generation_id,
+                        shim_instance_id,
+                        item.target_field,
+                        item.rpc_id_num,
+                    ],
+                    |r| r.get::<_, i64>(0),
+                )? != 0;
+                // R40-04: Cross-instance globally monotonic field version guard — an older physical
+                // instance's delayed confirmation MUST still record `status = 'applied'` on its own
+                // operation row, but MUST NEVER overwrite `agents.<field>` once a strictly newer
+                // cross-instance operation (or local config write) has advanced `agent_field_versions`.
+                let superseded_cross_instance = if item_op_seq > 0 {
+                    current_field_ver >= item_op_seq
+                } else {
+                    current_field_ver > 0
+                };
+                if !superseded_same_instance && !superseded_cross_instance {
+                    applied_to_agent = true;
+                    match item.target_field.as_str() {
+                        "mode" => {
+                            if !item.target_value.is_empty() {
+                                tx.execute(
+                                    "UPDATE agents SET mode_json = ?1, updated_at = ?2 WHERE agent_id = ?3",
+                                    params![item.target_value, now_str, agent_id],
+                                )?;
+                            }
+                        }
+                        "model" => {
+                            let model_val = (!item.target_value.is_empty())
+                                .then_some(item.target_value.as_str());
+                            tx.execute(
+                                "UPDATE agents SET model = ?1, updated_at = ?2 WHERE agent_id = ?3",
+                                params![model_val, now_str, agent_id],
+                            )?;
+                        }
+                        "effort" => {
+                            let eff_val = (!item.target_value.is_empty())
+                                .then_some(item.target_value.as_str());
+                            tx.execute(
+                                "UPDATE agents SET effort_json = ?1, updated_at = ?2 WHERE agent_id = ?3",
+                                params![eff_val, now_str, agent_id],
+                            )?;
+                        }
+                        "fast_mode" => {
+                            let fm = if item.target_value == "true" || item.target_value == "1" {
+                                1_i64
+                            } else {
+                                0_i64
+                            };
+                            tx.execute(
+                                "UPDATE agents SET fast_mode = ?1, updated_at = ?2 WHERE agent_id = ?3",
+                                params![fm, now_str, agent_id],
+                            )?;
+                        }
+                        _ => {}
+                    }
+                    let committed_ver = if item_op_seq > 0 {
+                        item_op_seq
+                    } else {
+                        Self::allocate_next_field_version_tx(&tx)?
+                    };
+                    Self::advance_agent_field_version_tx(
+                        &tx,
+                        agent_id,
+                        &item.target_field,
+                        committed_ver,
+                        &now_str,
+                        &item.op_id,
+                    )?;
+                }
+            }
+            next_reserved_item = tx
+                .query_row(
+                    "SELECT op_id, sub_index, agent_id, shim_generation_id, shim_instance_id,
+                            rpc_key, rpc_id_num, method, target_field, target_value, request_payload,
+                            status, error_message, resolved_at_shim_seq
+                     FROM shim_control_operations
+                     WHERE op_id = ?1
+                       AND sub_index > ?2
+                       AND status = 'reserved'
+                     ORDER BY sub_index ASC
+                     LIMIT 1",
+                    params![item.op_id, item.sub_index],
+                    Self::read_control_op_row,
+                )
+                .optional()?;
+        } else if matches!(status, "rejected" | "write_failed" | "cancelled") {
+            let cancel_reason = if error_message.trim().is_empty() {
+                format!("cancelled after step {} failed ({status})", item.sub_index)
+            } else {
+                format!("cancelled after prior step failed: {error_message}")
+            };
+            let mut unsent_keys = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT rpc_key FROM shim_control_operations
+                     WHERE op_id = ?1 AND sub_index > ?2 AND status = 'reserved'",
+                )?;
+                let rows = stmt.query_map(params![item.op_id, item.sub_index], |r| {
+                    r.get::<_, String>(0)
+                })?;
+                for k in rows {
+                    unsent_keys.push(k?);
+                }
+            }
+            if !unsent_keys.is_empty() {
+                tx.execute(
+                    "UPDATE shim_control_operations
+                     SET status = 'cancelled',
+                         error_message = ?2,
+                         resolved_at_shim_seq = MAX(resolved_at_shim_seq, ?3),
+                         updated_at = ?4
+                     WHERE op_id = ?1 AND sub_index > ?5 AND status = 'reserved'",
+                    params![
+                        item.op_id,
+                        cancel_reason,
+                        next_seq as i64,
+                        now_str,
+                        item.sub_index,
+                    ],
+                )?;
+                for ukey in unsent_keys {
+                    tx.execute(
+                        "DELETE FROM shim_rpc_bindings
+                         WHERE agent_id = ?1
+                           AND shim_generation_id = ?2
+                           AND shim_instance_id = ?3
+                           AND rpc_key = ?4",
+                        params![agent_id, shim_generation_id, shim_instance_id, ukey],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        item.status = status.to_string();
+        item.error_message = error_message.to_string();
+        item.resolved_at_shim_seq = next_seq;
+        Ok(Some(ControlOpSettleOutcome {
+            item,
+            applied_to_agent,
+            next_reserved_item,
+        }))
+    }
+
+    /// Cold-reattach recovery scan (`R38-03` / `R39-01` / `R39-02`): inspects all operations on
+    /// `(agent_id, shim_generation_id, shim_instance_id)` that still have `'reserved'` or
+    /// `'dispatched'` sub-items.
+    /// - If any earlier sub-item failed with a non-superseded error (`rejected`, `write_failed`,
+    ///   or non-superseded `cancelled`), atomically cancels remaining `'reserved'` sub-items and
+    ///   cleans their unsent `shim_rpc_bindings`. (Superseded `'cancelled'` items do NOT abort
+    ///   subsequent steps on distinct fields!)
+    /// - Returns `(dispatched_items, resumable_reserved_items)` ordered by `rpc_id_num ASC,
+    ///   sub_index ASC`, where `dispatched_items` allows physical-shim `dispatched_control_ids`
+    ///   verification for crash-before-write recovery (`R39-02`), and `resumable_reserved_items`
+    ///   lists the lowest-index `'reserved'` sub-item of each op that currently has no in-flight
+    ///   `'dispatched'` item.
+    pub fn reconcile_and_list_pending_shim_control_ops(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+    ) -> Result<
+        (
+            Vec<StoredShimControlOperationItem>,
+            Vec<StoredShimControlOperationItem>,
+        ),
+        StoreError,
+    > {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now_str = Utc::now().to_rfc3339();
+        let mut op_ids = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT op_id
+                 FROM shim_control_operations
+                 WHERE agent_id = ?1
+                   AND shim_generation_id = ?2
+                   AND shim_instance_id = ?3
+                   AND status IN ('reserved', 'dispatched')
+                 GROUP BY op_id
+                 ORDER BY MIN(rpc_id_num) ASC, MIN(sub_index) ASC",
+            )?;
+            let rows = stmt.query_map(
+                params![agent_id, shim_generation_id, shim_instance_id],
+                |r| r.get::<_, String>(0),
+            )?;
+            for row in rows {
+                op_ids.push(row?);
+            }
+        }
+        let mut dispatched = Vec::new();
+        let mut resumable = Vec::new();
+        for op_id in op_ids {
+            let mut items = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT op_id, sub_index, agent_id, shim_generation_id, shim_instance_id,
+                            rpc_key, rpc_id_num, method, target_field, target_value, request_payload,
+                            status, error_message, resolved_at_shim_seq
+                     FROM shim_control_operations
+                     WHERE op_id = ?1
+                     ORDER BY sub_index ASC",
+                )?;
+                let rows = stmt.query_map(params![op_id], Self::read_control_op_row)?;
+                for row in rows {
+                    items.push(row?);
+                }
+            }
+            let blocking_failure = items.iter().find(|i| {
+                matches!(i.status.as_str(), "rejected" | "write_failed")
+                    || (i.status == "cancelled"
+                        && !i.error_message.starts_with(CONTROL_OP_SUPERSEDED_PREFIX))
+            });
+            if let Some(failed) = blocking_failure {
+                let cancel_reason = if failed.error_message.trim().is_empty() {
+                    format!(
+                        "cancelled after step {} failed ({})",
+                        failed.sub_index, failed.status
+                    )
+                } else {
+                    format!(
+                        "cancelled after prior step failed: {}",
+                        failed.error_message
+                    )
+                };
+                for rem in items.iter().filter(|i| i.status == "reserved") {
+                    tx.execute(
+                        "UPDATE shim_control_operations
+                         SET status = 'cancelled', error_message = ?2, updated_at = ?3
+                         WHERE op_id = ?1 AND sub_index = ?4 AND status = 'reserved'",
+                        params![rem.op_id, cancel_reason, now_str, rem.sub_index],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM shim_rpc_bindings
+                         WHERE agent_id = ?1
+                           AND shim_generation_id = ?2
+                           AND shim_instance_id = ?3
+                           AND rpc_key = ?4",
+                        params![agent_id, shim_generation_id, shim_instance_id, rem.rpc_key],
+                    )?;
+                }
+                for disp in items.into_iter().filter(|i| i.status == "dispatched") {
+                    dispatched.push(disp);
+                }
+            } else {
+                let mut has_dispatched = false;
+                let mut first_reserved = None;
+                for item in items {
+                    if item.status == "dispatched" {
+                        has_dispatched = true;
+                        dispatched.push(item);
+                    } else if item.status == "reserved" && first_reserved.is_none() {
+                        first_reserved = Some(item);
+                    }
+                }
+                if !has_dispatched && let Some(next_res) = first_reserved {
+                    resumable.push(next_res);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok((dispatched, resumable))
+    }
+
+    /// Cold-reattach recovery scan returning resumable `'reserved'` sub-items (`R38-03`).
+    pub fn reconcile_and_list_resumable_shim_control_ops(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+    ) -> Result<Vec<StoredShimControlOperationItem>, StoreError> {
+        let (_, resumable) = self.reconcile_and_list_pending_shim_control_ops(
+            agent_id,
+            shim_generation_id,
+            shim_instance_id,
+        )?;
+        Ok(resumable)
+    }
+
+    /// Terminates all still-pending (`'dispatched'` -> `'write_failed'`, `'reserved'` ->
+    /// `'cancelled'`) control operations when the supervised child process genuinely exits so no
+    /// operation hangs indefinitely in `'dispatched'` / `'reserved'` (`R38-03`).
+    pub fn fail_pending_shim_control_ops_on_exit(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+        error_message: &str,
+        resolved_at_shim_seq: u64,
+    ) -> Result<usize, StoreError> {
+        self.fail_pending_shim_control_ops_on_exit_excluding(
+            agent_id,
+            shim_generation_id,
+            shim_instance_id,
+            &[],
+            error_message,
+            resolved_at_shim_seq,
+        )
+    }
+
+    /// Same as [`Self::fail_pending_shim_control_ops_on_exit`], while strictly preserving any
+    /// `'dispatched'` row whose `rpc_key` is protected by an unsettled `R39-04` peer-confirmed
+    /// settlement handoff record (`excluded_rpc_keys`).
+    pub fn fail_pending_shim_control_ops_on_exit_excluding(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+        excluded_rpc_keys: &[String],
+        error_message: &str,
+        resolved_at_shim_seq: u64,
+    ) -> Result<usize, StoreError> {
+        let insp = self.inspect_control_settlement_handoff(Some(agent_id));
+        if insp.had_io_error {
+            // R40-05 fail-closed: never overwrite pending control ops to `write_failed` while
+            // any DB-bound control-settlement handoff file is unreadable or errored.
+            return Ok(0);
+        }
+        let mut excluded: std::collections::HashSet<String> = excluded_rpc_keys
+            .iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect();
+        for rec in insp.records {
+            if rec.shim_generation_id.trim() == shim_generation_id.trim()
+                && rec.shim_instance_id.trim() == shim_instance_id.trim()
+                && !rec.rpc_key.trim().is_empty()
+            {
+                excluded.insert(rec.rpc_key.trim().to_string());
+            }
+        }
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now_str = Utc::now().to_rfc3339();
+        let mut dispatched_targets: Vec<(String, i64)> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT op_id, sub_index, rpc_key
+                 FROM shim_control_operations
+                 WHERE agent_id = ?1
+                   AND shim_generation_id = ?2
+                   AND shim_instance_id = ?3
+                   AND status = 'dispatched'",
+            )?;
+            let rows = stmt.query_map(
+                params![agent_id, shim_generation_id, shim_instance_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )?;
+            for row in rows {
+                let (oid, sidx, rkey) = row?;
+                if !excluded.contains(rkey.trim()) {
+                    dispatched_targets.push((oid, sidx));
+                }
+            }
+        }
+        let mut c1 = 0usize;
+        for (oid, sidx) in dispatched_targets {
+            c1 += tx.execute(
+                "UPDATE shim_control_operations
+                 SET status = 'write_failed',
+                     error_message = ?3,
+                     resolved_at_shim_seq = MAX(resolved_at_shim_seq, ?4),
+                     updated_at = ?5
+                 WHERE op_id = ?1 AND sub_index = ?2 AND status = 'dispatched'",
+                params![
+                    oid,
+                    sidx,
+                    error_message,
+                    resolved_at_shim_seq as i64,
+                    now_str,
+                ],
+            )?;
+        }
+        let mut reserved_keys = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT rpc_key
+                 FROM shim_control_operations
+                 WHERE agent_id = ?1
+                   AND shim_generation_id = ?2
+                   AND shim_instance_id = ?3
+                   AND status = 'reserved'",
+            )?;
+            let rows = stmt.query_map(
+                params![agent_id, shim_generation_id, shim_instance_id],
+                |r| r.get::<_, String>(0),
+            )?;
+            for row in rows {
+                reserved_keys.push(row?);
+            }
+        }
+        let cancel_msg = format!("cancelled because child process exited: {error_message}");
+        let c2 = tx.execute(
+            "UPDATE shim_control_operations
+             SET status = 'cancelled',
+                 error_message = ?4,
+                 resolved_at_shim_seq = MAX(resolved_at_shim_seq, ?5),
+                 updated_at = ?6
+             WHERE agent_id = ?1
+               AND shim_generation_id = ?2
+               AND shim_instance_id = ?3
+               AND status = 'reserved'",
+            params![
+                agent_id,
+                shim_generation_id,
+                shim_instance_id,
+                cancel_msg,
+                resolved_at_shim_seq as i64,
+                now_str,
+            ],
+        )?;
+        for ukey in reserved_keys {
+            tx.execute(
+                "DELETE FROM shim_rpc_bindings
+                 WHERE agent_id = ?1
+                   AND shim_generation_id = ?2
+                   AND shim_instance_id = ?3
+                   AND rpc_key = ?4",
+                params![agent_id, shim_generation_id, shim_instance_id, ukey],
+            )?;
+        }
+        tx.commit()?;
+        Ok(c1 + c2)
+    }
+
+    /// Converges all pending control operations belonging to confirmed-dead physical shim
+    /// instances of `agent_id` (`R39-03` / `R39-04`):
+    /// - Optionally skips a currently live `(keep_sgen, keep_inst)` instance when replacing a
+    ///   prior generation.
+    /// - Strictly preserves any `'dispatched'` item whose `(shim_generation_id, shim_instance_id,
+    ///   rpc_key)` is protected by an unsettled `R39-04` handoff record (`excluded_keys`).
+    /// - Transitions all other `'dispatched'` -> `'write_failed'` and `'reserved'` -> `'cancelled'`
+    ///   (deleting unsent `shim_rpc_bindings`).
+    pub fn fail_pending_shim_control_ops_for_dead_agent(
+        &self,
+        agent_id: &str,
+        keep_gen_inst: Option<(&str, &str)>,
+        excluded_keys: &[(String, String, String)],
+        error_message: &str,
+    ) -> Result<usize, StoreError> {
+        let excluded: std::collections::HashSet<(&str, &str, &str)> = excluded_keys
+            .iter()
+            .map(|(g, i, k)| (g.trim(), i.trim(), k.trim()))
+            .collect();
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let now_str = Utc::now().to_rfc3339();
+        let mut dispatched_targets: Vec<(String, i64)> = Vec::new();
+        let mut reserved_targets: Vec<(String, i64, String, String, String)> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT op_id, sub_index, shim_generation_id, shim_instance_id, rpc_key, status
+                 FROM shim_control_operations
+                 WHERE agent_id = ?1
+                   AND status IN ('dispatched', 'reserved')",
+            )?;
+            let rows = stmt.query_map(params![agent_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?;
+            for row in rows {
+                let (oid, sidx, sgen, sinst, rkey, status) = row?;
+                if let Some((kg, ki)) = keep_gen_inst
+                    && sgen == kg
+                    && sinst == ki
+                {
+                    continue;
+                }
+                if status == "dispatched" {
+                    if !excluded.contains(&(sgen.trim(), sinst.trim(), rkey.trim())) {
+                        dispatched_targets.push((oid, sidx));
+                    }
+                } else if status == "reserved" {
+                    reserved_targets.push((oid, sidx, sgen, sinst, rkey));
+                }
+            }
+        }
+        let mut changed = 0usize;
+        for (oid, sidx) in dispatched_targets {
+            changed += tx.execute(
+                "UPDATE shim_control_operations
+                 SET status = 'write_failed',
+                     error_message = ?3,
+                     updated_at = ?4
+                 WHERE op_id = ?1 AND sub_index = ?2 AND status = 'dispatched'",
+                params![oid, sidx, error_message, now_str],
+            )?;
+        }
+        let cancel_msg = format!("cancelled because child process exited: {error_message}");
+        for (oid, sidx, sgen, sinst, rkey) in reserved_targets {
+            changed += tx.execute(
+                "UPDATE shim_control_operations
+                 SET status = 'cancelled',
+                     error_message = ?3,
+                     updated_at = ?4
+                 WHERE op_id = ?1 AND sub_index = ?2 AND status = 'reserved'",
+                params![oid, sidx, cancel_msg, now_str],
+            )?;
+            tx.execute(
+                "DELETE FROM shim_rpc_bindings
+                 WHERE agent_id = ?1
+                   AND shim_generation_id = ?2
+                   AND shim_instance_id = ?3
+                   AND rpc_key = ?4",
+                params![agent_id, sgen, sinst, rkey],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Lists terminal (`applied` / `rejected`) control operation items whose shim-side `0600`
+    /// control-response ledger has not yet been confirmed reclaimed (`shim_response_reclaimed = 0`)
+    /// (`R41-04`).
+    pub fn list_unreclaimed_settled_control_ops(
+        &self,
+        agent_id: Option<&str>,
+        shim_instance_id: Option<&str>,
+    ) -> Result<Vec<StoredShimControlOperationItem>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut out = Vec::new();
+        match (agent_id, shim_instance_id) {
+            (Some(aid), Some(sinst)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT op_id, sub_index, agent_id, shim_generation_id, shim_instance_id,
+                            rpc_key, rpc_id_num, method, target_field, target_value, request_payload,
+                            status, error_message, resolved_at_shim_seq
+                     FROM shim_control_operations
+                     WHERE agent_id = ?1
+                       AND shim_instance_id = ?2
+                       AND status IN ('applied', 'rejected')
+                       AND shim_response_reclaimed = 0
+                     ORDER BY op_seq ASC, sub_index ASC",
+                )?;
+                for row in stmt.query_map(params![aid, sinst], Self::read_control_op_row)? {
+                    out.push(row?);
+                }
+            }
+            (Some(aid), None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT op_id, sub_index, agent_id, shim_generation_id, shim_instance_id,
+                            rpc_key, rpc_id_num, method, target_field, target_value, request_payload,
+                            status, error_message, resolved_at_shim_seq
+                     FROM shim_control_operations
+                     WHERE agent_id = ?1
+                       AND status IN ('applied', 'rejected')
+                       AND shim_response_reclaimed = 0
+                     ORDER BY op_seq ASC, sub_index ASC",
+                )?;
+                for row in stmt.query_map(params![aid], Self::read_control_op_row)? {
+                    out.push(row?);
+                }
+            }
+            (None, Some(sinst)) => {
+                let mut stmt = conn.prepare(
+                    "SELECT op_id, sub_index, agent_id, shim_generation_id, shim_instance_id,
+                            rpc_key, rpc_id_num, method, target_field, target_value, request_payload,
+                            status, error_message, resolved_at_shim_seq
+                     FROM shim_control_operations
+                     WHERE shim_instance_id = ?1
+                       AND status IN ('applied', 'rejected')
+                       AND shim_response_reclaimed = 0
+                     ORDER BY op_seq ASC, sub_index ASC",
+                )?;
+                for row in stmt.query_map(params![sinst], Self::read_control_op_row)? {
+                    out.push(row?);
+                }
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT op_id, sub_index, agent_id, shim_generation_id, shim_instance_id,
+                            rpc_key, rpc_id_num, method, target_field, target_value, request_payload,
+                            status, error_message, resolved_at_shim_seq
+                     FROM shim_control_operations
+                     WHERE status IN ('applied', 'rejected')
+                       AND shim_response_reclaimed = 0
+                     ORDER BY op_seq ASC, sub_index ASC",
+                )?;
+                for row in stmt.query_map([], Self::read_control_op_row)? {
+                    out.push(row?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lists all `rpc_key`s for `shim_instance_id` that have already reached a peer-confirmed
+    /// terminal status (`applied` / `rejected`) in SQLite (`R41-04`).
+    pub fn list_settled_control_rpc_keys_for_instance(
+        &self,
+        agent_id: Option<&str>,
+        shim_instance_id: &str,
+    ) -> Result<std::collections::HashSet<String>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut out = std::collections::HashSet::new();
+        if let Some(aid) = agent_id {
+            let mut stmt = conn.prepare(
+                "SELECT rpc_key
+                 FROM shim_control_operations
+                 WHERE agent_id = ?1
+                   AND shim_instance_id = ?2
+                   AND status IN ('applied', 'rejected')",
+            )?;
+            for row in stmt.query_map(params![aid, shim_instance_id], |r| r.get::<_, String>(0))? {
+                let k = row?;
+                if !k.trim().is_empty() {
+                    out.insert(k);
+                }
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT rpc_key
+                 FROM shim_control_operations
+                 WHERE shim_instance_id = ?1
+                   AND status IN ('applied', 'rejected')",
+            )?;
+            for row in stmt.query_map(params![shim_instance_id], |r| r.get::<_, String>(0))? {
+                let k = row?;
+                if !k.trim().is_empty() {
+                    out.insert(k);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Marks specific settled `(agent_id, shim_instance_id, rpc_key)` control operations as
+    /// confirmed reclaimed on the shim side (`shim_response_reclaimed = 1`; `R41-04`).
+    pub fn mark_shim_control_responses_reclaimed(
+        &self,
+        agent_id: &str,
+        shim_instance_id: &str,
+        rpc_keys: &[String],
+    ) -> Result<usize, StoreError> {
+        if rpc_keys.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut changed = 0usize;
+        for key in rpc_keys {
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            changed += tx.execute(
+                "UPDATE shim_control_operations
+                 SET shim_response_reclaimed = 1
+                 WHERE agent_id = ?1
+                   AND shim_instance_id = ?2
+                   AND rpc_key = ?3
+                   AND status IN ('applied', 'rejected')
+                   AND shim_response_reclaimed = 0",
+                params![agent_id, shim_instance_id, trimmed],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Marks all settled (`applied` / `rejected`) control operations for `(agent_id, shim_instance_id)`
+    /// as reclaimed (`shim_response_reclaimed = 1`) once zero response ledger files remain on disk
+    /// for that dead physical instance (`R41-04`).
+    pub fn mark_all_settled_shim_control_responses_reclaimed(
+        &self,
+        agent_id: &str,
+        shim_instance_id: &str,
+    ) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let changed = conn.execute(
+            "UPDATE shim_control_operations
+             SET shim_response_reclaimed = 1
+             WHERE agent_id = ?1
+               AND shim_instance_id = ?2
+               AND status IN ('applied', 'rejected')
+               AND shim_response_reclaimed = 0",
+            params![agent_id, shim_instance_id],
+        )?;
+        Ok(changed)
+    }
+
+    /// Derives the DB-isolated `0600` primary control-settlement handoff log path
+    /// (`<db_path>.control-settlement.jsonl`) for `R39-04` / `R40-05` / `R41-05`. Returns `None`
+    /// for pure in-memory DBs.
+    pub fn control_settlement_handoff_path(&self) -> Option<std::path::PathBuf> {
+        let p = self.db_path.as_deref()?;
+        let mut os = p.as_os_str().to_os_string();
+        os.push(".control-settlement.jsonl");
+        Some(std::path::PathBuf::from(os))
+    }
+
+    fn sha256_hex_handoff_digest(digest: [u8; 32]) -> String {
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        hex
+    }
+
+    fn sha256_hex_handoff(data: &[u8]) -> String {
+        use sha2::Digest as _;
+        Self::sha256_hex_handoff_digest(sha2::Sha256::digest(data).into())
+    }
+
+    /// Serializes `records` plus a mandatory trailing self-seal frame into a single atomic JSONL
+    /// payload (`R42-03`). Eliminates the two-file `.seal` split-brain commit window.
+    fn encode_self_sealed_control_handoff_jsonl(
+        records: &[DurableControlSettlementRecord],
+    ) -> std::io::Result<String> {
+        #[derive(Serialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum FrameRef<'a> {
+            Record {
+                record: &'a DurableControlSettlementRecord,
+            },
+            Seal {
+                version: u32,
+                record_count: u64,
+                payload_bytes: u64,
+                payload_sha256: &'a str,
+            },
+        }
+        if records.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot encode empty self-sealed control-settlement handoff",
+            ));
+        }
+        let mut payload = String::new();
+        for rec in records {
+            let line = serde_json::to_string(&FrameRef::Record { record: rec }).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("serialize control-settlement handoff record failed: {e}"),
+                )
+            })?;
+            payload.push_str(&line);
+            payload.push('\n');
+        }
+        let payload_bytes = payload.len() as u64;
+        let payload_sha256 = Self::sha256_hex_handoff(payload.as_bytes());
+        let seal_line = serde_json::to_string(&FrameRef::Seal {
+            version: 1,
+            record_count: records.len() as u64,
+            payload_bytes,
+            payload_sha256: &payload_sha256,
+        })
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("serialize control-settlement handoff self-seal failed: {e}"),
+            )
+        })?;
+        payload.push_str(&seal_line);
+        payload.push('\n');
+        Ok(payload)
+    }
+
+    fn parse_control_handoff_jsonl_bytes(
+        bytes: &[u8],
+    ) -> std::io::Result<Vec<DurableControlSettlementRecord>> {
+        use sha2::Digest as _;
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum FrameOwned {
+            Record {
+                record: DurableControlSettlementRecord,
+            },
+            Seal {
+                version: u32,
+                record_count: u64,
+                payload_bytes: u64,
+                payload_sha256: String,
+            },
+        }
+        if bytes.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "existing control-settlement handoff file is 0 bytes (truncated)",
+            ));
+        }
+        if !bytes.ends_with(b"\n") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "control-settlement handoff missing trailing newline (truncated)",
+            ));
+        }
+        let lines: Vec<&[u8]> = bytes.split_inclusive(|&b| b == b'\n').collect();
+        if lines.len() < 2 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "control-settlement handoff missing trailing seal frame or records",
+            ));
+        }
+        let last_idx = lines.len() - 1;
+        let mut out = Vec::with_capacity(last_idx);
+        let mut actual_payload_bytes: u64 = 0;
+        let mut payload_hasher = sha2::Sha256::new();
+        for (idx, line_bytes) in lines.iter().enumerate() {
+            let line_str = std::str::from_utf8(line_bytes).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("invalid utf8 in control-settlement handoff: {e}"),
+                )
+            })?;
+            let Some(body) = line_str.strip_suffix('\n') else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "control-settlement handoff line missing newline",
+                ));
+            };
+            if body.trim().is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unexpected empty line in control-settlement handoff",
+                ));
+            }
+            let frame: FrameOwned = serde_json::from_str(body).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("corrupt control-settlement handoff frame: {e}"),
+                )
+            })?;
+            if idx < last_idx {
+                match frame {
+                    FrameOwned::Record { record } => {
+                        if record.version != 1
+                            || record.agent_id.trim().is_empty()
+                            || record.shim_generation_id.trim().is_empty()
+                            || record.shim_instance_id.trim().is_empty()
+                            || record.op_id.trim().is_empty()
+                            || record.sub_index < 0
+                            || record.rpc_key.trim().is_empty()
+                            || !matches!(
+                                record.status.as_str(),
+                                "applied" | "rejected" | "write_failed" | "cancelled"
+                            )
+                        {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "invalid control-settlement handoff record fields",
+                            ));
+                        }
+                        actual_payload_bytes =
+                            actual_payload_bytes.saturating_add(line_bytes.len() as u64);
+                        payload_hasher.update(line_bytes);
+                        out.push(record);
+                    }
+                    FrameOwned::Seal { .. } => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "unexpected mid-file seal frame in control-settlement handoff",
+                        ));
+                    }
+                }
+            } else {
+                match frame {
+                    FrameOwned::Seal {
+                        version,
+                        record_count,
+                        payload_bytes,
+                        payload_sha256,
+                    } => {
+                        let actual_sha = Self::sha256_hex_handoff_digest(
+                            payload_hasher.clone().finalize().into(),
+                        );
+                        if version != 1
+                            || record_count == 0
+                            || record_count != out.len() as u64
+                            || payload_bytes == 0
+                            || payload_bytes != actual_payload_bytes
+                            || payload_sha256.len() != 64
+                            || payload_sha256 != actual_sha
+                        {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "control-settlement handoff self-seal mismatch (truncated or modified)",
+                            ));
+                        }
+                    }
+                    FrameOwned::Record { .. } => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "control-settlement handoff missing trailing seal frame",
+                        ));
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "existing control-settlement handoff has 0 valid records (truncated)",
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Legacy (pre-R42) companion `0600` integrity seal path (`<handoff_path>.seal`), retained
+    /// solely for strict upgrade verification, atomic migration, and orphaned-seal fail-closed
+    /// protection (`R43-02`). New writes NEVER create `.seal` files.
+    pub fn legacy_control_settlement_seal_path(path: &Path) -> std::path::PathBuf {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".seal");
+        std::path::PathBuf::from(os)
+    }
+
+    fn read_legacy_control_handoff_seal_strict(
+        seal_path: &Path,
+    ) -> std::io::Result<(u64, u64, String)> {
+        #[derive(Deserialize)]
+        struct LegacySealOwned {
+            version: u32,
+            record_count: u64,
+            byte_len: u64,
+            sha256: String,
+        }
+        let meta = std::fs::symlink_metadata(seal_path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "legacy control-settlement seal path is symlink or non-file",
+            ));
+        }
+        let raw = std::fs::read_to_string(seal_path)?;
+        let seal: LegacySealOwned = serde_json::from_str(raw.trim()).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("corrupt legacy control-settlement seal: {e}"),
+            )
+        })?;
+        if seal.version != 1
+            || seal.record_count == 0
+            || seal.byte_len == 0
+            || seal.sha256.len() != 64
+            || !seal.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid legacy control-settlement seal fields",
+            ));
+        }
+        Ok((seal.record_count, seal.byte_len, seal.sha256))
+    }
+
+    fn parse_legacy_raw_control_handoff_jsonl_bytes(
+        bytes: &[u8],
+    ) -> std::io::Result<Vec<DurableControlSettlementRecord>> {
+        if bytes.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "existing legacy control-settlement handoff file is 0 bytes (truncated)",
+            ));
+        }
+        if !bytes.ends_with(b"\n") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "legacy control-settlement handoff missing trailing newline (truncated)",
+            ));
+        }
+        let raw = std::str::from_utf8(bytes).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid utf8 in legacy control-settlement handoff: {e}"),
+            )
+        })?;
+        let mut out = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "unexpected empty line in legacy control-settlement handoff",
+                ));
+            }
+            let rec: DurableControlSettlementRecord =
+                serde_json::from_str(trimmed).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("corrupt legacy control-settlement handoff record: {e}"),
+                    )
+                })?;
+            if rec.version != 1
+                || rec.agent_id.trim().is_empty()
+                || rec.shim_generation_id.trim().is_empty()
+                || rec.shim_instance_id.trim().is_empty()
+                || rec.op_id.trim().is_empty()
+                || rec.sub_index < 0
+                || rec.rpc_key.trim().is_empty()
+                || !matches!(
+                    rec.status.as_str(),
+                    "applied" | "rejected" | "write_failed" | "cancelled"
+                )
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid legacy control-settlement handoff record fields",
+                ));
+            }
+            out.push(rec);
+        }
+        if out.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "existing legacy control-settlement handoff has 0 valid records (truncated)",
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Strictly verifies EVERY handoff record's complete 6-tuple identity
+    /// `(agent_id, shim_generation_id, shim_instance_id, op_id, sub_index, rpc_key)` against
+    /// `shim_control_operations` BEFORE migrating any legacy pair OR settling any SQLite row
+    /// (`R44-02`). Missing `(op_id, sub_index)` or any column mismatch fails closed!
+    fn verify_handoff_db_bindings(
+        &self,
+        records: &[DurableControlSettlementRecord],
+    ) -> std::io::Result<()> {
+        let conn = self.conn.lock().map_err(|_| {
+            std::io::Error::other("sqlite connection lock poisoned during handoff binding check")
+        })?;
+        for rec in records {
+            if rec.sub_index < 0
+                || rec.agent_id.trim().is_empty()
+                || rec.shim_generation_id.trim().is_empty()
+                || rec.shim_instance_id.trim().is_empty()
+                || rec.op_id.trim().is_empty()
+                || rec.rpc_key.trim().is_empty()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "control-settlement handoff record missing required 6-tuple identity fields",
+                ));
+            }
+            let row: Option<(String, String, String, String)> = conn
+                .query_row(
+                    "SELECT agent_id, shim_generation_id, shim_instance_id, rpc_key
+                     FROM shim_control_operations
+                     WHERE op_id = ?1 AND sub_index = ?2
+                     LIMIT 1",
+                    params![rec.op_id, rec.sub_index],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(|e| std::io::Error::other(format!("handoff binding query failed: {e}")))?;
+            match row {
+                Some((db_aid, db_gen, db_inst, db_rpc))
+                    if db_aid == rec.agent_id
+                        && db_gen == rec.shim_generation_id
+                        && db_inst == rec.shim_instance_id
+                        && db_rpc == rec.rpc_key => {}
+                Some(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "control-settlement handoff record 6-tuple binding mismatch",
+                    ));
+                }
+                None => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "control-settlement handoff record references unknown (op_id, sub_index)",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn control_settlement_spill_path(db_path: &Path) -> std::path::PathBuf {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(format!(
+            ".control-settlement.spill-{}.jsonl",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::path::PathBuf::from(os)
+    }
+
+    /// Discovers ALL DB-isolated handoff files (primary `<db>.control-settlement.jsonl` plus any
+    /// overflow `<db>.control-settlement.spill-*.jsonl`, AND any legacy orphaned `.jsonl.seal`
+    /// files whose data file is temporarily missing, ignoring `.tmp.` staging files) (`R40-05` /
+    /// `R41-05` / `R42-03` / `R43-02`).
+    fn list_control_handoff_files_unlocked(
+        db_path: &Path,
+    ) -> std::io::Result<Vec<std::path::PathBuf>> {
+        let Some(parent) = db_path.parent() else {
+            return Ok(Vec::new());
+        };
+        let Some(db_name) = db_path.file_name().and_then(|n| n.to_str()) else {
+            return Ok(Vec::new());
+        };
+        let primary_name = format!("{db_name}.control-settlement.jsonl");
+        let spill_prefix = format!("{db_name}.control-settlement.spill-");
+        let entries = match std::fs::read_dir(parent) {
+            Ok(it) => it,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut primary = None;
+        let mut spills = std::collections::BTreeSet::new();
+        for entry_res in entries {
+            let entry = entry_res?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.contains(".tmp.") {
+                continue;
+            }
+            let logical_name = name_str.strip_suffix(".seal").unwrap_or(name_str);
+            if logical_name == primary_name {
+                primary = Some(parent.join(logical_name));
+            } else if logical_name.starts_with(&spill_prefix) && logical_name.ends_with(".jsonl") {
+                spills.insert(parent.join(logical_name));
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(p) = primary {
+            out.push(p);
+        }
+        out.extend(spills);
+        Ok(out)
+    }
+
+    /// Strictly reads and verifies a single `0600` handoff file (`R40-05` / `R41-05` / `R42-03` /
+    /// `R43-02`). Handles BOTH current single-file self-sealed JSONL and legacy Round 42 `(raw
+    /// JSONL + 0600 .seal)` upgrade pairs:
+    /// - Data absent & `.seal` absent -> `Ok(Vec::new())`
+    /// - Data absent & `.seal` present (orphaned legacy `.seal`) -> `Err` (fail-closed!)
+    /// - Data present & `.seal` absent -> strict single-file self-sealed verification
+    /// - Data present & `.seal` present -> if data is already valid self-sealed JSONL (interrupted
+    ///   migration tail), removes stale `.seal` and returns records; otherwise strictly verifies
+    ///   legacy `.seal`, raw JSONL records, and SQLite operation/instance bindings, then atomically
+    ///   migrates via `tmp + sync_all + rename(tmp -> data)` and unlinks `.seal`!
+    fn read_control_handoff_file_strict_with_store(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<Vec<DurableControlSettlementRecord>> {
+        let seal_path = Self::legacy_control_settlement_seal_path(path);
+        let seal_exists = match std::fs::symlink_metadata(&seal_path) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if seal_exists {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "legacy sealed control-settlement handoff file is missing (orphaned .seal)",
+                    ));
+                }
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(e),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "control-settlement handoff path is symlink or non-file",
+            ));
+        }
+        let bytes = std::fs::read(path)?;
+        if !seal_exists {
+            let records = Self::parse_control_handoff_jsonl_bytes(&bytes)?;
+            self.verify_handoff_db_bindings(&records)?;
+            return Ok(records);
+        }
+        // Both `path` and legacy `.seal` exist:
+        // (1) Interrupted migration where `rename(tmp -> path)` already committed valid
+        //     self-sealed JSONL before `remove_file(seal)` ran -> verify 6-tuple DB bindings AND
+        //     propagate any non-`NotFound` `.seal` deletion failure (`R44-02` / `R44-04`) so the
+        //     self-sealed data file is NEVER deleted ahead of an unremovable `.seal`!
+        if let Ok(records) = Self::parse_control_handoff_jsonl_bytes(&bytes) {
+            self.verify_handoff_db_bindings(&records)?;
+            match std::fs::remove_file(&seal_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            #[cfg(unix)]
+            if let Some(parent) = seal_path.parent()
+                && let Ok(dir) = std::fs::File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
+            return Ok(records);
+        }
+        // (2) Authentic legacy Round 42 `(raw JSONL + 0600 .seal)` pair: verify `.seal`, raw
+        //     records, SHA-256/count/len (or legal forward-append prefix WITH exact prefix record
+        //     count `R44-03`), and complete 6-tuple DB bindings (`R44-02`) BEFORE atomically
+        //     migrating to single-file self-sealed JSONL!
+        let (seal_count, seal_len, seal_sha) =
+            Self::read_legacy_control_handoff_seal_strict(&seal_path)?;
+        let records = Self::parse_legacy_raw_control_handoff_jsonl_bytes(&bytes)?;
+        let actual_len = bytes.len() as u64;
+        let actual_count = records.len() as u64;
+        let actual_sha = Self::sha256_hex_handoff(&bytes);
+        let exact_match = actual_len == seal_len
+            && actual_count == seal_count
+            && actual_sha.eq_ignore_ascii_case(&seal_sha);
+        let forward_append_match = !exact_match
+            && actual_len > seal_len
+            && actual_count > seal_count
+            && usize::try_from(seal_len).ok().is_some_and(|prefix_len| {
+                bytes.get(..prefix_len).is_some_and(|prefix| {
+                    prefix.ends_with(b"\n")
+                        && Self::sha256_hex_handoff(prefix).eq_ignore_ascii_case(&seal_sha)
+                        && Self::parse_legacy_raw_control_handoff_jsonl_bytes(prefix)
+                            .is_ok_and(|prefix_recs| prefix_recs.len() as u64 == seal_count)
+                })
+            });
+        if !exact_match && !forward_append_match {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "legacy control-settlement handoff seal mismatch (truncated or modified)",
+            ));
+        }
+        self.verify_handoff_db_bindings(&records)?;
+        Self::write_control_handoff_records_unlocked(path, &records)?;
+        match std::fs::remove_file(&seal_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        #[cfg(unix)]
+        if let Some(parent) = seal_path.parent()
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+        Ok(records)
+    }
+
+    fn merge_handoff_record(
+        records: &mut Vec<DurableControlSettlementRecord>,
+        rec: DurableControlSettlementRecord,
+    ) {
+        if let Some(existing) = records.iter_mut().find(|r| {
+            r.agent_id == rec.agent_id
+                && r.shim_generation_id == rec.shim_generation_id
+                && r.shim_instance_id == rec.shim_instance_id
+                && r.op_id == rec.op_id
+                && r.sub_index == rec.sub_index
+                && r.rpc_key == rec.rpc_key
+        }) {
+            existing.frame_seq = existing.frame_seq.max(rec.frame_seq);
+            if !rec.target_field.is_empty() {
+                existing.target_field = rec.target_field;
+                existing.target_value = rec.target_value;
+            }
+            existing.status = rec.status;
+            existing.error_message = rec.error_message;
+        } else {
+            records.push(rec);
+        }
+    }
+
+    /// Atomically writes a single-file `0600` self-sealed control-settlement handoff file via ONE
+    /// POSIX `rename` (`tmp + sync_all + rename + dir sync_all`), or removes `legacy_seal` FIRST
+    /// and ONLY THEN removes `path` when `records` is empty (`R42-03` / `R44-04`). Leaves the
+    /// prior file 100% intact if `.seal` removal or atomic replace fails.
+    fn write_control_handoff_records_unlocked(
+        path: &Path,
+        records: &[DurableControlSettlementRecord],
+    ) -> std::io::Result<()> {
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && (meta.file_type().is_symlink() || !meta.is_file())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing symlink or non-file control-settlement handoff path",
+            ));
+        }
+        if records.is_empty() {
+            // R44-04: ALWAYS unlink & durably sync any legacy `.seal` BEFORE deleting `path` so
+            // a transient `.seal` removal error can NEVER create a self-inflicted orphaned `.seal`.
+            let legacy_seal = Self::legacy_control_settlement_seal_path(path);
+            match std::fs::remove_file(&legacy_seal) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            #[cfg(unix)]
+            if let Some(parent) = legacy_seal.parent()
+                && let Ok(dir) = std::fs::File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            #[cfg(unix)]
+            if let Some(parent) = path.parent()
+                && let Ok(dir) = std::fs::File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
+            return Ok(());
+        }
+        let encoded = Self::encode_self_sealed_control_handoff_jsonl(records)?;
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(format!(
+            ".tmp.{}.{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let tmp_path = std::path::PathBuf::from(tmp_os);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        use std::io::Write as _;
+        if let Err(err) = file
+            .write_all(encoded.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        drop(file);
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        #[cfg(unix)]
+        if let Some(parent) = path.parent()
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+
+    /// Persists a peer-confirmed control settlement handoff record into a single-file `0600`
+    /// POSIX-atomic self-sealed JSONL file (`R39-04` / `R40-05` / `R41-05` / `R42-03`):
+    /// - When `<db_path>.control-settlement.jsonl` is absent or strictly valid self-sealed JSONL,
+    ///   merges `rec` and commits via one atomic `tmp + sync_all + rename`.
+    /// - When the primary file is unreadable (`chmod 000`), 0-byte truncated, corrupt, symlinked,
+    ///   or cannot be atomically replaced, NEVER touches/truncates/unlinks it — instead updates an
+    ///   existing healthy `.spill-*.jsonl` atomically or creates a fresh isolated `0600`
+    ///   self-sealed `<db_path>.control-settlement.spill-<uuid>.jsonl`!
+    pub fn persist_control_settlement_handoff(
+        &self,
+        rec: &DurableControlSettlementRecord,
+    ) -> Result<(), StoreError> {
+        let Some(db_path) = self.db_path.as_deref() else {
+            return Ok(());
+        };
+        let Some(primary_path) = self.control_settlement_handoff_path() else {
+            return Ok(());
+        };
+        let _guard = self
+            .control_handoff_io_lock
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        if let Ok(mut existing) = self.read_control_handoff_file_strict_with_store(&primary_path) {
+            Self::merge_handoff_record(&mut existing, rec.clone());
+            if Self::write_control_handoff_records_unlocked(&primary_path, &existing).is_ok() {
+                return Ok(());
+            }
+        }
+        // Primary handoff path is unreadable/truncated/corrupt/unwritable: NEVER overwrite or
+        // unlink it. Deduplicate against or atomically update an existing healthy `.spill-*.jsonl`
+        // file if present; otherwise atomically create a fresh isolated `0600` self-sealed spill.
+        if let Ok(files) = Self::list_control_handoff_files_unlocked(db_path) {
+            let mut last_writable_spill: Option<(
+                std::path::PathBuf,
+                Vec<DurableControlSettlementRecord>,
+            )> = None;
+            for path in files {
+                if path == primary_path {
+                    continue;
+                }
+                if let Ok(existing) = self.read_control_handoff_file_strict_with_store(&path) {
+                    if existing.iter().any(|e| {
+                        e.agent_id == rec.agent_id
+                            && e.shim_generation_id == rec.shim_generation_id
+                            && e.shim_instance_id == rec.shim_instance_id
+                            && e.op_id == rec.op_id
+                            && e.sub_index == rec.sub_index
+                            && e.rpc_key == rec.rpc_key
+                            && e.status == rec.status
+                    }) {
+                        return Ok(());
+                    }
+                    last_writable_spill = Some((path, existing));
+                }
+            }
+            if let Some((spill, mut existing)) = last_writable_spill {
+                Self::merge_handoff_record(&mut existing, rec.clone());
+                if Self::write_control_handoff_records_unlocked(&spill, &existing).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let spill_path = Self::control_settlement_spill_path(db_path);
+        Self::write_control_handoff_records_unlocked(&spill_path, std::slice::from_ref(rec))?;
+        Ok(())
+    }
+
+    /// Inspects ALL uncollected `R39-04` / `R40-05` handoff files (primary + overflow spills)
+    /// fail-closed: distinguishes `NotFound` from permission/I/O/corruption errors (`had_io_error`).
+    pub fn inspect_control_settlement_handoff(
+        &self,
+        agent_id: Option<&str>,
+    ) -> ControlHandoffInspection {
+        let Some(db_path) = self.db_path.as_deref() else {
+            return ControlHandoffInspection::default();
+        };
+        let Ok(_guard) = self.control_handoff_io_lock.lock() else {
+            return ControlHandoffInspection {
+                records: Vec::new(),
+                had_io_error: true,
+            };
+        };
+        let files = match Self::list_control_handoff_files_unlocked(db_path) {
+            Ok(f) => f,
+            Err(_) => {
+                return ControlHandoffInspection {
+                    records: Vec::new(),
+                    had_io_error: true,
+                };
+            }
+        };
+        let mut out = ControlHandoffInspection::default();
+        for file in files {
+            match self.read_control_handoff_file_strict_with_store(&file) {
+                Ok(recs) => {
+                    for rec in recs {
+                        if agent_id.is_none_or(|aid| rec.agent_id == aid) {
+                            Self::merge_handoff_record(&mut out.records, rec);
+                        }
+                    }
+                }
+                Err(_) => {
+                    out.had_io_error = true;
+                }
+            }
+        }
+        out
+    }
+
+    /// Lists all currently readable uncollected `R39-04` durable control settlement handoff
+    /// records (optionally filtered by `agent_id`). Prefer [`Self::inspect_control_settlement_handoff`]
+    /// whenever callers need fail-closed `had_io_error` detection (`R40-05`).
+    pub fn list_control_settlement_handoff(
+        &self,
+        agent_id: Option<&str>,
+    ) -> Vec<DurableControlSettlementRecord> {
+        self.inspect_control_settlement_handoff(agent_id).records
+    }
+
+    /// Per-file fail-closed idempotent replay of ALL `R39-04` / `R40-05` handoff files (primary +
+    /// overflow spills). Never touches or deletes an unreadable/malformed file (sets
+    /// `report.had_io_error = true` and continues replaying other readable files); reclaims a file
+    /// strictly after all of its records have committed cleanly to SQLite.
+    pub fn replay_control_settlement_handoff_report(
+        &self,
+        agent_id: Option<&str>,
+    ) -> Result<ControlHandoffReplayReport, StoreError> {
+        let Some(db_path) = self.db_path.as_deref() else {
+            return Ok(ControlHandoffReplayReport::default());
+        };
+        let _guard = self
+            .control_handoff_io_lock
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        let files = match Self::list_control_handoff_files_unlocked(db_path) {
+            Ok(f) => f,
+            Err(_) => {
+                return Ok(ControlHandoffReplayReport {
+                    had_io_error: true,
+                    ..ControlHandoffReplayReport::default()
+                });
+            }
+        };
+        let mut report = ControlHandoffReplayReport::default();
+        for file in files {
+            let raw_records = match self.read_control_handoff_file_strict_with_store(&file) {
+                Ok(r) => r,
+                Err(_) => {
+                    report.had_io_error = true;
+                    continue;
+                }
+            };
+            if raw_records.is_empty() {
+                continue;
+            }
+            let mut deduped = Vec::with_capacity(raw_records.len());
+            for rec in raw_records {
+                Self::merge_handoff_record(&mut deduped, rec);
+            }
+            let mut remaining = Vec::with_capacity(deduped.len());
+            let mut changed_file = false;
+            for rec in deduped {
+                if let Some(aid) = agent_id
+                    && rec.agent_id != aid
+                {
+                    remaining.push(rec);
+                    continue;
+                }
+                match self.settle_shim_control_op_item_verified(
+                    &rec.op_id,
+                    rec.sub_index,
+                    &rec.agent_id,
+                    &rec.shim_generation_id,
+                    &rec.shim_instance_id,
+                    &rec.rpc_key,
+                    &rec.status,
+                    &rec.error_message,
+                    rec.frame_seq,
+                ) {
+                    Ok(Some(outcome)) => {
+                        report.settled_count += 1;
+                        changed_file = true;
+                        if outcome.applied_to_agent
+                            && !report.updated_agents.contains(&rec.agent_id)
+                        {
+                            report.updated_agents.push(rec.agent_id.clone());
+                        }
+                    }
+                    Ok(None) => {
+                        report.had_io_error = true;
+                        remaining.push(rec);
+                    }
+                    Err(_) => {
+                        remaining.push(rec);
+                    }
+                }
+            }
+            if changed_file
+                && Self::write_control_handoff_records_unlocked(&file, &remaining).is_err()
+            {
+                report.had_io_error = true;
+            }
+        }
+        Ok(report)
+    }
+
+    /// Idempotently replays all readable `R39-04` / `R40-05` control settlement handoff files and
+    /// returns `(settled_count, updated_agent_ids)`.
+    pub fn replay_control_settlement_handoff(
+        &self,
+        agent_id: Option<&str>,
+    ) -> Result<(usize, Vec<String>), StoreError> {
+        let report = self.replay_control_settlement_handoff_report(agent_id)?;
+        Ok((report.settled_count, report.updated_agents))
+    }
+
+    /// Returns `true` if at least one control operation for `(agent_id, shim_generation_id,
+    /// target_field)` has already settled as `'applied'`, so an asynchronously-queued boot or
+    /// replayed `SessionInitialized` event can never regress an explicitly applied field.
+    pub fn has_applied_shim_control_op_for_field(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+        target_field: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*)
+             FROM shim_control_operations
+             WHERE agent_id = ?1
+               AND shim_generation_id = ?2
+               AND target_field = ?3
+               AND status = 'applied'",
+            params![agent_id, shim_generation_id, target_field],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Queries all persisted sub-items for a control operation `op_id` (`R37-02` / `R38-03`),
+    /// ordered by `sub_index ASC`. Works across caller timeouts, retries, and daemon cold
+    /// reattaches.
+    pub fn get_shim_control_operation_by_op_id(
+        &self,
+        op_id: &str,
+    ) -> Result<Vec<StoredShimControlOperationItem>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT op_id, sub_index, agent_id, shim_generation_id, shim_instance_id,
+                    rpc_key, rpc_id_num, method, target_field, target_value, request_payload,
+                    status, error_message, resolved_at_shim_seq
+             FROM shim_control_operations
+             WHERE op_id = ?1
+             ORDER BY sub_index ASC",
+        )?;
+        let rows = stmt.query_map(params![op_id], Self::read_control_op_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Lists all still-pending (`status IN ('reserved', 'dispatched')`) control operation items
+    /// scoped to `(agent_id, shim_generation_id, shim_instance_id)` for cold-reattach hydration
+    /// (`R37-02` / `R38-03`).
+    pub fn list_pending_shim_control_operations(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+    ) -> Vec<StoredShimControlOperationItem> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT op_id, sub_index, agent_id, shim_generation_id, shim_instance_id,
+                    rpc_key, rpc_id_num, method, target_field, target_value, request_payload,
+                    status, error_message, resolved_at_shim_seq
+             FROM shim_control_operations
+             WHERE agent_id = ?1
+               AND shim_generation_id = ?2
+               AND shim_instance_id = ?3
+               AND status IN ('reserved', 'dispatched')
+             ORDER BY rpc_id_num ASC, sub_index ASC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(
+            params![agent_id, shim_generation_id, shim_instance_id],
+            Self::read_control_op_row,
+        ) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
+    }
+
+    /// Lists all still-pending (`status IN ('reserved', 'dispatched')`) control operation items
+    /// across ALL shim generations/instances of `agent_id` for dead-instance startup convergence
+    /// (`R39-03` / `R39-04`).
+    pub fn list_all_pending_shim_control_operations_for_agent(
+        &self,
+        agent_id: &str,
+    ) -> Vec<StoredShimControlOperationItem> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT op_id, sub_index, agent_id, shim_generation_id, shim_instance_id,
+                    rpc_key, rpc_id_num, method, target_field, target_value, request_payload,
+                    status, error_message, resolved_at_shim_seq
+             FROM shim_control_operations
+             WHERE agent_id = ?1
+               AND status IN ('reserved', 'dispatched')
+             ORDER BY rpc_id_num ASC, sub_index ASC",
+        ) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map(params![agent_id], Self::read_control_op_row) else {
+            return Vec::new();
+        };
+        rows.flatten().collect()
+    }
+
+    /// Persists an outbound JSON-RPC binding (`kind = "prompt"` or `"control"`) scoped strictly
+    /// by `(agent_id, shim_generation_id, shim_instance_id, rpc_key)` BEFORE writing the request
+    /// to shim stdin (`R34-01` / `R35-01`). Also advances `shim_rpc_id_watermarks` atomically.
+    pub fn upsert_shim_rpc_binding(&self, rec: &StoredShimRpcBinding) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let now_str = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO shim_rpc_bindings (
+                agent_id, shim_generation_id, shim_instance_id, rpc_key, rpc_id_num,
+                kind, turn_id, method, resolved_at_shim_seq, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(agent_id, shim_generation_id, shim_instance_id, rpc_key) DO UPDATE SET
+                rpc_id_num = excluded.rpc_id_num,
+                kind = excluded.kind,
+                turn_id = CASE WHEN excluded.turn_id != '' THEN excluded.turn_id ELSE shim_rpc_bindings.turn_id END,
+                method = CASE WHEN excluded.method != '' THEN excluded.method ELSE shim_rpc_bindings.method END,
+                resolved_at_shim_seq = MAX(shim_rpc_bindings.resolved_at_shim_seq, excluded.resolved_at_shim_seq)",
+            params![
+                rec.agent_id,
+                rec.shim_generation_id,
+                rec.shim_instance_id,
+                rec.rpc_key,
+                rec.rpc_id_num,
+                rec.kind,
+                rec.turn_id,
+                rec.method,
+                rec.resolved_at_shim_seq as i64,
+                now_str,
+            ],
+        )?;
+        if rec.rpc_id_num > 0 {
+            let next_wm = rec.rpc_id_num.saturating_add(1);
+            tx.execute(
+                "INSERT INTO shim_rpc_id_watermarks (
+                    agent_id, shim_generation_id, shim_instance_id, next_rpc_id, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(agent_id, shim_generation_id, shim_instance_id) DO UPDATE SET
+                    next_rpc_id = MAX(shim_rpc_id_watermarks.next_rpc_id, excluded.next_rpc_id),
+                    updated_at = excluded.updated_at",
+                params![
+                    rec.agent_id,
+                    rec.shim_generation_id,
+                    rec.shim_instance_id,
+                    next_wm,
+                    now_str,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes a JSON-RPC binding strictly after a confirmed pre-send write failure (never on
+    /// `WriteAckTimedOut` / uncertain delivery, `R34-01`).
+    pub fn delete_shim_rpc_binding(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+        rpc_key: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            "DELETE FROM shim_rpc_bindings
+             WHERE agent_id = ?1
+               AND shim_generation_id = ?2
+               AND shim_instance_id = ?3
+               AND rpc_key = ?4",
+            params![agent_id, shim_generation_id, shim_instance_id, rpc_key],
+        )?;
+        Ok(())
+    }
+
+    /// Marks a persisted JSON-RPC binding as observed-resolved at `resolved_at_shim_seq` without
+    /// deleting it yet; actual deletion waits until `confirmed_shim_cursor >= resolved_at_shim_seq`
+    /// with zero unrecovered gaps (`R34-01`).
+    pub fn mark_shim_rpc_binding_resolved(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+        rpc_key: &str,
+        resolved_at_shim_seq: u64,
+    ) -> Result<(), StoreError> {
+        if resolved_at_shim_seq == 0 {
+            return Ok(());
+        }
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            "UPDATE shim_rpc_bindings
+             SET resolved_at_shim_seq = MAX(resolved_at_shim_seq, ?5)
+             WHERE agent_id = ?1
+               AND shim_generation_id = ?2
+               AND shim_instance_id = ?3
+               AND rpc_key = ?4",
+            params![
+                agent_id,
+                shim_generation_id,
+                shim_instance_id,
+                rpc_key,
+                resolved_at_shim_seq as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists all persisted JSON-RPC bindings scoped strictly to `(agent_id, shim_generation_id,
+    /// shim_instance_id)` for cold-reattach hydration and legacy-gap suffix attribution (`R34-01`).
+    pub fn list_shim_rpc_bindings(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+    ) -> Vec<StoredShimRpcBinding> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT rpc_key, rpc_id_num, kind, turn_id, method, resolved_at_shim_seq
+             FROM shim_rpc_bindings
+             WHERE agent_id = ?1
+               AND shim_generation_id = ?2
+               AND shim_instance_id = ?3
+             ORDER BY rowid ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(
+            params![agent_id, shim_generation_id, shim_instance_id],
+            |r| {
+                Ok(StoredShimRpcBinding {
+                    agent_id: agent_id.to_string(),
+                    shim_generation_id: shim_generation_id.to_string(),
+                    shim_instance_id: shim_instance_id.to_string(),
+                    rpc_key: r.get(0)?,
+                    rpc_id_num: r.get(1)?,
+                    kind: r.get(2)?,
+                    turn_id: r.get(3)?,
+                    method: r.get(4)?,
+                    resolved_at_shim_seq: r.get::<_, i64>(5)?.max(0) as u64,
+                })
+            },
+        )
+        .ok()
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    /// Conditionally advances `agent_id`'s shim cursor to `seq` inside ONE SQLite transaction
+    /// ONLY when `agents.shim_cursor_generation == expected_generation_id` AND the persisted
+    /// cursor is strictly `< seq` (R14-03). Returns `Ok(true)` when advanced, `Ok(false)` when
+    /// rejected due to generation mismatch or non-advancing sequence.
+    pub fn set_agent_shim_cursor_for_generation(
+        &self,
+        agent_id: &str,
+        expected_generation_id: &str,
+        seq: u64,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let advanced = Self::set_agent_shim_cursor_for_generation_in_tx(
+            &tx,
+            agent_id,
+            expected_generation_id,
+            seq,
+        )?;
+        if advanced {
+            tx.commit()?;
+        }
+        Ok(advanced)
+    }
+
+    /// Returns `true` if `agent_id` still has any unverified (`state NOT IN ('delivered', 'sent')`)
+    /// row in `pending_prompt_dispatches` (R15-03).
+    pub fn has_unverified_pending_prompt_dispatch(
+        &self,
+        agent_id: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM pending_prompt_dispatches
+                WHERE agent_id = ?1 AND state NOT IN ('delivered', 'sent')
+             )",
+            params![agent_id],
+            |r| r.get(0),
+        )?;
+        Ok(exists)
+    }
+
+    /// Returns ALL delivered-but-unfinalized prompt dispatch rows for `agent_id`
+    /// (`state IN ('delivered', 'sent')`) ordered oldest-first so cold shim reattach can
+    /// rehydrate EVERY pending spill buffer without overwriting a newer live turn (R15-03).
+    pub fn list_delivered_pending_prompt_dispatches(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<StoredPendingPromptDispatch>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT message_id, queue_id, turn_id, visible_text, badges_json, tree_oid, state,
+                    shim_generation_id, shim_instance_id, prepared_at_shim_seq
+             FROM pending_prompt_dispatches
+             WHERE agent_id = ?1 AND state IN ('delivered', 'sent')
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![agent_id], |r| {
+            let badges_json: String = r.get(4)?;
+            let badges: Vec<PromptBadge> = serde_json::from_str(&badges_json).unwrap_or_default();
+            Ok(StoredPendingPromptDispatch {
+                agent_id: agent_id.to_string(),
+                message_id: r.get(0)?,
+                queue_id: r.get(1)?,
+                turn_id: r.get(2)?,
+                visible_text: r.get(3)?,
+                badges,
+                tree_oid: r.get(5)?,
+                state: r.get(6)?,
+                shim_generation_id: r.get(7)?,
+                shim_instance_id: r.get(8)?,
+                prepared_at_shim_seq: r.get::<_, i64>(9)?.max(0) as u64,
+                already_existed: true,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Returns the newest delivered-but-unfinalized prompt dispatch row for `agent_id`
+    /// (`state IN ('delivered', 'sent')`), used to rehydrate active-turn routing & spill buffers
+    /// on cold shim reattach before replayed frames are ingested (R14-02).
+    pub fn get_latest_delivered_pending_prompt_dispatch(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<StoredPendingPromptDispatch>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let row = conn
+            .query_row(
+                "SELECT message_id, queue_id, turn_id, visible_text, badges_json, tree_oid, state,
+                        shim_generation_id, shim_instance_id, prepared_at_shim_seq
+                 FROM pending_prompt_dispatches
+                 WHERE agent_id = ?1 AND state IN ('delivered', 'sent')
+                 ORDER BY created_at DESC, rowid DESC
+                 LIMIT 1",
+                params![agent_id],
+                |r| {
+                    let badges_json: String = r.get(4)?;
+                    let badges: Vec<PromptBadge> =
+                        serde_json::from_str(&badges_json).unwrap_or_default();
+                    Ok(StoredPendingPromptDispatch {
+                        agent_id: agent_id.to_string(),
+                        message_id: r.get(0)?,
+                        queue_id: r.get(1)?,
+                        turn_id: r.get(2)?,
+                        visible_text: r.get(3)?,
+                        badges,
+                        tree_oid: r.get(5)?,
+                        state: r.get(6)?,
+                        shim_generation_id: r.get(7)?,
+                        shim_instance_id: r.get(8)?,
+                        prepared_at_shim_seq: r.get::<_, i64>(9)?.max(0) as u64,
+                        already_existed: true,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Infers the active `turn_id` to rehydrate when cold-reattaching a surviving shim (R14-02):
+    /// 1. Explicit foreground active status (`Running` / `AwaitingPermission` / active `AutonomousWakeup`);
+    /// 2. Delivered-but-unfinalized `pending_prompt_dispatches` row (e.g. Phase C1 failed before restart);
+    /// 3. Latest `UserPrompt` (or open `streaming=true` `AssistantMessage`) with no subsequent settled
+    ///    `StatusChanged(Idle | Closed | Error)` event.
+    pub fn infer_reattach_active_turn_id(
+        &self,
+        agent_id: &str,
+        status: &AgentStatus,
+    ) -> Option<String> {
+        self.infer_reattach_active_turn_id_excluding(
+            agent_id,
+            status,
+            &std::collections::HashSet::new(),
+        )
+    }
+
+    /// Variant of [`Self::infer_reattach_active_turn_id`] that additionally skips unstarted turns
+    /// (`pending_prompt_dispatches` or `UserPrompt` with no `Running` status / streaming output
+    /// yet) whose shim `dispatched_after_seq > confirmed_shim_cursor` (R25-02), preventing cold
+    /// reattach after an early retry from prematurely binding unread pre-D frames to turn D while
+    /// preserving already-live running turns (e.g. R20-04 live turn B during historical A replay).
+    pub fn infer_reattach_active_turn_id_excluding(
+        &self,
+        agent_id: &str,
+        status: &AgentStatus,
+        excluded_turn_ids: &std::collections::HashSet<String>,
+    ) -> Option<String> {
+        match status {
+            AgentStatus::Running { turn_id } | AgentStatus::AwaitingPermission { turn_id, .. }
+                if !turn_id.is_empty() =>
+            {
+                return Some(turn_id.clone());
+            }
+            AgentStatus::AutonomousWakeup { turn_id, .. }
+                if !status.is_background_waiting() && !turn_id.is_empty() =>
+            {
+                return Some(turn_id.clone());
+            }
+            _ => {}
+        }
+        if let Ok(Some(disp)) = self.get_latest_delivered_pending_prompt_dispatch(agent_id)
+            && !disp.turn_id.is_empty()
+            && !excluded_turn_ids.contains(&disp.turn_id)
+        {
+            return Some(disp.turn_id);
+        }
+        let deferred_turn_ids: std::collections::HashSet<String> = self
+            .list_driver_deferred_prompts(agent_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| d.turn_id)
+            .collect();
+        let recent = self.fetch_recent_timeline(agent_id, 40).ok()?;
+        let mut saw_settled_status = false;
+        for ev in recent.iter().rev() {
+            match &ev.payload {
+                TimelinePayload::StatusChanged {
+                    status: AgentStatus::Idle | AgentStatus::Closed | AgentStatus::Error { .. },
+                } => {
+                    saw_settled_status = true;
+                }
+                TimelinePayload::AssistantMessage {
+                    streaming: true, ..
+                } => {
+                    if let Some(ref tid) = ev.turn_id
+                        && !tid.is_empty()
+                    {
+                        return Some(tid.clone());
+                    }
+                }
+                TimelinePayload::UserPrompt { .. } => {
+                    if !saw_settled_status
+                        && let Some(ref tid) = ev.turn_id
+                        && !tid.is_empty()
+                    {
+                        // R24-01 / R25-02: Skip prompts still in `driver_deferred_prompts` OR
+                        // dispatched strictly after `confirmed_shim_cursor` (`excluded_turn_ids`).
+                        if deferred_turn_ids.contains(tid) || excluded_turn_ids.contains(tid) {
+                            continue;
+                        }
+                        return Some(tid.clone());
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Returns the most recently committed `UserPrompt` `turn_id` for `agent_id` whose `turn_id`
+    /// is NOT in `excluded_turn_ids` (e.g. future-dispatched turns with
+    /// `dispatched_after_seq > confirmed_shim_cursor`) and NOT in `driver_deferred_prompts`
+    /// (R26-02). Used on `Idle` cold reattach to seed `current_live_turn_by_agent` with the prior
+    /// settled turn A (matching live non-restarted daemons) so late pre-D frames replayed before
+    /// D's `dispatched_after_seq` inherit `turn_id = Some(A)` instead of `None`.
+    pub fn latest_committed_turn_id_excluding(
+        &self,
+        agent_id: &str,
+        excluded_turn_ids: &std::collections::HashSet<String>,
+    ) -> Option<String> {
+        let deferred_turn_ids: std::collections::HashSet<String> = self
+            .list_driver_deferred_prompts(agent_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| d.turn_id)
+            .collect();
+        let recent = self.fetch_recent_timeline(agent_id, 60).ok()?;
+        for ev in recent.iter().rev() {
+            if matches!(ev.payload, TimelinePayload::UserPrompt { .. })
+                && let Some(ref tid) = ev.turn_id
+                && !tid.is_empty()
+                && !excluded_turn_ids.contains(tid)
+                && !deferred_turn_ids.contains(tid)
+            {
+                return Some(tid.clone());
+            }
+        }
+        None
+    }
+
+    /// Returns `true` if `timeline_events` already holds a finalized (`streaming == false`)
+    /// `AssistantMessage` row for `(agent_id, turn_id)` (R16-01).
+    pub fn has_finalized_assistant_message_for_turn(&self, agent_id: &str, turn_id: &str) -> bool {
+        if turn_id.trim().is_empty() {
+            return false;
+        }
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT payload_json
+             FROM timeline_events
+             WHERE agent_id = ?1 AND turn_id = ?2 AND event_type = 'assistant_message'",
+        ) else {
+            return false;
+        };
+        if let Ok(rows) = stmt.query_map(params![agent_id, turn_id], |r| r.get::<_, String>(0)) {
+            for payload_json in rows.flatten() {
+                if let Ok(TimelinePayload::AssistantMessage {
+                    streaming: false, ..
+                }) = serde_json::from_str::<TimelinePayload>(&payload_json)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Lists every `turn_id` for `agent_id` that is provably finalized in SQLite (excluding the
+    /// currently live/busy turn in `agents.status_json`, any unfinalized `pending_prompt_dispatches`
+    /// turn, and any turn with an open streaming segment or open running tool call), so cold
+    /// reattach never re-activates or overwrites already-settled historical turns when replaying a
+    /// lagged shim cursor or ring gap — while preserving multi-segment tool-call turns that are
+    /// still in flight (R17-01).
+    pub fn list_settled_turn_ids(&self, agent_id: &str) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        let Ok(conn) = self.conn.lock() else {
+            return out;
+        };
+        let live_busy_turn_id: Option<String> = conn
+            .query_row(
+                "SELECT status_json FROM agents WHERE agent_id = ?1",
+                params![agent_id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|s| serde_json::from_str::<AgentStatus>(&s).ok())
+            .and_then(|st| match st {
+                AgentStatus::Running { turn_id }
+                | AgentStatus::AwaitingPermission { turn_id, .. }
+                    if !turn_id.trim().is_empty() =>
+                {
+                    Some(turn_id)
+                }
+                AgentStatus::AutonomousWakeup { ref turn_id, .. }
+                    if !st.is_background_waiting() && !turn_id.trim().is_empty() =>
+                {
+                    Some(turn_id.clone())
+                }
+                _ => None,
+            });
+        let mut unfinalized_turns: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT turn_id FROM pending_prompt_dispatches WHERE agent_id = ?1")
+            && let Ok(rows) = stmt.query_map(params![agent_id], |r| r.get::<_, String>(0))
+        {
+            for tid in rows.flatten() {
+                if !tid.trim().is_empty() {
+                    unfinalized_turns.insert(tid);
+                }
+            }
+        }
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT turn_id, event_type, payload_json
+             FROM timeline_events
+             WHERE agent_id = ?1
+               AND event_type IN ('assistant_message', 'status_changed', 'tool_call')
+             ORDER BY seq ASC",
+        ) else {
+            return out;
+        };
+        let mut has_finalized_assistant: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut ended_by_status: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut seen_turns: Vec<String> = Vec::new();
+        let mut seen_turn_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut open_streaming_by_turn: HashMap<String, std::collections::HashSet<String>> =
+            HashMap::new();
+        let mut open_tools_by_turn: HashMap<String, std::collections::HashSet<String>> =
+            HashMap::new();
+        let mut current_turn: Option<String> = None;
+
+        if let Ok(rows) = stmt.query_map(params![agent_id], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (turn_id_opt, event_type_opt, payload_json) in rows.flatten() {
+                let tid = turn_id_opt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(ToOwned::to_owned);
+                match event_type_opt.as_deref() {
+                    Some("assistant_message") => {
+                        if let Some(tid) = tid
+                            && let Ok(TimelinePayload::AssistantMessage {
+                                item_id, streaming, ..
+                            }) = serde_json::from_str::<TimelinePayload>(&payload_json)
+                        {
+                            if seen_turn_set.insert(tid.clone()) {
+                                seen_turns.push(tid.clone());
+                            }
+                            current_turn = Some(tid.clone());
+                            if streaming {
+                                if !item_id.is_empty() {
+                                    open_streaming_by_turn
+                                        .entry(tid)
+                                        .or_default()
+                                        .insert(item_id);
+                                }
+                            } else {
+                                if !item_id.is_empty()
+                                    && let Some(set) = open_streaming_by_turn.get_mut(&tid)
+                                {
+                                    set.remove(&item_id);
+                                }
+                                has_finalized_assistant.insert(tid);
+                            }
+                        }
+                    }
+                    Some("tool_call") => {
+                        if let Some(tid) = tid
+                            && let Ok(TimelinePayload::ToolCall {
+                                call_id, status, ..
+                            }) = serde_json::from_str::<TimelinePayload>(&payload_json)
+                        {
+                            if seen_turn_set.insert(tid.clone()) {
+                                seen_turns.push(tid.clone());
+                            }
+                            current_turn = Some(tid.clone());
+                            if status == ToolCallStatus::Running {
+                                open_tools_by_turn.entry(tid).or_default().insert(call_id);
+                            } else if let Some(set) = open_tools_by_turn.get_mut(&tid) {
+                                set.remove(&call_id);
+                            }
+                        }
+                    }
+                    Some("status_changed") => {
+                        if let Ok(TimelinePayload::StatusChanged { status }) =
+                            serde_json::from_str::<TimelinePayload>(&payload_json)
+                        {
+                            match status {
+                                AgentStatus::Idle
+                                | AgentStatus::Closed
+                                | AgentStatus::Error { .. } => {
+                                    if let Some(prev) = current_turn.take() {
+                                        ended_by_status.insert(prev);
+                                    }
+                                    for t in &seen_turns {
+                                        ended_by_status.insert(t.clone());
+                                    }
+                                }
+                                AgentStatus::Running { turn_id: next_tid }
+                                | AgentStatus::AwaitingPermission {
+                                    turn_id: next_tid, ..
+                                } if !next_tid.trim().is_empty() => {
+                                    if let Some(prev) = current_turn.as_ref()
+                                        && prev != &next_tid
+                                    {
+                                        ended_by_status.insert(prev.clone());
+                                    }
+                                    if seen_turn_set.insert(next_tid.clone()) {
+                                        seen_turns.push(next_tid.clone());
+                                    }
+                                    current_turn = Some(next_tid);
+                                }
+                                AgentStatus::AutonomousWakeup { ref turn_id, .. }
+                                    if !status.is_background_waiting()
+                                        && !turn_id.trim().is_empty() =>
+                                {
+                                    if let Some(prev) = current_turn.as_ref()
+                                        && prev != turn_id
+                                    {
+                                        ended_by_status.insert(prev.clone());
+                                    }
+                                    if seen_turn_set.insert(turn_id.clone()) {
+                                        seen_turns.push(turn_id.clone());
+                                    }
+                                    current_turn = Some(turn_id.clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for tid in seen_turns {
+            if live_busy_turn_id.as_deref() == Some(tid.as_str()) {
+                continue;
+            }
+            if unfinalized_turns.contains(&tid) {
+                continue;
+            }
+            if open_streaming_by_turn
+                .get(&tid)
+                .is_some_and(|s| !s.is_empty())
+            {
+                continue;
+            }
+            if open_tools_by_turn.get(&tid).is_some_and(|s| !s.is_empty()) {
+                continue;
+            }
+            if ended_by_status.contains(&tid)
+                || (has_finalized_assistant.contains(&tid) && live_busy_turn_id.is_none())
+            {
+                out.insert(tid);
+            }
+        }
+        out
+    }
+
+    /// Lists already-finalized (`streaming == false`) assistant message `item_id`s for
+    /// `(agent_id, turn_id)` in main `timeline_events`, so three-source reattach merging never
+    /// reopens a finalized segment from an older spill snapshot (R17-04).
+    pub fn list_finalized_assistant_item_ids(
+        &self,
+        agent_id: &str,
+        turn_id: &str,
+    ) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        if turn_id.trim().is_empty() {
+            return out;
+        }
+        let Ok(conn) = self.conn.lock() else {
+            return out;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT payload_json
+             FROM timeline_events
+             WHERE agent_id = ?1 AND turn_id = ?2 AND event_type = 'assistant_message'",
+        ) else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map(params![agent_id, turn_id], |r| r.get::<_, String>(0)) {
+            for payload_json in rows.flatten() {
+                if let Ok(TimelinePayload::AssistantMessage {
+                    item_id,
+                    streaming: false,
+                    ..
+                }) = serde_json::from_str::<TimelinePayload>(&payload_json)
+                    && !item_id.is_empty()
+                {
+                    out.insert(item_id);
+                }
+            }
+        }
+        out
+    }
+    /// Returns the subset of `settled_turn_ids` whose terminal status (`Idle`/`Closed`/`Error`) or
+    /// superseding turn start was durably persisted with `source_shim_seq <= confirmed_cursor` on
+    /// the same `shim_generation_id` (R19-01).
+    ///
+    /// Unlike `MAX(source_shim_seq)`, this NEVER assumes earlier unconfirmed frames succeeded when
+    /// `confirmed_cursor` stayed behind due to a transient write failure: any settled turn that
+    /// ended strictly AFTER `confirmed_cursor` (or whose completion frame predates cursor tracking)
+    /// is excluded so cold reattach replays its frames `> confirmed_cursor` idempotently and
+    /// recovers any missing replies or tool calls still in the shim ring buffer.
+    pub fn list_turns_settled_within_confirmed_cursor(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+        confirmed_cursor: u64,
+        settled_turn_ids: &std::collections::HashSet<String>,
+    ) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        let sgen = shim_generation_id.trim();
+        if sgen.is_empty() || confirmed_cursor == 0 || settled_turn_ids.is_empty() {
+            return out;
+        }
+        let Ok(conn) = self.conn.lock() else {
+            return out;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT turn_id, event_type, payload_json, source_shim_seq, source_shim_gen
+             FROM timeline_events
+             WHERE agent_id = ?1
+               AND event_type IN ('assistant_message', 'status_changed', 'tool_call')
+             ORDER BY seq ASC",
+        ) else {
+            return out;
+        };
+        let mut seen_turns: Vec<String> = Vec::new();
+        let mut seen_turn_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut current_turn: Option<String> = None;
+
+        if let Ok(rows) = stmt.query_map(params![agent_id], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        }) {
+            for (tid_opt, ev_type_opt, payload_json, raw_sseq, row_sgen) in rows.flatten() {
+                let within_confirmed = raw_sseq > 0
+                    && (raw_sseq as u64) <= confirmed_cursor
+                    && row_sgen.trim() == sgen;
+                let tid = tid_opt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(ToOwned::to_owned);
+                match ev_type_opt.as_deref() {
+                    Some("assistant_message") | Some("tool_call") => {
+                        if let Some(tid) = tid {
+                            if seen_turn_set.insert(tid.clone()) {
+                                seen_turns.push(tid.clone());
+                            }
+                            current_turn = Some(tid);
+                        }
+                    }
+                    Some("status_changed") => {
+                        if let Ok(TimelinePayload::StatusChanged { status }) =
+                            serde_json::from_str::<TimelinePayload>(&payload_json)
+                        {
+                            match status {
+                                AgentStatus::Idle
+                                | AgentStatus::Closed
+                                | AgentStatus::Error { .. } => {
+                                    if within_confirmed {
+                                        if let Some(prev) = current_turn.take()
+                                            && settled_turn_ids.contains(&prev)
+                                        {
+                                            out.insert(prev);
+                                        }
+                                        for t in &seen_turns {
+                                            if settled_turn_ids.contains(t) {
+                                                out.insert(t.clone());
+                                            }
+                                        }
+                                    } else {
+                                        current_turn = None;
+                                    }
+                                }
+                                AgentStatus::Running { turn_id: next_tid }
+                                | AgentStatus::AwaitingPermission {
+                                    turn_id: next_tid, ..
+                                } if !next_tid.trim().is_empty() => {
+                                    if within_confirmed
+                                        && let Some(prev) = current_turn.as_ref()
+                                        && prev != &next_tid
+                                        && settled_turn_ids.contains(prev)
+                                    {
+                                        out.insert(prev.clone());
+                                    }
+                                    if seen_turn_set.insert(next_tid.clone()) {
+                                        seen_turns.push(next_tid.clone());
+                                    }
+                                    current_turn = Some(next_tid);
+                                }
+                                AgentStatus::AutonomousWakeup { ref turn_id, .. }
+                                    if !status.is_background_waiting()
+                                        && !turn_id.trim().is_empty() =>
+                                {
+                                    if within_confirmed
+                                        && let Some(prev) = current_turn.as_ref()
+                                        && prev != turn_id
+                                        && settled_turn_ids.contains(prev)
+                                    {
+                                        out.insert(prev.clone());
+                                    }
+                                    if seen_turn_set.insert(turn_id.clone()) {
+                                        seen_turns.push(turn_id.clone());
+                                    }
+                                    current_turn = Some(turn_id.clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    /// Lists open (`streaming == true`) assistant message segments along with their persisted shim
+    /// frame provenance `(source_shim_seq, source_shim_gen)` in chronological `seq ASC` order for
+    /// `agent_id` (scoped directly to `turn_id` when known — NEVER clamped by a newer queued/steered
+    /// `UserPrompt`'s `seq` — or falling back to `seq > latest_prompt_seq` when `turn_id` is `None`)
+    /// so cold-reattached providers can rehydrate open segments WITHOUT double-concatenating frames
+    /// that the surviving shim will replay (R14-02 / R15-02 / R18-04).
+    pub fn list_open_streaming_assistant_segments_with_source(
+        &self,
+        agent_id: &str,
+        turn_id: Option<&str>,
+    ) -> Vec<StoredOpenStreamingSegment> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let target_tid = turn_id.map(str::trim).filter(|t| !t.is_empty());
+        let latest_prompt_seq: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM timeline_events
+                 WHERE agent_id = ?1 AND event_type = 'user_prompt'",
+                params![agent_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let mut out = Vec::new();
+        if let Some(tid) = target_tid {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT seq, payload_json, source_shim_seq, source_shim_gen,
+                        COALESCE(first_source_shim_seq, 0)
+                 FROM timeline_events
+                 WHERE agent_id = ?1
+                   AND event_type = 'assistant_message'
+                   AND (turn_id = ?2 OR (turn_id IS NULL AND seq > ?3))
+                 ORDER BY seq ASC",
+            ) else {
+                return Vec::new();
+            };
+            if let Ok(rows) = stmt.query_map(params![agent_id, tid, latest_prompt_seq], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            }) {
+                for (tl_seq, payload_json, sseq, sgen, raw_fseq) in rows.flatten() {
+                    if let Ok(TimelinePayload::AssistantMessage {
+                        item_id,
+                        text,
+                        streaming: true,
+                    }) = serde_json::from_str::<TimelinePayload>(&payload_json)
+                        && !item_id.is_empty()
+                    {
+                        let sseq_u = sseq.max(0) as u64;
+                        let fseq_u = if raw_fseq > 0 {
+                            raw_fseq as u64
+                        } else {
+                            sseq_u
+                        };
+                        out.push(StoredOpenStreamingSegment {
+                            timeline_seq: tl_seq.max(0) as u64,
+                            item_id,
+                            text,
+                            source_shim_seq: sseq_u,
+                            source_shim_gen: sgen,
+                            first_source_shim_seq: fseq_u,
+                            has_explicit_first_source_shim_seq: raw_fseq > 0,
+                        });
+                    }
+                }
+            }
+        } else {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT seq, payload_json, source_shim_seq, source_shim_gen,
+                        COALESCE(first_source_shim_seq, 0)
+                 FROM timeline_events
+                 WHERE agent_id = ?1
+                   AND event_type = 'assistant_message'
+                   AND seq > ?2
+                 ORDER BY seq ASC",
+            ) else {
+                return Vec::new();
+            };
+            if let Ok(rows) = stmt.query_map(params![agent_id, latest_prompt_seq], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            }) {
+                for (tl_seq, payload_json, sseq, sgen, raw_fseq) in rows.flatten() {
+                    if let Ok(TimelinePayload::AssistantMessage {
+                        item_id,
+                        text,
+                        streaming: true,
+                    }) = serde_json::from_str::<TimelinePayload>(&payload_json)
+                        && !item_id.is_empty()
+                    {
+                        let sseq_u = sseq.max(0) as u64;
+                        let fseq_u = if raw_fseq > 0 {
+                            raw_fseq as u64
+                        } else {
+                            sseq_u
+                        };
+                        out.push(StoredOpenStreamingSegment {
+                            timeline_seq: tl_seq.max(0) as u64,
+                            item_id,
+                            text,
+                            source_shim_seq: sseq_u,
+                            source_shim_gen: sgen,
+                            first_source_shim_seq: fseq_u,
+                            has_explicit_first_source_shim_seq: raw_fseq > 0,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Lists open (`streaming == true`) assistant message `(item_id, text)` pairs in chronological
+    /// `seq ASC` order for `agent_id` (R14-02 / R15-02).
+    pub fn list_open_streaming_assistant_segments(
+        &self,
+        agent_id: &str,
+        turn_id: Option<&str>,
+    ) -> Vec<(String, String)> {
+        self.list_open_streaming_assistant_segments_with_source(agent_id, turn_id)
+            .into_iter()
+            .map(|seg| (seg.item_id, seg.text))
+            .collect()
+    }
+
+    /// Lists all still-open (`streaming == true`) assistant message segments grouped by `turn_id`
+    /// (excluding ambiguous legacy reconciliation items) in chronological `seq ASC` order so cold
+    /// reattach recovers the exact open-segment accumulator and `item_id` for BOTH the active turn
+    /// AND historical recovery turns interrupted mid-message (R21-01).
+    pub fn list_open_streaming_assistant_segments_by_turn(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+    ) -> HashMap<String, Vec<StoredOpenStreamingSegment>> {
+        let mut out: HashMap<String, Vec<StoredOpenStreamingSegment>> = HashMap::new();
+        let Ok(conn) = self.conn.lock() else {
+            return out;
+        };
+        let ambig_ids: std::collections::HashSet<String> = conn
+            .prepare("SELECT item_id FROM ambiguous_legacy_segments WHERE agent_id = ?1")
+            .ok()
+            .and_then(|mut s| {
+                s.query_map(params![agent_id], |r| r.get::<_, String>(0))
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT seq, turn_id, payload_json, source_shim_seq, source_shim_gen,
+                    COALESCE(first_source_shim_seq, 0)
+             FROM timeline_events
+             WHERE agent_id = ?1
+               AND event_type = 'assistant_message'
+               AND turn_id IS NOT NULL
+               AND (source_shim_gen = ?2 OR source_shim_gen = '' OR ?2 = '')
+             ORDER BY seq ASC",
+        ) else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map(params![agent_id, shim_generation_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        }) {
+            for (tl_seq, tid, payload_json, sseq, sgen, raw_fseq) in rows.flatten() {
+                if tid.is_empty() {
+                    continue;
+                }
+                if let Ok(TimelinePayload::AssistantMessage {
+                    item_id,
+                    text,
+                    streaming: true,
+                }) = serde_json::from_str::<TimelinePayload>(&payload_json)
+                    && !item_id.is_empty()
+                    && !item_id.ends_with("__reconcile_replay")
+                    && !ambig_ids.contains(&item_id)
+                {
+                    let sseq_u = sseq.max(0) as u64;
+                    let fseq_u = if raw_fseq > 0 {
+                        raw_fseq as u64
+                    } else {
+                        sseq_u
+                    };
+                    let seg = StoredOpenStreamingSegment {
+                        timeline_seq: tl_seq.max(0) as u64,
+                        item_id: item_id.clone(),
+                        text,
+                        source_shim_seq: sseq_u,
+                        source_shim_gen: sgen,
+                        first_source_shim_seq: fseq_u,
+                        has_explicit_first_source_shim_seq: raw_fseq > 0,
+                    };
+                    let list = out.entry(tid).or_default();
+                    if let Some(existing) = list.iter_mut().find(|s| s.item_id == item_id) {
+                        *existing = seg;
+                    } else {
+                        list.push(seg);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Atomically finalizes any lingering `streaming == true` assistant message rows for
+    /// `agent_id` into `streaming == false` (scoped directly to `active_turn_id` when `Some` so a
+    /// subsequent busy `UserPrompt` NEVER masks an active turn's open streaming row, or falling
+    /// back to `seq > latest_prompt_seq` when `active_turn_id` is `None`), also backfilling
+    /// missing `turn_id` when `NULL` (R14-02 / R15-02).
+    pub fn finalize_open_streaming_assistant_messages(
+        &self,
+        agent_id: &str,
+        active_turn_id: Option<&str>,
+    ) -> Result<Vec<TimelineEvent>, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let latest_prompt: Option<(i64, Option<String>)> = tx
+            .query_row(
+                "SELECT seq, turn_id FROM timeline_events
+                 WHERE agent_id = ?1 AND event_type = 'user_prompt'
+                 ORDER BY seq DESC
+                 LIMIT 1",
+                params![agent_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (latest_prompt_seq, latest_prompt_tid) = latest_prompt.unwrap_or((0, None));
+        let target_tid = active_turn_id.map(str::trim).filter(|s| !s.is_empty());
+        let fallback_tid = target_tid
+            .map(ToOwned::to_owned)
+            .or_else(|| latest_prompt_tid.filter(|s| !s.is_empty()));
+
+        let open_rows: Vec<(i64, u32, Option<String>, String, String, String)> = {
+            let mut rows_out = Vec::new();
+            if let Some(tid) = target_tid {
+                let mut stmt = tx.prepare(
+                    "SELECT seq, epoch, turn_id, timestamp, payload_json
+                     FROM timeline_events
+                     WHERE agent_id = ?1
+                       AND event_type = 'assistant_message'
+                       AND (turn_id = ?2 OR (turn_id IS NULL AND seq > ?3))
+                     ORDER BY seq ASC",
+                )?;
+                let mapped = stmt.query_map(params![agent_id, tid, latest_prompt_seq], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)? as u32,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?;
+                for row in mapped {
+                    let (seq, epoch, row_tid, ts_str, payload_json) = row?;
+                    if let Ok(TimelinePayload::AssistantMessage {
+                        item_id,
+                        text,
+                        streaming: true,
+                    }) = serde_json::from_str::<TimelinePayload>(&payload_json)
+                    {
+                        rows_out.push((seq, epoch, row_tid, ts_str, item_id, text));
+                    }
+                }
+            } else {
+                let mut stmt = tx.prepare(
+                    "SELECT seq, epoch, turn_id, timestamp, payload_json
+                     FROM timeline_events
+                     WHERE agent_id = ?1
+                       AND event_type = 'assistant_message'
+                       AND seq > ?2
+                     ORDER BY seq ASC",
+                )?;
+                let mapped = stmt.query_map(params![agent_id, latest_prompt_seq], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)? as u32,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?;
+                for row in mapped {
+                    let (seq, epoch, row_tid, ts_str, payload_json) = row?;
+                    if let Ok(TimelinePayload::AssistantMessage {
+                        item_id,
+                        text,
+                        streaming: true,
+                    }) = serde_json::from_str::<TimelinePayload>(&payload_json)
+                    {
+                        rows_out.push((seq, epoch, row_tid, ts_str, item_id, text));
+                    }
+                }
+            }
+            rows_out
+        };
+
+        if open_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ambig_ids: std::collections::HashSet<String> = tx
+            .prepare("SELECT item_id FROM ambiguous_legacy_segments WHERE agent_id = ?1")
+            .ok()
+            .and_then(|mut s| {
+                s.query_map(params![agent_id], |r| r.get::<_, String>(0))
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        let gap_turn_ids: std::collections::HashSet<String> = tx
+            .prepare("SELECT DISTINCT turn_id FROM unrecovered_turn_frame_gaps WHERE agent_id = ?1")
+            .ok()
+            .and_then(|mut s| {
+                s.query_map(params![agent_id], |r| r.get::<_, String>(0))
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+
+        let mut finalized = Vec::with_capacity(open_rows.len());
+        for (seq, epoch, row_tid, ts_str, item_id, text) in open_rows {
+            // R21-05: Never silently finalize a preserved ring-evicted ambiguous legacy segment or
+            // its isolated post-cursor reconciliation replay into a false single final answer.
+            if !item_id.is_empty()
+                && (ambig_ids.contains(&item_id) || item_id.ends_with("__reconcile_replay"))
+            {
+                continue;
+            }
+            let eff_tid = row_tid
+                .filter(|s| !s.is_empty())
+                .or_else(|| fallback_tid.clone());
+            // R28-02: Never finalize an assistant message whose turn has a persisted unrecovered
+            // frame gap in `unrecovered_turn_frame_gaps` — survives unlimited restarts & new turns!
+            if eff_tid
+                .as_deref()
+                .is_some_and(|tid| gap_turn_ids.contains(tid))
+            {
+                continue;
+            }
+            let final_payload = TimelinePayload::AssistantMessage {
+                item_id: item_id.clone(),
+                text,
+                streaming: false,
+            };
+            if item_id.is_empty() {
+                let payload_json = serde_json::to_string(&final_payload)?;
+                tx.execute(
+                    "UPDATE timeline_events
+                     SET payload_json = ?1, turn_id = COALESCE(turn_id, ?2)
+                     WHERE seq = ?3",
+                    params![payload_json, eff_tid.as_deref(), seq],
+                )?;
+                finalized.push(TimelineEvent {
+                    seq: seq as u64,
+                    epoch,
+                    agent_id: agent_id.to_string(),
+                    turn_id: eff_tid,
+                    timestamp: parse_ts(&ts_str),
+                    payload: final_payload,
+                });
+            } else {
+                let (saved_ev, mutated) = self.append_timeline_event_in_tx(
+                    &tx,
+                    agent_id,
+                    epoch,
+                    eff_tid.as_deref(),
+                    final_payload,
+                )?;
+                if mutated {
+                    finalized.push(saved_ev);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(finalized)
+    }
+
     /// Find the highest numeric segment suffix (`_N`) already persisted for an active turn across
     /// all shim-backed providers (`agy_msg_`, `pi_msg_`, `acp_msg_`, `{slug}_msg_`, and `_th_`) so a
     /// reattached driver continues segment numbering cleanly without ID collisions.
@@ -1491,6 +7671,126 @@ impl OrbitStore {
             }
         }
         max_step
+    }
+
+    /// Returns the highest persisted stream segment suffix (`_N`) per `turn_id` whose events are
+    /// ALREADY confirmed at or before `confirmed_cursor` in `shim_generation_id` (R20-02).
+    ///
+    /// Strictly excludes unconfirmed same-generation rows with `source_shim_seq > confirmed_cursor`
+    /// (so replaying an unconfirmed segment under `R19-01b` still allocates its original `_N` and
+    /// deduplicates in place), while preserving confirmed pre-tool segments (`<= confirmed_cursor`,
+    /// e.g. `R20-02` `_1` before tool call -> post-tool frame allocates `_2`).
+    pub fn list_max_turn_segment_steps_through_cursor(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+        confirmed_cursor: u64,
+    ) -> HashMap<String, u64> {
+        let mut out: HashMap<String, u64> = HashMap::new();
+        let Ok(conn) = self.conn.lock() else {
+            return out;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT turn_id, coalesce_key
+             FROM timeline_events
+             WHERE agent_id = ?1
+               AND turn_id IS NOT NULL
+               AND (coalesce_key LIKE 'item_id:%_msg_%' OR coalesce_key LIKE 'item_id:%_th_%')
+               AND (
+                    (
+                        (CASE WHEN first_source_shim_seq > 0 THEN first_source_shim_seq ELSE source_shim_seq END) > 0
+                        AND (CASE WHEN first_source_shim_seq > 0 THEN first_source_shim_seq ELSE source_shim_seq END) <= ?2
+                        AND (source_shim_gen = ?3 OR source_shim_gen = '' OR ?3 = '')
+                    )
+                    OR (source_shim_seq = 0 AND ?2 > 0)
+               )",
+        ) else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map(
+            params![agent_id, confirmed_cursor as i64, shim_generation_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        ) {
+            for (tid, key) in rows.flatten() {
+                if tid.is_empty() {
+                    continue;
+                }
+                let Some(rest) = key.strip_prefix("item_id:") else {
+                    continue;
+                };
+                let msg_marker = format!("_msg_{tid}_");
+                let th_marker = format!("_th_{tid}_");
+                let suffix = rest
+                    .find(&msg_marker)
+                    .filter(|&i| i > 0)
+                    .map(|i| &rest[i + msg_marker.len()..])
+                    .or_else(|| {
+                        rest.find(&th_marker)
+                            .filter(|&i| i > 0)
+                            .map(|i| &rest[i + th_marker.len()..])
+                    });
+                if let Some(s) = suffix
+                    && let Ok(n) = s.parse::<u64>()
+                {
+                    let entry = out.entry(tid).or_insert(0);
+                    *entry = (*entry).max(n);
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns `true` when `timeline_events` already contains a confirmed same-generation event
+    /// (`0 < source_shim_seq <= confirmed_cursor`) strictly AFTER the latest open streaming row
+    /// for `item_id` (R20-05). Proves a legacy unsequenced open segment predates `confirmed_cursor`
+    /// even when its originating shim frame was evicted from the ring buffer.
+    pub fn has_confirmed_event_after_open_segment(
+        &self,
+        agent_id: &str,
+        item_id: &str,
+        shim_generation_id: &str,
+        confirmed_cursor: u64,
+    ) -> bool {
+        if confirmed_cursor == 0 || item_id.is_empty() {
+            return false;
+        }
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        let ckey = format!("item_id:{item_id}");
+        let seg_seq: Option<i64> = conn
+            .query_row(
+                "SELECT seq FROM timeline_events
+                 WHERE agent_id = ?1 AND coalesce_key = ?2
+                 ORDER BY seq DESC LIMIT 1",
+                params![agent_id, ckey],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some(seg_seq) = seg_seq else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM timeline_events
+                WHERE agent_id = ?1
+                  AND seq > ?2
+                  AND source_shim_seq > 0
+                  AND source_shim_seq <= ?3
+                  AND (source_shim_gen = ?4 OR source_shim_gen = '' OR ?4 = '')
+             )",
+            params![
+                agent_id,
+                seg_seq,
+                confirmed_cursor as i64,
+                shim_generation_id
+            ],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            != 0
     }
 
     /// Fetch the most recent `limit` timeline events for an agent in chronological (`seq ASC`) order.
@@ -1541,6 +7841,38 @@ impl OrbitStore {
             "DELETE FROM agent_queued_prompts WHERE agent_id = ?1",
             params![agent_id],
         )?;
+        tx.execute(
+            "DELETE FROM pending_prompt_dispatches WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        tx.execute(
+            "DELETE FROM pending_turn_replay_checkpoints WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        tx.execute(
+            "DELETE FROM pending_turn_replay_tail WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        tx.execute(
+            "DELETE FROM driver_deferred_prompts WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        tx.execute(
+            "DELETE FROM unrecovered_turn_frame_gaps WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        tx.execute(
+            "DELETE FROM shim_rpc_bindings WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        tx.execute(
+            "DELETE FROM shim_rpc_id_watermarks WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        tx.execute(
+            "DELETE FROM shim_control_operations WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
         tx.execute("DELETE FROM agents WHERE agent_id = ?1", params![agent_id])?;
         tx.commit()?;
         Ok(())
@@ -1572,10 +7904,273 @@ impl OrbitStore {
         agent_id: &str,
         epoch: u32,
         turn_id: Option<&str>,
-        mut payload: TimelinePayload,
+        payload: TimelinePayload,
     ) -> Result<(TimelineEvent, bool), StoreError> {
+        self.append_timeline_event_deduped_with_shim_source(
+            agent_id, epoch, turn_id, payload, 0, "",
+        )
+    }
+
+    /// Same as [`Self::append_timeline_event_deduped`], additionally persisting the originating
+    /// shim frame sequence and generation `(source_shim_seq, source_shim_gen)` atomically on the
+    /// `timeline_events` row (R18-03 / R18-04).
+    pub fn append_timeline_event_deduped_with_shim_source(
+        &self,
+        agent_id: &str,
+        epoch: u32,
+        turn_id: Option<&str>,
+        payload: TimelinePayload,
+        source_shim_seq: u64,
+        source_shim_gen: &str,
+    ) -> Result<(TimelineEvent, bool), StoreError> {
+        let shim_src = (source_shim_seq > 0).then_some((source_shim_seq, source_shim_gen));
+        let (ev_opt, mutated) = self.append_timeline_event_deduped_inner(
+            agent_id, epoch, turn_id, payload, None, shim_src,
+        )?;
+        let ev = ev_opt.ok_or_else(|| {
+            StoreError::InvalidArgument("uncheckpointed timeline append returned None".into())
+        })?;
+        Ok((ev, mutated))
+    }
+
+    /// Appends a timeline event AND advances `pending_turn_replay_checkpoints` to
+    /// `(spill_index, next_byte_offset)` in ONE atomic SQLite transaction (R10-02 / R10-03).
+    /// Returns `Ok(None)` without mutating `timeline_events` if `committed_spill_count >= spill_index`
+    /// was already committed earlier (idempotent crash/restart replay with zero duplicates).
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_timeline_event_deduped_with_replay_checkpoint(
+        &self,
+        agent_id: &str,
+        epoch: u32,
+        turn_id: Option<&str>,
+        payload: TimelinePayload,
+        message_id: &str,
+        checkpoint_turn_id: &str,
+        spill_index: u64,
+        next_byte_offset: u64,
+    ) -> Result<Option<(TimelineEvent, bool)>, StoreError> {
+        self.append_timeline_event_deduped_with_replay_checkpoint_and_shim_source(
+            agent_id,
+            epoch,
+            turn_id,
+            payload,
+            message_id,
+            checkpoint_turn_id,
+            spill_index,
+            next_byte_offset,
+            0,
+            "",
+        )
+    }
+
+    /// Same as [`Self::append_timeline_event_deduped_with_replay_checkpoint`], additionally
+    /// recording `(source_shim_seq, source_shim_gen)` on the committed `timeline_events` row
+    /// (R18-03 / R18-04).
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_timeline_event_deduped_with_replay_checkpoint_and_shim_source(
+        &self,
+        agent_id: &str,
+        epoch: u32,
+        turn_id: Option<&str>,
+        payload: TimelinePayload,
+        message_id: &str,
+        checkpoint_turn_id: &str,
+        spill_index: u64,
+        next_byte_offset: u64,
+        source_shim_seq: u64,
+        source_shim_gen: &str,
+    ) -> Result<Option<(TimelineEvent, bool)>, StoreError> {
+        let shim_src = (source_shim_seq > 0).then_some((source_shim_seq, source_shim_gen));
+        let (ev_opt, mutated) = self.append_timeline_event_deduped_inner(
+            agent_id,
+            epoch,
+            turn_id,
+            payload,
+            Some((
+                message_id,
+                checkpoint_turn_id,
+                spill_index,
+                next_byte_offset,
+            )),
+            shim_src,
+        )?;
+        Ok(ev_opt.map(|ev| (ev, mutated)))
+    }
+
+    /// Appends a batch of timeline events (e.g. `PromptDeliveryUpdated`) AND advances
+    /// `pending_turn_replay_checkpoints` in ONE atomic SQLite transaction (R11-04).
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_timeline_events_batch_with_replay_checkpoint(
+        &self,
+        agent_id: &str,
+        epoch: u32,
+        turn_id: Option<&str>,
+        payloads: Vec<TimelinePayload>,
+        message_id: &str,
+        checkpoint_turn_id: &str,
+        spill_index: u64,
+        next_byte_offset: u64,
+    ) -> Result<Vec<TimelineEvent>, StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction()?;
+        if Self::replay_checkpoint_already_committed_in_tx(&tx, agent_id, message_id, spill_index)?
+        {
+            tx.commit()?;
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for payload in payloads {
+            let (ev, mutated) =
+                self.append_timeline_event_in_tx(&tx, agent_id, epoch, turn_id, payload)?;
+            if mutated {
+                out.push(ev);
+            }
+        }
+        Self::upsert_replay_checkpoint_in_tx(
+            &tx,
+            agent_id,
+            Some((
+                message_id,
+                checkpoint_turn_id,
+                spill_index,
+                next_byte_offset,
+            )),
+        )?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    pub(crate) fn replay_checkpoint_already_committed_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        agent_id: &str,
+        message_id: &str,
+        spill_index: u64,
+    ) -> Result<bool, StoreError> {
+        let existing: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT committed_spill_count, state
+                 FROM pending_turn_replay_checkpoints
+                 WHERE agent_id = ?1 AND message_id = ?2",
+                params![agent_id, message_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(existing.is_some_and(|(count, state)| {
+            state == REPLAY_CHECKPOINT_STATE_COMPLETED_PENDING_CLEANUP
+                || (count >= 0 && (count as u64) >= spill_index)
+        }))
+    }
+
+    pub(crate) fn upsert_replay_checkpoint_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        agent_id: &str,
+        replay_cp: Option<(&str, &str, u64, u64)>,
+    ) -> Result<(), StoreError> {
+        if let Some((msg_id, cp_tid, spill_index, next_byte_offset)) = replay_cp {
+            tx.execute(
+                "INSERT INTO pending_turn_replay_checkpoints
+                    (agent_id, message_id, turn_id, committed_spill_count, committed_byte_offset, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'replaying')
+                 ON CONFLICT(agent_id, message_id) DO UPDATE SET
+                    committed_spill_count = MAX(committed_spill_count, excluded.committed_spill_count),
+                    committed_byte_offset = MAX(committed_byte_offset, excluded.committed_byte_offset)",
+                params![
+                    agent_id,
+                    msg_id,
+                    cp_tid,
+                    spill_index as i64,
+                    next_byte_offset as i64
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn append_timeline_event_deduped_inner(
+        &self,
+        agent_id: &str,
+        epoch: u32,
+        turn_id: Option<&str>,
+        payload: TimelinePayload,
+        replay_cp: Option<(&str, &str, u64, u64)>,
+        shim_source: Option<(u64, &str)>,
+    ) -> Result<(Option<TimelineEvent>, bool), StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        if let Some((cp_msg_id, _, spill_index, _)) = replay_cp
+            && Self::replay_checkpoint_already_committed_in_tx(
+                &tx,
+                agent_id,
+                cp_msg_id,
+                spill_index,
+            )?
+        {
+            tx.commit()?;
+            return Ok((None, false));
+        }
+        let (ev, mutated) = self.append_timeline_event_in_tx_with_shim_source(
+            &tx,
+            agent_id,
+            epoch,
+            turn_id,
+            payload,
+            shim_source,
+        )?;
+        Self::upsert_replay_checkpoint_in_tx(&tx, agent_id, replay_cp)?;
+        tx.commit()?;
+        Ok((Some(ev), mutated))
+    }
+
+    fn append_timeline_event_in_tx(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        agent_id: &str,
+        epoch: u32,
+        turn_id: Option<&str>,
+        payload: TimelinePayload,
+    ) -> Result<(TimelineEvent, bool), StoreError> {
+        self.append_timeline_event_in_tx_with_shim_source(
+            tx, agent_id, epoch, turn_id, payload, None,
+        )
+    }
+
+    fn append_timeline_event_in_tx_with_shim_source(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        agent_id: &str,
+        epoch: u32,
+        turn_id: Option<&str>,
+        mut payload: TimelinePayload,
+        shim_source: Option<(u64, &str)>,
+    ) -> Result<(TimelineEvent, bool), StoreError> {
+        let incoming_shim_seq = shim_source.map(|(s, _)| s).unwrap_or(0);
+        let (mut effective_shim_seq, mut effective_shim_gen) = shim_source
+            .map(|(s, g)| (s, g.to_string()))
+            .unwrap_or_else(|| (0, String::new()));
+        let mut effective_first_shim_seq = incoming_shim_seq;
+        // R28-02: Hard transaction-level invariant — NEVER commit `streaming = false` for an
+        // `AssistantMessage` belonging to a turn that still has an unrecovered frame gap persisted
+        // in `unrecovered_turn_frame_gaps`!
+        if let TimelinePayload::AssistantMessage {
+            ref mut streaming, ..
+        } = payload
+            && !*streaming
+            && let Some(tid) = turn_id.map(str::trim).filter(|s| !s.is_empty())
+        {
+            let has_gap: bool = tx
+                .query_row(
+                    "SELECT 1 FROM unrecovered_turn_frame_gaps
+                     WHERE agent_id = ?1 AND turn_id = ?2
+                     LIMIT 1",
+                    params![agent_id, tid],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if has_gap {
+                *streaming = true;
+            }
+        }
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         let mut payload_json = serde_json::to_string(&payload)?;
@@ -1583,7 +8178,7 @@ impl OrbitStore {
         let ckey = coalesce_key(&payload);
         if let TimelinePayload::PermissionResolved { decision, .. } = &payload {
             self.audit_insert(
-                &tx,
+                tx,
                 "permission",
                 "resolve",
                 "daemon",
@@ -1611,7 +8206,6 @@ impl OrbitStore {
                 && latest_ckey.as_deref() == Some(key_val.as_str())
                 && latest_json == payload_json
             {
-                tx.commit()?;
                 return Ok((
                     TimelineEvent {
                         seq: latest_seq as u64,
@@ -1629,15 +8223,256 @@ impl OrbitStore {
         let mut effective_now_str = now_str.clone();
         let mut effective_ts = now;
 
+        // R20-03: Exact `request_id` idempotency for `PermissionRequest` timeline rows so replaying
+        // an already-persisted permission frame (even when `shim_cursor` lagged behind the frame
+        // or when hydrated assessment/metadata fields differ) NEVER creates a duplicate row.
+        if let TimelinePayload::PermissionRequest {
+            request_id: ref incoming_req_id,
+            ..
+        } = payload
+            && !incoming_req_id.is_empty()
+        {
+            let existing_perm: Option<(i64, u32, Option<String>, String, String)> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT seq, epoch, turn_id, timestamp, payload_json
+                     FROM timeline_events
+                     WHERE agent_id = ?1 AND event_type = 'permission_request'
+                     ORDER BY seq DESC",
+                )?;
+                let mut found = None;
+                let rows = stmt.query_map(params![agent_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)? as u32,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?;
+                for row in rows.flatten() {
+                    if let Ok(TimelinePayload::PermissionRequest {
+                        request_id: ref existing_req_id,
+                        ..
+                    }) = serde_json::from_str::<TimelinePayload>(&row.4)
+                        && existing_req_id == incoming_req_id
+                    {
+                        found = Some(row);
+                        break;
+                    }
+                }
+                found
+            };
+            if let Some((ex_seq, ex_epoch, ex_tid, ex_ts, ex_json)) = existing_perm {
+                let ex_payload =
+                    serde_json::from_str::<TimelinePayload>(&ex_json).unwrap_or(payload);
+                return Ok((
+                    TimelineEvent {
+                        seq: ex_seq as u64,
+                        epoch: ex_epoch,
+                        agent_id: agent_id.to_string(),
+                        turn_id: ex_tid.or_else(|| turn_id.map(ToOwned::to_owned)),
+                        timestamp: parse_ts(&ex_ts),
+                        payload: ex_payload,
+                    },
+                    false,
+                ));
+            }
+        }
+
+        // R21-04: Exact `request_id` idempotency for `PermissionResolved` so retrying a local
+        // atomic commit after a transient SQLite failure NEVER appends a duplicate resolution row.
+        if let TimelinePayload::PermissionResolved {
+            request_id: ref incoming_req_id,
+            ..
+        } = payload
+            && !incoming_req_id.is_empty()
+        {
+            let existing_res: Option<(i64, u32, Option<String>, String, String)> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT seq, epoch, turn_id, timestamp, payload_json
+                     FROM timeline_events
+                     WHERE agent_id = ?1 AND event_type = 'permission_resolved'
+                     ORDER BY seq DESC",
+                )?;
+                let mut found = None;
+                let rows = stmt.query_map(params![agent_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)? as u32,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?;
+                for row in rows.flatten() {
+                    if let Ok(TimelinePayload::PermissionResolved {
+                        request_id: ref existing_req_id,
+                        ..
+                    }) = serde_json::from_str::<TimelinePayload>(&row.4)
+                        && existing_req_id == incoming_req_id
+                    {
+                        found = Some(row);
+                        break;
+                    }
+                }
+                found
+            };
+            if let Some((ex_seq, ex_epoch, ex_tid, ex_ts, ex_json)) = existing_res {
+                let ex_payload =
+                    serde_json::from_str::<TimelinePayload>(&ex_json).unwrap_or(payload);
+                return Ok((
+                    TimelineEvent {
+                        seq: ex_seq as u64,
+                        epoch: ex_epoch,
+                        agent_id: agent_id.to_string(),
+                        turn_id: ex_tid.or_else(|| turn_id.map(ToOwned::to_owned)),
+                        timestamp: parse_ts(&ex_ts),
+                        payload: ex_payload,
+                    },
+                    false,
+                ));
+            }
+        }
+
+        // R19-01: Exact same-frame idempotency for non-coalesced events (e.g. `StatusChanged`,
+        // `Notice`, `PermissionRequest`, `QuestionRequest`) when cold reattach replays unconfirmed
+        // shim frames > `confirmed_shim_cursor` to recover earlier failed sibling writes.
+        if ckey.is_none()
+            && effective_shim_seq > 0
+            && !effective_shim_gen.is_empty()
+            && let Some((ex_seq, ex_epoch, ex_tid, ex_ts)) = tx
+                .query_row(
+                    "SELECT seq, epoch, turn_id, timestamp
+                     FROM timeline_events
+                     WHERE agent_id = ?1
+                       AND source_shim_gen = ?2
+                       AND source_shim_seq = ?3
+                       AND event_type = ?4
+                       AND payload_json = ?5
+                     ORDER BY seq DESC
+                     LIMIT 1",
+                    params![
+                        agent_id,
+                        effective_shim_gen,
+                        effective_shim_seq as i64,
+                        event_type,
+                        payload_json
+                    ],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)? as u32,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    },
+                )
+                .optional()?
+        {
+            return Ok((
+                TimelineEvent {
+                    seq: ex_seq as u64,
+                    epoch: ex_epoch,
+                    agent_id: agent_id.to_string(),
+                    turn_id: ex_tid.or_else(|| turn_id.map(ToOwned::to_owned)),
+                    timestamp: parse_ts(&ex_ts),
+                    payload,
+                },
+                false,
+            ));
+        }
+
+        // R16-04 / R19-01 / R20-02 / R21-01: Never let a replayed streaming prefix, duplicate/shorter
+        // finalization, or distinct pre-boundary segment overwrite, reopen, shorten, or
+        // delete-and-reinsert an already-finalized AssistantMessage or AssistantThinking row for
+        // the same turn-scoped `item_id`. Within the SAME segment (`is_pre_boundary == false`, no
+        // intervening tool/turn boundary), a strictly longer prefix-preserving finalized completion
+        // (`inc_text.starts_with(prev_text) && inc_text.len() > prev_text.len()`) is permitted to
+        // heal a prematurely finalized prefix (R21-01) while pre-boundary finalized rows remain
+        // strictly immutable across later frames (R20-02).
+        let assistant_replay_is_stale_or_duplicate =
+            |existing: &TimelinePayload,
+             prev_sseq: u64,
+             incoming: &TimelinePayload,
+             inc_sseq: u64,
+             is_pre_boundary: bool| match (existing, incoming) {
+                (
+                    TimelinePayload::AssistantMessage {
+                        streaming: false, ..
+                    },
+                    TimelinePayload::AssistantMessage {
+                        streaming: true, ..
+                    },
+                ) => true,
+                (
+                    TimelinePayload::AssistantMessage {
+                        text: prev_text,
+                        streaming: false,
+                        ..
+                    },
+                    TimelinePayload::AssistantMessage {
+                        text: inc_text,
+                        streaming: false,
+                        ..
+                    },
+                ) => {
+                    prev_text.len() >= inc_text.len()
+                        || !inc_text.starts_with(prev_text)
+                        || (is_pre_boundary && prev_sseq > 0 && inc_sseq > prev_sseq)
+                }
+                (
+                    TimelinePayload::AssistantMessage {
+                        text: prev_text,
+                        streaming: true,
+                        ..
+                    },
+                    TimelinePayload::AssistantMessage {
+                        text: inc_text,
+                        streaming: true,
+                        ..
+                    },
+                ) => prev_text.len() >= inc_text.len() && prev_text.starts_with(inc_text),
+                (
+                    TimelinePayload::AssistantThinking {
+                        text: prev_text, ..
+                    },
+                    TimelinePayload::AssistantThinking { text: inc_text, .. },
+                ) => prev_text.len() >= inc_text.len() && prev_text.starts_with(inc_text),
+                _ => false,
+            };
+
         if let Some(ref key_val) = ckey {
-            let boundary_seq = query_coalesce_boundary_seq(&tx, true, agent_id, &payload, None);
-            let superseded_rows: Vec<(i64, String, String)> = {
+            struct SupersededTimelineRow {
+                seq: i64,
+                epoch: u32,
+                turn_id: Option<String>,
+                timestamp: String,
+                payload_json: String,
+                source_shim_seq: u64,
+                source_shim_gen: String,
+                first_source_shim_seq: u64,
+            }
+            let boundary_seq = query_coalesce_boundary_seq(tx, true, agent_id, &payload, None);
+            let superseded_rows: Vec<SupersededTimelineRow> = {
                 if let Ok(mut sel_stmt) = tx.prepare_cached(
-                    "SELECT seq, timestamp, payload_json FROM timeline_events WHERE agent_id = ?1 AND seq > ?2 AND coalesce_key = ?3 ORDER BY seq ASC",
+                    "SELECT seq, epoch, turn_id, timestamp, payload_json, source_shim_seq, source_shim_gen,
+                            CASE WHEN first_source_shim_seq > 0 THEN first_source_shim_seq ELSE source_shim_seq END
+                     FROM timeline_events
+                     WHERE agent_id = ?1 AND seq > ?2 AND coalesce_key = ?3
+                     ORDER BY seq ASC",
                 ) {
                     sel_stmt
                         .query_map(params![agent_id, boundary_seq, key_val], |r| {
-                            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+                            Ok(SupersededTimelineRow {
+                                seq: r.get::<_, i64>(0)?,
+                                epoch: r.get::<_, i64>(1)? as u32,
+                                turn_id: r.get::<_, Option<String>>(2)?,
+                                timestamp: r.get::<_, String>(3)?,
+                                payload_json: r.get::<_, String>(4)?,
+                                source_shim_seq: r.get::<_, i64>(5)?.max(0) as u64,
+                                source_shim_gen: r.get::<_, String>(6)?,
+                                first_source_shim_seq: r.get::<_, i64>(7)?.max(0) as u64,
+                            })
                         })
                         .ok()
                         .map(|rows| rows.flatten().collect())
@@ -1646,8 +8481,28 @@ impl OrbitStore {
                     Vec::new()
                 }
             };
-            let superseded_seqs: Vec<i64> =
-                superseded_rows.iter().map(|(seq, _, _)| *seq).collect();
+            let superseded_seqs: Vec<i64> = superseded_rows.iter().map(|row| row.seq).collect();
+            for row in &superseded_rows {
+                if row.source_shim_seq > effective_shim_seq
+                    && (effective_shim_gen.is_empty() || effective_shim_gen == row.source_shim_gen)
+                {
+                    effective_shim_seq = row.source_shim_seq;
+                    if effective_shim_gen.is_empty() {
+                        effective_shim_gen = row.source_shim_gen.clone();
+                    }
+                }
+                if row.first_source_shim_seq > 0
+                    && (effective_shim_gen.is_empty()
+                        || row.source_shim_gen.is_empty()
+                        || effective_shim_gen == row.source_shim_gen)
+                {
+                    effective_first_shim_seq = if effective_first_shim_seq == 0 {
+                        row.first_source_shim_seq
+                    } else {
+                        effective_first_shim_seq.min(row.first_source_shim_seq)
+                    };
+                }
+            }
             let is_turn_scoped_late_finalization = match &payload {
                 TimelinePayload::AssistantMessage { item_id, .. }
                 | TimelinePayload::AssistantThinking { item_id, .. } => {
@@ -1656,10 +8511,49 @@ impl OrbitStore {
                 TimelinePayload::ToolCall { call_id, .. } => !call_id.is_empty(),
                 _ => false,
             };
+            // R16-04 / R19-01: Never let a delayed streaming prefix or idempotent historical
+            // replay overwrite, reopen, or duplicate an already-finalized or strictly longer
+            // prefix-preserving AssistantMessage / AssistantThinking row for the same item/turn.
+            if is_turn_scoped_late_finalization
+                && matches!(
+                    payload,
+                    TimelinePayload::AssistantMessage { .. }
+                        | TimelinePayload::AssistantThinking { .. }
+                )
+                && let Some(prev_row) = superseded_rows.last()
+                && let Ok(prev_payload) =
+                    serde_json::from_str::<TimelinePayload>(&prev_row.payload_json)
+                && match (prev_row.turn_id.as_deref(), turn_id) {
+                    (Some(et), Some(it)) => et == it,
+                    _ => true,
+                }
+                && assistant_replay_is_stale_or_duplicate(
+                    &prev_payload,
+                    prev_row.source_shim_seq,
+                    &payload,
+                    incoming_shim_seq,
+                    false,
+                )
+            {
+                return Ok((
+                    TimelineEvent {
+                        seq: prev_row.seq as u64,
+                        epoch: prev_row.epoch,
+                        agent_id: agent_id.to_string(),
+                        turn_id: prev_row
+                            .turn_id
+                            .clone()
+                            .or_else(|| turn_id.map(ToOwned::to_owned)),
+                        timestamp: parse_ts(&prev_row.timestamp),
+                        payload: prev_payload,
+                    },
+                    false,
+                ));
+            }
             if is_turn_scoped_late_finalization && boundary_seq > 0 && superseded_seqs.is_empty() {
-                let existing_pre_boundary: Option<(i64, u32, Option<String>, String, String)> = tx
-                    .query_row(
-                        "SELECT seq, epoch, turn_id, timestamp, payload_json
+                let existing_pre_boundary: Option<(i64, u32, Option<String>, String, String, u64)> =
+                    tx.query_row(
+                        "SELECT seq, epoch, turn_id, timestamp, payload_json, source_shim_seq
                          FROM timeline_events
                          WHERE agent_id = ?1 AND seq <= ?2 AND coalesce_key = ?3 AND event_type = ?4
                          ORDER BY seq DESC
@@ -1672,6 +8566,7 @@ impl OrbitStore {
                                 r.get::<_, Option<String>>(2)?,
                                 r.get::<_, String>(3)?,
                                 r.get::<_, String>(4)?,
+                                r.get::<_, i64>(5)?.max(0) as u64,
                             ))
                         },
                     )
@@ -1682,6 +8577,7 @@ impl OrbitStore {
                     existing_turn_id,
                     existing_ts,
                     existing_json,
+                    existing_source_shim_seq,
                 )) = existing_pre_boundary
                 {
                     let turns_compatible = match (existing_turn_id.as_deref(), turn_id) {
@@ -1691,14 +8587,38 @@ impl OrbitStore {
                     if turns_compatible {
                         if let Ok(prev_payload) =
                             serde_json::from_str::<TimelinePayload>(&existing_json)
-                            && matches!(payload, TimelinePayload::ToolCall { .. })
                         {
-                            payload =
-                                orbit_protocol::merge_tool_call_payload(prev_payload, payload);
-                            payload_json = serde_json::to_string(&payload)?;
+                            if matches!(
+                                payload,
+                                TimelinePayload::AssistantMessage { .. }
+                                    | TimelinePayload::AssistantThinking { .. }
+                            ) && assistant_replay_is_stale_or_duplicate(
+                                &prev_payload,
+                                existing_source_shim_seq,
+                                &payload,
+                                incoming_shim_seq,
+                                true,
+                            ) {
+                                return Ok((
+                                    TimelineEvent {
+                                        seq: existing_seq as u64,
+                                        epoch: existing_epoch,
+                                        agent_id: agent_id.to_string(),
+                                        turn_id: existing_turn_id
+                                            .or_else(|| turn_id.map(ToOwned::to_owned)),
+                                        timestamp: parse_ts(&existing_ts),
+                                        payload: prev_payload,
+                                    },
+                                    false,
+                                ));
+                            }
+                            if matches!(payload, TimelinePayload::ToolCall { .. }) {
+                                payload =
+                                    orbit_protocol::merge_tool_call_payload(prev_payload, payload);
+                                payload_json = serde_json::to_string(&payload)?;
+                            }
                         }
                         if existing_json == payload_json {
-                            tx.commit()?;
                             return Ok((
                                 TimelineEvent {
                                     seq: existing_seq as u64,
@@ -1713,18 +8633,32 @@ impl OrbitStore {
                             ));
                         }
                         tx.execute(
-                            "UPDATE timeline_events SET payload_json = ?1 WHERE seq = ?2",
-                            params![payload_json, existing_seq],
+                            "UPDATE timeline_events
+                             SET payload_json = ?1,
+                                 source_shim_seq = MAX(source_shim_seq, ?2),
+                                 source_shim_gen = CASE WHEN ?3 != '' THEN ?3 ELSE source_shim_gen END,
+                                 first_source_shim_seq = CASE
+                                     WHEN first_source_shim_seq > 0 THEN first_source_shim_seq
+                                     WHEN source_shim_seq > 0 THEN source_shim_seq
+                                     ELSE ?5
+                                 END
+                             WHERE seq = ?4",
+                            params![
+                                payload_json,
+                                effective_shim_seq as i64,
+                                effective_shim_gen,
+                                existing_seq,
+                                effective_first_shim_seq as i64
+                            ],
                         )?;
-                        search::delete_daemon_fts_by_seqs(&tx, &[existing_seq])?;
-                        search::sync_daemon_fts_upsert(&tx, existing_seq, agent_id, &payload)?;
+                        search::delete_daemon_fts_by_seqs(tx, &[existing_seq])?;
+                        search::sync_daemon_fts_upsert(tx, existing_seq, agent_id, &payload)?;
                         tx.execute(
                             "UPDATE agents
                              SET timeline_epoch = timeline_epoch + 1, updated_at = ?1
                              WHERE agent_id = ?2",
                             params![now_str, agent_id],
                         )?;
-                        tx.commit()?;
                         return Ok((
                             TimelineEvent {
                                 seq: existing_seq as u64,
@@ -1741,18 +8675,126 @@ impl OrbitStore {
                 }
             }
             if matches!(payload, TimelinePayload::ToolCall { .. })
-                && let Some((_, earliest_ts, _)) = superseded_rows.first()
+                && let Some(earliest_row) = superseded_rows.first()
             {
-                effective_now_str = earliest_ts.clone();
-                effective_ts = parse_ts(earliest_ts);
-                for (_, _, prev_json) in &superseded_rows {
-                    if let Ok(prev_payload) = serde_json::from_str::<TimelinePayload>(prev_json) {
+                effective_now_str = earliest_row.timestamp.clone();
+                effective_ts = parse_ts(&earliest_row.timestamp);
+                for prev_row in &superseded_rows {
+                    if let Ok(prev_payload) =
+                        serde_json::from_str::<TimelinePayload>(&prev_row.payload_json)
+                    {
                         payload = orbit_protocol::merge_tool_call_payload(prev_payload, payload);
                     }
                 }
                 payload_json = serde_json::to_string(&payload)?;
+                if superseded_rows.len() == 1 && earliest_row.payload_json == payload_json {
+                    return Ok((
+                        TimelineEvent {
+                            seq: earliest_row.seq as u64,
+                            epoch: earliest_row.epoch,
+                            agent_id: agent_id.to_string(),
+                            turn_id: earliest_row
+                                .turn_id
+                                .clone()
+                                .or_else(|| turn_id.map(ToOwned::to_owned)),
+                            timestamp: effective_ts,
+                            payload,
+                        },
+                        false,
+                    ));
+                }
             }
-            search::delete_daemon_fts_by_seqs(&tx, &superseded_seqs)?;
+            // R33-02 defense-in-depth: NEVER delete/re-insert (move `seq`) an already-published
+            // open `streaming == true` AssistantMessage belonging to a turn that currently has a
+            // persisted `unrecovered_turn_frame_gaps` row! Update it in place (preserving its
+            // exact published `seq`) whenever new streaming bytes legitimately arrive during
+            // initial degraded recovery, and leave no-op replays untouched above.
+            if matches!(
+                payload,
+                TimelinePayload::AssistantMessage {
+                    streaming: true,
+                    ..
+                }
+            ) && superseded_rows.len() == 1
+                && let Some(existing_open) = superseded_rows.first()
+                && let Ok(TimelinePayload::AssistantMessage {
+                    streaming: true, ..
+                }) = serde_json::from_str::<TimelinePayload>(&existing_open.payload_json)
+                && let Some(gap_tid) = existing_open.turn_id.as_deref().or(turn_id)
+                && !gap_tid.trim().is_empty()
+                && tx
+                    .query_row(
+                        "SELECT 1 FROM unrecovered_turn_frame_gaps
+                         WHERE agent_id = ?1 AND turn_id = ?2
+                         LIMIT 1",
+                        params![agent_id, gap_tid],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false)
+            {
+                let ex_seq = existing_open.seq;
+                let ex_epoch = existing_open.epoch;
+                let ex_ts = existing_open.timestamp.clone();
+                if existing_open.payload_json == payload_json {
+                    return Ok((
+                        TimelineEvent {
+                            seq: ex_seq as u64,
+                            epoch: ex_epoch,
+                            agent_id: agent_id.to_string(),
+                            turn_id: existing_open
+                                .turn_id
+                                .clone()
+                                .or_else(|| turn_id.map(ToOwned::to_owned)),
+                            timestamp: parse_ts(&ex_ts),
+                            payload,
+                        },
+                        false,
+                    ));
+                }
+                tx.execute(
+                    "UPDATE timeline_events
+                     SET payload_json = ?1,
+                         source_shim_seq = MAX(source_shim_seq, ?2),
+                         source_shim_gen = CASE WHEN ?3 != '' THEN ?3 ELSE source_shim_gen END,
+                         first_source_shim_seq = CASE
+                             WHEN first_source_shim_seq > 0 THEN first_source_shim_seq
+                             WHEN source_shim_seq > 0 THEN source_shim_seq
+                             ELSE ?5
+                         END
+                     WHERE seq = ?4",
+                    params![
+                        payload_json,
+                        effective_shim_seq as i64,
+                        effective_shim_gen,
+                        ex_seq,
+                        effective_first_shim_seq as i64
+                    ],
+                )?;
+                search::delete_daemon_fts_by_seqs(tx, &[ex_seq])?;
+                search::sync_daemon_fts_upsert(tx, ex_seq, agent_id, &payload)?;
+                tx.execute(
+                    "UPDATE agents
+                     SET timeline_epoch = timeline_epoch + 1, updated_at = ?1
+                     WHERE agent_id = ?2",
+                    params![now_str, agent_id],
+                )?;
+                return Ok((
+                    TimelineEvent {
+                        seq: ex_seq as u64,
+                        epoch: ex_epoch,
+                        agent_id: agent_id.to_string(),
+                        turn_id: existing_open
+                            .turn_id
+                            .clone()
+                            .or_else(|| turn_id.map(ToOwned::to_owned)),
+                        timestamp: parse_ts(&ex_ts),
+                        payload,
+                    },
+                    true,
+                ));
+            }
+            search::delete_daemon_fts_by_seqs(tx, &superseded_seqs)?;
             if let Ok(mut del_stmt) = tx.prepare_cached(
                 "DELETE FROM timeline_events WHERE agent_id = ?1 AND seq > ?2 AND coalesce_key = ?3",
             ) {
@@ -1760,12 +8802,15 @@ impl OrbitStore {
             }
         }
 
-        patch_agent_message_delivery_in_table(&tx, true, agent_id, &payload)?;
+        patch_agent_message_delivery_in_table(tx, true, agent_id, &payload)?;
 
         {
             let mut ins_stmt = tx.prepare_cached(
-                "INSERT INTO timeline_events (epoch, agent_id, turn_id, timestamp, payload_json, event_type, coalesce_key)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO timeline_events (
+                     epoch, agent_id, turn_id, timestamp, payload_json, event_type, coalesce_key,
+                     source_shim_seq, source_shim_gen, first_source_shim_seq
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?;
             ins_stmt.execute(params![
                 epoch,
@@ -1774,11 +8819,14 @@ impl OrbitStore {
                 effective_now_str,
                 payload_json,
                 event_type,
-                ckey.as_deref()
+                ckey.as_deref(),
+                effective_shim_seq as i64,
+                effective_shim_gen,
+                effective_first_shim_seq as i64
             ])?;
         }
         let seq = tx.last_insert_rowid() as u64;
-        search::sync_daemon_fts_upsert(&tx, seq as i64, agent_id, &payload)?;
+        search::sync_daemon_fts_upsert(tx, seq as i64, agent_id, &payload)?;
 
         if let TimelinePayload::StatusChanged { ref status } = payload {
             let status_json = serde_json::to_string(status)?;
@@ -1792,8 +8840,6 @@ impl OrbitStore {
             )?;
             upd_stmt.execute(params![seq as i64, now_str, agent_id])?;
         }
-
-        tx.commit()?;
 
         Ok((
             TimelineEvent {
@@ -1831,6 +8877,2270 @@ impl OrbitStore {
             find_user_prompt_by_message_id_conn(&conn, agent_id, message_id)?
                 .map(|(turn_id, _, _, _)| turn_id),
         )
+    }
+
+    /// Persisted two-phase prompt dispatch intent stored in `pending_prompt_dispatches`
+    /// (`state` = `'dispatched'` written ahead of Phase B `permit.send` and committed before
+    /// sending, so post-send SQLite write failures + orchestrator restart never re-send)
+    /// (R6-01 / R6-02 / R7-03).
+    pub fn get_pending_prompt_dispatch(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Result<Option<StoredPendingPromptDispatch>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let row = conn
+            .query_row(
+                "SELECT queue_id, turn_id, visible_text, badges_json, tree_oid, state,
+                        shim_generation_id, shim_instance_id, prepared_at_shim_seq
+                 FROM pending_prompt_dispatches
+                 WHERE agent_id = ?1 AND message_id = ?2",
+                params![agent_id, message_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, i64>(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.map(
+            |(
+                queue_id,
+                turn_id,
+                visible_text,
+                badges_json,
+                tree_oid,
+                state,
+                shim_generation_id,
+                shim_instance_id,
+                prepared_at_shim_seq,
+            )| {
+                let badges: Vec<PromptBadge> =
+                    serde_json::from_str(&badges_json).unwrap_or_default();
+                StoredPendingPromptDispatch {
+                    agent_id: agent_id.to_string(),
+                    message_id: message_id.to_string(),
+                    queue_id,
+                    turn_id,
+                    visible_text,
+                    badges,
+                    tree_oid,
+                    state,
+                    shim_generation_id,
+                    shim_instance_id,
+                    prepared_at_shim_seq: prepared_at_shim_seq.max(0) as u64,
+                    already_existed: true,
+                }
+            },
+        ))
+    }
+
+    /// Looks up any unfinalized `pending_prompt_dispatches` row associated with `(agent_id, queue_id)`
+    /// (matching either the explicit `queue_id` column or the canonical `u_q_<queue_id>` message ID)
+    /// so `remove_queued_user_prompt` never orphans an already-dispatched intent (R7-02).
+    pub fn get_pending_prompt_dispatch_by_queue_id(
+        &self,
+        agent_id: &str,
+        queue_id: &str,
+    ) -> Result<Option<StoredPendingPromptDispatch>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let stable_msg_id = format!("u_q_{queue_id}");
+        let row = conn
+            .query_row(
+                "SELECT message_id, queue_id, turn_id, visible_text, badges_json, tree_oid, state,
+                        shim_generation_id, shim_instance_id, prepared_at_shim_seq
+                 FROM pending_prompt_dispatches
+                 WHERE agent_id = ?1 AND (queue_id = ?2 OR message_id = ?3)
+                 LIMIT 1",
+                params![agent_id, queue_id, stable_msg_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, i64>(9)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.map(
+            |(
+                message_id,
+                qid,
+                turn_id,
+                visible_text,
+                badges_json,
+                tree_oid,
+                state,
+                shim_generation_id,
+                shim_instance_id,
+                prepared_at_shim_seq,
+            )| {
+                let badges: Vec<PromptBadge> =
+                    serde_json::from_str(&badges_json).unwrap_or_default();
+                StoredPendingPromptDispatch {
+                    agent_id: agent_id.to_string(),
+                    message_id,
+                    queue_id: qid,
+                    turn_id,
+                    visible_text,
+                    badges,
+                    tree_oid,
+                    state,
+                    shim_generation_id,
+                    shim_instance_id,
+                    prepared_at_shim_seq: prepared_at_shim_seq.max(0) as u64,
+                    already_existed: true,
+                }
+            },
+        ))
+    }
+
+    /// Phase A of two-phase recoverable prompt dispatch (R5-03 / R5-07 / R6-01 / R6-02 / R8-01 / N8-01):
+    /// atomically persists a pre-send `'prepared'` intent in `pending_prompt_dispatches`
+    /// BEFORE Phase B `permit.send` without touching visible `timeline_events` or FTS5.
+    ///
+    /// - Fresh insert commits `state = 'prepared'` and returns `already_existed = false`.
+    /// - After Phase B `permit.send` succeeds, the caller promotes the row to `'delivered'` via
+    ///   `mark_pending_prompt_dispatch_delivered` so post-restart recovery has explicit receipt
+    ///   evidence.
+    /// - If `(agent_id, message_id)` ALREADY exists, returns the ORIGINAL `(turn_id, payload, state)`
+    ///   with `already_existed = true` untouched so recovery can distinguish verified `'delivered'`
+    ///   (finalize Phase C without re-sending), in-process `failed_before_send` (retry send once),
+    ///   and uncertain post-restart `'prepared'` / legacy `'pending'` / `'dispatched'` (preserve
+    ///   queue item and return a recoverable error without fabricating `UserPrompt`).
+    pub fn record_pending_prompt_dispatch(
+        &self,
+        req: &ProtectiveQueueCommitRequest<'_>,
+        queue_id: Option<&str>,
+    ) -> Result<StoredPendingPromptDispatch, StoreError> {
+        self.record_pending_prompt_dispatch_with_shim_context(req, queue_id, "", 0)
+    }
+
+    /// Variant of [`Self::record_pending_prompt_dispatch`] that also persists the active shim
+    /// generation token and current shim cursor sequence for safe live-shim retry reconciliation
+    /// (R17-02 / R17-03).
+    pub fn record_pending_prompt_dispatch_with_shim_context(
+        &self,
+        req: &ProtectiveQueueCommitRequest<'_>,
+        queue_id: Option<&str>,
+        shim_generation_id: &str,
+        prepared_at_shim_seq: u64,
+    ) -> Result<StoredPendingPromptDispatch, StoreError> {
+        self.record_pending_prompt_dispatch_with_shim_identity(
+            req,
+            queue_id,
+            shim_generation_id,
+            "",
+            prepared_at_shim_seq,
+        )
+    }
+
+    /// Variant of [`Self::record_pending_prompt_dispatch_with_shim_context`] that also persists the
+    /// physical `shim_instance_id` of the active shim process so a newly spawned shim process can
+    /// NEVER use its empty ledger to cancel this intent (R27-03).
+    pub fn record_pending_prompt_dispatch_with_shim_identity(
+        &self,
+        req: &ProtectiveQueueCommitRequest<'_>,
+        queue_id: Option<&str>,
+        shim_generation_id: &str,
+        shim_instance_id: &str,
+        prepared_at_shim_seq: u64,
+    ) -> Result<StoredPendingPromptDispatch, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = tx
+            .query_row(
+                "SELECT queue_id, turn_id, visible_text, badges_json, tree_oid, state,
+                        shim_generation_id, shim_instance_id, prepared_at_shim_seq
+                 FROM pending_prompt_dispatches
+                 WHERE agent_id = ?1 AND message_id = ?2",
+                params![req.agent_id, req.message_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, String>(7)?,
+                        r.get::<_, i64>(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((
+            ex_qid,
+            ex_tid,
+            ex_text,
+            ex_badges_json,
+            ex_tree,
+            ex_state,
+            ex_sgen,
+            ex_sinst,
+            ex_pseq,
+        )) = existing
+        {
+            tx.commit()?;
+            let badges: Vec<PromptBadge> =
+                serde_json::from_str(&ex_badges_json).unwrap_or_default();
+            return Ok(StoredPendingPromptDispatch {
+                agent_id: req.agent_id.to_string(),
+                message_id: req.message_id.to_string(),
+                queue_id: ex_qid,
+                turn_id: ex_tid,
+                visible_text: ex_text,
+                badges,
+                tree_oid: ex_tree,
+                state: ex_state,
+                shim_generation_id: ex_sgen,
+                shim_instance_id: ex_sinst,
+                prepared_at_shim_seq: ex_pseq.max(0) as u64,
+                already_existed: true,
+            });
+        }
+        let badges_json = serde_json::to_string(&req.badges)?;
+        let now_str = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO pending_prompt_dispatches
+             (agent_id, message_id, queue_id, turn_id, visible_text, badges_json, tree_oid, state, created_at, shim_generation_id, shim_instance_id, prepared_at_shim_seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'prepared', ?8, ?9, ?10, ?11)",
+            params![
+                req.agent_id,
+                req.message_id,
+                queue_id,
+                req.turn_id,
+                req.visible_text,
+                badges_json,
+                req.tree_oid,
+                now_str,
+                shim_generation_id,
+                shim_instance_id,
+                prepared_at_shim_seq as i64,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(StoredPendingPromptDispatch {
+            agent_id: req.agent_id.to_string(),
+            message_id: req.message_id.to_string(),
+            queue_id: queue_id.map(ToOwned::to_owned),
+            turn_id: req.turn_id.to_string(),
+            visible_text: req.visible_text.to_string(),
+            badges: req.badges.clone(),
+            tree_oid: req.tree_oid.map(ToOwned::to_owned),
+            state: "prepared".to_string(),
+            shim_generation_id: shim_generation_id.to_string(),
+            shim_instance_id: shim_instance_id.to_string(),
+            prepared_at_shim_seq,
+            already_existed: false,
+        })
+    }
+
+    /// Atomically promotes `pending_prompt_dispatches.state` to `'delivered'` AND persists any
+    /// driver-deferred prompt (`driver_deferred_prompts`, preserving any `'activated'` tombstone)
+    /// inside ONE SQLite transaction (R16-03). If either statement fails, the ENTIRE transaction
+    /// rolls back so `pending_prompt_dispatches` NEVER advances to `'delivered'` without the
+    /// matching `driver_deferred_prompts` row.
+    pub fn mark_pending_prompt_dispatch_delivered_atomic(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+        deferred_driver_prompt: Option<&StoredDriverDeferredPrompt>,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE pending_prompt_dispatches
+             SET state = 'delivered'
+             WHERE agent_id = ?1 AND message_id = ?2",
+            params![agent_id, message_id],
+        )?;
+        if let Some(deferred) = deferred_driver_prompt {
+            Self::upsert_driver_deferred_prompt_in_tx(&tx, deferred)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Lists all unverified (`state NOT IN ('delivered', 'sent')`) `pending_prompt_dispatches`
+    /// rows for `agent_id` in oldest-first order for authoritative surviving-shim reconciliation
+    /// on cold reattach (R16-01 / R16-03).
+    pub fn list_unverified_pending_prompt_dispatches(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<StoredPendingPromptDispatch>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT agent_id, message_id, queue_id, turn_id, visible_text, badges_json, tree_oid, state,
+                    shim_generation_id, shim_instance_id, prepared_at_shim_seq
+             FROM pending_prompt_dispatches
+             WHERE agent_id = ?1 AND state NOT IN ('delivered', 'sent')
+             ORDER BY rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![agent_id], |r| {
+            let badges_json: String = r.get(5)?;
+            let badges: Vec<PromptBadge> = serde_json::from_str(&badges_json).unwrap_or_default();
+            Ok(StoredPendingPromptDispatch {
+                agent_id: r.get(0)?,
+                message_id: r.get(1)?,
+                queue_id: r.get(2)?,
+                turn_id: r.get(3)?,
+                visible_text: r.get(4)?,
+                badges,
+                tree_oid: r.get(6)?,
+                state: r.get(7)?,
+                shim_generation_id: r.get(8)?,
+                shim_instance_id: r.get(9)?,
+                prepared_at_shim_seq: r.get::<_, i64>(10)?.max(0) as u64,
+                already_existed: true,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Lists all still-active (`state != 'completed_pending_cleanup'`) turn replay checkpoints
+    /// for `agent_id` in oldest-first order for three-source open streaming hydration (R16-04).
+    pub fn list_active_turn_replay_checkpoints(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<StoredTurnReplayCheckpoint>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT agent_id, message_id, turn_id, committed_spill_count, committed_byte_offset,
+                    state, required_spill_count
+             FROM pending_turn_replay_checkpoints
+             WHERE agent_id = ?1 AND state != ?2
+             ORDER BY rowid ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![agent_id, REPLAY_CHECKPOINT_STATE_COMPLETED_PENDING_CLEANUP],
+            |r| {
+                Ok(StoredTurnReplayCheckpoint {
+                    agent_id: r.get(0)?,
+                    message_id: r.get(1)?,
+                    turn_id: r.get(2)?,
+                    committed_spill_count: r.get::<_, i64>(3)?.max(0) as u64,
+                    committed_byte_offset: r.get::<_, i64>(4)?.max(0) as u64,
+                    state: r.get(5)?,
+                    required_spill_count: r.get::<_, i64>(6)?.max(0) as u64,
+                })
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Durably promotes a `'prepared'` `pending_prompt_dispatches` row to `'delivered'` right
+    /// after Phase B `permit.send` succeeds, providing explicit receipt evidence for post-restart
+    /// recovery (R6-02 / R8-01).
+    pub fn mark_pending_prompt_dispatch_delivered(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            "UPDATE pending_prompt_dispatches
+             SET state = 'delivered'
+             WHERE agent_id = ?1 AND message_id = ?2",
+            params![agent_id, message_id],
+        )?;
+        Ok(())
+    }
+
+    /// Legacy alias preserved for callers/tests expecting `mark_pending_prompt_dispatch_sent`.
+    pub fn mark_pending_prompt_dispatch_sent(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Result<(), StoreError> {
+        self.mark_pending_prompt_dispatch_delivered(agent_id, message_id)
+    }
+
+    /// Promotes any unverified `pending_prompt_dispatches` row matching `(agent_id, turn_id)` to
+    /// `'delivered'` once the live driver emits an event referencing `turn_id` (receiver-side
+    /// receipt promotion, R8-01).
+    pub fn mark_pending_prompt_dispatch_delivered_by_turn(
+        &self,
+        agent_id: &str,
+        turn_id: &str,
+    ) -> Result<bool, StoreError> {
+        if turn_id.trim().is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let rows = conn.execute(
+            "UPDATE pending_prompt_dispatches
+             SET state = 'delivered'
+             WHERE agent_id = ?1 AND turn_id = ?2 AND state NOT IN ('delivered', 'sent')",
+            params![agent_id, turn_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Atomically removes a queued prompt AND cancels any unverified (`state NOT IN ('delivered',
+    /// 'sent')`) `pending_prompt_dispatches` row for `(agent_id, queue_id, message_id)` in one
+    /// SQLite transaction. Refuses deletion if a confirmed `'delivered'` / `'sent'` row exists so
+    /// a delivered turn can never be orphaned without finalizing `UserPrompt` (R7-02 / R8-01).
+    pub fn remove_queued_prompt_and_cancel_unverified_dispatch(
+        &self,
+        agent_id: &str,
+        queue_id: &str,
+        message_id: &str,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let confirmed: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM pending_prompt_dispatches
+                 WHERE agent_id = ?1
+                   AND (queue_id = ?2 OR message_id = ?3)
+                   AND state IN ('delivered', 'sent')
+                 LIMIT 1",
+                params![agent_id, queue_id, message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if confirmed.is_some() {
+            tx.commit()?;
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM pending_prompt_dispatches
+             WHERE agent_id = ?1
+               AND (queue_id = ?2 OR message_id = ?3)
+               AND state NOT IN ('delivered', 'sent')",
+            params![agent_id, queue_id, message_id],
+        )?;
+        let removed_rows = tx.execute(
+            "DELETE FROM agent_prompt_queue WHERE agent_id = ?1 AND queue_id = ?2",
+            params![agent_id, queue_id],
+        )?;
+        tx.commit()?;
+        Ok(removed_rows > 0)
+    }
+
+    /// Returns true if `timeline_events` already contains any event attributed to `(agent_id, turn_id)`,
+    /// providing durable receipt evidence that the driver received and processed `turn_id` (R8-01).
+    pub fn has_timeline_event_for_turn(
+        &self,
+        agent_id: &str,
+        turn_id: &str,
+    ) -> Result<bool, StoreError> {
+        if turn_id.trim().is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM timeline_events WHERE agent_id = ?1 AND turn_id = ?2 LIMIT 1",
+                params![agent_id, turn_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Cancels a pre-send `'prepared'` intent created by the current call when Phase B
+    /// deterministically aborted BEFORE sending `DriverCommand::SendPrompt` (e.g. closed driver
+    /// channel or swapped driver generation), matched strictly by `(agent_id, message_id, turn_id)`
+    /// and refusing to delete any confirmed `'delivered'` / `'sent'` row (R5-07 / R8-01).
+    pub fn cancel_unsent_prompt_dispatch(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+        turn_id: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let rows = conn.execute(
+            "DELETE FROM pending_prompt_dispatches
+             WHERE agent_id = ?1 AND message_id = ?2 AND turn_id = ?3
+               AND state NOT IN ('delivered', 'sent')",
+            params![agent_id, message_id, turn_id],
+        )?;
+        Ok(rows > 0)
+    }
+
+    /// Removes an unsent `'prepared'` / legacy `'pending'` prompt dispatch intent when delivery
+    /// was aborted BEFORE sending to the driver. Never deletes a `'delivered'` / `'sent'` row.
+    pub fn delete_pending_prompt_dispatch(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            "DELETE FROM pending_prompt_dispatches
+             WHERE agent_id = ?1 AND message_id = ?2 AND state IN ('prepared', 'pending')",
+            params![agent_id, message_id],
+        )?;
+        Ok(())
+    }
+
+    /// Returns true if an unfinalized `'pending'` dispatch intent exists for `(agent_id, message_id)`.
+    pub fn has_pending_prompt_dispatch(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM pending_prompt_dispatches WHERE agent_id = ?1 AND message_id = ?2",
+                params![agent_id, message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Execute a raw SQL batch against the underlying SQLite connection. Intended strictly for
+    /// cross-crate fault-injection integration tests (e.g., deferred FK commit failures).
+    #[doc(hidden)]
+    pub fn execute_raw_sql_batch(&self, sql: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute_batch(sql)?;
+        Ok(())
+    }
+
+    /// Phase C of two-phase recoverable prompt dispatch (R5-03 / R5-07): atomically deletes the
+    /// queued prompt (when `delete_queue_item` is true), inserts `UserPrompt` + FTS5 + turn
+    /// checkpoint + `agents` cursor updates, and clears `pending_prompt_dispatches` in ONE SQLite
+    /// transaction. If `tx.commit()` fails, SQLite rolls back completely with 0 visible timeline
+    /// or FTS5 mutations while preserving `pending_prompt_dispatches` for idempotent recovery.
+    pub fn finalize_prompt_dispatch_atomic(
+        &self,
+        req: ProtectiveQueueCommitRequest<'_>,
+        delete_queue_item: bool,
+    ) -> Result<ProtectiveQueueCommitOutcome, StoreError> {
+        let ProtectiveQueueCommitRequest {
+            agent_id,
+            queue_id,
+            turn_id,
+            message_id,
+            visible_text,
+            badges,
+            tree_oid,
+        } = req;
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+
+        let mut duplicate_prompt = false;
+        if !message_id.trim().is_empty() {
+            let mut dup_stmt = tx.prepare(
+                "SELECT payload_json
+                 FROM timeline_events
+                 WHERE agent_id = ?1
+                   AND event_type = 'user_prompt'",
+            )?;
+            let mut rows = dup_stmt.query(params![agent_id])?;
+            while let Some(row) = rows.next()? {
+                let payload_str: String = row.get(0)?;
+                if let Ok(TimelinePayload::UserPrompt {
+                    message_id: existing_id,
+                    ..
+                }) = serde_json::from_str::<TimelinePayload>(&payload_str)
+                    && existing_id == message_id
+                {
+                    duplicate_prompt = true;
+                    break;
+                }
+            }
+        }
+
+        if delete_queue_item && !queue_id.trim().is_empty() {
+            let item_exists: Option<String> = tx
+                .query_row(
+                    "SELECT queue_id FROM agent_queued_prompts WHERE agent_id = ?1 AND queue_id = ?2",
+                    params![agent_id, queue_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if item_exists.is_none() && !duplicate_prompt {
+                tx.execute(
+                    "DELETE FROM pending_prompt_dispatches WHERE agent_id = ?1 AND message_id = ?2",
+                    params![agent_id, message_id],
+                )?;
+                tx.commit()?;
+                return Ok(ProtectiveQueueCommitOutcome::QueueItemMissing);
+            }
+            if item_exists.is_some() {
+                tx.execute(
+                    "DELETE FROM agent_queued_prompts WHERE agent_id = ?1 AND queue_id = ?2",
+                    params![agent_id, queue_id],
+                )?;
+            }
+        }
+
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let none_attention = serde_json::to_string(&orbit_protocol::AttentionState::None)?
+            .trim_matches('"')
+            .to_string();
+
+        if duplicate_prompt {
+            tx.execute(
+                "UPDATE agents
+                 SET attention_state = ?1, last_activity_at = ?2, updated_at = ?2
+                 WHERE agent_id = ?3",
+                params![none_attention, now_str, agent_id],
+            )?;
+            tx.execute(
+                "DELETE FROM pending_prompt_dispatches WHERE agent_id = ?1 AND message_id = ?2",
+                params![agent_id, message_id],
+            )?;
+            tx.commit()?;
+            return Ok(ProtectiveQueueCommitOutcome::DuplicatePrompt);
+        }
+
+        let payload = TimelinePayload::UserPrompt {
+            message_id: message_id.to_string(),
+            text: visible_text.to_string(),
+            badges,
+        };
+        let payload_json = serde_json::to_string(&payload)?;
+        {
+            let mut ins_stmt = tx.prepare_cached(
+                "INSERT INTO timeline_events (epoch, agent_id, turn_id, timestamp, payload_json, event_type, coalesce_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            ins_stmt.execute(params![
+                1u32,
+                agent_id,
+                Some(turn_id),
+                now_str,
+                payload_json,
+                "user_prompt",
+                None::<&str>
+            ])?;
+        }
+        let seq = tx.last_insert_rowid() as u64;
+        search::sync_daemon_fts_upsert(&tx, seq as i64, agent_id, &payload)?;
+
+        if let Some(oid) = tree_oid {
+            let prompt_seq_i64 = i64::try_from(seq)
+                .map_err(|_| StoreError::InvalidArgument("prompt_seq exceeds i64".into()))?;
+            tx.execute(
+                "INSERT INTO turn_checkpoints (agent_id, prompt_seq, turn_id, tree_oid, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(agent_id, prompt_seq) DO UPDATE SET
+                    turn_id = excluded.turn_id,
+                    tree_oid = excluded.tree_oid,
+                    created_at = excluded.created_at",
+                params![agent_id, prompt_seq_i64, Some(turn_id), oid, now_str],
+            )?;
+        }
+
+        tx.execute(
+            "UPDATE agents
+             SET latest_seq = ?1,
+                 read_seq = CASE WHEN read_seq < ?1 THEN ?1 ELSE read_seq END,
+                 attention_state = ?2,
+                 last_activity_at = ?3,
+                 updated_at = ?3
+             WHERE agent_id = ?4",
+            params![seq as i64, none_attention, now_str, agent_id],
+        )?;
+
+        tx.execute(
+            "DELETE FROM pending_prompt_dispatches WHERE agent_id = ?1 AND message_id = ?2",
+            params![agent_id, message_id],
+        )?;
+
+        let ev = TimelineEvent {
+            seq,
+            epoch: 1,
+            agent_id: agent_id.to_string(),
+            turn_id: Some(turn_id.to_string()),
+            timestamp: now,
+            payload,
+        };
+        tx.commit()?;
+        Ok(ProtectiveQueueCommitOutcome::Committed(Box::new(ev)))
+    }
+
+    /// Reads the durable turn-spill replay checkpoint for `(agent_id, message_id)` (R10-03 / R11-03 / R12-03).
+    pub fn get_turn_replay_checkpoint(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Result<Option<StoredTurnReplayCheckpoint>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.query_row(
+            "SELECT agent_id, message_id, turn_id, committed_spill_count, committed_byte_offset, required_spill_count, state
+             FROM pending_turn_replay_checkpoints
+             WHERE agent_id = ?1 AND message_id = ?2",
+            params![agent_id, message_id],
+            |r| {
+                Ok(StoredTurnReplayCheckpoint {
+                    agent_id: r.get(0)?,
+                    message_id: r.get(1)?,
+                    turn_id: r.get(2)?,
+                    committed_spill_count: r.get::<_, i64>(3)?.max(0) as u64,
+                    committed_byte_offset: r.get::<_, i64>(4)?.max(0) as u64,
+                    required_spill_count: r.get::<_, i64>(5)?.max(0) as u64,
+                    state: r.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// Atomically persists unflushed turn tail records and raises `required_spill_count` in
+    /// SQLite when the disk spill JSONL/manifest path is unwritable (R12-03 / R13-04).
+    ///
+    /// Inside the SAME SQLite transaction, verifies that:
+    /// 1. `pending_prompt_dispatches` STILL holds an active dispatch intent for
+    ///    `(agent_id, message_id)` matching `turn_id` (if Phase C3a already finalized & deleted
+    ///    the dispatch row, or the intent was cancelled, a late async fallback task returns
+    ///    `Ok(false)` and NEVER recreates an orphaned checkpoint or tail row!);
+    /// 2. `pending_turn_replay_checkpoints.state` is not `'completed_pending_cleanup'`.
+    pub fn persist_turn_replay_tail_fallback(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+        turn_id: &str,
+        required_spill_count: u64,
+        records: &[StoredTurnReplayTailRecord],
+    ) -> Result<bool, StoreError> {
+        if required_spill_count == 0 && records.is_empty() {
+            return Ok(false);
+        }
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let active_dispatch_tid: Option<String> = tx
+            .query_row(
+                "SELECT turn_id FROM pending_prompt_dispatches
+                 WHERE agent_id = ?1 AND message_id = ?2",
+                params![agent_id, message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if active_dispatch_tid.as_deref() != Some(turn_id) {
+            return Ok(false);
+        }
+        let existing_state: Option<String> = tx
+            .query_row(
+                "SELECT state FROM pending_turn_replay_checkpoints
+                 WHERE agent_id = ?1 AND message_id = ?2",
+                params![agent_id, message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing_state.as_deref() == Some(REPLAY_CHECKPOINT_STATE_COMPLETED_PENDING_CLEANUP) {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO pending_turn_replay_checkpoints
+                (agent_id, message_id, turn_id, committed_spill_count, committed_byte_offset, required_spill_count, state)
+             VALUES (?1, ?2, ?3, 0, 0, ?4, 'replaying')
+             ON CONFLICT(agent_id, message_id) DO UPDATE SET
+                required_spill_count = MAX(required_spill_count, excluded.required_spill_count)",
+            params![agent_id, message_id, turn_id, required_spill_count as i64],
+        )?;
+        for rec in records {
+            tx.execute(
+                "INSERT OR REPLACE INTO pending_turn_replay_tail
+                    (agent_id, message_id, spill_index, seq, expected_gen, payload_json, source_shim_seq, source_shim_gen)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    agent_id,
+                    message_id,
+                    rec.spill_index as i64,
+                    rec.seq as i64,
+                    rec.expected_gen as i64,
+                    &rec.payload_json,
+                    rec.source_shim_seq as i64,
+                    &rec.source_shim_gen,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Loads durable SQLite fallback tail records strictly after `after_spill_index` in ascending
+    /// `spill_index` order (R12-03 / R17-05).
+    pub fn load_turn_replay_tail_after(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+        after_spill_index: u64,
+    ) -> Result<Vec<StoredTurnReplayTailRecord>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT spill_index, seq, expected_gen, payload_json, source_shim_seq, source_shim_gen
+             FROM pending_turn_replay_tail
+             WHERE agent_id = ?1 AND message_id = ?2 AND spill_index > ?3
+             ORDER BY spill_index ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![agent_id, message_id, after_spill_index as i64],
+            |r| {
+                Ok(StoredTurnReplayTailRecord {
+                    spill_index: r.get::<_, i64>(0)?.max(0) as u64,
+                    seq: r.get::<_, i64>(1)?.max(0) as u64,
+                    expected_gen: r.get::<_, i64>(2)?.max(0) as u64,
+                    payload_json: r.get(3)?,
+                    source_shim_seq: r.get::<_, i64>(4)?.max(0) as u64,
+                    source_shim_gen: r.get(5)?,
+                })
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Advances the durable turn-spill replay checkpoint monotonically for non-timeline-insert
+    /// replayed events (e.g. subagent upsert, background reconciliation, skipped stale status)
+    /// (R10-03).
+    pub fn upsert_turn_replay_checkpoint(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+        turn_id: &str,
+        committed_spill_count: u64,
+        committed_byte_offset: u64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        Self::upsert_replay_checkpoint_in_tx(
+            &tx,
+            agent_id,
+            Some((
+                message_id,
+                turn_id,
+                committed_spill_count,
+                committed_byte_offset,
+            )),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Phase C1 (R10-03 / R10-04): idempotently commits `UserPrompt` (with exact `turn_id`) +
+    /// FTS5 + turn checkpoint + `agents` cursor updates WITHOUT deleting `agent_queued_prompts`,
+    /// `pending_prompt_dispatches`, or `pending_turn_replay_checkpoints`. Those rows are cleared
+    /// ONLY in Phase C3 (`finalize_prompt_cleanup_atomic`) after strict buffered/spill replay
+    /// completes cleanly and exits buffering under `unfinalized_prompts.write()`.
+    pub fn finalize_prompt_dispatch_step_c1(
+        &self,
+        req: ProtectiveQueueCommitRequest<'_>,
+    ) -> Result<ProtectiveQueueCommitOutcome, StoreError> {
+        let ProtectiveQueueCommitRequest {
+            agent_id,
+            queue_id: _,
+            turn_id,
+            message_id,
+            visible_text,
+            badges,
+            tree_oid,
+        } = req;
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+
+        let mut duplicate_prompt = false;
+        if !message_id.trim().is_empty() {
+            let mut dup_stmt = tx.prepare(
+                "SELECT payload_json
+                 FROM timeline_events
+                 WHERE agent_id = ?1
+                   AND event_type = 'user_prompt'",
+            )?;
+            let mut rows = dup_stmt.query(params![agent_id])?;
+            while let Some(row) = rows.next()? {
+                let payload_str: String = row.get(0)?;
+                if let Ok(TimelinePayload::UserPrompt {
+                    message_id: existing_id,
+                    ..
+                }) = serde_json::from_str::<TimelinePayload>(&payload_str)
+                    && existing_id == message_id
+                {
+                    duplicate_prompt = true;
+                    break;
+                }
+            }
+        }
+
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let none_attention = serde_json::to_string(&orbit_protocol::AttentionState::None)?
+            .trim_matches('"')
+            .to_string();
+
+        if duplicate_prompt {
+            tx.execute(
+                "UPDATE agents
+                 SET attention_state = ?1, last_activity_at = ?2, updated_at = ?2
+                 WHERE agent_id = ?3",
+                params![none_attention, now_str, agent_id],
+            )?;
+            tx.commit()?;
+            return Ok(ProtectiveQueueCommitOutcome::DuplicatePrompt);
+        }
+
+        let payload = TimelinePayload::UserPrompt {
+            message_id: message_id.to_string(),
+            text: visible_text.to_string(),
+            badges,
+        };
+        let payload_json = serde_json::to_string(&payload)?;
+        {
+            let mut ins_stmt = tx.prepare_cached(
+                "INSERT INTO timeline_events (epoch, agent_id, turn_id, timestamp, payload_json, event_type, coalesce_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            ins_stmt.execute(params![
+                1u32,
+                agent_id,
+                Some(turn_id),
+                now_str,
+                payload_json,
+                "user_prompt",
+                None::<&str>
+            ])?;
+        }
+        let seq = tx.last_insert_rowid() as u64;
+        search::sync_daemon_fts_upsert(&tx, seq as i64, agent_id, &payload)?;
+
+        if let Some(oid) = tree_oid {
+            let prompt_seq_i64 = i64::try_from(seq)
+                .map_err(|_| StoreError::InvalidArgument("prompt_seq exceeds i64".into()))?;
+            tx.execute(
+                "INSERT INTO turn_checkpoints (agent_id, prompt_seq, turn_id, tree_oid, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(agent_id, prompt_seq) DO UPDATE SET
+                    turn_id = excluded.turn_id,
+                    tree_oid = excluded.tree_oid,
+                    created_at = excluded.created_at",
+                params![agent_id, prompt_seq_i64, Some(turn_id), oid, now_str],
+            )?;
+        }
+
+        tx.execute(
+            "UPDATE agents
+             SET latest_seq = ?1,
+                 read_seq = CASE WHEN read_seq < ?1 THEN ?1 ELSE read_seq END,
+                 attention_state = ?2,
+                 last_activity_at = ?3,
+                 updated_at = ?3
+             WHERE agent_id = ?4",
+            params![seq as i64, none_attention, now_str, agent_id],
+        )?;
+
+        let ev = TimelineEvent {
+            seq,
+            epoch: 1,
+            agent_id: agent_id.to_string(),
+            turn_id: Some(turn_id.to_string()),
+            timestamp: now,
+            payload,
+        };
+        tx.commit()?;
+        Ok(ProtectiveQueueCommitOutcome::Committed(Box::new(ev)))
+    }
+
+    fn upsert_driver_deferred_prompt_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        item: &StoredDriverDeferredPrompt,
+    ) -> Result<(), StoreError> {
+        let already_activated: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM driver_deferred_prompts
+                WHERE agent_id = ?1 AND state = 'activated'
+                  AND (message_id = ?2 OR turn_id = ?3)
+             )",
+            params![item.agent_id, item.message_id, item.turn_id],
+            |r| r.get(0),
+        )?;
+        if already_activated {
+            return Ok(());
+        }
+        if item.priority_kind == "interrupt_replacement" {
+            tx.execute(
+                "DELETE FROM driver_deferred_prompts
+                 WHERE agent_id = ?1 AND state = 'queued' AND priority_kind = 'interrupt_replacement'
+                   AND message_id != ?2",
+                params![item.agent_id, item.message_id],
+            )?;
+        }
+        let existing_seq: Option<i64> = tx
+            .query_row(
+                "SELECT seq_order FROM driver_deferred_prompts
+                 WHERE agent_id = ?1 AND message_id = ?2",
+                params![item.agent_id, item.message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let seq_order = match existing_seq {
+            Some(seq) => seq,
+            None => tx.query_row(
+                "SELECT COALESCE(MAX(seq_order), 0) + 1 FROM driver_deferred_prompts WHERE agent_id = ?1",
+                params![item.agent_id],
+                |r| r.get(0),
+            )?,
+        };
+        let msg_ids_json = serde_json::to_string(&item.message_ids)?;
+        let created_at = if item.created_at.trim().is_empty() {
+            Utc::now().to_rfc3339()
+        } else {
+            item.created_at.clone()
+        };
+        tx.execute(
+            "INSERT INTO driver_deferred_prompts
+                (agent_id, message_id, turn_id, priority_kind, prompt_text, origin_json,
+                 behavior_json, message_ids_json, state, seq_order, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued', ?9, ?10)
+             ON CONFLICT(agent_id, message_id) DO UPDATE SET
+                turn_id = excluded.turn_id,
+                priority_kind = excluded.priority_kind,
+                prompt_text = excluded.prompt_text,
+                origin_json = excluded.origin_json,
+                behavior_json = excluded.behavior_json,
+                message_ids_json = excluded.message_ids_json,
+                state = 'queued'",
+            params![
+                item.agent_id,
+                item.message_id,
+                item.turn_id,
+                item.priority_kind,
+                item.prompt_text,
+                item.origin_json,
+                item.behavior_json,
+                msg_ids_json,
+                seq_order,
+                created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Persists a driver-deferred prompt (`state = 'queued'`) if `TurnActivated` has not already
+    /// marked it `'activated'` (R15-01).
+    pub fn upsert_driver_deferred_prompt_if_not_activated(
+        &self,
+        item: &StoredDriverDeferredPrompt,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        Self::upsert_driver_deferred_prompt_in_tx(&tx, item)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Durably persists (or updates) an active pending permission gate + its provider RPC routing
+    /// metadata so cold daemon restarts and `AliveButBusy` transient windows preserve both the
+    /// daemon's pending list and the provider's RPC reply route (R20-03 / R21-03).
+    ///
+    /// Never resurrects a `request_id` already committed to `resolved_permission_requests`.
+    pub fn upsert_pending_permission_request(
+        &self,
+        rec: &StoredPendingPermissionRequest,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let already_resolved: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM resolved_permission_requests
+                    WHERE agent_id = ?1 AND request_id = ?2
+                 )",
+                params![rec.agent_id, rec.request_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if already_resolved {
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT INTO pending_permission_requests
+                (agent_id, request_id, shim_generation_id, source_shim_seq, turn_id,
+                 provider_rpc_id_json, provider_routing_json, summary_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(agent_id, request_id) DO UPDATE SET
+                shim_generation_id = CASE
+                    WHEN excluded.shim_generation_id != '' THEN excluded.shim_generation_id
+                    ELSE pending_permission_requests.shim_generation_id
+                END,
+                source_shim_seq = CASE
+                    WHEN excluded.source_shim_seq > 0 THEN excluded.source_shim_seq
+                    ELSE pending_permission_requests.source_shim_seq
+                END,
+                turn_id = COALESCE(excluded.turn_id, pending_permission_requests.turn_id),
+                provider_rpc_id_json = CASE
+                    WHEN excluded.provider_rpc_id_json != 'null' THEN excluded.provider_rpc_id_json
+                    ELSE pending_permission_requests.provider_rpc_id_json
+                END,
+                provider_routing_json = CASE
+                    WHEN excluded.provider_routing_json != '{}' THEN excluded.provider_routing_json
+                    ELSE pending_permission_requests.provider_routing_json
+                END,
+                summary_json = excluded.summary_json",
+            params![
+                rec.agent_id,
+                rec.request_id,
+                rec.shim_generation_id,
+                rec.source_shim_seq as i64,
+                rec.turn_id,
+                rec.provider_rpc_id_json,
+                rec.provider_routing_json,
+                rec.summary_json,
+                rec.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn collect_resolved_permission_ids_for_agent(
+        conn: &rusqlite::Connection,
+        agent_id: &str,
+    ) -> std::collections::HashSet<String> {
+        let mut resolved = std::collections::HashSet::new();
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT request_id FROM resolved_permission_requests WHERE agent_id = ?1")
+            && let Ok(rows) = stmt.query_map(params![agent_id], |r| r.get::<_, String>(0))
+        {
+            for id in rows.flatten() {
+                if !id.is_empty() {
+                    resolved.insert(id);
+                }
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT payload_json FROM timeline_events
+             WHERE agent_id = ?1 AND event_type = 'permission_resolved'",
+        ) && let Ok(rows) = stmt.query_map(params![agent_id], |r| r.get::<_, String>(0))
+        {
+            for raw in rows.flatten() {
+                if let Ok(TimelinePayload::PermissionResolved { request_id, .. }) =
+                    serde_json::from_str::<TimelinePayload>(&raw)
+                    && !request_id.is_empty()
+                {
+                    resolved.insert(request_id);
+                }
+            }
+        }
+        resolved
+    }
+
+    /// Returns `true` when `(agent_id, request_id)` already has a durable terminal resolution in
+    /// `resolved_permission_requests` OR `timeline_events` (`permission_resolved`) (R21-03 / R21-04).
+    pub fn is_permission_request_resolved(
+        &self,
+        agent_id: &str,
+        request_id: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        Ok(Self::collect_resolved_permission_ids_for_agent(&conn, agent_id).contains(request_id))
+    }
+
+    /// Returns the durable terminal decision recorded for `(agent_id, request_id)` in
+    /// `resolved_permission_requests` (primary) or `timeline_events` (`permission_resolved`
+    /// fallback), or `Ok(None)` if no terminal resolution exists (R23-02).
+    pub fn get_resolved_permission_decision(
+        &self,
+        agent_id: &str,
+        request_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        if let Ok(Some(decision)) = conn
+            .query_row(
+                "SELECT decision FROM resolved_permission_requests
+                 WHERE agent_id = ?1 AND request_id = ?2
+                 LIMIT 1",
+                params![agent_id, request_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        {
+            let trimmed = decision.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT payload_json FROM timeline_events
+             WHERE agent_id = ?1 AND event_type = 'permission_resolved'
+             ORDER BY seq DESC",
+        ) && let Ok(rows) = stmt.query_map(params![agent_id], |r| r.get::<_, String>(0))
+        {
+            for raw in rows.flatten() {
+                if let Ok(TimelinePayload::PermissionResolved {
+                    request_id: rid,
+                    decision,
+                    ..
+                }) = serde_json::from_str::<TimelinePayload>(&raw)
+                    && rid == request_id
+                {
+                    let trimmed = decision.trim();
+                    if !trimmed.is_empty() {
+                        return Ok(Some(trimmed.to_string()));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Lists persisted pending permission gates (filtered by `agent_id` when `Some`) in FIFO order
+    /// for daemon startup & provider cold-reattach hydration (R20-03 / R21-04).
+    ///
+    /// Cross-checks `resolved_permission_requests` AND `timeline_events` (`permission_resolved`) so
+    /// an already-settled permission request can NEVER be resurrected on startup even after a
+    /// partial crash.
+    pub fn list_pending_permission_requests(
+        &self,
+        agent_id: Option<&str>,
+    ) -> Result<Vec<StoredPendingPermissionRequest>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut raw_rows = Vec::new();
+        if let Some(aid) = agent_id {
+            let mut stmt = conn.prepare(
+                "SELECT agent_id, request_id, shim_generation_id, source_shim_seq, turn_id,
+                        provider_rpc_id_json, provider_routing_json, summary_json, created_at
+                 FROM pending_permission_requests
+                 WHERE agent_id = ?1
+                 ORDER BY created_at ASC, rowid ASC",
+            )?;
+            let rows = stmt.query_map(params![aid], |r| {
+                Ok(StoredPendingPermissionRequest {
+                    agent_id: r.get(0)?,
+                    request_id: r.get(1)?,
+                    shim_generation_id: r.get(2)?,
+                    source_shim_seq: r.get::<_, i64>(3)?.max(0) as u64,
+                    turn_id: r.get(4)?,
+                    provider_rpc_id_json: r.get(5)?,
+                    provider_routing_json: r.get(6)?,
+                    summary_json: r.get(7)?,
+                    created_at: r.get(8)?,
+                })
+            })?;
+            for row in rows {
+                raw_rows.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT agent_id, request_id, shim_generation_id, source_shim_seq, turn_id,
+                        provider_rpc_id_json, provider_routing_json, summary_json, created_at
+                 FROM pending_permission_requests
+                 ORDER BY created_at ASC, rowid ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(StoredPendingPermissionRequest {
+                    agent_id: r.get(0)?,
+                    request_id: r.get(1)?,
+                    shim_generation_id: r.get(2)?,
+                    source_shim_seq: r.get::<_, i64>(3)?.max(0) as u64,
+                    turn_id: r.get(4)?,
+                    provider_rpc_id_json: r.get(5)?,
+                    provider_routing_json: r.get(6)?,
+                    summary_json: r.get(7)?,
+                    created_at: r.get(8)?,
+                })
+            })?;
+            for row in rows {
+                raw_rows.push(row?);
+            }
+        }
+        let mut resolved_cache: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for row in raw_rows {
+            let resolved_set = resolved_cache
+                .entry(row.agent_id.clone())
+                .or_insert_with(|| {
+                    Self::collect_resolved_permission_ids_for_agent(&conn, &row.agent_id)
+                });
+            if resolved_set.contains(&row.request_id) {
+                continue;
+            }
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    /// Lists resolved permission identities retained for the active `shim_generation_id` (capped to
+    /// the latest 4,096 rows per generation) so lagged-cursor replays reuse the original Orbit
+    /// `request_id` and skip reopening resolved gates (R21-03).
+    pub fn list_resolved_permission_requests_for_generation(
+        &self,
+        agent_id: &str,
+        shim_generation_id: &str,
+    ) -> Result<Vec<StoredResolvedPermissionRequest>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT agent_id, request_id, shim_generation_id, source_shim_seq, turn_id,
+                    provider_rpc_id_json, decision, resolved_at
+             FROM resolved_permission_requests
+             WHERE agent_id = ?1
+               AND (shim_generation_id = ?2 OR shim_generation_id = '' OR ?2 = '')
+             ORDER BY rowid DESC
+             LIMIT 4096",
+        )?;
+        let rows = stmt.query_map(params![agent_id, shim_generation_id], |r| {
+            Ok(StoredResolvedPermissionRequest {
+                agent_id: r.get(0)?,
+                request_id: r.get(1)?,
+                shim_generation_id: r.get(2)?,
+                source_shim_seq: r.get::<_, i64>(3)?.max(0) as u64,
+                turn_id: r.get(4)?,
+                provider_rpc_id_json: r.get(5)?,
+                decision: r.get(6)?,
+                resolved_at: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically commits a peer-delivered permission resolution in ONE SQLite transaction
+    /// (R21-03 / R21-04):
+    /// 1. Records the terminal `(shim_generation_id, source_shim_seq, provider_rpc_id_json) ->
+    ///    request_id` identity in `resolved_permission_requests` (so lagged-cursor replays reuse
+    ///    the original ID without reopening a gate);
+    /// 2. Deletes the active row from `pending_permission_requests` (propagating ANY error!);
+    /// 3. Appends `TimelinePayload::PermissionResolved` (exact `request_id` idempotent);
+    /// 4. Optionally clears `AttentionState::Permission -> AttentionState::None` on `agents`.
+    ///
+    /// If ANY step fails, the ENTIRE transaction rolls back and returns `Err(StoreError)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_permission_resolution_atomic(
+        &self,
+        agent_id: &str,
+        request_id: &str,
+        decision: &str,
+        fallback_shim_gen: &str,
+        fallback_shim_seq: u64,
+        fallback_rpc_id_json: &str,
+        clear_attention: bool,
+    ) -> Result<(TimelineEvent, bool, Option<AgentSummary>), StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+
+        let existing: Option<(String, u64, Option<String>, String)> = tx
+            .query_row(
+                "SELECT shim_generation_id, source_shim_seq, turn_id, provider_rpc_id_json
+                 FROM pending_permission_requests
+                 WHERE agent_id = ?1 AND request_id = ?2",
+                params![agent_id, request_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?.max(0) as u64,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let (eff_gen, eff_sseq, eff_tid, eff_rpc_json) = match existing {
+            Some((g, s, t, r)) => (
+                if !g.is_empty() {
+                    g
+                } else {
+                    fallback_shim_gen.to_string()
+                },
+                if s > 0 { s } else { fallback_shim_seq },
+                t,
+                if r != "null" && !r.is_empty() {
+                    r
+                } else {
+                    fallback_rpc_id_json.to_string()
+                },
+            ),
+            None => (
+                fallback_shim_gen.to_string(),
+                fallback_shim_seq,
+                None,
+                fallback_rpc_id_json.to_string(),
+            ),
+        };
+        let resolved_at = Utc::now().to_rfc3339();
+
+        tx.execute(
+            "INSERT INTO resolved_permission_requests
+                (agent_id, request_id, shim_generation_id, source_shim_seq, turn_id,
+                 provider_rpc_id_json, decision, resolved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(agent_id, request_id) DO UPDATE SET
+                shim_generation_id = CASE
+                    WHEN excluded.shim_generation_id != '' THEN excluded.shim_generation_id
+                    ELSE resolved_permission_requests.shim_generation_id
+                END,
+                source_shim_seq = CASE
+                    WHEN excluded.source_shim_seq > 0 THEN excluded.source_shim_seq
+                    ELSE resolved_permission_requests.source_shim_seq
+                END,
+                turn_id = COALESCE(excluded.turn_id, resolved_permission_requests.turn_id),
+                provider_rpc_id_json = CASE
+                    WHEN excluded.provider_rpc_id_json != 'null' THEN excluded.provider_rpc_id_json
+                    ELSE resolved_permission_requests.provider_rpc_id_json
+                END,
+                decision = excluded.decision,
+                resolved_at = excluded.resolved_at",
+            params![
+                agent_id,
+                request_id,
+                eff_gen,
+                eff_sseq as i64,
+                eff_tid,
+                eff_rpc_json,
+                decision,
+                resolved_at,
+            ],
+        )?;
+
+        tx.execute(
+            "DELETE FROM pending_permission_requests WHERE agent_id = ?1 AND request_id = ?2",
+            params![agent_id, request_id],
+        )?;
+
+        let agent_exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM agents WHERE agent_id = ?1)",
+                params![agent_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        let (ev, mutated) = if agent_exists {
+            self.append_timeline_event_in_tx(
+                &tx,
+                agent_id,
+                1,
+                eff_tid.as_deref(),
+                TimelinePayload::PermissionResolved {
+                    request_id: request_id.to_string(),
+                    decision: decision.to_string(),
+                },
+            )?
+        } else {
+            (
+                TimelineEvent {
+                    seq: 0,
+                    epoch: 1,
+                    agent_id: agent_id.to_string(),
+                    turn_id: eff_tid.clone(),
+                    timestamp: Utc::now(),
+                    payload: TimelinePayload::PermissionResolved {
+                        request_id: request_id.to_string(),
+                        decision: decision.to_string(),
+                    },
+                },
+                false,
+            )
+        };
+
+        let mut updated_agent: Option<AgentSummary> = None;
+        if clear_attention {
+            let cur_attn: Option<String> = tx
+                .query_row(
+                    "SELECT attention_state FROM agents WHERE agent_id = ?1",
+                    params![agent_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if cur_attn.as_deref() == Some("permission") {
+                tx.execute(
+                    "UPDATE agents SET attention_state = 'none' WHERE agent_id = ?1",
+                    params![agent_id],
+                )?;
+                let sql = format!("SELECT {AGENT_SELECT_COLS} FROM agents WHERE agent_id = ?1");
+                if let Some(mut ag) = tx
+                    .query_row(&sql, params![agent_id], map_agent_row)
+                    .optional()?
+                {
+                    ag.queued_prompts = load_queued_prompts_for_agent(&tx, &ag.agent_id)?;
+                    updated_agent = Some(ag);
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok((ev, mutated, updated_agent))
+    }
+
+    /// Removes a single resolved pending permission gate after the provider confirms wire delivery
+    /// (R20-03).
+    pub fn delete_pending_permission_request(
+        &self,
+        agent_id: &str,
+        request_id: &str,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let n = conn.execute(
+            "DELETE FROM pending_permission_requests WHERE agent_id = ?1 AND request_id = ?2",
+            params![agent_id, request_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Clears all persisted pending and resolved permission records for an agent whose session/shim
+    /// was confirmed dead, explicitly stopped, deleted, or freshly started (R20-03 / R21-03).
+    pub fn clear_pending_permission_requests_for_agent(
+        &self,
+        agent_id: &str,
+    ) -> Result<usize, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let n = tx.execute(
+            "DELETE FROM pending_permission_requests WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        let _ = tx.execute(
+            "DELETE FROM resolved_permission_requests WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Durably flags an unsequenced legacy open segment whose ring-evicted history cannot be
+    /// proven confirmed vs. unconfirmed so reconciliation stays explicit across restarts (R21-05).
+    pub fn record_ambiguous_legacy_segment(
+        &self,
+        agent_id: &str,
+        item_id: &str,
+        turn_id: Option<&str>,
+        confirmed_cursor: u64,
+        earliest_buffered_seq: u64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let now_str = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO ambiguous_legacy_segments
+                (agent_id, item_id, turn_id, confirmed_cursor, earliest_buffered_seq, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(agent_id, item_id) DO UPDATE SET
+                turn_id = COALESCE(excluded.turn_id, ambiguous_legacy_segments.turn_id),
+                confirmed_cursor = excluded.confirmed_cursor,
+                earliest_buffered_seq = excluded.earliest_buffered_seq",
+            params![
+                agent_id,
+                item_id,
+                turn_id,
+                confirmed_cursor as i64,
+                earliest_buffered_seq as i64,
+                now_str,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists all `item_id`s currently flagged for explicit ring-evicted legacy reconciliation
+    /// for `agent_id` (R21-05).
+    pub fn list_ambiguous_legacy_segments(
+        &self,
+        agent_id: &str,
+    ) -> std::collections::HashSet<String> {
+        let Ok(conn) = self.conn.lock() else {
+            return std::collections::HashSet::new();
+        };
+        conn.prepare("SELECT item_id FROM ambiguous_legacy_segments WHERE agent_id = ?1")
+            .ok()
+            .and_then(|mut s| {
+                s.query_map(params![agent_id], |r| r.get::<_, String>(0))
+                    .ok()
+                    .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Returns `true` when `timeline_events` already carries a reconciliation warning notice for
+    /// `item_id` on `agent_id` so repeated cold restarts never duplicate notices (R21-05).
+    pub fn has_legacy_reconcile_notice(&self, agent_id: &str, item_id: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        Self::has_legacy_reconcile_notice_in_conn(&conn, agent_id, item_id)
+    }
+
+    fn has_legacy_reconcile_notice_in_conn(
+        conn: &rusqlite::Connection,
+        agent_id: &str,
+        item_id: &str,
+    ) -> bool {
+        let marker = "[reattach_legacy_reconcile_required]";
+        let needle = format!("`{item_id}`");
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT payload_json FROM timeline_events
+             WHERE agent_id = ?1 AND event_type = 'notice'",
+        ) else {
+            return false;
+        };
+        stmt.query_map(params![agent_id], |r| r.get::<_, String>(0))
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|raw| raw.contains(marker) && raw.contains(&needle))
+    }
+
+    fn legacy_reconcile_notice_message(
+        item_id: &str,
+        confirmed_cursor: u64,
+        earliest_buffered_seq: u64,
+    ) -> String {
+        format!(
+            "[reattach_legacy_reconcile_required] Unsequenced legacy open segment `{item_id}` cannot be deterministically reconciled against ring-evicted history (confirmed_cursor={confirmed_cursor}, earliest_buffered_seq={earliest_buffered_seq}); preserving legacy prefix and isolating post-cursor replay `{item_id}__reconcile_replay` for explicit reconciliation."
+        )
+    }
+
+    /// Atomically commits all three persistence steps for an unverifiable ring-evicted legacy
+    /// open segment inside ONE SQLite transaction (R21-05 / R22-06):
+    /// 1. Upserts `ambiguous_legacy_segments`;
+    /// 2. Preserves the original open legacy `AssistantMessage { streaming: true }` row;
+    /// 3. Inserts the `[reattach_legacy_reconcile_required]` warning `Notice` if absent.
+    ///
+    /// Any failure (including a failed Notice INSERT) rolls back the entire transaction cleanly
+    /// so no half-committed ambiguity flag can ever suppress future Notice emission.
+    pub fn commit_ambiguous_legacy_segment_atomic(
+        &self,
+        agent_id: &str,
+        item_id: &str,
+        turn_id: Option<&str>,
+        legacy_text: &str,
+        confirmed_cursor: u64,
+        earliest_buffered_seq: u64,
+    ) -> Result<(Option<TimelineEvent>, Option<TimelineEvent>), StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let now_str = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO ambiguous_legacy_segments
+                (agent_id, item_id, turn_id, confirmed_cursor, earliest_buffered_seq, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(agent_id, item_id) DO UPDATE SET
+                turn_id = COALESCE(excluded.turn_id, ambiguous_legacy_segments.turn_id),
+                confirmed_cursor = excluded.confirmed_cursor,
+                earliest_buffered_seq = excluded.earliest_buffered_seq",
+            params![
+                agent_id,
+                item_id,
+                turn_id,
+                confirmed_cursor as i64,
+                earliest_buffered_seq as i64,
+                now_str,
+            ],
+        )?;
+        let preserved_ev = if !legacy_text.is_empty() {
+            let (ev, mutated) = self.append_timeline_event_in_tx_with_shim_source(
+                &tx,
+                agent_id,
+                1,
+                turn_id,
+                TimelinePayload::AssistantMessage {
+                    item_id: item_id.to_string(),
+                    text: legacy_text.to_string(),
+                    streaming: true,
+                },
+                None,
+            )?;
+            mutated.then_some(ev)
+        } else {
+            None
+        };
+        let notice_ev = if !Self::has_legacy_reconcile_notice_in_conn(&tx, agent_id, item_id) {
+            let (ev, mutated) = self.append_timeline_event_in_tx(
+                &tx,
+                agent_id,
+                1,
+                turn_id,
+                TimelinePayload::Notice {
+                    level: "warning".into(),
+                    message: Self::legacy_reconcile_notice_message(
+                        item_id,
+                        confirmed_cursor,
+                        earliest_buffered_seq,
+                    ),
+                },
+            )?;
+            mutated.then_some(ev)
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok((preserved_ev, notice_ev))
+    }
+
+    /// Idempotent self-healing check for pre-existing `ambiguous_legacy_segments` rows on
+    /// `agent_id` (R22-06): atomically backfills any missing `[reattach_legacy_reconcile_required]`
+    /// warning `Notice` (at most 1 per flagged `item_id`) and strictly propagates SQLite errors.
+    pub fn ensure_ambiguous_legacy_reconcile_notices(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<TimelineEvent>, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let flagged: Vec<(String, Option<String>, u64, u64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT item_id, turn_id, confirmed_cursor, earliest_buffered_seq
+                 FROM ambiguous_legacy_segments
+                 WHERE agent_id = ?1
+                 ORDER BY created_at ASC, item_id ASC",
+            )?;
+            let rows = stmt.query_map(params![agent_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                    r.get::<_, i64>(3)?.max(0) as u64,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        let mut emitted = Vec::new();
+        for (item_id, turn_id, confirmed_cursor, earliest_buffered_seq) in flagged {
+            if !Self::has_legacy_reconcile_notice_in_conn(&tx, agent_id, &item_id) {
+                let (ev, mutated) = self.append_timeline_event_in_tx(
+                    &tx,
+                    agent_id,
+                    1,
+                    turn_id.as_deref(),
+                    TimelinePayload::Notice {
+                        level: "warning".into(),
+                        message: Self::legacy_reconcile_notice_message(
+                            &item_id,
+                            confirmed_cursor,
+                            earliest_buffered_seq,
+                        ),
+                    },
+                )?;
+                if mutated {
+                    emitted.push(ev);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(emitted)
+    }
+
+    /// Lists all still-queued driver-deferred prompts (`state = 'queued'`) for `agent_id` in exact
+    /// priority + FIFO order (`interrupt_replacement` -> `human_steer` -> `queue`, then
+    /// `seq_order ASC, rowid ASC`) for cold-reattach hydration across all 6 providers (R15-01).
+    pub fn list_driver_deferred_prompts(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<StoredDriverDeferredPrompt>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT agent_id, message_id, turn_id, priority_kind, prompt_text,
+                    origin_json, behavior_json, message_ids_json, seq_order, created_at
+             FROM driver_deferred_prompts
+             WHERE agent_id = ?1 AND state = 'queued'
+             ORDER BY
+               CASE priority_kind
+                 WHEN 'interrupt_replacement' THEN 0
+                 WHEN 'human_steer' THEN 1
+                 ELSE 2
+               END ASC,
+               seq_order ASC,
+               rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![agent_id], |r| {
+            let msg_ids_json: String = r.get(7)?;
+            let message_ids: Vec<String> = serde_json::from_str(&msg_ids_json).unwrap_or_default();
+            Ok(StoredDriverDeferredPrompt {
+                agent_id: r.get(0)?,
+                message_id: r.get(1)?,
+                turn_id: r.get(2)?,
+                priority_kind: r.get(3)?,
+                prompt_text: r.get(4)?,
+                origin_json: r.get(5)?,
+                behavior_json: r.get(6)?,
+                message_ids,
+                seq_order: r.get(8)?,
+                created_at: r.get(9)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Records that `DriverEvent::TurnActivated` (or surviving-shim reconciliation) confirmed
+    /// actual peer receipt for `(agent_id, message_id / turn_id)` inside ONE atomic SQLite tx
+    /// (R15-01 / R16-02):
+    /// - FIRST checks whether `pending_prompt_dispatches` still holds an unfinalized dispatch
+    ///   intent for this message/turn (meaning Phase C3a has not run yet):
+    ///   - If YES: atomically marks `(agent_id, matched_mid)` in `driver_deferred_prompts` as
+    ///     `state = 'activated'` (transitioning any existing `'queued'` row in place rather than
+    ///     deleting it!) so Phase C3a sees and consumes the tombstone instead of re-inserting
+    ///     `'queued'`;
+    ///   - If NO (Phase C3a already finalized): deletes matching rows from `driver_deferred_prompts`.
+    pub fn mark_driver_deferred_prompt_activated(
+        &self,
+        agent_id: &str,
+        message_id: Option<&str>,
+        turn_id: &str,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let norm_mid = message_id.map(str::trim).filter(|m| !m.is_empty());
+        let pending_mid: Option<String> = if let Some(mid) = norm_mid {
+            tx.query_row(
+                "SELECT message_id FROM pending_prompt_dispatches
+                 WHERE agent_id = ?1 AND (message_id = ?2 OR turn_id = ?3)
+                 LIMIT 1",
+                params![agent_id, mid, turn_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            tx.query_row(
+                "SELECT message_id FROM pending_prompt_dispatches
+                 WHERE agent_id = ?1 AND turn_id = ?2
+                 LIMIT 1",
+                params![agent_id, turn_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        if let Some(matched_mid) = pending_mid {
+            // Remove any duplicate row for the same turn under a different message_id so ZERO
+            // `'queued'` rows remain visible to `list_driver_deferred_prompts`, then upsert the
+            // canonical `'activated'` tombstone for `(agent_id, matched_mid)` to be consumed by C3a.
+            if let Some(mid) = norm_mid
+                && mid != matched_mid
+            {
+                tx.execute(
+                    "DELETE FROM driver_deferred_prompts
+                     WHERE agent_id = ?1 AND message_id = ?2",
+                    params![agent_id, mid],
+                )?;
+            }
+            if !turn_id.is_empty() {
+                tx.execute(
+                    "DELETE FROM driver_deferred_prompts
+                     WHERE agent_id = ?1 AND turn_id = ?2 AND message_id != ?3",
+                    params![agent_id, turn_id, matched_mid],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO driver_deferred_prompts
+                    (agent_id, message_id, turn_id, priority_kind, prompt_text, origin_json,
+                     behavior_json, message_ids_json, state, seq_order, created_at)
+                 VALUES (?1, ?2, ?3, 'queue', '', '\"human\"', '\"steer\"', '[]', 'activated', 0, ?4)
+                 ON CONFLICT(agent_id, message_id) DO UPDATE SET
+                    turn_id = CASE WHEN excluded.turn_id != '' THEN excluded.turn_id ELSE driver_deferred_prompts.turn_id END,
+                    state = 'activated'",
+                params![agent_id, matched_mid, turn_id, Utc::now().to_rfc3339()],
+            )?;
+            tx.commit()?;
+            return Ok(true);
+        }
+        let deleted = if let Some(mid) = norm_mid {
+            tx.execute(
+                "DELETE FROM driver_deferred_prompts
+                 WHERE agent_id = ?1 AND (message_id = ?2 OR (turn_id != '' AND turn_id = ?3))",
+                params![agent_id, mid, turn_id],
+            )?
+        } else if !turn_id.is_empty() {
+            tx.execute(
+                "DELETE FROM driver_deferred_prompts
+                 WHERE agent_id = ?1 AND turn_id = ?2",
+                params![agent_id, turn_id],
+            )?
+        } else {
+            0
+        };
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
+    /// Clears all persisted `driver_deferred_prompts` for `agent_id` (used on explicit hard
+    /// `Interrupt` with `preserve_queue == false` that discards driver-internal queues) (R15-01).
+    pub fn clear_driver_deferred_prompts(&self, agent_id: &str) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let n = conn.execute(
+            "DELETE FROM driver_deferred_prompts WHERE agent_id = ?1",
+            params![agent_id],
+        )?;
+        Ok(n)
+    }
+
+    /// Phase C3a (R10-03 / R10-04 / R11-03 / R15-01 / R15-05): atomically removes the queued
+    /// prompt row (when `queue_id` is provided) and `pending_prompt_dispatches` in ONE SQLite
+    /// transaction strictly AFTER Phase C1 (`UserPrompt`) and Phase C2 (strict full replay + exit
+    /// buffering) complete.
+    ///
+    /// In the SAME transaction:
+    /// - Reconciles `driver_deferred_prompts` (deleting any `'activated'` tombstone or durably
+    ///   inserting `deferred_driver_prompt` as `'queued'` when not yet activated) (R15-01);
+    /// - When `retain_cleanup_tombstone` is `true` OR a checkpoint row already exists in
+    ///   `pending_turn_replay_checkpoints`, transitions that row to
+    ///   `state = 'completed_pending_cleanup'`;
+    /// - When `deferred_shim_cursor` is `Some((expected_gen_id, target_seq))` AND zero remaining
+    ///   `pending_prompt_dispatches` exist for `agent_id`, commits the generation-conditional
+    ///   forward-only shim cursor advancement inside the SAME transaction so any cursor write
+    ///   failure rolls back C3a cleanly and any post-C3a crash already has the advanced cursor
+    ///   persisted (R15-05).
+    ///
+    /// Returns `(removed_queue, has_tombstone, cursor_advanced)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finalize_prompt_cleanup_atomic(
+        &self,
+        agent_id: &str,
+        queue_id: Option<&str>,
+        message_id: &str,
+        turn_id: &str,
+        retain_cleanup_tombstone: bool,
+        deferred_driver_prompt: Option<&StoredDriverDeferredPrompt>,
+        deferred_shim_cursor: Option<(&str, u64)>,
+    ) -> Result<(bool, bool, bool), StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let mut removed_queue = false;
+        if let Some(qid) = queue_id.map(str::trim).filter(|q| !q.is_empty()) {
+            let deleted = tx.execute(
+                "DELETE FROM agent_queued_prompts WHERE agent_id = ?1 AND queue_id = ?2",
+                params![agent_id, qid],
+            )?;
+            removed_queue = deleted > 0;
+        }
+        tx.execute(
+            "DELETE FROM pending_prompt_dispatches WHERE agent_id = ?1 AND message_id = ?2",
+            params![agent_id, message_id],
+        )?;
+        tx.execute(
+            "DELETE FROM pending_turn_replay_tail WHERE agent_id = ?1 AND message_id = ?2",
+            params![agent_id, message_id],
+        )?;
+        let already_activated: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM driver_deferred_prompts
+                WHERE agent_id = ?1 AND state = 'activated'
+                  AND (message_id = ?2 OR turn_id = ?3)
+             )",
+            params![agent_id, message_id, turn_id],
+            |r| r.get(0),
+        )?;
+        if already_activated {
+            tx.execute(
+                "DELETE FROM driver_deferred_prompts
+                 WHERE agent_id = ?1 AND (message_id = ?2 OR (turn_id != '' AND turn_id = ?3))",
+                params![agent_id, message_id, turn_id],
+            )?;
+        } else if let Some(deferred) = deferred_driver_prompt {
+            Self::upsert_driver_deferred_prompt_in_tx(&tx, deferred)?;
+        }
+        let updated_existing = tx.execute(
+            "UPDATE pending_turn_replay_checkpoints
+             SET state = ?1
+             WHERE agent_id = ?2 AND message_id = ?3",
+            params![
+                REPLAY_CHECKPOINT_STATE_COMPLETED_PENDING_CLEANUP,
+                agent_id,
+                message_id
+            ],
+        )?;
+        let mut has_tombstone = updated_existing > 0;
+        if retain_cleanup_tombstone && !has_tombstone {
+            tx.execute(
+                "INSERT INTO pending_turn_replay_checkpoints
+                    (agent_id, message_id, turn_id, committed_spill_count, committed_byte_offset, state)
+                 VALUES (?1, ?2, ?3, 0, 0, ?4)
+                 ON CONFLICT(agent_id, message_id) DO UPDATE SET state = excluded.state",
+                params![
+                    agent_id,
+                    message_id,
+                    turn_id,
+                    REPLAY_CHECKPOINT_STATE_COMPLETED_PENDING_CLEANUP
+                ],
+            )?;
+            has_tombstone = true;
+        }
+        let mut cursor_advanced = false;
+        if let Some((expected_gen_id, target_seq)) = deferred_shim_cursor
+            && target_seq > 0
+        {
+            let remaining_pending: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM pending_prompt_dispatches WHERE agent_id = ?1",
+                params![agent_id],
+                |r| r.get(0),
+            )?;
+            if remaining_pending == 0 {
+                cursor_advanced = Self::set_agent_shim_cursor_for_generation_in_tx(
+                    &tx,
+                    agent_id,
+                    expected_gen_id,
+                    target_seq,
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok((removed_queue, has_tombstone, cursor_advanced))
+    }
+
+    /// Phase C3c (R11-03): deletes the `'completed_pending_cleanup'` tombstone row strictly AFTER
+    /// Phase C3b has verified that both `.jsonl` and `.manifest.json` no longer exist on disk.
+    pub fn delete_completed_turn_replay_checkpoint(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            "DELETE FROM pending_turn_replay_checkpoints
+             WHERE agent_id = ?1 AND message_id = ?2 AND state = ?3",
+            params![
+                agent_id,
+                message_id,
+                REPLAY_CHECKPOINT_STATE_COMPLETED_PENDING_CLEANUP
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Outcome of an atomic protective queued-prompt commit (`commit_protective_queued_prompt_atomic`).
+    /// Note that `on_before_commit` runs BEFORE `tx.commit()`, so if delivery cannot be guaranteed
+    /// (closed channel, retired/swapped driver generation), the entire SQLite transaction rolls back
+    /// with ZERO visibility to concurrent `SubscribeTimeline` / `fetch_timeline_since` / FTS5 readers.
+    pub fn commit_protective_queued_prompt_atomic<E, F>(
+        &self,
+        req: ProtectiveQueueCommitRequest<'_>,
+        on_before_commit: F,
+    ) -> Result<ProtectiveQueueCommitOutcome, E>
+    where
+        E: From<StoreError>,
+        F: FnOnce(&TimelineEvent) -> Result<(), E>,
+    {
+        let ProtectiveQueueCommitRequest {
+            agent_id,
+            queue_id,
+            turn_id,
+            message_id,
+            visible_text,
+            badges,
+            tree_oid,
+        } = req;
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction().map_err(StoreError::from)?;
+
+        let item_opt = tx
+            .query_row(
+                "SELECT queue_id, agent_id, sort_order, wire_prompt, display_prompt, badges_json, created_at
+                 FROM agent_queued_prompts
+                 WHERE agent_id = ?1 AND queue_id = ?2",
+                params![agent_id, queue_id],
+                map_stored_queued_prompt_row,
+            )
+            .optional()
+            .map_err(StoreError::from)?;
+        if item_opt.is_none() {
+            return Ok(ProtectiveQueueCommitOutcome::QueueItemMissing);
+        }
+
+        tx.execute(
+            "DELETE FROM agent_queued_prompts WHERE agent_id = ?1 AND queue_id = ?2",
+            params![agent_id, queue_id],
+        )
+        .map_err(StoreError::from)?;
+
+        let mut duplicate_prompt = false;
+        if !message_id.trim().is_empty() {
+            let mut dup_stmt = tx
+                .prepare(
+                    "SELECT payload_json
+                     FROM timeline_events
+                     WHERE agent_id = ?1
+                       AND event_type = 'user_prompt'",
+                )
+                .map_err(StoreError::from)?;
+            let mut rows = dup_stmt
+                .query(params![agent_id])
+                .map_err(StoreError::from)?;
+            while let Some(row) = rows.next().map_err(StoreError::from)? {
+                let payload_str: String = row.get(0).map_err(StoreError::from)?;
+                if let Ok(TimelinePayload::UserPrompt {
+                    message_id: existing_id,
+                    ..
+                }) = serde_json::from_str::<TimelinePayload>(&payload_str)
+                    && existing_id == message_id
+                {
+                    duplicate_prompt = true;
+                    break;
+                }
+            }
+        }
+        if duplicate_prompt {
+            let now_str = Utc::now().to_rfc3339();
+            let none_attention = serde_json::to_string(&orbit_protocol::AttentionState::None)
+                .map_err(StoreError::from)?
+                .trim_matches('"')
+                .to_string();
+            tx.execute(
+                "UPDATE agents
+                 SET attention_state = ?1, last_activity_at = ?2, updated_at = ?2
+                 WHERE agent_id = ?3",
+                params![none_attention, now_str, agent_id],
+            )
+            .map_err(StoreError::from)?;
+            tx.commit().map_err(StoreError::from)?;
+            return Ok(ProtectiveQueueCommitOutcome::DuplicatePrompt);
+        }
+
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let payload = TimelinePayload::UserPrompt {
+            message_id: message_id.to_string(),
+            text: visible_text.to_string(),
+            badges,
+        };
+        let payload_json = serde_json::to_string(&payload).map_err(StoreError::from)?;
+        {
+            let mut ins_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO timeline_events (epoch, agent_id, turn_id, timestamp, payload_json, event_type, coalesce_key)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )
+                .map_err(StoreError::from)?;
+            ins_stmt
+                .execute(params![
+                    1u32,
+                    agent_id,
+                    Some(turn_id),
+                    now_str,
+                    payload_json,
+                    "user_prompt",
+                    None::<&str>
+                ])
+                .map_err(StoreError::from)?;
+        }
+        let seq = tx.last_insert_rowid() as u64;
+        search::sync_daemon_fts_upsert(&tx, seq as i64, agent_id, &payload)?;
+
+        if let Some(oid) = tree_oid {
+            let prompt_seq_i64 = i64::try_from(seq)
+                .map_err(|_| StoreError::InvalidArgument("prompt_seq exceeds i64".into()))?;
+            tx.execute(
+                "INSERT INTO turn_checkpoints (agent_id, prompt_seq, turn_id, tree_oid, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(agent_id, prompt_seq) DO UPDATE SET
+                    turn_id = excluded.turn_id,
+                    tree_oid = excluded.tree_oid,
+                    created_at = excluded.created_at",
+                params![agent_id, prompt_seq_i64, Some(turn_id), oid, now_str],
+            )
+            .map_err(StoreError::from)?;
+        }
+
+        let none_attention = serde_json::to_string(&orbit_protocol::AttentionState::None)
+            .map_err(StoreError::from)?
+            .trim_matches('"')
+            .to_string();
+        tx.execute(
+            "UPDATE agents
+             SET latest_seq = ?1,
+                 read_seq = CASE WHEN read_seq < ?1 THEN ?1 ELSE read_seq END,
+                 attention_state = ?2,
+                 last_activity_at = ?3,
+                 updated_at = ?3
+             WHERE agent_id = ?4",
+            params![seq as i64, none_attention, now_str, agent_id],
+        )
+        .map_err(StoreError::from)?;
+
+        let ev = TimelineEvent {
+            seq,
+            epoch: 1,
+            agent_id: agent_id.to_string(),
+            turn_id: Some(turn_id.to_string()),
+            timestamp: now,
+            payload,
+        };
+
+        // Execute delivery confirmation hook BEFORE committing SQLite so an aborted delivery
+        // (closed channel / retired driver) drops `tx` and rolls back with ZERO timeline or FTS5
+        // visibility to concurrent subscribers or search queries (R4-03 / R4-04).
+        on_before_commit(&ev)?;
+
+        tx.commit().map_err(StoreError::from)?;
+        Ok(ProtectiveQueueCommitOutcome::Committed(Box::new(ev)))
+    }
+
+    /// Rolls back a just-persisted, unbroadcast `UserPrompt` timeline event (and its FTS5 entry,
+    /// checkpoint, and `latest_seq`/`read_seq` advance) when protective dispatch discovers the
+    /// driver channel closed before delivering `DriverCommand::SendPrompt`, preventing orphaned
+    /// or duplicate user prompts and stale search hits (R3-04 / R4-04).
+    pub fn rollback_unbroadcast_user_prompt(
+        &self,
+        agent_id: &str,
+        prompt_seq: u64,
+        prev_latest_seq: u64,
+        prev_read_seq: u64,
+    ) -> Result<(), StoreError> {
+        let seq_i64 = i64::try_from(prompt_seq)
+            .map_err(|_| StoreError::InvalidArgument("prompt_seq exceeds i64".into()))?;
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        search::delete_daemon_fts_by_seqs(&tx, &[seq_i64])?;
+        tx.execute(
+            "DELETE FROM timeline_events
+             WHERE agent_id = ?1 AND seq = ?2 AND event_type = 'user_prompt'",
+            params![agent_id, seq_i64],
+        )?;
+        tx.execute(
+            "DELETE FROM turn_checkpoints WHERE agent_id = ?1 AND prompt_seq = ?2",
+            params![agent_id, seq_i64],
+        )?;
+        let max_remaining: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM timeline_events WHERE agent_id = ?1",
+            params![agent_id],
+            |r| r.get(0),
+        )?;
+        let restored_latest = max_remaining.max(prev_latest_seq.min(i64::MAX as u64) as i64);
+        let restored_read = prev_read_seq.min(i64::MAX as u64) as i64;
+        tx.execute(
+            "UPDATE agents
+             SET latest_seq = CASE WHEN latest_seq = ?1 THEN ?2 ELSE latest_seq END,
+                 read_seq = CASE WHEN read_seq = ?1 THEN ?3 ELSE read_seq END,
+                 updated_at = ?4
+             WHERE agent_id = ?5",
+            params![
+                seq_i64,
+                restored_latest,
+                restored_read,
+                Utc::now().to_rfc3339(),
+                agent_id,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Returns all persisted `ToolCall` entries for `agent_id` (both foreground and background)
@@ -1986,16 +11296,62 @@ impl OrbitStore {
         agent_id: &str,
         settlements: &[(String, ToolCallStatus)],
     ) -> Result<usize, StoreError> {
+        self.settle_timeline_tool_calls_in_place_inner(agent_id, settlements, None)
+    }
+
+    /// Transactional replay variant of `settle_timeline_tool_calls_in_place` committing in-place
+    /// settlement + `timeline_epoch` bump + `pending_turn_replay_checkpoints` in ONE SQLite tx
+    /// (R11-04).
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_timeline_tool_calls_in_place_with_replay_checkpoint(
+        &self,
+        agent_id: &str,
+        settlements: &[(String, ToolCallStatus)],
+        message_id: &str,
+        checkpoint_turn_id: &str,
+        spill_index: u64,
+        next_byte_offset: u64,
+    ) -> Result<usize, StoreError> {
+        self.settle_timeline_tool_calls_in_place_inner(
+            agent_id,
+            settlements,
+            Some((
+                message_id,
+                checkpoint_turn_id,
+                spill_index,
+                next_byte_offset,
+            )),
+        )
+    }
+
+    fn settle_timeline_tool_calls_in_place_inner(
+        &self,
+        agent_id: &str,
+        settlements: &[(String, ToolCallStatus)],
+        replay_cp: Option<(&str, &str, u64, u64)>,
+    ) -> Result<usize, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        if let Some((cp_msg_id, _, spill_index, _)) = replay_cp
+            && Self::replay_checkpoint_already_committed_in_tx(
+                &tx,
+                agent_id,
+                cp_msg_id,
+                spill_index,
+            )?
+        {
+            tx.commit()?;
+            return Ok(0);
+        }
         if settlements.is_empty() {
+            Self::upsert_replay_checkpoint_in_tx(&tx, agent_id, replay_cp)?;
+            tx.commit()?;
             return Ok(0);
         }
         let target_map: HashMap<&str, ToolCallStatus> = settlements
             .iter()
             .map(|(cid, st)| (cid.as_str(), *st))
             .collect();
-
-        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
-        let tx = conn.transaction()?;
 
         let mut pending_updates: Vec<(i64, String)> = Vec::new();
         {
@@ -2049,6 +11405,7 @@ impl OrbitStore {
             )?;
         }
 
+        Self::upsert_replay_checkpoint_in_tx(&tx, agent_id, replay_cp)?;
         tx.commit()?;
         Ok(updated_count)
     }
@@ -4500,14 +13857,15 @@ fn backfill_last_human_prompt_at(conn: &mut Connection) -> Result<(), StoreError
 }
 
 fn map_stored_queued_prompt_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredQueuedPrompt> {
-    let badges_str: String = row.get(4)?;
-    let created_str: String = row.get(5)?;
+    let badges_str: String = row.get(5)?;
+    let created_str: String = row.get(6)?;
     let badges: Vec<PromptBadge> = serde_json::from_str(&badges_str).unwrap_or_default();
     Ok(StoredQueuedPrompt {
         queue_id: row.get(0)?,
         agent_id: row.get(1)?,
-        wire_prompt: row.get(2)?,
-        display_prompt: row.get(3)?,
+        sort_order: row.get(2)?,
+        wire_prompt: row.get(3)?,
+        display_prompt: row.get(4)?,
         badges,
         created_at: parse_ts(&created_str),
     })
@@ -8290,6 +17648,3658 @@ mod tests {
             }
             other => panic!("unexpected replica payload: {other:?}"),
         }
+    }
+
+    #[test]
+    fn restore_queued_prompt_preserves_original_sort_order_and_created_at() {
+        let store = OrbitStore::open_in_memory().expect("open store");
+        let now = Utc::now();
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_q".into(),
+                title: "Queue WS".into(),
+                cwd: "/tmp/ws_q".into(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: orbit_protocol::WorkspaceSetupStatus::default(),
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("upsert ws");
+        store
+            .upsert_agent(
+                &AgentSummary {
+                    agent_id: "ag_q".into(),
+                    workspace_id: "ws_q".into(),
+                    cwd: "/tmp/ws_q".into(),
+                    title: "Queue Agent".into(),
+                    provider: ProviderKind::Codex,
+                    acp_agent_id: None,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::Auto,
+                    status: AgentStatus::Running {
+                        turn_id: "t1".into(),
+                    },
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: AttentionState::None,
+                    last_activity_at: Some(now),
+                    last_human_prompt_at: None,
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    queued_prompts: vec![],
+                    latest_seq: 0,
+                    timeline_epoch: 0,
+                    created_at: now,
+                    updated_at: now,
+                },
+                None,
+            )
+            .expect("upsert agent");
+
+        let one = store
+            .enqueue_agent_prompt("ag_q", "q_one", "wire one", "one", &[])
+            .expect("enqueue one");
+        let two = store
+            .enqueue_agent_prompt("ag_q", "q_two", "wire two", "two", &[])
+            .expect("enqueue two");
+        let three = store
+            .enqueue_agent_prompt("ag_q", "q_three", "wire three", "three", &[])
+            .expect("enqueue three");
+
+        // Taking head (`one`) and restoring it must return it to index 0 with original created_at.
+        let taken_one = store
+            .take_queued_prompt("ag_q", &one.queue_id)
+            .expect("take one")
+            .expect("one present");
+        let restored_one = store
+            .restore_queued_prompt("ag_q", &taken_one)
+            .expect("restore one");
+        assert_eq!(restored_one.created_at, one.created_at);
+        let ids: Vec<String> = store
+            .get_agent("ag_q")
+            .expect("get agent")
+            .expect("agent")
+            .queued_prompts
+            .into_iter()
+            .map(|q| q.queue_id)
+            .collect();
+        assert_eq!(ids, vec!["q_one", "q_two", "q_three"]);
+
+        // Taking middle (`two`) and restoring it must return it between `one` and `three`.
+        let taken_two = store
+            .take_queued_prompt("ag_q", &two.queue_id)
+            .expect("take two")
+            .expect("two present");
+        let restored_two = store
+            .restore_queued_prompt("ag_q", &taken_two)
+            .expect("restore two");
+        assert_eq!(restored_two.created_at, two.created_at);
+        let ids_after_mid: Vec<String> = store
+            .get_agent("ag_q")
+            .expect("get agent")
+            .expect("agent")
+            .queued_prompts
+            .into_iter()
+            .map(|q| q.queue_id)
+            .collect();
+        assert_eq!(ids_after_mid, vec!["q_one", "q_two", "q_three"]);
+        assert_eq!(three.queue_id, "q_three");
+
+        // R3-04: Taking middle (`two`), reordering remaining to `[three, one]` (sort_order 1, 2),
+        // then restoring `two` (sort_order 2) MUST shift colliding `sort_order`s so all sort_orders
+        // remain strictly unique (1, 2, 3) and `two` restores at slot 2 (`[three, two, one]`)!
+        let taken_two_again = store
+            .take_queued_prompt("ag_q", &two.queue_id)
+            .expect("take two again")
+            .expect("two present");
+        let reordered = store
+            .reorder_queued_prompts("ag_q", &["q_three".into(), "q_one".into()])
+            .expect("reorder remaining");
+        assert!(reordered);
+        let restored_after_reorder = store
+            .restore_queued_prompt("ag_q", &taken_two_again)
+            .expect("restore two after concurrent reorder");
+        assert_eq!(restored_after_reorder.created_at, two.created_at);
+        let ids_after_reorder: Vec<String> = store
+            .get_agent("ag_q")
+            .expect("get agent")
+            .expect("agent")
+            .queued_prompts
+            .into_iter()
+            .map(|q| q.queue_id)
+            .collect();
+        assert_eq!(ids_after_reorder, vec!["q_three", "q_two", "q_one"]);
+        let s_three = store
+            .peek_queued_prompt("ag_q", "q_three")
+            .expect("peek three")
+            .expect("three")
+            .sort_order;
+        let s_two = store
+            .peek_queued_prompt("ag_q", "q_two")
+            .expect("peek two")
+            .expect("two")
+            .sort_order;
+        let s_one = store
+            .peek_queued_prompt("ag_q", "q_one")
+            .expect("peek one")
+            .expect("one")
+            .sort_order;
+        assert_eq!((s_three, s_two, s_one), (1, 2, 3));
+
+        // R3-04 / R4-04: `rollback_unbroadcast_user_prompt` removes unbroadcast UserPrompt,
+        // FTS5 search index entry, checkpoint, and restores `latest_seq` and `read_seq`.
+        let ev = store
+            .append_timeline_event(
+                "ag_q",
+                1,
+                Some("t_rb"),
+                TimelinePayload::UserPrompt {
+                    message_id: "u_q_rb".into(),
+                    text: "rollback_unique_fts_token".into(),
+                    badges: vec![],
+                },
+            )
+            .expect("append prompt");
+        assert_eq!(
+            store
+                .search_daemon_messages_scoped("rollback_unique_fts_token", Some("ag_q"), 10)
+                .expect("fts before rollback")
+                .len(),
+            1
+        );
+        store
+            .save_turn_checkpoint("ag_q", ev.seq, Some("t_rb"), "deadbeef")
+            .expect("save cp");
+        let _ = store.mark_agent_read_seq("ag_q", Some(ev.seq));
+        store
+            .rollback_unbroadcast_user_prompt("ag_q", ev.seq, 0, 0)
+            .expect("rollback user prompt");
+        let (evs_after_rb, _) = store
+            .fetch_timeline_since("ag_q", 0, 10)
+            .expect("fetch timeline");
+        assert!(evs_after_rb.is_empty());
+        assert!(
+            store
+                .search_daemon_messages_scoped("rollback_unique_fts_token", Some("ag_q"), 10)
+                .expect("fts after rollback")
+                .is_empty(),
+            "rollback_unbroadcast_user_prompt must delete matching FTS5 row inside same tx (R4-04)"
+        );
+        assert!(
+            store
+                .get_turn_checkpoint("ag_q", ev.seq)
+                .expect("get cp")
+                .is_none()
+        );
+        let ag_rb = store.get_agent("ag_q").expect("get").expect("ag");
+        assert_eq!(ag_rb.latest_seq, 0);
+        assert_eq!(ag_rb.read_seq, 0);
+
+        // R4-04: `commit_protective_queued_prompt_atomic` aborts cleanly when `on_before_commit`
+        // returns Err, leaving 0 visible timeline rows, 0 FTS5 hits, 0 checkpoints, and exact
+        // original queue order/timestamps; succeeding commits all mutations atomically.
+        let abort_res: Result<ProtectiveQueueCommitOutcome, StoreError> = store
+            .commit_protective_queued_prompt_atomic(
+                ProtectiveQueueCommitRequest {
+                    agent_id: "ag_q",
+                    queue_id: "q_three",
+                    turn_id: "t_atomic_abort",
+                    message_id: "u_q_q_three",
+                    visible_text: "atomic_abort_unique_fts_token",
+                    badges: vec![],
+                    tree_oid: Some("cafebabe"),
+                },
+                |_ev| {
+                    Err(StoreError::InvalidArgument(
+                        "simulated driver retirement".into(),
+                    ))
+                },
+            );
+        assert!(abort_res.is_err());
+        let (evs_after_abort, _) = store
+            .fetch_timeline_since("ag_q", 0, 10)
+            .expect("fetch after abort");
+        assert!(evs_after_abort.is_empty());
+        assert!(
+            store
+                .search_daemon_messages_scoped("atomic_abort_unique_fts_token", Some("ag_q"), 10)
+                .expect("fts after atomic abort")
+                .is_empty()
+        );
+        let ag_after_abort = store.get_agent("ag_q").expect("get").expect("ag");
+        assert_eq!(ag_after_abort.latest_seq, 0);
+        assert_eq!(ag_after_abort.read_seq, 0);
+        let ids_after_abort: Vec<String> = ag_after_abort
+            .queued_prompts
+            .iter()
+            .map(|q| q.queue_id.clone())
+            .collect();
+        assert_eq!(ids_after_abort, vec!["q_three", "q_two", "q_one"]);
+
+        let commit_res: Result<ProtectiveQueueCommitOutcome, StoreError> = store
+            .commit_protective_queued_prompt_atomic(
+                ProtectiveQueueCommitRequest {
+                    agent_id: "ag_q",
+                    queue_id: "q_three",
+                    turn_id: "t_atomic_ok",
+                    message_id: "u_q_q_three",
+                    visible_text: "atomic_commit_unique_fts_token",
+                    badges: vec![],
+                    tree_oid: Some("cafebabe"),
+                },
+                |_ev| Ok(()),
+            );
+        let committed_ev = match commit_res.expect("atomic commit must succeed") {
+            ProtectiveQueueCommitOutcome::Committed(ev) => *ev,
+            other => panic!("expected Committed, got {other:?}"),
+        };
+        assert!(committed_ev.seq >= 2);
+        assert_eq!(
+            store
+                .search_daemon_messages_scoped("atomic_commit_unique_fts_token", Some("ag_q"), 10)
+                .expect("fts after atomic commit")
+                .len(),
+            1
+        );
+        let ag_after_commit = store.get_agent("ag_q").expect("get").expect("ag");
+        assert_eq!(ag_after_commit.latest_seq, committed_ev.seq);
+        assert_eq!(ag_after_commit.read_seq, committed_ev.seq);
+        let ids_after_commit: Vec<String> = ag_after_commit
+            .queued_prompts
+            .iter()
+            .map(|q| q.queue_id.clone())
+            .collect();
+        assert_eq!(ids_after_commit, vec!["q_two", "q_one"]);
+
+        // R5-08: Distinct cross-device queue IDs created at the exact same millisecond both
+        // persist cleanly without `INSERT OR REPLACE` overwriting the first device's prompt.
+        let dev_a = store
+            .enqueue_agent_prompt(
+                "ag_q",
+                "q_1234567890123_aaaa1111_1_deadbeef0001",
+                "device A prompt",
+                "device A prompt",
+                &[],
+            )
+            .expect("enqueue dev A");
+        let dev_b = store
+            .enqueue_agent_prompt(
+                "ag_q",
+                "q_1234567890123_bbbb2222_1_cafebabe0002",
+                "device B prompt",
+                "device B prompt",
+                &[],
+            )
+            .expect("enqueue dev B");
+        assert_ne!(dev_a.queue_id, dev_b.queue_id);
+        let ag_both = store.get_agent("ag_q").expect("get").expect("ag");
+        assert!(
+            ag_both
+                .queued_prompts
+                .iter()
+                .any(|q| q.display_text == "device A prompt")
+        );
+        assert!(
+            ag_both
+                .queued_prompts
+                .iter()
+                .any(|q| q.display_text == "device B prompt")
+        );
+    }
+
+    #[test]
+    fn n22_01_and_r22_06_partial_index_benchmark_and_atomic_ambiguity() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("o_r22_store_{}_{uniq}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = dir.join("orbit.db");
+        let store = OrbitStore::open(&db).expect("open store");
+        let now = Utc::now();
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_n22".into(),
+                title: "N22".into(),
+                cwd: dir.to_string_lossy().to_string(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::default(),
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("ws");
+        let mk_ag = |id: &str| AgentSummary {
+            agent_id: id.into(),
+            workspace_id: "ws_n22".into(),
+            cwd: dir.to_string_lossy().to_string(),
+            title: id.into(),
+            provider: ProviderKind::Acp,
+            acp_agent_id: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            status: AgentStatus::Idle,
+            parent_agent_id: None,
+            parent_host_id: None,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::None,
+            last_activity_at: Some(now),
+            last_human_prompt_at: None,
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            queued_prompts: Vec::new(),
+            latest_seq: 0,
+            timeline_epoch: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        store.upsert_agent(&mk_ag("ag_1k"), None).expect("ag_1k");
+        store.upsert_agent(&mk_ag("ag_10k"), None).expect("ag_10k");
+        store
+            .upsert_agent(&mk_ag("ag_r22_06"), None)
+            .expect("ag_r22_06");
+
+        // --- N22-01 Part A: Verify SQLite uses the partial index
+        // `idx_timeline_events_unseq_open_assistant` for cursor-advance backfill!
+        {
+            let conn = store.conn.lock().expect("lock");
+            let mut stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT seq, payload_json
+                     FROM timeline_events
+                     WHERE agent_id = 'ag_10k'
+                       AND event_type = 'assistant_message'
+                       AND source_shim_seq = 0
+                       AND json_extract(payload_json, '$.streaming') = 1",
+                )
+                .expect("explain");
+            let details: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .expect("query plan")
+                .flatten()
+                .collect();
+            assert!(
+                details
+                    .iter()
+                    .any(|d| d.contains("idx_timeline_events_unseq_open_assistant")),
+                "N22-01: cursor-advance backfill query must use partial index, plan={details:?}"
+            );
+        }
+
+        // --- N22-01 Part B: Populate 1,000 and 10,000 finalized legacy (~1 KiB) rows and measure
+        // 51 consecutive `set_agent_shim_cursor_for_generation` calls.
+        let body_1k = "L".repeat(1024);
+        let payload_fin = serde_json::to_string(&TimelinePayload::AssistantMessage {
+            item_id: "legacy_fin".into(),
+            text: body_1k.clone(),
+            streaming: false,
+        })
+        .expect("ser");
+        {
+            let mut conn = store.conn.lock().expect("lock");
+            let tx = conn.transaction().expect("tx");
+            for (aid, seq_base, count) in
+                [("ag_1k", 1i64, 1_000i64), ("ag_10k", 100_000i64, 10_000i64)]
+            {
+                let mut ins = tx
+                    .prepare(
+                        "INSERT INTO timeline_events (agent_id, seq, epoch, turn_id, timestamp, payload_json, event_type, coalesce_key, source_shim_seq, source_shim_gen)
+                         VALUES (?1, ?2, 1, 't_hist', '2026-01-01T00:00:00Z', ?3, 'assistant_message', ?4, 0, '')",
+                    )
+                    .expect("prep");
+                for i in 0..count {
+                    ins.execute(params![
+                        aid,
+                        seq_base + i,
+                        payload_fin,
+                        format!("item_id:fin_{i}")
+                    ])
+                    .expect("ins");
+                }
+            }
+            tx.commit().expect("commit bulk");
+        }
+        // Also insert 1 genuine unsequenced open legacy row on `ag_1k` to verify backfill still works!
+        let _ = store
+            .append_timeline_event_deduped_with_shim_source(
+                "ag_1k",
+                1,
+                Some("t_open"),
+                TimelinePayload::AssistantMessage {
+                    item_id: "legacy_open_1".into(),
+                    text: "still streaming".into(),
+                    streaming: true,
+                },
+                0,
+                "",
+            )
+            .expect("open legacy");
+
+        store
+            .reset_agent_shim_generation("ag_1k", "gen_1k")
+            .expect("reset 1k");
+        store
+            .reset_agent_shim_generation("ag_10k", "gen_10k")
+            .expect("reset 10k");
+
+        let bench_51 = |aid: &str, shim_gen: &str| -> u128 {
+            let mut samples = Vec::with_capacity(51);
+            for seq in 1..=51u64 {
+                let t0 = std::time::Instant::now();
+                let updated = store
+                    .set_agent_shim_cursor_for_generation(aid, shim_gen, seq)
+                    .expect("advance cursor");
+                assert!(updated);
+                samples.push(t0.elapsed().as_micros());
+            }
+            samples.sort_unstable();
+            samples[samples.len() / 2]
+        };
+        let med_1k_us = bench_51("ag_1k", "gen_1k");
+        let med_10k_us = bench_51("ag_10k", "gen_10k");
+        eprintln!(
+            "N22-01 cursor-advance medians (51 calls): 1k_legacy={med_1k_us}us, 10k_legacy={med_10k_us}us"
+        );
+        // Verify the genuine open legacy row on `ag_1k` WAS backfilled with `source_shim_seq = 1`!
+        let open_after =
+            store.list_open_streaming_assistant_segments_with_source("ag_1k", Some("t_open"));
+        assert_eq!(open_after.len(), 1);
+        assert_eq!(open_after[0].source_shim_seq, 1);
+        assert_eq!(open_after[0].source_shim_gen, "gen_1k");
+        // 10k finalized legacy rows must remain flat O(1) (no 10x linear degradation).
+        let allowed_10k_us = (med_1k_us.saturating_mul(4)).max(1_000);
+        assert!(
+            med_10k_us <= allowed_10k_us,
+            "N22-01: 10k legacy finalized history cursor median ({med_10k_us}us) must stay flat vs 1k ({med_1k_us}us, cap={allowed_10k_us}us)"
+        );
+
+        // --- R22-06: Atomic rollback on Notice INSERT failure + self-heal for pre-existing marker.
+        {
+            let conn = store.conn.lock().expect("lock");
+            conn.execute_batch(
+                "CREATE TRIGGER trig_r22_06_fail_notice
+                 BEFORE INSERT ON timeline_events
+                 WHEN NEW.agent_id = 'ag_r22_06' AND NEW.event_type = 'notice'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected_r22_06_notice_fail');
+                 END;",
+            )
+            .expect("create trigger");
+        }
+        let fail_res = store.commit_ambiguous_legacy_segment_atomic(
+            "ag_r22_06",
+            "acp_msg_t1_1",
+            Some("t1"),
+            "AAA-prefix",
+            272,
+            18,
+        );
+        assert!(
+            fail_res.is_err(),
+            "R22-06: Notice INSERT failure must propagate Err"
+        );
+        assert!(
+            store.list_ambiguous_legacy_segments("ag_r22_06").is_empty(),
+            "R22-06: failed atomic commit must roll back ambiguous_legacy_segments marker"
+        );
+        assert!(
+            !store.has_legacy_reconcile_notice("ag_r22_06", "acp_msg_t1_1"),
+            "R22-06: no Notice committed on rollback"
+        );
+        {
+            let conn = store.conn.lock().expect("lock");
+            conn.execute_batch("DROP TRIGGER trig_r22_06_fail_notice;")
+                .expect("drop trigger");
+        }
+        let (preserved, notice) = store
+            .commit_ambiguous_legacy_segment_atomic(
+                "ag_r22_06",
+                "acp_msg_t1_1",
+                Some("t1"),
+                "AAA-prefix",
+                272,
+                18,
+            )
+            .expect("atomic commit after recovery");
+        assert!(preserved.is_some());
+        assert!(notice.is_some());
+        assert!(
+            store
+                .list_ambiguous_legacy_segments("ag_r22_06")
+                .contains("acp_msg_t1_1")
+        );
+        assert!(store.has_legacy_reconcile_notice("ag_r22_06", "acp_msg_t1_1"));
+
+        // Second commit is idempotent (no duplicate Notice).
+        let (_, notice_dup) = store
+            .commit_ambiguous_legacy_segment_atomic(
+                "ag_r22_06",
+                "acp_msg_t1_1",
+                Some("t1"),
+                "AAA-prefix",
+                272,
+                18,
+            )
+            .expect("idempotent commit");
+        assert!(notice_dup.is_none());
+
+        // Pre-existing half-committed marker (flag without Notice) self-heals to exactly 1 Notice!
+        store
+            .record_ambiguous_legacy_segment("ag_r22_06", "acp_msg_t2_1", Some("t2"), 300, 40)
+            .expect("seed half-committed flag");
+        assert!(!store.has_legacy_reconcile_notice("ag_r22_06", "acp_msg_t2_1"));
+        let healed_1 = store
+            .ensure_ambiguous_legacy_reconcile_notices("ag_r22_06")
+            .expect("self-heal");
+        assert_eq!(healed_1.len(), 1);
+        assert!(store.has_legacy_reconcile_notice("ag_r22_06", "acp_msg_t2_1"));
+        let healed_2 = store
+            .ensure_ambiguous_legacy_reconcile_notices("ag_r22_06")
+            .expect("self-heal idempotent");
+        assert!(healed_2.is_empty());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r23_02_get_resolved_permission_decision_reads_table_and_timeline_fallback() {
+        let dir = std::env::temp_dir().join(format!("orbit_r23_02_store_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = dir.join("orbit.db");
+        let store = OrbitStore::open(&db).expect("open store");
+        let now = Utc::now();
+        let ws = WorkspaceSummary {
+            workspace_id: "ws_r23_02".into(),
+            title: "R23-02 Store".into(),
+            cwd: dir.to_string_lossy().to_string(),
+            git_branch: None,
+            is_worktree: false,
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: WorkspaceSetupStatus::default(),
+            mission_goal: None,
+            project_root: None,
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        };
+        store.upsert_workspace(&ws).expect("upsert ws");
+        let agent = AgentSummary {
+            agent_id: "ag_r23_02".into(),
+            workspace_id: "ws_r23_02".into(),
+            cwd: dir.to_string_lossy().to_string(),
+            title: "R23-02 Store".into(),
+            provider: ProviderKind::Acp,
+            acp_agent_id: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            status: AgentStatus::Idle,
+            parent_agent_id: None,
+            parent_host_id: None,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::None,
+            last_activity_at: Some(now),
+            last_human_prompt_at: None,
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            queued_prompts: Vec::new(),
+            latest_seq: 0,
+            timeline_epoch: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        store.upsert_agent(&agent, None).expect("upsert agent");
+
+        assert_eq!(
+            store
+                .get_resolved_permission_decision("ag_r23_02", "perm_missing")
+                .expect("missing"),
+            None
+        );
+
+        // Primary path: `resolved_permission_requests` committed by `commit_permission_resolution_atomic`.
+        let _ = store
+            .commit_permission_resolution_atomic(
+                "ag_r23_02",
+                "perm_table",
+                "deny",
+                "gen_1",
+                5,
+                "20",
+                true,
+            )
+            .expect("commit atomic");
+        assert_eq!(
+            store
+                .get_resolved_permission_decision("ag_r23_02", "perm_table")
+                .expect("from table")
+                .as_deref(),
+            Some("deny")
+        );
+
+        // Fallback path: legacy / timeline-only `permission_resolved` without a table row.
+        let _ = store
+            .append_timeline_event(
+                "ag_r23_02",
+                1,
+                Some("turn_1"),
+                TimelinePayload::PermissionResolved {
+                    request_id: "perm_timeline_only".into(),
+                    decision: "allow".into(),
+                },
+            )
+            .expect("append timeline");
+        assert_eq!(
+            store
+                .get_resolved_permission_decision("ag_r23_02", "perm_timeline_only")
+                .expect("from timeline fallback")
+                .as_deref(),
+            Some("allow")
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r35_01_02_shim_rpc_id_watermarks_survive_pruning_and_rollback_on_trigger_rejection() {
+        let dir =
+            std::env::temp_dir().join(format!("orbit_r35_store_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("orbit.db");
+        let store = OrbitStore::open(&db_path).expect("open store");
+
+        let user_ver: i64 = {
+            let conn = store.conn.lock().expect("lock");
+            conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+                .expect("user_version")
+        };
+        assert_eq!(user_ver, 6);
+
+        let now = Utc::now();
+        let ws = WorkspaceSummary {
+            workspace_id: "ws_r35_store".into(),
+            title: "R35 Store".into(),
+            cwd: "/tmp".into(),
+            git_branch: None,
+            is_worktree: false,
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: WorkspaceSetupStatus::default(),
+            mission_goal: None,
+            project_root: None,
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        };
+        store.upsert_workspace(&ws).expect("upsert ws");
+        let ag = AgentSummary {
+            agent_id: "ag_r35_wm".into(),
+            workspace_id: "ws_r35_store".into(),
+            cwd: "/tmp".into(),
+            title: "R35 WM".into(),
+            provider: ProviderKind::Acp,
+            acp_agent_id: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            status: AgentStatus::Idle,
+            parent_agent_id: None,
+            parent_host_id: None,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::None,
+            last_activity_at: Some(now),
+            last_human_prompt_at: None,
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            queued_prompts: Vec::new(),
+            latest_seq: 0,
+            timeline_epoch: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        store.upsert_agent(&ag, None).expect("upsert agent");
+        store
+            .reset_agent_shim_generation_with_instance("ag_r35_wm", "gen_1", "inst_1")
+            .expect("reset gen");
+
+        // Fresh watermark starts absent (`None`), then advances strictly monotonically:
+        // 1 (init) -> 2 (session/new) -> 3 (prompt) -> reattach 100_000 -> pruned -> 100_001!
+        assert_eq!(
+            store.get_shim_rpc_id_watermark("ag_r35_wm", "gen_1", "inst_1"),
+            None
+        );
+        assert_eq!(
+            store
+                .reserve_shim_rpc_id("ag_r35_wm", "gen_1", "inst_1", 1)
+                .expect("init"),
+            1
+        );
+        assert_eq!(
+            store
+                .reserve_shim_rpc_id("ag_r35_wm", "gen_1", "inst_1", 2)
+                .expect("sess"),
+            2
+        );
+        let p1 = store
+            .reserve_and_persist_shim_rpc_binding(
+                "ag_r35_wm",
+                "gen_1",
+                "inst_1",
+                3,
+                "prompt",
+                "turn_a",
+                "session/prompt",
+            )
+            .expect("p1");
+        assert_eq!(p1, 3);
+        store
+            .mark_shim_rpc_binding_resolved("ag_r35_wm", "gen_1", "inst_1", "n:3", 4)
+            .expect("resolve 3");
+        assert!(
+            store
+                .set_agent_shim_cursor_for_generation("ag_r35_wm", "gen_1", 4)
+                .expect("cursor 4")
+        );
+        assert!(
+            store
+                .list_shim_rpc_bindings("ag_r35_wm", "gen_1", "inst_1")
+                .is_empty()
+        );
+        assert_eq!(
+            store.get_shim_rpc_id_watermark("ag_r35_wm", "gen_1", "inst_1"),
+            Some(4)
+        );
+
+        // Cold reattach #1 with floor 100_000 -> allocates 100_000, advances watermark to 100_001.
+        let p2 = store
+            .reserve_and_persist_shim_rpc_binding(
+                "ag_r35_wm",
+                "gen_1",
+                "inst_1",
+                100_000,
+                "prompt",
+                "turn_b",
+                "session/prompt",
+            )
+            .expect("p2");
+        assert_eq!(p2, 100_000);
+        store
+            .mark_shim_rpc_binding_resolved("ag_r35_wm", "gen_1", "inst_1", "n:100000", 6)
+            .expect("resolve 100000");
+        assert!(
+            store
+                .set_agent_shim_cursor_for_generation("ag_r35_wm", "gen_1", 6)
+                .expect("cursor 6")
+        );
+        assert!(
+            store
+                .list_shim_rpc_bindings("ag_r35_wm", "gen_1", "inst_1")
+                .is_empty()
+        );
+        assert_eq!(
+            store.get_shim_rpc_id_watermark("ag_r35_wm", "gen_1", "inst_1"),
+            Some(100_001)
+        );
+
+        // Cold reattach #2 with floor 100_000 MUST allocate 100_001 (NEVER repeat 100_000!).
+        let p3 = store
+            .reserve_and_persist_shim_rpc_binding(
+                "ag_r35_wm",
+                "gen_1",
+                "inst_1",
+                100_000,
+                "prompt",
+                "turn_c",
+                "session/prompt",
+            )
+            .expect("p3");
+        assert_eq!(p3, 100_001);
+        assert_eq!(
+            store.get_shim_rpc_id_watermark("ag_r35_wm", "gen_1", "inst_1"),
+            Some(100_002)
+        );
+
+        // Trigger rejecting ONLY `method = 'session/set_model'` rolls back atomically while
+        // `session/prompt` still succeeds!
+        {
+            let conn = store.conn.lock().expect("lock");
+            conn.execute(
+                "CREATE TRIGGER reject_set_model BEFORE INSERT ON shim_rpc_bindings
+                 WHEN NEW.method = 'session/set_model'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'blocked session/set_model');
+                 END;",
+                [],
+            )
+            .expect("trigger");
+        }
+        assert!(
+            store
+                .reserve_and_persist_shim_rpc_binding(
+                    "ag_r35_wm",
+                    "gen_1",
+                    "inst_1",
+                    100_002,
+                    "control",
+                    "",
+                    "session/set_model",
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store.get_shim_rpc_id_watermark("ag_r35_wm", "gen_1", "inst_1"),
+            Some(100_002),
+            "rejected insert must roll back watermark"
+        );
+        // R36-02: Atomic batch where item 1 (`session/set_mode`) is allowed and item 2
+        // (`session/set_model`) is rejected MUST roll back BOTH rows AND watermark!
+        assert!(
+            store
+                .reserve_and_persist_shim_rpc_bindings_batch(
+                    "ag_r35_wm",
+                    "gen_1",
+                    "inst_1",
+                    100_002,
+                    &[
+                        ("control", "", "session/set_mode"),
+                        ("control", "", "session/set_model"),
+                    ],
+                )
+                .is_err()
+        );
+        assert_eq!(
+            store.get_shim_rpc_id_watermark("ag_r35_wm", "gen_1", "inst_1"),
+            Some(100_002),
+            "R36-02: rejected batch must roll back watermark"
+        );
+        assert_eq!(
+            store
+                .list_shim_rpc_bindings("ag_r35_wm", "gen_1", "inst_1")
+                .len(),
+            1,
+            "R36-02: rejected batch must leave 0 new bindings (only prior p3)"
+        );
+        // Clean batch with 2 allowed items allocates contiguous IDs atomically.
+        let batch_ids = store
+            .reserve_and_persist_shim_rpc_bindings_batch(
+                "ag_r35_wm",
+                "gen_1",
+                "inst_1",
+                100_002,
+                &[
+                    ("control", "", "session/set_mode"),
+                    ("control", "", "session/set_config_option"),
+                ],
+            )
+            .expect("allowed batch succeeds");
+        assert_eq!(batch_ids, vec![100_002, 100_003]);
+        assert_eq!(
+            store.get_shim_rpc_id_watermark("ag_r35_wm", "gen_1", "inst_1"),
+            Some(100_004)
+        );
+        assert_eq!(
+            store
+                .list_shim_rpc_bindings("ag_r35_wm", "gen_1", "inst_1")
+                .len(),
+            3
+        );
+        let p4 = store
+            .reserve_and_persist_shim_rpc_binding(
+                "ag_r35_wm",
+                "gen_1",
+                "inst_1",
+                100_002,
+                "prompt",
+                "turn_d",
+                "session/prompt",
+            )
+            .expect("prompt still persists");
+        assert_eq!(p4, 100_004);
+
+        store.delete_agent("ag_r35_wm").expect("delete agent");
+        assert_eq!(
+            store.get_shim_rpc_id_watermark("ag_r35_wm", "gen_1", "inst_1"),
+            None
+        );
+        assert!(
+            store
+                .list_shim_rpc_bindings("ag_r35_wm", "gen_1", "inst_1")
+                .is_empty()
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r37_01_02_control_operations_atomic_persist_settle_and_reconcile() {
+        let dir = std::env::temp_dir().join(format!("orbit_r37_ops_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = dir.join("orbit.db");
+        let store = OrbitStore::open(&db).expect("open");
+        let now = Utc::now();
+        let ws = WorkspaceSummary {
+            workspace_id: "ws_r37".into(),
+            title: "R37".into(),
+            cwd: dir.to_string_lossy().to_string(),
+            git_branch: None,
+            is_worktree: false,
+            updated_at: now,
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: WorkspaceSetupStatus::default(),
+            mission_goal: None,
+            project_root: None,
+            board_revision: 0,
+            title_locked: false,
+            auto_clustered: false,
+            is_curated: false,
+        };
+        store.upsert_workspace(&ws).expect("ws");
+        let ag = AgentSummary {
+            agent_id: "ag_r37".into(),
+            workspace_id: "ws_r37".into(),
+            cwd: dir.to_string_lossy().to_string(),
+            title: "R37".into(),
+            provider: ProviderKind::Acp,
+            acp_agent_id: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            status: AgentStatus::Idle,
+            parent_agent_id: None,
+            parent_host_id: None,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::None,
+            last_activity_at: Some(now),
+            last_human_prompt_at: None,
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            queued_prompts: Vec::new(),
+            latest_seq: 0,
+            timeline_epoch: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        store.upsert_agent(&ag, None).expect("ag");
+
+        // 1. Atomic batch persists bindings + control_operations (`reserved`) + stamped payloads!
+        let plan_json = serde_json::to_string(&SessionMode::Plan).expect("ser");
+        let rows = store
+            .reserve_and_persist_control_op_batch_with_payloads(
+                "ag_r37",
+                "gen_1",
+                "inst_1",
+                4,
+                Some("ctrl_op_1"),
+                &[
+                    ControlOpBatchItem {
+                        kind: "control",
+                        turn_id: "",
+                        method: "session/set_mode",
+                        target_field: "mode",
+                        target_value: &plan_json,
+                        wire_template_json:
+                            r#"{"jsonrpc":"2.0","method":"session/set_mode","params":{"modeId":"plan"}}"#,
+                    },
+                    ControlOpBatchItem {
+                        kind: "control",
+                        turn_id: "",
+                        method: "session/set_model",
+                        target_field: "model",
+                        target_value: "new37",
+                        wire_template_json:
+                            r#"{"jsonrpc":"2.0","method":"session/set_model","params":{"modelId":"new37"}}"#,
+                    },
+                ],
+            )
+            .expect("batch");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, 4);
+        assert_eq!(rows[1].0, 5);
+        assert!(rows[1].2.contains("\"id\":5"));
+        let pending_init = store.list_pending_shim_control_operations("ag_r37", "gen_1", "inst_1");
+        assert_eq!(pending_init.len(), 2);
+        assert_eq!(pending_init[0].status, "reserved");
+        assert_eq!(pending_init[1].status, "reserved");
+        assert!(
+            store
+                .mark_shim_control_op_item_dispatched("ctrl_op_1", 0)
+                .expect("dispatch 0")
+        );
+        // Deduplicated at-most-once guard: second mark returns false!
+        assert!(
+            !store
+                .mark_shim_control_op_item_dispatched("ctrl_op_1", 0)
+                .expect("dispatch 0 dup")
+        );
+
+        // 2. Settling item 0 (`applied`) updates `agents.mode_json` AND yields next reserved item 1!
+        let s0 = store
+            .settle_shim_control_op_item("ag_r37", "gen_1", "inst_1", "n:4", "applied", "", 10)
+            .expect("settle 0")
+            .expect("some");
+        assert_eq!(s0.item.status, "applied");
+        assert!(s0.applied_to_agent);
+        assert_eq!(s0.next_reserved_item.as_ref().map(|n| n.sub_index), Some(1));
+        assert_eq!(
+            store.get_agent("ag_r37").expect("get").expect("ag").mode,
+            SessionMode::Plan
+        );
+        assert_eq!(
+            store.get_agent("ag_r37").expect("get").expect("ag").model,
+            None
+        );
+
+        // Cold-reattach recovery scan finds resumable item 1 when item 0 is applied & item 1 reserved!
+        let resumable = store
+            .reconcile_and_list_resumable_shim_control_ops("ag_r37", "gen_1", "inst_1")
+            .expect("reconcile");
+        assert_eq!(resumable.len(), 1);
+        assert_eq!(resumable[0].sub_index, 1);
+        assert!(
+            store
+                .mark_shim_control_op_item_dispatched("ctrl_op_1", 1)
+                .expect("dispatch 1")
+        );
+
+        // 3. Settling item 1 (`rejected`) marks op rejected and leaves `agents.model == None`!
+        let s1 = store
+            .settle_shim_control_op_item(
+                "ag_r37",
+                "gen_1",
+                "inst_1",
+                "n:5",
+                "rejected",
+                "-32602: model unavailable",
+                11,
+            )
+            .expect("settle 1")
+            .expect("some");
+        assert_eq!(s1.item.status, "rejected");
+        assert!(!s1.applied_to_agent);
+        assert_eq!(s1.item.error_message, "-32602: model unavailable");
+        assert_eq!(
+            store.get_agent("ag_r37").expect("get").expect("ag").model,
+            None
+        );
+
+        // 4. Lookup by op_id returns both settled rows with aggregate `partially_applied`.
+        let items = store
+            .get_shim_control_operation_by_op_id("ctrl_op_1")
+            .expect("get op");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].status, "applied");
+        assert_eq!(items[1].status, "rejected");
+        assert_eq!(
+            compute_control_op_aggregate_status(&items),
+            "partially_applied"
+        );
+        assert!(
+            store
+                .list_pending_shim_control_operations("ag_r37", "gen_1", "inst_1")
+                .is_empty()
+        );
+
+        // 4b. Rejecting step 0 atomically cancels reserved step 1 inside the SAME IMMEDIATE tx!
+        let rows_rej = store
+            .reserve_and_persist_control_op_batch_with_payloads(
+                "ag_r37",
+                "gen_1",
+                "inst_1",
+                6,
+                Some("ctrl_op_rej_batch"),
+                &[
+                    ControlOpBatchItem {
+                        kind: "control",
+                        turn_id: "",
+                        method: "session/set_mode",
+                        target_field: "mode",
+                        target_value: &plan_json,
+                        wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_mode"}"#,
+                    },
+                    ControlOpBatchItem {
+                        kind: "control",
+                        turn_id: "",
+                        method: "session/set_model",
+                        target_field: "model",
+                        target_value: "never-sent",
+                        wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                    },
+                ],
+            )
+            .expect("batch rej");
+        assert_eq!(rows_rej[0].0, 6);
+        assert_eq!(rows_rej[1].0, 7);
+        assert!(
+            store
+                .mark_shim_control_op_item_dispatched("ctrl_op_rej_batch", 0)
+                .expect("disp 0")
+        );
+        let sr0 = store
+            .settle_shim_control_op_item(
+                "ag_r37",
+                "gen_1",
+                "inst_1",
+                "n:6",
+                "rejected",
+                "mode rejected",
+                12,
+            )
+            .expect("settle rej 0")
+            .expect("some");
+        assert_eq!(sr0.item.status, "rejected");
+        assert!(sr0.next_reserved_item.is_none());
+        let rej_items = store
+            .get_shim_control_operation_by_op_id("ctrl_op_rej_batch")
+            .expect("get rej");
+        assert_eq!(rej_items[0].status, "rejected");
+        assert_eq!(rej_items[1].status, "cancelled");
+        assert_eq!(compute_control_op_aggregate_status(&rej_items), "rejected");
+
+        // 5. Out-of-order late apply for older rpc_id cannot overwrite newer applied model!
+        let ids2 = store
+            .reserve_and_persist_control_op_batch(
+                "ag_r37",
+                "gen_1",
+                "inst_1",
+                8,
+                Some("ctrl_op_old"),
+                &[("control", "", "session/set_model", "model", "older")],
+            )
+            .expect("old");
+        let ids3 = store
+            .reserve_and_persist_control_op_batch(
+                "ag_r37",
+                "gen_1",
+                "inst_1",
+                9,
+                Some("ctrl_op_new"),
+                &[("control", "", "session/set_model", "model", "newer")],
+            )
+            .expect("new");
+        assert_eq!(ids2, vec![8]);
+        assert_eq!(ids3, vec![9]);
+        let s_new = store
+            .settle_shim_control_op_item("ag_r37", "gen_1", "inst_1", "n:9", "applied", "", 20)
+            .expect("settle new")
+            .expect("some");
+        assert!(s_new.applied_to_agent);
+        assert_eq!(
+            store
+                .get_agent("ag_r37")
+                .expect("get")
+                .expect("ag")
+                .model
+                .as_deref(),
+            Some("newer")
+        );
+        let s_old = store
+            .settle_shim_control_op_item("ag_r37", "gen_1", "inst_1", "n:8", "applied", "", 21)
+            .expect("settle old")
+            .expect("some");
+        assert!(!s_old.applied_to_agent);
+        assert_eq!(
+            store
+                .get_agent("ag_r37")
+                .expect("get")
+                .expect("ag")
+                .model
+                .as_deref(),
+            Some("newer"),
+            "late older applied op must not overwrite newer applied model"
+        );
+
+        store.delete_agent("ag_r37").expect("delete");
+        assert!(
+            store
+                .get_shim_control_operation_by_op_id("ctrl_op_1")
+                .expect("after delete")
+                .is_empty()
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r39_01_02_03_04_store_supersede_resend_dead_exit_and_0600_handoff() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_store_r39_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = dir.join("r39.db");
+        let store = OrbitStore::open(&db).expect("open");
+        let now = Utc::now();
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_r39".into(),
+                title: "ws".into(),
+                cwd: dir.to_string_lossy().to_string(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("ws");
+        store
+            .upsert_agent(
+                &AgentSummary {
+                    agent_id: "ag_r39".into(),
+                    workspace_id: "ws_r39".into(),
+                    cwd: dir.to_string_lossy().to_string(),
+                    title: "R39".into(),
+                    provider: ProviderKind::ClaudeCode,
+                    model: None,
+                    mode: SessionMode::Default,
+                    status: AgentStatus::Idle,
+                    parent_agent_id: None,
+                    latest_seq: 0,
+                    created_at: now,
+                    updated_at: now,
+                    effort: None,
+                    parent_host_id: None,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: orbit_protocol::AttentionState::None,
+                    last_activity_at: Some(now),
+                    last_human_prompt_at: None,
+                    queued_prompts: Vec::new(),
+                    timeline_epoch: 0,
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    fast_mode: false,
+                    acp_agent_id: None,
+                },
+                None,
+            )
+            .expect("agent");
+
+        // R39-01: Op1 (model=old, effort=high, mode=plan) vs Op2 (model=new, effort=low).
+        // When Op2 applies effort=low, claiming Op1's effort=high must atomically cancel it as
+        // Superseded and return Op1's non-superseded next_reserved_item (mode=plan)!
+        let high_json = serde_json::to_string(&ReasoningEffort::High).expect("high");
+        let low_json = serde_json::to_string(&ReasoningEffort::Low).expect("low");
+        let plan_json = serde_json::to_string(&SessionMode::Plan).expect("plan");
+        store
+            .reserve_and_persist_control_op_batch_with_payloads(
+                "ag_r39",
+                "g1",
+                "i1",
+                1,
+                Some("op1"),
+                &[
+                    ControlOpBatchItem {
+                        kind: "control_claude",
+                        turn_id: "",
+                        method: "set_model",
+                        target_field: "model",
+                        target_value: "old",
+                        wire_template_json: r#"{"type":"control_request","request":{"subtype":"set_model","model":"old"}}"#,
+                    },
+                    ControlOpBatchItem {
+                        kind: "control_claude",
+                        turn_id: "",
+                        method: "apply_flag_settings",
+                        target_field: "effort",
+                        target_value: &high_json,
+                        wire_template_json: r#"{"type":"control_request","request":{"subtype":"apply_flag_settings"}}"#,
+                    },
+                    ControlOpBatchItem {
+                        kind: "control_claude",
+                        turn_id: "",
+                        method: "set_permission_mode",
+                        target_field: "mode",
+                        target_value: &plan_json,
+                        wire_template_json: r#"{"type":"control_request","request":{"subtype":"set_permission_mode"}}"#,
+                    },
+                ],
+            )
+            .expect("op1");
+        store
+            .reserve_and_persist_control_op_batch_with_payloads(
+                "ag_r39",
+                "g1",
+                "i1",
+                4,
+                Some("op2"),
+                &[
+                    ControlOpBatchItem {
+                        kind: "control_claude",
+                        turn_id: "",
+                        method: "set_model",
+                        target_field: "model",
+                        target_value: "new",
+                        wire_template_json: r#"{"type":"control_request","request":{"subtype":"set_model","model":"new"}}"#,
+                    },
+                    ControlOpBatchItem {
+                        kind: "control_claude",
+                        turn_id: "",
+                        method: "apply_flag_settings",
+                        target_field: "effort",
+                        target_value: &low_json,
+                        wire_template_json: r#"{"type":"control_request","request":{"subtype":"apply_flag_settings"}}"#,
+                    },
+                ],
+            )
+            .expect("op2");
+        assert_eq!(
+            store
+                .claim_shim_control_op_item_for_dispatch("op1", 0, false)
+                .expect("claim op1.0"),
+            ControlOpDispatchClaim::Claimed
+        );
+        assert_eq!(
+            store
+                .claim_shim_control_op_item_for_dispatch("op2", 0, false)
+                .expect("claim op2.0"),
+            ControlOpDispatchClaim::Claimed
+        );
+        store
+            .settle_shim_control_op_item("ag_r39", "g1", "i1", "ctrl_4", "applied", "", 10)
+            .expect("settle op2.0");
+        assert_eq!(
+            store
+                .claim_shim_control_op_item_for_dispatch("op2", 1, false)
+                .expect("claim op2.1"),
+            ControlOpDispatchClaim::Claimed
+        );
+        store
+            .settle_shim_control_op_item("ag_r39", "g1", "i1", "ctrl_5", "applied", "", 11)
+            .expect("settle op2.1");
+
+        // Now op1.0 settles (superseded on model -> applied_to_agent = false); claiming op1.1 MUST
+        // return Superseded { newer_op_id: "op2", next_reserved_item: Some(op1.2 mode) }!
+        let s_op1_0 = store
+            .settle_shim_control_op_item("ag_r39", "g1", "i1", "ctrl_1", "applied", "", 12)
+            .expect("settle op1.0")
+            .expect("some");
+        assert!(!s_op1_0.applied_to_agent);
+        let claim_1 = store
+            .claim_shim_control_op_item_for_dispatch("op1", 1, false)
+            .expect("claim op1.1");
+        match claim_1 {
+            ControlOpDispatchClaim::Superseded {
+                newer_op_id,
+                reason,
+                next_reserved_item,
+            } => {
+                assert_eq!(newer_op_id, "op2");
+                assert!(reason.starts_with(CONTROL_OP_SUPERSEDED_PREFIX));
+                assert_eq!(next_reserved_item.as_ref().map(|i| i.sub_index), Some(2));
+            }
+            other => panic!("expected Superseded, got {other:?}"),
+        }
+        // Reconcile scan must NOT cancel op1.2 just because op1.1 was superseded!
+        let (disp, res) = store
+            .reconcile_and_list_pending_shim_control_ops("ag_r39", "g1", "i1")
+            .expect("reconcile");
+        assert!(disp.is_empty());
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].sub_index, 2);
+
+        // R39-02: claim op1.2 -> dispatched, then allow_dispatched_resend=true permits re-send!
+        assert_eq!(
+            store
+                .claim_shim_control_op_item_for_dispatch("op1", 2, false)
+                .expect("claim op1.2"),
+            ControlOpDispatchClaim::Claimed
+        );
+        assert_eq!(
+            store
+                .claim_shim_control_op_item_for_dispatch("op1", 2, false)
+                .expect("dup claim"),
+            ControlOpDispatchClaim::NotClaimable
+        );
+        assert_eq!(
+            store
+                .claim_shim_control_op_item_for_dispatch("op1", 2, true)
+                .expect("resend claim"),
+            ControlOpDispatchClaim::Claimed
+        );
+
+        // R39-04 + R39-03: persist 0600 handoff record for op1.2, prove dead-agent cleanup protects
+        // it while failing unprotected op3, then replay handoff to settle + delete file!
+        store
+            .reserve_and_persist_control_op_batch_with_payloads(
+                "ag_r39",
+                "g1",
+                "i1",
+                6,
+                Some("op3"),
+                &[
+                    ControlOpBatchItem {
+                        kind: "control_claude",
+                        turn_id: "",
+                        method: "set_model",
+                        target_field: "model",
+                        target_value: "dead-m",
+                        wire_template_json: r#"{"type":"control_request"}"#,
+                    },
+                    ControlOpBatchItem {
+                        kind: "control_claude",
+                        turn_id: "",
+                        method: "set_permission_mode",
+                        target_field: "mode",
+                        target_value: &plan_json,
+                        wire_template_json: r#"{"type":"control_request"}"#,
+                    },
+                ],
+            )
+            .expect("op3");
+        assert_eq!(
+            store
+                .claim_shim_control_op_item_for_dispatch("op3", 0, false)
+                .expect("claim op3.0"),
+            ControlOpDispatchClaim::Claimed
+        );
+        let handoff_rec = DurableControlSettlementRecord {
+            version: 1,
+            agent_id: "ag_r39".into(),
+            shim_generation_id: "g1".into(),
+            shim_instance_id: "i1".into(),
+            op_id: "op1".into(),
+            sub_index: 2,
+            rpc_key: "ctrl_3".into(),
+            frame_seq: 19,
+            target_field: "mode".into(),
+            target_value: plan_json.clone(),
+            status: "applied".into(),
+            error_message: String::new(),
+        };
+        store
+            .persist_control_settlement_handoff(&handoff_rec)
+            .expect("persist handoff");
+        let handoff_path = store.control_settlement_handoff_path().expect("path");
+        assert!(handoff_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&handoff_path)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let excluded = vec![("g1".into(), "i1".into(), "ctrl_3".into())];
+        let dead_changed = store
+            .fail_pending_shim_control_ops_for_dead_agent(
+                "ag_r39",
+                None,
+                &excluded,
+                "shim exited offline",
+            )
+            .expect("dead cleanup");
+        assert_eq!(dead_changed, 2);
+        let op3_items = store
+            .get_shim_control_operation_by_op_id("op3")
+            .expect("op3 items");
+        assert_eq!(op3_items[0].status, "write_failed");
+        assert_eq!(op3_items[1].status, "cancelled");
+        // op1.2 remained protected as dispatched until handoff replay!
+        let op1_before = store
+            .get_shim_control_operation_by_op_id("op1")
+            .expect("op1 before");
+        assert_eq!(op1_before[2].status, "dispatched");
+        let (replayed, updated_aids) = store
+            .replay_control_settlement_handoff(None)
+            .expect("replay handoff");
+        assert_eq!(replayed, 1);
+        assert_eq!(updated_aids, vec!["ag_r39".to_string()]);
+        assert!(
+            !handoff_path.exists(),
+            "handoff file must be deleted once empty"
+        );
+        let op1_after = store
+            .get_shim_control_operation_by_op_id("op1")
+            .expect("op1 after");
+        assert_eq!(op1_after[0].status, "applied");
+        assert_eq!(op1_after[1].status, "cancelled");
+        assert_eq!(op1_after[2].status, "applied");
+        assert_eq!(op1_after[2].resolved_at_shim_seq, 19);
+        assert_eq!(
+            compute_control_op_aggregate_status(&op1_after),
+            "partially_applied"
+        );
+        let ag = store.get_agent("ag_r39").expect("get").expect("ag");
+        assert_eq!(ag.model.as_deref(), Some("new"));
+        assert_eq!(ag.effort, Some(ReasoningEffort::Low));
+        assert_eq!(ag.mode, SessionMode::Plan);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r40_04_05_cross_instance_field_version_and_fail_closed_spill_handoff() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("orbit-store-r40-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = dir.join("r40.db");
+        let store = OrbitStore::open(&db).expect("open db");
+        let uv: i64 = store
+            .conn
+            .lock()
+            .expect("lock")
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("uv");
+        assert_eq!(uv, 6, "R40-04 must NOT bump PRAGMA user_version from 6");
+
+        let now = Utc::now();
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_r40".into(),
+                title: "R40".into(),
+                cwd: dir.to_string_lossy().to_string(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::default(),
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("ws");
+        store
+            .upsert_agent(
+                &AgentSummary {
+                    agent_id: "ag_r40".into(),
+                    workspace_id: "ws_r40".into(),
+                    cwd: dir.to_string_lossy().to_string(),
+                    title: "R40".into(),
+                    provider: ProviderKind::ClaudeCode,
+                    model: None,
+                    mode: SessionMode::Default,
+                    status: AgentStatus::Idle,
+                    parent_agent_id: None,
+                    latest_seq: 0,
+                    created_at: now,
+                    updated_at: now,
+                    effort: None,
+                    parent_host_id: None,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: AttentionState::None,
+                    last_activity_at: Some(now),
+                    last_human_prompt_at: None,
+                    queued_prompts: Vec::new(),
+                    timeline_epoch: 0,
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    fast_mode: false,
+                    acp_agent_id: None,
+                },
+                None,
+            )
+            .expect("ag");
+
+        // R40-04: Old instance inst_1 reserves RPC 3 (`m-native`), goes to handoff.
+        let r1 = store
+            .reserve_and_persist_control_op_batch_with_payloads(
+                "ag_r40",
+                "g1",
+                "inst_1",
+                3,
+                Some("op_old_inst1"),
+                &[ControlOpBatchItem {
+                    kind: "control",
+                    turn_id: "",
+                    method: "session/set_model",
+                    target_field: "model",
+                    target_value: "m-native",
+                    wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                }],
+            )
+            .expect("reserve old");
+        assert_eq!(r1[0].0, 3);
+        assert_eq!(
+            store
+                .claim_shim_control_op_item_for_dispatch("op_old_inst1", 0, false)
+                .expect("claim old"),
+            ControlOpDispatchClaim::Claimed
+        );
+        store
+            .persist_control_settlement_handoff(&DurableControlSettlementRecord {
+                version: 1,
+                agent_id: "ag_r40".into(),
+                shim_generation_id: "g1".into(),
+                shim_instance_id: "inst_1".into(),
+                op_id: "op_old_inst1".into(),
+                sub_index: 0,
+                rpc_key: "n:3".into(),
+                frame_seq: 3,
+                target_field: "model".into(),
+                target_value: "m-native".into(),
+                status: "applied".into(),
+                error_message: String::new(),
+            })
+            .expect("persist old handoff");
+
+        // New instance inst_2 ALSO allocates RPC 3 (`newer40`) and commits `applied`!
+        let r2 = store
+            .reserve_and_persist_control_op_batch_with_payloads(
+                "ag_r40",
+                "g2",
+                "inst_2",
+                3,
+                Some("op_new_inst2"),
+                &[ControlOpBatchItem {
+                    kind: "control",
+                    turn_id: "",
+                    method: "session/set_model",
+                    target_field: "model",
+                    target_value: "newer40",
+                    wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                }],
+            )
+            .expect("reserve new");
+        assert_eq!(r2[0].0, 3);
+        assert_eq!(
+            store
+                .claim_shim_control_op_item_for_dispatch("op_new_inst2", 0, false)
+                .expect("claim new"),
+            ControlOpDispatchClaim::Claimed
+        );
+        let out_new = store
+            .settle_shim_control_op_item("ag_r40", "g2", "inst_2", "n:3", "applied", "", 3)
+            .expect("settle new")
+            .expect("some");
+        assert!(out_new.applied_to_agent);
+        assert_eq!(
+            store
+                .get_agent("ag_r40")
+                .expect("g")
+                .expect("a")
+                .model
+                .as_deref(),
+            Some("newer40")
+        );
+
+        // R40-05: chmod 000 primary handoff file -> inspect reports had_io_error == true!
+        let primary = store.control_settlement_handoff_path().expect("primary");
+        assert!(primary.exists());
+        std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let insp_err = store.inspect_control_settlement_handoff(Some("ag_r40"));
+        assert!(
+            insp_err.had_io_error,
+            "R40-05: chmod 000 primary handoff MUST report had_io_error = true"
+        );
+
+        // Persist a second handoff (`other40` on effort) while primary is chmod 000 ->
+        // MUST spill into an isolated 0600 file WITHOUT touching or overwriting primary!
+        store
+            .reserve_and_persist_control_op_batch_with_payloads(
+                "ag_r40",
+                "g2",
+                "inst_2",
+                4,
+                Some("op_other40"),
+                &[ControlOpBatchItem {
+                    kind: "control",
+                    turn_id: "",
+                    method: "session/set_config_option",
+                    target_field: "effort",
+                    target_value: r#""high""#,
+                    wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_config_option"}"#,
+                }],
+            )
+            .expect("reserve other40");
+        assert_eq!(
+            store
+                .claim_shim_control_op_item_for_dispatch("op_other40", 0, false)
+                .expect("claim other40"),
+            ControlOpDispatchClaim::Claimed
+        );
+        store
+            .persist_control_settlement_handoff(&DurableControlSettlementRecord {
+                version: 1,
+                agent_id: "ag_r40".into(),
+                shim_generation_id: "g2".into(),
+                shim_instance_id: "inst_2".into(),
+                op_id: "op_other40".into(),
+                sub_index: 0,
+                rpc_key: "n:4".into(),
+                frame_seq: 4,
+                target_field: "effort".into(),
+                target_value: r#""high""#.into(),
+                status: "applied".into(),
+                error_message: String::new(),
+            })
+            .expect("persist other40 spill");
+
+        // Replay while primary is STILL chmod 000: spill settles (`other40` applied + spill deleted),
+        // primary remains untouched, and report.had_io_error == true!
+        let rep1 = store
+            .replay_control_settlement_handoff_report(None)
+            .expect("rep1");
+        assert!(
+            rep1.had_io_error,
+            "primary chmod 000 must still report had_io_error"
+        );
+        assert_eq!(
+            rep1.settled_count, 1,
+            "spill record other40 must settle cleanly"
+        );
+        assert!(
+            primary.exists(),
+            "primary file must NOT be deleted or overwritten"
+        );
+
+        // Restore chmod 600 on primary -> replay settles old `op_old_inst1` as `applied`,
+        // deletes primary (0 handoff files remain), AND `agents.model` STRICTLY STAYS `newer40`!
+        std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 600");
+        let rep2 = store
+            .replay_control_settlement_handoff_report(None)
+            .expect("rep2");
+        assert!(!rep2.had_io_error);
+        assert_eq!(rep2.settled_count, 1);
+        assert!(
+            !primary.exists(),
+            "primary file must be reclaimed once settled"
+        );
+        let old_op = store
+            .get_shim_control_operation_by_op_id("op_old_inst1")
+            .expect("old op");
+        assert_eq!(old_op[0].status, "applied");
+        assert_eq!(old_op[0].resolved_at_shim_seq, 3);
+        let other_op = store
+            .get_shim_control_operation_by_op_id("op_other40")
+            .expect("other op");
+        assert_eq!(other_op[0].status, "applied");
+        let ag_final = store.get_agent("ag_r40").expect("g").expect("a");
+        assert_eq!(
+            ag_final.model.as_deref(),
+            Some("newer40"),
+            "R40-04: delayed old-instance m-native MUST NOT regress agents.model from newer40!"
+        );
+        assert_eq!(ag_final.effort, Some(ReasoningEffort::High));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r41_03_04_05_legacy_op_seq_migration_reclaim_tracking_and_sealed_handoff() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("orbit_r41_store_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = dir.join("r41.db");
+
+        // (1) R41-03: Construct a genuine pre-R40 schema database (WITHOUT `op_seq` or
+        // `agent_field_versions` or `shim_response_reclaimed`) containing TWO in-flight same-
+        // instance `dispatched` model updates (RPC 4 -> first41, RPC 5 -> second41), plus a
+        // cross-instance scenario!
+        for reverse_order in [false, true] {
+            let db_case = dir.join(if reverse_order {
+                "r41_03_rev.db"
+            } else {
+                "r41_03_fwd.db"
+            });
+            {
+                let seed = OrbitStore::open(&db_case).expect("seed open");
+                let now = Utc::now();
+                seed.upsert_workspace(&WorkspaceSummary {
+                    workspace_id: "ws_r41".into(),
+                    title: "R41".into(),
+                    cwd: "/tmp".into(),
+                    git_branch: None,
+                    is_worktree: false,
+                    updated_at: now,
+                    source_cwd: None,
+                    base_ref: None,
+                    parent_workspace_id: None,
+                    archived_at: None,
+                    background: false,
+                    setup_status: WorkspaceSetupStatus::default(),
+                    mission_goal: None,
+                    project_root: None,
+                    board_revision: 0,
+                    title_locked: false,
+                    auto_clustered: false,
+                    is_curated: false,
+                })
+                .expect("ws");
+                seed.upsert_agent(
+                    &AgentSummary {
+                        agent_id: "ag_r41_03".into(),
+                        workspace_id: "ws_r41".into(),
+                        cwd: "/tmp".into(),
+                        title: "R41".into(),
+                        provider: ProviderKind::Acp,
+                        acp_agent_id: None,
+                        model: None,
+                        effort: None,
+                        fast_mode: false,
+                        mode: SessionMode::Default,
+                        status: AgentStatus::Idle,
+                        parent_agent_id: None,
+                        parent_host_id: None,
+                        archived_at: None,
+                        background: false,
+                        auto_archive: false,
+                        profile_id: None,
+                        labels: HashMap::new(),
+                        attention: AttentionState::None,
+                        last_activity_at: Some(now),
+                        last_human_prompt_at: None,
+                        read_seq: 0,
+                        is_pinned: false,
+                        pinned_order: 0,
+                        handle: None,
+                        cluster_suggestion: None,
+                        task_summary: None,
+                        forked_from_agent_id: None,
+                        forked_at_seq: None,
+                        queued_prompts: Vec::new(),
+                        latest_seq: 0,
+                        timeline_epoch: 0,
+                        created_at: now,
+                        updated_at: now,
+                    },
+                    None,
+                )
+                .expect("ag");
+            }
+            // Strip `op_seq`, `shim_response_reclaimed`, and `agent_field_versions` to exact pre-R40 schema!
+            {
+                let conn = rusqlite::Connection::open(&db_case).expect("raw conn");
+                conn.execute_batch(
+                    "DROP TABLE agent_field_versions;
+                     DROP TABLE shim_control_operations;
+                     CREATE TABLE shim_control_operations (
+                         op_id                TEXT NOT NULL,
+                         sub_index            INTEGER NOT NULL DEFAULT 0,
+                         agent_id             TEXT NOT NULL,
+                         shim_generation_id   TEXT NOT NULL,
+                         shim_instance_id     TEXT NOT NULL DEFAULT '',
+                         rpc_key              TEXT NOT NULL,
+                         rpc_id_num           INTEGER NOT NULL DEFAULT 0,
+                         method               TEXT NOT NULL DEFAULT '',
+                         target_field         TEXT NOT NULL DEFAULT '',
+                         target_value         TEXT NOT NULL DEFAULT '',
+                         request_payload      TEXT NOT NULL DEFAULT '',
+                         status               TEXT NOT NULL DEFAULT 'reserved',
+                         error_message        TEXT NOT NULL DEFAULT '',
+                         resolved_at_shim_seq INTEGER NOT NULL DEFAULT 0,
+                         created_at           TEXT NOT NULL,
+                         updated_at           TEXT NOT NULL,
+                         PRIMARY KEY (op_id, sub_index)
+                     );
+                     INSERT INTO shim_control_operations
+                     (op_id, sub_index, agent_id, shim_generation_id, shim_instance_id, rpc_key, rpc_id_num,
+                      method, target_field, target_value, request_payload, status, error_message,
+                      resolved_at_shim_seq, created_at, updated_at)
+                     VALUES
+                     ('op_old_inst', 0, 'ag_r41_03', 'g0', 'inst_0', 'n:3', 3, 'session/set_model', 'model', 'stale0', '{}', 'dispatched', '', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                     ('op_rpc4', 0, 'ag_r41_03', 'g1', 'inst_1', 'n:4', 4, 'session/set_model', 'model', 'first41', '{}', 'dispatched', '', 0, '2026-01-01T00:00:01Z', '2026-01-01T00:00:01Z'),
+                     ('op_rpc5', 0, 'ag_r41_03', 'g1', 'inst_1', 'n:5', 5, 'session/set_model', 'model', 'second41', '{}', 'dispatched', '', 0, '2026-01-01T00:00:02Z', '2026-01-01T00:00:02Z');",
+                )
+                .expect("downgrade schema");
+            }
+            // Upgrade via production `OrbitStore::open`!
+            let store = OrbitStore::open(&db_case).expect("upgrade open");
+            {
+                let conn = rusqlite::Connection::open(&db_case).expect("check conn");
+                let zero_cnt: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM shim_control_operations WHERE op_seq <= 0",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .expect("cnt");
+                assert_eq!(zero_cnt, 0, "R41-03: ZERO rows may retain op_seq <= 0");
+            }
+            if reverse_order {
+                store
+                    .settle_shim_control_op_item(
+                        "ag_r41_03",
+                        "g1",
+                        "inst_1",
+                        "n:5",
+                        "applied",
+                        "",
+                        5,
+                    )
+                    .expect("settle 5");
+                store
+                    .settle_shim_control_op_item(
+                        "ag_r41_03",
+                        "g1",
+                        "inst_1",
+                        "n:4",
+                        "applied",
+                        "",
+                        6,
+                    )
+                    .expect("settle 4");
+            } else {
+                store
+                    .settle_shim_control_op_item(
+                        "ag_r41_03",
+                        "g1",
+                        "inst_1",
+                        "n:4",
+                        "applied",
+                        "",
+                        5,
+                    )
+                    .expect("settle 4");
+                store
+                    .settle_shim_control_op_item(
+                        "ag_r41_03",
+                        "g1",
+                        "inst_1",
+                        "n:5",
+                        "applied",
+                        "",
+                        6,
+                    )
+                    .expect("settle 5");
+            }
+            assert_eq!(
+                store
+                    .get_agent("ag_r41_03")
+                    .expect("g")
+                    .expect("a")
+                    .model
+                    .as_deref(),
+                Some("second41"),
+                "R41-03 (reverse={reverse_order}): final model MUST be second41!"
+            );
+            // Delayed older-instance (`inst_0`, RPC 3) settles late -> MUST NOT regress `second41`!
+            let old_out = store
+                .settle_shim_control_op_item("ag_r41_03", "g0", "inst_0", "n:3", "applied", "", 3)
+                .expect("settle old")
+                .expect("some");
+            assert!(!old_out.applied_to_agent);
+            assert_eq!(
+                store
+                    .get_agent("ag_r41_03")
+                    .expect("g")
+                    .expect("a")
+                    .model
+                    .as_deref(),
+                Some("second41")
+            );
+            // R41-04: Unreclaimed settled tracking works and clears on mark_reclaimed!
+            let unreclaimed = store
+                .list_unreclaimed_settled_control_ops(Some("ag_r41_03"), Some("inst_1"))
+                .expect("unreclaimed");
+            assert_eq!(unreclaimed.len(), 2);
+            let marked = store
+                .mark_shim_control_responses_reclaimed(
+                    "ag_r41_03",
+                    "inst_1",
+                    &["n:4".into(), "n:5".into()],
+                )
+                .expect("mark");
+            assert_eq!(marked, 2);
+            assert!(
+                store
+                    .list_unreclaimed_settled_control_ops(Some("ag_r41_03"), Some("inst_1"))
+                    .expect("after")
+                    .is_empty()
+            );
+        }
+
+        // (2) R41-05: Sealed handoff detects 0-byte truncation, 1-line deletion, and missing
+        // ledger with live .seal, while isolating new spill writes and reclaiming .seal cleanly!
+        {
+            let store = OrbitStore::open(&db).expect("open");
+            let now = Utc::now();
+            store
+                .upsert_workspace(&WorkspaceSummary {
+                    workspace_id: "ws_r41".into(),
+                    title: "R41".into(),
+                    cwd: "/tmp".into(),
+                    git_branch: None,
+                    is_worktree: false,
+                    updated_at: now,
+                    source_cwd: None,
+                    base_ref: None,
+                    parent_workspace_id: None,
+                    archived_at: None,
+                    background: false,
+                    setup_status: WorkspaceSetupStatus::default(),
+                    mission_goal: None,
+                    project_root: None,
+                    board_revision: 0,
+                    title_locked: false,
+                    auto_clustered: false,
+                    is_curated: false,
+                })
+                .expect("ws");
+            store
+                .upsert_agent(
+                    &AgentSummary {
+                        agent_id: "ag_r41_05".into(),
+                        workspace_id: "ws_r41".into(),
+                        cwd: "/tmp".into(),
+                        title: "R41".into(),
+                        provider: ProviderKind::Acp,
+                        acp_agent_id: None,
+                        model: None,
+                        effort: None,
+                        fast_mode: false,
+                        mode: SessionMode::Default,
+                        status: AgentStatus::Idle,
+                        parent_agent_id: None,
+                        parent_host_id: None,
+                        archived_at: None,
+                        background: false,
+                        auto_archive: false,
+                        profile_id: None,
+                        labels: HashMap::new(),
+                        attention: AttentionState::None,
+                        last_activity_at: Some(now),
+                        last_human_prompt_at: None,
+                        read_seq: 0,
+                        is_pinned: false,
+                        pinned_order: 0,
+                        handle: None,
+                        cluster_suggestion: None,
+                        task_summary: None,
+                        forked_from_agent_id: None,
+                        forked_at_seq: None,
+                        queued_prompts: Vec::new(),
+                        latest_seq: 0,
+                        timeline_epoch: 0,
+                        created_at: now,
+                        updated_at: now,
+                    },
+                    None,
+                )
+                .expect("ag");
+            store
+                .reserve_and_persist_control_op_batch_with_payloads(
+                    "ag_r41_05",
+                    "g1",
+                    "inst_1",
+                    3,
+                    Some("op_h1"),
+                    &[ControlOpBatchItem {
+                        kind: "control",
+                        turn_id: "",
+                        method: "session/set_model",
+                        target_field: "model",
+                        target_value: "m1",
+                        wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                    }],
+                )
+                .expect("res1");
+            store
+                .reserve_and_persist_control_op_batch_with_payloads(
+                    "ag_r41_05",
+                    "g1",
+                    "inst_1",
+                    4,
+                    Some("op_h2"),
+                    &[ControlOpBatchItem {
+                        kind: "control",
+                        turn_id: "",
+                        method: "session/set_config_option",
+                        target_field: "effort",
+                        target_value: r#""high""#,
+                        wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_config_option"}"#,
+                    }],
+                )
+                .expect("res2");
+            let _ = store.claim_shim_control_op_item_for_dispatch("op_h1", 0, false);
+            let _ = store.claim_shim_control_op_item_for_dispatch("op_h2", 0, false);
+            store
+                .persist_control_settlement_handoff(&DurableControlSettlementRecord {
+                    version: 1,
+                    agent_id: "ag_r41_05".into(),
+                    shim_generation_id: "g1".into(),
+                    shim_instance_id: "inst_1".into(),
+                    op_id: "op_h1".into(),
+                    sub_index: 0,
+                    rpc_key: "n:3".into(),
+                    frame_seq: 3,
+                    target_field: "model".into(),
+                    target_value: "m1".into(),
+                    status: "applied".into(),
+                    error_message: String::new(),
+                })
+                .expect("persist h1");
+            let primary = store.control_settlement_handoff_path().expect("primary");
+            assert!(primary.exists());
+            assert_eq!(
+                std::fs::metadata(&primary).expect("m").permissions().mode() & 0o777,
+                0o600
+            );
+            let orig_bytes = std::fs::read(&primary).expect("read");
+
+            // Truncate existing primary to 0 bytes -> inspect MUST fail closed (had_io_error == true),
+            // AND persisting h2 MUST spill to isolated file without touching primary!
+            std::fs::write(&primary, b"").expect("trunc 0");
+            assert!(
+                store
+                    .inspect_control_settlement_handoff(Some("ag_r41_05"))
+                    .had_io_error
+            );
+            store
+                .persist_control_settlement_handoff(&DurableControlSettlementRecord {
+                    version: 1,
+                    agent_id: "ag_r41_05".into(),
+                    shim_generation_id: "g1".into(),
+                    shim_instance_id: "inst_1".into(),
+                    op_id: "op_h2".into(),
+                    sub_index: 0,
+                    rpc_key: "n:4".into(),
+                    frame_seq: 4,
+                    target_field: "effort".into(),
+                    target_value: r#""high""#.into(),
+                    status: "applied".into(),
+                    error_message: String::new(),
+                })
+                .expect("persist h2 spill");
+            assert_eq!(std::fs::read(&primary).expect("still 0").len(), 0);
+            let rep_trunc = store
+                .replay_control_settlement_handoff_report(None)
+                .expect("rep trunc");
+            assert!(rep_trunc.had_io_error);
+            assert_eq!(rep_trunc.settled_count, 1, "spill h2 settles independently");
+            assert_eq!(
+                store
+                    .get_shim_control_operation_by_op_id("op_h1")
+                    .expect("h1")[0]
+                    .status,
+                "dispatched"
+            );
+            assert_eq!(
+                store
+                    .get_shim_control_operation_by_op_id("op_h2")
+                    .expect("h2")[0]
+                    .status,
+                "applied"
+            );
+
+            // Restore original primary bytes -> replay settles h1 AND removes primary!
+            std::fs::write(&primary, &orig_bytes).expect("restore");
+            let rep_ok = store
+                .replay_control_settlement_handoff_report(None)
+                .expect("rep ok");
+            assert!(!rep_ok.had_io_error);
+            assert_eq!(rep_ok.settled_count, 1);
+            assert!(!primary.exists());
+            assert_eq!(
+                store
+                    .get_shim_control_operation_by_op_id("op_h1")
+                    .expect("h1")[0]
+                    .status,
+                "applied"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r42_02_03_legacy_settled_upgrade_and_atomic_self_sealed_handoff() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_r42_store_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let now_ts = Utc::now();
+        let seed_ws_and_agent = |store: &OrbitStore, aid: &str, model: Option<&str>| {
+            store
+                .upsert_workspace(&WorkspaceSummary {
+                    workspace_id: "ws_r42".into(),
+                    title: "R42".into(),
+                    cwd: "/tmp".into(),
+                    git_branch: None,
+                    is_worktree: false,
+                    updated_at: now_ts,
+                    source_cwd: None,
+                    base_ref: None,
+                    parent_workspace_id: None,
+                    archived_at: None,
+                    background: false,
+                    setup_status: WorkspaceSetupStatus::default(),
+                    mission_goal: None,
+                    project_root: None,
+                    board_revision: 0,
+                    title_locked: false,
+                    auto_clustered: false,
+                    is_curated: false,
+                })
+                .expect("upsert ws");
+            store
+                .upsert_agent(
+                    &AgentSummary {
+                        agent_id: aid.into(),
+                        workspace_id: "ws_r42".into(),
+                        cwd: "/tmp".into(),
+                        title: aid.into(),
+                        provider: ProviderKind::Acp,
+                        acp_agent_id: None,
+                        model: model.map(ToOwned::to_owned),
+                        effort: None,
+                        fast_mode: false,
+                        mode: SessionMode::Default,
+                        status: AgentStatus::Idle,
+                        parent_agent_id: None,
+                        parent_host_id: None,
+                        archived_at: None,
+                        background: false,
+                        auto_archive: false,
+                        profile_id: None,
+                        labels: HashMap::new(),
+                        attention: AttentionState::None,
+                        last_activity_at: Some(now_ts),
+                        last_human_prompt_at: None,
+                        read_seq: 0,
+                        is_pinned: false,
+                        pinned_order: 0,
+                        handle: None,
+                        cluster_suggestion: None,
+                        task_summary: None,
+                        forked_from_agent_id: None,
+                        forked_at_seq: None,
+                        queued_prompts: Vec::new(),
+                        latest_seq: 0,
+                        timeline_epoch: 0,
+                        created_at: now_ts,
+                        updated_at: now_ts,
+                    },
+                    None,
+                )
+                .expect("upsert ag");
+        };
+
+        // (1) R42-02 exact scenario: two legacy `op_seq = 0` rows (RPC 4 `first41` already
+        // settled via production `settle_shim_control_op_item` producing `model.version = 1`,
+        // RPC 5 `second41` still `dispatched`) -> reopen MUST map `model.version` to `1` (NOT 3)
+        // so RPC 5 (`op_seq = 2`) updates `agents.model` to `second41`!
+        {
+            let db = dir.join("r42_02_exact.db");
+            {
+                let store = OrbitStore::open(&db).expect("open 1");
+                seed_ws_and_agent(&store, "ag_r42_02", Some("init42"));
+                store
+                    .reserve_and_persist_control_op_batch_with_payloads(
+                        "ag_r42_02",
+                        "g1",
+                        "inst_1",
+                        4,
+                        Some("op_r42_4"),
+                        &[ControlOpBatchItem {
+                            kind: "control",
+                            turn_id: "",
+                            method: "session/set_model",
+                            target_field: "model",
+                            target_value: "first41",
+                            wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                        }],
+                    )
+                    .expect("res4");
+                store
+                    .reserve_and_persist_control_op_batch_with_payloads(
+                        "ag_r42_02",
+                        "g1",
+                        "inst_1",
+                        5,
+                        Some("op_r42_5"),
+                        &[ControlOpBatchItem {
+                            kind: "control",
+                            turn_id: "",
+                            method: "session/set_model",
+                            target_field: "model",
+                            target_value: "second41",
+                            wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                        }],
+                    )
+                    .expect("res5");
+                let _ = store.claim_shim_control_op_item_for_dispatch("op_r42_4", 0, false);
+                let _ = store.claim_shim_control_op_item_for_dispatch("op_r42_5", 0, false);
+                // Reset both rows to pre-R40 `op_seq = 0`, clear `agent_field_versions` and
+                // `host_kv` counter, then settle RPC 4 through production `settle_shim_control_op_item`
+                // (leaving `source_op_id = ''` to simulate a pre-R42 binary)!
+                {
+                    let conn = rusqlite::Connection::open(&db).expect("raw");
+                    conn.execute_batch(
+                        "UPDATE shim_control_operations SET op_seq = 0;
+                         DELETE FROM agent_field_versions;
+                         DELETE FROM host_kv WHERE key = 'agent_field_version_seq';",
+                    )
+                    .expect("reset legacy");
+                }
+                let out4 = store
+                    .settle_shim_control_op_item(
+                        "ag_r42_02",
+                        "g1",
+                        "inst_1",
+                        "n:4",
+                        "applied",
+                        "",
+                        10,
+                    )
+                    .expect("settle4")
+                    .expect("some4");
+                assert!(out4.applied_to_agent);
+                // Clear `source_op_id` to prove pre-R42 upgraded DBs without `source_op_id` work!
+                {
+                    let conn = rusqlite::Connection::open(&db).expect("raw2");
+                    conn.execute(
+                        "UPDATE agent_field_versions SET source_op_id = '' WHERE agent_id = 'ag_r42_02'",
+                        [],
+                    )
+                    .expect("clear src");
+                }
+            }
+            let store2 = OrbitStore::open(&db).expect("reopen upgrade");
+            // Verify migrated `op_seq` are 1, 2 and `agent_field_versions.version` is 1 (NOT 3)!
+            {
+                let conn = rusqlite::Connection::open(&db).expect("raw3");
+                let ver: i64 = conn
+                    .query_row(
+                        "SELECT version FROM agent_field_versions WHERE agent_id = 'ag_r42_02' AND field = 'model'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .expect("ver");
+                assert_eq!(
+                    ver, 1,
+                    "R42-02: legacy settled RPC 4 version must map to 1, not 3"
+                );
+            }
+            let out5 = store2
+                .settle_shim_control_op_item("ag_r42_02", "g1", "inst_1", "n:5", "applied", "", 11)
+                .expect("settle5")
+                .expect("some5");
+            assert!(
+                out5.applied_to_agent,
+                "R42-02: in-flight RPC 5 (op_seq=2) MUST commit after upgrade"
+            );
+            assert_eq!(
+                store2
+                    .get_agent("ag_r42_02")
+                    .expect("g")
+                    .expect("a")
+                    .model
+                    .as_deref(),
+                Some("second41")
+            );
+        }
+
+        // (2) R42-02 guard: a genuinely newer local write AFTER legacy RPC 4 settled MUST NOT be
+        // overwritten by in-flight legacy RPC 5 after upgrade!
+        {
+            let db = dir.join("r42_02_local_newer.db");
+            {
+                let store = OrbitStore::open(&db).expect("open");
+                seed_ws_and_agent(&store, "ag_r42_loc", Some("init42"));
+                store
+                    .reserve_and_persist_control_op_batch_with_payloads(
+                        "ag_r42_loc",
+                        "g1",
+                        "inst_1",
+                        4,
+                        Some("op_loc_4"),
+                        &[ControlOpBatchItem {
+                            kind: "control",
+                            turn_id: "",
+                            method: "session/set_model",
+                            target_field: "model",
+                            target_value: "first41",
+                            wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                        }],
+                    )
+                    .expect("res4");
+                store
+                    .reserve_and_persist_control_op_batch_with_payloads(
+                        "ag_r42_loc",
+                        "g1",
+                        "inst_1",
+                        5,
+                        Some("op_loc_5"),
+                        &[ControlOpBatchItem {
+                            kind: "control",
+                            turn_id: "",
+                            method: "session/set_model",
+                            target_field: "model",
+                            target_value: "second41",
+                            wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                        }],
+                    )
+                    .expect("res5");
+                let _ = store.claim_shim_control_op_item_for_dispatch("op_loc_4", 0, false);
+                let _ = store.claim_shim_control_op_item_for_dispatch("op_loc_5", 0, false);
+                {
+                    let conn = rusqlite::Connection::open(&db).expect("raw");
+                    conn.execute_batch(
+                        "UPDATE shim_control_operations SET op_seq = 0;
+                         DELETE FROM agent_field_versions;
+                         DELETE FROM host_kv WHERE key = 'agent_field_version_seq';",
+                    )
+                    .expect("reset");
+                }
+                let _ = store
+                    .settle_shim_control_op_item(
+                        "ag_r42_loc",
+                        "g1",
+                        "inst_1",
+                        "n:4",
+                        "applied",
+                        "",
+                        10,
+                    )
+                    .expect("s4");
+                // Genuine newer local write AFTER RPC 4 settled!
+                store
+                    .update_agent_model("ag_r42_loc", Some("local_newer"), None)
+                    .expect("local write");
+            }
+            let store2 = OrbitStore::open(&db).expect("reopen");
+            let out5 = store2
+                .settle_shim_control_op_item("ag_r42_loc", "g1", "inst_1", "n:5", "applied", "", 11)
+                .expect("s5")
+                .expect("some5");
+            assert!(
+                !out5.applied_to_agent,
+                "R42-02: genuinely newer local write MUST stay protected from older legacy RPC 5"
+            );
+            assert_eq!(
+                store2
+                    .get_agent("ag_r42_loc")
+                    .expect("g")
+                    .expect("a")
+                    .model
+                    .as_deref(),
+                Some("local_newer")
+            );
+        }
+
+        // (3) R42-03: Single-file atomic self-sealed DB handoff — partial replay (2 -> 1) failing
+        // on filesystem error MUST leave original 2-record self-sealed file 100% intact so next
+        // replay settles everything cleanly with 0 bytes left on disk!
+        {
+            let sub = dir.join("r42_03_handoff");
+            std::fs::create_dir_all(&sub).expect("mkdir sub");
+            let db = sub.join("r42_03.db");
+            let store = OrbitStore::open(&db).expect("open");
+            seed_ws_and_agent(&store, "ag_r42_03", None);
+            store
+                .reserve_and_persist_control_op_batch_with_payloads(
+                    "ag_r42_03",
+                    "g1",
+                    "inst_1",
+                    4,
+                    Some("op_h42_1"),
+                    &[ControlOpBatchItem {
+                        kind: "control",
+                        turn_id: "",
+                        method: "session/set_model",
+                        target_field: "model",
+                        target_value: "m42_a",
+                        wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                    }],
+                )
+                .expect("r1");
+            store
+                .reserve_and_persist_control_op_batch_with_payloads(
+                    "ag_r42_03",
+                    "g1",
+                    "inst_1",
+                    5,
+                    Some("op_h42_2"),
+                    &[ControlOpBatchItem {
+                        kind: "control",
+                        turn_id: "",
+                        method: "session/set_model",
+                        target_field: "model",
+                        target_value: "m42_b",
+                        wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                    }],
+                )
+                .expect("r2");
+            let _ = store.claim_shim_control_op_item_for_dispatch("op_h42_1", 0, false);
+            let _ = store.claim_shim_control_op_item_for_dispatch("op_h42_2", 0, false);
+            store
+                .persist_control_settlement_handoff(&DurableControlSettlementRecord {
+                    version: 1,
+                    agent_id: "ag_r42_03".into(),
+                    shim_generation_id: "g1".into(),
+                    shim_instance_id: "inst_1".into(),
+                    op_id: "op_h42_1".into(),
+                    sub_index: 0,
+                    rpc_key: "n:4".into(),
+                    frame_seq: 4,
+                    target_field: "model".into(),
+                    target_value: "m42_a".into(),
+                    status: "applied".into(),
+                    error_message: String::new(),
+                })
+                .expect("p1");
+            store
+                .persist_control_settlement_handoff(&DurableControlSettlementRecord {
+                    version: 1,
+                    agent_id: "ag_r42_03".into(),
+                    shim_generation_id: "g1".into(),
+                    shim_instance_id: "inst_1".into(),
+                    op_id: "op_h42_2".into(),
+                    sub_index: 0,
+                    rpc_key: "n:5".into(),
+                    frame_seq: 5,
+                    target_field: "model".into(),
+                    target_value: "m42_b".into(),
+                    status: "applied".into(),
+                    error_message: String::new(),
+                })
+                .expect("p2");
+            let primary = store.control_settlement_handoff_path().expect("primary");
+            let orig_bytes = std::fs::read(&primary).expect("orig");
+            let orig_lines: Vec<&str> = std::str::from_utf8(&orig_bytes)
+                .expect("utf8")
+                .lines()
+                .collect();
+            assert_eq!(orig_lines.len(), 3, "2 records + 1 trailing self-seal");
+
+            // Check strict tamper rejection: drop 1 record OR drop seal -> had_io_error == true!
+            let dropped_rec = format!("{}\n{}\n", orig_lines[0], orig_lines[2]);
+            std::fs::write(&primary, dropped_rec.as_bytes()).expect("drop rec");
+            assert!(
+                store
+                    .inspect_control_settlement_handoff(Some("ag_r42_03"))
+                    .had_io_error
+            );
+            let missing_seal = format!("{}\n{}\n", orig_lines[0], orig_lines[1]);
+            std::fs::write(&primary, missing_seal.as_bytes()).expect("drop seal");
+            assert!(
+                store
+                    .inspect_control_settlement_handoff(Some("ag_r42_03"))
+                    .had_io_error
+            );
+            std::fs::write(&primary, &orig_bytes).expect("restore");
+
+            // Block RPC 5 in SQLite AND make parent dir read-only so partial rewrite (2 -> 1)
+            // fails at filesystem layer!
+            {
+                let conn = rusqlite::Connection::open(&db).expect("raw");
+                conn.execute_batch(
+                    "CREATE TRIGGER reject_r42_03_rpc5 BEFORE UPDATE ON shim_control_operations
+                     WHEN NEW.op_id = 'op_h42_2' AND NEW.status = 'applied'
+                     BEGIN
+                         SELECT RAISE(ABORT, 'block-rpc5');
+                     END;",
+                )
+                .expect("trig");
+            }
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o500))
+                .expect("chmod 500");
+            let rep_fail = store
+                .replay_control_settlement_handoff_report(None)
+                .expect("rep fail");
+            assert!(
+                rep_fail.had_io_error,
+                "R42-03: read-only dir during partial prune must report had_io_error"
+            );
+            assert_eq!(rep_fail.settled_count, 1, "RPC 4 settled to SQLite");
+            std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 700");
+            assert_eq!(
+                std::fs::read(&primary).expect("intact"),
+                orig_bytes,
+                "R42-03: failed partial rewrite MUST leave original 2-record self-sealed file 100% intact!"
+            );
+
+            // Drop trigger & reopen -> next replay MUST read cleanly, settle RPC 5, and delete file!
+            {
+                let conn = rusqlite::Connection::open(&db).expect("raw");
+                conn.execute("DROP TRIGGER reject_r42_03_rpc5;", [])
+                    .expect("drop trig");
+            }
+            drop(store);
+            let store2 = OrbitStore::open(&db).expect("reopen 2");
+            let rep_recover = store2
+                .replay_control_settlement_handoff_report(None)
+                .expect("rep recover");
+            assert!(!rep_recover.had_io_error);
+            assert_eq!(
+                rep_recover.settled_count, 2,
+                "R42-03: intact 2-record self-sealed handoff replays both records idempotently and clears file"
+            );
+            assert!(!primary.exists());
+            assert_eq!(
+                store2
+                    .get_agent("ag_r42_03")
+                    .expect("g")
+                    .expect("a")
+                    .model
+                    .as_deref(),
+                Some("m42_b")
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r43_01_02_same_value_reselect_replay_and_legacy_seal_handoff_migration() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_r43_store_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let now_ts = Utc::now();
+        let seed_ws_and_agent = |store: &OrbitStore, aid: &str, model: Option<&str>| {
+            store
+                .upsert_workspace(&WorkspaceSummary {
+                    workspace_id: "ws_r43".into(),
+                    title: "R43".into(),
+                    cwd: "/tmp".into(),
+                    git_branch: None,
+                    is_worktree: false,
+                    updated_at: now_ts,
+                    source_cwd: None,
+                    base_ref: None,
+                    parent_workspace_id: None,
+                    archived_at: None,
+                    background: false,
+                    setup_status: WorkspaceSetupStatus::default(),
+                    mission_goal: None,
+                    project_root: None,
+                    board_revision: 0,
+                    title_locked: false,
+                    auto_clustered: false,
+                    is_curated: false,
+                })
+                .expect("upsert ws");
+            store
+                .upsert_agent(
+                    &AgentSummary {
+                        agent_id: aid.into(),
+                        workspace_id: "ws_r43".into(),
+                        cwd: "/tmp".into(),
+                        title: aid.into(),
+                        provider: ProviderKind::Acp,
+                        acp_agent_id: None,
+                        model: model.map(ToOwned::to_owned),
+                        effort: None,
+                        fast_mode: false,
+                        mode: SessionMode::Default,
+                        status: AgentStatus::Idle,
+                        parent_agent_id: None,
+                        parent_host_id: None,
+                        archived_at: None,
+                        background: false,
+                        auto_archive: false,
+                        profile_id: None,
+                        labels: HashMap::new(),
+                        attention: AttentionState::None,
+                        last_activity_at: Some(now_ts),
+                        last_human_prompt_at: None,
+                        read_seq: 0,
+                        is_pinned: false,
+                        pinned_order: 0,
+                        handle: None,
+                        cluster_suggestion: None,
+                        task_summary: None,
+                        forked_from_agent_id: None,
+                        forked_at_seq: None,
+                        queued_prompts: Vec::new(),
+                        latest_seq: 0,
+                        timeline_epoch: 0,
+                        created_at: now_ts,
+                        updated_at: now_ts,
+                    },
+                    None,
+                )
+                .expect("upsert ag");
+        };
+
+        // (1) R43-01: Legacy `op_seq = 0` RPC 4 (`first41`) settled -> local `different-local43`
+        // (ver=2) -> local re-select `first41` (ver=3) -> idempotent handoff replay of RPC 4 MUST
+        // NOT refresh RPC 4's `updated_at`; AND even if a pre-upgrade binary had already bumped
+        // `updated_at`, stripping `source_op_id` and upgrading MUST map `model.version` 3 -> 5
+        // (NOT 1!) so RPC 5 does NOT overwrite the user's local `first41` choice!
+        for simulate_pre_upgrade_ts_bump in [false, true] {
+            let db = dir.join(format!("r43_01_bump_{simulate_pre_upgrade_ts_bump}.db"));
+            {
+                let store = OrbitStore::open(&db).expect("open 1");
+                seed_ws_and_agent(&store, "ag_r43_01", Some("init43"));
+                store
+                    .reserve_and_persist_control_op_batch_with_payloads(
+                        "ag_r43_01",
+                        "g1",
+                        "inst_1",
+                        4,
+                        Some("op_r43_4"),
+                        &[ControlOpBatchItem {
+                            kind: "control",
+                            turn_id: "",
+                            method: "session/set_model",
+                            target_field: "model",
+                            target_value: "first41",
+                            wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                        }],
+                    )
+                    .expect("res4");
+                store
+                    .reserve_and_persist_control_op_batch_with_payloads(
+                        "ag_r43_01",
+                        "g1",
+                        "inst_1",
+                        5,
+                        Some("op_r43_5"),
+                        &[ControlOpBatchItem {
+                            kind: "control",
+                            turn_id: "",
+                            method: "session/set_model",
+                            target_field: "model",
+                            target_value: "second41",
+                            wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                        }],
+                    )
+                    .expect("res5");
+                let _ = store.claim_shim_control_op_item_for_dispatch("op_r43_4", 0, false);
+                let _ = store.claim_shim_control_op_item_for_dispatch("op_r43_5", 0, false);
+                {
+                    let conn = rusqlite::Connection::open(&db).expect("raw");
+                    conn.execute_batch(
+                        "UPDATE shim_control_operations SET op_seq = 0;
+                         DELETE FROM agent_field_versions;
+                         DELETE FROM host_kv WHERE key = 'agent_field_version_seq';",
+                    )
+                    .expect("reset legacy");
+                }
+                let out4 = store
+                    .settle_shim_control_op_item(
+                        "ag_r43_01",
+                        "g1",
+                        "inst_1",
+                        "n:4",
+                        "applied",
+                        "",
+                        10,
+                    )
+                    .expect("settle4")
+                    .expect("some4");
+                assert!(out4.applied_to_agent);
+                let first_settled_ts: String = {
+                    let conn = rusqlite::Connection::open(&db).expect("raw");
+                    conn.query_row(
+                        "SELECT updated_at FROM shim_control_operations WHERE op_id = 'op_r43_4'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .expect("ts")
+                };
+
+                // Local overwrite to different value (ver=2), then explicit local re-select back to `first41` (ver=3)!
+                store
+                    .update_agent_model("ag_r43_01", Some("different-local43"), None)
+                    .expect("local diff");
+                store
+                    .update_agent_model("ag_r43_01", Some("first41"), None)
+                    .expect("local reselect");
+
+                // Replay RPC 4 receipt via durable handoff -> Defense 1 MUST keep `updated_at` immutable!
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                store
+                    .persist_control_settlement_handoff(&DurableControlSettlementRecord {
+                        version: 1,
+                        agent_id: "ag_r43_01".into(),
+                        shim_generation_id: "g1".into(),
+                        shim_instance_id: "inst_1".into(),
+                        op_id: "op_r43_4".into(),
+                        sub_index: 0,
+                        rpc_key: "n:4".into(),
+                        frame_seq: 10,
+                        target_field: "model".into(),
+                        target_value: "first41".into(),
+                        status: "applied".into(),
+                        error_message: String::new(),
+                    })
+                    .expect("handoff rpc4");
+                let rep = store
+                    .replay_control_settlement_handoff_report(None)
+                    .expect("replay rpc4");
+                assert!(!rep.had_io_error);
+                {
+                    let conn = rusqlite::Connection::open(&db).expect("raw");
+                    let after_replay_ts: String = conn
+                        .query_row(
+                            "SELECT updated_at FROM shim_control_operations WHERE op_id = 'op_r43_4'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .expect("ts2");
+                    assert_eq!(
+                        after_replay_ts, first_settled_ts,
+                        "R43-01 Defense 1: idempotent replay MUST NOT refresh terminal op updated_at!"
+                    );
+                    if simulate_pre_upgrade_ts_bump {
+                        // Simulate an older pre-R43 binary that ALREADY bumped updated_at before upgrade!
+                        let future_ts = (Utc::now() + chrono::Duration::seconds(60)).to_rfc3339();
+                        conn.execute(
+                            "UPDATE shim_control_operations SET updated_at = ?1 WHERE op_id = 'op_r43_4'",
+                            params![future_ts],
+                        )
+                        .expect("bump ts");
+                    }
+                    // Strip `source_op_id` column to exact pre-R42 schema!
+                    conn.execute_batch(
+                        "CREATE TABLE agent_field_versions_old (
+                             agent_id TEXT NOT NULL,
+                             field TEXT NOT NULL,
+                             version INTEGER NOT NULL DEFAULT 0,
+                             updated_at TEXT NOT NULL,
+                             PRIMARY KEY (agent_id, field)
+                         );
+                         INSERT INTO agent_field_versions_old (agent_id, field, version, updated_at)
+                             SELECT agent_id, field, version, updated_at FROM agent_field_versions;
+                         DROP TABLE agent_field_versions;
+                         ALTER TABLE agent_field_versions_old RENAME TO agent_field_versions;",
+                    )
+                    .expect("strip source_op_id");
+                }
+            }
+            let store2 = OrbitStore::open(&db).expect("reopen upgrade");
+            {
+                let conn = rusqlite::Connection::open(&db).expect("raw");
+                let ver: i64 = conn
+                    .query_row(
+                        "SELECT version FROM agent_field_versions WHERE agent_id = 'ag_r43_01' AND field = 'model'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .expect("ver");
+                assert_eq!(
+                    ver, 5,
+                    "R43-01 (bump={simulate_pre_upgrade_ts_bump}): ver=3 must shift to 5 (3+2), NOT 1!"
+                );
+            }
+            let out5 = store2
+                .settle_shim_control_op_item("ag_r43_01", "g1", "inst_1", "n:5", "applied", "", 11)
+                .expect("settle5")
+                .expect("some5");
+            assert!(
+                !out5.applied_to_agent,
+                "R43-01: RPC 5 must NOT overwrite local same-value re-selection first41!"
+            );
+            assert_eq!(
+                store2
+                    .get_agent("ag_r43_01")
+                    .expect("g")
+                    .expect("a")
+                    .model
+                    .as_deref(),
+                Some("first41")
+            );
+        }
+
+        // (2) R43-02: Legacy Round 42 `(raw JSONL + 0600 .seal)` DB handoff pairs:
+        // (a) orphaned `.seal` fails closed; restoring data migrates atomically & settles both;
+        // (b) tampered `.seal` / mismatched DB instance binding fails closed!
+        {
+            let db = dir.join("r43_02_handoff.db");
+            let store = OrbitStore::open(&db).expect("open");
+            seed_ws_and_agent(&store, "ag_r43_02", None);
+            store
+                .reserve_and_persist_control_op_batch_with_payloads(
+                    "ag_r43_02",
+                    "g1",
+                    "inst_43",
+                    4,
+                    Some("op_h43_1"),
+                    &[ControlOpBatchItem {
+                        kind: "control",
+                        turn_id: "",
+                        method: "session/set_model",
+                        target_field: "model",
+                        target_value: "m43_first",
+                        wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                    }],
+                )
+                .expect("r1");
+            store
+                .reserve_and_persist_control_op_batch_with_payloads(
+                    "ag_r43_02",
+                    "g1",
+                    "inst_43",
+                    5,
+                    Some("op_h43_2"),
+                    &[ControlOpBatchItem {
+                        kind: "control",
+                        turn_id: "",
+                        method: "session/set_model",
+                        target_field: "model",
+                        target_value: "m43_second",
+                        wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                    }],
+                )
+                .expect("r2");
+            let _ = store.claim_shim_control_op_item_for_dispatch("op_h43_1", 0, false);
+            let _ = store.claim_shim_control_op_item_for_dispatch("op_h43_2", 0, false);
+
+            let primary = store.control_settlement_handoff_path().expect("primary");
+            let seal_path = OrbitStore::legacy_control_settlement_seal_path(&primary);
+            let recs = vec![
+                DurableControlSettlementRecord {
+                    version: 1,
+                    agent_id: "ag_r43_02".into(),
+                    shim_generation_id: "g1".into(),
+                    shim_instance_id: "inst_43".into(),
+                    op_id: "op_h43_1".into(),
+                    sub_index: 0,
+                    rpc_key: "n:4".into(),
+                    frame_seq: 4,
+                    target_field: "model".into(),
+                    target_value: "m43_first".into(),
+                    status: "applied".into(),
+                    error_message: String::new(),
+                },
+                DurableControlSettlementRecord {
+                    version: 1,
+                    agent_id: "ag_r43_02".into(),
+                    shim_generation_id: "g1".into(),
+                    shim_instance_id: "inst_43".into(),
+                    op_id: "op_h43_2".into(),
+                    sub_index: 0,
+                    rpc_key: "n:5".into(),
+                    frame_seq: 5,
+                    target_field: "model".into(),
+                    target_value: "m43_second".into(),
+                    status: "applied".into(),
+                    error_message: String::new(),
+                },
+            ];
+            let mut raw = String::new();
+            for r in &recs {
+                raw.push_str(&serde_json::to_string(r).expect("ser"));
+                raw.push('\n');
+            }
+            let seal_json = serde_json::json!({
+                "version": 1,
+                "record_count": recs.len() as u64,
+                "byte_len": raw.len() as u64,
+                "sha256": OrbitStore::sha256_hex_handoff(raw.as_bytes()),
+            })
+            .to_string();
+
+            // First test orphaned `.seal` ONLY (no data file) -> MUST fail closed!
+            std::fs::write(&seal_path, format!("{seal_json}\n")).expect("write orphan seal");
+            std::fs::set_permissions(&seal_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 600");
+            assert!(
+                store
+                    .inspect_control_settlement_handoff(Some("ag_r43_02"))
+                    .had_io_error,
+                "R43-02: orphaned legacy .seal MUST report had_io_error"
+            );
+            let rep_orphan = store
+                .replay_control_settlement_handoff_report(None)
+                .expect("rep orphan");
+            assert!(rep_orphan.had_io_error && rep_orphan.settled_count == 0);
+            assert!(seal_path.exists());
+
+            // Next test mismatched DB instance binding -> MUST fail closed!
+            let bad_rec = DurableControlSettlementRecord {
+                shim_instance_id: "inst_WRONG".into(),
+                ..recs[0].clone()
+            };
+            let bad_raw = format!("{}\n", serde_json::to_string(&bad_rec).expect("ser bad"));
+            let bad_seal = serde_json::json!({
+                "version": 1,
+                "record_count": 1,
+                "byte_len": bad_raw.len() as u64,
+                "sha256": OrbitStore::sha256_hex_handoff(bad_raw.as_bytes()),
+            })
+            .to_string();
+            std::fs::write(&primary, bad_raw.as_bytes()).expect("write bad");
+            std::fs::write(&seal_path, format!("{bad_seal}\n")).expect("write bad seal");
+            let rep_bad = store
+                .replay_control_settlement_handoff_report(None)
+                .expect("rep bad");
+            assert!(
+                rep_bad.had_io_error && rep_bad.settled_count == 0,
+                "R43-02: mismatched DB op/instance binding must fail closed"
+            );
+
+            // Restore exact valid legacy pair -> atomically migrates, settles BOTH, deletes BOTH!
+            std::fs::write(&primary, raw.as_bytes()).expect("write valid raw");
+            std::fs::write(&seal_path, format!("{seal_json}\n")).expect("write valid seal");
+            let rep_ok = store
+                .replay_control_settlement_handoff_report(None)
+                .expect("rep ok");
+            assert!(!rep_ok.had_io_error);
+            assert_eq!(rep_ok.settled_count, 2);
+            assert!(!primary.exists() && !seal_path.exists());
+            assert_eq!(
+                store
+                    .get_agent("ag_r43_02")
+                    .expect("g")
+                    .expect("a")
+                    .model
+                    .as_deref(),
+                Some("m43_second")
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r44_01_02_03_04_monotonic_ts_six_tuple_prefix_count_and_seal_first_cleanup() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        #[cfg(target_os = "macos")]
+        struct UchgGuard(std::path::PathBuf);
+        #[cfg(target_os = "macos")]
+        impl Drop for UchgGuard {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("chflags")
+                    .args(["nouchg", &self.0.to_string_lossy()])
+                    .status();
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_r44_store_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let now_ts = Utc::now();
+        let seed_ws_and_agent = |store: &OrbitStore, aid: &str, model: Option<&str>| {
+            store
+                .upsert_workspace(&WorkspaceSummary {
+                    workspace_id: "ws_r44".into(),
+                    title: "R44".into(),
+                    cwd: "/tmp".into(),
+                    git_branch: None,
+                    is_worktree: false,
+                    updated_at: now_ts,
+                    source_cwd: None,
+                    base_ref: None,
+                    parent_workspace_id: None,
+                    archived_at: None,
+                    background: false,
+                    setup_status: WorkspaceSetupStatus::default(),
+                    mission_goal: None,
+                    project_root: None,
+                    board_revision: 0,
+                    title_locked: false,
+                    auto_clustered: false,
+                    is_curated: false,
+                })
+                .expect("ws");
+            store
+                .upsert_agent(
+                    &AgentSummary {
+                        agent_id: aid.into(),
+                        workspace_id: "ws_r44".into(),
+                        cwd: "/tmp".into(),
+                        title: aid.into(),
+                        provider: ProviderKind::Acp,
+                        acp_agent_id: None,
+                        model: model.map(ToOwned::to_owned),
+                        effort: None,
+                        fast_mode: false,
+                        mode: SessionMode::Default,
+                        status: AgentStatus::Idle,
+                        parent_agent_id: None,
+                        parent_host_id: None,
+                        archived_at: None,
+                        background: false,
+                        auto_archive: false,
+                        profile_id: None,
+                        labels: HashMap::new(),
+                        attention: AttentionState::None,
+                        last_activity_at: Some(now_ts),
+                        last_human_prompt_at: None,
+                        read_seq: 0,
+                        is_pinned: false,
+                        pinned_order: 0,
+                        handle: None,
+                        cluster_suggestion: None,
+                        task_summary: None,
+                        forked_from_agent_id: None,
+                        forked_at_seq: None,
+                        queued_prompts: Vec::new(),
+                        latest_seq: 0,
+                        timeline_epoch: 0,
+                        created_at: now_ts,
+                        updated_at: now_ts,
+                    },
+                    None,
+                )
+                .expect("ag");
+        };
+
+        // (1) R44-01: Local `mode = Plan` takes global version 1 -> RPC 4 settles `model = first41`
+        // (global version 2) -> strip `source_op_id` (pre-R42 schema) -> reopen MUST map `model`
+        // version to 1 (NOT 4!) while keeping `mode` version at 3 -> RPC 5 updates `model = second41`!
+        {
+            let db = dir.join("r44_01_mode_then_model.db");
+            {
+                let store = OrbitStore::open(&db).expect("open 1");
+                seed_ws_and_agent(&store, "ag_r44_01", Some("init44"));
+                store
+                    .reserve_and_persist_control_op_batch_with_payloads(
+                        "ag_r44_01",
+                        "g1",
+                        "inst_1",
+                        4,
+                        Some("op_r44_4"),
+                        &[ControlOpBatchItem {
+                            kind: "control",
+                            turn_id: "",
+                            method: "session/set_model",
+                            target_field: "model",
+                            target_value: "first41",
+                            wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                        }],
+                    )
+                    .expect("res4");
+                store
+                    .reserve_and_persist_control_op_batch_with_payloads(
+                        "ag_r44_01",
+                        "g1",
+                        "inst_1",
+                        5,
+                        Some("op_r44_5"),
+                        &[ControlOpBatchItem {
+                            kind: "control",
+                            turn_id: "",
+                            method: "session/set_model",
+                            target_field: "model",
+                            target_value: "second41",
+                            wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                        }],
+                    )
+                    .expect("res5");
+                let _ = store.claim_shim_control_op_item_for_dispatch("op_r44_4", 0, false);
+                let _ = store.claim_shim_control_op_item_for_dispatch("op_r44_5", 0, false);
+                {
+                    let conn = rusqlite::Connection::open(&db).expect("raw");
+                    conn.execute_batch(
+                        "UPDATE shim_control_operations SET op_seq = 0;
+                         DELETE FROM agent_field_versions;
+                         DELETE FROM host_kv WHERE key = 'agent_field_version_seq';",
+                    )
+                    .expect("reset");
+                }
+                // Unrelated local `mode = Plan` takes global version 1!
+                store
+                    .update_agent_mode("ag_r44_01", &SessionMode::Plan)
+                    .expect("local mode plan");
+                // RPC 4 settles `model = first41` taking global version 2!
+                let out4 = store
+                    .settle_shim_control_op_item(
+                        "ag_r44_01",
+                        "g1",
+                        "inst_1",
+                        "n:4",
+                        "applied",
+                        "",
+                        10,
+                    )
+                    .expect("settle4")
+                    .expect("some4");
+                assert!(out4.applied_to_agent);
+                {
+                    let conn = rusqlite::Connection::open(&db).expect("raw");
+                    let model_ver_before: i64 = conn
+                        .query_row(
+                            "SELECT version FROM agent_field_versions WHERE agent_id = 'ag_r44_01' AND field = 'model'",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .expect("mv");
+                    assert_eq!(model_ver_before, 2);
+                    // Strip `source_op_id` column to exact pre-R42 schema!
+                    conn.execute_batch(
+                        "CREATE TABLE agent_field_versions_old (
+                             agent_id TEXT NOT NULL,
+                             field TEXT NOT NULL,
+                             version INTEGER NOT NULL DEFAULT 0,
+                             updated_at TEXT NOT NULL,
+                             PRIMARY KEY (agent_id, field)
+                         );
+                         INSERT INTO agent_field_versions_old (agent_id, field, version, updated_at)
+                             SELECT agent_id, field, version, updated_at FROM agent_field_versions;
+                         DROP TABLE agent_field_versions;
+                         ALTER TABLE agent_field_versions_old RENAME TO agent_field_versions;",
+                    )
+                    .expect("strip source_op_id");
+                }
+            }
+            let store2 = OrbitStore::open(&db).expect("upgrade open");
+            {
+                let conn = rusqlite::Connection::open(&db).expect("raw");
+                let model_ver: i64 = conn
+                    .query_row(
+                        "SELECT version FROM agent_field_versions WHERE agent_id = 'ag_r44_01' AND field = 'model'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .expect("mv2");
+                let mode_ver: i64 = conn
+                    .query_row(
+                        "SELECT version FROM agent_field_versions WHERE agent_id = 'ag_r44_01' AND field = 'mode'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .expect("modev2");
+                assert_eq!(
+                    model_ver, 1,
+                    "R44-01: unrelated mode write MUST NOT shift model version 2 -> 4!"
+                );
+                assert_eq!(mode_ver, 3, "R44-01: local mode write must shift 1 -> 3");
+            }
+            let out5 = store2
+                .settle_shim_control_op_item("ag_r44_01", "g1", "inst_1", "n:5", "applied", "", 11)
+                .expect("settle5")
+                .expect("some5");
+            assert!(
+                out5.applied_to_agent,
+                "R44-01: RPC 5 MUST update agents.model"
+            );
+            let ag = store2.get_agent("ag_r44_01").expect("g").expect("a");
+            assert_eq!(ag.model.as_deref(), Some("second41"));
+            assert_eq!(ag.mode, SessionMode::Plan);
+        }
+
+        // (2) R44-02 + R44-03 + R44-04 on DB handoff:
+        {
+            let db = dir.join("r44_02_03_04_handoff.db");
+            let store = OrbitStore::open(&db).expect("open");
+            seed_ws_and_agent(&store, "ag_r44_h", None);
+            for (idx, (op_id, rpc_num, val)) in [
+                ("op_h44_1", 4_i64, "m44_1"),
+                ("op_h44_2", 5_i64, "m44_2"),
+                ("op_h44_3", 6_i64, "m44_3"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let _ = idx;
+                store
+                    .reserve_and_persist_control_op_batch_with_payloads(
+                        "ag_r44_h",
+                        "g1",
+                        "inst_44",
+                        rpc_num,
+                        Some(op_id),
+                        &[ControlOpBatchItem {
+                            kind: "control",
+                            turn_id: "",
+                            method: "session/set_model",
+                            target_field: "model",
+                            target_value: val,
+                            wire_template_json: r#"{"jsonrpc":"2.0","method":"session/set_model"}"#,
+                        }],
+                    )
+                    .expect("res");
+                let _ = store.claim_shim_control_op_item_for_dispatch(op_id, 0, false);
+            }
+
+            let primary = store.control_settlement_handoff_path().expect("primary");
+            let seal_path = OrbitStore::legacy_control_settlement_seal_path(&primary);
+            let make_rec = |op_id: &str, sub_index: i64, rk: &str, seq: u64, val: &str| {
+                DurableControlSettlementRecord {
+                    version: 1,
+                    agent_id: "ag_r44_h".into(),
+                    shim_generation_id: "g1".into(),
+                    shim_instance_id: "inst_44".into(),
+                    op_id: op_id.into(),
+                    sub_index,
+                    rpc_key: rk.into(),
+                    frame_seq: seq,
+                    target_field: "model".into(),
+                    target_value: val.into(),
+                    status: "applied".into(),
+                    error_message: String::new(),
+                }
+            };
+            let write_legacy = |recs: &[DurableControlSettlementRecord],
+                                seal_count: u64,
+                                prefix_len: Option<usize>| {
+                let mut raw = String::new();
+                for r in recs {
+                    raw.push_str(&serde_json::to_string(r).expect("ser"));
+                    raw.push('\n');
+                }
+                let pfx = &raw.as_bytes()[..prefix_len.unwrap_or(raw.len())];
+                let seal_json = serde_json::json!({
+                    "version": 1,
+                    "record_count": seal_count,
+                    "byte_len": pfx.len() as u64,
+                    "sha256": OrbitStore::sha256_hex_handoff(pfx),
+                })
+                .to_string();
+                std::fs::write(&primary, raw.as_bytes()).expect("w raw");
+                std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o600))
+                    .expect("c600");
+                std::fs::write(&seal_path, format!("{seal_json}\n")).expect("w seal");
+                std::fs::set_permissions(&seal_path, std::fs::Permissions::from_mode(0o600))
+                    .expect("c600s");
+                raw.into_bytes()
+            };
+
+            // R44-02a: Legacy pair with non-existent `sub_index = 99` MUST fail closed with 0
+            // settled & 0 migration!
+            let bad_sub = vec![
+                make_rec("op_h44_1", 99, "n:4", 4, "m44_1"),
+                make_rec("op_h44_2", 0, "n:5", 5, "m44_2"),
+            ];
+            let bad_sub_bytes = write_legacy(&bad_sub, 2, None);
+            let rep_sub = store
+                .replay_control_settlement_handoff_report(None)
+                .expect("rep sub");
+            assert!(
+                rep_sub.had_io_error && rep_sub.settled_count == 0,
+                "R44-02: nonexistent sub_index in legacy handoff MUST fail closed"
+            );
+            assert_eq!(std::fs::read(&primary).expect("raw"), bad_sub_bytes);
+            assert!(seal_path.exists());
+            assert_eq!(
+                store
+                    .get_shim_control_operation_by_op_id("op_h44_1")
+                    .expect("o1")[0]
+                    .status,
+                "dispatched"
+            );
+            assert_eq!(
+                store
+                    .get_shim_control_operation_by_op_id("op_h44_2")
+                    .expect("o2")[0]
+                    .status,
+                "dispatched"
+            );
+
+            // R44-02b: Current self-sealed handoff with nonexistent `sub_index = 99` OR crossed
+            // `op_id` MUST ALSO fail closed with 0 settled!
+            let _ = std::fs::remove_file(&seal_path);
+            OrbitStore::write_control_handoff_records_unlocked(&primary, &bad_sub)
+                .expect("write self-sealed bad sub");
+            let rep_cur_bad = store
+                .replay_control_settlement_handoff_report(None)
+                .expect("rep cur bad");
+            assert!(
+                rep_cur_bad.had_io_error && rep_cur_bad.settled_count == 0,
+                "R44-02: nonexistent sub_index in current self-sealed handoff MUST fail closed"
+            );
+            assert_eq!(
+                store
+                    .get_shim_control_operation_by_op_id("op_h44_1")
+                    .expect("o1")[0]
+                    .status,
+                "dispatched"
+            );
+            assert!(
+                store
+                    .settle_shim_control_op_item_verified(
+                        "op_h44_2", 0, "ag_r44_h", "g1", "inst_44", "n:4", "applied", "", 4
+                    )
+                    .expect("verified mismatch")
+                    .is_none(),
+                "R44-02: verified settle MUST return None on crossed op_id/rpc_key"
+            );
+            let _ = std::fs::remove_file(&primary);
+
+            // R44-03: 3-record legacy handoff with seal hashing exact 2-record prefix but
+            // `record_count = 1` MUST fail closed!
+            let three_h = vec![
+                make_rec("op_h44_1", 0, "n:4", 4, "m44_1"),
+                make_rec("op_h44_2", 0, "n:5", 5, "m44_2"),
+                make_rec("op_h44_3", 0, "n:6", 6, "m44_3"),
+            ];
+            let pfx2_len = format!(
+                "{}\n{}\n",
+                serde_json::to_string(&three_h[0]).expect("s0"),
+                serde_json::to_string(&three_h[1]).expect("s1")
+            )
+            .len();
+            let raw3 = write_legacy(&three_h, 1, Some(pfx2_len));
+            let rep_fa_bad = store
+                .replay_control_settlement_handoff_report(None)
+                .expect("rep fa bad");
+            assert!(
+                rep_fa_bad.had_io_error && rep_fa_bad.settled_count == 0,
+                "R44-03: tampered forward-append prefix count MUST fail closed"
+            );
+            assert_eq!(std::fs::read(&primary).expect("raw3"), raw3);
+            assert!(seal_path.exists());
+
+            // R44-04 (macOS `chflags uchg`): lock `.seal` for 2-record legacy handoff (leaving
+            // op_h44_3 unanswered) -> TWO replay attempts MUST keep self-sealed `primary` AND
+            // `.seal` intact; after unlock, replay settles op1/op2, deletes BOTH files, and dead
+            // cleanup converges op3 -> `write_failed`!
+            #[cfg(target_os = "macos")]
+            {
+                let two_h = &three_h[..2];
+                write_legacy(two_h, 2, None);
+                let st_lock = std::process::Command::new("chflags")
+                    .args(["uchg", &seal_path.to_string_lossy()])
+                    .status()
+                    .expect("chflags uchg");
+                assert!(st_lock.success());
+                let guard = UchgGuard(seal_path.clone());
+
+                let rep_l1 = store
+                    .replay_control_settlement_handoff_report(None)
+                    .expect("rep l1");
+                assert!(rep_l1.had_io_error && rep_l1.settled_count == 0);
+                assert!(primary.exists() && seal_path.exists());
+
+                let rep_l2 = store
+                    .replay_control_settlement_handoff_report(None)
+                    .expect("rep l2");
+                assert!(rep_l2.had_io_error && rep_l2.settled_count == 0);
+                assert!(
+                    primary.exists() && seal_path.exists(),
+                    "R44-04: repeated replay with unremovable .seal MUST preserve data file!"
+                );
+
+                // Unlock `.seal` -> converges cleanly to applied / applied / write_failed & 0 files!
+                drop(guard);
+                let rep_ok = store
+                    .replay_control_settlement_handoff_report(None)
+                    .expect("rep ok");
+                assert!(!rep_ok.had_io_error && rep_ok.settled_count == 2);
+                assert!(!primary.exists() && !seal_path.exists());
+                let failed_cnt = store
+                    .fail_pending_shim_control_ops_for_dead_agent(
+                        "ag_r44_h",
+                        None,
+                        &[],
+                        "dead shim exit",
+                    )
+                    .expect("dead fail");
+                assert_eq!(failed_cnt, 1);
+                assert_eq!(
+                    store
+                        .get_shim_control_operation_by_op_id("op_h44_1")
+                        .expect("o1")[0]
+                        .status,
+                    "applied"
+                );
+                assert_eq!(
+                    store
+                        .get_shim_control_operation_by_op_id("op_h44_2")
+                        .expect("o2")[0]
+                        .status,
+                    "applied"
+                );
+                assert_eq!(
+                    store
+                        .get_shim_control_operation_by_op_id("op_h44_3")
+                        .expect("o3")[0]
+                        .status,
+                    "write_failed"
+                );
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                // Healthy forward-append control settles all 3 cleanly!
+                write_legacy(&three_h, 2, Some(pfx2_len));
+                let rep_ok = store
+                    .replay_control_settlement_handoff_report(None)
+                    .expect("rep ok");
+                assert!(!rep_ok.had_io_error && rep_ok.settled_count == 3);
+                assert!(!primary.exists() && !seal_path.exists());
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

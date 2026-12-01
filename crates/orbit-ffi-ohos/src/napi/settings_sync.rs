@@ -153,10 +153,10 @@ impl OrbitHarmonyCore {
         agent_id: String,
         question_request_id: String,
         answers_json: String,
-    ) -> Result<()> {
-        self.facade
-            .answer_question(&host_id, &agent_id, &question_request_id, &answers_json)
-            .map_err(Error::from_reason)
+    ) -> AsyncTask<MobileRpcTask<()>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.answer_question(&host_id, &agent_id, &question_request_id, &answers_json)
+        })
     }
 
     #[napi]
@@ -583,28 +583,6 @@ impl OrbitHarmonyCore {
     ) -> AsyncTask<MobileRpcTask<String>> {
         run_mobile_job(&self.facade, move |facade| {
             facade.upgrade_host_daemon_over_wire(host_id, target_version)
-        })
-    }
-
-    #[napi]
-    pub fn upsert_custom_acp_agent_json(
-        &self,
-        host_id: String,
-        spec_json: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
-            facade.upsert_custom_acp_agent_json(&host_id, &spec_json)
-        })
-    }
-
-    #[napi]
-    pub fn upsert_permission_rule_json(
-        &self,
-        host_id: String,
-        rule_json: String,
-    ) -> AsyncTask<MobileRpcTask<String>> {
-        run_mobile_job(&self.facade, move |facade| {
-            facade.upsert_permission_rule_json(host_id, rule_json)
         })
     }
 }

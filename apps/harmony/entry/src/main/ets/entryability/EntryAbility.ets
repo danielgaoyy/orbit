@@ -12,7 +12,7 @@ import { orbitLogError, orbitLogInfo, orbitLogWarn } from '../model/OrbitLogger'
 import { OrbitPerfProbe } from '../model/OrbitPerfProbe';
 import { OrbitPreferencesStore } from '../model/OrbitPreferences';
 import {
-  orbitApplySystemBarTheme,
+  orbitApplyWindowSystemBars,
   orbitBindThemeApplicationContext,
   orbitBindThemeWindow
 } from '../model/OrbitWindowTheme';
@@ -149,7 +149,10 @@ export default class EntryAbility extends UIAbility {
       orbitBindThemeApplicationContext(appCtx);
       store.bindApplicationContext(appCtx);
       const mode = this.context.config?.colorMode;
-      if (mode !== undefined) {
+      if (
+        mode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK ||
+        mode === ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT
+      ) {
         store.setSystemDark(mode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
       }
       store.applyPersistedThemeMode();
@@ -308,10 +311,17 @@ export default class EntryAbility extends UIAbility {
   }
 
   onConfigurationUpdate(newConfig: Configuration): void {
-    if (newConfig.colorMode !== undefined) {
+    const mode = newConfig.colorMode;
+    if (
+      mode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK ||
+      mode === ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT
+    ) {
       const store = OrbitHarmonyStore.getInstance();
-      store.setSystemDark(newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
-      orbitApplySystemBarTheme(store.palette.isDark);
+      store.setSystemDark(mode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
+      // Never call ApplicationContext.setColorMode() inside onConfigurationUpdate:
+      // HarmonyOS dispatches onConfigurationUpdate synchronously from setColorMode(),
+      // which would cause infinite recursion (RangeError: Stack overflow!).
+      orbitApplyWindowSystemBars(store.palette.isDark);
     }
   }
 
@@ -696,7 +706,7 @@ export default class EntryAbility extends UIAbility {
         }
       }
 
-      orbitApplySystemBarTheme(OrbitHarmonyStore.getInstance().palette.isDark);
+      orbitApplyWindowSystemBars(OrbitHarmonyStore.getInstance().palette.isDark);
       this.setupFreeWindowDecorFor2in1(mainWin);
 
       if (deviceInfo.deviceType !== '2in1') {

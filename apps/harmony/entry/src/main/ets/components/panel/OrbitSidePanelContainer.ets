@@ -6,7 +6,8 @@ import {
 } from '../../model/stores/OrbitSidePanelStore';
 import {
   OrbitSerializedSheetHost,
-  OrbitShellStore
+  OrbitShellStore,
+  syncCompactSidePanelSheetHost
 } from '../../model/stores/OrbitShellStore';
 import { OrbitTokens } from '../../theme/OrbitTokens';
 import { OrbitSidePanelLaunchpad } from './OrbitSidePanelLaunchpad';
@@ -123,15 +124,12 @@ export struct OrbitSidePanelContainer {
   }
 
   private syncSmSheetBinding(): void {
-    const wantSmSheet =
-      this.useCompactSheetHost &&
-      this.store.sidePanelStore.isOpen &&
-      !this.store.shellStore.isModalSheetPresented;
-    if (wantSmSheet) {
-      this.smSheetHost.requestOpen();
-    } else {
-      this.smSheetHost.requestClose();
-    }
+    syncCompactSidePanelSheetHost(
+      this.smSheetHost,
+      this.useCompactSheetHost,
+      this.store.sidePanelStore.isOpen,
+      this.store.shellStore.isModalSheetPresented
+    );
     this.smSheetOpen = this.smSheetHost.boundOpen;
     this.smSheetPresentationId = this.smSheetHost.activePresentationId;
   }

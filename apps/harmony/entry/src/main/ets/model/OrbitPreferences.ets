@@ -20,6 +20,8 @@ const KEY_MIGRATED_THREAD_PREFS_V1: string = 'orbit.harmony.v2.migrated_thread_p
 const KEY_DRAFT_PREFS: string = 'orbit.harmony.v2.draft_prefs';
 const KEY_DEVICE_ID: string = 'orbit.harmony.v2.device_id';
 const KEY_PRIMARY_ROUTER_HOST: string = 'orbit.harmony.v2.primary_router_host_id';
+const KEY_DISMISSED_GOAL_IDS: string = 'orbit.dismissedGoalIds.v1';
+const MAX_PERSISTED_DISMISSED_GOALS: number = 64;
 const KEY_SIDEBAR_WIDTH_VP: string = 'orbit.harmony.v2.sidebar_width_vp';
 const KEY_SIDE_PANEL_WIDTH_VP: string = 'orbit.harmony.v2.panel_width_vp';
 const KEY_PUSH_PREFS_BY_HOST: string = 'orbit.harmony.v2.push_prefs_by_host_json';
@@ -340,7 +342,7 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
     }
   }
 
-  public getActiveTurnSendBehavior(): string {
+  public getActiveTurnSendBehavior(): 'queue' | 'steer' | 'interrupt' {
     if (this.prefs === null) {
       return 'queue';
     }
@@ -370,6 +372,37 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
     }
   }
 
+  public loadDismissedGoalIds(): string[] {
+    if (this.prefs === null) {
+      return [];
+    }
+    try {
+      const stored = this.prefs.getSync(KEY_DISMISSED_GOAL_IDS, '');
+      if (typeof stored === 'string' && stored.length > 0) {
+        return this.parseStringArray(stored).slice(-MAX_PERSISTED_DISMISSED_GOALS);
+      }
+    } catch (err) {
+      orbitLogWarn('OrbitPrefs', 'Failed to read dismissed goal IDs', err as Object);
+    }
+    return [];
+  }
+
+  public saveDismissedGoalIds(ids: string[]): void {
+    if (this.prefs === null) {
+      return;
+    }
+    try {
+      const bounded = ids.length > MAX_PERSISTED_DISMISSED_GOALS
+        ? ids.slice(ids.length - MAX_PERSISTED_DISMISSED_GOALS)
+        : ids;
+      this.prefs.putSync(KEY_DISMISSED_GOAL_IDS, JSON.stringify(bounded));
+      this.prefs.flush().catch((err: Object) => {
+        orbitLogWarn('OrbitPrefs', 'Failed to flush dismissed goal IDs', err);
+      });
+    } catch (err) {
+      orbitLogWarn('OrbitPrefs', 'Failed to save dismissed goal IDs', err as Object);
+    }
+  }
   public hasMigratedThreadPrefsV1(): boolean {
     if (this.prefs === null) {
       return false;

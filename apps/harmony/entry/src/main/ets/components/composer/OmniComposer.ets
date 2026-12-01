@@ -17,6 +17,7 @@ import {
   slashCommandSymbol
 } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import { orbitLogWarn } from '../../model/OrbitLogger';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
@@ -31,30 +32,89 @@ import {
   resolveSemanticFileSymbol
 } from '../../theme/OrbitTokens';
 import { dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import {
+  ActiveTurnSendBehavior,
+  CaretTriggerMatch,
+  ComposerCaretState,
+  createInitialComposerCaretState,
+  detectActiveTriggerAtCaret,
+  reconcileComposerCaretOnChange,
+  reconcileComposerCaretOnSelection
+} from './ComposerDispatchLogic';
+import { ComposerGoalShelf } from './ComposerGoalShelf';
+import { ContextOccupancyPill } from './ContextOccupancyPill';
 import { ModelPickerSheet, OrbitProviderBrandIcon } from './ModelPickerSheet';
 
-interface AutocompleteTriggerState {
-  kind: string; // 'slash' | 'mention'
-  startIndex: number;
-  endIndex: number;
-  query: string;
-  rawToken: string;
-}
+const MENTION_RANK_DEBOUNCE_MS: number = 80;
 
 @ComponentV2
 export struct OmniComposer {
   @Local dismissedTriggerToken: string = '';
   @Local planShelfExpanded: boolean = false;
+  @Local caretOffset: number = 0;
+  @Local debouncedMentionCandidates: MentionCandidateDto[] = [];
+  @Local showSendBehaviorMenu: boolean = false;
+  @Local showAttachmentPopover: boolean = false;
 
-  private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  @Local private fleetStore: OrbitFleetStore = OrbitHarmonyStore.getInstance().fleetStore;
+  private mentionDebounceTimerId: number = -1;
+  private mentionDebounceSeq: number = 0;
+  private lastMentionQueryKey: string = '';
+  private mentionCandidatesQueryKey: string = '';
+  private caretState: ComposerCaretState = createInitialComposerCaretState();
 
   aboutToDisappear(): void {
+    this.clearMentionDebounceTimer();
     this.store.flushComposerDraftNow();
   }
 
+  @Monitor('fleetStore.selectedHostId', 'store.selectedAgentId', 'store.activeCwd')
+  onComposerScopeChanged(_mon: IMonitor): void {
+    this.clearMentionDebounceTimer();
+    this.mentionDebounceSeq += 1;
+    this.lastMentionQueryKey = '';
+    this.mentionCandidatesQueryKey = '';
+    this.debouncedMentionCandidates = [];
+    this.showAttachmentPopover = false;
+    this.showSendBehaviorMenu = false;
+    const len = this.store.composerText.length;
+    this.caretOffset = len;
+    this.caretState = {
+      caretOffset: len,
+      selectionStart: len,
+      selectionEnd: len,
+      prevSelectionStart: len,
+      prevSelectionEnd: len,
+      hasUnconsumedSelection: false
+    };
+  }
+
+  private clearMentionDebounceTimer(): void {
+    if (this.mentionDebounceTimerId !== -1) {
+      clearTimeout(this.mentionDebounceTimerId);
+      this.mentionDebounceTimerId = -1;
+    }
+  }
+
   @Computed
-  get activeTrigger(): AutocompleteTriggerState | null {
-    return this.detectTrigger();
+  get activeTrigger(): CaretTriggerMatch | null {
+    const text = this.store.composerText;
+    if (text.length === 0) {
+      return null;
+    }
+    const safePos = Math.max(0, Math.min(this.caretOffset, text.length));
+    const match = detectActiveTriggerAtCaret(text, safePos);
+    if (match === null) {
+      return null;
+    }
+    if (match.kind === 'slash' && this.store.activeSlashDirective.length > 0) {
+      return null;
+    }
+    if (this.dismissedTriggerToken === match.rawToken) {
+      return null;
+    }
+    return match;
   }
 
   @Computed
@@ -66,13 +126,56 @@ export struct OmniComposer {
     return this.store.filterSlashCommands(trig.query);
   }
 
-  @Computed
-  get mentionCandidates(): MentionCandidateDto[] {
+  private scheduleMentionRanking(): void {
     const trig = this.activeTrigger;
     if (trig === null || trig.kind !== 'mention') {
-      return [];
+      this.clearMentionDebounceTimer();
+      this.mentionDebounceSeq += 1;
+      this.lastMentionQueryKey = '';
+      this.mentionCandidatesQueryKey = '';
+      if (this.debouncedMentionCandidates.length > 0) {
+        this.debouncedMentionCandidates = [];
+      }
+      return;
     }
-    return this.store.rankMentionCandidates(trig.query, 40);
+    const scopeHost = this.store.selectedHostId;
+    const scopeCwd = this.store.activeCwd;
+    const queryKey = `${scopeHost}::${scopeCwd}::${trig.query}`;
+    if (queryKey === this.mentionCandidatesQueryKey && this.debouncedMentionCandidates.length > 0) {
+      return;
+    }
+    // Immediately invalidate stale mention candidates when query or scope changes so no stale
+    // candidate can be clicked inside the 80 ms debounce window (P1-11).
+    if (this.mentionCandidatesQueryKey !== queryKey) {
+      this.mentionCandidatesQueryKey = '';
+      if (this.debouncedMentionCandidates.length > 0) {
+        this.debouncedMentionCandidates = [];
+      }
+    }
+    this.store.ensureWorkspaceFilesLoaded();
+    this.clearMentionDebounceTimer();
+    this.mentionDebounceSeq += 1;
+    const expectedSeq = this.mentionDebounceSeq;
+    const capturedQuery = trig.query;
+    this.mentionDebounceTimerId = setTimeout(() => {
+      this.mentionDebounceTimerId = -1;
+      if (
+        expectedSeq !== this.mentionDebounceSeq ||
+        this.store.selectedHostId !== scopeHost ||
+        this.store.activeCwd !== scopeCwd
+      ) {
+        return;
+      }
+      const latestTrig = this.activeTrigger;
+      if (latestTrig === null || latestTrig.kind !== 'mention' || latestTrig.query !== capturedQuery) {
+        this.mentionCandidatesQueryKey = '';
+        this.debouncedMentionCandidates = [];
+        return;
+      }
+      this.lastMentionQueryKey = queryKey;
+      this.mentionCandidatesQueryKey = queryKey;
+      this.debouncedMentionCandidates = this.store.rankMentionCandidates(capturedQuery, 40);
+    }, MENTION_RANK_DEBOUNCE_MS);
   }
 
   private permissionModeIcon(mode: string): Resource {
@@ -91,90 +194,56 @@ export struct OmniComposer {
     ModelPickerSheet()
   }
 
-  private isAgentRunning(): boolean {
-    return this.store.isActiveAgentRunning();
+  private isAgentBusy(): boolean {
+    return this.store.isActiveAgentRunning() || this.store.isActiveAgentAwaitingPermission();
   }
 
   private canSend(): boolean {
     return this.store.hasComposerDraftContent();
   }
 
-  private isWhitespaceChar(ch: string): boolean {
-    return ch === ' ' || ch === '\n' || ch === '\t' || ch === '\r';
+  private defaultBehaviorLabel(): string {
+    if (this.store.isActiveAgentAwaitingPermission()) {
+      return 'Queue';
+    }
+    if (this.store.activeTurnSendBehavior === 'steer') {
+      return 'Steer';
+    }
+    if (this.store.activeTurnSendBehavior === 'interrupt') {
+      return 'Interrupt';
+    }
+    return 'Queue';
   }
 
-  private detectTrigger(): AutocompleteTriggerState | null {
-    const text = this.store.composerText;
-    if (text.length === 0) {
-      return null;
-    }
+  private dispatchWithBehavior(behavior: ActiveTurnSendBehavior): void {
+    this.showSendBehaviorMenu = false;
+    this.store.submitComposerWithBehavior(
+      behavior,
+      undefined,
+      this.store.composerHasVoiceOrigin
+    );
+  }
 
-    let atTrigger: AutocompleteTriggerState | null = null;
-    const lastAt = text.lastIndexOf('@');
-    if (lastAt >= 0 && (lastAt === 0 || this.isWhitespaceChar(text.charAt(lastAt - 1)))) {
-      const q = text.substring(lastAt + 1);
-      let hasSpace = false;
-      for (let i = 0; i < q.length; i++) {
-        if (this.isWhitespaceChar(q.charAt(i))) {
-          hasSpace = true;
-          break;
-        }
-      }
-      if (!hasSpace) {
-        const tok = `@${q}`;
-        if (this.dismissedTriggerToken !== tok) {
-          atTrigger = {
-            kind: 'mention',
-            startIndex: lastAt,
-            endIndex: text.length,
-            query: q.toLowerCase(),
-            rawToken: tok
-          };
-        }
+  private queuedPromptIndexById(itemId: string): number {
+    const list = this.store.activeQueuedPrompts;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].id === itemId) {
+        return i;
       }
     }
+    return -1;
+  }
 
-    let slashTrigger: AutocompleteTriggerState | null = null;
-    if (this.store.activeSlashDirective.length === 0) {
-      const lastSlash = text.lastIndexOf('/');
-      if (lastSlash >= 0) {
-        let onlyLeadingWhitespace = true;
-        for (let i = 0; i < lastSlash; i++) {
-          if (!this.isWhitespaceChar(text.charAt(i))) {
-            onlyLeadingWhitespace = false;
-            break;
-          }
-        }
-        if (onlyLeadingWhitespace) {
-          const q = text.substring(lastSlash + 1);
-          let hasInvalid = false;
-          for (let i = 0; i < q.length; i++) {
-            const ch = q.charAt(i);
-            if (this.isWhitespaceChar(ch) || ch === '/') {
-              hasInvalid = true;
-              break;
-            }
-          }
-          if (!hasInvalid) {
-            const tok = `/${q}`;
-            if (this.dismissedTriggerToken !== tok) {
-              slashTrigger = {
-                kind: 'slash',
-                startIndex: lastSlash,
-                endIndex: text.length,
-                query: q.toLowerCase(),
-                rawToken: tok
-              };
-            }
-          }
-        }
-      }
-    }
+  private canMoveQueuedUp(itemId: string): boolean {
+    return !this.store.isActiveQueueItemBusy(itemId) && this.queuedPromptIndexById(itemId) > 0;
+  }
 
-    if (atTrigger !== null && slashTrigger !== null) {
-      return atTrigger.startIndex >= slashTrigger.startIndex ? atTrigger : slashTrigger;
+  private canMoveQueuedDown(itemId: string): boolean {
+    if (this.store.isActiveQueueItemBusy(itemId)) {
+      return false;
     }
-    return atTrigger !== null ? atTrigger : slashTrigger;
+    const idx = this.queuedPromptIndexById(itemId);
+    return idx >= 0 && idx < this.store.activeQueuedPrompts.length - 1;
   }
 
   private async pickPhotos(): Promise<void> {
@@ -223,6 +292,11 @@ export struct OmniComposer {
     }
   }
 
+  private pasteAuthorizedClipboardImage(): void {
+    this.showAttachmentPopover = false;
+    void this.store.pasteAuthorizedClipboardImageForActiveScope();
+  }
+
   private candidateSymbol(candidate: MentionCandidateDto): Resource {
     if (candidate.kind === 'git_diff' || candidate.kind === 'staged') {
       return $r('sys.symbol.arrow_left_arrow_right');
@@ -233,26 +307,30 @@ export struct OmniComposer {
     return resolveSemanticFileSymbol(candidate.title);
   }
 
-  private selectSlashCommand(cmd: SlashCommandDto, trig: AutocompleteTriggerState): void {
+  private selectSlashCommand(cmd: SlashCommandDto, trig: CaretTriggerMatch): void {
     const text = this.store.composerText;
     const before = text.substring(0, trig.startIndex);
     const after = text.substring(trig.endIndex).trimStart();
     const cleaned = `${before}${after}`.trimStart();
     this.store.composerText = cleaned;
+    this.caretOffset = cleaned.length;
     this.dismissedTriggerToken = '';
     this.store.executeSlashCommand(cmd);
   }
 
   private selectMentionCandidate(
     candidate: MentionCandidateDto,
-    trig: AutocompleteTriggerState
+    trig: CaretTriggerMatch
   ): void {
     const text = this.store.composerText;
     const before = text.substring(0, trig.startIndex);
     const after = text.substring(trig.endIndex);
     const token = candidate.token_label;
-    this.store.composerText = `${before}${token} ${after}`;
+    const nextText = `${before}${token} ${after}`;
+    this.store.composerText = nextText;
+    this.caretOffset = before.length + token.length + 1;
     this.dismissedTriggerToken = '';
+    this.debouncedMentionCandidates = [];
     if (candidate.kind === 'git_diff') {
       this.store.registerInlineMention(token, 'git_diff', '', false, 'Working Tree Diff');
     } else if (candidate.kind === 'staged') {
@@ -281,32 +359,143 @@ export struct OmniComposer {
   }
 
   @Builder
-  private renderPlusAttachmentMenu() {
+  private renderAttachmentPopover() {
+    Column({ space: 4 }) {
+      Button({ type: ButtonType.Normal, stateEffect: true }) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
+          SymbolGlyph($r('sys.symbol.picture'))
+            .fontSize(16)
+            .fontColor([this.store.palette.iconPrimary])
+          Text($r('app.string.composer_attach_photos'))
+            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Normal))
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+      }
+      .width('100%')
+      .height(40)
+      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+      .borderRadius(OrbitTokens.RADIUS_MD)
+      .backgroundColor(Color.Transparent)
+      .onClick(() => {
+        this.showAttachmentPopover = false;
+        void this.pickPhotos();
+      })
+
+      Button({ type: ButtonType.Normal, stateEffect: true }) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
+          SymbolGlyph($r('sys.symbol.camera'))
+            .fontSize(16)
+            .fontColor([this.store.palette.iconPrimary])
+          Text($r('app.string.composer_attach_camera'))
+            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Normal))
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+      }
+      .width('100%')
+      .height(40)
+      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+      .borderRadius(OrbitTokens.RADIUS_MD)
+      .backgroundColor(Color.Transparent)
+      .onClick(() => {
+        this.showAttachmentPopover = false;
+        void this.launchCamera();
+      })
+
+      Button({ type: ButtonType.Normal, stateEffect: true }) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
+          SymbolGlyph($r('sys.symbol.paperclip'))
+            .fontSize(16)
+            .fontColor([this.store.palette.iconPrimary])
+          Text($r('app.string.composer_attach_files'))
+            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Normal))
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+      }
+      .width('100%')
+      .height(40)
+      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+      .borderRadius(OrbitTokens.RADIUS_MD)
+      .backgroundColor(Color.Transparent)
+      .onClick(() => {
+        this.showAttachmentPopover = false;
+        void this.pickFiles();
+      })
+
+      Divider()
+        .color(this.store.palette.hairline)
+        .strokeWidth(OrbitTokens.HAIRLINE)
+        .margin({ top: 2, bottom: 2 })
+
+      PasteButton({
+        icon: PasteIconStyle.LINES,
+        text: PasteDescription.PASTE,
+        buttonType: ButtonType.Capsule
+      })
+        .width('100%')
+        .height(38)
+        .backgroundColor(this.store.palette.subtleSurface)
+        .fontColor(this.store.palette.accentPrimary)
+        .iconColor(this.store.palette.accentPrimary)
+        .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+          if (result === PasteButtonOnClickResult.SUCCESS) {
+            this.pasteAuthorizedClipboardImage();
+          }
+        })
+    }
+    .width(204)
+    .padding(OrbitTokens.SPACE_SM)
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  private renderSendBehaviorMenu() {
     Menu() {
-      MenuItem({
-        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.picture'))
-          .fontColor([this.store.palette.iconPrimary]),
-        content: 'Photos'
-      })
-        .onClick(() => {
-          this.pickPhotos();
+      MenuItemGroup({
+        header: this.store.isActiveAgentAwaitingPermission()
+          ? 'Waiting for Approval (Queue Only)'
+          : 'Active Turn Delivery'
+      }) {
+        if (!this.store.isActiveAgentAwaitingPermission()) {
+          MenuItem({
+            symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.arrow_right'))
+              .fontColor([this.store.palette.accentPrimary]),
+            content: 'Steer',
+            labelInfo: 'Guide active turn'
+          })
+            .labelFontColor(this.store.palette.fgMuted)
+            .onClick(() => {
+              this.dispatchWithBehavior('steer');
+            })
+
+          MenuItem({
+            symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.bolt'))
+              .fontColor([this.store.palette.statusWarning]),
+            content: 'Interrupt & Send',
+            labelInfo: 'Stop current turn first'
+          })
+            .labelFontColor(this.store.palette.fgMuted)
+            .onClick(() => {
+              this.dispatchWithBehavior('interrupt');
+            })
+        }
+
+        MenuItem({
+          symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.arrow_up_to_line'))
+            .fontColor([this.store.palette.iconPrimary]),
+          content: 'Queue',
+          labelInfo: 'Run after current turn'
         })
-      MenuItem({
-        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.camera'))
-          .fontColor([this.store.palette.iconPrimary]),
-        content: 'Camera'
-      })
-        .onClick(() => {
-          this.launchCamera();
-        })
-      MenuItem({
-        symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.paperclip'))
-          .fontColor([this.store.palette.iconPrimary]),
-        content: 'Files'
-      })
-        .onClick(() => {
-          this.pickFiles();
-        })
+          .labelFontColor(this.store.palette.fgMuted)
+          .onClick(() => {
+            this.dispatchWithBehavior('queue');
+          })
+      }
     }
   }
 
@@ -411,7 +600,7 @@ export struct OmniComposer {
                   })
                 }
               },
-              (cmd: SlashCommandDto) => `slash_${cmd.id}`
+              (cmd: SlashCommandDto): string => `slash_${cmd.id}`
             )
           }
           .width('100%')
@@ -419,6 +608,7 @@ export struct OmniComposer {
           .scrollBar(BarState.Off)
         }
         .width('100%')
+        .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
         .borderRadius(OrbitTokens.RADIUS_LG)
         .clip(true)
         .attributeModifier(
@@ -429,11 +619,11 @@ export struct OmniComposer {
             ShadowStyle.OUTER_DEFAULT_MD
           )
         )
-      } else if (this.activeTrigger.kind === 'mention' && this.mentionCandidates.length > 0) {
+      } else if (this.activeTrigger.kind === 'mention' && this.debouncedMentionCandidates.length > 0) {
         Column() {
           List({ space: 0 }) {
             ForEach(
-              this.mentionCandidates,
+              this.debouncedMentionCandidates,
               (cand: MentionCandidateDto) => {
                 ListItem() {
                   Button({ type: ButtonType.Normal, stateEffect: true }) {
@@ -459,13 +649,18 @@ export struct OmniComposer {
                   .backgroundColor(Color.Transparent)
                   .onClick(() => {
                     const curTrig = this.activeTrigger;
-                    if (curTrig !== null) {
-                      this.selectMentionCandidate(cand, curTrig);
+                    if (curTrig === null || curTrig.kind !== 'mention') {
+                      return;
                     }
+                    const currentQueryKey = `${this.store.selectedHostId}::${this.store.activeCwd}::${curTrig.query}`;
+                    if (this.mentionCandidatesQueryKey !== currentQueryKey) {
+                      return;
+                    }
+                    this.selectMentionCandidate(cand, curTrig);
                   })
                 }
               },
-              (cand: MentionCandidateDto) => cand.key
+              (cand: MentionCandidateDto): string => cand.key
             )
           }
           .width('100%')
@@ -473,6 +668,7 @@ export struct OmniComposer {
           .scrollBar(BarState.Off)
         }
         .width('100%')
+        .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
         .borderRadius(OrbitTokens.RADIUS_LG)
         .clip(true)
         .attributeModifier(
@@ -488,6 +684,22 @@ export struct OmniComposer {
   }
 
   @Builder
+  private renderQueueSwipeDelete(itemId: string) {
+    Button('Delete', { type: ButtonType.Normal, stateEffect: true })
+      .attributeModifier(
+        orbitButtonMeta(this.store.palette.onAccent, this.store.palette.statusDanger)
+      )
+      .height('100%')
+      .padding({ left: 14, right: 14 })
+      .enabled(!this.store.isActiveQueueItemBusy(itemId))
+      .onClick(() => {
+        if (!this.store.isActiveQueueItemBusy(itemId)) {
+          void this.store.removeQueuedPrompt(itemId);
+        }
+      })
+  }
+
+  @Builder
   private renderQueuedPromptsTray() {
     if (this.store.activeQueuedPrompts.length > 0) {
       Column({ space: OrbitTokens.SPACE_XS }) {
@@ -495,77 +707,163 @@ export struct OmniComposer {
           Text(`Queued (${this.store.activeQueuedPrompts.length})`)
             .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
           Blank()
+          Text($r('app.string.composer_queue_hint'))
+            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
         }
         .width('100%')
         .padding({ left: OrbitTokens.SPACE_XS, right: OrbitTokens.SPACE_XS })
 
-        ForEach(
-          this.store.activeQueuedPrompts,
-          (qItem: QueuedPromptItem) => {
-            Row({ space: OrbitTokens.SPACE_SM }) {
-              Text(
-                qItem.displayPrompt.length > 0
-                  ? qItem.displayPrompt
-                  : qItem.badges.map((b: PromptBadgeDto) => b.label).join(' ')
-              )
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .layoutWeight(1)
+        List({ space: OrbitTokens.SPACE_XS }) {
+          ForEach(
+            this.store.activeQueuedPrompts,
+            (qItem: QueuedPromptItem) => {
+              ListItem() {
+                Row({ space: OrbitTokens.SPACE_XS }) {
+                  if (this.store.activeQueuedPrompts.length > 1) {
+                    Column({ space: 2 }) {
+                      Button({ type: ButtonType.Normal, stateEffect: true }) {
+                        SymbolGlyph($r('sys.symbol.chevron_up'))
+                          .fontSize(10)
+                          .fontColor([
+                            this.canMoveQueuedUp(qItem.id)
+                              ? this.store.palette.iconSecondary
+                              : this.store.palette.fgFaint
+                          ])
+                      }
+                      .width(22)
+                      .height(16)
+                      .padding(0)
+                      .backgroundColor(Color.Transparent)
+                      .enabled(this.canMoveQueuedUp(qItem.id))
+                      .accessibilityText($r('app.string.a11y_move_queued_prompt_up'))
+                      .onClick(() => {
+                        this.store.moveQueuedPrompt(qItem.id, -1);
+                      })
 
-              Row({ space: OrbitTokens.SPACE_XS }) {
-                Button('Edit', { type: ButtonType.Capsule, stateEffect: true })
-                  .attributeModifier(
-                    orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface)
+                      Button({ type: ButtonType.Normal, stateEffect: true }) {
+                        SymbolGlyph($r('sys.symbol.chevron_down'))
+                          .fontSize(10)
+                          .fontColor([
+                            this.canMoveQueuedDown(qItem.id)
+                              ? this.store.palette.iconSecondary
+                              : this.store.palette.fgFaint
+                          ])
+                      }
+                      .width(22)
+                      .height(16)
+                      .padding(0)
+                      .backgroundColor(Color.Transparent)
+                      .enabled(this.canMoveQueuedDown(qItem.id))
+                      .accessibilityText($r('app.string.a11y_move_queued_prompt_down'))
+                      .onClick(() => {
+                        this.store.moveQueuedPrompt(qItem.id, 1);
+                      })
+                    }
+                  }
+
+                  Text(
+                    qItem.displayPrompt.length > 0
+                      ? qItem.displayPrompt
+                      : qItem.badges.map((b: PromptBadgeDto) => b.label).join(' ')
                   )
-                  .height(34)
-                  .padding({ left: 10, right: 10 })
-                  .onClick(() => {
-                    this.store.editQueuedPrompt(qItem.id);
-                  })
+                    .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .layoutWeight(1)
+                    .enabled(!this.store.isActiveQueueItemBusy(qItem.id))
+                    .onClick(() => {
+                      if (!this.store.isActiveQueueItemBusy(qItem.id)) {
+                        void this.store.editQueuedPrompt(qItem.id);
+                      }
+                    })
 
-                Button('Send', { type: ButtonType.Capsule, stateEffect: true })
-                  .attributeModifier(
-                    orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
-                  )
-                  .height(34)
-                  .padding({ left: 10, right: 10 })
-                  .onClick(() => {
-                    this.store.sendQueuedPromptNow(qItem.id);
-                  })
+                  Row({ space: OrbitTokens.SPACE_XS }) {
+                    // Never allow Send/Steer while waiting on a pending permission or question (P0-2),
+                    // or on an older v4 daemon that does not advertise `supports_safe_queue_flush` (P0-A).
+                    if (this.store.isActiveAgentAwaitingPermission()) {
+                      Text($r('app.string.composer_queue_waiting'))
+                        .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
+                        .padding({ left: 6, right: 6 })
+                    } else if (!this.store.canSafelyFlushActiveQueuedPrompt()) {
+                      Text($r('app.string.stage_delivery_queued'))
+                        .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
+                        .padding({ left: 6, right: 6 })
+                    } else if (this.store.isActiveAgentRunning()) {
+                      Button('Steer', { type: ButtonType.Capsule, stateEffect: true })
+                        .attributeModifier(
+                          orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
+                        )
+                        .height(30)
+                        .padding({ left: 10, right: 10 })
+                        .enabled(!this.store.isActiveQueueItemBusy(qItem.id))
+                        .onClick(() => {
+                          if (!this.store.isActiveQueueItemBusy(qItem.id)) {
+                            void this.store.steerQueuedPromptNow(qItem.id);
+                          }
+                        })
+                    } else {
+                      Button('Send', { type: ButtonType.Capsule, stateEffect: true })
+                        .attributeModifier(
+                          orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
+                        )
+                        .height(30)
+                        .padding({ left: 10, right: 10 })
+                        .enabled(!this.store.isActiveQueueItemBusy(qItem.id))
+                        .onClick(() => {
+                          if (!this.store.isActiveQueueItemBusy(qItem.id)) {
+                            void this.store.sendQueuedPromptNow(qItem.id);
+                          }
+                        })
+                    }
 
-                Button({ type: ButtonType.Circle, stateEffect: true }) {
-                  SymbolGlyph($r('sys.symbol.xmark'))
-                    .fontSize(13)
-                    .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                    .fontColor([this.store.palette.iconSecondary])
+                    Button({ type: ButtonType.Circle, stateEffect: true }) {
+                      SymbolGlyph($r('sys.symbol.xmark'))
+                        .fontSize(12)
+                        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                        .fontColor([this.store.palette.iconSecondary])
+                    }
+                    .width(30)
+                    .height(30)
+                    .padding(0)
+                    .backgroundColor(Color.Transparent)
+                    .enabled(!this.store.isActiveQueueItemBusy(qItem.id))
+                    .accessibilityText($r('app.string.a11y_remove_queued_prompt'))
+                    .onClick(() => {
+                      if (!this.store.isActiveQueueItemBusy(qItem.id)) {
+                        void this.store.removeQueuedPrompt(qItem.id);
+                      }
+                    })
+                  }
                 }
-                .width(36)
-                .height(36)
-                .padding(0)
-                .backgroundColor(Color.Transparent)
-                .accessibilityText($r('app.string.a11y_remove_queued_prompt'))
-                .onClick(() => {
-                  this.store.removeQueuedPrompt(qItem.id);
+                .width('100%')
+                .padding({
+                  left: OrbitTokens.SPACE_SM,
+                  right: OrbitTokens.SPACE_XS,
+                  top: 4,
+                  bottom: 4
                 })
+                .backgroundColor(this.store.palette.listCard)
+                .borderRadius(OrbitTokens.RADIUS_MD)
+                .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+                .alignItems(VerticalAlign.Center)
               }
-            }
-            .width('100%')
-            .padding({
-              left: OrbitTokens.SPACE_MD,
-              right: OrbitTokens.SPACE_XS,
-              top: 4,
-              bottom: 4
-            })
-            .backgroundColor(this.store.palette.listCard)
-            .borderRadius(OrbitTokens.RADIUS_MD)
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .alignItems(VerticalAlign.Center)
-          },
-          (qItem: QueuedPromptItem) => qItem.id
-        )
+              .swipeAction({
+                end: {
+                  builder: () => {
+                    this.renderQueueSwipeDelete(qItem.id);
+                  }
+                }
+              })
+            },
+            (qItem: QueuedPromptItem): string => qItem.id
+          )
+        }
+        .width('100%')
+        .constraintSize({ maxHeight: 148 })
+        .scrollBar(BarState.Off)
       }
       .width('100%')
+      .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
     }
   }
 
@@ -658,7 +956,7 @@ export struct OmniComposer {
                 .alignItems(VerticalAlign.Center)
               }
             },
-            (att: ComposerAttachmentItem) => att.id
+            (att: ComposerAttachmentItem): string => att.id
           )
 
           ForEach(
@@ -692,7 +990,7 @@ export struct OmniComposer {
               .backgroundColor(this.store.palette.subtleSurface)
               .alignItems(VerticalAlign.Center)
             },
-            (badge: PromptBadgeDto) => `${badge.kind}_${badge.label}`
+            (badge: PromptBadgeDto): string => `${badge.kind}_${badge.label}`
           )
 
           ForEach(
@@ -726,7 +1024,7 @@ export struct OmniComposer {
               .backgroundColor(this.store.palette.subtleSurface)
               .alignItems(VerticalAlign.Center)
             },
-            (snip: QuotedDiffSnippet) => snip.id
+            (snip: QuotedDiffSnippet): string => snip.id
           )
         }
         .padding({
@@ -863,6 +1161,7 @@ export struct OmniComposer {
         }
       }
       .width('100%')
+      .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
       .borderRadius(OrbitTokens.RADIUS_LG)
       .attributeModifier(OrbitTheme.dockedCard(this.store.palette))
     }
@@ -927,6 +1226,7 @@ export struct OmniComposer {
   build() {
     Column({ space: OrbitTokens.SPACE_SM }) {
       this.renderAutocompletePopover()
+      ComposerGoalShelf()
       this.renderPlanProgressShelf()
       this.renderQueuedPromptsTray()
 
@@ -971,14 +1271,32 @@ export struct OmniComposer {
             .onBlur(() => {
               this.store.shellStore.setTextInputFocused(false);
             })
+            .onTextSelectionChange((selectionStart: number, selectionEnd: number) => {
+              this.caretState = reconcileComposerCaretOnSelection(
+                this.caretState,
+                selectionStart,
+                selectionEnd,
+                this.store.composerText.length
+              );
+              this.caretOffset = this.caretState.caretOffset;
+              this.scheduleMentionRanking();
+            })
             .onChange((val: string) => {
-              if (val !== this.store.composerText) {
+              const prev = this.store.composerText;
+              if (val !== prev) {
                 this.dismissedTriggerToken = '';
               }
               this.store.composerText = val;
-              if (val.indexOf('@') >= 0) {
-                this.store.ensureWorkspaceFilesLoaded();
+              if (val.trim().length === 0 && this.store.composerHasVoiceOrigin) {
+                this.store.composerHasVoiceOrigin = false;
               }
+              this.caretState = reconcileComposerCaretOnChange(
+                this.caretState,
+                prev.length,
+                val.length
+              );
+              this.caretOffset = this.caretState.caretOffset;
+              this.scheduleMentionRanking();
             })
             .onKeyEvent((event: KeyEvent) => {
               if (
@@ -994,8 +1312,8 @@ export struct OmniComposer {
         .width('100%')
         .alignItems(VerticalAlign.Center)
 
-        // Bottom Control Bar: native Buttons (>= 40vp hit targets), only Send/Queue/Stop carries fill
-        Row({ space: 0 }) {
+        // Bottom Control Bar
+        Row({ space: 2 }) {
           Button({ type: ButtonType.Circle, stateEffect: true }) {
             SymbolGlyph($r('sys.symbol.plus'))
               .fontSize(18)
@@ -1011,9 +1329,28 @@ export struct OmniComposer {
           .padding(0)
           .backgroundColor(Color.Transparent)
           .accessibilityText($r('app.string.a11y_attach_media_files'))
-          .bindMenu(this.renderPlusAttachmentMenu())
+          .bindPopup(this.showAttachmentPopover, {
+            builder: this.renderAttachmentPopover(),
+            placement: Placement.TopLeft,
+            enableArrow: true,
+            targetSpace: 8,
+            radius: 16,
+            shadow: ShadowStyle.OUTER_DEFAULT_MD,
+            popupColor: this.store.palette.listCard,
+            autoCancel: true,
+            onStateChange: (ev) => {
+              if (!ev.isVisible) {
+                this.showAttachmentPopover = false;
+              }
+            }
+          })
+          .onClick(() => {
+            dismissHarmonyKeyboard(this.getUIContext());
+            this.showAttachmentPopover = !this.showAttachmentPopover;
+            this.store.triggerHapticPreset('selection');
+          })
 
-          // Model + Effort Trigger with Fixed-Width Ghost Anchor for Stable Popover Alignment
+          // Model + Effort Trigger with Fixed-Width Ghost Anchor
           Stack({ alignContent: Alignment.Start }) {
             Row()
               .width(148)
@@ -1079,6 +1416,9 @@ export struct OmniComposer {
           .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
           .layoutWeight(1)
 
+          // Context Occupancy Pill (thresholds strictly 70 / 90 + /compact on critical)
+          ContextOccupancyPill()
+
           // Fast Mode Toggle Button
           Button({ type: ButtonType.Circle, stateEffect: true }) {
             SymbolGlyph($r('sys.symbol.bolt'))
@@ -1129,7 +1469,7 @@ export struct OmniComposer {
           )
           .bindMenu(this.renderPermissionModeMenu())
 
-          // SINGLE Stationary Right Action Circle (Codex-Style Voice: empty+idle -> Mic, text/attachment -> Send)
+          // Right Action Control (Voice / Stop / Queue-Steer-Interrupt long-press / Send)
           if (this.store.isVoiceRecording) {
             Button({ type: ButtonType.Circle, stateEffect: true }) {
               SymbolGlyph($r('sys.symbol.checkmark'))
@@ -1145,29 +1485,36 @@ export struct OmniComposer {
             .onClick(() => {
               this.store.finishVoiceDictation();
             })
-          } else if (this.isAgentRunning()) {
+          } else if (this.isAgentBusy()) {
             if (this.canSend()) {
               Row({ space: 2 }) {
-                Button({ type: ButtonType.Capsule, stateEffect: true }) {
-                  Row({ space: 4 }) {
-                    SymbolGlyph($r('sys.symbol.stop_circle_fill'))
-                      .fontSize(15)
-                      .fontColor([this.store.palette.statusDanger])
-                    Text($r('app.string.action_stop'))
-                      .attributeModifier(orbitTextMeta(this.store.palette.statusDanger, FontWeight.Medium))
-                      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                if (this.store.isActiveAgentRunning()) {
+                  Button({ type: ButtonType.Capsule, stateEffect: true }) {
+                    Row({ space: 4 }) {
+                      SymbolGlyph($r('sys.symbol.stop_circle_fill'))
+                        .fontSize(15)
+                        .fontColor([this.store.palette.statusDanger])
+                      Text($r('app.string.action_stop'))
+                        .attributeModifier(orbitTextMeta(this.store.palette.statusDanger, FontWeight.Medium))
+                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                    }
                   }
+                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                  .padding({ left: 8, right: 8 })
+                  .backgroundColor(Color.Transparent)
+                  .accessibilityText($r('app.string.a11y_stop_agent'))
+                  .onClick(() => {
+                    this.store.interruptCurrentAgent();
+                  })
                 }
-                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                .padding({ left: 8, right: 8 })
-                .backgroundColor(Color.Transparent)
-                .accessibilityText($r('app.string.a11y_stop_agent'))
-                .onClick(() => {
-                  this.store.interruptCurrentAgent();
-                })
 
                 Button({ type: ButtonType.Circle, stateEffect: true }) {
-                  SymbolGlyph($r('sys.symbol.arrow_up_to_line'))
+                  SymbolGlyph(
+                    !this.store.isActiveAgentAwaitingPermission() &&
+                      this.store.activeTurnSendBehavior === 'steer'
+                      ? $r('sys.symbol.arrow_right')
+                      : $r('sys.symbol.arrow_up_to_line')
+                  )
                     .fontSize(16)
                     .renderingStrategy(SymbolRenderingStrategy.SINGLE)
                     .fontColor([this.store.palette.onAccent])
@@ -1176,10 +1523,21 @@ export struct OmniComposer {
                 .height(OrbitTokens.HIT_COMPACT)
                 .padding(0)
                 .backgroundColor(this.store.palette.accentPrimaryFill)
-                .accessibilityText($r('app.string.a11y_queue_prompt'))
-                .onClick(() => {
-                  this.store.submitComposerPrompt();
+                .accessibilityText(`${this.defaultBehaviorLabel()} prompt (long press for options)`)
+                .bindMenu(this.showSendBehaviorMenu, this.renderSendBehaviorMenu(), {
+                  onDisappear: () => {
+                    this.showSendBehaviorMenu = false;
+                  }
                 })
+                .onClick(() => {
+                  this.dispatchWithBehavior(this.store.activeTurnSendBehavior);
+                })
+                .gesture(
+                  LongPressGesture({ repeat: false, duration: 350 }).onAction(() => {
+                    this.store.triggerHapticPreset('action');
+                    this.showSendBehaviorMenu = true;
+                  })
+                )
               }
             } else {
               Button({ type: ButtonType.Circle, stateEffect: true }) {
@@ -1211,7 +1569,7 @@ export struct OmniComposer {
             .backgroundColor(this.store.palette.accentPrimaryFill)
             .accessibilityText($r('app.string.action_send'))
             .onClick(() => {
-              this.store.submitComposerPrompt();
+              this.dispatchWithBehavior(this.store.activeTurnSendBehavior);
             })
           } else {
             Button({ type: ButtonType.Circle, stateEffect: true }) {

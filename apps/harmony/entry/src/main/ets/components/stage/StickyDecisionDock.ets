@@ -1,10 +1,17 @@
 import {
   QuestionItemDto,
-  formatPermissionDecisionLabel
+  RouterRecommendationDto,
+  formatPermissionDecisionLabel,
+  stripWorkspacePrefix
 } from '../../model/OrbitTypes';
-import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels';
+import {
+  OrbitTimelineItemModel,
+  PermissionDiffPreviewData,
+  PermissionDiffPreviewLine
+} from '../../model/viewmodels/OrbitStageModels';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import { OrbitStageStore } from '../../model/stores/OrbitStageStore';
 import {
   OrbitTokens,
@@ -15,11 +22,23 @@ import {
   orbitTextMono,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
-
+import {
+  OrbitCustomAnswerDraftModel,
+  QuestionDraftCoordinator,
+  areAllQuestionsAnswered,
+  updateQuestionOptionSelection
+} from './DecisionDockLogic';
 import {
   QueuedDecisionCard,
   findFocusedDecisionQueueIndex
 } from '../../model/OrbitDecisionFocusModel';
+
+export {
+  OrbitCustomAnswerDraftModel,
+  QuestionDraftCoordinator,
+  areAllQuestionsAnswered,
+  updateQuestionOptionSelection
+};
 
 export {
   DecisionFocusTarget,
@@ -28,18 +47,82 @@ export {
   findFocusedDecisionQueueIndex
 } from '../../model/OrbitDecisionFocusModel';
 
+const COLLAPSED_DIFF_PREVIEW_LINES: number = 12;
+
+@ComponentV2
+struct CustomAnswerInputRow {
+  @Param draft: OrbitCustomAnswerDraftModel = new OrbitCustomAnswerDraftModel('');
+  @Param showSendButton: boolean = false;
+  @Param onSubmitSingle: () => void = () => {};
+
+  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+
+  build() {
+    Row({ space: OrbitTokens.SPACE_SM }) {
+      TextInput({
+        placeholder: $r('app.string.decision_custom_answer_placeholder'),
+        text: this.draft.text
+      })
+        .attributeModifier(
+          orbitInputSubhead(
+            this.store.palette.fgPrimary,
+            this.store.palette.fgMuted,
+            this.store.palette.code
+          )
+        )
+        .height(OrbitTokens.HIT_COMPACT)
+        .borderRadius(OrbitTokens.RADIUS_SM)
+        .border({
+          width: OrbitTokens.HAIRLINE,
+          color: this.store.palette.hairline
+        })
+        .layoutWeight(1)
+        .onChange((val: string) => {
+          this.draft.text = val;
+        })
+        .onSubmit(() => {
+          if (this.showSendButton) {
+            this.onSubmitSingle();
+          }
+        })
+
+      if (this.showSendButton) {
+        Button('Send')
+          .attributeModifier(
+            orbitButtonMeta(
+              this.draft.text.trim().length > 0
+                ? this.store.palette.onAccent
+                : this.store.palette.fgMuted,
+              this.draft.text.trim().length > 0
+                ? this.store.palette.accentPrimaryFill
+                : this.store.palette.subtleSurface
+            )
+          )
+          .height(OrbitTokens.HIT_COMPACT)
+          .borderRadius(OrbitTokens.RADIUS_SM)
+          .enabled(this.draft.text.trim().length > 0)
+          .onClick(() => {
+            this.onSubmitSingle();
+          })
+      }
+    }
+    .width('100%')
+  }
+}
+
 @ComponentV2
 export struct StickyDecisionDock {
   @Local activeQueueIndex: number = 0;
-  @Local selectedMultiOptions: string[] = [];
-  @Local customAnswersRevision: number = 0;
+  @Local sortedDecisionQueue: QueuedDecisionCard[] = [];
   @Local isPreviewExpanded: boolean = false;
-  private customAnswersMap: Map<string, string> = new Map<string, string>();
+  @Local isDiffExpanded: boolean = false;
 
   @Local private store: OrbitHarmonyStore = orbitRuntime();
+  @Local private fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
   @Local private stageStore: OrbitStageStore = orbitRuntime().stageStore;
 
   aboutToAppear(): void {
+    this.rebuildDecisionQueue();
     this.syncFocusedDecisionCard();
   }
 
@@ -69,7 +152,7 @@ export struct StickyDecisionDock {
       return;
     }
     const matched = findFocusedDecisionQueueIndex(
-      this.decisionQueue,
+      this.sortedDecisionQueue,
       reqId,
       seq,
       targetHost,
@@ -83,18 +166,29 @@ export struct StickyDecisionDock {
     }
   }
 
-  @Computed
-  get decisionQueue(): QueuedDecisionCard[] {
-    return this.orderedDecisionQueue();
+  @Monitor('fleetStore.selectedHostId', 'store.selectedAgentId')
+  onSessionScopeChanged(_mon: IMonitor): void {
+    this.activeQueueIndex = 0;
+    this.isPreviewExpanded = false;
+    this.isDiffExpanded = false;
+    // NEVER clear `this.store.questionDrafts` on session switch so in-flight or failed answers
+    // from another session survive switching A -> B -> A (R4-10).
+    this.rebuildDecisionQueue();
   }
 
-  @Computed
-  get activeIndex(): number {
-    return this.safeIndex(this.decisionQueue.length);
+  @Monitor('stageStore.activeRevision', 'stageStore.activeAuxRevision')
+  onPendingDecisionsChanged(_mon: IMonitor): void {
+    this.rebuildDecisionQueue();
   }
 
-  private orderedDecisionQueue(): QueuedDecisionCard[] {
+  private currentScopePrefix(): string {
+    return QuestionDraftCoordinator.scopePrefix(this.store.selectedHostId, this.store.selectedAgentId);
+  }
+
+  private rebuildDecisionQueue(): void {
     const combined: QueuedDecisionCard[] = [];
+    const activeQuestionIds: Set<string> = new Set<string>();
+    const scope = this.currentScopePrefix();
     for (let i = 0; i < this.store.pendingPermissions.length; i++) {
       const perm = this.store.pendingPermissions[i];
       combined.push({
@@ -106,6 +200,9 @@ export struct StickyDecisionDock {
     }
     for (let i = 0; i < this.store.pendingQuestions.length; i++) {
       const q = this.store.pendingQuestions[i];
+      if (q.requestId.length > 0) {
+        activeQuestionIds.add(q.requestId);
+      }
       combined.push({
         key: `q_${q.requestId.length > 0 ? q.requestId : q.seq}`,
         kind: 'question',
@@ -114,59 +211,102 @@ export struct StickyDecisionDock {
       });
     }
     combined.sort((a: QueuedDecisionCard, b: QueuedDecisionCard) => a.seq - b.seq);
-    return combined;
+    this.sortedDecisionQueue = combined;
+
+    // Prune resolved non-in-flight drafts ONLY within the current scope (R4-10).
+    this.store.questionDrafts.pruneResolvedInScope(scope, activeQuestionIds);
   }
 
-  private safeIndex(total: number): number {
+  @Computed
+  get activeIndex(): number {
+    const total = this.sortedDecisionQueue.length;
     if (total <= 0) {
       return 0;
     }
     return Math.max(0, Math.min(this.activeQueueIndex, total - 1));
   }
 
-  private customKey(reqId: string, qId: string): string {
-    return `${reqId}::${qId}`;
-  }
-
-  private getCustomAnswer(reqId: string, qId: string): string {
-    const _rev = this.customAnswersRevision;
-    const val = this.customAnswersMap.get(this.customKey(reqId, qId));
-    return val !== undefined ? val : (_rev >= 0 ? '' : '');
-  }
-
-  private setCustomAnswer(reqId: string, qId: string, val: string): void {
-    const key = this.customKey(reqId, qId);
-    if (val.length === 0) {
-      this.customAnswersMap.delete(key);
-    } else {
-      this.customAnswersMap.set(key, val);
+  @Computed
+  get activeCard(): QueuedDecisionCard | null {
+    if (this.sortedDecisionQueue.length === 0) {
+      return null;
     }
-    this.customAnswersRevision = this.customAnswersRevision + 1;
+    return this.sortedDecisionQueue[this.activeIndex];
   }
 
-  private isOptionSelected(key: string): boolean {
-    return this.selectedMultiOptions.indexOf(key) >= 0;
-  }
-
-  private toggleMultiOption(key: string): void {
-    const idx = this.selectedMultiOptions.indexOf(key);
-    if (idx >= 0) {
-      const next: string[] = [];
-      for (let i = 0; i < this.selectedMultiOptions.length; i++) {
-        if (i !== idx) {
-          next.push(this.selectedMultiOptions[i]);
-        }
-      }
-      this.selectedMultiOptions = next;
-    } else {
-      const next: string[] = [];
-      for (let i = 0; i < this.selectedMultiOptions.length; i++) {
-        next.push(this.selectedMultiOptions[i]);
-      }
-      next.push(key);
-      this.selectedMultiOptions = next;
+  @Computed
+  get activePermissionDiff(): PermissionDiffPreviewData | null {
+    const card = this.activeCard;
+    if (card === null || card.kind !== 'permission') {
+      return null;
     }
+    return card.item.permissionDiffPreview;
+  }
+
+  @Computed
+  get visiblePermissionDiffLines(): PermissionDiffPreviewLine[] {
+    const diff = this.activePermissionDiff;
+    if (diff === null) {
+      return [];
+    }
+    if (this.isDiffExpanded || diff.lines.length <= COLLAPSED_DIFF_PREVIEW_LINES) {
+      return diff.lines;
+    }
+    return diff.lines.slice(0, COLLAPSED_DIFF_PREVIEW_LINES);
+  }
+
+  @Computed
+  get activeRouterRecommendation(): RouterRecommendationDto | null {
+    const card = this.activeCard;
+    if (card === null || card.kind !== 'permission' || card.item.requestId.length === 0) {
+      return null;
+    }
+    return this.store.findRouterRecommendation(card.item.requestId, this.store.selectedAgentId);
+  }
+
+  private getOrCreateCustomDraft(reqId: string, qId: string): OrbitCustomAnswerDraftModel {
+    return this.store.questionDrafts.getOrCreateCustomDraft(this.currentScopePrefix(), reqId, qId);
+  }
+
+  /**
+   * Unified question submission entrypoint shared by single-question single-select quick buttons,
+   * custom answer input, and multi-question forms. Delegates to `store.questionDrafts` so drafts
+   * & selections survive session switches while in-flight or failed and are cleared ONLY after
+   * daemon Ack confirmation succeeds (R3-10 / R4-10 / Nit 1).
+   */
+  private async submitQuestionAnswer(reqId: string, answers: string[][]): Promise<boolean> {
+    const targetHostId = this.store.selectedHostId;
+    const targetAgentId = this.store.selectedAgentId;
+    const scope = QuestionDraftCoordinator.scopePrefix(targetHostId, targetAgentId);
+    return await this.store.questionDrafts.submitAnswer(
+      scope,
+      reqId,
+      answers,
+      async (id: string, payload: string[][]): Promise<boolean> => {
+        return await this.store.answerQuestion(id, payload, targetHostId, targetAgentId);
+      }
+    );
+  }
+
+  private optionSelectionKey(reqId: string, qId: string, opt: string): string {
+    return this.store.questionDrafts.optionSelectionKey(this.currentScopePrefix(), reqId, qId, opt);
+  }
+
+  private isOptionSelected(reqId: string, qId: string, opt: string): boolean {
+    return this.store.questionDrafts.isOptionSelected(this.currentScopePrefix(), reqId, qId, opt);
+  }
+
+  private selectOption(reqId: string, q: QuestionItemDto, opt: string): void {
+    this.store.questionDrafts.selectOption(this.currentScopePrefix(), reqId, q, opt);
     this.store.triggerHapticPreset('selection');
+  }
+
+  private canSubmitQuestionForm(req: OrbitTimelineItemModel): boolean {
+    return this.store.questionDrafts.canSubmitQuestionForm(
+      this.currentScopePrefix(),
+      req.requestId,
+      req.questions
+    );
   }
 
   private permissionTargetPreview(item: OrbitTimelineItemModel): string {
@@ -185,43 +325,24 @@ export struct StickyDecisionDock {
   }
 
   private submitSingleCustomAnswer(reqId: string, qId: string): void {
-    const custom = this.getCustomAnswer(reqId, qId).trim();
+    const draft = this.getOrCreateCustomDraft(reqId, qId);
+    const custom = draft.text.trim();
     if (reqId.length === 0 || custom.length === 0) {
       return;
     }
-    this.setCustomAnswer(reqId, qId, '');
-    this.store.answerQuestion(reqId, [[custom]]);
+    void this.submitQuestionAnswer(reqId, [[custom]]);
   }
 
-  private submitMultiQuestion(req: OrbitTimelineItemModel): void {
-    const reqId = req.requestId;
-    const questions = req.questions;
-    if (reqId.length === 0 || questions.length === 0) {
+  private submitQuestionForm(req: OrbitTimelineItemModel): void {
+    const matrix = this.store.questionDrafts.buildFormAnswers(
+      this.currentScopePrefix(),
+      req.requestId,
+      req.questions
+    );
+    if (matrix === null) {
       return;
     }
-    const matrix: string[][] = [];
-    for (let qIdx = 0; qIdx < questions.length; qIdx++) {
-      const q = questions[qIdx];
-      const chosen: string[] = [];
-      for (let oIdx = 0; oIdx < q.options.length; oIdx++) {
-        const opt = q.options[oIdx];
-        const key = `${reqId}_${q.id}_${opt}`;
-        if (this.isOptionSelected(key)) {
-          chosen.push(opt);
-        }
-      }
-      const custom = this.getCustomAnswer(reqId, q.id).trim();
-      if (custom.length > 0) {
-        chosen.push(custom);
-        this.setCustomAnswer(reqId, q.id, '');
-      }
-      if (chosen.length === 0 && q.options.length > 0) {
-        chosen.push(q.options[0]);
-      }
-      matrix.push(chosen);
-    }
-    this.selectedMultiOptions = [];
-    this.store.answerQuestion(reqId, matrix);
+    void this.submitQuestionAnswer(req.requestId, matrix);
   }
 
   @Builder
@@ -252,7 +373,8 @@ export struct StickyDecisionDock {
         .onClick(() => {
           this.activeQueueIndex = (currentIdx - 1 + total) % total;
           this.isPreviewExpanded = false;
-          this.store.triggerHaptic('selection');
+          this.isDiffExpanded = false;
+          this.store.triggerHapticPreset('selection');
         })
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
@@ -269,10 +391,163 @@ export struct StickyDecisionDock {
         .onClick(() => {
           this.activeQueueIndex = (currentIdx + 1) % total;
           this.isPreviewExpanded = false;
-          this.store.triggerHaptic('selection');
+          this.isDiffExpanded = false;
+          this.store.triggerHapticPreset('selection');
         })
       }
       .alignItems(VerticalAlign.Center)
+    }
+  }
+
+  @Builder
+  private renderPermissionDiffPreview(diff: PermissionDiffPreviewData) {
+    Column({ space: OrbitTokens.SPACE_XS }) {
+      Row({ space: OrbitTokens.SPACE_XS }) {
+        SymbolGlyph($r('sys.symbol.arrow_left_arrow_right'))
+          .fontSize(12)
+          .fontColor([this.store.palette.iconSecondary])
+        Text(
+          diff.filePath.length > 0
+            ? stripWorkspacePrefix(diff.filePath, this.store.activeCwd)
+            : 'Proposed Diff'
+        )
+          .attributeModifier(orbitTextMono(this.store.palette.fgPrimary, FontWeight.Medium))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+
+        Button('Git', { type: ButtonType.Capsule, stateEffect: true })
+          .attributeModifier(
+            orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft)
+          )
+          .height(24)
+          .padding({ left: 8, right: 8 })
+          .onClick(() => {
+            this.store.openGitInspector(diff.filePath);
+          })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+      Column({ space: 1 }) {
+        ForEach(
+          this.visiblePermissionDiffLines,
+          (ln: PermissionDiffPreviewLine) => {
+            Text(ln.text)
+              .attributeModifier(
+                orbitTextMono(
+                  ln.kind === 'added'
+                    ? this.store.palette.statusDirect
+                    : ln.kind === 'removed'
+                      ? this.store.palette.statusDanger
+                      : ln.kind === 'hunk'
+                        ? this.store.palette.fgMuted
+                        : this.store.palette.fgSecondary
+                )
+              )
+              .width('100%')
+              .backgroundColor(
+                ln.kind === 'added'
+                  ? this.store.palette.diffAddedBg
+                  : ln.kind === 'removed'
+                    ? this.store.palette.diffRemovedBg
+                    : Color.Transparent
+              )
+              .padding({ left: 4, right: 4 })
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          },
+          (ln: PermissionDiffPreviewLine): string => ln.key
+        )
+      }
+      .width('100%')
+
+      if (diff.totalLines > COLLAPSED_DIFF_PREVIEW_LINES) {
+        Text(
+          this.isDiffExpanded
+            ? 'Collapse diff preview'
+            : `Show all ${diff.totalLines} diff lines`
+        )
+          .attributeModifier(orbitTextMeta(this.store.palette.accentPrimary, FontWeight.Medium))
+          .padding({ top: 2 })
+          .onClick(() => {
+            this.isDiffExpanded = !this.isDiffExpanded;
+            this.store.triggerHapticPreset('selection');
+          })
+      }
+    }
+    .width('100%')
+    .padding(OrbitTokens.SPACE_SM)
+    .backgroundColor(this.store.palette.code)
+    .borderRadius(OrbitTokens.RADIUS_SM)
+    .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  private renderRecommendationBanner(perm: OrbitTimelineItemModel) {
+    if (this.activeRouterRecommendation !== null) {
+      Row({ space: OrbitTokens.SPACE_SM }) {
+        SymbolGlyph($r('sys.symbol.checkmark_shield'))
+          .fontSize(13)
+          .fontColor([
+            this.activeRouterRecommendation.decision.toLowerCase().indexOf('deny') >= 0
+              ? this.store.palette.statusDanger
+              : this.store.palette.statusDirect
+          ])
+        Column({ space: 2 }) {
+          Text(`Router recommends: ${formatPermissionDecisionLabel(this.activeRouterRecommendation.decision)}`)
+            .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Medium))
+          if (this.activeRouterRecommendation.reason.trim().length > 0) {
+            Text(this.activeRouterRecommendation.reason.trim())
+              .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+      }
+      .width('100%')
+      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 6, bottom: 6 })
+      .backgroundColor(
+        this.activeRouterRecommendation.decision.toLowerCase().indexOf('deny') >= 0
+          ? this.store.palette.statusDangerSoft
+          : this.store.palette.statusDirectSoft
+      )
+      .borderRadius(OrbitTokens.RADIUS_SM)
+      .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+      .alignItems(VerticalAlign.Top)
+    } else if (perm.guardianAssessment !== null) {
+      Row({ space: OrbitTokens.SPACE_SM }) {
+        SymbolGlyph($r('sys.symbol.security_shield'))
+          .fontSize(13)
+          .fontColor([
+            perm.guardianAssessment.risk_level === 'high'
+              ? this.store.palette.statusDanger
+              : perm.guardianAssessment.risk_level === 'medium'
+                ? this.store.palette.statusWarning
+                : this.store.palette.statusDirect
+          ])
+        Column({ space: 2 }) {
+          Text(`Guardian · ${perm.guardianAssessment.risk_level} risk (${perm.guardianAssessment.decision})`)
+            .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Medium))
+          if (perm.guardianAssessment.reason.trim().length > 0) {
+            Text(perm.guardianAssessment.reason.trim())
+              .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+      }
+      .width('100%')
+      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 6, bottom: 6 })
+      .backgroundColor(this.store.palette.recessed)
+      .borderRadius(OrbitTokens.RADIUS_SM)
+      .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+      .alignItems(VerticalAlign.Top)
     }
   }
 
@@ -284,16 +559,16 @@ export struct StickyDecisionDock {
         (opt: string) => {
           Button({ type: ButtonType.Normal, stateEffect: true }) {
             Row({ space: OrbitTokens.SPACE_SM }) {
-              if (q.is_multi_select || qItem.questions.length > 1) {
-                Checkbox({ name: `${reqId}_${q.id}_${opt}` })
-                  .select(this.isOptionSelected(`${reqId}_${q.id}_${opt}`))
+              if (q.is_multi_select) {
+                Checkbox({ name: this.optionSelectionKey(reqId, q.id, opt) })
+                  .select(this.isOptionSelected(reqId, q.id, opt))
                   .selectedColor(this.store.palette.accentPrimaryFill)
                   .width(18)
                   .height(18)
                   .hitTestBehavior(HitTestMode.None)
               } else {
-                Radio({ value: opt, group: `${reqId}_${q.id}` })
-                  .checked(this.isOptionSelected(`${reqId}_${q.id}_${opt}`))
+                Radio({ value: opt, group: `${this.currentScopePrefix()}::${reqId}::${q.id}` })
+                  .checked(this.isOptionSelected(reqId, q.id, opt))
                   .width(18)
                   .height(18)
                   .hitTestBehavior(HitTestMode.None)
@@ -302,7 +577,7 @@ export struct StickyDecisionDock {
               Text(opt)
                 .attributeModifier(
                   orbitTextSubhead(
-                    this.isOptionSelected(`${reqId}_${q.id}_${opt}`)
+                    this.isOptionSelected(reqId, q.id, opt)
                       ? this.store.palette.accentPrimary
                       : this.store.palette.fgPrimary,
                     FontWeight.Normal
@@ -323,14 +598,14 @@ export struct StickyDecisionDock {
             bottom: OrbitTokens.SPACE_SM
           })
           .backgroundColor(
-            this.isOptionSelected(`${reqId}_${q.id}_${opt}`)
+            this.isOptionSelected(reqId, q.id, opt)
               ? this.store.palette.accentPrimarySoft
               : this.store.palette.subtleSurface
           )
           .borderRadius(OrbitTokens.RADIUS_MD)
           .border({
             width: OrbitTokens.HAIRLINE,
-            color: this.isOptionSelected(`${reqId}_${q.id}_${opt}`)
+            color: this.isOptionSelected(reqId, q.id, opt)
               ? this.store.palette.accentPrimary
               : this.store.palette.hairline
           })
@@ -339,14 +614,13 @@ export struct StickyDecisionDock {
               return;
             }
             if (!q.is_multi_select && qItem.questions.length === 1) {
-              this.setCustomAnswer(reqId, q.id, '');
-              this.store.answerQuestion(reqId, [[opt]]);
+              void this.submitQuestionAnswer(reqId, [[opt]]);
             } else {
-              this.toggleMultiOption(`${reqId}_${q.id}_${opt}`);
+              this.selectOption(reqId, q, opt);
             }
           })
         },
-        (opt: string) => `${q.id}_${opt}`
+        (opt: string): string => `${q.id}_${opt}`
       )
     }
     .width('100%')
@@ -373,29 +647,35 @@ export struct StickyDecisionDock {
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      Column({ space: 4 }) {
-        Text(this.permissionTargetPreview(perm))
-          .attributeModifier(orbitTextMono(this.store.palette.fgPrimary))
-          .copyOption(CopyOptions.LocalDevice)
-          .width('100%')
-          .maxLines(this.isPreviewExpanded ? 24 : 3)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      this.renderRecommendationBanner(perm)
 
-        if (this.permissionTargetPreview(perm).length > 100) {
-          Text(this.isPreviewExpanded ? 'Show less' : 'Tap to inspect full command')
-            .attributeModifier(orbitTextMeta(this.store.palette.accentPrimary, FontWeight.Medium))
+      if (this.activePermissionDiff !== null) {
+        this.renderPermissionDiffPreview(this.activePermissionDiff)
+      } else {
+        Column({ space: 4 }) {
+          Text(this.permissionTargetPreview(perm))
+            .attributeModifier(orbitTextMono(this.store.palette.fgPrimary))
+            .copyOption(CopyOptions.LocalDevice)
+            .width('100%')
+            .maxLines(this.isPreviewExpanded ? 24 : 3)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+          if (this.permissionTargetPreview(perm).length > 100) {
+            Text(this.isPreviewExpanded ? 'Show less' : 'Tap to inspect full command')
+              .attributeModifier(orbitTextMeta(this.store.palette.accentPrimary, FontWeight.Medium))
+          }
         }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .padding(OrbitTokens.SPACE_SM)
+        .backgroundColor(this.store.palette.code)
+        .borderRadius(OrbitTokens.RADIUS_SM)
+        .onClick(() => {
+          if (this.permissionTargetPreview(perm).length > 100) {
+            this.isPreviewExpanded = !this.isPreviewExpanded;
+          }
+        })
       }
-      .width('100%')
-      .alignItems(HorizontalAlign.Start)
-      .padding(OrbitTokens.SPACE_SM)
-      .backgroundColor(this.store.palette.code)
-      .borderRadius(OrbitTokens.RADIUS_SM)
-      .onClick(() => {
-        if (this.permissionTargetPreview(perm).length > 100) {
-          this.isPreviewExpanded = !this.isPreviewExpanded;
-        }
-      })
 
       Row({ space: OrbitTokens.SPACE_SM }) {
         ForEach(
@@ -429,7 +709,7 @@ export struct StickyDecisionDock {
                 }
               })
           },
-          (dec: string) => `${perm.requestId.length > 0 ? perm.requestId : perm.seq}_${dec}`
+          (dec: string): string => `${perm.requestId.length > 0 ? perm.requestId : perm.seq}_${dec}`
         )
       }
       .width('100%')
@@ -484,7 +764,6 @@ export struct StickyDecisionDock {
               .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
               .width('100%')
 
-            // Natural-height unclipped Column for <= 6 options; bounded Scroll only when > 6
             if (q.options.length <= 6) {
               this.renderQuestionOptionsList(qItem.requestId, qItem, q)
             } else {
@@ -496,85 +775,59 @@ export struct StickyDecisionDock {
               .width('100%')
             }
 
-            // Optional "Custom answer…" text input row
-            Row({ space: OrbitTokens.SPACE_SM }) {
-              TextInput({
-                placeholder: $r('app.string.decision_custom_answer_placeholder'),
-                text: this.getCustomAnswer(qItem.requestId, q.id)
-              })
-                .attributeModifier(
-                  orbitInputSubhead(
-                    this.store.palette.fgPrimary,
-                    this.store.palette.fgMuted,
-                    this.store.palette.code
-                  )
-                )
-                .height(OrbitTokens.HIT_COMPACT)
-                .borderRadius(OrbitTokens.RADIUS_SM)
-                .border({
-                  width: OrbitTokens.HAIRLINE,
-                  color: this.store.palette.hairline
-                })
-                .layoutWeight(1)
-                .onChange((val: string) => {
-                  this.setCustomAnswer(qItem.requestId, q.id, val);
-                })
-                .onSubmit(() => {
-                  if (!q.is_multi_select && qItem.questions.length === 1) {
-                    this.submitSingleCustomAnswer(qItem.requestId, q.id);
-                  }
-                })
-
-              if (!q.is_multi_select && qItem.questions.length === 1) {
-                Button('Send')
-                  .attributeModifier(
-                    orbitButtonMeta(
-                      this.getCustomAnswer(qItem.requestId, q.id).trim().length > 0
-                        ? this.store.palette.onAccent
-                        : this.store.palette.fgMuted,
-                      this.getCustomAnswer(qItem.requestId, q.id).trim().length > 0
-                        ? this.store.palette.accentPrimaryFill
-                        : this.store.palette.subtleSurface
-                    )
-                  )
-                  .height(OrbitTokens.HIT_COMPACT)
-                  .borderRadius(OrbitTokens.RADIUS_SM)
-                  .onClick(() => {
-                    this.submitSingleCustomAnswer(qItem.requestId, q.id);
-                  })
+            CustomAnswerInputRow({
+              draft: this.getOrCreateCustomDraft(qItem.requestId, q.id),
+              showSendButton: !q.is_multi_select && qItem.questions.length === 1,
+              onSubmitSingle: () => {
+                this.submitSingleCustomAnswer(qItem.requestId, q.id);
               }
-            }
-            .width('100%')
+            })
 
             if (q.is_multi_select && qItem.questions.length === 1) {
               Button('Submit Selection')
                 .attributeModifier(
-                  orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
+                  orbitButtonSubhead(
+                    this.canSubmitQuestionForm(qItem)
+                      ? this.store.palette.onAccent
+                      : this.store.palette.fgMuted,
+                    this.canSubmitQuestionForm(qItem)
+                      ? this.store.palette.accentPrimaryFill
+                      : this.store.palette.subtleSurface
+                  )
                 )
                 .height(OrbitTokens.HIT_MIN)
                 .width('100%')
                 .borderRadius(OrbitTokens.RADIUS_MD)
+                .enabled(this.canSubmitQuestionForm(qItem))
                 .onClick(() => {
-                  this.submitMultiQuestion(qItem);
+                  this.submitQuestionForm(qItem);
                 })
             }
           }
           .alignItems(HorizontalAlign.Start)
           .width('100%')
         },
-        (q: QuestionItemDto) => q.id
+        (q: QuestionItemDto): string => q.id
       )
 
       if (qItem.questions.length > 1) {
         Button('Submit Answers')
           .attributeModifier(
-            orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
+            orbitButtonSubhead(
+              this.canSubmitQuestionForm(qItem)
+                ? this.store.palette.onAccent
+                : this.store.palette.fgMuted,
+              this.canSubmitQuestionForm(qItem)
+                ? this.store.palette.accentPrimaryFill
+                : this.store.palette.subtleSurface
+            )
           )
           .height(OrbitTokens.HIT_MIN)
           .width('100%')
           .borderRadius(OrbitTokens.RADIUS_MD)
+          .enabled(this.canSubmitQuestionForm(qItem))
           .onClick(() => {
-            this.submitMultiQuestion(qItem);
+            this.submitQuestionForm(qItem);
           })
       }
     }
@@ -589,19 +842,19 @@ export struct StickyDecisionDock {
   }
 
   build() {
-    if (this.decisionQueue.length > 0) {
+    if (this.activeCard !== null) {
       Column() {
-        if (this.decisionQueue[this.activeIndex].kind === 'permission') {
+        if (this.activeCard.kind === 'permission') {
           this.renderPermissionCard(
-            this.decisionQueue[this.activeIndex].item,
+            this.activeCard.item,
             this.activeIndex,
-            this.decisionQueue.length
+            this.sortedDecisionQueue.length
           )
         } else {
           this.renderQuestionCard(
-            this.decisionQueue[this.activeIndex].item,
+            this.activeCard.item,
             this.activeIndex,
-            this.decisionQueue.length
+            this.sortedDecisionQueue.length
           )
         }
       }

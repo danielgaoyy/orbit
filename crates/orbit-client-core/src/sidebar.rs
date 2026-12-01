@@ -1707,6 +1707,7 @@ mod tests {
             read_seq: if is_unread { 2 } else { 5 },
             is_unread,
             queued_prompts: Vec::new(),
+            rejected_queue_ids: Vec::new(),
             handle: None,
             cluster_suggestion: None,
             worktree_branch: None,

@@ -454,6 +454,70 @@ export class OrbitComposerStore {
     }
   }
 
+  /**
+   * Unconditionally merges text (and optional slash directive) into a specific `(hostId, agentId)`
+   * draft scope — even when the user has already switched to another session — so queued-prompt
+   * edit handoff (R4-07) and failed idle-send restoration (R4-09) NEVER drop text or overwrite
+   * text newly typed in the origin scope.
+   */
+  public mergeTextIntoScope(
+    hostId: string,
+    agentId: string,
+    textToMerge: string,
+    prepend: boolean,
+    slashDirective: string = '',
+    nowMs: number = Date.now()
+  ): void {
+    const scopeKey = composerDraftScopeKey(hostId, agentId);
+    if (!isValidScopeKey(scopeKey)) {
+      return;
+    }
+    const cleanSlash = slashDirective.trim();
+    if (scopeKey === this.activeScopeKey) {
+      if (textToMerge.length > 0) {
+        if (this.text.trim().length > 0) {
+          this.text = prepend ? `${textToMerge}\n${this.text}` : `${this.text}\n${textToMerge}`;
+        } else {
+          this.text = textToMerge;
+        }
+      }
+      if (cleanSlash.length > 0 && this.slashDirective.trim().length === 0) {
+        this.slashDirective = cleanSlash;
+      }
+      this.markDirtyAndSchedule();
+      this.flushNow(nowMs);
+      return;
+    }
+    const existing = this.draftsByScope.get(scopeKey);
+    const prevText = existing?.text ?? '';
+    let nextText = prevText;
+    if (textToMerge.length > 0) {
+      if (prevText.trim().length > 0) {
+        nextText = prepend ? `${textToMerge}\n${prevText}` : `${prevText}\n${textToMerge}`;
+      } else {
+        nextText = textToMerge;
+      }
+    }
+    const prevSlash = existing?.slashDirective ?? '';
+    const nextSlash = prevSlash.trim().length > 0 ? prevSlash : cleanSlash;
+    const candidate: PersistedScopeDraftDto = {
+      updatedAt: nowMs,
+      text: nextText.length > 0 ? nextText : undefined,
+      slashDirective: nextSlash.length > 0 ? nextSlash : undefined,
+      sideQuestionDraft: existing?.sideQuestionDraft,
+      pastedAttachments: existing?.pastedAttachments,
+      diffQuotes: existing?.diffQuotes,
+      contextItems: existing?.contextItems,
+      inlineMentions: existing?.inlineMentions
+    };
+    const sanitized = sanitizeScopeDraft(candidate, nowMs);
+    if (sanitized !== null) {
+      this.draftsByScope.set(scopeKey, sanitized);
+      this.dirty = true;
+      this.flushNow(nowMs);
+    }
+  }
+
   public getDraftForScope(scopeKey: string): PersistedScopeDraftDto | null {
     const found = this.draftsByScope.get(scopeKey);
     return found !== undefined ? found : null;

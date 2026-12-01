@@ -1,0 +1,13 @@
+{
+  "agent_id": "ag_1",
+  "effort": "high",
+  "fast_mode": false,
+  "handle": "reviewer",
+  "host_id": "replay-host",
+  "labels": {
+    "role": "reviewer"
+  },
+  "mode": "accept_edits",
+  "model": "claude-opus-5-5",
+  "title": "Renamed"
+}

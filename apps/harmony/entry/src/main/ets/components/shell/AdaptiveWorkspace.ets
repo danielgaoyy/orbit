@@ -1324,8 +1324,8 @@ export struct AdaptiveWorkspace {
           backgroundColor: this.modalSheetBgColor()
         })
 
-      // True Full-Screen Edge-to-Edge Lightbox Host for `image_viewer` & `diagram_viewer` (P1-9 + R3-P1-8).
-      // Keyed by `activeLightboxPresentationId` via `ForEach` so consecutive image->diagram swaps
+      // True Full-Screen Edge-to-Edge Lightbox Host for `image_viewer` & `diagram_viewer` (diagrams + math) (P1-9 + R3-P1-8 + PM-01).
+      // Keyed by `activeLightboxPresentationId` via `ForEach` so consecutive image->diagram->math swaps
       // mount a fresh `OrbitModalContentRouter` capturing the new immutable `presentationId`.
       if (this.store.shellStore.isLightboxPresented && this.store.shellStore.modalRoute !== null) {
         Column() {
@@ -1336,6 +1336,9 @@ export struct AdaptiveWorkspace {
                 route: this.store.shellStore.modalRoute,
                 presentationId: lbId,
                 onClose: (id: number) => {
+                  this.shellStore.closeModalByPresentationId(id);
+                },
+                onNativeDisappear: (id: number) => {
                   this.shellStore.closeModalByPresentationId(id);
                 }
               })

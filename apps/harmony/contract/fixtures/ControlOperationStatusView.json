@@ -1,0 +1,30 @@
+{
+  "agent_id": "ag_1",
+  "aggregate_status": "partially_applied",
+  "error": "session/set_model rejected (-32602): model unavailable",
+  "found": true,
+  "items": [
+    {
+      "field": "mode",
+      "item_index": 0,
+      "method": "session/set_mode",
+      "resolved_at_shim_seq": 42,
+      "rpc_id": "101",
+      "rpc_id_num": 101,
+      "status": "applied",
+      "target_value": "\"plan\""
+    },
+    {
+      "error": "session/set_model rejected (-32602): model unavailable",
+      "field": "model",
+      "item_index": 1,
+      "method": "session/set_model",
+      "resolved_at_shim_seq": 43,
+      "rpc_id": "102",
+      "rpc_id_num": 102,
+      "status": "rejected",
+      "target_value": "bad-model"
+    }
+  ],
+  "op_id": "ctrl_sample_01"
+}

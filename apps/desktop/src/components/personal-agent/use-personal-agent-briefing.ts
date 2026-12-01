@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
-  type HostDetailView,
   type PersonalAgentActivityEntry,
   type PersonalAgentBriefingView,
   orbitIpc,
@@ -9,9 +8,14 @@ import { orbitActions, subscribeOrbitTopics, useOrbitSelector } from "@/state/or
 import { selectPersonalAgentRef } from "@/state/selectors/personal-agent-selectors";
 import {
   type SinceLastVisitSummary,
+  computeActivityTriggerSignature,
   computeSinceLastVisitSummary,
+  createPersonalAgentActivityCoordinator,
   filterActivityForPersonalAgent,
+  getHostActivityEpoch,
 } from "./personal-agent-briefing-model";
+
+export { computeActivityTriggerSignature };
 
 const BRIEFING_THROTTLE_MS = 160;
 const ACTIVITY_THROTTLE_MS = 750;
@@ -20,18 +24,18 @@ const LAST_VISIT_STORAGE_KEY = "orbit.desktop.pa.last_visit_ms.v1";
 
 interface BriefingStoreSnapshot {
   briefing: PersonalAgentBriefingView | null;
-  activity: PersonalAgentActivityEntry[];
+  activityByHost: Readonly<Record<string, readonly PersonalAgentActivityEntry[]>>;
+  activityLoadingByHost: Readonly<Record<string, boolean>>;
   loading: boolean;
-  activityLoading: boolean;
 }
 
 const EMPTY_ACTIVITY: PersonalAgentActivityEntry[] = [];
 
 let currentSnapshot: BriefingStoreSnapshot = {
   briefing: null,
-  activity: EMPTY_ACTIVITY,
+  activityByHost: {},
+  activityLoadingByHost: {},
   loading: false,
-  activityLoading: false,
 };
 
 const listeners = new Set<() => void>();
@@ -41,7 +45,6 @@ let activityConsumerCount = 0;
 let briefingTimerId: number | null = null;
 let briefingReqSeq = 0;
 let activityTimerId: number | null = null;
-let activityReqSeq = 0;
 let lastActivitySignature = "";
 let lastActivityHostId: string | null = null;
 
@@ -56,23 +59,26 @@ function updateSnapshot(patch: Partial<BriefingStoreSnapshot>): void {
   emitChange();
 }
 
-function computeActivityTriggerSignature(hostDetails: Record<string, HostDetailView>): string {
-  const parts: string[] = [];
-  for (const [hostId, detail] of Object.entries(hostDetails)) {
-    const permIds = (detail.pending_permissions ?? [])
-      .map((p) => `${p.agent_id}:${p.request_id}:${p.router_recommendation?.decision ?? ""}`)
-      .join(",");
-    let maxSeq = 0;
-    let runningCount = 0;
-    let awaitingCount = 0;
-    for (const ag of detail.agents) {
-      if (ag.latest_seq > maxSeq) maxSeq = ag.latest_seq;
-      if (ag.is_running) runningCount += 1;
-      if (ag.is_awaiting_permission) awaitingCount += 1;
-    }
-    parts.push(`${hostId}|${permIds}|${detail.agents.length}|${maxSeq}|${runningCount}|${awaitingCount}`);
-  }
-  return parts.sort().join(";");
+const activityCoordinator = createPersonalAgentActivityCoordinator({
+  onChange: ({ activityByHost, loadingByHost }) => {
+    updateSnapshot({
+      activityByHost,
+      activityLoadingByHost: loadingByHost,
+    });
+  },
+});
+
+function resolveActivityHostId(
+  explicitHostId?: string | null,
+): string | null {
+  const snap = orbitActions.getSnapshot();
+  const pa = selectPersonalAgentRef(snap);
+  return (
+    explicitHostId ??
+    pa?.hostId ??
+    currentSnapshot.briefing?.personal_agent?.host_id ??
+    null
+  );
 }
 
 async function fetchBriefingNow(): Promise<void> {
@@ -92,30 +98,25 @@ async function fetchBriefingNow(): Promise<void> {
   }
 }
 
-async function fetchActivityNow(explicitHostId?: string | null): Promise<void> {
+async function fetchActivityNow(
+  explicitHostId?: string | null,
+  options?: { force?: boolean },
+): Promise<void> {
   const snap = orbitActions.getSnapshot();
-  const pa = selectPersonalAgentRef(snap);
-  const hostId = explicitHostId ?? pa?.hostId ?? currentSnapshot.briefing?.personal_agent?.host_id ?? null;
+  const hostId = resolveActivityHostId(explicitHostId);
   if (!hostId) {
-    if (currentSnapshot.activity.length > 0 || currentSnapshot.activityLoading) {
-      updateSnapshot({ activity: EMPTY_ACTIVITY, activityLoading: false });
-    }
+    lastActivityHostId = null;
     return;
   }
 
-  const reqId = ++activityReqSeq;
   lastActivityHostId = hostId;
-  if (currentSnapshot.activity.length === 0 && !currentSnapshot.activityLoading) {
-    updateSnapshot({ activityLoading: true });
-  }
-  try {
-    const entries = await orbitIpc.listPersonalAgentActivity(hostId, ACTIVITY_FETCH_LIMIT);
-    if (reqId !== activityReqSeq) return;
-    updateSnapshot({ activity: entries ?? EMPTY_ACTIVITY, activityLoading: false });
-  } catch {
-    if (reqId !== activityReqSeq) return;
-    updateSnapshot({ activityLoading: false });
-  }
+  const hostEpoch = getHostActivityEpoch(snap.hostDetails[hostId]);
+  await activityCoordinator.fetchHost(
+    hostId,
+    hostEpoch,
+    (targetHostId) => orbitIpc.listPersonalAgentActivity(targetHostId, ACTIVITY_FETCH_LIMIT),
+    options,
+  );
 }
 
 function scheduleBriefingRefresh(immediate = false): void {
@@ -138,25 +139,41 @@ function scheduleBriefingRefresh(immediate = false): void {
   }, BRIEFING_THROTTLE_MS);
 }
 
-function scheduleActivityRefresh(immediate = false): void {
+function scheduleActivityRefresh(immediate = false, options?: { force?: boolean }): void {
   if (activityConsumerCount <= 0) return;
+  const hostId = resolveActivityHostId();
+  let delayMs = immediate ? 0 : ACTIVITY_THROTTLE_MS;
+  if (hostId && !options?.force) {
+    const snap = orbitActions.getSnapshot();
+    activityCoordinator.reconcileHostEpoch(hostId, getHostActivityEpoch(snap.hostDetails[hostId]));
+    const backoffDelay = activityCoordinator.getDelayMs(hostId);
+    if (backoffDelay === null) {
+      // RPC is unsupported by this daemon version; stay paused until host reconnects/upgrades.
+      return;
+    }
+    if (backoffDelay > delayMs) {
+      delayMs = backoffDelay;
+    }
+  }
   if (typeof window === "undefined") {
-    void fetchActivityNow();
+    if (delayMs === 0) {
+      void fetchActivityNow(hostId, options);
+    }
     return;
   }
-  if (immediate) {
+  if (delayMs === 0) {
     if (activityTimerId !== null) {
       window.clearTimeout(activityTimerId);
       activityTimerId = null;
     }
-    void fetchActivityNow();
+    void fetchActivityNow(hostId, options);
     return;
   }
   if (activityTimerId !== null) return;
   activityTimerId = window.setTimeout(() => {
     activityTimerId = null;
-    void fetchActivityNow();
-  }, ACTIVITY_THROTTLE_MS);
+    void fetchActivityNow(undefined, options);
+  }, delayMs);
 }
 
 function onFleetStoreChanged(): void {
@@ -164,11 +181,18 @@ function onFleetStoreChanged(): void {
   if (activityConsumerCount > 0) {
     const snap = orbitActions.getSnapshot();
     const pa = selectPersonalAgentRef(snap);
-    const nextSig = computeActivityTriggerSignature(snap.hostDetails);
+    const activeHostId = pa?.hostId ?? currentSnapshot.briefing?.personal_agent?.host_id ?? null;
+    const epochReset = activeHostId
+      ? activityCoordinator.reconcileHostEpoch(
+          activeHostId,
+          getHostActivityEpoch(snap.hostDetails[activeHostId]),
+        )
+      : false;
+    const nextSig = computeActivityTriggerSignature(snap.hostDetails, pa);
     const hostChanged = (pa?.hostId ?? null) !== lastActivityHostId;
-    if (hostChanged || nextSig !== lastActivitySignature) {
+    if (hostChanged || epochReset || nextSig !== lastActivitySignature) {
       lastActivitySignature = nextSig;
-      scheduleActivityRefresh(hostChanged);
+      scheduleActivityRefresh(hostChanged || epochReset);
     }
   }
 }
@@ -213,9 +237,9 @@ function getBriefingSnapshot(): BriefingStoreSnapshot {
 export function refreshPersonalAgentBriefing(opts?: { includeActivity?: boolean }): void {
   scheduleBriefingRefresh(true);
   if (opts?.includeActivity) {
-    void fetchActivityNow();
+    void fetchActivityNow(undefined, { force: true });
   } else if (activityConsumerCount > 0) {
-    scheduleActivityRefresh(true);
+    scheduleActivityRefresh(true, { force: true });
   }
 }
 
@@ -250,7 +274,11 @@ export function usePersonalAgentBriefing(opts?: {
   useEffect(() => {
     if (!includeActivity) return;
     activityConsumerCount += 1;
-    lastActivitySignature = computeActivityTriggerSignature(orbitActions.getSnapshot().hostDetails);
+    const snap = orbitActions.getSnapshot();
+    lastActivitySignature = computeActivityTriggerSignature(
+      snap.hostDetails,
+      paHostId && paAgentId ? { hostId: paHostId, agentId: paAgentId } : null,
+    );
     void fetchActivityNow(paHostId);
     return () => {
       activityConsumerCount = Math.max(0, activityConsumerCount - 1);
@@ -261,16 +289,25 @@ export function usePersonalAgentBriefing(opts?: {
     };
   }, [includeActivity, paHostId, paAgentId]);
 
+  const activeActivityHostId = paHostId ?? snap.briefing?.personal_agent?.host_id ?? null;
+  const hostActivity = activeActivityHostId
+    ? (snap.activityByHost[activeActivityHostId] ?? EMPTY_ACTIVITY)
+    : EMPTY_ACTIVITY;
+  const hostActivityLoading = activeActivityHostId
+    ? Boolean(snap.activityLoadingByHost[activeActivityHostId])
+    : false;
+
   const filteredActivity = useMemo(
     () =>
       includeActivity
         ? filterActivityForPersonalAgent(
-            snap.activity,
+            hostActivity,
             snap.briefing,
             paHostId && paAgentId ? { hostId: paHostId, agentId: paAgentId } : null,
+            activeActivityHostId,
           )
         : EMPTY_ACTIVITY,
-    [includeActivity, snap.activity, snap.briefing, paHostId, paAgentId],
+    [includeActivity, hostActivity, snap.briefing, paHostId, paAgentId, activeActivityHostId],
   );
 
   const refresh = useCallback((refreshOpts?: { includeActivity?: boolean }) => {
@@ -283,7 +320,7 @@ export function usePersonalAgentBriefing(opts?: {
     briefing: enabled ? snap.briefing : null,
     activity: filteredActivity,
     loading: enabled ? snap.loading : false,
-    activityLoading: includeActivity ? snap.activityLoading : false,
+    activityLoading: includeActivity ? hostActivityLoading : false,
     refresh,
   };
 }

@@ -424,3 +424,22 @@ async fn duplicate_markdown_id_and_cjk_budget_degrade_gracefully() -> Result<()>
     assert!(!ctx.ends_with("- \n</orbit_project_memory>"));
     Ok(())
 }
+
+#[tokio::test]
+async fn changed_ignores_deleted_workspace_directory_not_found() -> Result<()> {
+    let engine = MemoryEngine::new(
+        Arc::new(OrbitStore::open_in_memory()?),
+        MemoryEmbeddingConfig::default(),
+        None,
+    );
+    let missing = std::env::temp_dir().join(format!(
+        "orbit_deleted_worktree_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    assert!(!missing.exists());
+    let missing_str = missing.to_str().context("missing path utf8")?;
+    engine
+        .changed(missing_str, vec!["src/lib.rs".into()])
+        .await?;
+    Ok(())
+}

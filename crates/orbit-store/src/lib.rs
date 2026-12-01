@@ -12546,6 +12546,8 @@ impl OrbitStore {
         let updated_rows = tx.execute(
             "UPDATE agents
              SET latest_seq = ?1,
+                 read_seq = MIN(read_seq, ?1),
+                 attention_state = CASE WHEN ?1 = 0 THEN 'none' ELSE attention_state END,
                  timeline_epoch = timeline_epoch + 1,
                  persistence_ref = NULL,
                  status_json = ?2,
@@ -22144,5 +22146,116 @@ mod tests {
             "legacy subagent with only seq=1 initial prompt must stay None"
         );
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn rewind_agent_timeline_clamps_read_seq_and_resets_attention_at_zero() {
+        let store = OrbitStore::open_in_memory().expect("in-memory store");
+        let now = Utc::now();
+        let aid = "ag_rewind_read_seq";
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_rewind".into(),
+                title: "Rewind WS".into(),
+                cwd: "/tmp/rewind".into(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("upsert workspace");
+        let summary = AgentSummary {
+            agent_id: aid.into(),
+            workspace_id: "ws_rewind".into(),
+            cwd: "/tmp/rewind".into(),
+            title: "Rewind Test".into(),
+            provider: ProviderKind::ClaudeCode,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Default,
+            status: AgentStatus::Idle,
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 0,
+            timeline_epoch: 1,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::Finished,
+            last_activity_at: None,
+            last_human_prompt_at: None,
+            queued_prompts: vec![],
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        };
+        store.upsert_agent(&summary, None).expect("upsert agent");
+
+        let ev1 = store
+            .append_timeline_event(
+                aid,
+                1,
+                Some("t1"),
+                TimelinePayload::UserPrompt {
+                    message_id: "u1".into(),
+                    text: "first".into(),
+                    badges: vec![],
+                },
+            )
+            .expect("ev1");
+        let ev2 = store
+            .append_timeline_event(
+                aid,
+                1,
+                Some("t2"),
+                TimelinePayload::UserPrompt {
+                    message_id: "u2".into(),
+                    text: "second".into(),
+                    badges: vec![],
+                },
+            )
+            .expect("ev2");
+        store
+            .mark_agent_read_seq(aid, Some(500))
+            .expect("mark read 500");
+
+        // Partial rewind before ev2: latest_seq drops to ev1.seq, read_seq clamps to ev1.seq.
+        let partial = store
+            .rewind_agent_timeline(aid, ev2.seq)
+            .expect("partial rewind")
+            .expect("agent exists");
+        assert_eq!(partial.agent.latest_seq, ev1.seq);
+        assert_eq!(partial.agent.read_seq, ev1.seq);
+
+        // Full rewind before ev1: latest_seq -> 0, read_seq -> 0, attention -> None.
+        let full = store
+            .rewind_agent_timeline(aid, ev1.seq)
+            .expect("full rewind")
+            .expect("agent exists");
+        assert_eq!(full.agent.latest_seq, 0);
+        assert_eq!(full.agent.read_seq, 0);
+        assert_eq!(full.agent.attention, AttentionState::None);
     }
 }

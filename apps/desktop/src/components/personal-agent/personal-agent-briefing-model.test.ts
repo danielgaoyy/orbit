@@ -10,13 +10,19 @@ import type {
   RouterHostCapabilities,
 } from "../../lib/orbit-ipc.ts";
 import {
+  ACTIVITY_BACKOFF_SCHEDULE_MS,
   type LiveBriefingAgentCard,
   buildDefaultRouterConfig,
+  computeActivityTriggerSignature,
   computeSinceLastVisitSummary,
+  createActivityFetchBackoffController,
+  createPersonalAgentActivityCoordinator,
   filterActivityForPersonalAgent,
   findLiveBriefingGoal,
   findLiveBriefingTimer,
   formatBriefingElapsed,
+  getHostActivityEpoch,
+  isUnsupportedPersonalAgentActivityError,
   partitionBriefingWorkers,
   resolveEffectiveBriefingWorkerStatus,
   selectRecommendedRouterHost,
@@ -798,5 +804,317 @@ describe("personal-agent-briefing-model", () => {
     assert.equal(findLiveBriefingGoal(doneGoalItem, hostDetails), null);
     assert.equal(findLiveBriefingTimer(armedTimerItem, hostDetails)?.timer_id, "tm_armed");
     assert.equal(findLiveBriefingTimer(firedTimerItem, hostDetails), null);
+  });
+
+  it("ignores unrelated child latest_seq churn in computeActivityTriggerSignature while tracking relevant changes", () => {
+    const pa = { hostId: "h_mac", agentId: "pa_1" };
+    const makeDetails = (overrides: {
+      paSeq?: number;
+      workerSeq?: number;
+      workerRunning?: boolean;
+      workerAwaiting?: boolean;
+      pendingCount?: number;
+      extraWorker?: boolean;
+    }): Record<string, HostDetailView> => ({
+      h_mac: {
+        host: {
+          host_id: "h_mac",
+          connection_state: "online",
+          daemon_version: "0.11.16",
+          daemon_protocol_version: 2,
+        } as unknown as HostDetailView["host"],
+        agents: [
+          makeLiveAgent({ agent_id: "pa_1", latest_seq: overrides.paSeq ?? 10 }),
+          makeLiveAgent({
+            agent_id: "ag_worker",
+            latest_seq: overrides.workerSeq ?? 100,
+            is_running: overrides.workerRunning ?? true,
+            is_awaiting_permission: overrides.workerAwaiting ?? false,
+          }),
+          ...(overrides.extraWorker
+            ? [makeLiveAgent({ agent_id: "ag_worker_2", latest_seq: 1 })]
+            : []),
+        ],
+        pending_permissions:
+          (overrides.pendingCount ?? 0) > 0
+            ? ([
+                {
+                  agent_id: "ag_worker",
+                  request_id: "perm_1",
+                  router_recommendation: { decision: "allow" },
+                },
+              ] as unknown as HostDetailView["pending_permissions"])
+            : [],
+      } as unknown as HostDetailView,
+    });
+
+    const baseSig = computeActivityTriggerSignature(makeDetails({ workerSeq: 100 }), pa);
+    // Streaming token/tool updates on unrelated subagents MUST NOT change signature.
+    assert.equal(
+      computeActivityTriggerSignature(makeDetails({ workerSeq: 101 }), pa),
+      baseSig,
+    );
+    assert.equal(
+      computeActivityTriggerSignature(makeDetails({ workerSeq: 9999 }), pa),
+      baseSig,
+    );
+
+    // Personal Agent's own latest_seq, running/awaiting counts, agent count, and pending permissions DO trigger refresh.
+    assert.notEqual(
+      computeActivityTriggerSignature(makeDetails({ paSeq: 11 }), pa),
+      baseSig,
+    );
+    assert.notEqual(
+      computeActivityTriggerSignature(makeDetails({ workerRunning: false }), pa),
+      baseSig,
+    );
+    assert.notEqual(
+      computeActivityTriggerSignature(makeDetails({ workerAwaiting: true }), pa),
+      baseSig,
+    );
+    assert.notEqual(
+      computeActivityTriggerSignature(makeDetails({ pendingCount: 1 }), pa),
+      baseSig,
+    );
+    assert.notEqual(
+      computeActivityTriggerSignature(makeDetails({ extraWorker: true }), pa),
+      baseSig,
+    );
+  });
+
+  it("applies per-host exponential backoff on activity RPC failures and pauses unsupported daemons until reconnect/upgrade", () => {
+    const backoff = createActivityFetchBackoffController();
+    const epochV1 = getHostActivityEpoch({
+      host: {
+        connection_state: "online",
+        daemon_version: "0.11.5",
+        daemon_protocol_version: 2,
+      },
+    } as unknown as HostDetailView);
+    const epochV2 = getHostActivityEpoch({
+      host: {
+        connection_state: "online",
+        daemon_version: "0.11.16",
+        daemon_protocol_version: 2,
+      },
+    } as unknown as HostDetailView);
+
+    // 1. Generic transient failures back off 5s -> 15s -> 60s -> 60s
+    assert.equal(backoff.canFetch("h_a", 1_000), true);
+    backoff.recordFailure("h_a", new Error("timeout"), 1_000, epochV2);
+    assert.equal(backoff.canFetch("h_a", 1_750), false); // blocked at 750ms
+    assert.equal(backoff.getDelayMs("h_a", 1_750), ACTIVITY_BACKOFF_SCHEDULE_MS[0] - 750);
+    assert.equal(backoff.canFetch("h_a", 1_000 + ACTIVITY_BACKOFF_SCHEDULE_MS[0]), true);
+
+    backoff.recordFailure("h_a", new Error("timeout"), 6_000, epochV2);
+    assert.equal(backoff.getDelayMs("h_a", 6_000), ACTIVITY_BACKOFF_SCHEDULE_MS[1]);
+
+    backoff.recordFailure("h_a", new Error("timeout"), 21_000, epochV2);
+    assert.equal(backoff.getDelayMs("h_a", 21_000), ACTIVITY_BACKOFF_SCHEDULE_MS[2]);
+
+    // Independent host h_b is unaffected by h_a's backoff
+    assert.equal(backoff.canFetch("h_b", 21_000), true);
+
+    // Success resets backoff immediately
+    backoff.recordSuccess("h_a");
+    assert.equal(backoff.canFetch("h_a", 21_500), true);
+    assert.equal(backoff.getDelayMs("h_a", 21_500), 0);
+
+    // 2. Protocol-unsupported error (`unknown variant list_personal_agent_activity`) pauses automatic polling
+    const unsupportedErr = new Error(
+      "serialization error: unknown variant `list_personal_agent_activity`, expected known WireMessage variant",
+    );
+    assert.equal(isUnsupportedPersonalAgentActivityError(unsupportedErr), true);
+    backoff.recordFailure("h_old", unsupportedErr, 10_000, epochV1);
+    assert.equal(backoff.canFetch("h_old", 10_000 + 3_600_000), false);
+    assert.equal(backoff.getDelayMs("h_old", 10_000), null);
+    // Manual force refresh is still allowed
+    assert.equal(backoff.canFetch("h_old", 10_500, { force: true }), true);
+
+    // Same epoch keeps it paused; version upgrade or reconnect resets the pause
+    assert.equal(backoff.reconcileHostEpoch("h_old", epochV1), false);
+    assert.equal(backoff.canFetch("h_old", 20_000), false);
+    assert.equal(backoff.reconcileHostEpoch("h_old", epochV2), true);
+    assert.equal(backoff.canFetch("h_old", 20_000), true);
+  });
+
+  it("isolates PA activity per host across unsupported->loaded->switch-back and enforces backoff on overlapping failures", async () => {
+    let nowMs = 1_000;
+    const coord = createPersonalAgentActivityCoordinator({ now: () => nowMs });
+    const epochA = "online_direct|0.11.16|2";
+    const epochB = "online_direct|0.11.5|2";
+
+    const entryFromA: PersonalAgentActivityEntry = {
+      seq: 10,
+      timestamp_ms: 1_000,
+      actor: "personal_agent",
+      decision: "allow",
+      host_id: "host_A",
+      agent_id: "pa_A",
+      agent_title: "Personal Agent A",
+      summary: "git status",
+      risk_level: "low",
+      reason: "Read-only",
+      request_id: "req_a",
+    };
+
+    // 1. Host B fails with unsupported RPC -> circuit-breaker pauses Host B
+    await coord.fetchHost("host_B", epochB, async () => {
+      throw new Error(
+        "serialization error: unknown variant `list_personal_agent_activity`, expected known WireMessage variant",
+      );
+    });
+    assert.equal(coord.backoff.getState("host_B")?.unsupported, true);
+    assert.deepEqual(coord.getActivity("host_B"), []);
+
+    // 2. Switch to Host A -> loads activity successfully
+    await coord.fetchHost("host_A", epochA, async () => [entryFromA]);
+    assert.deepEqual(coord.getActivity("host_A"), [entryFromA]);
+
+    // 3. Switch back to Host B -> hits unsupported early return; ZERO Host A data leaks to Host B
+    let hostBCallsAfterPause = 0;
+    await coord.fetchHost("host_B", epochB, async () => {
+      hostBCallsAfterPause += 1;
+      return [];
+    });
+    assert.equal(hostBCallsAfterPause, 0);
+    assert.deepEqual(coord.getActivity("host_B"), []);
+    assert.deepEqual(
+      filterActivityForPersonalAgent(
+        coord.getActivity("host_B"),
+        null,
+        { hostId: "host_B", agentId: "pa_B" },
+        "host_B",
+      ),
+      [],
+    );
+    // Even if someone erroneously passes Host A's array tagged with sourceHostId="host_A" to Host B's PA, filter blocks it.
+    assert.deepEqual(
+      filterActivityForPersonalAgent(
+        [entryFromA],
+        null,
+        { hostId: "host_B", agentId: "pa_B" },
+        "host_A",
+      ),
+      [],
+    );
+
+    // 4. 20 concurrent normal fetches on host_C deduplicate into 1 RPC and reliably record backoff on failure (e.g. 15s timeout)
+    let hostCAttempts = 0;
+    const rejectDeferred: Array<() => void> = [];
+    const concurrentCalls = Array.from({ length: 20 }, () =>
+      coord.fetchHost("host_C", epochA, () => {
+        hostCAttempts += 1;
+        return new Promise<PersonalAgentActivityEntry[]>((_, reject) => {
+          rejectDeferred.push(() => reject(new Error("RPC timed out after 15s")));
+        });
+      }),
+    );
+    assert.equal(hostCAttempts, 1);
+    rejectDeferred.forEach((fn) => fn());
+    await Promise.all(concurrentCalls);
+    const stateAfterTimeout = coord.backoff.getState("host_C");
+    assert.ok(stateAfterTimeout);
+    assert.equal(stateAfterTimeout.consecutiveFailures, 1);
+    assert.equal(coord.getDelayMs("host_C"), ACTIVITY_BACKOFF_SCHEDULE_MS[0]);
+
+    // 5. Even 20 forced overlapping requests where first 19 fail MUST still record failures & never leave backoff null
+    let hostDAttempts = 0;
+    const resolvers: Array<{ resolve: (v: PersonalAgentActivityEntry[]) => void; reject: (e: Error) => void }> = [];
+    const forcedOverlap = Array.from({ length: 20 }, () =>
+      coord.fetchHost(
+        "host_D",
+        epochA,
+        () => {
+          hostDAttempts += 1;
+          return new Promise<PersonalAgentActivityEntry[]>((resolve, reject) => {
+            resolvers.push({ resolve, reject });
+          });
+        },
+        { force: true },
+      ),
+    );
+    assert.equal(hostDAttempts, 20);
+    // First 19 fail while 20th is still pending
+    for (let i = 0; i < 19; i += 1) {
+      resolvers[i].reject(new Error("RPC timed out after 15s"));
+    }
+    await Promise.all(forcedOverlap.slice(0, 19));
+    const midState = coord.backoff.getState("host_D");
+    assert.ok(midState, "overlapping failures must still populate backoff state");
+    assert.equal(midState.consecutiveFailures, 19);
+    assert.equal(coord.getDelayMs("host_D"), ACTIVITY_BACKOFF_SCHEDULE_MS[2]);
+
+    // 20th also fails -> remains backed off at max 60s
+    resolvers[19].reject(new Error("RPC timed out after 15s"));
+    await forcedOverlap[19];
+    assert.equal(coord.backoff.getState("host_D")?.consecutiveFailures, 20);
+    assert.equal(coord.getDelayMs("host_D"), ACTIVITY_BACKOFF_SCHEDULE_MS[2]);
+
+    // After backoff window elapses, a subsequent success clears backoff cleanly
+    nowMs += ACTIVITY_BACKOFF_SCHEDULE_MS[2] + 1;
+    await coord.fetchHost("host_D", epochA, async () => []);
+    assert.equal(coord.backoff.getState("host_D"), null);
+
+    // 6. Out-of-order mixed outcomes: gen=2 times out (5000ms) -> late gen=1 success MUST NOT clear backoff
+    let gen1Resolve!: (entries: PersonalAgentActivityEntry[]) => void;
+    let gen2Reject!: (err: Error) => void;
+    const pGen1 = coord.fetchHost(
+      "host_E",
+      epochA,
+      () => new Promise<PersonalAgentActivityEntry[]>((resolve) => { gen1Resolve = resolve; }),
+      { force: true },
+    );
+    const pGen2 = coord.fetchHost(
+      "host_E",
+      epochA,
+      () => new Promise<PersonalAgentActivityEntry[]>((_, reject) => { gen2Reject = reject; }),
+      { force: true },
+    );
+    gen2Reject(new Error("RPC timed out after 15s"));
+    await pGen2;
+    assert.equal(coord.getDelayMs("host_E"), ACTIVITY_BACKOFF_SCHEDULE_MS[0]);
+    gen1Resolve([entryFromA]);
+    await pGen1;
+    assert.equal(coord.getDelayMs("host_E"), ACTIVITY_BACKOFF_SCHEDULE_MS[0]);
+    assert.deepEqual(coord.getActivity("host_E"), []);
+
+    // 7. Out-of-order mixed failures: gen=2 hits unsupported -> late gen=1 timeout MUST NOT downgrade unsupported to 15000ms
+    let gen1RejectF!: (err: Error) => void;
+    let gen2RejectF!: (err: Error) => void;
+    const pF1 = coord.fetchHost(
+      "host_F",
+      epochB,
+      () => new Promise<PersonalAgentActivityEntry[]>((_, reject) => { gen1RejectF = reject; }),
+      { force: true },
+    );
+    const pF2 = coord.fetchHost(
+      "host_F",
+      epochB,
+      () => new Promise<PersonalAgentActivityEntry[]>((_, reject) => { gen2RejectF = reject; }),
+      { force: true },
+    );
+    gen2RejectF(
+      new Error("serialization error: unknown variant `list_personal_agent_activity`, expected known WireMessage variant"),
+    );
+    await pF2;
+    assert.equal(coord.backoff.getState("host_F")?.unsupported, true);
+    assert.equal(coord.getDelayMs("host_F"), null);
+    gen1RejectF(new Error("RPC timed out after 15s"));
+    await pF1;
+    assert.equal(coord.backoff.getState("host_F")?.unsupported, true);
+    assert.equal(coord.getDelayMs("host_F"), null);
+
+    // Even a subsequent forced manual timeout on the same epoch MUST NOT downgrade unsupported back to timed backoff
+    await coord.fetchHost(
+      "host_F",
+      epochB,
+      async () => {
+        throw new Error("RPC timed out after 15s");
+      },
+      { force: true },
+    );
+    assert.equal(coord.backoff.getState("host_F")?.unsupported, true);
+    assert.equal(coord.getDelayMs("host_F"), null);
   });
 });

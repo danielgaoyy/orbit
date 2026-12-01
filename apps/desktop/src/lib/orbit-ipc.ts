@@ -2880,7 +2880,7 @@ export interface SessionTouchedFileView {
   last_seq: number;
 }
 
-export type SessionBackgroundTaskKind = "shell" | "wakeup" | "queued";
+export type SessionBackgroundTaskKind = "shell" | "wakeup" | "queued" | "timer";
 export type SessionBackgroundTaskStatus = "running" | "queued";
 
 export interface SessionBackgroundTaskView {

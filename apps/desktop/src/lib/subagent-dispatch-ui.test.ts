@@ -566,29 +566,77 @@ it("renders direct agent dispatches via shared UserPromptBubble with source prov
   assert.match(legacyHtml, /Audit stage folding/);
 });
 
-it("expands heartbeat and timer details on a left rail, with a copy action for the timer", async () => {
+it("renders timer steps inside step groups with Timer icon, semantic labels, and copyable prompt detail", async () => {
   const { AgentMessageCard } = await server.ssrLoadModule("/src/components/stage/subagents-track.tsx");
   const { DelegationMilestoneRow } = await server.ssrLoadModule("/src/components/stage/stage-step-group.tsx");
+  const { StepItemRow } = await server.ssrLoadModule("/src/components/stage/stage-tool-renderers.tsx");
   const heartbeat = renderRow(AgentMessageCard, {
     hostId: "local", item: { kind: "heartbeat", seq: 1, text: "Still checking", blocks: [] },
   }, [0]);
   assert.match(heartbeat.html, /data-slot="collapsible-content"/);
   assert.match(heartbeat.html, /<p[^>]*>Still checking<\/p>/);
 
+  // Timers render inside step groups via StepItemRow with static Timer icon (no spinner when completed)
+  // and readable prompt/metadata detail + copy button (not raw JSON).
   const timer = {
-    item_type: "tool_call", seq: 2, call_id: "timer", summary_title: "Timer",
-    detail: { kind: "generic", tool_name: "orbit_timer", arguments_json: '{"action":"create","prompt":"Check progress","duration_seconds":300}' },
+    item_type: "tool_call", seq: 2, call_id: "timer", summary_title: "Run schedule", diff_files: [],
+    detail: {
+      kind: "generic",
+      tool_name: "schedule",
+      arguments_json: '{"DurationSeconds":300,"Prompt":"Check progress","TimerCondition":"any"}',
+    },
   };
   for (const status of ["completed", "failed", "denied"]) {
-    const row = renderRow(DelegationMilestoneRow, { items: [{ ...timer, status }] }, [0]);
+    const row = renderRow(StepItemRow, {
+      item: { ...timer, status },
+      cwd: "/",
+      holdViewport: (_a: unknown, apply: () => void) => apply(),
+    }, [0]);
     assert.match(row.html, /Timer \(5m\)/);
     assert.match(row.html, /data-slot="trace-collapsible-content"/);
     assert.match(row.html, /Check progress/);
     assert.match(row.html, /aria-label="Copy"/);
-    assert.doesNotMatch(row.html, /bg-surface-recessed\/65/);
+    assert.doesNotMatch(row.html, /DurationSeconds/);
     assert.equal(row.html.includes('data-status="error"'), status !== "completed");
+    if (status === "completed") {
+      assert.match(row.html, /lucide-timer/);
+      assert.doesNotMatch(row.html, /orbit-spinner/);
+    }
     assertIndependentControls(row.html);
   }
+
+  // Cancel and list timer actions render distinct semantic labels.
+  const canceledTimer = renderRow(StepItemRow, {
+    item: {
+      item_type: "tool_call", seq: 3, call_id: "timer-cancel", status: "completed",
+      summary_title: "Orbit timer", diff_files: [],
+      detail: { kind: "generic", tool_name: "mcp_orbit_orbit_timer", arguments_json: '{"action":"cancel","timer_id":"tmr_1"}' },
+    },
+    cwd: "/",
+    holdViewport: (_a: unknown, apply: () => void) => apply(),
+  });
+  assert.match(canceledTimer.html, /Canceled timer/);
+  assert.match(canceledTimer.html, /lucide-timer/);
+
+  const listedTimers = renderRow(StepItemRow, {
+    item: {
+      item_type: "tool_call", seq: 4, call_id: "timer-list", status: "completed",
+      summary_title: "Orbit timer", diff_files: [],
+      detail: { kind: "generic", tool_name: "mcp_orbit_orbit_timer", arguments_json: '{"action":"list"}' },
+    },
+    cwd: "/",
+    holdViewport: (_a: unknown, apply: () => void) => apply(),
+  });
+  assert.match(listedTimers.html, /Listed timers/);
+
+  // Worktree handoff remains a promoted external milestone in DelegationMilestoneRow.
+  const handoff = {
+    item_type: "tool_call", seq: 5, call_id: "handoff", status: "completed", summary_title: "Handoff", diff_files: [],
+    detail: { kind: "generic", tool_name: "mcp_orbit_handoff_worktree", arguments_json: '{"direction":"worktree_to_local","branch":"fix/demo"}' },
+  };
+  const handoffRow = renderRow(DelegationMilestoneRow, { items: [handoff] }, [0]);
+  assert.match(handoffRow.html, /Handoff \(worktree → local\)/);
+  assert.match(handoffRow.html, /fix\/demo/);
 });
 
 it("keeps an empty live status static and remembers a manual override on an auto-opened failure", async () => {

@@ -14,6 +14,7 @@ import {
   MessageSquareText,
   Search,
   Terminal as TerminalIcon,
+  Timer,
   Wrench,
   type LucideIcon,
 } from "lucide-react";
@@ -35,7 +36,11 @@ import {
   scheduleHoverPrefetch,
   shouldPrefetchOnPointerDown,
 } from "@/lib/file-prefetch";
-import type { DiffLineView, TimelineItemView } from "@/lib/orbit-ipc";
+import {
+  type DiffLineView,
+  type TimelineItemView,
+  formatTimerConditionLabel,
+} from "@/lib/orbit-ipc";
 import {
   type ResolvedSubagentItem,
   classifyGenericSubagentTool,
@@ -47,6 +52,7 @@ import {
   describeToolStep,
   formatDurationCompact,
   formatThoughtSummaryLabel,
+  parseTimerToolCall,
 } from "@/lib/timeline-coalesce";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -257,8 +263,11 @@ export function resolveToolStepIcon(
       return TerminalIcon;
     case "subagent":
       return GitBranch;
+    case "timer":
+      return Timer;
     case "generic": {
       if (item.detail.kind === "generic") {
+        if (parseTimerToolCall(item.detail.tool_name, item.detail.arguments_json)) return Timer;
         const subagentKind = classifyGenericSubagentTool(item.detail.tool_name);
         if (subagentKind === "dispatch") return GitBranch;
         if (subagentKind === "message") return MessageSquareText;
@@ -287,6 +296,7 @@ export function resolveLiveToolCallIcon(
     case "subagent":
       return GitBranch;
     case "generic": {
+      if (parseTimerToolCall(item.detail.tool_name, item.detail.arguments_json)) return Timer;
       const subagentKind = classifyGenericSubagentTool(item.detail.tool_name);
       if (subagentKind === "dispatch") return GitBranch;
       if (subagentKind === "message") return MessageSquareText;
@@ -375,7 +385,7 @@ const ToolStepDetail = memo(function ToolStepDetail({
   item: Extract<TimelineItemView, { item_type: "tool_call" }>;
   onOpenDiffReview?: () => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { detail } = item;
   const diffLines = useMemo<DiffLineView[]>(() => {
     if (detail.kind !== "file_edit") return [];
@@ -417,6 +427,65 @@ const ToolStepDetail = memo(function ToolStepDetail({
     case "subagent":
       return <StepOutput text={detail.prompt_preview} />;
     case "generic": {
+      const parsedTimer = parseTimerToolCall(detail.tool_name, detail.arguments_json);
+      if (parsedTimer) {
+        const metaParts: string[] = [];
+        if (parsedTimer.durationSeconds !== null) {
+          metaParts.push(formatDurationCompact(parsedTimer.durationSeconds * 1000, locale));
+        }
+        if (parsedTimer.cronExpression) {
+          metaParts.push(parsedTimer.cronExpression);
+        }
+        if (parsedTimer.condition) {
+          const condLower = parsedTimer.condition.toLowerCase();
+          if (condLower === "any" || condLower === "any_message") {
+            metaParts.push(formatTimerConditionLabel({ kind: "any_message" }));
+          } else if (condLower === "all_subagents" || condLower === "all_subagents_settled") {
+            metaParts.push(formatTimerConditionLabel({ kind: "all_subagents_settled" }));
+          } else if (condLower === "all_peers" || condLower === "all_peers_settled") {
+            metaParts.push(formatTimerConditionLabel({ kind: "all_peers_settled" }));
+          } else if (condLower.startsWith("sender:")) {
+            metaParts.push(
+              formatTimerConditionLabel({
+                kind: "sender",
+                sender_id: parsedTimer.condition.slice("sender:".length).trim(),
+              }),
+            );
+          } else if (condLower.startsWith("file:")) {
+            metaParts.push(
+              formatTimerConditionLabel({
+                kind: "file_changed",
+                path: parsedTimer.condition.slice("file:".length).trim(),
+              }),
+            );
+          } else {
+            metaParts.push(parsedTimer.condition);
+          }
+        }
+        if (parsedTimer.timerId) {
+          metaParts.push(parsedTimer.timerId);
+        }
+        const metaLine = metaParts.join(" · ");
+        if (parsedTimer.prompt || metaLine) {
+          const copyText = parsedTimer.prompt ?? metaLine;
+          return (
+            <StepOutput text={copyText} viewportClassName="max-h-60 py-2 pl-3">
+              <div className="flex flex-col gap-1">
+                {metaLine && (
+                  <div className="text-ink-tertiary font-mono text-[11px] leading-[1.4]">
+                    {metaLine}
+                  </div>
+                )}
+                {parsedTimer.prompt && (
+                  <p className="selectable-text text-ink-secondary text-[13px] leading-[1.5] whitespace-pre-wrap">
+                    {parsedTimer.prompt}
+                  </p>
+                )}
+              </div>
+            </StepOutput>
+          );
+        }
+      }
       const message = extractSubagentMessageCall(item)?.message;
       if (!message) return <StepOutput text={genericArgsPreview} />;
       return (

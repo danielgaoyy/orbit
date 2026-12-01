@@ -8062,7 +8062,7 @@ impl AgentOrchestrator {
                             .home_dir
                             .join("shims")
                             .join(format!("offline_replay_{}.sock", Uuid::new_v4().simple()));
-                        let mut handle = spawn_provider_session(SessionLaunchConfig {
+                        let mut handle = Box::pin(spawn_provider_session(SessionLaunchConfig {
                             sandbox: None,
                             egress_proxy_url: None,
                             agent_id: summary.agent_id.clone(),
@@ -8114,7 +8114,7 @@ impl AgentOrchestrator {
                             persisted_initializing: false,
                             acp_agent_id: summary.acp_agent_id.clone(),
                             acp_spec,
-                        })
+                        }))
                         .await
                         .map_err(|e| {
                             anyhow::anyhow!("offline exit-journal replay boot failed: {e}")
@@ -16408,7 +16408,7 @@ impl AgentOrchestrator {
             };
             let launch_gen = self.bump_generation(agent_id).await;
 
-            self.spawn_and_wire_driver_locked(
+            Box::pin(self.spawn_and_wire_driver_locked(
                 &summary,
                 executable,
                 resume_ref,
@@ -16417,7 +16417,7 @@ impl AgentOrchestrator {
                 None,
                 surviving_alive,
                 launch_gen,
-            )
+            ))
             .await
         })
     }
@@ -16439,7 +16439,7 @@ impl AgentOrchestrator {
         if self.current_generation(&summary.agent_id).await != expected_gen {
             anyhow::bail!("agent session was reset before startup");
         }
-        self.spawn_and_wire_driver_locked(
+        Box::pin(self.spawn_and_wire_driver_locked(
             summary,
             executable,
             resume_session_id,
@@ -16448,7 +16448,7 @@ impl AgentOrchestrator {
             explicit_handoff_context,
             reattach_existing_shim,
             expected_gen,
-        )
+        ))
         .await
     }
 
@@ -18916,7 +18916,7 @@ impl AgentOrchestrator {
             });
         }
         let persisted_active_turn_id_for_hydrate = persisted_active_turn_id.clone();
-        let handle = spawn_provider_session(SessionLaunchConfig {
+        let handle = Box::pin(spawn_provider_session(SessionLaunchConfig {
             sandbox: boundary.policy.clone(),
             egress_proxy_url: boundary.url(),
             agent_id: summary.agent_id.clone(),
@@ -18953,7 +18953,7 @@ impl AgentOrchestrator {
             persisted_initializing,
             acp_agent_id: summary.acp_agent_id.clone(),
             acp_spec,
-        })
+        }))
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
 
@@ -81734,5 +81734,97 @@ while True:
         );
 
         let _ = std::fs::remove_dir_all(&home_dir);
+    }
+
+    #[test]
+    fn bug08_boxed_driver_spawn_future_stays_bounded_on_2mb_tokio_worker() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_stack_size(2 * 1024 * 1024)
+            .enable_all()
+            .build()
+            .expect("build 2mb tokio runtime");
+
+        rt.block_on(async {
+            let (tmp, _store, orch) = test_orchestrator("bug08").await;
+
+            let dummy_summary = AgentSummary {
+                agent_id: "ag_bug08_size".into(),
+                workspace_id: "ws_bug08".into(),
+                cwd: tmp.to_string_lossy().into_owned(),
+                title: "Stack Size Check".into(),
+                provider: ProviderKind::Codex,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode: SessionMode::Default,
+                status: AgentStatus::Idle,
+                parent_agent_id: None,
+                parent_host_id: None,
+                latest_seq: 0,
+                timeline_epoch: 1,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                archived_at: None,
+                background: false,
+                auto_archive: false,
+                profile_id: None,
+                labels: HashMap::new(),
+                attention: AttentionState::None,
+                last_activity_at: None,
+                last_human_prompt_at: None,
+                queued_prompts: vec![],
+                read_seq: 0,
+                is_pinned: false,
+                pinned_order: 0,
+                handle: None,
+                cluster_suggestion: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                acp_agent_id: None,
+            };
+
+            // Verify `spawn_and_wire_driver` does NOT inline `spawn_and_wire_driver_locked` +
+            // `spawn_provider_session` onto the caller's stack frame.
+            let spawn_fut = orch.spawn_and_wire_driver(
+                &dummy_summary,
+                PathBuf::from("/nonexistent/codex"),
+                None,
+                None,
+                false,
+                None,
+                false,
+                999,
+            );
+            let spawn_fut_bytes = std::mem::size_of_val(&spawn_fut);
+            drop(spawn_fut);
+            assert!(
+                spawn_fut_bytes < 4096,
+                "spawn_and_wire_driver future must stay boxed and small (got {spawn_fut_bytes} bytes)"
+            );
+            // Execute on the 2 MB worker thread (stale expected_gen exits cleanly without spawning).
+            let err = tokio::spawn(async move {
+                let orch_bg = orch;
+                let summary_bg = dummy_summary;
+                orch_bg
+                    .spawn_and_wire_driver(
+                        &summary_bg,
+                        PathBuf::from("/nonexistent/codex"),
+                        None,
+                        None,
+                        false,
+                        None,
+                        false,
+                        999,
+                    )
+                    .await
+            })
+            .await
+            .expect("join 2mb worker");
+            assert!(err.is_err());
+
+            let _ = std::fs::remove_dir_all(&tmp);
+        });
     }
 }

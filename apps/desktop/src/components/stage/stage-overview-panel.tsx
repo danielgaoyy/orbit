@@ -368,8 +368,29 @@ const StageOverviewBody = memo(function StageOverviewBody({
     [orderedTasks],
   );
   const hasRunningBgTask = runningTaskCount > 0;
+  const hasOnlyRunningTimers = useMemo(
+    () =>
+      hasRunningBgTask &&
+      orderedTasks.every((task) => task.status !== "running" || task.kind === "timer"),
+    [hasRunningBgTask, orderedTasks],
+  );
   const canStopBackground =
     hasRunningBgTask && agentBackgroundWaiting && !agentForegroundRunning;
+  const handleStopBackgroundTasks = useCallback(() => {
+    if (stoppingBg) return;
+    setStoppingBg(true);
+    void orbitIpc.interruptAgent(hostId, agentId).then(
+      () => orbitActions.showToast(t("overview.stoppedBackgroundTasksToast")),
+      (err) => {
+        setStoppingBg(false);
+        orbitActions.showToast(
+          t("overview.stopBackgroundTasksFailedToast", {
+            error: String(err),
+          }),
+        );
+      },
+    );
+  }, [stoppingBg, hostId, agentId, t]);
 
   useEffect(() => {
     setStoppingBg(false);
@@ -645,7 +666,7 @@ const StageOverviewBody = memo(function StageOverviewBody({
               count={backgroundTasks.length}
               collapsed={collapsedSections.tasks}
               isRunning={hasRunningBgTask}
-              runningTone="emerald"
+              runningTone={hasOnlyRunningTimers ? "timer" : "emerald"}
               headerActionVisibility="always"
               headerAction={
                 canStopBackground ? (
@@ -653,21 +674,7 @@ const StageOverviewBody = memo(function StageOverviewBody({
                     <button
                       type="button"
                       disabled={stoppingBg}
-                      onClick={() => {
-                        if (stoppingBg) return;
-                        setStoppingBg(true);
-                        void orbitIpc.interruptAgent(hostId, agentId).then(
-                          () => orbitActions.showToast(t("overview.stoppedBackgroundTasksToast")),
-                          (err) => {
-                            setStoppingBg(false);
-                            orbitActions.showToast(
-                              t("overview.stopBackgroundTasksFailedToast", {
-                                error: String(err),
-                              }),
-                            );
-                          },
-                        );
-                      }}
+                      onClick={handleStopBackgroundTasks}
                       className="text-signal-danger/85 hover:text-signal-danger hover:bg-signal-danger-bg inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-[11px] font-medium transition-colors disabled:pointer-events-none disabled:opacity-45"
                     >
                       <Square className="size-[8px] fill-current" />

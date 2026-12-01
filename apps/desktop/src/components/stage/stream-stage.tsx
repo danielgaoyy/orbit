@@ -19,7 +19,10 @@ import {
 import { GitBranch, RotateCcw } from "lucide-react";
 import { ComposerGoalShelf } from "@/components/composer/composer-goal-shelf";
 import { ComposerPlanShelf } from "@/components/composer/composer-plan-shelf";
-import { planSourceTurn } from "@/components/composer/composer-plan-shelf-model";
+import {
+  planSourceTurn,
+  resolvePlanActivityMode,
+} from "@/components/composer/composer-plan-shelf-model";
 import { OmniComposer } from "@/components/composer/omni-composer";
 import { useWorkspaceMotion } from "@/components/layout/workspace-motion";
 import { useViewportTracking } from "@/components/conversation/conversation-viewport";
@@ -41,6 +44,10 @@ import {
 } from "@/components/stage/stage-viewport-chrome";
 import { StreamStageActivityWave } from "@/components/stage/stage-activity-wave";
 import { selectIsSelectedAgentPersonalAgent } from "@/state/selectors/personal-agent-selectors";
+import {
+  selectActiveGoalForAgent,
+  selectArmedTimerCountForAgent,
+} from "@/state/selectors/session-selectors";
 import { FileDropOverlay } from "@/components/ui/drag-feedback";
 import { OrbitSpinner } from "@/components/ui/orbit-spinner";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -1049,6 +1056,36 @@ export function StreamStage() {
     () => stageInsights.background_tasks.filter((task) => task.status === "running"),
     [stageInsights.background_tasks],
   );
+  const armedTimersCount = useOrbitSelector((s) =>
+    selectedHostId && selectedAgentId
+      ? selectArmedTimerCountForAgent(s.hostDetails[selectedHostId], selectedAgentId)
+      : 0,
+  );
+  const hasActiveGoalForPlan = useOrbitSelector((s) => {
+    if (!selectedHostId || !selectedAgentId) return false;
+    const goal = selectActiveGoalForAgent(s.hostDetails[selectedHostId], selectedAgentId);
+    return Boolean(goal && goal.status !== "paused");
+  });
+  const activeSubagentsCount = useMemo(
+    () =>
+      sessionSubagents.reduce(
+        (acc, sa) => acc + (sa.status === "running" || sa.status === "awaiting_permission" ? 1 : 0),
+        0,
+      ),
+    [sessionSubagents],
+  );
+  const planActivityMode = resolvePlanActivityMode({
+    isForegroundRunning: isPlanForegroundRunning,
+    hasPendingDecisions,
+    isAwaitingPermission: Boolean(currentAgent?.is_awaiting_permission),
+    hasBackgroundTasks: Boolean(currentAgent?.has_background_tasks),
+    hasRunningSubagents: Boolean(currentAgent?.has_running_subagents),
+    hasArmedTimers: Boolean(currentAgent?.has_armed_timers),
+    activeSubagentsCount,
+    runningBackgroundTasksCount: runningBackgroundTasks.length,
+    armedTimersCount,
+    hasActiveGoal: hasActiveGoalForPlan,
+  });
 
   // Record live turn & per-thinking-block start/completion durations for the active session
   useEffect(() => {
@@ -2378,7 +2415,7 @@ export function StreamStage() {
                 planSteps={planSteps}
                 sourceTurn={sourceTurn}
                 latestTurnAnchorSeq={latestTurn?.anchor_seq ?? null}
-                isForegroundRunning={isPlanForegroundRunning}
+                activityMode={planActivityMode}
                 hasPendingDecisions={hasPendingDecisions}
               />
             )}

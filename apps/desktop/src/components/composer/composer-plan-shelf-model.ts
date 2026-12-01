@@ -1,12 +1,63 @@
 import type { SessionPlanStepView, StageTurnView } from "../../lib/orbit-ipc.ts";
 
-export type PlanRowState = "pending" | "running" | "paused" | "completed" | "skipped" | "failed";
+export type PlanActivityMode =
+  | "foreground"
+  | "background_active"
+  | "awaiting_decision"
+  | "stopped";
+
+export interface PlanActivityInput {
+  isForegroundRunning: boolean;
+  hasPendingDecisions?: boolean;
+  isAwaitingPermission?: boolean;
+  hasBackgroundTasks?: boolean;
+  hasRunningSubagents?: boolean;
+  hasArmedTimers?: boolean;
+  activeSubagentsCount?: number;
+  runningBackgroundTasksCount?: number;
+  armedTimersCount?: number;
+  hasActiveGoal?: boolean;
+}
+
+export function resolvePlanActivityMode(input: PlanActivityInput): PlanActivityMode {
+  if (input.isForegroundRunning) return "foreground";
+  if (input.hasPendingDecisions || input.isAwaitingPermission) return "awaiting_decision";
+  if (
+    input.hasBackgroundTasks ||
+    input.hasRunningSubagents ||
+    input.hasArmedTimers ||
+    (input.activeSubagentsCount ?? 0) > 0 ||
+    (input.runningBackgroundTasksCount ?? 0) > 0 ||
+    (input.armedTimersCount ?? 0) > 0 ||
+    input.hasActiveGoal
+  ) {
+    return "background_active";
+  }
+  return "stopped";
+}
+
+function normalizePlanActivityMode(modeOrRunning: PlanActivityMode | boolean): PlanActivityMode {
+  if (typeof modeOrRunning === "boolean") {
+    return modeOrRunning ? "foreground" : "stopped";
+  }
+  return modeOrRunning;
+}
+
+export type PlanRowState =
+  | "pending"
+  | "running"
+  | "waiting"
+  | "paused"
+  | "completed"
+  | "skipped"
+  | "failed";
 
 /** Brief completion dwell before a finished todo list auto-dismisses cleanly. */
 export const PLAN_AUTO_DISMISS_MS = 2800;
 
 export const traceStatus = {
   pending: "pending",
+  waiting: "pending",
   paused: "pending",
   running: "running",
   failed: "error",
@@ -16,14 +67,17 @@ export const traceStatus = {
 
 export function presentPlanStep(
   step: SessionPlanStepView,
-  isForegroundRunning: boolean,
+  activityMode: PlanActivityMode | boolean,
   isFromPreviousTurn = false,
 ) {
+  const mode = normalizePlanActivityMode(activityMode);
   let state: PlanRowState;
   if (step.status === "in_progress") {
-    if (isForegroundRunning && !isFromPreviousTurn) {
+    if ((mode === "foreground" || mode === "background_active") && !isFromPreviousTurn) {
       state = "running";
-    } else if (isForegroundRunning && isFromPreviousTurn) {
+    } else if (mode === "awaiting_decision" && !isFromPreviousTurn) {
+      state = "waiting";
+    } else if (mode !== "stopped" && isFromPreviousTurn) {
       // Carried-over step during an active continuation turn stays neutral (neither spinning nor "(paused)").
       state = "pending";
     } else {
@@ -79,10 +133,11 @@ export function planSourceTurn(
 
 export function describePlan(
   steps: readonly SessionPlanStepView[],
-  isForegroundRunning: boolean,
+  activityMode: PlanActivityMode | boolean,
   latestTurnAnchorSeq: number | null = null,
 ) {
   if (!steps.length) return null;
+  const mode = normalizePlanActivityMode(activityMode);
   let latestSeq = steps[0].updated_seq;
   for (let i = 1; i < steps.length; i += 1) {
     if (steps[i].updated_seq > latestSeq) latestSeq = steps[i].updated_seq;
@@ -94,19 +149,24 @@ export function describePlan(
   const isFromPreviousTurn =
     latestTurnAnchorSeq !== null &&
     (latestTurnAnchorSeq === 0 ? latestSeq > 0 : latestSeq < latestTurnAnchorSeq);
-  const effectiveRunning = isForegroundRunning && !isFromPreviousTurn;
-  const rows = steps.map((step) => presentPlanStep(step, isForegroundRunning, isFromPreviousTurn));
+  const rows = steps.map((step) => presentPlanStep(step, mode, isFromPreviousTurn));
   const skipped = rows.filter((row) => row.state === "skipped").length;
   const done = skipped + rows.filter((row) => row.state === "completed").length;
   const failed = rows.find((row) => row.state === "failed");
   const inProgressCarryIdx = steps.findIndex((step) => step.status === "in_progress");
   const headline =
     rows.find((row) => row.state === "running") ??
+    rows.find((row) => row.state === "waiting") ??
     failed ??
     rows.find((row) => row.state === "paused") ??
     (inProgressCarryIdx >= 0 ? rows[inProgressCarryIdx] : undefined) ??
     rows.find((row) => row.state === "pending");
   const allSettled = done === rows.length;
+  // Once every step is completed/skipped, only active foreground streaming holds the finished
+  // plan open briefly until the turn ends; background timers/subagents or pending approvals
+  // must NOT trap an already-settled todo list above the composer.
+  const blocksDismiss =
+    !isFromPreviousTurn && (allSettled ? mode === "foreground" : mode !== "stopped");
   return {
     rows,
     skipped,
@@ -115,8 +175,8 @@ export function describePlan(
     headline,
     hasFailure: !!failed,
     isFromPreviousTurn,
-    canDismiss: !effectiveRunning,
-    shouldAutoDismiss: allSettled && !effectiveRunning,
+    canDismiss: !blocksDismiss,
+    shouldAutoDismiss: allSettled && !blocksDismiss,
     signature: JSON.stringify(steps.map(({ id, title }) => [id, title])),
     version: JSON.stringify(
       steps.map(({ id, title, status, active_form }) => [id, title, status, active_form]),

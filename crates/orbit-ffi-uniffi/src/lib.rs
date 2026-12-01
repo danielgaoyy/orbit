@@ -3432,7 +3432,7 @@ impl From<SessionBackgroundTaskKind> for FfiSessionBackgroundTaskKind {
     fn from(v: SessionBackgroundTaskKind) -> Self {
         match v {
             SessionBackgroundTaskKind::Shell => Self::Shell,
-            SessionBackgroundTaskKind::Wakeup => Self::Wakeup,
+            SessionBackgroundTaskKind::Wakeup | SessionBackgroundTaskKind::Timer => Self::Wakeup,
             SessionBackgroundTaskKind::Queued => Self::Queued,
         }
     }

@@ -1577,6 +1577,8 @@ async fn run_agy_actor(
     let mut pending_prompts: VecDeque<QueuedDriverPrompt> = VecDeque::new();
     let mut pending_interrupt_replacement: Option<QueuedDriverPrompt> = None;
     let mut superseded_prompt_rpcs: VecDeque<SupersededAgyPrompt> = VecDeque::new();
+    let mut concurrently_dispatched_rpc_keys: HashSet<String> = HashSet::new();
+    let mut busy_retry_counts: HashMap<String, u32> = HashMap::new();
     let mut active_turn_message_ids: Vec<String> = Vec::new();
     let mut subagent_monitors: HashMap<String, AgySubagentMonitorEntry> = HashMap::new();
 
@@ -1602,6 +1604,8 @@ async fn run_agy_actor(
         description: Option<String>,
         log_path: Option<String>,
         expires_at: Option<DateTime<Utc>>,
+        created_at: Option<DateTime<Utc>>,
+        is_recurring: bool,
     }
     let mut historical_started: HashMap<String, HistoricalBgStart> = HashMap::new();
     let mut historical_finished: HashMap<String, bool> = HashMap::new();
@@ -1612,6 +1616,8 @@ async fn run_agy_actor(
                 description,
                 log_path,
                 expires_at,
+                created_at,
+                is_recurring,
                 ..
             } => {
                 historical_started.insert(
@@ -1620,6 +1626,8 @@ async fn run_agy_actor(
                         description,
                         log_path,
                         expires_at,
+                        created_at,
+                        is_recurring,
                     },
                 );
             }
@@ -1683,29 +1691,63 @@ async fn run_agy_actor(
             ));
         } else if !is_reattached {
             stale_settlements.push((persisted.call_id.clone(), ToolCallStatus::Failed));
-        } else if let Some(tid) = tid_opt
-            && let Some(hist) = historical_started.get(&tid)
+        } else if let Some(ref tid) = tid_opt
+            && let Some(hist) = historical_started.get(tid)
         {
             if is_one_shot_timer_expired(hist.expires_at, now_utc) {
-                bg_tracker.mark_finished(tid);
+                bg_tracker.mark_finished(tid.clone());
                 stale_settlements.push((persisted.call_id.clone(), ToolCallStatus::Completed));
             } else {
+                // For ordinary non-daemon long-running commands >24h old with no recent log
+                // activity, NEVER forge a fake `Completed` settlement into the timeline/DB
+                // (the OS process may still be silently running). Keep tracking it under its
+                // canonical call_id so a real future completion still settles it, but set
+                // `blocks_bg_wait = false` so it cannot pin the session in `waiting:*` forever.
+                let stale_non_timer = is_stale_non_timer_bg_task(
+                    hist.expires_at,
+                    hist.created_at,
+                    hist.is_recurring,
+                    hist.description.as_deref(),
+                    hist.log_path.as_deref().or(bg_info.log_path.as_deref()),
+                    now_utc,
+                );
                 wakeup_tools.register_synthetic_bg_task(
                     &persisted.call_id,
                     persisted.detail.clone(),
                     bg_info.clone(),
                 );
                 tool_cache.insert(persisted.call_id.clone(), persisted.detail.clone());
-                bg_tracker.record_started_with_expiry(
-                    tid,
+                bg_tracker.record_started_with_options(
+                    tid.clone(),
                     Some(persisted.call_id.clone()),
                     bg_info.log_path.clone(),
                     Some(bg_info.clone()),
                     hist.expires_at,
+                    !stale_non_timer,
                 );
             }
         } else {
-            stale_settlements.push((persisted.call_id.clone(), ToolCallStatus::Completed));
+            // Reattach transcript does not contain a start or terminal record for this persisted
+            // `Running` task: liveness is unknown, so NEVER forge a `Completed` settlement into
+            // the timeline/DB. Preserve non-blocking tracking (`blocks_bg_wait = false`) so the
+            // session converges to `Idle` while still settling cleanly if the provider later
+            // emits a real terminal event for this task.
+            wakeup_tools.register_synthetic_bg_task(
+                &persisted.call_id,
+                persisted.detail.clone(),
+                bg_info.clone(),
+            );
+            tool_cache.insert(persisted.call_id.clone(), persisted.detail.clone());
+            if let Some(tid) = tid_opt {
+                bg_tracker.record_started_with_options(
+                    tid,
+                    Some(persisted.call_id.clone()),
+                    bg_info.log_path.clone(),
+                    Some(bg_info.clone()),
+                    None,
+                    false,
+                );
+            }
         }
     }
     if is_reattached {
@@ -1717,17 +1759,26 @@ async fn run_agy_actor(
                 bg_tracker.mark_finished(tid);
                 continue;
             }
+            let stale_non_timer = is_stale_non_timer_bg_task(
+                hist.expires_at,
+                hist.created_at,
+                hist.is_recurring,
+                hist.description.as_deref(),
+                hist.log_path.as_deref(),
+                now_utc,
+            );
             let bg_info = BackgroundTaskInfo {
                 task_id: Some(tid.clone()),
                 label: hist.description,
                 log_path: hist.log_path.clone(),
             };
-            bg_tracker.record_started_with_expiry(
+            bg_tracker.record_started_with_options(
                 tid,
                 None,
                 hist.log_path,
                 Some(bg_info),
                 hist.expires_at,
+                !stale_non_timer,
             );
         }
     }
@@ -1737,13 +1788,14 @@ async fn run_agy_actor(
             .send(DriverEvent::ReconcileBackgroundTasks(stale_settlements))
             .await;
     }
-    let mut autonomous_waiting_source: Option<String> = if is_reattached && !bg_tracker.is_empty() {
+    let has_blocking_bg = bg_tracker.has_blocking_tasks();
+    let mut autonomous_waiting_source: Option<String> = if is_reattached && has_blocking_bg {
         Some(bg_tracker.waiting_source_label())
     } else {
         None
     };
     let mut last_foreground_wait_label: Option<String> = None;
-    let mut autonomous_turn_id: Option<String> = if is_reattached && !bg_tracker.is_empty() {
+    let mut autonomous_turn_id: Option<String> = if is_reattached && has_blocking_bg {
         let wait_tid = format!("bgwait_{}", uuid::Uuid::new_v4().simple());
         if cfg.persisted_bg_wait || reconciled_stale {
             let label = autonomous_waiting_source
@@ -1770,7 +1822,7 @@ async fn run_agy_actor(
     let mut foreground_bg_wait = is_reattached
         && active_turn_id.is_some()
         && (cfg.persisted_bg_wait || reconciled_stale)
-        && !bg_tracker.is_empty();
+        && has_blocking_bg;
     let mut last_acp_update_at: Option<Instant> = None;
     let mut user_interrupted = false;
     let mut turn_was_cancelled = false;
@@ -1808,12 +1860,16 @@ async fn run_agy_actor(
             &mut rpc_registry,
             &mut active_turn_id,
             &mut active_prompt_rpc_key,
+            &mut reattached_turn_in_flight,
+            &mut superseded_prompt_rpcs,
+            &mut concurrently_dispatched_rpc_keys,
+            &mut busy_retry_counts,
             &mut autonomous_turn_id,
             &mut autonomous_wakeup_source,
             &mut autonomous_waiting_source,
             &mut foreground_bg_wait,
             &mut last_foreground_wait_label,
-            last_acp_update_at,
+            &mut last_acp_update_at,
             &mut pending_perms,
             &mut pending_plan_mode_switches,
             &mut pending_elicits,
@@ -1821,6 +1877,7 @@ async fn run_agy_actor(
             &mut pending_interrupt_replacement,
             &mut pending_human_steers,
             &mut pending_prompts,
+            None,
             &mut last_dispatched_prompt,
             &mut inject_handoff_on_next_prompt,
             &mut pending_handoff_context,
@@ -2020,12 +2077,15 @@ async fn run_agy_actor(
                 inject_handoff_on_next_prompt = false;
                 prepend_handoff_context(pending_handoff_context.take(), &next_q.prompt)
             } else {
-                next_q.prompt
+                next_q.prompt.clone()
             };
             let next_prompt = prepend_interrupted_reply_handoff(
                 pending_interrupted_reply_handoff.take(),
                 &with_handoff,
             );
+            let (drain_shim_key, emit_activated_msg) =
+                derive_queued_drain_shim_key(&next_q, &busy_retry_counts);
+            let mut attempted_rpc_id: Option<i64> = None;
             active_turn_message_ids = next_q.message_ids.clone();
             last_dispatched_prompt = Some(QueuedDriverPrompt {
                 turn_id: next_q.turn_id.clone(),
@@ -2034,7 +2094,7 @@ async fn run_agy_actor(
                 message_id: next_q.message_id.clone(),
             });
             wakeup_tools.begin_turn();
-            if dispatch_agy_prompt(
+            if let Err(err) = dispatch_agy_prompt_inner(
                 &shim,
                 &session_id,
                 cfg.attachments_dir.as_deref(),
@@ -2051,40 +2111,55 @@ async fn run_agy_actor(
                 &mut last_ask_question_raw,
                 &evt_tx,
                 next_q.turn_id.clone(),
-                next_prompt,
-                next_q.message_id.clone(),
-                Some(next_q.message_id),
+                next_prompt.clone(),
+                drain_shim_key.clone(),
+                emit_activated_msg,
+                None,
+                None,
+                Some(&mut attempted_rpc_id),
             )
             .await
-            .is_err()
             {
                 let dropped = std::mem::take(&mut active_turn_message_ids);
+                last_dispatched_prompt = None;
+                if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
+                    record_uncertain_queued_dispatch(
+                        &mut uncertain_prompts,
+                        next_q.turn_id,
+                        drain_shim_key,
+                        next_prompt,
+                        dropped,
+                        attempted_rpc_id,
+                    );
+                } else {
+                    emit_prompt_delivery(
+                        &evt_tx,
+                        &next_q.turn_id,
+                        &dropped,
+                        AgentMessageDeliveryStatus::Dropped,
+                        None,
+                    )
+                    .await;
+                    emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers).await;
+                    emit_dropped_queued_prompts(
+                        &evt_tx,
+                        pending_interrupt_replacement.take(),
+                        &mut pending_prompts,
+                    )
+                    .await;
+                    let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
+                    return;
+                }
+            } else {
                 emit_prompt_delivery(
                     &evt_tx,
                     &next_q.turn_id,
-                    &dropped,
-                    AgentMessageDeliveryStatus::Dropped,
+                    &active_turn_message_ids,
+                    AgentMessageDeliveryStatus::Dispatched,
                     None,
                 )
                 .await;
-                emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers).await;
-                emit_dropped_queued_prompts(
-                    &evt_tx,
-                    pending_interrupt_replacement.take(),
-                    &mut pending_prompts,
-                )
-                .await;
-                let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                return;
             }
-            emit_prompt_delivery(
-                &evt_tx,
-                &next_q.turn_id,
-                &active_turn_message_ids,
-                AgentMessageDeliveryStatus::Dispatched,
-                None,
-            )
-            .await;
         }
     }
 
@@ -2162,6 +2237,7 @@ async fn run_agy_actor(
                     && pending_perms.is_empty()
                     && pending_elicits.is_empty()
                     && !reattach_router.has_pending_turns()
+                    && !uncertain_prompts.has_new_turn()
                     && let Some(next_q) = pending_interrupt_replacement
                         .take()
                         .or_else(|| pending_human_steers.pop_front())
@@ -2171,12 +2247,15 @@ async fn run_agy_actor(
                         inject_handoff_on_next_prompt = false;
                         prepend_handoff_context(pending_handoff_context.take(), &next_q.prompt)
                     } else {
-                        next_q.prompt
+                        next_q.prompt.clone()
                     };
                     let next_prompt = prepend_interrupted_reply_handoff(
                         pending_interrupted_reply_handoff.take(),
                         &with_handoff,
                     );
+                    let (drain_shim_key, emit_activated_msg) =
+                        derive_queued_drain_shim_key(&next_q, &busy_retry_counts);
+                    let mut attempted_rpc_id: Option<i64> = None;
                     active_turn_message_ids = next_q.message_ids.clone();
                     last_dispatched_prompt = Some(QueuedDriverPrompt {
                         turn_id: next_q.turn_id.clone(),
@@ -2185,7 +2264,7 @@ async fn run_agy_actor(
                         message_id: next_q.message_id.clone(),
                     });
                     wakeup_tools.begin_turn();
-                    if dispatch_agy_prompt(
+                    if let Err(err) = dispatch_agy_prompt_inner(
                         &shim,
                         &session_id,
                         cfg.attachments_dir.as_deref(),
@@ -2202,40 +2281,56 @@ async fn run_agy_actor(
                         &mut last_ask_question_raw,
                         &evt_tx,
                         next_q.turn_id.clone(),
-                        next_prompt,
-                        next_q.message_id.clone(),
-                        Some(next_q.message_id),
+                        next_prompt.clone(),
+                        drain_shim_key.clone(),
+                        emit_activated_msg,
+                        None,
+                        None,
+                        Some(&mut attempted_rpc_id),
                     )
                     .await
-                    .is_err()
                     {
                         let dropped = std::mem::take(&mut active_turn_message_ids);
+                        last_dispatched_prompt = None;
+                        if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
+                            record_uncertain_queued_dispatch(
+                                &mut uncertain_prompts,
+                                next_q.turn_id,
+                                drain_shim_key,
+                                next_prompt,
+                                dropped,
+                                attempted_rpc_id,
+                            );
+                        } else {
+                            emit_prompt_delivery(
+                                &evt_tx,
+                                &next_q.turn_id,
+                                &dropped,
+                                AgentMessageDeliveryStatus::Dropped,
+                                None,
+                            )
+                            .await;
+                            emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers)
+                                .await;
+                            emit_dropped_queued_prompts(
+                                &evt_tx,
+                                pending_interrupt_replacement.take(),
+                                &mut pending_prompts,
+                            )
+                            .await;
+                            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
+                            break;
+                        }
+                    } else {
                         emit_prompt_delivery(
                             &evt_tx,
                             &next_q.turn_id,
-                            &dropped,
-                            AgentMessageDeliveryStatus::Dropped,
+                            &active_turn_message_ids,
+                            AgentMessageDeliveryStatus::Dispatched,
                             None,
                         )
                         .await;
-                        emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers).await;
-                        emit_dropped_queued_prompts(
-                            &evt_tx,
-                            pending_interrupt_replacement.take(),
-                            &mut pending_prompts,
-                        )
-                        .await;
-                        let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                        break;
                     }
-                    emit_prompt_delivery(
-                        &evt_tx,
-                        &next_q.turn_id,
-                        &active_turn_message_ids,
-                        AgentMessageDeliveryStatus::Dispatched,
-                        None,
-                    )
-                    .await;
                 }
             }
         }
@@ -2434,9 +2529,12 @@ async fn run_agy_actor(
                             .or_else(|| pending_human_steers.pop_front())
                             .or_else(|| pending_prompts.pop_front())
                         {
+                            let (drain_shim_key, emit_activated_msg) =
+                                derive_queued_drain_shim_key(&next_q, &busy_retry_counts);
+                            let mut attempted_rpc_id: Option<i64> = None;
                             active_turn_message_ids = next_q.message_ids.clone();
                             last_dispatched_prompt = Some(next_q.clone());
-                            if let Err(err) = dispatch_agy_prompt(
+                            if let Err(err) = dispatch_agy_prompt_inner(
                                 &shim,
                                 &session_id,
                                 cfg.attachments_dir.as_deref(),
@@ -2453,24 +2551,38 @@ async fn run_agy_actor(
                                 &mut last_ask_question_raw,
                                 &evt_tx,
                                 next_q.turn_id.clone(),
-                                next_q.prompt,
-                                next_q.message_id.clone(),
-                                Some(next_q.message_id),
+                                next_q.prompt.clone(),
+                                drain_shim_key.clone(),
+                                emit_activated_msg,
+                                None,
+                                None,
+                                Some(&mut attempted_rpc_id),
                             )
                             .await
                             {
                                 let dropped = std::mem::take(&mut active_turn_message_ids);
                                 last_dispatched_prompt = None;
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &next_q.turn_id,
-                                    &dropped,
-                                    AgentMessageDeliveryStatus::Dropped,
-                                    None,
-                                )
-                                .await;
-                                if matches!(err, orbit_shim::ShimError::ChannelClosed) {
-                                    break;
+                                if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
+                                    record_uncertain_queued_dispatch(
+                                        &mut uncertain_prompts,
+                                        next_q.turn_id,
+                                        drain_shim_key,
+                                        next_q.prompt,
+                                        dropped,
+                                        attempted_rpc_id,
+                                    );
+                                } else {
+                                    emit_prompt_delivery(
+                                        &evt_tx,
+                                        &next_q.turn_id,
+                                        &dropped,
+                                        AgentMessageDeliveryStatus::Dropped,
+                                        None,
+                                    )
+                                    .await;
+                                    if matches!(err, orbit_shim::ShimError::ChannelClosed) {
+                                        break;
+                                    }
                                 }
                             } else {
                                 emit_prompt_delivery(
@@ -2650,12 +2762,25 @@ async fn run_agy_actor(
                             } else {
                                 behavior
                             };
+                            // When the foreground turn has already settled into passive
+                            // `foreground_bg_wait` (`waiting:*`), treat queued notifications
+                            // (`fin_*` / `tmr_*`) like an idle session and dispatch them
+                            // immediately via non-destructive concurrent `session/prompt` (moving
+                            // the old open RPC to `superseded_prompt_rpcs` with zero
+                            // `session/cancel` so live background tasks stay alive).
+                            let can_dispatch_during_fg_bg_wait = foreground_bg_wait
+                                && has_active_rpc_turn
+                                && !is_in_active_wakeup
+                                && !has_pending_gates
+                                && !cancelling_active_turn;
                             let blocking_tid = active_turn_id.clone().or_else(|| {
                                 is_in_active_wakeup
                                     .then(|| autonomous_turn_id.clone())
                                     .flatten()
                             });
-                            if matches!(effective_behavior, ActiveTurnBehavior::Queue) {
+                            if matches!(effective_behavior, ActiveTurnBehavior::Queue)
+                                && !can_dispatch_during_fg_bg_wait
+                            {
                                 // Always enqueue FIFO notifications/prompts even while awaiting
                                 // permission or during an active autonomous wakeup (never drop
                                 // unread wakeup output via `sync_silent_with_bg_tasks()`).
@@ -2717,6 +2842,8 @@ async fn run_agy_actor(
                                     &evt_tx,
                                 )
                                 .await;
+                                concurrently_dispatched_rpc_keys.clear();
+                                busy_retry_counts.clear();
                                 while let Some(sup) = superseded_prompt_rpcs.pop_front() {
                                     if let Some(ref tid) = sup.turn_id {
                                         emit_prompt_delivery(
@@ -3060,7 +3187,9 @@ async fn run_agy_actor(
                                             None,
                                         )
                                         .await;
-                                        while let Some(sup) = superseded_prompt_rpcs.pop_front() {
+                                        concurrently_dispatched_rpc_keys.clear();
+                                busy_retry_counts.clear();
+                                while let Some(sup) = superseded_prompt_rpcs.pop_front() {
                                             if let Some(ref tid) = sup.turn_id {
                                                 emit_prompt_delivery(
                                                     &evt_tx,
@@ -3088,6 +3217,9 @@ async fn run_agy_actor(
                                         break;
                                     }
                                     continue;
+                                }
+                                if let Some(ref new_rpc_key) = active_prompt_rpc_key {
+                                    concurrently_dispatched_rpc_keys.insert(new_rpc_key.clone());
                                 }
                                 seen_prompt_ids.record(message_id.as_deref());
                                 emit_prompt_delivery(
@@ -3232,6 +3364,9 @@ async fn run_agy_actor(
                                         break;
                                     }
                                     continue;
+                                }
+                                if let Some(ref new_rpc_key) = active_prompt_rpc_key {
+                                    concurrently_dispatched_rpc_keys.insert(new_rpc_key.clone());
                                 }
                                 seen_prompt_ids.record(message_id.as_deref());
                                 emit_prompt_delivery(
@@ -3563,10 +3698,11 @@ async fn run_agy_actor(
                                 }
                                 transcript_monitor.sync_silent();
                             }
-                            if let Some(next) = pending_interrupt_replacement
-                                .take()
-                                .or_else(|| pending_human_steers.pop_front())
-                                .or_else(|| pending_prompts.pop_front())
+                            if !uncertain_prompts.has_new_turn()
+                                && let Some(next) = pending_interrupt_replacement
+                                    .take()
+                                    .or_else(|| pending_human_steers.pop_front())
+                                    .or_else(|| pending_prompts.pop_front())
                             {
                                 let with_handoff = if inject_handoff_on_next_prompt {
                                     inject_handoff_on_next_prompt = false;
@@ -3575,12 +3711,15 @@ async fn run_agy_actor(
                                         &next.prompt,
                                     )
                                 } else {
-                                    next.prompt
+                                    next.prompt.clone()
                                 };
                                 let effective_prompt = prepend_interrupted_reply_handoff(
                                     pending_interrupted_reply_handoff.take(),
                                     &with_handoff,
                                 );
+                                let (drain_shim_key, emit_activated_msg) =
+                                    derive_queued_drain_shim_key(&next, &busy_retry_counts);
+                                let mut attempted_rpc_id: Option<i64> = None;
                                 active_turn_message_ids = next.message_ids.clone();
                                 last_dispatched_prompt = Some(QueuedDriverPrompt {
                                     turn_id: next.turn_id.clone(),
@@ -3589,7 +3728,7 @@ async fn run_agy_actor(
                                     message_id: next.message_id.clone(),
                                 });
                                 wakeup_tools.begin_turn();
-                                if dispatch_agy_prompt(
+                                if let Err(err) = dispatch_agy_prompt_inner(
                                     &shim,
                                     &session_id,
                                     cfg.attachments_dir.as_deref(),
@@ -3606,44 +3745,59 @@ async fn run_agy_actor(
                                     &mut last_ask_question_raw,
                                     &evt_tx,
                                     next.turn_id.clone(),
-                                    effective_prompt,
-                                    next.message_id.clone(),
-                                    Some(next.message_id),
+                                    effective_prompt.clone(),
+                                    drain_shim_key.clone(),
+                                    emit_activated_msg,
+                                    None,
+                                    None,
+                                    Some(&mut attempted_rpc_id),
                                 )
                                 .await
-                                .is_err()
                                 {
                                     let dropped = std::mem::take(&mut active_turn_message_ids);
+                                    last_dispatched_prompt = None;
+                                    if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
+                                        record_uncertain_queued_dispatch(
+                                            &mut uncertain_prompts,
+                                            next.turn_id,
+                                            drain_shim_key,
+                                            effective_prompt,
+                                            dropped,
+                                            attempted_rpc_id,
+                                        );
+                                    } else {
+                                        emit_prompt_delivery(
+                                            &evt_tx,
+                                            &next.turn_id,
+                                            &dropped,
+                                            AgentMessageDeliveryStatus::Dropped,
+                                            None,
+                                        )
+                                        .await;
+                                        emit_dropped_queued_prompts(
+                                            &evt_tx,
+                                            None,
+                                            &mut pending_human_steers,
+                                        )
+                                        .await;
+                                        emit_dropped_queued_prompts(
+                                            &evt_tx,
+                                            pending_interrupt_replacement.take(),
+                                            &mut pending_prompts,
+                                        )
+                                        .await;
+                                        break;
+                                    }
+                                } else {
                                     emit_prompt_delivery(
                                         &evt_tx,
                                         &next.turn_id,
-                                        &dropped,
-                                        AgentMessageDeliveryStatus::Dropped,
+                                        &active_turn_message_ids,
+                                        AgentMessageDeliveryStatus::Dispatched,
                                         None,
                                     )
                                     .await;
-                                    emit_dropped_queued_prompts(
-                                        &evt_tx,
-                                        None,
-                                        &mut pending_human_steers,
-                                    )
-                                    .await;
-                                    emit_dropped_queued_prompts(
-                                        &evt_tx,
-                                        pending_interrupt_replacement.take(),
-                                        &mut pending_prompts,
-                                    )
-                                    .await;
-                                    break;
                                 }
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &next.turn_id,
-                                    &active_turn_message_ids,
-                                    AgentMessageDeliveryStatus::Dispatched,
-                                    None,
-                                )
-                                .await;
                             } else if had_autonomous_turn || had_active_wakeup {
                                 transcript_monitor.sync_silent();
                                 let _ = evt_tx
@@ -4940,11 +5094,13 @@ async fn run_agy_actor(
                                     .iter()
                                     .position(|sup| sup.rpc_key == key)
                                 {
+                                    concurrently_dispatched_rpc_keys.remove(&key);
                                     rpc_registry
                                         .mark_rpc_resolved(&key, pending_frame_boundary)
                                         .await;
                                     if let Some(sup) = superseded_prompt_rpcs.remove(pos)
                                         && let Some(ref tid) = sup.turn_id
+                                        && !sup.message_ids.is_empty()
                                     {
                                         emit_prompt_delivery(
                                             &evt_tx,
@@ -5020,6 +5176,8 @@ async fn run_agy_actor(
                                         crate::driver::AcpRpcResponseMatch::TargetPromptCompletion
                                     );
                                 if is_target_prompt_completion {
+                                    let was_concurrent_dispatch =
+                                        concurrently_dispatched_rpc_keys.remove(&key);
                                     rpc_registry
                                         .mark_rpc_resolved(&key, pending_frame_boundary)
                                         .await;
@@ -5029,49 +5187,217 @@ async fn run_agy_actor(
                                     let was_cancelled = cancelling_active_turn
                                         || turn_was_cancelled
                                         || stop_reason == Some("cancelled");
-                                    // If a stricter/older server rejects our concurrent mid-turn
-                                    // steer `session/prompt` with a JSON-RPC error while the
-                                    // prior turn RPC is still open, fall back transparently to
-                                    // non-destructive priority queueing with zero `session/cancel`.
+                                    // If a stricter/older server rejects a concurrent prompt or
+                                    // returns an explicit `session busy` JSON-RPC error, never
+                                    // emit a false `Settled`: requeue/redeliver with a fresh shim
+                                    // idempotency key (up to `MAX_CONCURRENT_BUSY_RETRIES`), or
+                                    // surface a recoverable error while keeping the prompt pending.
                                     if !was_cancelled
                                         && let Some(err_obj) =
                                             val.get("error").filter(|v| !v.is_null())
-                                        && !superseded_prompt_rpcs.is_empty()
                                     {
                                         let err_msg = err_obj
                                             .get("message")
                                             .and_then(|v| v.as_str())
                                             .unwrap_or("");
+                                        let is_busy_err = is_agy_session_busy_error(err_msg);
                                         if !is_agy_missing_trajectory_error(err_msg)
-                                            && let Some(prev) = superseded_prompt_rpcs.pop_back()
+                                            && (was_concurrent_dispatch
+                                                || !superseded_prompt_rpcs.is_empty()
+                                                || is_busy_err)
                                             && let Some(rejected) = last_dispatched_prompt.take()
                                         {
                                             let rejected_turn_id = rejected.turn_id.clone();
                                             let rejected_msg_ids =
                                                 std::mem::take(&mut active_turn_message_ids);
-                                            active_prompt_rpc_key = Some(prev.rpc_key);
-                                            active_turn_id = prev.turn_id.clone();
-                                            active_turn_message_ids = prev.message_ids;
-                                            last_dispatched_prompt = prev.dispatched_prompt;
-                                            if let Some(ref restored_tid) = active_turn_id {
-                                                seg_state.turn_tag = restored_tid.clone();
+                                            let retry_attempt = {
+                                                let count = busy_retry_counts
+                                                    .entry(rejected_turn_id.clone())
+                                                    .or_insert(0);
+                                                *count = count.saturating_add(1);
+                                                *count
+                                            };
+                                            if let Some(prev) = superseded_prompt_rpcs.pop_back() {
+                                                active_prompt_rpc_key = Some(prev.rpc_key);
+                                                active_turn_id = prev.turn_id.clone();
+                                                active_turn_message_ids = prev.message_ids;
+                                                last_dispatched_prompt = prev.dispatched_prompt;
+                                                if let Some(ref restored_tid) = active_turn_id {
+                                                    seg_state.turn_tag = restored_tid.clone();
+                                                    let _ = evt_tx
+                                                        .send(DriverEvent::StatusChanged(
+                                                            AgentStatus::Running {
+                                                                turn_id: restored_tid.clone(),
+                                                            },
+                                                        ))
+                                                        .await;
+                                                }
+                                                emit_prompt_delivery(
+                                                    &evt_tx,
+                                                    &rejected_turn_id,
+                                                    &rejected_msg_ids,
+                                                    AgentMessageDeliveryStatus::Queued,
+                                                    active_turn_id.clone(),
+                                                )
+                                                .await;
+                                                pending_human_steers.push_front(rejected);
+                                                continue;
+                                            }
+                                            reattached_turn_in_flight = false;
+                                            cancelling_active_turn = false;
+                                            turn_was_cancelled = false;
+                                            cancel_deadline = None;
+                                            active_prompt_rpc_key = None;
+                                            active_turn_id = None;
+                                            foreground_bg_wait = false;
+                                            autonomous_turn_id = None;
+                                            autonomous_waiting_source = None;
+                                            last_foreground_wait_label = None;
+                                            last_acp_update_at = None;
+                                            transcript_monitor.reset_foreground_settle_state();
+                                            if retry_attempt > MAX_CONCURRENT_BUSY_RETRIES {
+                                                // Bounded busy retries exhausted: keep the prompt
+                                                // pending (`Queued`) and report a recoverable error
+                                                // WITHOUT ever emitting a false `Settled`!
+                                                busy_retry_counts.remove(&rejected_turn_id);
+                                                emit_prompt_delivery(
+                                                    &evt_tx,
+                                                    &rejected_turn_id,
+                                                    &rejected_msg_ids,
+                                                    AgentMessageDeliveryStatus::Queued,
+                                                    None,
+                                                )
+                                                .await;
+                                                pending_human_steers.push_front(rejected);
+                                                let msg = if err_msg.is_empty() {
+                                                    "Antigravity session remained busy across retries".to_string()
+                                                } else {
+                                                    err_msg.to_string()
+                                                };
                                                 let _ = evt_tx
                                                     .send(DriverEvent::StatusChanged(
-                                                        AgentStatus::Running {
-                                                            turn_id: restored_tid.clone(),
+                                                        AgentStatus::Error {
+                                                            message: msg,
+                                                            recoverable: true,
                                                         },
                                                     ))
                                                     .await;
+                                                continue;
                                             }
+                                            // The superseded prior RPC already completed (`end_turn`)
+                                            // while this concurrent prompt was in flight and rejected
+                                            // as busy. Never emit `Settled` for the unexecuted prompt;
+                                            // mark `Queued` and immediately re-dispatch it on the now
+                                            // idle session using a unique retry shim idempotency key.
                                             emit_prompt_delivery(
                                                 &evt_tx,
                                                 &rejected_turn_id,
                                                 &rejected_msg_ids,
                                                 AgentMessageDeliveryStatus::Queued,
-                                                active_turn_id.clone(),
+                                                None,
                                             )
                                             .await;
-                                            pending_human_steers.push_front(rejected);
+                                            let retry_prompt = rejected.prompt.clone();
+                                            let retry_turn_id = rejected.turn_id.clone();
+                                            let base_key = rejected
+                                                .message_id
+                                                .as_deref()
+                                                .or_else(|| {
+                                                    rejected.message_ids.first().map(String::as_str)
+                                                });
+                                            let retry_shim_key =
+                                                derive_busy_retry_shim_key(base_key, retry_attempt);
+                                            let mut attempted_rpc_id: Option<i64> = None;
+                                            active_turn_message_ids = rejected.message_ids.clone();
+                                            last_dispatched_prompt = Some(rejected);
+                                            wakeup_tools.begin_turn();
+                                            if let Err(err) = dispatch_agy_prompt_inner(
+                                                &shim,
+                                                &session_id,
+                                                cfg.attachments_dir.as_deref(),
+                                                prompt_media_caps,
+                                                &mut next_rpc_id,
+                                                &mut rpc_registry,
+                                                &mut active_turn_id,
+                                                &mut active_prompt_rpc_key,
+                                                &mut autonomous_turn_id,
+                                                &mut autonomous_waiting_source,
+                                                &mut transcript_monitor,
+                                                &mut replay_filter,
+                                                &mut seg_state,
+                                                &mut last_ask_question_raw,
+                                                &evt_tx,
+                                                retry_turn_id.clone(),
+                                                retry_prompt.clone(),
+                                                retry_shim_key.clone(),
+                                                None,
+                                                None,
+                                                None,
+                                                Some(&mut attempted_rpc_id),
+                                            )
+                                            .await
+                                            {
+                                                let dropped =
+                                                    std::mem::take(&mut active_turn_message_ids);
+                                                last_dispatched_prompt = None;
+                                                if matches!(
+                                                    err,
+                                                    orbit_shim::ShimError::WriteAckTimedOut(_)
+                                                ) {
+                                                    uncertain_prompts.record(
+                                                        crate::driver::UncertainPromptDispatch {
+                                                            turn_id: retry_turn_id,
+                                                            message_id: retry_shim_key,
+                                                            prompt: retry_prompt,
+                                                            message_ids: dropped,
+                                                            rpc_key: attempted_rpc_id
+                                                                .map(|id| RpcId::Num(id).as_key()),
+                                                            rpc_u64: attempted_rpc_id.and_then(
+                                                                |id| u64::try_from(id).ok(),
+                                                            ),
+                                                            is_mid_turn_inject: false,
+                                                            codex_next_had_plan_collab: false,
+                                                        },
+                                                    );
+                                                    continue;
+                                                }
+                                                emit_prompt_delivery(
+                                                    &evt_tx,
+                                                    &retry_turn_id,
+                                                    &dropped,
+                                                    AgentMessageDeliveryStatus::Dropped,
+                                                    None,
+                                                )
+                                                .await;
+                                                if matches!(err, orbit_shim::ShimError::ChannelClosed)
+                                                {
+                                                    emit_dropped_queued_prompts(
+                                                        &evt_tx,
+                                                        None,
+                                                        &mut pending_human_steers,
+                                                    )
+                                                    .await;
+                                                    emit_dropped_queued_prompts(
+                                                        &evt_tx,
+                                                        pending_interrupt_replacement.take(),
+                                                        &mut pending_prompts,
+                                                    )
+                                                    .await;
+                                                    let _ = evt_tx
+                                                        .send(DriverEvent::Exited { code: None })
+                                                        .await;
+                                                    break;
+                                                }
+                                                continue;
+                                            }
+                                            emit_prompt_delivery(
+                                                &evt_tx,
+                                                &retry_turn_id,
+                                                &active_turn_message_ids,
+                                                AgentMessageDeliveryStatus::Dispatched,
+                                                None,
+                                            )
+                                            .await;
                                             continue;
                                         }
                                     }
@@ -5255,15 +5581,23 @@ async fn run_agy_actor(
                                     last_dispatched_prompt = None;
                                     let settled_msg_ids =
                                         std::mem::take(&mut active_turn_message_ids);
+                                    let is_unexecuted_busy_error = val
+                                        .get("error")
+                                        .and_then(|e| e.get("message"))
+                                        .and_then(|m| m.as_str())
+                                        .is_some_and(is_agy_session_busy_error);
                                     if let Some(ref tid) = finished_turn_id {
-                                        emit_prompt_delivery(
-                                            &evt_tx,
-                                            tid,
-                                            &settled_msg_ids,
-                                            AgentMessageDeliveryStatus::Settled,
-                                            None,
-                                        )
-                                        .await;
+                                        busy_retry_counts.remove(tid);
+                                        if !is_unexecuted_busy_error {
+                                            emit_prompt_delivery(
+                                                &evt_tx,
+                                                tid,
+                                                &settled_msg_ids,
+                                                AgentMessageDeliveryStatus::Settled,
+                                                None,
+                                            )
+                                            .await;
+                                        }
                                     }
 
                                     // Fast-forward transcript reader past foreground steps while still
@@ -5523,6 +5857,7 @@ async fn run_agy_actor(
                                         emit_turn_activated(&evt_tx, &suspended.turn_id, None)
                                             .await;
                                     } else if !replay_still_pending
+                                        && !uncertain_prompts.has_new_turn()
                                         && let Some(next_q) = pending_interrupt_replacement
                                             .take()
                                             .or_else(|| pending_human_steers.pop_front())
@@ -5543,6 +5878,12 @@ async fn run_agy_actor(
                                             pending_interrupted_reply_handoff.take(),
                                             &with_handoff,
                                         );
+                                        let (drain_shim_key, emit_activated_msg) =
+                                            derive_queued_drain_shim_key(
+                                                &next_q,
+                                                &busy_retry_counts,
+                                            );
+                                        let mut attempted_rpc_id: Option<i64> = None;
                                         active_turn_message_ids = next_q.message_ids.clone();
                                         last_dispatched_prompt = Some(QueuedDriverPrompt {
                                             turn_id: next_q.turn_id.clone(),
@@ -5551,7 +5892,7 @@ async fn run_agy_actor(
                                             message_id: next_q.message_id.clone(),
                                         });
                                         wakeup_tools.begin_turn();
-                                        if dispatch_agy_prompt(
+                                        if let Err(err) = dispatch_agy_prompt_inner(
                                             &shim,
                                             &session_id,
                                             cfg.attachments_dir.as_deref(),
@@ -5568,45 +5909,63 @@ async fn run_agy_actor(
                                             &mut last_ask_question_raw,
                                             &evt_tx,
                                             next_q.turn_id.clone(),
-                                            next_prompt,
-                                            next_q.message_id.clone(),
-                                            Some(next_q.message_id),
+                                            next_prompt.clone(),
+                                            drain_shim_key.clone(),
+                                            emit_activated_msg,
+                                            None,
+                                            None,
+                                            Some(&mut attempted_rpc_id),
                                         )
                                         .await
-                                        .is_err()
                                         {
                                             let dropped =
                                                 std::mem::take(&mut active_turn_message_ids);
+                                            last_dispatched_prompt = None;
+                                            if matches!(
+                                                err,
+                                                orbit_shim::ShimError::WriteAckTimedOut(_)
+                                            ) {
+                                                record_uncertain_queued_dispatch(
+                                                    &mut uncertain_prompts,
+                                                    next_q.turn_id,
+                                                    drain_shim_key,
+                                                    next_prompt,
+                                                    dropped,
+                                                    attempted_rpc_id,
+                                                );
+                                            } else {
+                                                emit_prompt_delivery(
+                                                    &evt_tx,
+                                                    &next_q.turn_id,
+                                                    &dropped,
+                                                    AgentMessageDeliveryStatus::Dropped,
+                                                    None,
+                                                )
+                                                .await;
+                                                emit_dropped_queued_prompts(
+                                                    &evt_tx,
+                                                    None,
+                                                    &mut pending_human_steers,
+                                                )
+                                                .await;
+                                                emit_dropped_queued_prompts(
+                                                    &evt_tx,
+                                                    pending_interrupt_replacement.take(),
+                                                    &mut pending_prompts,
+                                                )
+                                                .await;
+                                                break;
+                                            }
+                                        } else {
                                             emit_prompt_delivery(
                                                 &evt_tx,
                                                 &next_q.turn_id,
-                                                &dropped,
-                                                AgentMessageDeliveryStatus::Dropped,
+                                                &active_turn_message_ids,
+                                                AgentMessageDeliveryStatus::Dispatched,
                                                 None,
                                             )
                                             .await;
-                                            emit_dropped_queued_prompts(
-                                                &evt_tx,
-                                                None,
-                                                &mut pending_human_steers,
-                                            )
-                                            .await;
-                                            emit_dropped_queued_prompts(
-                                                &evt_tx,
-                                                pending_interrupt_replacement.take(),
-                                                &mut pending_prompts,
-                                            )
-                                            .await;
-                                            break;
                                         }
-                                        emit_prompt_delivery(
-                                            &evt_tx,
-                                            &next_q.turn_id,
-                                            &active_turn_message_ids,
-                                            AgentMessageDeliveryStatus::Dispatched,
-                                            None,
-                                        )
-                                        .await;
                                     } else if was_historical_recovery {
                                         // R19-01: Historical recovery finished; keep live status.
                                     } else if let Some(err_obj) = val.get("error") {
@@ -5629,7 +5988,7 @@ async fn run_agy_actor(
                                             .await;
                                     } else if !user_interrupted
                                         && !was_cancelled
-                                        && !bg_tracker.is_empty()
+                                        && bg_tracker.has_blocking_tasks()
                                     {
                                         // First-class background task state: remain active until all
                                         // tracked background tasks finish and their follow-up settles.
@@ -5985,12 +6344,16 @@ async fn run_agy_actor(
                     &mut rpc_registry,
                     &mut active_turn_id,
                     &mut active_prompt_rpc_key,
+                    &mut reattached_turn_in_flight,
+                    &mut superseded_prompt_rpcs,
+                    &mut concurrently_dispatched_rpc_keys,
+                    &mut busy_retry_counts,
                     &mut autonomous_turn_id,
                     &mut autonomous_wakeup_source,
                     &mut autonomous_waiting_source,
                     &mut foreground_bg_wait,
                     &mut last_foreground_wait_label,
-                    last_acp_update_at,
+                    &mut last_acp_update_at,
                     &mut pending_perms,
                     &mut pending_plan_mode_switches,
                     &mut pending_elicits,
@@ -5998,6 +6361,7 @@ async fn run_agy_actor(
                     &mut pending_interrupt_replacement,
                     &mut pending_human_steers,
                     &mut pending_prompts,
+                    Some(&mut uncertain_prompts),
                     &mut last_dispatched_prompt,
                     &mut inject_handoff_on_next_prompt,
                     &mut pending_handoff_context,
@@ -6044,12 +6408,16 @@ async fn run_agy_actor(
                     &mut rpc_registry,
                     &mut active_turn_id,
                     &mut active_prompt_rpc_key,
+                    &mut reattached_turn_in_flight,
+                    &mut superseded_prompt_rpcs,
+                    &mut concurrently_dispatched_rpc_keys,
+                    &mut busy_retry_counts,
                     &mut autonomous_turn_id,
                     &mut autonomous_wakeup_source,
                     &mut autonomous_waiting_source,
                     &mut foreground_bg_wait,
                     &mut last_foreground_wait_label,
-                    last_acp_update_at,
+                    &mut last_acp_update_at,
                     &mut pending_perms,
                     &mut pending_plan_mode_switches,
                     &mut pending_elicits,
@@ -6057,6 +6425,7 @@ async fn run_agy_actor(
                     &mut pending_interrupt_replacement,
                     &mut pending_human_steers,
                     &mut pending_prompts,
+                    Some(&mut uncertain_prompts),
                     &mut last_dispatched_prompt,
                     &mut inject_handoff_on_next_prompt,
                     &mut pending_handoff_context,
@@ -6222,15 +6591,19 @@ async fn run_agy_actor(
                         .await;
                     }
                 }
-                if let Some(next_q) = pending_interrupt_replacement
-                    .take()
-                    .or_else(|| pending_human_steers.pop_front())
-                    .or_else(|| pending_prompts.pop_front())
+                if !uncertain_prompts.has_new_turn()
+                    && let Some(next_q) = pending_interrupt_replacement
+                        .take()
+                        .or_else(|| pending_human_steers.pop_front())
+                        .or_else(|| pending_prompts.pop_front())
                 {
                     let next_prompt = prepend_interrupted_reply_handoff(
                         pending_interrupted_reply_handoff.take(),
                         &next_q.prompt,
                     );
+                    let (drain_shim_key, emit_activated_msg) =
+                        derive_queued_drain_shim_key(&next_q, &busy_retry_counts);
+                    let mut attempted_rpc_id: Option<i64> = None;
                     active_turn_message_ids = next_q.message_ids.clone();
                     last_dispatched_prompt = Some(QueuedDriverPrompt {
                         turn_id: next_q.turn_id.clone(),
@@ -6239,7 +6612,7 @@ async fn run_agy_actor(
                         message_id: next_q.message_id.clone(),
                     });
                     wakeup_tools.begin_turn();
-                    if dispatch_agy_prompt(
+                    if let Err(err) = dispatch_agy_prompt_inner(
                         &shim,
                         &session_id,
                         cfg.attachments_dir.as_deref(),
@@ -6256,40 +6629,55 @@ async fn run_agy_actor(
                         &mut last_ask_question_raw,
                         &evt_tx,
                         next_q.turn_id.clone(),
-                        next_prompt,
-                        next_q.message_id.clone(),
-                        Some(next_q.message_id),
+                        next_prompt.clone(),
+                        drain_shim_key.clone(),
+                        emit_activated_msg,
+                        None,
+                        None,
+                        Some(&mut attempted_rpc_id),
                     )
                     .await
-                    .is_err()
                     {
                         let dropped = std::mem::take(&mut active_turn_message_ids);
+                        last_dispatched_prompt = None;
+                        if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
+                            record_uncertain_queued_dispatch(
+                                &mut uncertain_prompts,
+                                next_q.turn_id,
+                                drain_shim_key,
+                                next_prompt,
+                                dropped,
+                                attempted_rpc_id,
+                            );
+                        } else {
+                            emit_prompt_delivery(
+                                &evt_tx,
+                                &next_q.turn_id,
+                                &dropped,
+                                AgentMessageDeliveryStatus::Dropped,
+                                None,
+                            )
+                            .await;
+                            emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers)
+                                .await;
+                            emit_dropped_queued_prompts(
+                                &evt_tx,
+                                pending_interrupt_replacement.take(),
+                                &mut pending_prompts,
+                            )
+                            .await;
+                            break;
+                        }
+                    } else {
                         emit_prompt_delivery(
                             &evt_tx,
                             &next_q.turn_id,
-                            &dropped,
-                            AgentMessageDeliveryStatus::Dropped,
+                            &active_turn_message_ids,
+                            AgentMessageDeliveryStatus::Dispatched,
                             None,
                         )
                         .await;
-                        emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers)
-                            .await;
-                        emit_dropped_queued_prompts(
-                            &evt_tx,
-                            pending_interrupt_replacement.take(),
-                            &mut pending_prompts,
-                        )
-                        .await;
-                        break;
                     }
-                    emit_prompt_delivery(
-                        &evt_tx,
-                        &next_q.turn_id,
-                        &active_turn_message_ids,
-                        AgentMessageDeliveryStatus::Dispatched,
-                        None,
-                    )
-                    .await;
                 } else {
                     let _ = evt_tx
                         .send(DriverEvent::StatusChanged(AgentStatus::Idle))
@@ -6413,6 +6801,7 @@ async fn apply_foreground_bg_deltas_with_mode(
                 log_path,
                 expires_at,
                 command,
+                ..
             } => {
                 if bg_tracker.is_finished(&task_id) {
                     continue;
@@ -7038,6 +7427,8 @@ async fn materialize_due_unbound_bg_tasks(
             description: item.description,
             log_path: item.log_path,
             expires_at: item.expires_at,
+            created_at: None,
+            is_recurring: false,
             command: item.command,
         })
         .collect();
@@ -7118,7 +7509,7 @@ fn compute_agy_next_wake_deadline(
     }
     if active_turn_id.is_some()
         && !foreground_bg_wait
-        && !bg_tracker.is_empty()
+        && bg_tracker.has_blocking_tasks()
         && let Some(d) = transcript_monitor.next_foreground_bg_wait_deadline(last_acp_update_at)
     {
         push_deadline(d);
@@ -7143,7 +7534,7 @@ fn compute_agy_next_wake_deadline(
         .any(|entry| entry.desc.status == ProviderSubagentStatus::Running);
     let is_active = active_turn_id.is_some()
         || autonomous_turn_id.is_some()
-        || !bg_tracker.is_empty()
+        || bg_tracker.has_blocking_tasks()
         || pending_self_heal.is_some()
         || transcript_monitor.in_wakeup
         || has_running_subagent;
@@ -7168,6 +7559,189 @@ fn compute_agy_next_wake_deadline(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn dispatch_concurrent_prompt_from_bg_wait(
+    next_q: QueuedDriverPrompt,
+    session_id: &str,
+    attachments_dir: Option<&Path>,
+    prompt_media_caps: AcpPromptMediaCaps,
+    shim: &orbit_shim::ShimClient,
+    next_rpc_id: &mut i64,
+    rpc_registry: &mut crate::driver::SessionRpcRegistry,
+    active_turn_id: &mut Option<String>,
+    active_prompt_rpc_key: &mut Option<String>,
+    reattached_turn_in_flight: &mut bool,
+    superseded_prompt_rpcs: &mut VecDeque<SupersededAgyPrompt>,
+    concurrently_dispatched_rpc_keys: &mut HashSet<String>,
+    busy_retry_counts: &mut HashMap<String, u32>,
+    autonomous_turn_id: &mut Option<String>,
+    autonomous_wakeup_source: &mut Option<String>,
+    autonomous_waiting_source: &mut Option<String>,
+    foreground_bg_wait: &mut bool,
+    last_foreground_wait_label: &mut Option<String>,
+    last_acp_update_at: &mut Option<Instant>,
+    pending_interrupt_replacement: &mut Option<QueuedDriverPrompt>,
+    pending_human_steers: &mut VecDeque<QueuedDriverPrompt>,
+    pending_prompts: &mut VecDeque<QueuedDriverPrompt>,
+    uncertain_prompts: Option<&mut crate::driver::UncertainPromptTracker>,
+    last_dispatched_prompt: &mut Option<QueuedDriverPrompt>,
+    inject_handoff_on_next_prompt: &mut bool,
+    pending_handoff_context: &mut Option<String>,
+    pending_interrupted_reply_handoff: &mut Option<String>,
+    active_turn_message_ids: &mut Vec<String>,
+    transcript_monitor: &mut AgyTranscriptMonitor,
+    wakeup_tools: &mut WakeupToolRegistry,
+    replay_filter: &mut PostWakeupAcpReplayFilter,
+    seg_state: &mut AgyStreamSegmentState,
+    last_ask_question_raw: &mut Option<Vec<QuestionItem>>,
+    evt_tx: &mpsc::Sender<DriverEvent>,
+) -> Result<(), ()> {
+    flush_replay_buffers_to_stream(replay_filter, seg_state, evt_tx).await;
+    replay_filter.clear_all();
+    wakeup_tools.clear_replay_generation();
+    *foreground_bg_wait = false;
+    *autonomous_turn_id = None;
+    *autonomous_wakeup_source = None;
+    *autonomous_waiting_source = None;
+    *last_foreground_wait_label = None;
+    *last_acp_update_at = None;
+    transcript_monitor.reset_foreground_settle_state();
+    finalize_agy_stream_segments(seg_state, evt_tx).await;
+    let prev_tid = active_turn_id.take();
+    let prev_msg_ids = std::mem::take(active_turn_message_ids);
+    let prev_dispatched = last_dispatched_prompt.take();
+    if let Some(prev_rpc_key) = active_prompt_rpc_key.take() {
+        superseded_prompt_rpcs.push_back(SupersededAgyPrompt {
+            rpc_key: prev_rpc_key,
+            turn_id: prev_tid,
+            message_ids: prev_msg_ids,
+            dispatched_prompt: prev_dispatched,
+        });
+    } else {
+        *reattached_turn_in_flight = false;
+        if let Some(ref tid) = prev_tid
+            && !prev_msg_ids.is_empty()
+        {
+            emit_prompt_delivery(
+                evt_tx,
+                tid,
+                &prev_msg_ids,
+                AgentMessageDeliveryStatus::Settled,
+                None,
+            )
+            .await;
+        }
+    }
+    let with_handoff = if *inject_handoff_on_next_prompt {
+        *inject_handoff_on_next_prompt = false;
+        prepend_handoff_context(pending_handoff_context.take(), &next_q.prompt)
+    } else {
+        next_q.prompt.clone()
+    };
+    let next_prompt =
+        prepend_interrupted_reply_handoff(pending_interrupted_reply_handoff.take(), &with_handoff);
+    let (dispatch_shim_key, emit_activated_msg) =
+        derive_queued_drain_shim_key(&next_q, busy_retry_counts);
+    let mut attempted_rpc_id: Option<i64> = None;
+    *active_turn_message_ids = next_q.message_ids.clone();
+    *last_dispatched_prompt = Some(QueuedDriverPrompt {
+        turn_id: next_q.turn_id.clone(),
+        prompt: next_prompt.clone(),
+        message_ids: next_q.message_ids,
+        message_id: next_q.message_id.clone(),
+    });
+    if let Err(err) = dispatch_agy_prompt_inner(
+        shim,
+        session_id,
+        attachments_dir,
+        prompt_media_caps,
+        next_rpc_id,
+        rpc_registry,
+        active_turn_id,
+        active_prompt_rpc_key,
+        autonomous_turn_id,
+        autonomous_waiting_source,
+        transcript_monitor,
+        replay_filter,
+        seg_state,
+        last_ask_question_raw,
+        evt_tx,
+        next_q.turn_id.clone(),
+        next_prompt.clone(),
+        dispatch_shim_key.clone(),
+        emit_activated_msg,
+        None,
+        None,
+        Some(&mut attempted_rpc_id),
+    )
+    .await
+    {
+        let dropped = std::mem::take(active_turn_message_ids);
+        *last_dispatched_prompt = None;
+        if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
+            if let Some(uncertain) = uncertain_prompts {
+                uncertain.record(crate::driver::UncertainPromptDispatch {
+                    turn_id: next_q.turn_id.clone(),
+                    message_id: dispatch_shim_key,
+                    prompt: next_prompt,
+                    message_ids: dropped,
+                    rpc_key: attempted_rpc_id.map(|id| RpcId::Num(id).as_key()),
+                    rpc_u64: attempted_rpc_id.and_then(|id| u64::try_from(id).ok()),
+                    is_mid_turn_inject: false,
+                    codex_next_had_plan_collab: false,
+                });
+            }
+            return Ok(());
+        }
+        emit_prompt_delivery(
+            evt_tx,
+            &next_q.turn_id,
+            &dropped,
+            AgentMessageDeliveryStatus::Dropped,
+            None,
+        )
+        .await;
+        if matches!(err, orbit_shim::ShimError::ChannelClosed) {
+            while let Some(sup) = superseded_prompt_rpcs.pop_front() {
+                if let Some(ref tid) = sup.turn_id
+                    && !sup.message_ids.is_empty()
+                {
+                    emit_prompt_delivery(
+                        evt_tx,
+                        tid,
+                        &sup.message_ids,
+                        AgentMessageDeliveryStatus::Dropped,
+                        None,
+                    )
+                    .await;
+                }
+            }
+            emit_dropped_queued_prompts(evt_tx, None, pending_human_steers).await;
+            emit_dropped_queued_prompts(
+                evt_tx,
+                pending_interrupt_replacement.take(),
+                pending_prompts,
+            )
+            .await;
+            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
+            return Err(());
+        }
+        return Ok(());
+    }
+    if let Some(ref new_rpc_key) = *active_prompt_rpc_key {
+        concurrently_dispatched_rpc_keys.insert(new_rpc_key.clone());
+    }
+    emit_prompt_delivery(
+        evt_tx,
+        &next_q.turn_id,
+        active_turn_message_ids,
+        AgentMessageDeliveryStatus::Dispatched,
+        None,
+    )
+    .await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_agy_maintenance_pass(
     agent_id: &str,
     session_id: &str,
@@ -7179,12 +7753,16 @@ async fn run_agy_maintenance_pass(
     rpc_registry: &mut crate::driver::SessionRpcRegistry,
     active_turn_id: &mut Option<String>,
     active_prompt_rpc_key: &mut Option<String>,
+    reattached_turn_in_flight: &mut bool,
+    superseded_prompt_rpcs: &mut VecDeque<SupersededAgyPrompt>,
+    concurrently_dispatched_rpc_keys: &mut HashSet<String>,
+    busy_retry_counts: &mut HashMap<String, u32>,
     autonomous_turn_id: &mut Option<String>,
     autonomous_wakeup_source: &mut Option<String>,
     autonomous_waiting_source: &mut Option<String>,
     foreground_bg_wait: &mut bool,
     last_foreground_wait_label: &mut Option<String>,
-    last_acp_update_at: Option<Instant>,
+    last_acp_update_at: &mut Option<Instant>,
     pending_perms: &mut HashMap<String, PendingPerm>,
     pending_plan_mode_switches: &mut HashMap<String, PendingAgyPlanModeSwitch>,
     pending_elicits: &mut HashMap<String, PendingElicitation>,
@@ -7192,6 +7770,7 @@ async fn run_agy_maintenance_pass(
     pending_interrupt_replacement: &mut Option<QueuedDriverPrompt>,
     pending_human_steers: &mut VecDeque<QueuedDriverPrompt>,
     pending_prompts: &mut VecDeque<QueuedDriverPrompt>,
+    mut uncertain_prompts: Option<&mut crate::driver::UncertainPromptTracker>,
     last_dispatched_prompt: &mut Option<QueuedDriverPrompt>,
     inject_handoff_on_next_prompt: &mut bool,
     pending_handoff_context: &mut Option<String>,
@@ -7261,7 +7840,7 @@ async fn run_agy_maintenance_pass(
             .await;
             let _ = reap_and_settle_expired_timers(bg_tracker, wakeup_tools, evt_tx).await;
             if *foreground_bg_wait {
-                if had_wakeup_activity || bg_tracker.is_empty() {
+                if had_wakeup_activity || !bg_tracker.has_blocking_tasks() {
                     wake_from_foreground_bg_wait(
                         foreground_bg_wait,
                         autonomous_turn_id,
@@ -7274,6 +7853,51 @@ async fn run_agy_maintenance_pass(
                         !had_wakeup_activity,
                     )
                     .await;
+                } else if pending_perms.is_empty()
+                    && pending_elicits.is_empty()
+                    && pending_interrupt_replacement.is_none()
+                    && uncertain_prompts.as_deref().is_none_or(|u| u.is_empty())
+                    && let Some(next_q) = pending_human_steers
+                        .pop_front()
+                        .or_else(|| pending_prompts.pop_front())
+                {
+                    dispatch_concurrent_prompt_from_bg_wait(
+                        next_q,
+                        session_id,
+                        attachments_dir,
+                        prompt_media_caps,
+                        shim,
+                        next_rpc_id,
+                        rpc_registry,
+                        active_turn_id,
+                        active_prompt_rpc_key,
+                        reattached_turn_in_flight,
+                        superseded_prompt_rpcs,
+                        concurrently_dispatched_rpc_keys,
+                        busy_retry_counts,
+                        autonomous_turn_id,
+                        autonomous_wakeup_source,
+                        autonomous_waiting_source,
+                        foreground_bg_wait,
+                        last_foreground_wait_label,
+                        last_acp_update_at,
+                        pending_interrupt_replacement,
+                        pending_human_steers,
+                        pending_prompts,
+                        uncertain_prompts,
+                        last_dispatched_prompt,
+                        inject_handoff_on_next_prompt,
+                        pending_handoff_context,
+                        pending_interrupted_reply_handoff,
+                        active_turn_message_ids,
+                        transcript_monitor,
+                        wakeup_tools,
+                        replay_filter,
+                        seg_state,
+                        last_ask_question_raw,
+                        evt_tx,
+                    )
+                    .await?;
                 } else if let Some(ref wait_tid) = *autonomous_turn_id {
                     let label = bg_tracker.waiting_source_label();
                     if last_foreground_wait_label.as_deref() != Some(label.as_str()) {
@@ -7287,13 +7911,13 @@ async fn run_agy_maintenance_pass(
                             .await;
                     }
                 }
-            } else if !bg_tracker.is_empty()
+            } else if bg_tracker.has_blocking_tasks()
                 && pending_perms.is_empty()
                 && pending_elicits.is_empty()
                 && pending_interrupt_replacement.is_none()
                 && transcript_monitor.foreground_bg_wait_ready(
                     Instant::now(),
-                    last_acp_update_at,
+                    *last_acp_update_at,
                     wakeup_tools.has_open_non_bg_tools(&bg_tracker.active_call_ids()),
                 )
             {
@@ -7312,18 +7936,65 @@ async fn run_agy_maintenance_pass(
                     )
                     .await;
                 }
-                *foreground_bg_wait = true;
-                let wait_tid = format!("bgwait_{}", uuid::Uuid::new_v4().simple());
-                let label = bg_tracker.waiting_source_label();
-                *autonomous_turn_id = Some(wait_tid.clone());
-                *last_foreground_wait_label = Some(label.clone());
-                *autonomous_waiting_source = Some(label.clone());
-                let _ = evt_tx
-                    .send(DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup {
-                        turn_id: wait_tid,
-                        source: label,
-                    }))
-                    .await;
+                // Before parking in passive `foreground_bg_wait`, drain any queued human steers or
+                // pending notifications (`fin_*` / `tmr_*`) via non-destructive concurrent
+                // `session/prompt` (zero `session/cancel` so live background tasks survive).
+                if uncertain_prompts.as_deref().is_none_or(|u| u.is_empty())
+                    && let Some(next_q) = pending_human_steers
+                        .pop_front()
+                        .or_else(|| pending_prompts.pop_front())
+                {
+                    dispatch_concurrent_prompt_from_bg_wait(
+                        next_q,
+                        session_id,
+                        attachments_dir,
+                        prompt_media_caps,
+                        shim,
+                        next_rpc_id,
+                        rpc_registry,
+                        active_turn_id,
+                        active_prompt_rpc_key,
+                        reattached_turn_in_flight,
+                        superseded_prompt_rpcs,
+                        concurrently_dispatched_rpc_keys,
+                        busy_retry_counts,
+                        autonomous_turn_id,
+                        autonomous_wakeup_source,
+                        autonomous_waiting_source,
+                        foreground_bg_wait,
+                        last_foreground_wait_label,
+                        last_acp_update_at,
+                        pending_interrupt_replacement,
+                        pending_human_steers,
+                        pending_prompts,
+                        uncertain_prompts,
+                        last_dispatched_prompt,
+                        inject_handoff_on_next_prompt,
+                        pending_handoff_context,
+                        pending_interrupted_reply_handoff,
+                        active_turn_message_ids,
+                        transcript_monitor,
+                        wakeup_tools,
+                        replay_filter,
+                        seg_state,
+                        last_ask_question_raw,
+                        evt_tx,
+                    )
+                    .await?;
+                } else {
+                    *foreground_bg_wait = true;
+                    let wait_tid = format!("bgwait_{}", uuid::Uuid::new_v4().simple());
+                    let label = bg_tracker.waiting_source_label();
+                    *autonomous_turn_id = Some(wait_tid.clone());
+                    *last_foreground_wait_label = Some(label.clone());
+                    *autonomous_waiting_source = Some(label.clone());
+                    let _ = evt_tx
+                        .send(DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup {
+                            turn_id: wait_tid,
+                            source: label,
+                        }))
+                        .await;
+                }
             }
         } else {
             for wake_ev in transcript_monitor.poll_post_turn_wakeup() {
@@ -7599,10 +8270,11 @@ async fn run_agy_maintenance_pass(
                                 })
                                 .await;
                         }
-                        if let Some(next_q) = pending_interrupt_replacement
-                            .take()
-                            .or_else(|| pending_human_steers.pop_front())
-                            .or_else(|| pending_prompts.pop_front())
+                        if uncertain_prompts.as_deref().is_none_or(|u| u.is_empty())
+                            && let Some(next_q) = pending_interrupt_replacement
+                                .take()
+                                .or_else(|| pending_human_steers.pop_front())
+                                .or_else(|| pending_prompts.pop_front())
                         {
                             *autonomous_turn_id = None;
                             *autonomous_waiting_source = None;
@@ -7613,12 +8285,15 @@ async fn run_agy_maintenance_pass(
                                     &next_q.prompt,
                                 )
                             } else {
-                                next_q.prompt
+                                next_q.prompt.clone()
                             };
                             let next_prompt = prepend_interrupted_reply_handoff(
                                 pending_interrupted_reply_handoff.take(),
                                 &with_handoff,
                             );
+                            let (drain_shim_key, emit_activated_msg) =
+                                derive_queued_drain_shim_key(&next_q, busy_retry_counts);
+                            let mut attempted_rpc_id: Option<i64> = None;
                             *active_turn_message_ids = next_q.message_ids.clone();
                             *last_dispatched_prompt = Some(QueuedDriverPrompt {
                                 turn_id: next_q.turn_id.clone(),
@@ -7627,7 +8302,7 @@ async fn run_agy_maintenance_pass(
                                 message_id: next_q.message_id.clone(),
                             });
                             wakeup_tools.begin_turn();
-                            if dispatch_agy_prompt(
+                            if let Err(err) = dispatch_agy_prompt_inner(
                                 shim,
                                 session_id,
                                 attachments_dir,
@@ -7644,14 +8319,30 @@ async fn run_agy_maintenance_pass(
                                 last_ask_question_raw,
                                 evt_tx,
                                 next_q.turn_id.clone(),
-                                next_prompt,
-                                next_q.message_id.clone(),
-                                Some(next_q.message_id),
+                                next_prompt.clone(),
+                                drain_shim_key.clone(),
+                                emit_activated_msg,
+                                None,
+                                None,
+                                Some(&mut attempted_rpc_id),
                             )
                             .await
-                            .is_err()
                             {
                                 let dropped = std::mem::take(active_turn_message_ids);
+                                *last_dispatched_prompt = None;
+                                if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
+                                    if let Some(uncertain) = uncertain_prompts.as_deref_mut() {
+                                        record_uncertain_queued_dispatch(
+                                            uncertain,
+                                            next_q.turn_id,
+                                            drain_shim_key,
+                                            next_prompt,
+                                            dropped,
+                                            attempted_rpc_id,
+                                        );
+                                    }
+                                    break;
+                                }
                                 emit_prompt_delivery(
                                     evt_tx,
                                     &next_q.turn_id,
@@ -7680,7 +8371,7 @@ async fn run_agy_maintenance_pass(
                             )
                             .await;
                             break;
-                        } else if !user_interrupted && !bg_tracker.is_empty() {
+                        } else if !user_interrupted && bg_tracker.has_blocking_tasks() {
                             // Still waiting for background task(s): remain active, do NOT drop to Idle!
                             let label = bg_tracker.waiting_source_label();
                             let keep_existing = autonomous_turn_id
@@ -7717,7 +8408,7 @@ async fn run_agy_maintenance_pass(
             if reap_and_settle_expired_timers(bg_tracker, wakeup_tools, evt_tx).await
                 && !transcript_monitor.in_wakeup
             {
-                if bg_tracker.is_empty()
+                if !bg_tracker.has_blocking_tasks()
                     && pending_self_heal.is_none()
                     && autonomous_turn_id.take().is_some()
                 {
@@ -7725,7 +8416,7 @@ async fn run_agy_maintenance_pass(
                     let _ = evt_tx
                         .send(DriverEvent::StatusChanged(AgentStatus::Idle))
                         .await;
-                } else if !bg_tracker.is_empty()
+                } else if bg_tracker.has_blocking_tasks()
                     && let Some(ref wait_tid) = *autonomous_turn_id
                 {
                     let label = bg_tracker.waiting_source_label();
@@ -7808,7 +8499,7 @@ async fn run_agy_maintenance_pass(
                             ),
                         })
                         .await;
-                    if bg_tracker.is_empty() && autonomous_turn_id.take().is_some() {
+                    if !bg_tracker.has_blocking_tasks() && autonomous_turn_id.take().is_some() {
                         *autonomous_waiting_source = None;
                         let _ = evt_tx
                             .send(DriverEvent::StatusChanged(AgentStatus::Idle))
@@ -8650,7 +9341,17 @@ async fn handle_acp_session_update(
                 .or_else(|| tool_cache.get(raw_call_id));
             let incoming_detail = map_agy_tool_detail(update, cached_prev);
             let raw_output_text = extract_acp_raw_output_text(update.get("rawOutput"));
-            let parsed_bg_start = if status == ToolCallStatus::Failed {
+            let frame_is_daemon_bg_tool = transcript_arg_bool(
+                update.get("rawInput"),
+                &["IsDaemon", "is_daemon", "isDaemon"],
+            )
+            .unwrap_or(false);
+            if frame_is_daemon_bg_tool {
+                wakeup_tools.mark_daemon_tool(raw_call_id);
+            }
+            let is_daemon_bg_tool =
+                frame_is_daemon_bg_tool || wakeup_tools.is_daemon_tool(raw_call_id);
+            let parsed_bg_start = if status == ToolCallStatus::Failed || is_daemon_bg_tool {
                 None
             } else {
                 raw_output_text
@@ -8665,11 +9366,21 @@ async fn handle_acp_session_update(
             // Do not let an ACP dispatch-ack `completed` update (e.g. `Run schedule` returning
             // immediately after registering a background timer without an exit code or completion
             // notice) prematurely settle an active background task!
-            let preserve_active_bg_running = status == ToolCallStatus::Completed
+            // Record the exact matched canonical entry so `resolve_acp_tool_with_preserved_bg`
+            // reconciles directly into that live background entry and can never emit an orphan
+            // non-background `Running` entry.
+            let preserved_active_bg_canon = if status == ToolCallStatus::Completed
                 && parsed_bg_start.is_none()
-                && wakeup_tools.is_active_bg_task_entry(raw_call_id, &incoming_detail, bg_tracker)
-                && !acp_indicates_completion;
+                && !acp_indicates_completion
+                && !is_daemon_bg_tool
+            {
+                wakeup_tools.find_active_bg_task_entry(raw_call_id, &incoming_detail, bg_tracker)
+            } else {
+                None
+            };
+            let preserve_active_bg_running = preserved_active_bg_canon.is_some();
             let claimed_unbound = if parsed_bg_start.is_none()
+                && !is_daemon_bg_tool
                 && status != ToolCallStatus::Failed
                 && !in_post_turn_wakeup
                 && !wakeup_tools.has_background_task(raw_call_id)
@@ -8682,7 +9393,7 @@ async fn handle_acp_session_update(
             } else {
                 None
             };
-            let effective_status = if parsed_bg_start.is_some()
+            let mut effective_status = if parsed_bg_start.is_some()
                 || claimed_unbound.is_some()
                 || preserve_active_bg_running
             {
@@ -8700,13 +9411,14 @@ async fn handle_acp_session_update(
                 .or_else(|| claimed_unbound.as_ref().map(|(_, bg)| bg.clone()));
 
             let in_acp_replay_window = !in_post_turn_wakeup && replay_filter.is_active();
-            let resolved = wakeup_tools.resolve_acp_tool(
+            let resolved = wakeup_tools.resolve_acp_tool_with_preserved_bg(
                 raw_call_id,
                 effective_status,
                 incoming_detail,
                 incoming_bg_info,
                 in_post_turn_wakeup,
                 in_acp_replay_window,
+                preserved_active_bg_canon.as_deref(),
             );
             let (call_id, detail, background_task, matched_prior_replay) = match resolved {
                 AcpToolResolution::SkipDuplicate => {
@@ -8733,9 +9445,26 @@ async fn handle_acp_session_update(
                     if let Some((ref tid, _)) = claimed_unbound {
                         bg_tracker.bind_unbound_task(tid, call_id.clone(), background_task.clone());
                     }
+                    if is_daemon_bg_tool {
+                        wakeup_tools.mark_daemon_tool(&call_id);
+                    }
                     (call_id, detail, background_task, matched_prior_replay)
                 }
             };
+
+            // Defensive guard: if the raw ACP update was already `Completed`, no new background
+            // task was started or bound, and the resolved entry is not tied to any live background
+            // task in `bg_tracker`, never leave a ghost `Running` non-background entry open.
+            if effective_status == ToolCallStatus::Running
+                && status == ToolCallStatus::Completed
+                && parsed_bg_start.is_none()
+                && claimed_unbound.is_none()
+                && background_task.is_none()
+                && !bg_tracker.has_active_call_id(&call_id)
+            {
+                effective_status = ToolCallStatus::Completed;
+                let _ = wakeup_tools.finish_tool(&call_id, ToolCallStatus::Completed);
+            }
 
             if in_acp_replay_window {
                 flush_replay_buffers_to_stream(replay_filter, seg_state, evt_tx).await;
@@ -10351,16 +11080,112 @@ const FOREGROUND_BG_WAIT_SETTLE_GRACE: Duration = Duration::from_millis(1500);
 const FOREGROUND_BG_WAIT_NO_PROSE_GRACE: Duration = Duration::from_secs(20);
 const SELF_HEAL_GRACE_PERIOD: Duration = Duration::from_secs(4);
 const MAX_CONSECUTIVE_SELF_HEALS: u32 = 3;
+const MAX_CONCURRENT_BUSY_RETRIES: u32 = 2;
+
+fn is_agy_session_busy_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("busy")
+        || lower.contains("already running")
+        || lower.contains("in progress")
+        || lower.contains("active turn")
+        || lower.contains("concurrent")
+}
+
+fn derive_busy_retry_shim_key(base_message_id: Option<&str>, retry_attempt: u32) -> Option<String> {
+    if retry_attempt == 0 {
+        return base_message_id.map(ToOwned::to_owned);
+    }
+    base_message_id.map(|mid| {
+        let root = mid.split("::retry_").next().unwrap_or(mid);
+        format!("{root}::retry_{retry_attempt}")
+    })
+}
+
+fn derive_queued_drain_shim_key(
+    next_q: &QueuedDriverPrompt,
+    busy_retry_counts: &HashMap<String, u32>,
+) -> (Option<String>, Option<Option<String>>) {
+    let retry_attempt = busy_retry_counts.get(&next_q.turn_id).copied().unwrap_or(0);
+    let base_shim_key = next_q
+        .message_id
+        .as_deref()
+        .or_else(|| next_q.message_ids.first().map(String::as_str));
+    let shim_key = derive_busy_retry_shim_key(base_shim_key, retry_attempt);
+    let emit_activated_msg = if retry_attempt > 0 {
+        None
+    } else {
+        Some(next_q.message_id.clone())
+    };
+    (shim_key, emit_activated_msg)
+}
+
+fn record_uncertain_queued_dispatch(
+    uncertain_prompts: &mut crate::driver::UncertainPromptTracker,
+    turn_id: String,
+    shim_key: Option<String>,
+    prompt: String,
+    message_ids: Vec<String>,
+    attempted_rpc_id: Option<i64>,
+) {
+    uncertain_prompts.record(crate::driver::UncertainPromptDispatch {
+        turn_id,
+        message_id: shim_key,
+        prompt,
+        message_ids,
+        rpc_key: attempted_rpc_id.map(|id| RpcId::Num(id).as_key()),
+        rpc_u64: attempted_rpc_id.and_then(|id| u64::try_from(id).ok()),
+        is_mid_turn_inject: false,
+        codex_next_had_plan_collab: false,
+    });
+}
 const IN_PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const ACTIVE_WATCH_SAFETY_NET: Duration = Duration::from_secs(2);
 const UNHEALTHY_WATCH_FALLBACK: Duration = Duration::from_millis(500);
 const UNHEALTHY_IDLE_FALLBACK: Duration = Duration::from_secs(2);
 const UNBOUND_BG_SYNTH_GRACE: Duration = Duration::from_millis(400);
 const ONE_SHOT_TIMER_EXPIRY_GRACE_SECS: i64 = 90;
+const STALE_NON_TIMER_BG_TASK_MAX_AGE_SECS: i64 = 24 * 60 * 60;
+const STALE_NON_TIMER_BG_LOG_RECENT_SECS: i64 = 60 * 60;
 
 fn is_one_shot_timer_expired(expires_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
     expires_at
         .is_some_and(|exp| now > exp + chrono::Duration::seconds(ONE_SHOT_TIMER_EXPIRY_GRACE_SECS))
+}
+
+/// Returns `true` when a non-timer, non-recurring background command (e.g., an abandoned shell job
+/// or long-lived dev server recorded without an expiry) is older than 24 hours and its log file
+/// either no longer exists or has had no writes in the last hour.
+fn is_stale_non_timer_bg_task(
+    expires_at: Option<DateTime<Utc>>,
+    created_at: Option<DateTime<Utc>>,
+    is_recurring: bool,
+    description: Option<&str>,
+    log_path: Option<&str>,
+    now: DateTime<Utc>,
+) -> bool {
+    if expires_at.is_some()
+        || is_recurring
+        || is_timer_bg_description(description)
+        || is_recurring_bg_task_description(description)
+    {
+        return false;
+    }
+    let Some(started_at) = created_at else {
+        return false;
+    };
+    if now <= started_at + chrono::Duration::seconds(STALE_NON_TIMER_BG_TASK_MAX_AGE_SECS) {
+        return false;
+    }
+    if let Some(path) = log_path.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(meta) = std::fs::metadata(path)
+        && let Ok(modified) = meta.modified()
+    {
+        let modified_utc: DateTime<Utc> = modified.into();
+        if now <= modified_utc + chrono::Duration::seconds(STALE_NON_TIMER_BG_LOG_RECENT_SECS) {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_timer_bg_description(desc: Option<&str>) -> bool {
@@ -10383,6 +11208,7 @@ struct BgTaskInfo {
     meta: Option<BackgroundTaskInfo>,
     expires_at: Option<DateTime<Utc>>,
     is_timer: bool,
+    blocks_bg_wait: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -10393,6 +11219,8 @@ enum BgTaskDelta {
         description: Option<String>,
         log_path: Option<String>,
         expires_at: Option<DateTime<Utc>>,
+        created_at: Option<DateTime<Utc>>,
+        is_recurring: bool,
         command: Option<String>,
     },
     Completed {
@@ -10453,6 +11281,18 @@ impl BackgroundTaskTracker {
         meta: Option<BackgroundTaskInfo>,
         expires_at: Option<DateTime<Utc>>,
     ) {
+        self.record_started_with_options(task_id, call_id, log_path, meta, expires_at, true);
+    }
+
+    fn record_started_with_options(
+        &mut self,
+        task_id: String,
+        call_id: Option<String>,
+        log_path: Option<String>,
+        meta: Option<BackgroundTaskInfo>,
+        expires_at: Option<DateTime<Utc>>,
+        blocks_bg_wait: bool,
+    ) {
         if self.finished_tasks.contains(&task_id) {
             return;
         }
@@ -10471,7 +11311,11 @@ impl BackgroundTaskTracker {
                 meta: None,
                 expires_at: None,
                 is_timer: false,
+                blocks_bg_wait,
             });
+        if blocks_bg_wait {
+            entry.blocks_bg_wait = true;
+        }
         if meta_is_timer {
             entry.is_timer = true;
         }
@@ -10755,6 +11599,7 @@ impl BackgroundTaskTracker {
         self.tasks.remove(&key)
     }
 
+    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.tasks.is_empty()
     }
@@ -10778,9 +11623,20 @@ impl BackgroundTaskTracker {
             .collect()
     }
 
+    fn has_active_call_id(&self, call_id: &str) -> bool {
+        self.tasks
+            .values()
+            .any(|t| t.call_id.as_deref() == Some(call_id))
+    }
+
+    fn has_blocking_tasks(&self) -> bool {
+        self.tasks.values().any(|t| t.blocks_bg_wait)
+    }
+
     fn waiting_source_label(&self) -> String {
-        let n = self.tasks.len();
-        if n > 0 && self.tasks.values().all(|t| t.is_timer) {
+        let blocking: Vec<&BgTaskInfo> = self.tasks.values().filter(|t| t.blocks_bg_wait).collect();
+        let n = blocking.len();
+        if n > 0 && blocking.iter().all(|t| t.is_timer) {
             if n == 1 {
                 "waiting:1 timer".to_string()
             } else {
@@ -10962,6 +11818,7 @@ struct WakeupToolRegistry {
     order: Vec<String>,
     acp_to_canonical: HashMap<String, String>,
     wake_to_canonical: HashMap<String, String>,
+    daemon_tool_call_ids: HashSet<String>,
     current_turn_gen: u64,
     replay_min_turn_gen: Option<u64>,
     replay_claimed_cids: HashSet<String>,
@@ -10974,6 +11831,20 @@ impl WakeupToolRegistry {
             agy_data_dir: Some(agy_data_dir),
             ..Self::default()
         }
+    }
+
+    fn mark_daemon_tool(&mut self, call_id: &str) {
+        self.daemon_tool_call_ids.insert(call_id.to_string());
+        if let Some(canon) = self.lookup_canonical_id(call_id).map(ToOwned::to_owned) {
+            self.daemon_tool_call_ids.insert(canon);
+        }
+    }
+
+    fn is_daemon_tool(&self, call_id: &str) -> bool {
+        self.daemon_tool_call_ids.contains(call_id)
+            || self
+                .lookup_canonical_id(call_id)
+                .is_some_and(|canon| self.daemon_tool_call_ids.contains(canon))
     }
 
     fn begin_turn(&mut self) {
@@ -11337,12 +12208,12 @@ impl WakeupToolRegistry {
         None
     }
 
-    fn is_active_bg_task_entry(
+    fn find_active_bg_task_entry(
         &self,
         acp_call_id: &str,
         incoming_detail: &ToolCallDetail,
         bg_tracker: &BackgroundTaskTracker,
-    ) -> bool {
+    ) -> Option<String> {
         let entry_is_live_bg = |e: &WakeupToolEntry| {
             e.has_bg_task
                 && e.bg_info
@@ -11353,16 +12224,43 @@ impl WakeupToolRegistry {
         if let Some(canon_id) = self.lookup_canonical_id(acp_call_id)
             && let Some(entry) = self.entries.get(canon_id)
         {
-            return entry_is_live_bg(entry);
+            return entry_is_live_bg(entry).then(|| canon_id.to_string());
         }
         let incoming_sig = normalize_tool_signature(incoming_detail);
-        self.order.iter().rev().any(|cid| {
-            self.entries.get(cid).is_some_and(|e| {
-                e.call_id.starts_with("wake_tool_")
-                    && entry_is_live_bg(e)
-                    && signatures_match(&e.signature, &incoming_sig)
+        let is_schedule = matches!(
+            incoming_detail,
+            ToolCallDetail::Generic { tool_name, .. } if is_schedule_tool_name(tool_name)
+        );
+        let matches_live_wake_bg = |e: &WakeupToolEntry| {
+            e.call_id.starts_with("wake_tool_")
+                && entry_is_live_bg(e)
+                && signatures_match(&e.signature, &incoming_sig)
+                && if is_schedule {
+                    // Concurrent dispatch during foreground_bg_wait preserves `current_turn_gen`,
+                    // so schedule candidates without an explicit call_id mapping MUST always
+                    // satisfy positive ScheduleTimerKind + parameter matching even within the
+                    // same `turn_gen`.
+                    generic_args_compatible_for_bg_preserve(&e.detail, incoming_detail)
+                } else {
+                    e.turn_gen == self.current_turn_gen
+                        || generic_args_compatible_for_bg_preserve(&e.detail, incoming_detail)
+                }
+        };
+        self.order
+            .iter()
+            .rev()
+            .find(|cid| {
+                self.entries
+                    .get(*cid)
+                    .is_some_and(|e| !e.claimed_by_acp && matches_live_wake_bg(e))
             })
-        })
+            .or_else(|| {
+                self.order
+                    .iter()
+                    .rev()
+                    .find(|cid| self.entries.get(*cid).is_some_and(matches_live_wake_bg))
+            })
+            .cloned()
     }
 
     fn finish_tool(
@@ -11393,6 +12291,7 @@ impl WakeupToolRegistry {
             .or_else(|| self.entries.get(acp_call_id).map(|e| e.call_id.as_str()))
     }
 
+    #[cfg(test)]
     fn resolve_acp_tool(
         &mut self,
         acp_call_id: &str,
@@ -11402,7 +12301,62 @@ impl WakeupToolRegistry {
         in_post_turn_wakeup: bool,
         in_acp_replay_window: bool,
     ) -> AcpToolResolution {
+        self.resolve_acp_tool_with_preserved_bg(
+            acp_call_id,
+            status,
+            incoming_detail,
+            incoming_bg,
+            in_post_turn_wakeup,
+            in_acp_replay_window,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_acp_tool_with_preserved_bg(
+        &mut self,
+        acp_call_id: &str,
+        status: ToolCallStatus,
+        incoming_detail: ToolCallDetail,
+        incoming_bg: Option<BackgroundTaskInfo>,
+        in_post_turn_wakeup: bool,
+        in_acp_replay_window: bool,
+        preserved_active_bg_canon: Option<&str>,
+    ) -> AcpToolResolution {
         let current_gen = self.current_turn_gen;
+
+        // 0. If `preserve_active_bg_running` matched a live canonical background entry, reconcile
+        //    directly onto that entry (even across `turn_gen` boundaries and for non-shell tools
+        //    such as `schedule` timers) so an ACP dispatch-ack replay can never create an orphan
+        //    non-background `Running` entry.
+        if let Some(canon_id) = preserved_active_bg_canon
+            && let Some(entry_turn_gen) = self.entries.get(canon_id).map(|e| e.turn_gen)
+        {
+            let is_prior = entry_turn_gen < current_gen;
+            let suppress_prior = !in_post_turn_wakeup && is_prior;
+            let matched_prior = in_acp_replay_window && suppress_prior;
+            if suppress_prior {
+                self.replay_claimed_cids.insert(canon_id.to_string());
+            }
+            if let Some(entry) = self.entries.get_mut(canon_id) {
+                entry.claimed_by_acp = true;
+                if in_post_turn_wakeup {
+                    entry.in_wakeup_acp = true;
+                }
+                if acp_call_id != canon_id {
+                    self.acp_to_canonical
+                        .insert(acp_call_id.to_string(), canon_id.to_string());
+                }
+                return Self::apply_acp_update(
+                    entry,
+                    status,
+                    incoming_detail,
+                    incoming_bg,
+                    suppress_prior,
+                    matched_prior,
+                );
+            }
+        }
 
         // 1. Already mapped from an earlier ACP update to a canonical wakeup/replay tool ID
         if let Some(canon_id) = self.acp_to_canonical.get(acp_call_id).cloned()
@@ -11455,6 +12409,10 @@ impl WakeupToolRegistry {
         //    by signature, OR during `in_acp_replay_window`, reconcile against prior post-turn
         //    wakeup tools or still-running background tasks once per prior entry.
         let incoming_sig = normalize_tool_signature(&incoming_detail);
+        let is_schedule = matches!(
+            &incoming_detail,
+            ToolCallDetail::Generic { tool_name, .. } if is_schedule_tool_name(tool_name)
+        );
         let is_terminal = matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed);
         let matched_id = self
             .order
@@ -11462,6 +12420,8 @@ impl WakeupToolRegistry {
             .rev()
             .find(|cid| {
                 self.entries.get(*cid).is_some_and(|e| {
+                    let schedule_args_ok = !is_schedule
+                        || generic_args_compatible_for_bg_preserve(&e.detail, &incoming_detail);
                     let replay_eligible = in_acp_replay_window
                         && !in_post_turn_wakeup
                         && e.turn_gen < current_gen
@@ -11471,7 +12431,7 @@ impl WakeupToolRegistry {
                             .is_some_and(|min_g| e.turn_gen >= min_g)
                             || e.has_bg_task);
                     if replay_eligible {
-                        return signatures_match(&e.signature, &incoming_sig);
+                        return signatures_match(&e.signature, &incoming_sig) && schedule_args_ok;
                     }
                     let turn_ok = e.turn_gen == current_gen
                         || (is_terminal && e.has_bg_task && incoming_sig.kind == "shell");
@@ -11480,6 +12440,7 @@ impl WakeupToolRegistry {
                         && e.status == ToolCallStatus::Running
                         && turn_ok
                         && signatures_match(&e.signature, &incoming_sig)
+                        && schedule_args_ok
                 })
             })
             .cloned()
@@ -11649,6 +12610,107 @@ impl WakeupToolRegistry {
                     .is_some_and(|entry| entry.status == ToolCallStatus::Running)
         })
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScheduleTimerKind {
+    OneShot(u64),
+    Cron(String),
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NormalizedScheduleSpec {
+    kind: ScheduleTimerKind,
+    prompt: Option<String>,
+    timer_condition: Option<String>,
+}
+
+fn is_schedule_tool_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let stripped = lower.strip_prefix("run ").unwrap_or(&lower).trim();
+    let leaf = stripped
+        .rsplit_once(':')
+        .or_else(|| stripped.rsplit_once('/'))
+        .or_else(|| stripped.rsplit_once("__"))
+        .map(|(_, l)| l)
+        .unwrap_or(stripped);
+    matches!(leaf, "schedule" | "orbit_timer")
+}
+
+fn parse_normalized_schedule_spec(map: &serde_json::Map<String, Value>) -> NormalizedScheduleSpec {
+    let obj = Value::Object(map.clone());
+    let cron = transcript_arg_str(Some(&obj), &["CronExpression", "cron_expression"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let duration_secs = map
+        .get("DurationSeconds")
+        .or_else(|| map.get("duration_seconds"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| unquote_transcript_arg(v).and_then(|s| s.trim().parse::<u64>().ok()))
+        });
+    let kind = if let Some(expr) = cron {
+        ScheduleTimerKind::Cron(expr)
+    } else if let Some(secs) = duration_secs {
+        ScheduleTimerKind::OneShot(secs)
+    } else {
+        ScheduleTimerKind::Unknown
+    };
+    let prompt = transcript_arg_str(Some(&obj), &["Prompt", "prompt"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let timer_condition = transcript_arg_str(
+        Some(&obj),
+        &["TimerCondition", "timer_condition", "condition"],
+    )
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
+    NormalizedScheduleSpec {
+        kind,
+        prompt,
+        timer_condition,
+    }
+}
+
+fn generic_args_compatible_for_bg_preserve(
+    existing: &ToolCallDetail,
+    incoming: &ToolCallDetail,
+) -> bool {
+    let (
+        ToolCallDetail::Generic {
+            tool_name: existing_name,
+            arguments_json: existing_args,
+        },
+        ToolCallDetail::Generic {
+            tool_name: incoming_name,
+            arguments_json: incoming_args,
+        },
+    ) = (existing, incoming)
+    else {
+        return true;
+    };
+    let existing_val = serde_json::from_str::<Value>(existing_args.trim()).ok();
+    let incoming_val = serde_json::from_str::<Value>(incoming_args.trim()).ok();
+    let (Some(Value::Object(e_map)), Some(Value::Object(i_map))) = (existing_val, incoming_val)
+    else {
+        return false;
+    };
+    if is_schedule_tool_name(existing_name) || is_schedule_tool_name(incoming_name) {
+        let e_spec = parse_normalized_schedule_spec(&e_map);
+        let i_spec = parse_normalized_schedule_spec(&i_map);
+        // Cross-turn schedule preservation requires a positive match on concrete timer kind
+        // (`OneShot(duration)` vs `Cron(expr)`) and key schedule fields so a new-turn timer with
+        // disjoint parameters (e.g. CronExpression vs prior OneShot DurationSeconds) can never
+        // hijack a prior turn's active `wake_tool_*`.
+        if matches!(e_spec.kind, ScheduleTimerKind::Unknown)
+            || matches!(i_spec.kind, ScheduleTimerKind::Unknown)
+        {
+            return false;
+        }
+        return e_spec == i_spec;
+    }
+    !e_map.is_empty() && !i_map.is_empty() && e_map == i_map
 }
 
 fn tool_detail_has_result(detail: &ToolCallDetail) -> bool {
@@ -12416,6 +13478,25 @@ fn transcript_arg_u32(args: Option<&Value>, keys: &[&str]) -> Option<u32> {
     None
 }
 
+fn transcript_arg_bool(args: Option<&Value>, keys: &[&str]) -> Option<bool> {
+    let obj = args?.as_object()?;
+    for key in keys {
+        if let Some(v) = obj.get(*key) {
+            if let Some(b) = v.as_bool() {
+                return Some(b);
+            }
+            if let Some(s) = unquote_transcript_arg(v) {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => return Some(true),
+                    "false" | "0" | "no" => return Some(false),
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
+}
+
 fn map_transcript_tool_detail(tool_name: &str, args: Option<&Value>) -> ToolCallDetail {
     let lower = tool_name.to_ascii_lowercase();
 
@@ -12549,7 +13630,8 @@ fn attach_transcript_tool_result(mut detail: ToolCallDetail, content: &str) -> T
 enum PendingTranscriptToolMeta {
     Other,
     Shell {
-        command: String,
+        command: Option<String>,
+        is_daemon: bool,
     },
     Subagent {
         role: String,
@@ -13277,11 +14359,13 @@ impl AgyTranscriptMonitor {
                             .as_str(),
                         "run_command" | "execute_command" | "bash" | "shell" | "terminal"
                     ) {
-                        if let Some(cmd) =
-                            transcript_arg_str(args, &["CommandLine", "command", "cmd"])
-                        {
+                        let command = transcript_arg_str(args, &["CommandLine", "command", "cmd"]);
+                        let is_daemon =
+                            transcript_arg_bool(args, &["IsDaemon", "is_daemon", "isDaemon"])
+                                .unwrap_or(false);
+                        if command.is_some() || is_daemon {
                             self.pending_silent_tools
-                                .push_back(PendingTranscriptToolMeta::Shell { command: cmd });
+                                .push_back(PendingTranscriptToolMeta::Shell { command, is_daemon });
                         } else {
                             self.pending_silent_tools
                                 .push_back(PendingTranscriptToolMeta::Other);
@@ -13299,6 +14383,7 @@ impl AgyTranscriptMonitor {
             let mut completed_bg_tasks: Vec<(String, bool)> = Vec::new();
             let mut started_bg_expires_at: Option<DateTime<Utc>> = None;
             let mut started_shell_command: Option<String> = None;
+            let mut started_is_daemon = false;
 
             // Capture background-task & subagent lifecycle even in silent foreground sync mode.
             // Only `GENERIC` steps in `RUNNING` state with strict session-scoped header match
@@ -13316,10 +14401,13 @@ impl AgyTranscriptMonitor {
                     } => Some((role.clone(), prompt_preview.clone())),
                     _ => None,
                 };
-                let shell_command = match &pending_meta {
-                    PendingTranscriptToolMeta::Shell { command } => Some(command.clone()),
-                    _ => None,
+                let (shell_command, shell_is_daemon) = match &pending_meta {
+                    PendingTranscriptToolMeta::Shell { command, is_daemon } => {
+                        (command.clone(), *is_daemon)
+                    }
+                    _ => (None, false),
                 };
+                started_is_daemon = shell_is_daemon;
                 let is_error_step = matches!(status.as_str(), "ERROR" | "FAILED" | "CANCELED");
                 if !is_error_step
                     && (popped_subagent.is_some()
@@ -13341,7 +14429,7 @@ impl AgyTranscriptMonitor {
                         });
                     }
                 }
-                let started_bg_task = if status == "RUNNING" {
+                let started_bg_task = if status == "RUNNING" && !shell_is_daemon {
                     parse_bg_task_started(content, &self.session_id)
                 } else {
                     None
@@ -13358,11 +14446,12 @@ impl AgyTranscriptMonitor {
                     };
                     let is_recurring =
                         sched_is_cron || is_recurring_bg_task_description(description.as_deref());
+                    let step_created_at = parse_step_created_at(&step, content);
                     let expires_at = compute_timer_expires_at(
                         is_recurring,
                         sched_duration_secs,
                         description.as_deref(),
-                        parse_step_created_at(&step, content),
+                        step_created_at,
                     );
                     started_bg_expires_at = expires_at;
                     started_shell_command = shell_command.clone();
@@ -13379,6 +14468,8 @@ impl AgyTranscriptMonitor {
                         description,
                         log_path,
                         expires_at,
+                        created_at: step_created_at,
+                        is_recurring,
                         command: shell_command,
                     });
                     self.foreground_planner_settled = false;
@@ -13724,6 +14815,7 @@ impl AgyTranscriptMonitor {
                 let (cid, orig_detail) = self.pending_tools.remove(0);
                 let detail = attach_transcript_tool_result(orig_detail, content);
                 if status == "RUNNING"
+                    && !started_is_daemon
                     && let Some((task_id, description, log_path)) =
                         parse_bg_task_started(content, &self.session_id)
                 {
@@ -13758,6 +14850,7 @@ impl AgyTranscriptMonitor {
                 }
             } else if step_type == "GENERIC"
                 && status == "RUNNING"
+                && !started_is_daemon
                 && let Some((task_id, description, log_path)) =
                     parse_bg_task_started(content, &self.session_id)
             {
@@ -16308,6 +17401,8 @@ Task logs are available at: file:///tmp/task-1295.log\n";
                 description: Some("set -a && source runtime.env && set +a &&".into()),
                 log_path: Some("/tmp/task-290.log".into()),
                 expires_at: None,
+                created_at: None,
+                is_recurring: false,
                 command: None,
             },
             BgTaskDelta::Started {
@@ -16316,6 +17411,8 @@ Task logs are available at: file:///tmp/task-1295.log\n";
                 description: Some("set -a && source runtime.env && set +a &&".into()),
                 log_path: Some("/tmp/task-291.log".into()),
                 expires_at: None,
+                created_at: None,
+                is_recurring: false,
                 command: None,
             },
             BgTaskDelta::Started {
@@ -16324,6 +17421,8 @@ Task logs are available at: file:///tmp/task-1295.log\n";
                 description: Some("Timer: 8m, Prompt: new watchdog".into()),
                 log_path: Some("/tmp/task-292.log".into()),
                 expires_at: None,
+                created_at: None,
+                is_recurring: false,
                 command: None,
             },
         ];
@@ -23517,6 +24616,8 @@ Task logs are available at: file:///tmp/task-1295.log\n";
                 description: Some("python3 -c".to_string()),
                 log_path: Some("/tmp/task-s3.log".to_string()),
                 expires_at: None,
+                created_at: None,
+                is_recurring: false,
                 command: Some("python3 -c \"import time; time.sleep(60) # s3\"".to_string()),
             }],
             false,
@@ -23633,6 +24734,8 @@ Task logs are available at: file:///tmp/task-1295.log\n";
                 description: Some("sleep 30".to_string()),
                 log_path: None,
                 expires_at: None,
+                created_at: None,
+                is_recurring: false,
                 command: Some("sleep 30".to_string()),
             }],
             false,
@@ -25464,5 +26567,3213 @@ Task logs are available at: file:///tmp/task-1295.log\n";
         ));
         assert!(seg_state.msg_accum.is_empty());
         assert!(seg_state.msg_order.is_empty());
+    }
+
+    #[tokio::test]
+    async fn bug01_cross_turn_acp_schedule_replay_does_not_leak_ghost_running_tool() {
+        let dir =
+            std::env::temp_dir().join(format!("orbit_agy_bug01_{}", uuid::Uuid::new_v4().simple()));
+        let sess_id = "sess_bug01";
+        let logs_dir = dir
+            .join("brain")
+            .join(sess_id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs_dir).expect("mkdir logs");
+        let tx_path = logs_dir.join("transcript_full.jsonl");
+
+        let mut wakeup_tools = WakeupToolRegistry::with_data_dir(dir.clone());
+        let mut replay_filter = PostWakeupAcpReplayFilter::default();
+        let mut bg_tracker = BackgroundTaskTracker::default();
+        let mut seg_state = AgyStreamSegmentState {
+            turn_tag: "wakeup_prev".into(),
+            ..AgyStreamSegmentState::default()
+        };
+        let mut tool_cache = HashMap::new();
+        let mut subagent_monitors = HashMap::new();
+        let mut last_ask_raw = None;
+        let (evt_tx, mut evt_rx) = mpsc::channel(32);
+
+        // 1. Post-turn wakeup creates `schedule` timer `wake_tool_5356_0` bound to `task-5357`.
+        wakeup_tools.begin_turn();
+        wakeup_tools.mark_wakeup_generation();
+        let sched_detail = map_transcript_tool_detail(
+            "schedule",
+            Some(&json!({ "DurationSeconds": 600, "TimerCondition": "any", "Prompt": "check" })),
+        );
+        let _ = wakeup_tools.resolve_wakeup_tool(
+            "wake_tool_5356_0",
+            ToolCallStatus::Running,
+            sched_detail,
+        );
+        let task_id = format!("{sess_id}/task-5357");
+        let bg_info = BackgroundTaskInfo {
+            task_id: Some(task_id.clone()),
+            label: Some("One-shot timer (10m)".into()),
+            log_path: None,
+        };
+        wakeup_tools.mark_background_task("wake_tool_5356_0", bg_info.clone());
+        bg_tracker.record_started_with_expiry(
+            task_id,
+            Some("wake_tool_5356_0".into()),
+            None,
+            Some(bg_info),
+            Some(Utc::now() + chrono::Duration::seconds(600)),
+        );
+        assert_eq!(bg_tracker.waiting_source_label(), "waiting:1 timer");
+
+        // 2. New user turn starts (`begin_turn` increments `current_turn_gen`).
+        wakeup_tools.begin_turn();
+        replay_filter.begin_foreground_turn();
+        seg_state.turn_tag = "turn_new".into();
+
+        // 3. ACP emits text chunk first (which deactivates `replay_filter`), then 1.2ms later
+        //    replays `Run schedule` (`call_6615132393139535037`, `status: completed`, no exit code).
+        let text_update = json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Cleaning up disk space now." }
+        });
+        let _ = handle_acp_session_update(
+            "ag_bug01",
+            sess_id,
+            &text_update,
+            false,
+            &mut wakeup_tools,
+            &mut replay_filter,
+            &mut bg_tracker,
+            &mut seg_state,
+            &mut tool_cache,
+            &mut subagent_monitors,
+            &mut last_ask_raw,
+            &evt_tx,
+        )
+        .await;
+        assert!(!replay_filter.is_active());
+
+        let replay_sched = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_6615132393139535037",
+            "title": "Run schedule",
+            "kind": "other",
+            "status": "completed",
+            "rawInput": { "DurationSeconds": 600, "TimerCondition": "any", "Prompt": "check" },
+            "rawOutput": { "scheduled": true }
+        });
+        let _ = handle_acp_session_update(
+            "ag_bug01",
+            sess_id,
+            &replay_sched,
+            false,
+            &mut wakeup_tools,
+            &mut replay_filter,
+            &mut bg_tracker,
+            &mut seg_state,
+            &mut tool_cache,
+            &mut subagent_monitors,
+            &mut last_ask_raw,
+            &evt_tx,
+        )
+        .await;
+
+        let mut emitted_tools = 0usize;
+        while let Ok(ev) = evt_rx.try_recv() {
+            if matches!(ev, DriverEvent::ToolCall { .. }) {
+                emitted_tools += 1;
+            }
+        }
+        assert_eq!(
+            emitted_tools, 0,
+            "cross-turn Run schedule replay must reconcile into wake_tool_5356_0 without duplicate card"
+        );
+        assert_eq!(
+            wakeup_tools.lookup_canonical_id("call_6615132393139535037"),
+            Some("wake_tool_5356_0")
+        );
+        assert!(
+            !wakeup_tools.has_open_non_bg_tools(&bg_tracker.active_call_ids()),
+            "must NOT leak an orphan Running non-bg tool entry"
+        );
+
+        // 4. Transcript writes PLANNER_RESPONSE(DONE) -> foreground_bg_wait_ready() must pass
+        //    after grace and yield `waiting:1 timer`.
+        let mut mon = AgyTranscriptMonitor::from_brain_dir_with_session(
+            dir.join("brain").join(sess_id),
+            sess_id,
+        );
+        std::fs::write(
+            &tx_path,
+            format!(
+                "{}\n",
+                json!({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "content": "Cleanup finished, freed 33 GiB."
+                })
+            ),
+        )
+        .expect("write planner done");
+        let _ = mon.poll_foreground_bg_deltas();
+        let after_grace =
+            Instant::now() + FOREGROUND_BG_WAIT_SETTLE_GRACE + Duration::from_millis(100);
+        assert!(
+            mon.foreground_bg_wait_ready(
+                after_grace,
+                None,
+                wakeup_tools.has_open_non_bg_tools(&bg_tracker.active_call_ids()),
+            ),
+            "settled PLANNER_RESPONSE(DONE) with no open non-bg tools must enter waiting:1 timer"
+        );
+        assert_eq!(bg_tracker.waiting_source_label(), "waiting:1 timer");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bug02_drains_queued_notification_on_bgwait_entry_and_dispatches_during_bgwait_without_cancel()
+     {
+        use orbit_shim::{ShimListener, ShimWriteHalf};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sock_path = std::env::temp_dir().join(format!("o_agy_bug02_{short_id}.sock"));
+        let agy_data = std::env::temp_dir().join(format!("o_agy_bug02_data_{short_id}"));
+        let sess_id = format!("sess-bug02-{short_id}");
+        let logs_dir = agy_data
+            .join("brain")
+            .join(&sess_id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs_dir).expect("mkdir logs");
+        let tx_path = logs_dir.join("transcript_full.jsonl");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = ShimListener::bind(&sock_path).await.expect("bind shim");
+
+        let received_prompts: Arc<tokio::sync::Mutex<Vec<String>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let received_prompts_srv = Arc::clone(&received_prompts);
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let saw_cancel_srv = Arc::clone(&saw_cancel);
+        let sess_id_srv = sess_id.clone();
+
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.expect("accept");
+            let (rh, mut wh) = stream.into_split();
+            let mut lines = BufReader::new(rh).lines();
+            let mut seq: u64 = 1;
+            let mut turn1_rpc_id: Option<Value> = None;
+
+            async fn send_frame(wh: &mut ShimWriteHalf, frame: ShimFrame) {
+                let mut enc = serde_json::to_string(&frame).expect("enc");
+                enc.push('\n');
+                let _ = wh.write_all(enc.as_bytes()).await;
+            }
+
+            while let Ok(Some(raw_line)) = lines.next_line().await {
+                let Ok(ShimFrame::WriteStdin { line, .. }) =
+                    serde_json::from_str::<ShimFrame>(&raw_line)
+                else {
+                    continue;
+                };
+                let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        send_frame(
+                            &mut wh,
+                            ShimFrame::StdoutLine {
+                                seq: Some(seq),
+                                line: json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "protocolVersion": 1 } }).to_string(),
+                            },
+                        )
+                        .await;
+                        seq += 1;
+                    }
+                    "session/new" => {
+                        send_frame(
+                            &mut wh,
+                            ShimFrame::StdoutLine {
+                                seq: Some(seq),
+                                line: json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "sessionId": sess_id_srv } }).to_string(),
+                            },
+                        )
+                        .await;
+                        seq += 1;
+                    }
+                    "session/cancel" => {
+                        saw_cancel_srv.store(true, Ordering::SeqCst);
+                    }
+                    "session/prompt" => {
+                        let prompt_text = req
+                            .pointer("/params/prompt")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .unwrap_or_default();
+                        let turn_num = {
+                            let mut guard = received_prompts_srv.lock().await;
+                            guard.push(prompt_text.clone());
+                            guard.len()
+                        };
+                        if turn_num == 1 {
+                            turn1_rpc_id = Some(req["id"].clone());
+                            // Start a background task & settle foreground planner, leaving RPC open.
+                            let steps = [
+                                json!({
+                                    "step_index": 0,
+                                    "type": "PLANNER_RESPONSE",
+                                    "status": "DONE",
+                                    "content": "",
+                                    "tool_calls": [{
+                                        "id": "tp_bg_1",
+                                        "name": "run_command",
+                                        "args": { "CommandLine": "sleep 120" }
+                                    }]
+                                }),
+                                json!({
+                                    "step_index": 1,
+                                    "type": "GENERIC",
+                                    "status": "RUNNING",
+                                    "content": format!(
+                                        "Tool is running as a background task with task id: {sess_id_srv}/task-1\nTask Description: sleep 120"
+                                    )
+                                }),
+                                json!({
+                                    "step_index": 2,
+                                    "type": "PLANNER_RESPONSE",
+                                    "status": "DONE",
+                                    "content": "Turn 1 settled while bg task runs."
+                                }),
+                            ]
+                            .iter()
+                            .map(Value::to_string)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                                + "\n";
+                            std::fs::write(&tx_path, steps).expect("write tx");
+                            send_frame(
+                                &mut wh,
+                                ShimFrame::StdoutLine {
+                                    seq: Some(seq),
+                                    line: json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": sess_id_srv,
+                                            "update": {
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": "Turn 1 settled while bg task runs." }
+                                            }
+                                        }
+                                    })
+                                    .to_string(),
+                                },
+                            )
+                            .await;
+                            seq += 1;
+                        } else if turn_num == 2 {
+                            // Notification #1 (queued before bgwait) settles into bgwait too.
+                            let step3 = format!(
+                                "{}\n",
+                                json!({
+                                    "step_index": 3,
+                                    "type": "PLANNER_RESPONSE",
+                                    "status": "DONE",
+                                    "content": "ACK_FIN_1"
+                                })
+                            );
+                            let mut f = std::fs::OpenOptions::new()
+                                .append(true)
+                                .open(&tx_path)
+                                .expect("open tx");
+                            std::io::Write::write_all(&mut f, step3.as_bytes()).expect("append");
+                            send_frame(
+                                &mut wh,
+                                ShimFrame::StdoutLine {
+                                    seq: Some(seq),
+                                    line: json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": sess_id_srv,
+                                            "update": {
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": "ACK_FIN_1" }
+                                            }
+                                        }
+                                    })
+                                    .to_string(),
+                                },
+                            )
+                            .await;
+                            seq += 1;
+                            // Keep turn 2 RPC open too so actor transitions to foreground_bg_wait!
+                        } else {
+                            // Notification #2 (arrived while ALREADY in foreground_bg_wait).
+                            // Also resolve the superseded Turn 1 RPC first to verify it never
+                            // clobbers Turn 3!
+                            if let Some(old_id) = turn1_rpc_id.take() {
+                                send_frame(
+                                    &mut wh,
+                                    ShimFrame::StdoutLine {
+                                        seq: Some(seq),
+                                        line: json!({
+                                            "jsonrpc": "2.0",
+                                            "id": old_id,
+                                            "result": { "stopReason": "end_turn" }
+                                        })
+                                        .to_string(),
+                                    },
+                                )
+                                .await;
+                                seq += 1;
+                            }
+                            send_frame(
+                                &mut wh,
+                                ShimFrame::StdoutLine {
+                                    seq: Some(seq),
+                                    line: json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": sess_id_srv,
+                                            "update": {
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": "ACK_FIN_2" }
+                                            }
+                                        }
+                                    })
+                                    .to_string(),
+                                },
+                            )
+                            .await;
+                            seq += 1;
+                            send_frame(
+                                &mut wh,
+                                ShimFrame::StdoutLine {
+                                    seq: Some(seq),
+                                    line: json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "result": { "stopReason": "end_turn" }
+                                    })
+                                    .to_string(),
+                                },
+                            )
+                            .await;
+                            seq += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let shim = orbit_shim::ShimClient::connect(&sock_path)
+            .await
+            .expect("connect");
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (evt_tx, mut evt_rx) = mpsc::channel(128);
+        let mut extra_env = HashMap::new();
+        extra_env.insert(
+            "ANTIGRAVITY_EXECUTABLE_DATA_DIR".into(),
+            agy_data.to_string_lossy().into_owned(),
+        );
+        let cfg = SessionLaunchConfig {
+            sandbox: None,
+            egress_proxy_url: None,
+            agent_id: "ag_bug02".into(),
+            provider: ProviderKind::Antigravity,
+            orbit_exe: PathBuf::from("/bin/true"),
+            executable: PathBuf::from("/bin/true"),
+            shim_socket: sock_path.clone(),
+            runtime_dir: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            extra_dirs: vec![],
+            attachments_dir: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::FullAccess,
+            resume_session_id: None,
+            fork_from_session_id: None,
+            native_fork_only: false,
+            mcp_spec: None,
+            system_prompt_append: None,
+            extra_env,
+            reattach_existing_shim: false,
+            shim_after_seq: None,
+            shim_seq_tracker: Arc::new(AtomicU64::new(0)),
+            persisted_active_turn_id: None,
+            persisted_turn_step_seq: 0,
+            persisted_open_assistant_segments: vec![],
+            persisted_deferred_prompts: vec![],
+            persisted_settled_turn_ids: Default::default(),
+            persisted_reattach_state: Default::default(),
+            fallback_handoff_context: None,
+            persisted_running_bg_tasks: vec![],
+            persisted_bg_wait: false,
+            persisted_initializing: false,
+            acp_agent_id: None,
+            acp_spec: None,
+        };
+        let actor = tokio::spawn(run_agy_actor(cfg, shim, false, cmd_rx, evt_tx));
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("boot")
+                .expect("ev");
+            if matches!(ev, DriverEvent::StatusChanged(AgentStatus::Idle)) {
+                break;
+            }
+        }
+
+        // Scenario 1: Turn 1 runs, and while foreground turn is active, `fin_1` arrives with Queue.
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t1".into(),
+                prompt: "Launch bg task".into(),
+                behavior: ActiveTurnBehavior::Steer,
+                origin: PromptOrigin::Human,
+                message_ids: vec!["msg_t1".into()],
+                message_id: Some("msg_t1".into()),
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send t1");
+        // Wait until Turn 1 has dispatched and streamed its initial chunk (still before bgwait grace).
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("t1 chunk")
+                .expect("ev");
+            if matches!(
+                ev,
+                DriverEvent::AssistantText { ref text, .. } if text.contains("Turn 1 settled")
+            ) {
+                break;
+            }
+        }
+
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t_fin_1".into(),
+                prompt: "Subagent 1 finished".into(),
+                behavior: ActiveTurnBehavior::Queue,
+                origin: PromptOrigin::Agent,
+                message_ids: vec!["fin_1".into()],
+                message_id: Some("fin_1".into()),
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send fin_1");
+
+        // Expect: fin_1 is initially Queued, then as soon as Turn 1 reaches foreground_bg_wait
+        // readiness, fin_1 is immediately Dispatched (no session/cancel), gets ACK_FIN_1, and
+        // Turn 2 then enters `waiting:1 background task`.
+        let mut fin1_queued = false;
+        let mut fin1_dispatched = false;
+        let mut fin1_reply = false;
+        let mut entered_bgwait = false;
+        while !(fin1_queued && fin1_dispatched && fin1_reply && entered_bgwait) {
+            let ev = tokio::time::timeout(Duration::from_secs(8), evt_rx.recv())
+                .await
+                .expect("scenario 1 progress")
+                .expect("ev");
+            match ev {
+                DriverEvent::PromptDeliveryUpdated {
+                    message_ids,
+                    status: AgentMessageDeliveryStatus::Queued,
+                    ..
+                } if message_ids == vec!["fin_1".to_string()] => {
+                    fin1_queued = true;
+                }
+                DriverEvent::PromptDeliveryUpdated {
+                    message_ids,
+                    status: AgentMessageDeliveryStatus::Dispatched,
+                    ..
+                } if message_ids == vec!["fin_1".to_string()] => {
+                    fin1_dispatched = true;
+                }
+                DriverEvent::AssistantText { text, .. } if text.contains("ACK_FIN_1") => {
+                    fin1_reply = true;
+                }
+                DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup { source, .. })
+                    if fin1_reply && source == "waiting:1 background task" =>
+                {
+                    entered_bgwait = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            !saw_cancel.load(Ordering::SeqCst),
+            "draining queued notification on bgwait entry must NOT send session/cancel"
+        );
+
+        // Scenario 2: Already in `foreground_bg_wait` (`waiting:1 background task`) -> new `fin_2`
+        // arrives with Queue -> must dispatch IMMEDIATELY (never Queued!) and survive superseded
+        // Turn 1 RPC resolution.
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t_fin_2".into(),
+                prompt: "Subagent 2 finished".into(),
+                behavior: ActiveTurnBehavior::Queue,
+                origin: PromptOrigin::Agent,
+                message_ids: vec!["fin_2".into()],
+                message_id: Some("fin_2".into()),
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send fin_2");
+
+        let mut fin2_queued = false;
+        let mut fin2_dispatched = false;
+        let mut fin2_reply = false;
+        let mut fin2_settled = false;
+        while !(fin2_dispatched && fin2_reply && fin2_settled) {
+            let ev = tokio::time::timeout(Duration::from_secs(5), evt_rx.recv())
+                .await
+                .expect("scenario 2 progress")
+                .expect("ev");
+            match ev {
+                DriverEvent::PromptDeliveryUpdated {
+                    message_ids,
+                    status: AgentMessageDeliveryStatus::Queued,
+                    ..
+                } if message_ids == vec!["fin_2".to_string()] => {
+                    fin2_queued = true;
+                }
+                DriverEvent::PromptDeliveryUpdated {
+                    message_ids,
+                    status: AgentMessageDeliveryStatus::Dispatched,
+                    ..
+                } if message_ids == vec!["fin_2".to_string()] => {
+                    fin2_dispatched = true;
+                }
+                DriverEvent::AssistantText { text, .. } if text.contains("ACK_FIN_2") => {
+                    fin2_reply = true;
+                }
+                DriverEvent::PromptDeliveryUpdated {
+                    message_ids,
+                    status: AgentMessageDeliveryStatus::Settled,
+                    ..
+                } if message_ids == vec!["fin_2".to_string()] => {
+                    fin2_settled = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            !fin2_queued,
+            "notification arriving during foreground_bg_wait must dispatch directly instead of queueing"
+        );
+        assert!(
+            !saw_cancel.load(Ordering::SeqCst),
+            "concurrent dispatch during foreground_bg_wait must NOT send session/cancel"
+        );
+        assert_eq!(received_prompts.lock().await.len(), 3);
+
+        let _ = cmd_tx.send(DriverCommand::Shutdown).await;
+        let _ = actor.await;
+        server.abort();
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir_all(&agy_data);
+    }
+
+    #[tokio::test]
+    async fn bug03_is_daemon_and_stale_non_timer_bg_tasks_converge_to_idle() {
+        let dir =
+            std::env::temp_dir().join(format!("orbit_agy_bug03_{}", uuid::Uuid::new_v4().simple()));
+        let sess_id = "sess_bug03";
+        let logs_dir = dir
+            .join("brain")
+            .join(sess_id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs_dir).expect("mkdir logs");
+        let tx_path = logs_dir.join("transcript_full.jsonl");
+
+        // 1. Transcript with `run_command(IsDaemon: true)` must NOT produce BgTaskDelta::Started
+        //    or WakeupStep::BackgroundTaskStarted.
+        let old_ts = (Utc::now() - chrono::Duration::hours(48)).to_rfc3339();
+        let lines = [
+            json!({
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": old_ts,
+                "content": "",
+                "tool_calls": [{
+                    "id": "tc_daemon",
+                    "name": "run_command",
+                    "args": { "CommandLine": "pnpm run dev:chat-widget", "IsDaemon": true }
+                }]
+            }),
+            json!({
+                "step_index": 1,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": old_ts,
+                "content": format!(
+                    "Tool is running as a background task with task id: {sess_id}/task-daemon\nTask Description: dev server"
+                )
+            }),
+            json!({
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": old_ts,
+                "content": "",
+                "tool_calls": [{
+                    "id": "tc_old_bg",
+                    "name": "run_command",
+                    "args": { "CommandLine": "sleep 9999" }
+                }]
+            }),
+            json!({
+                "step_index": 3,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": old_ts,
+                "content": format!(
+                    "Tool is running as a background task with task id: {sess_id}/task-stale\nTask Description: sleep 9999\nLog file: /nonexistent/orbit-stale.log"
+                )
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        std::fs::write(&tx_path, lines).expect("write tx");
+
+        let mut mon = AgyTranscriptMonitor::from_brain_dir_with_session(
+            dir.join("brain").join(sess_id),
+            sess_id,
+        );
+        let deltas = mon.sync_silent_with_bg_tasks();
+        assert!(
+            !deltas.iter().any(|d| matches!(
+                d,
+                BgTaskDelta::Started { task_id, .. } if task_id == &format!("{sess_id}/task-daemon")
+            )),
+            "IsDaemon: true run_command must not enqueue a blocking background task"
+        );
+        let stale_delta = deltas.iter().find_map(|d| match d {
+            BgTaskDelta::Started {
+                task_id,
+                expires_at,
+                created_at,
+                is_recurring,
+                description,
+                log_path,
+                ..
+            } if task_id == &format!("{sess_id}/task-stale") => Some((
+                *expires_at,
+                *created_at,
+                *is_recurring,
+                description.clone(),
+                log_path.clone(),
+            )),
+            _ => None,
+        });
+        let (expires_at, created_at, is_recurring, desc, log_path) =
+            stale_delta.expect("non-daemon background task should be recorded");
+        assert!(expires_at.is_none());
+        assert!(created_at.is_some());
+        assert!(!is_recurring);
+        assert!(
+            is_stale_non_timer_bg_task(
+                expires_at,
+                created_at,
+                is_recurring,
+                desc.as_deref(),
+                log_path.as_deref(),
+                Utc::now(),
+            ),
+            "48h old non-timer task without fresh log activity must be classified as stale"
+        );
+
+        // 2. Fresh (<24h) non-timer task, recurring cron task, and task with freshly written log
+        //    must NOT be marked stale.
+        let recent_ts = Some(Utc::now() - chrono::Duration::hours(2));
+        assert!(!is_stale_non_timer_bg_task(
+            None,
+            recent_ts,
+            false,
+            Some("cargo build"),
+            None,
+            Utc::now()
+        ));
+        assert!(!is_stale_non_timer_bg_task(
+            None,
+            created_at,
+            true,
+            Some("Recurring cron"),
+            None,
+            Utc::now()
+        ));
+        let fresh_log = dir.join("active-job.log");
+        std::fs::write(&fresh_log, "still logging\n").expect("write active log");
+        assert!(!is_stale_non_timer_bg_task(
+            None,
+            created_at,
+            false,
+            Some("training job"),
+            fresh_log.to_str(),
+            Utc::now()
+        ));
+
+        // 3. ACP `tool_call` with `IsDaemon: true` must not register in `bg_tracker`.
+        let mut wakeup_tools = WakeupToolRegistry::with_data_dir(dir.clone());
+        let mut replay_filter = PostWakeupAcpReplayFilter::default();
+        let mut bg_tracker = BackgroundTaskTracker::default();
+        let mut seg_state = AgyStreamSegmentState {
+            turn_tag: "t_daemon".into(),
+            ..AgyStreamSegmentState::default()
+        };
+        let mut tool_cache = HashMap::new();
+        let mut subagent_monitors = HashMap::new();
+        let mut last_ask_raw = None;
+        let (evt_tx, mut evt_rx) = mpsc::channel(16);
+        let daemon_acp = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_daemon_1",
+            "kind": "execute",
+            "status": "completed",
+            "rawInput": { "CommandLine": "pnpm run dev", "IsDaemon": true },
+            "rawOutput": format!("Tool is running as a background task with task id: {sess_id}/task-daemon-acp\n")
+        });
+        let _ = handle_acp_session_update(
+            "ag_bug03",
+            sess_id,
+            &daemon_acp,
+            false,
+            &mut wakeup_tools,
+            &mut replay_filter,
+            &mut bg_tracker,
+            &mut seg_state,
+            &mut tool_cache,
+            &mut subagent_monitors,
+            &mut last_ask_raw,
+            &evt_tx,
+        )
+        .await;
+        assert!(
+            bg_tracker.is_empty(),
+            "IsDaemon: true ACP tool must not register a blocking background task"
+        );
+        match evt_rx.try_recv().expect("daemon tool event") {
+            DriverEvent::ToolCall {
+                status,
+                background_task,
+                ..
+            } => {
+                assert_eq!(status, ToolCallStatus::Completed);
+                assert!(background_task.is_none());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bug01_new_turn_cron_schedule_never_hijacks_prior_turn_oneshot_timer() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_agy_bug01_cron_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let sess_id = "sess_bug01_cron";
+        let logs_dir = dir
+            .join("brain")
+            .join(sess_id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs_dir).expect("mkdir logs");
+
+        let mut wakeup_tools = WakeupToolRegistry::with_data_dir(dir.clone());
+        let mut replay_filter = PostWakeupAcpReplayFilter::default();
+        let mut bg_tracker = BackgroundTaskTracker::default();
+        let mut seg_state = AgyStreamSegmentState {
+            turn_tag: "wakeup_prev".into(),
+            ..AgyStreamSegmentState::default()
+        };
+        let mut tool_cache = HashMap::new();
+        let mut subagent_monitors = HashMap::new();
+        let mut last_ask_raw = None;
+        let (evt_tx, mut evt_rx) = mpsc::channel(32);
+
+        // Turn 1: live 600s one-shot timer `wake_tool_5356_0`.
+        wakeup_tools.begin_turn();
+        wakeup_tools.mark_wakeup_generation();
+        let oneshot_detail = map_transcript_tool_detail(
+            "schedule",
+            Some(&json!({ "DurationSeconds": 600, "Prompt": "check" })),
+        );
+        let _ = wakeup_tools.resolve_wakeup_tool(
+            "wake_tool_5356_0",
+            ToolCallStatus::Running,
+            oneshot_detail,
+        );
+        let task_id = format!("{sess_id}/task-5357");
+        let bg_info = BackgroundTaskInfo {
+            task_id: Some(task_id.clone()),
+            label: Some("One-shot timer (10m)".into()),
+            log_path: None,
+        };
+        wakeup_tools.mark_background_task("wake_tool_5356_0", bg_info.clone());
+        bg_tracker.record_started_with_expiry(
+            task_id,
+            Some("wake_tool_5356_0".into()),
+            None,
+            Some(bg_info),
+            Some(Utc::now() + chrono::Duration::seconds(600)),
+        );
+
+        // Turn 2: brand-new Cron schedule (`CronExpression: "0 9 * * *"`) with disjoint args.
+        wakeup_tools.begin_turn();
+        replay_filter.begin_foreground_turn();
+        replay_filter.deactivate();
+        seg_state.turn_tag = "turn_cron".into();
+
+        let cron_update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_cron_new",
+            "title": "Run schedule",
+            "kind": "other",
+            "status": "completed",
+            "rawInput": { "CronExpression": "0 9 * * *", "Prompt": "daily summary" },
+            "rawOutput": { "scheduled": true }
+        });
+        let _ = handle_acp_session_update(
+            "ag_bug01_cron",
+            sess_id,
+            &cron_update,
+            false,
+            &mut wakeup_tools,
+            &mut replay_filter,
+            &mut bg_tracker,
+            &mut seg_state,
+            &mut tool_cache,
+            &mut subagent_monitors,
+            &mut last_ask_raw,
+            &evt_tx,
+        )
+        .await;
+
+        let ev = evt_rx
+            .try_recv()
+            .expect("new-turn cron schedule must emit an independent tool event");
+        match ev {
+            DriverEvent::ToolCall {
+                call_id, status, ..
+            } => {
+                assert_eq!(
+                    call_id, "call_cron_new",
+                    "new-turn cron timer must NOT hijack prior-turn one-shot wake_tool_5356_0"
+                );
+                assert_eq!(status, ToolCallStatus::Completed);
+            }
+            other => panic!("expected independent ToolCall for call_cron_new, got {other:?}"),
+        }
+        assert_eq!(
+            wakeup_tools.lookup_canonical_id("call_cron_new"),
+            Some("call_cron_new")
+        );
+        assert!(
+            !wakeup_tools.has_open_non_bg_tools(&bg_tracker.active_call_ids()),
+            "must not leave open non-bg tool"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bug02_concurrent_notification_session_busy_after_superseded_end_turn_requeues_and_redelivers()
+     {
+        use orbit_shim::{ShimListener, ShimWriteHalf};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sock_path = std::env::temp_dir().join(format!("o_agy_bug02_busy_{short_id}.sock"));
+        let agy_data = std::env::temp_dir().join(format!("o_agy_bug02_busy_data_{short_id}"));
+        let sess_id = format!("sess-bug02-busy-{short_id}");
+        let logs_dir = agy_data
+            .join("brain")
+            .join(&sess_id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs_dir).expect("mkdir logs");
+        let tx_path = logs_dir.join("transcript_full.jsonl");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = ShimListener::bind(&sock_path).await.expect("bind shim");
+
+        let received_prompts: Arc<tokio::sync::Mutex<Vec<String>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let received_prompts_srv = Arc::clone(&received_prompts);
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let saw_cancel_srv = Arc::clone(&saw_cancel);
+        let sess_id_srv = sess_id.clone();
+
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.expect("accept");
+            let (rh, mut wh) = stream.into_split();
+            let mut lines = BufReader::new(rh).lines();
+            let mut seq: u64 = 1;
+            let mut turn1_rpc_id: Option<Value> = None;
+
+            async fn send_frame(wh: &mut ShimWriteHalf, frame: ShimFrame) {
+                let mut enc = serde_json::to_string(&frame).expect("enc");
+                enc.push('\n');
+                let _ = wh.write_all(enc.as_bytes()).await;
+            }
+
+            while let Ok(Some(raw_line)) = lines.next_line().await {
+                let Ok(ShimFrame::WriteStdin { line, .. }) =
+                    serde_json::from_str::<ShimFrame>(&raw_line)
+                else {
+                    continue;
+                };
+                let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        send_frame(
+                            &mut wh,
+                            ShimFrame::StdoutLine {
+                                seq: Some(seq),
+                                line: json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "protocolVersion": 1 } }).to_string(),
+                            },
+                        )
+                        .await;
+                        seq += 1;
+                    }
+                    "session/new" => {
+                        send_frame(
+                            &mut wh,
+                            ShimFrame::StdoutLine {
+                                seq: Some(seq),
+                                line: json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "sessionId": sess_id_srv } }).to_string(),
+                            },
+                        )
+                        .await;
+                        seq += 1;
+                    }
+                    "session/cancel" => {
+                        saw_cancel_srv.store(true, Ordering::SeqCst);
+                    }
+                    "session/prompt" => {
+                        let prompt_text = req
+                            .pointer("/params/prompt")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .unwrap_or_default();
+                        let turn_num = {
+                            let mut guard = received_prompts_srv.lock().await;
+                            guard.push(prompt_text);
+                            guard.len()
+                        };
+                        if turn_num == 1 {
+                            turn1_rpc_id = Some(req["id"].clone());
+                            let steps = [
+                                json!({
+                                    "step_index": 0,
+                                    "type": "PLANNER_RESPONSE",
+                                    "status": "DONE",
+                                    "content": "",
+                                    "tool_calls": [{
+                                        "id": "tp_busy_bg",
+                                        "name": "run_command",
+                                        "args": { "CommandLine": "sleep 120" }
+                                    }]
+                                }),
+                                json!({
+                                    "step_index": 1,
+                                    "type": "GENERIC",
+                                    "status": "RUNNING",
+                                    "content": format!(
+                                        "Tool is running as a background task with task id: {sess_id_srv}/task-busy-1\nTask Description: sleep 120"
+                                    )
+                                }),
+                                json!({
+                                    "step_index": 2,
+                                    "type": "PLANNER_RESPONSE",
+                                    "status": "DONE",
+                                    "content": "Turn 1 settled."
+                                }),
+                            ]
+                            .iter()
+                            .map(Value::to_string)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                                + "\n";
+                            std::fs::write(&tx_path, steps).expect("write tx");
+                            send_frame(
+                                &mut wh,
+                                ShimFrame::StdoutLine {
+                                    seq: Some(seq),
+                                    line: json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": sess_id_srv,
+                                            "update": {
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": "Turn 1 settled." }
+                                            }
+                                        }
+                                    })
+                                    .to_string(),
+                                },
+                            )
+                            .await;
+                            seq += 1;
+                        } else if turn_num == 2 {
+                            // Counterexample order:
+                            // 1) Old superseded Turn 1 RPC returns `end_turn` FIRST (emptying
+                            //    `superseded_prompt_rpcs`).
+                            // 2) Concurrent `fin_1` RPC THEN returns JSON-RPC error `session busy`.
+                            if let Some(old_id) = turn1_rpc_id.take() {
+                                send_frame(
+                                    &mut wh,
+                                    ShimFrame::StdoutLine {
+                                        seq: Some(seq),
+                                        line: json!({
+                                            "jsonrpc": "2.0",
+                                            "id": old_id,
+                                            "result": { "stopReason": "end_turn" }
+                                        })
+                                        .to_string(),
+                                    },
+                                )
+                                .await;
+                                seq += 1;
+                            }
+                            send_frame(
+                                &mut wh,
+                                ShimFrame::StdoutLine {
+                                    seq: Some(seq),
+                                    line: json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "error": { "code": -32000, "message": "session busy" }
+                                    })
+                                    .to_string(),
+                                },
+                            )
+                            .await;
+                            seq += 1;
+                        } else {
+                            // Redelivered `fin_1` succeeds cleanly!
+                            send_frame(
+                                &mut wh,
+                                ShimFrame::StdoutLine {
+                                    seq: Some(seq),
+                                    line: json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": sess_id_srv,
+                                            "update": {
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": "FIN_1_REDELIVERED_OK" }
+                                            }
+                                        }
+                                    })
+                                    .to_string(),
+                                },
+                            )
+                            .await;
+                            seq += 1;
+                            send_frame(
+                                &mut wh,
+                                ShimFrame::StdoutLine {
+                                    seq: Some(seq),
+                                    line: json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "result": { "stopReason": "end_turn" }
+                                    })
+                                    .to_string(),
+                                },
+                            )
+                            .await;
+                            seq += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let shim = orbit_shim::ShimClient::connect(&sock_path)
+            .await
+            .expect("connect");
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (evt_tx, mut evt_rx) = mpsc::channel(128);
+        let mut extra_env = HashMap::new();
+        extra_env.insert(
+            "ANTIGRAVITY_EXECUTABLE_DATA_DIR".into(),
+            agy_data.to_string_lossy().into_owned(),
+        );
+        let cfg = SessionLaunchConfig {
+            sandbox: None,
+            egress_proxy_url: None,
+            agent_id: "ag_bug02_busy".into(),
+            provider: ProviderKind::Antigravity,
+            orbit_exe: PathBuf::from("/bin/true"),
+            executable: PathBuf::from("/bin/true"),
+            shim_socket: sock_path.clone(),
+            runtime_dir: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            extra_dirs: vec![],
+            attachments_dir: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::FullAccess,
+            resume_session_id: None,
+            fork_from_session_id: None,
+            native_fork_only: false,
+            mcp_spec: None,
+            system_prompt_append: None,
+            extra_env,
+            reattach_existing_shim: false,
+            shim_after_seq: None,
+            shim_seq_tracker: Arc::new(AtomicU64::new(0)),
+            persisted_active_turn_id: None,
+            persisted_turn_step_seq: 0,
+            persisted_open_assistant_segments: vec![],
+            persisted_deferred_prompts: vec![],
+            persisted_settled_turn_ids: Default::default(),
+            persisted_reattach_state: Default::default(),
+            fallback_handoff_context: None,
+            persisted_running_bg_tasks: vec![],
+            persisted_bg_wait: false,
+            persisted_initializing: false,
+            acp_agent_id: None,
+            acp_spec: None,
+        };
+        let actor = tokio::spawn(run_agy_actor(cfg, shim, false, cmd_rx, evt_tx));
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("boot")
+                .expect("ev");
+            if matches!(ev, DriverEvent::StatusChanged(AgentStatus::Idle)) {
+                break;
+            }
+        }
+
+        // Turn 1 enters `foreground_bg_wait`.
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t1".into(),
+                prompt: "Start bg task".into(),
+                behavior: ActiveTurnBehavior::Steer,
+                origin: PromptOrigin::Human,
+                message_ids: vec!["msg_t1".into()],
+                message_id: Some("msg_t1".into()),
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send t1");
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(6), evt_rx.recv())
+                .await
+                .expect("enter bgwait")
+                .expect("ev");
+            if matches!(
+                ev,
+                DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup { ref source, .. })
+                    if source == "waiting:1 background task"
+            ) {
+                break;
+            }
+        }
+
+        // Dispatch `fin_1` during `foreground_bg_wait` -> server finishes Turn 1 FIRST then
+        // rejects `fin_1` with `session busy` -> driver must requeue & redeliver WITHOUT emitting
+        // a premature `Settled`!
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t_fin_1".into(),
+                prompt: "Subagent finished".into(),
+                behavior: ActiveTurnBehavior::Queue,
+                origin: PromptOrigin::Agent,
+                message_ids: vec!["fin_1".into()],
+                message_id: Some("fin_1".into()),
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send fin_1");
+
+        let mut fin1_statuses: Vec<AgentMessageDeliveryStatus> = Vec::new();
+        let mut saw_redelivered_reply = false;
+        while !(saw_redelivered_reply
+            && fin1_statuses.last() == Some(&AgentMessageDeliveryStatus::Settled))
+        {
+            let ev = tokio::time::timeout(Duration::from_secs(5), evt_rx.recv())
+                .await
+                .expect("wait fin_1 redelivery")
+                .expect("ev");
+            match ev {
+                DriverEvent::PromptDeliveryUpdated {
+                    message_ids,
+                    status,
+                    ..
+                } if message_ids == vec!["fin_1".to_string()] => {
+                    if status == AgentMessageDeliveryStatus::Settled && !saw_redelivered_reply {
+                        panic!(
+                            "fin_1 must NEVER be marked Settled before redelivered reply arrives! statuses={fin1_statuses:?}"
+                        );
+                    }
+                    fin1_statuses.push(status);
+                }
+                DriverEvent::AssistantText { text, .. }
+                    if text.contains("FIN_1_REDELIVERED_OK") =>
+                {
+                    saw_redelivered_reply = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            fin1_statuses,
+            vec![
+                AgentMessageDeliveryStatus::Dispatched,
+                AgentMessageDeliveryStatus::Queued,
+                AgentMessageDeliveryStatus::Dispatched,
+                AgentMessageDeliveryStatus::Settled,
+            ],
+            "busy-rejected concurrent notification must transition Dispatched -> Queued -> Dispatched -> Settled"
+        );
+        assert!(
+            !saw_cancel.load(Ordering::SeqCst),
+            "must NOT send session/cancel during busy requeue/redelivery"
+        );
+        assert_eq!(received_prompts.lock().await.len(), 3);
+
+        let _ = cmd_tx.send(DriverCommand::Shutdown).await;
+        let _ = actor.await;
+        server.abort();
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir_all(&agy_data);
+    }
+
+    #[tokio::test]
+    async fn bug03a_split_acp_frames_preserve_is_daemon_and_never_enter_bg_tracker() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_agy_bug03a_split_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let sess_id = "sess_bug03a_split";
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let mut wakeup_tools = WakeupToolRegistry::with_data_dir(dir.clone());
+        let mut replay_filter = PostWakeupAcpReplayFilter::default();
+        let mut bg_tracker = BackgroundTaskTracker::default();
+        let mut seg_state = AgyStreamSegmentState {
+            turn_tag: "t_split".into(),
+            ..AgyStreamSegmentState::default()
+        };
+        let mut tool_cache = HashMap::new();
+        let mut subagent_monitors = HashMap::new();
+        let mut last_ask_raw = None;
+        let (evt_tx, mut evt_rx) = mpsc::channel(16);
+
+        // Frame 1: `in_progress` carries `IsDaemon: true` in `rawInput` (no `rawOutput` yet).
+        let frame1 = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_dev_split",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "CommandLine": "pnpm run dev", "IsDaemon": true }
+        });
+        let _ = handle_acp_session_update(
+            "ag_split",
+            sess_id,
+            &frame1,
+            false,
+            &mut wakeup_tools,
+            &mut replay_filter,
+            &mut bg_tracker,
+            &mut seg_state,
+            &mut tool_cache,
+            &mut subagent_monitors,
+            &mut last_ask_raw,
+            &evt_tx,
+        )
+        .await;
+        let _ = evt_rx.try_recv().expect("frame1 tool event");
+
+        // Frame 2: `completed` omits `rawInput` (`IsDaemon` not repeated) and carries only `rawOutput`.
+        let frame2 = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_dev_split",
+            "kind": "execute",
+            "status": "completed",
+            "rawOutput": format!("Tool is running as a background task with task id: {sess_id}/task-dev-split\n")
+        });
+        let _ = handle_acp_session_update(
+            "ag_split",
+            sess_id,
+            &frame2,
+            false,
+            &mut wakeup_tools,
+            &mut replay_filter,
+            &mut bg_tracker,
+            &mut seg_state,
+            &mut tool_cache,
+            &mut subagent_monitors,
+            &mut last_ask_raw,
+            &evt_tx,
+        )
+        .await;
+
+        assert!(
+            bg_tracker.is_empty() && !bg_tracker.has_blocking_tasks(),
+            "split ACP completion frame for IsDaemon: true tool must NOT enter bg_tracker"
+        );
+        match evt_rx.try_recv().expect("frame2 tool event") {
+            DriverEvent::ToolCall {
+                call_id,
+                status,
+                background_task,
+                ..
+            } => {
+                assert_eq!(call_id, "call_dev_split");
+                assert_eq!(status, ToolCallStatus::Completed);
+                assert!(background_task.is_none());
+            }
+            other => panic!("unexpected frame2 event: {other:?}"),
+        }
+        assert!(
+            !wakeup_tools.has_open_non_bg_tools(&bg_tracker.active_call_ids()),
+            "completed daemon tool must not remain open"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bug03b_reattach_stale_non_daemon_long_build_does_not_forge_completed_and_converges_idle()
+     {
+        use orbit_shim::{ShimListener, ShimWriteHalf};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sock_path = std::env::temp_dir().join(format!("o_agy_bug03b_{short_id}.sock"));
+        let agy_data = std::env::temp_dir().join(format!("o_agy_bug03b_data_{short_id}"));
+        let sess_id = format!("sess-bug03b-{short_id}");
+        let logs_dir = agy_data
+            .join("brain")
+            .join(&sess_id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs_dir).expect("mkdir logs");
+        let tx_path = logs_dir.join("transcript_full.jsonl");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = ShimListener::bind(&sock_path).await.expect("bind shim");
+
+        let old_ts = (Utc::now() - chrono::Duration::hours(48)).to_rfc3339();
+        let initial_steps = [
+            json!({
+                "step_index": 0,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": old_ts,
+                "content": "",
+                "tool_calls": [{
+                    "id": "tc_long_build",
+                    "name": "run_command",
+                    "args": { "CommandLine": "cargo build --release" }
+                }]
+            }),
+            json!({
+                "step_index": 1,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "created_at": old_ts,
+                "content": format!(
+                    "Tool is running as a background task with task id: {sess_id}/task-longbuild\nTask Description: cargo build --release\nLog file: /nonexistent/orbit-longbuild.log"
+                )
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        std::fs::write(&tx_path, initial_steps).expect("write tx");
+
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.expect("accept");
+            let (rh, mut wh) = stream.into_split();
+            let mut lines = BufReader::new(rh).lines();
+            async fn send_frame(wh: &mut ShimWriteHalf, frame: ShimFrame) {
+                let mut enc = serde_json::to_string(&frame).expect("enc");
+                enc.push('\n');
+                let _ = wh.write_all(enc.as_bytes()).await;
+            }
+            while let Ok(Some(raw_line)) = lines.next_line().await {
+                if let Ok(ShimFrame::Attach { .. }) = serde_json::from_str::<ShimFrame>(&raw_line) {
+                    send_frame(
+                        &mut wh,
+                        ShimFrame::AttachAck {
+                            latest_seq: 0,
+                            earliest_buffered_seq: 0,
+                            dispatched_prompts: vec![],
+                            dispatched_control_ids: vec![],
+                            prompt_tracking: true,
+                            tracking_truncated: false,
+                            evicted_through_seq: None,
+                            write_stdin_ack_supported: false,
+                            write_idempotency_supported: false,
+                            shim_instance_id: Some("inst_bug03b".into()),
+                            exit_ledger_path: None,
+                            control_tracking: false,
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+
+        let shim = orbit_shim::ShimClient::connect(&sock_path)
+            .await
+            .expect("connect");
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (evt_tx, mut evt_rx) = mpsc::channel(64);
+        let mut extra_env = HashMap::new();
+        extra_env.insert(
+            "ANTIGRAVITY_EXECUTABLE_DATA_DIR".into(),
+            agy_data.to_string_lossy().into_owned(),
+        );
+        let cfg = SessionLaunchConfig {
+            sandbox: None,
+            egress_proxy_url: None,
+            agent_id: "ag_bug03b".into(),
+            provider: ProviderKind::Antigravity,
+            orbit_exe: PathBuf::from("/bin/true"),
+            executable: PathBuf::from("/bin/true"),
+            shim_socket: sock_path.clone(),
+            runtime_dir: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            extra_dirs: vec![],
+            attachments_dir: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::FullAccess,
+            resume_session_id: Some(sess_id.clone()),
+            fork_from_session_id: None,
+            native_fork_only: false,
+            mcp_spec: None,
+            system_prompt_append: None,
+            extra_env,
+            reattach_existing_shim: true,
+            shim_after_seq: None,
+            shim_seq_tracker: Arc::new(AtomicU64::new(0)),
+            persisted_active_turn_id: None,
+            persisted_turn_step_seq: 0,
+            persisted_open_assistant_segments: vec![],
+            persisted_deferred_prompts: vec![],
+            persisted_settled_turn_ids: Default::default(),
+            persisted_reattach_state: Default::default(),
+            fallback_handoff_context: None,
+            persisted_running_bg_tasks: vec![crate::driver::PersistedBackgroundTask {
+                call_id: "call_longbuild".into(),
+                detail: ToolCallDetail::Shell {
+                    command: "cargo build --release".into(),
+                    cwd: None,
+                    exit_code: None,
+                    output_preview: None,
+                },
+                info: Some(BackgroundTaskInfo {
+                    task_id: Some(format!("{sess_id}/task-longbuild")),
+                    label: Some("cargo build --release".into()),
+                    log_path: Some("/nonexistent/orbit-longbuild.log".into()),
+                }),
+            }],
+            persisted_bg_wait: true,
+            persisted_initializing: false,
+            acp_agent_id: None,
+            acp_spec: None,
+        };
+        let actor = tokio::spawn(run_agy_actor(cfg, shim, true, cmd_rx, evt_tx));
+
+        // 1. Reattach must emit Idle (NOT waiting:*) and must NOT forge ReconcileBackgroundTasks(Completed)!
+        let mut saw_idle = false;
+        while !saw_idle {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("reattach status")
+                .expect("ev");
+            match ev {
+                DriverEvent::ReconcileBackgroundTasks(items) => {
+                    panic!(
+                        "must NOT forge Completed/ReconcileBackgroundTasks for >24h silent non-daemon build: {items:?}"
+                    );
+                }
+                DriverEvent::ToolCall {
+                    call_id,
+                    status: ToolCallStatus::Completed,
+                    ..
+                } if call_id == "call_longbuild" => {
+                    panic!("must NOT forge Completed ToolCall for >24h silent non-daemon build");
+                }
+                DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup { source, .. })
+                    if source.starts_with("waiting:") =>
+                {
+                    panic!("stale >24h non-daemon build must NOT trap session in {source}");
+                }
+                DriverEvent::StatusChanged(AgentStatus::Idle) => {
+                    saw_idle = true;
+                }
+                _ => {}
+            }
+        }
+
+        // 2. When the silent long build ACTUALLY finishes later in transcript_full.jsonl,
+        //    the real completion still settles `call_longbuild` cleanly!
+        let done_step = format!(
+            "{}\n",
+            json!({
+                "step_index": 2,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": format!("<SYSTEM_MESSAGE>Task id \"{sess_id}/task-longbuild\" finished with result: exit 0</SYSTEM_MESSAGE>")
+            })
+        );
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&tx_path)
+                .expect("open tx");
+            std::io::Write::write_all(&mut f, done_step.as_bytes()).expect("append done");
+        }
+        let mut saw_real_completion = false;
+        while !saw_real_completion {
+            let ev = tokio::time::timeout(Duration::from_secs(5), evt_rx.recv())
+                .await
+                .expect("real completion")
+                .expect("ev");
+            if let DriverEvent::ToolCall {
+                call_id,
+                status: ToolCallStatus::Completed,
+                ..
+            } = ev
+                && call_id == "call_longbuild"
+            {
+                saw_real_completion = true;
+            }
+        }
+        assert!(saw_real_completion);
+
+        let _ = cmd_tx.send(DriverCommand::Shutdown).await;
+        let _ = actor.await;
+        server.abort();
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir_all(&agy_data);
+    }
+
+    #[tokio::test]
+    async fn bug01_same_turn_gen_cron_schedule_never_hijacks_live_oneshot_timer() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_agy_bug01_samegen_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let sess_id = "sess_bug01_samegen";
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let mut wakeup_tools = WakeupToolRegistry::with_data_dir(dir.clone());
+        let mut replay_filter = PostWakeupAcpReplayFilter::default();
+        let mut bg_tracker = BackgroundTaskTracker::default();
+        let mut seg_state = AgyStreamSegmentState {
+            turn_tag: "t_samegen".into(),
+            ..AgyStreamSegmentState::default()
+        };
+        let mut tool_cache = HashMap::new();
+        let mut subagent_monitors = HashMap::new();
+        let mut last_ask_raw = None;
+        let (evt_tx, mut evt_rx) = mpsc::channel(32);
+
+        // Live 600s OneShot `wake_tool_5356_0` in current `turn_gen` (do NOT call `begin_turn()`
+        // to simulate concurrent dispatch during `foreground_bg_wait` preserving `current_turn_gen`).
+        wakeup_tools.begin_turn();
+        let oneshot_detail = map_transcript_tool_detail(
+            "schedule",
+            Some(&json!({ "DurationSeconds": 600, "Prompt": "check" })),
+        );
+        let _ = wakeup_tools.resolve_wakeup_tool(
+            "wake_tool_5356_0",
+            ToolCallStatus::Running,
+            oneshot_detail,
+        );
+        let task_id = format!("{sess_id}/task-5357");
+        let bg_info = BackgroundTaskInfo {
+            task_id: Some(task_id.clone()),
+            label: Some("One-shot timer (10m)".into()),
+            log_path: None,
+        };
+        wakeup_tools.mark_background_task("wake_tool_5356_0", bg_info.clone());
+        bg_tracker.record_started_with_expiry(
+            task_id,
+            Some("wake_tool_5356_0".into()),
+            None,
+            Some(bg_info),
+            Some(Utc::now() + chrono::Duration::seconds(600)),
+        );
+
+        // Same `turn_gen`: new Cron schedule (`CronExpression: "0 9 * * *"`) arrives via ACP.
+        let cron_update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call_same_gen_cron",
+            "title": "Run schedule",
+            "kind": "other",
+            "status": "completed",
+            "rawInput": { "CronExpression": "0 9 * * *", "Prompt": "morning brief" },
+            "rawOutput": { "scheduled": true }
+        });
+        let _ = handle_acp_session_update(
+            "ag_samegen",
+            sess_id,
+            &cron_update,
+            false,
+            &mut wakeup_tools,
+            &mut replay_filter,
+            &mut bg_tracker,
+            &mut seg_state,
+            &mut tool_cache,
+            &mut subagent_monitors,
+            &mut last_ask_raw,
+            &evt_tx,
+        )
+        .await;
+
+        let ev = evt_rx
+            .try_recv()
+            .expect("same-turn_gen cron schedule must emit an independent tool event");
+        match ev {
+            DriverEvent::ToolCall {
+                call_id, status, ..
+            } => {
+                assert_eq!(
+                    call_id, "call_same_gen_cron",
+                    "same-turn_gen cron timer must NOT hijack live one-shot wake_tool_5356_0"
+                );
+                assert_eq!(status, ToolCallStatus::Completed);
+            }
+            other => panic!("expected independent ToolCall for call_same_gen_cron, got {other:?}"),
+        }
+        assert_eq!(
+            wakeup_tools.lookup_canonical_id("call_same_gen_cron"),
+            Some("call_same_gen_cron")
+        );
+        assert!(
+            !wakeup_tools.has_open_non_bg_tools(&bg_tracker.active_call_ids()),
+            "must not leave open non-bg tool"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bug02_reverse_order_busy_then_old_end_turn_uses_distinct_shim_idempotency_keys() {
+        use orbit_shim::{ShimListener, ShimWriteHalf};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sock_path = std::env::temp_dir().join(format!("o_agy_bug02_rev_{short_id}.sock"));
+        let agy_data = std::env::temp_dir().join(format!("o_agy_bug02_rev_data_{short_id}"));
+        let sess_id = format!("sess-bug02-rev-{short_id}");
+        let logs_dir = agy_data
+            .join("brain")
+            .join(&sess_id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs_dir).expect("mkdir logs");
+        let tx_path = logs_dir.join("transcript_full.jsonl");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = ShimListener::bind(&sock_path).await.expect("bind shim");
+
+        let fin1_shim_keys: Arc<tokio::sync::Mutex<Vec<Option<String>>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let fin1_shim_keys_srv = Arc::clone(&fin1_shim_keys);
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let saw_cancel_srv = Arc::clone(&saw_cancel);
+        let sess_id_srv = sess_id.clone();
+
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.expect("accept");
+            let (rh, mut wh) = stream.into_split();
+            let mut lines = BufReader::new(rh).lines();
+            let mut seq: u64 = 1;
+            let mut turn1_rpc_id: Option<Value> = None;
+            let mut prompt_count: usize = 0;
+
+            async fn send_frame(wh: &mut ShimWriteHalf, frame: ShimFrame) {
+                let mut enc = serde_json::to_string(&frame).expect("enc");
+                enc.push('\n');
+                let _ = wh.write_all(enc.as_bytes()).await;
+            }
+
+            while let Ok(Some(raw_line)) = lines.next_line().await {
+                let Ok(ShimFrame::WriteStdin {
+                    line,
+                    idempotency_key,
+                    ..
+                }) = serde_json::from_str::<ShimFrame>(&raw_line)
+                else {
+                    continue;
+                };
+                let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        send_frame(
+                            &mut wh,
+                            ShimFrame::StdoutLine {
+                                seq: Some(seq),
+                                line: json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "protocolVersion": 1 } }).to_string(),
+                            },
+                        )
+                        .await;
+                        seq += 1;
+                    }
+                    "session/new" => {
+                        send_frame(
+                            &mut wh,
+                            ShimFrame::StdoutLine {
+                                seq: Some(seq),
+                                line: json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "sessionId": sess_id_srv } }).to_string(),
+                            },
+                        )
+                        .await;
+                        seq += 1;
+                    }
+                    "session/cancel" => {
+                        saw_cancel_srv.store(true, Ordering::SeqCst);
+                    }
+                    "session/prompt" => {
+                        prompt_count += 1;
+                        if prompt_count == 1 {
+                            turn1_rpc_id = Some(req["id"].clone());
+                            let steps = [
+                                json!({
+                                    "step_index": 0,
+                                    "type": "PLANNER_RESPONSE",
+                                    "status": "DONE",
+                                    "content": "",
+                                    "tool_calls": [{
+                                        "id": "tp_rev_bg",
+                                        "name": "run_command",
+                                        "args": { "CommandLine": "sleep 120" }
+                                    }]
+                                }),
+                                json!({
+                                    "step_index": 1,
+                                    "type": "GENERIC",
+                                    "status": "RUNNING",
+                                    "content": format!(
+                                        "Tool is running as a background task with task id: {sess_id_srv}/task-rev-1\nTask Description: sleep 120"
+                                    )
+                                }),
+                                json!({
+                                    "step_index": 2,
+                                    "type": "PLANNER_RESPONSE",
+                                    "status": "DONE",
+                                    "content": "Turn 1 settled."
+                                }),
+                            ]
+                            .iter()
+                            .map(Value::to_string)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                                + "\n";
+                            std::fs::write(&tx_path, steps).expect("write tx");
+                            send_frame(
+                                &mut wh,
+                                ShimFrame::StdoutLine {
+                                    seq: Some(seq),
+                                    line: json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": sess_id_srv,
+                                            "update": {
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": "Turn 1 settled." }
+                                            }
+                                        }
+                                    })
+                                    .to_string(),
+                                },
+                            )
+                            .await;
+                            seq += 1;
+                        } else if prompt_count == 2 {
+                            fin1_shim_keys_srv.lock().await.push(idempotency_key);
+                            // Reverse order: concurrent `fin_1` gets `session busy` FIRST,
+                            // THEN old Turn 1 RPC returns `end_turn` -> triggers queued redelivery.
+                            send_frame(
+                                &mut wh,
+                                ShimFrame::StdoutLine {
+                                    seq: Some(seq),
+                                    line: json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "error": { "code": -32000, "message": "session busy" }
+                                    })
+                                    .to_string(),
+                                },
+                            )
+                            .await;
+                            seq += 1;
+                            if let Some(old_id) = turn1_rpc_id.take() {
+                                send_frame(
+                                    &mut wh,
+                                    ShimFrame::StdoutLine {
+                                        seq: Some(seq),
+                                        line: json!({
+                                            "jsonrpc": "2.0",
+                                            "id": old_id,
+                                            "result": { "stopReason": "end_turn" }
+                                        })
+                                        .to_string(),
+                                    },
+                                )
+                                .await;
+                                seq += 1;
+                            }
+                        } else {
+                            fin1_shim_keys_srv.lock().await.push(idempotency_key);
+                            send_frame(
+                                &mut wh,
+                                ShimFrame::StdoutLine {
+                                    seq: Some(seq),
+                                    line: json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": sess_id_srv,
+                                            "update": {
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": "FIN_1_REVERSE_OK" }
+                                            }
+                                        }
+                                    })
+                                    .to_string(),
+                                },
+                            )
+                            .await;
+                            seq += 1;
+                            send_frame(
+                                &mut wh,
+                                ShimFrame::StdoutLine {
+                                    seq: Some(seq),
+                                    line: json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "result": { "stopReason": "end_turn" }
+                                    })
+                                    .to_string(),
+                                },
+                            )
+                            .await;
+                            seq += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let shim = orbit_shim::ShimClient::connect(&sock_path)
+            .await
+            .expect("connect");
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (evt_tx, mut evt_rx) = mpsc::channel(128);
+        let mut extra_env = HashMap::new();
+        extra_env.insert(
+            "ANTIGRAVITY_EXECUTABLE_DATA_DIR".into(),
+            agy_data.to_string_lossy().into_owned(),
+        );
+        let cfg = SessionLaunchConfig {
+            sandbox: None,
+            egress_proxy_url: None,
+            agent_id: "ag_bug02_rev".into(),
+            provider: ProviderKind::Antigravity,
+            orbit_exe: PathBuf::from("/bin/true"),
+            executable: PathBuf::from("/bin/true"),
+            shim_socket: sock_path.clone(),
+            runtime_dir: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            extra_dirs: vec![],
+            attachments_dir: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::FullAccess,
+            resume_session_id: None,
+            fork_from_session_id: None,
+            native_fork_only: false,
+            mcp_spec: None,
+            system_prompt_append: None,
+            extra_env,
+            reattach_existing_shim: false,
+            shim_after_seq: None,
+            shim_seq_tracker: Arc::new(AtomicU64::new(0)),
+            persisted_active_turn_id: None,
+            persisted_turn_step_seq: 0,
+            persisted_open_assistant_segments: vec![],
+            persisted_deferred_prompts: vec![],
+            persisted_settled_turn_ids: Default::default(),
+            persisted_reattach_state: Default::default(),
+            fallback_handoff_context: None,
+            persisted_running_bg_tasks: vec![],
+            persisted_bg_wait: false,
+            persisted_initializing: false,
+            acp_agent_id: None,
+            acp_spec: None,
+        };
+        let actor = tokio::spawn(run_agy_actor(cfg, shim, false, cmd_rx, evt_tx));
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("boot")
+                .expect("ev");
+            if matches!(ev, DriverEvent::StatusChanged(AgentStatus::Idle)) {
+                break;
+            }
+        }
+
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t1".into(),
+                prompt: "Start bg task".into(),
+                behavior: ActiveTurnBehavior::Steer,
+                origin: PromptOrigin::Human,
+                message_ids: vec!["msg_t1".into()],
+                message_id: Some("msg_t1".into()),
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send t1");
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(6), evt_rx.recv())
+                .await
+                .expect("enter bgwait")
+                .expect("ev");
+            if matches!(
+                ev,
+                DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup { ref source, .. })
+                    if source == "waiting:1 background task"
+            ) {
+                break;
+            }
+        }
+
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t_fin_1".into(),
+                prompt: "Subagent finished".into(),
+                behavior: ActiveTurnBehavior::Queue,
+                origin: PromptOrigin::Agent,
+                message_ids: vec!["fin_1".into()],
+                message_id: Some("fin_1".into()),
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send fin_1");
+
+        let mut saw_reply = false;
+        let mut saw_settled = false;
+        while !(saw_reply && saw_settled) {
+            let ev = tokio::time::timeout(Duration::from_secs(5), evt_rx.recv())
+                .await
+                .expect("reverse busy redelivery")
+                .expect("ev");
+            match ev {
+                DriverEvent::AssistantText { text, .. } if text.contains("FIN_1_REVERSE_OK") => {
+                    saw_reply = true;
+                }
+                DriverEvent::PromptDeliveryUpdated {
+                    message_ids,
+                    status: AgentMessageDeliveryStatus::Settled,
+                    ..
+                } if message_ids == vec!["fin_1".to_string()] => {
+                    assert!(
+                        saw_reply,
+                        "fin_1 must not emit Settled before redelivered reply"
+                    );
+                    saw_settled = true;
+                }
+                _ => {}
+            }
+        }
+        let keys = fin1_shim_keys.lock().await.clone();
+        assert_eq!(
+            keys,
+            vec![
+                Some("fin_1".to_string()),
+                Some("fin_1::retry_1".to_string())
+            ],
+            "queued redelivery after session busy MUST use a distinct shim idempotency key"
+        );
+        assert!(!saw_cancel.load(Ordering::SeqCst));
+
+        let _ = cmd_tx.send(DriverCommand::Shutdown).await;
+        let _ = actor.await;
+        server.abort();
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir_all(&agy_data);
+    }
+
+    #[tokio::test]
+    async fn bug02_repeated_session_busy_exhaustion_never_emits_false_settled() {
+        use orbit_shim::{ShimListener, ShimWriteHalf};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sock_path = std::env::temp_dir().join(format!("o_agy_bug02_2busy_{short_id}.sock"));
+        let agy_data = std::env::temp_dir().join(format!("o_agy_bug02_2busy_data_{short_id}"));
+        let sess_id = format!("sess-bug02-2busy-{short_id}");
+        let logs_dir = agy_data
+            .join("brain")
+            .join(&sess_id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs_dir).expect("mkdir logs");
+        let tx_path = logs_dir.join("transcript_full.jsonl");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = ShimListener::bind(&sock_path).await.expect("bind shim");
+
+        let busy_keys: Arc<tokio::sync::Mutex<Vec<Option<String>>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let busy_keys_srv = Arc::clone(&busy_keys);
+        let sess_id_srv = sess_id.clone();
+
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.expect("accept");
+            let (rh, mut wh) = stream.into_split();
+            let mut lines = BufReader::new(rh).lines();
+            let mut seq: u64 = 1;
+            let mut turn1_rpc_id: Option<Value> = None;
+            let mut prompt_count: usize = 0;
+
+            async fn send_frame(wh: &mut ShimWriteHalf, frame: ShimFrame) {
+                let mut enc = serde_json::to_string(&frame).expect("enc");
+                enc.push('\n');
+                let _ = wh.write_all(enc.as_bytes()).await;
+            }
+
+            while let Ok(Some(raw_line)) = lines.next_line().await {
+                let Ok(ShimFrame::WriteStdin {
+                    line,
+                    idempotency_key,
+                    ..
+                }) = serde_json::from_str::<ShimFrame>(&raw_line)
+                else {
+                    continue;
+                };
+                let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                match method {
+                    "initialize" => {
+                        send_frame(
+                            &mut wh,
+                            ShimFrame::StdoutLine {
+                                seq: Some(seq),
+                                line: json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "protocolVersion": 1 } }).to_string(),
+                            },
+                        )
+                        .await;
+                        seq += 1;
+                    }
+                    "session/new" => {
+                        send_frame(
+                            &mut wh,
+                            ShimFrame::StdoutLine {
+                                seq: Some(seq),
+                                line: json!({ "jsonrpc": "2.0", "id": req["id"], "result": { "sessionId": sess_id_srv } }).to_string(),
+                            },
+                        )
+                        .await;
+                        seq += 1;
+                    }
+                    "session/prompt" => {
+                        prompt_count += 1;
+                        if prompt_count == 1 {
+                            turn1_rpc_id = Some(req["id"].clone());
+                            let steps = [
+                                json!({
+                                    "step_index": 0,
+                                    "type": "PLANNER_RESPONSE",
+                                    "status": "DONE",
+                                    "content": "",
+                                    "tool_calls": [{
+                                        "id": "tp_2busy_bg",
+                                        "name": "run_command",
+                                        "args": { "CommandLine": "sleep 120" }
+                                    }]
+                                }),
+                                json!({
+                                    "step_index": 1,
+                                    "type": "GENERIC",
+                                    "status": "RUNNING",
+                                    "content": format!(
+                                        "Tool is running as a background task with task id: {sess_id_srv}/task-2busy-1\nTask Description: sleep 120"
+                                    )
+                                }),
+                                json!({
+                                    "step_index": 2,
+                                    "type": "PLANNER_RESPONSE",
+                                    "status": "DONE",
+                                    "content": "Turn 1 settled."
+                                }),
+                            ]
+                            .iter()
+                            .map(Value::to_string)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                                + "\n";
+                            std::fs::write(&tx_path, steps).expect("write tx");
+                            send_frame(
+                                &mut wh,
+                                ShimFrame::StdoutLine {
+                                    seq: Some(seq),
+                                    line: json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": sess_id_srv,
+                                            "update": {
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": "Turn 1 settled." }
+                                            }
+                                        }
+                                    })
+                                    .to_string(),
+                                },
+                            )
+                            .await;
+                            seq += 1;
+                        } else {
+                            busy_keys_srv.lock().await.push(idempotency_key);
+                            if let Some(old_id) = turn1_rpc_id.take() {
+                                send_frame(
+                                    &mut wh,
+                                    ShimFrame::StdoutLine {
+                                        seq: Some(seq),
+                                        line: json!({
+                                            "jsonrpc": "2.0",
+                                            "id": old_id,
+                                            "result": { "stopReason": "end_turn" }
+                                        })
+                                        .to_string(),
+                                    },
+                                )
+                                .await;
+                                seq += 1;
+                            }
+                            // Reject EVERY dispatch with `session busy`!
+                            send_frame(
+                                &mut wh,
+                                ShimFrame::StdoutLine {
+                                    seq: Some(seq),
+                                    line: json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req["id"],
+                                        "error": { "code": -32000, "message": "session busy" }
+                                    })
+                                    .to_string(),
+                                },
+                            )
+                            .await;
+                            seq += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let shim = orbit_shim::ShimClient::connect(&sock_path)
+            .await
+            .expect("connect");
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (evt_tx, mut evt_rx) = mpsc::channel(128);
+        let mut extra_env = HashMap::new();
+        extra_env.insert(
+            "ANTIGRAVITY_EXECUTABLE_DATA_DIR".into(),
+            agy_data.to_string_lossy().into_owned(),
+        );
+        let cfg = SessionLaunchConfig {
+            sandbox: None,
+            egress_proxy_url: None,
+            agent_id: "ag_bug02_2busy".into(),
+            provider: ProviderKind::Antigravity,
+            orbit_exe: PathBuf::from("/bin/true"),
+            executable: PathBuf::from("/bin/true"),
+            shim_socket: sock_path.clone(),
+            runtime_dir: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            extra_dirs: vec![],
+            attachments_dir: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::FullAccess,
+            resume_session_id: None,
+            fork_from_session_id: None,
+            native_fork_only: false,
+            mcp_spec: None,
+            system_prompt_append: None,
+            extra_env,
+            reattach_existing_shim: false,
+            shim_after_seq: None,
+            shim_seq_tracker: Arc::new(AtomicU64::new(0)),
+            persisted_active_turn_id: None,
+            persisted_turn_step_seq: 0,
+            persisted_open_assistant_segments: vec![],
+            persisted_deferred_prompts: vec![],
+            persisted_settled_turn_ids: Default::default(),
+            persisted_reattach_state: Default::default(),
+            fallback_handoff_context: None,
+            persisted_running_bg_tasks: vec![],
+            persisted_bg_wait: false,
+            persisted_initializing: false,
+            acp_agent_id: None,
+            acp_spec: None,
+        };
+        let actor = tokio::spawn(run_agy_actor(cfg, shim, false, cmd_rx, evt_tx));
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("boot")
+                .expect("ev");
+            if matches!(ev, DriverEvent::StatusChanged(AgentStatus::Idle)) {
+                break;
+            }
+        }
+
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t1".into(),
+                prompt: "Start bg task".into(),
+                behavior: ActiveTurnBehavior::Steer,
+                origin: PromptOrigin::Human,
+                message_ids: vec!["msg_t1".into()],
+                message_id: Some("msg_t1".into()),
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send t1");
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(6), evt_rx.recv())
+                .await
+                .expect("enter bgwait")
+                .expect("ev");
+            if matches!(
+                ev,
+                DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup { ref source, .. })
+                    if source == "waiting:1 background task"
+            ) {
+                break;
+            }
+        }
+
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t_fin_busy".into(),
+                prompt: "Subagent finished".into(),
+                behavior: ActiveTurnBehavior::Queue,
+                origin: PromptOrigin::Agent,
+                message_ids: vec!["fin_busy".into()],
+                message_id: Some("fin_busy".into()),
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send fin_busy");
+
+        let mut saw_error = false;
+        let mut saw_false_settled = false;
+        while !saw_error {
+            let ev = tokio::time::timeout(Duration::from_secs(5), evt_rx.recv())
+                .await
+                .expect("wait busy exhaustion")
+                .expect("ev");
+            match ev {
+                DriverEvent::PromptDeliveryUpdated {
+                    message_ids,
+                    status: AgentMessageDeliveryStatus::Settled,
+                    ..
+                } if message_ids == vec!["fin_busy".to_string()] => {
+                    saw_false_settled = true;
+                }
+                DriverEvent::StatusChanged(AgentStatus::Error {
+                    recoverable: true, ..
+                }) => {
+                    saw_error = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            !saw_false_settled,
+            "repeated `session busy` rejections must NEVER emit a false Settled"
+        );
+        let keys = busy_keys.lock().await.clone();
+        assert_eq!(
+            keys,
+            vec![
+                Some("fin_busy".to_string()),
+                Some("fin_busy::retry_1".to_string()),
+                Some("fin_busy::retry_2".to_string()),
+            ],
+            "bounded retries must use distinct shim idempotency keys and stop after MAX_CONCURRENT_BUSY_RETRIES"
+        );
+
+        let _ = cmd_tx.send(DriverCommand::Shutdown).await;
+        let _ = actor.await;
+        server.abort();
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir_all(&agy_data);
+    }
+
+    #[tokio::test]
+    async fn bug03b_reattach_missing_transcript_start_record_never_forges_completed_and_converges_idle()
+     {
+        use orbit_shim::{ShimListener, ShimWriteHalf};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sock_path = std::env::temp_dir().join(format!("o_agy_bug03b_miss_{short_id}.sock"));
+        let agy_data = std::env::temp_dir().join(format!("o_agy_bug03b_miss_data_{short_id}"));
+        let sess_id = format!("sess-bug03b-miss-{short_id}");
+        let logs_dir = agy_data
+            .join("brain")
+            .join(&sess_id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs_dir).expect("mkdir logs");
+        let tx_path = logs_dir.join("transcript_full.jsonl");
+        // Empty transcript: missing the historical startup record for `task-missing`!
+        std::fs::write(&tx_path, "").expect("write empty tx");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = ShimListener::bind(&sock_path).await.expect("bind shim");
+
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.expect("accept");
+            let (rh, mut wh) = stream.into_split();
+            let mut lines = BufReader::new(rh).lines();
+            async fn send_frame(wh: &mut ShimWriteHalf, frame: ShimFrame) {
+                let mut enc = serde_json::to_string(&frame).expect("enc");
+                enc.push('\n');
+                let _ = wh.write_all(enc.as_bytes()).await;
+            }
+            while let Ok(Some(raw_line)) = lines.next_line().await {
+                if let Ok(ShimFrame::Attach { .. }) = serde_json::from_str::<ShimFrame>(&raw_line) {
+                    send_frame(
+                        &mut wh,
+                        ShimFrame::AttachAck {
+                            latest_seq: 0,
+                            earliest_buffered_seq: 0,
+                            dispatched_prompts: vec![],
+                            dispatched_control_ids: vec![],
+                            prompt_tracking: true,
+                            tracking_truncated: false,
+                            evicted_through_seq: None,
+                            write_stdin_ack_supported: false,
+                            write_idempotency_supported: false,
+                            shim_instance_id: Some("inst_bug03b_miss".into()),
+                            exit_ledger_path: None,
+                            control_tracking: false,
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+
+        let shim = orbit_shim::ShimClient::connect(&sock_path)
+            .await
+            .expect("connect");
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (evt_tx, mut evt_rx) = mpsc::channel(64);
+        let mut extra_env = HashMap::new();
+        extra_env.insert(
+            "ANTIGRAVITY_EXECUTABLE_DATA_DIR".into(),
+            agy_data.to_string_lossy().into_owned(),
+        );
+        let cfg = SessionLaunchConfig {
+            sandbox: None,
+            egress_proxy_url: None,
+            agent_id: "ag_bug03b_miss".into(),
+            provider: ProviderKind::Antigravity,
+            orbit_exe: PathBuf::from("/bin/true"),
+            executable: PathBuf::from("/bin/true"),
+            shim_socket: sock_path.clone(),
+            runtime_dir: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            extra_dirs: vec![],
+            attachments_dir: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::FullAccess,
+            resume_session_id: Some(sess_id.clone()),
+            fork_from_session_id: None,
+            native_fork_only: false,
+            mcp_spec: None,
+            system_prompt_append: None,
+            extra_env,
+            reattach_existing_shim: true,
+            shim_after_seq: None,
+            shim_seq_tracker: Arc::new(AtomicU64::new(0)),
+            persisted_active_turn_id: None,
+            persisted_turn_step_seq: 0,
+            persisted_open_assistant_segments: vec![],
+            persisted_deferred_prompts: vec![],
+            persisted_settled_turn_ids: Default::default(),
+            persisted_reattach_state: Default::default(),
+            fallback_handoff_context: None,
+            persisted_running_bg_tasks: vec![crate::driver::PersistedBackgroundTask {
+                call_id: "call_missing_start".into(),
+                detail: ToolCallDetail::Shell {
+                    command: "cargo test --workspace".into(),
+                    cwd: None,
+                    exit_code: None,
+                    output_preview: None,
+                },
+                info: Some(BackgroundTaskInfo {
+                    task_id: Some(format!("{sess_id}/task-missing")),
+                    label: Some("cargo test --workspace".into()),
+                    log_path: None,
+                }),
+            }],
+            persisted_bg_wait: true,
+            persisted_initializing: false,
+            acp_agent_id: None,
+            acp_spec: None,
+        };
+        let actor = tokio::spawn(run_agy_actor(cfg, shim, true, cmd_rx, evt_tx));
+
+        // 1. Reattach with missing transcript start record must converge to Idle and NEVER forge
+        //    ReconcileBackgroundTasks(Completed).
+        let mut saw_idle = false;
+        while !saw_idle {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("reattach idle")
+                .expect("ev");
+            match ev {
+                DriverEvent::ReconcileBackgroundTasks(items) => {
+                    panic!("missing transcript start record must NOT forge Completed: {items:?}");
+                }
+                DriverEvent::ToolCall {
+                    call_id,
+                    status: ToolCallStatus::Completed,
+                    ..
+                } if call_id == "call_missing_start" => {
+                    panic!("missing transcript start record must NOT forge Completed ToolCall");
+                }
+                DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup { source, .. })
+                    if source.starts_with("waiting:") =>
+                {
+                    panic!("missing transcript start record must NOT block session in {source}");
+                }
+                DriverEvent::StatusChanged(AgentStatus::Idle) => {
+                    saw_idle = true;
+                }
+                _ => {}
+            }
+        }
+
+        // 2. When a real provider completion arrives later, `call_missing_start` settles cleanly!
+        let done_step = format!(
+            "{}\n",
+            json!({
+                "step_index": 1,
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": format!("<SYSTEM_MESSAGE>Task id \"{sess_id}/task-missing\" finished with result: exit 0</SYSTEM_MESSAGE>")
+            })
+        );
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&tx_path)
+                .expect("open tx");
+            std::io::Write::write_all(&mut f, done_step.as_bytes()).expect("append done");
+        }
+        let mut saw_real_completion = false;
+        while !saw_real_completion {
+            let ev = tokio::time::timeout(Duration::from_secs(5), evt_rx.recv())
+                .await
+                .expect("real completion for missing-start task")
+                .expect("ev");
+            if let DriverEvent::ToolCall {
+                call_id,
+                status: ToolCallStatus::Completed,
+                ..
+            } = ev
+                && call_id == "call_missing_start"
+            {
+                saw_real_completion = true;
+            }
+        }
+        assert!(saw_real_completion);
+
+        let _ = cmd_tx.send(DriverCommand::Shutdown).await;
+        let _ = actor.await;
+        server.abort();
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir_all(&agy_data);
+    }
+
+    #[tokio::test]
+    async fn bug02_queued_retry_write_ack_timeout_recovers_without_dropping_queue() {
+        use orbit_shim::{ShimListener, ShimWriteStatus, ShimWriteStatusEntry};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sock_path = std::env::temp_dir().join(format!("o_agy_bug02_ackto_{short_id}.sock"));
+        let agy_data = std::env::temp_dir().join(format!("o_agy_bug02_ackto_data_{short_id}"));
+        let sess_id = format!("sess-bug02-ackto-{short_id}");
+        let logs_dir = agy_data
+            .join("brain")
+            .join(&sess_id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs_dir).expect("mkdir logs");
+        let tx_path = logs_dir.join("transcript_full.jsonl");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = ShimListener::bind(&sock_path).await.expect("bind shim");
+
+        let observed_keys: Arc<tokio::sync::Mutex<Vec<Option<String>>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let observed_keys_srv = Arc::clone(&observed_keys);
+        let release_busy = Arc::new(tokio::sync::Notify::new());
+        let release_busy_srv = Arc::clone(&release_busy);
+        let sess_id_srv = sess_id.clone();
+
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.expect("accept");
+            let (rh, mut wh) = stream.into_split();
+            let mut lines = BufReader::new(rh).lines();
+            let (out_tx, mut out_rx) = mpsc::channel::<ShimFrame>(64);
+            let writer = tokio::spawn(async move {
+                while let Some(frame) = out_rx.recv().await {
+                    let mut enc = serde_json::to_string(&frame).expect("enc");
+                    enc.push('\n');
+                    if wh.write_all(enc.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = wh.flush().await;
+                }
+            });
+
+            let seq = Arc::new(AtomicU64::new(1));
+            let retry_delivered_after_seq = Arc::new(AtomicU64::new(0));
+            let mut turn1_rpc_id: Option<Value> = None;
+            let mut prompt_count: usize = 0;
+
+            while let Ok(Some(raw_line)) = lines.next_line().await {
+                let Ok(frame) = serde_json::from_str::<ShimFrame>(&raw_line) else {
+                    continue;
+                };
+                match frame {
+                    ShimFrame::Attach { .. } => {
+                        let _ = out_tx
+                            .send(ShimFrame::AttachAck {
+                                latest_seq: 0,
+                                earliest_buffered_seq: 0,
+                                dispatched_prompts: vec![],
+                                prompt_tracking: true,
+                                tracking_truncated: false,
+                                evicted_through_seq: None,
+                                write_stdin_ack_supported: true,
+                                write_idempotency_supported: true,
+                                shim_instance_id: Some("mock_ackto".into()),
+                                exit_ledger_path: None,
+                                dispatched_control_ids: vec![],
+                                control_tracking: false,
+                            })
+                            .await;
+                    }
+                    ShimFrame::QueryWriteStatus {
+                        idempotency_keys,
+                        query_id,
+                    } => {
+                        let delivered_seq = retry_delivered_after_seq.load(Ordering::SeqCst);
+                        let entries = idempotency_keys
+                            .into_iter()
+                            .map(|k| ShimWriteStatusEntry {
+                                status: if k == "fin_1::retry_1" && delivered_seq > 0 {
+                                    ShimWriteStatus::Delivered {
+                                        meta: None,
+                                        dispatched_after_seq: Some(delivered_seq),
+                                        dispatched_completed_after_seq: Some(delivered_seq),
+                                    }
+                                } else {
+                                    ShimWriteStatus::InFlight { meta: None }
+                                },
+                                idempotency_key: k,
+                            })
+                            .collect();
+                        let _ = out_tx
+                            .send(ShimFrame::QueryWriteStatusAck {
+                                entries,
+                                supported: true,
+                                query_id,
+                                shim_instance_id: Some("mock_ackto".into()),
+                            })
+                            .await;
+                    }
+                    ShimFrame::WriteStdin {
+                        line,
+                        idempotency_key,
+                        write_ack_id,
+                        ..
+                    } => {
+                        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                            continue;
+                        };
+                        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        match method {
+                            "initialize" => {
+                                if let Some(ack_id) = write_ack_id {
+                                    let _ = out_tx
+                                        .send(ShimFrame::WriteStdinAck {
+                                            write_ack_id: ack_id,
+                                            ok: true,
+                                            error: None,
+                                            already_delivered: false,
+                                            confirmed_failed: false,
+                                        })
+                                        .await;
+                                }
+                                let s = seq.fetch_add(1, Ordering::SeqCst);
+                                let _ = out_tx
+                                    .send(ShimFrame::StdoutLine {
+                                        seq: Some(s),
+                                        line: json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req["id"],
+                                            "result": { "protocolVersion": 1 }
+                                        })
+                                        .to_string(),
+                                    })
+                                    .await;
+                            }
+                            "session/new" => {
+                                if let Some(ack_id) = write_ack_id {
+                                    let _ = out_tx
+                                        .send(ShimFrame::WriteStdinAck {
+                                            write_ack_id: ack_id,
+                                            ok: true,
+                                            error: None,
+                                            already_delivered: false,
+                                            confirmed_failed: false,
+                                        })
+                                        .await;
+                                }
+                                let s = seq.fetch_add(1, Ordering::SeqCst);
+                                let _ = out_tx
+                                    .send(ShimFrame::StdoutLine {
+                                        seq: Some(s),
+                                        line: json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req["id"],
+                                            "result": { "sessionId": sess_id_srv }
+                                        })
+                                        .to_string(),
+                                    })
+                                    .await;
+                            }
+                            "session/prompt" => {
+                                prompt_count += 1;
+                                if prompt_count == 1 {
+                                    if let Some(ack_id) = write_ack_id {
+                                        let _ = out_tx
+                                            .send(ShimFrame::WriteStdinAck {
+                                                write_ack_id: ack_id,
+                                                ok: true,
+                                                error: None,
+                                                already_delivered: false,
+                                                confirmed_failed: false,
+                                            })
+                                            .await;
+                                    }
+                                    turn1_rpc_id = Some(req["id"].clone());
+                                    let steps = [
+                                        json!({
+                                            "step_index": 0,
+                                            "type": "PLANNER_RESPONSE",
+                                            "status": "DONE",
+                                            "content": "",
+                                            "tool_calls": [{
+                                                "id": "tp_ackto_bg",
+                                                "name": "run_command",
+                                                "args": { "CommandLine": "sleep 120" }
+                                            }]
+                                        }),
+                                        json!({
+                                            "step_index": 1,
+                                            "type": "GENERIC",
+                                            "status": "RUNNING",
+                                            "content": format!(
+                                                "Tool is running as a background task with task id: {sess_id_srv}/task-ackto-1\nTask Description: sleep 120"
+                                            )
+                                        }),
+                                        json!({
+                                            "step_index": 2,
+                                            "type": "PLANNER_RESPONSE",
+                                            "status": "DONE",
+                                            "content": "Turn 1 settled."
+                                        }),
+                                    ]
+                                    .iter()
+                                    .map(Value::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                                        + "\n";
+                                    std::fs::write(&tx_path, steps).expect("write tx");
+                                    let s = seq.fetch_add(1, Ordering::SeqCst);
+                                    let _ = out_tx
+                                        .send(ShimFrame::StdoutLine {
+                                            seq: Some(s),
+                                            line: json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "session/update",
+                                                "params": {
+                                                    "sessionId": sess_id_srv,
+                                                    "update": {
+                                                        "sessionUpdate": "agent_message_chunk",
+                                                        "content": { "type": "text", "text": "Turn 1 settled." }
+                                                    }
+                                                }
+                                            })
+                                            .to_string(),
+                                        })
+                                        .await;
+                                } else if prompt_count == 2 {
+                                    // Concurrent `fin_1`: ACK write, then wait until `fin_2` is
+                                    // queued behind `fin_1`, then send `session busy` followed by
+                                    // Turn 1's `end_turn` to trigger turn-end queued retry (L5855).
+                                    observed_keys_srv.lock().await.push(idempotency_key);
+                                    if let Some(ack_id) = write_ack_id {
+                                        let _ = out_tx
+                                            .send(ShimFrame::WriteStdinAck {
+                                                write_ack_id: ack_id,
+                                                ok: true,
+                                                error: None,
+                                                already_delivered: false,
+                                                confirmed_failed: false,
+                                            })
+                                            .await;
+                                    }
+                                    let out_tx_busy = out_tx.clone();
+                                    let seq_busy = Arc::clone(&seq);
+                                    let fin1_id = req["id"].clone();
+                                    let old_id = turn1_rpc_id.take();
+                                    let notify = Arc::clone(&release_busy_srv);
+                                    tokio::spawn(async move {
+                                        notify.notified().await;
+                                        let s1 = seq_busy.fetch_add(1, Ordering::SeqCst);
+                                        let _ = out_tx_busy
+                                            .send(ShimFrame::StdoutLine {
+                                                seq: Some(s1),
+                                                line: json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": fin1_id,
+                                                    "error": { "code": -32000, "message": "session busy" }
+                                                })
+                                                .to_string(),
+                                            })
+                                            .await;
+                                        if let Some(old_id) = old_id {
+                                            let s2 = seq_busy.fetch_add(1, Ordering::SeqCst);
+                                            let _ = out_tx_busy
+                                                .send(ShimFrame::StdoutLine {
+                                                    seq: Some(s2),
+                                                    line: json!({
+                                                        "jsonrpc": "2.0",
+                                                        "id": old_id,
+                                                        "result": { "stopReason": "end_turn" }
+                                                    })
+                                                    .to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    });
+                                } else if prompt_count == 3 {
+                                    // Queued retry of `fin_1` (`fin_1::retry_1`): intentionally
+                                    // withhold `WriteStdinAck` so `write_prompt_to_shim` times out
+                                    // with `ShimError::WriteAckTimedOut` after 4s, then deliver
+                                    // RPC completion after 4.35s to verify uncertain recovery!
+                                    observed_keys_srv.lock().await.push(idempotency_key);
+                                    let out_tx_delay = out_tx.clone();
+                                    let seq_delay = Arc::clone(&seq);
+                                    let delivered_seq_delay =
+                                        Arc::clone(&retry_delivered_after_seq);
+                                    let retry_id = req["id"].clone();
+                                    let sess_delay = sess_id_srv.clone();
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(Duration::from_millis(4350)).await;
+                                        let dseq =
+                                            seq_delay.load(Ordering::SeqCst).saturating_sub(1);
+                                        delivered_seq_delay.store(dseq, Ordering::SeqCst);
+                                        let s1 = seq_delay.fetch_add(1, Ordering::SeqCst);
+                                        let _ = out_tx_delay
+                                            .send(ShimFrame::StdoutLine {
+                                                seq: Some(s1),
+                                                line: json!({
+                                                    "jsonrpc": "2.0",
+                                                    "method": "session/update",
+                                                    "params": {
+                                                        "sessionId": sess_delay,
+                                                        "update": {
+                                                            "sessionUpdate": "agent_message_chunk",
+                                                            "content": { "type": "text", "text": "FIN_1_UNCERTAIN_RECOVERED" }
+                                                        }
+                                                    }
+                                                })
+                                                .to_string(),
+                                            })
+                                            .await;
+                                        let s2 = seq_delay.fetch_add(1, Ordering::SeqCst);
+                                        let _ = out_tx_delay
+                                            .send(ShimFrame::StdoutLine {
+                                                seq: Some(s2),
+                                                line: json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": retry_id,
+                                                    "result": { "stopReason": "end_turn" }
+                                                })
+                                                .to_string(),
+                                            })
+                                            .await;
+                                    });
+                                } else {
+                                    // Subsequent queued prompt `fin_2` must survive and drain cleanly!
+                                    observed_keys_srv.lock().await.push(idempotency_key);
+                                    if let Some(ack_id) = write_ack_id {
+                                        let _ = out_tx
+                                            .send(ShimFrame::WriteStdinAck {
+                                                write_ack_id: ack_id,
+                                                ok: true,
+                                                error: None,
+                                                already_delivered: false,
+                                                confirmed_failed: false,
+                                            })
+                                            .await;
+                                    }
+                                    let s1 = seq.fetch_add(1, Ordering::SeqCst);
+                                    let _ = out_tx
+                                        .send(ShimFrame::StdoutLine {
+                                            seq: Some(s1),
+                                            line: json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "session/update",
+                                                "params": {
+                                                    "sessionId": sess_id_srv,
+                                                    "update": {
+                                                        "sessionUpdate": "agent_message_chunk",
+                                                        "content": { "type": "text", "text": "FIN_2_AFTER_RECOVERY_OK" }
+                                                    }
+                                                }
+                                            })
+                                            .to_string(),
+                                        })
+                                        .await;
+                                    let s2 = seq.fetch_add(1, Ordering::SeqCst);
+                                    let _ = out_tx
+                                        .send(ShimFrame::StdoutLine {
+                                            seq: Some(s2),
+                                            line: json!({
+                                                "jsonrpc": "2.0",
+                                                "id": req["id"],
+                                                "result": { "stopReason": "end_turn" }
+                                            })
+                                            .to_string(),
+                                        })
+                                        .await;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            writer.abort();
+        });
+
+        let shim = orbit_shim::ShimClient::connect_with_cursor(&sock_path, None, false)
+            .await
+            .expect("connect with attach ack");
+        assert!(
+            shim.supports_write_stdin_ack(),
+            "mock shim must advertise write_stdin_ack_supported"
+        );
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (evt_tx, mut evt_rx) = mpsc::channel(128);
+        let mut extra_env = HashMap::new();
+        extra_env.insert(
+            "ANTIGRAVITY_EXECUTABLE_DATA_DIR".into(),
+            agy_data.to_string_lossy().into_owned(),
+        );
+        let cfg = SessionLaunchConfig {
+            sandbox: None,
+            egress_proxy_url: None,
+            agent_id: "ag_bug02_ackto".into(),
+            provider: ProviderKind::Antigravity,
+            orbit_exe: PathBuf::from("/bin/true"),
+            executable: PathBuf::from("/bin/true"),
+            shim_socket: sock_path.clone(),
+            runtime_dir: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            extra_dirs: vec![],
+            attachments_dir: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::FullAccess,
+            resume_session_id: None,
+            fork_from_session_id: None,
+            native_fork_only: false,
+            mcp_spec: None,
+            system_prompt_append: None,
+            extra_env,
+            reattach_existing_shim: false,
+            shim_after_seq: None,
+            shim_seq_tracker: Arc::new(AtomicU64::new(0)),
+            persisted_active_turn_id: None,
+            persisted_turn_step_seq: 0,
+            persisted_open_assistant_segments: vec![],
+            persisted_deferred_prompts: vec![],
+            persisted_settled_turn_ids: Default::default(),
+            persisted_reattach_state: Default::default(),
+            fallback_handoff_context: None,
+            persisted_running_bg_tasks: vec![],
+            persisted_bg_wait: false,
+            persisted_initializing: false,
+            acp_agent_id: None,
+            acp_spec: None,
+        };
+        let actor = tokio::spawn(run_agy_actor(cfg, shim, false, cmd_rx, evt_tx));
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("boot")
+                .expect("ev");
+            if matches!(ev, DriverEvent::StatusChanged(AgentStatus::Idle)) {
+                break;
+            }
+        }
+
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t1".into(),
+                prompt: "Start bg task".into(),
+                behavior: ActiveTurnBehavior::Steer,
+                origin: PromptOrigin::Human,
+                message_ids: vec!["msg_t1".into()],
+                message_id: Some("msg_t1".into()),
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send t1");
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(6), evt_rx.recv())
+                .await
+                .expect("enter bgwait")
+                .expect("ev");
+            if matches!(
+                ev,
+                DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup { ref source, .. })
+                    if source == "waiting:1 background task"
+            ) {
+                break;
+            }
+        }
+
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t_fin_1".into(),
+                prompt: "Subagent 1 finished".into(),
+                behavior: ActiveTurnBehavior::Queue,
+                origin: PromptOrigin::Agent,
+                message_ids: vec!["fin_1".into()],
+                message_id: Some("fin_1".into()),
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send fin_1");
+
+        // Wait for `fin_1` initial concurrent dispatch, then queue `fin_2` behind it.
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("fin_1 initial dispatch")
+                .expect("ev");
+            if let DriverEvent::PromptDeliveryUpdated {
+                message_ids,
+                status: AgentMessageDeliveryStatus::Dispatched,
+                ..
+            } = ev
+                && message_ids == vec!["fin_1".to_string()]
+            {
+                break;
+            }
+        }
+
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t_fin_2".into(),
+                prompt: "Follow-up queued prompt".into(),
+                behavior: ActiveTurnBehavior::Queue,
+                origin: PromptOrigin::Agent,
+                message_ids: vec!["fin_2".into()],
+                message_id: Some("fin_2".into()),
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send fin_2");
+
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("fin_2 queued")
+                .expect("ev");
+            if let DriverEvent::PromptDeliveryUpdated {
+                message_ids,
+                status: AgentMessageDeliveryStatus::Queued,
+                ..
+            } = ev
+                && message_ids == vec!["fin_2".to_string()]
+            {
+                break;
+            }
+        }
+
+        // Now release `fin_1` busy + Turn 1 `end_turn` so Turn-1 settlement drains `fin_1`
+        // through the queued retry path (`L5855`) and hits `WriteAckTimedOut`.
+        release_busy.notify_one();
+
+        let mut fin1_settled = false;
+        let mut fin2_dispatched = false;
+        let mut fin2_settled = false;
+        let mut saw_fin1_reply = false;
+        let mut saw_fin2_reply = false;
+        let mut saw_dropped = false;
+        let mut saw_exited = false;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !(fin1_settled && fin2_settled && saw_fin1_reply && saw_fin2_reply) {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for uncertain WriteAckTimedOut recovery + queued fin_2 drain: \
+                 fin1_settled={fin1_settled}, fin2_dispatched={fin2_dispatched}, fin2_settled={fin2_settled}, \
+                 saw_fin1_reply={saw_fin1_reply}, saw_fin2_reply={saw_fin2_reply}, \
+                 saw_dropped={saw_dropped}, saw_exited={saw_exited}"
+            );
+            let ev = tokio::time::timeout(remaining, evt_rx.recv())
+                .await
+                .expect("event before deadline")
+                .expect("actor channel open");
+            match ev {
+                DriverEvent::PromptDeliveryUpdated {
+                    message_ids,
+                    status,
+                    ..
+                } => {
+                    if status == AgentMessageDeliveryStatus::Dropped {
+                        saw_dropped = true;
+                    }
+                    if message_ids == vec!["fin_1".to_string()]
+                        && status == AgentMessageDeliveryStatus::Settled
+                    {
+                        fin1_settled = true;
+                    }
+                    if message_ids == vec!["fin_2".to_string()] {
+                        if status == AgentMessageDeliveryStatus::Dispatched {
+                            fin2_dispatched = true;
+                        } else if status == AgentMessageDeliveryStatus::Settled {
+                            fin2_settled = true;
+                        }
+                    }
+                }
+                DriverEvent::AssistantText { text, .. } => {
+                    if text.contains("FIN_1_UNCERTAIN_RECOVERED") {
+                        saw_fin1_reply = true;
+                    }
+                    if text.contains("FIN_2_AFTER_RECOVERY_OK") {
+                        saw_fin2_reply = true;
+                    }
+                }
+                DriverEvent::Exited { .. } => {
+                    saw_exited = true;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(
+            !saw_dropped,
+            "WriteAckTimedOut during queued retry must NEVER emit Dropped for fin_1 or fin_2"
+        );
+        assert!(
+            !saw_exited,
+            "WriteAckTimedOut during queued retry must NEVER exit the actor loop"
+        );
+        assert!(
+            fin2_dispatched && fin2_settled,
+            "subsequent queued prompt fin_2 must stay intact and drain after fin_1 recovers"
+        );
+        let keys = observed_keys.lock().await.clone();
+        assert_eq!(
+            keys,
+            vec![
+                Some("fin_1".to_string()),
+                Some("fin_1::retry_1".to_string()),
+                Some("fin_2".to_string()),
+            ],
+            "expected distinct retry shim key for fin_1 and intact subsequent fin_2 key"
+        );
+
+        let _ = cmd_tx.send(DriverCommand::Shutdown).await;
+        let _ = actor.await;
+        server.abort();
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir_all(&agy_data);
     }
 }

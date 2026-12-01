@@ -291,6 +291,126 @@ describe("summarizeStageLiveActivity", () => {
     assert.equal(two.soleActive, null);
     assert.equal(two.firstActive, awaiting);
   });
+
+  it("merges and deduplicates native schedule timer background tasks with conditional_timers", () => {
+    // 1. Native `schedule` timer (kind="timer") alone surfaces as "1 timer waiting" with concise hint
+    //    and routes Overview clicks to "tasks" (where OverviewBackgroundTaskRow renders it), NOT "1 background task running".
+    const nativeOnly = summarizeStageLiveActivity(
+      {
+        runningSubagentsCount: 0,
+        awaitingSubagentsCount: 0,
+        runningBackgroundTasks: [{ id: "bg:task-1", kind: "timer", title: "Timer · 5m" }],
+        armedTimersCount: 0,
+        hasActiveGoal: false,
+        isForegroundRunning: false,
+      },
+      "en",
+    );
+    assert.equal(nativeOnly?.text, "1 timer waiting");
+    assert.equal(nativeOnly?.secondaryHint, "Timer · 5m");
+    assert.equal(nativeOnly?.primarySection, "tasks");
+    assert.deepEqual(nativeOnly?.parts.map((p) => p.kind), ["timers"]);
+
+    const nativeOnlyZh = summarizeStageLiveActivity(
+      {
+        runningSubagentsCount: 0,
+        awaitingSubagentsCount: 0,
+        runningBackgroundTasks: [{ id: "bg:task-1", kind: "timer", title: "Timer · 5m" }],
+        armedTimersCount: 0,
+        hasActiveGoal: false,
+        isForegroundRunning: false,
+      },
+      "zh-CN",
+    );
+    assert.equal(nativeOnlyZh?.text, "1 个定时器等待中");
+    assert.equal(nativeOnlyZh?.secondaryHint, "Timer · 5m");
+
+    // 2. 1 provider-native schedule timer + 1 independent Orbit conditional_timer sum accurately to 2,
+    //    while duplicate native IDs or synthetic wakeup timer fallbacks never double-count.
+    const combinedIndependent = summarizeStageLiveActivity({
+      runningSubagentsCount: 0,
+      awaitingSubagentsCount: 0,
+      runningBackgroundTasks: [{ id: "bg:task-1", kind: "timer", title: "Timer · 5m" }],
+      armedTimersCount: 1,
+      hasActiveGoal: false,
+      isForegroundRunning: false,
+    });
+    assert.equal(combinedIndependent?.text, "2 timers waiting");
+    assert.equal(combinedIndependent?.secondaryHint, null);
+    assert.deepEqual(combinedIndependent?.parts.map((p) => p.kind), ["timers"]);
+    assert.equal(combinedIndependent?.primarySection, "goals");
+
+    const duplicateNativeId = summarizeStageLiveActivity({
+      runningSubagentsCount: 0,
+      awaitingSubagentsCount: 0,
+      runningBackgroundTasks: [
+        { id: "bg:task-1", kind: "timer", title: "Timer · 5m" },
+        { id: "bg:task-1", kind: "timer", title: "Timer · 5m" },
+      ],
+      armedTimersCount: 0,
+      hasActiveGoal: false,
+      isForegroundRunning: false,
+    });
+    assert.equal(duplicateNativeId?.text, "1 timer waiting");
+    assert.equal(duplicateNativeId?.secondaryHint, "Timer · 5m");
+
+    // Synthetic wakeup summary row parses explicit plural timer counts ("Waiting for 3 timers")
+    // and sums accurately with independent Orbit conditional_timers (never under-counting).
+    const syntheticMultiOnly = summarizeStageLiveActivity({
+      runningSubagentsCount: 0,
+      awaitingSubagentsCount: 0,
+      runningBackgroundTasks: [{ id: "wakeup:ag_1", kind: "wakeup", title: "Waiting for 3 timers" }],
+      armedTimersCount: 0,
+      hasActiveGoal: false,
+      isForegroundRunning: false,
+    });
+    assert.equal(syntheticMultiOnly?.text, "3 timers waiting");
+    assert.equal(syntheticMultiOnly?.primarySection, "tasks");
+
+    const syntheticPlusConditional = summarizeStageLiveActivity({
+      runningSubagentsCount: 0,
+      awaitingSubagentsCount: 0,
+      runningBackgroundTasks: [{ id: "wakeup:ag_1", kind: "wakeup", title: "Waiting for 3 timers" }],
+      armedTimersCount: 1,
+      hasActiveGoal: false,
+      isForegroundRunning: false,
+    });
+    assert.equal(syntheticPlusConditional?.text, "4 timers waiting");
+    assert.equal(syntheticPlusConditional?.secondaryHint, null);
+    assert.equal(syntheticPlusConditional?.primarySection, "goals");
+
+    // When a concrete provider timer row IS present alongside a synthetic wakeup fallback,
+    // concrete entries take precedence without double-counting the synthetic row.
+    const concreteOverridesWakeup = summarizeStageLiveActivity({
+      runningSubagentsCount: 0,
+      awaitingSubagentsCount: 0,
+      runningBackgroundTasks: [
+        { id: "bg:task-1", kind: "timer", title: "Timer · 5m" },
+        { id: "wakeup:ag_1", kind: "wakeup", title: "Waiting for 1 timer" },
+      ],
+      armedTimersCount: 0,
+      hasActiveGoal: false,
+      isForegroundRunning: false,
+    });
+    assert.equal(concreteOverridesWakeup?.text, "1 timer waiting");
+    assert.equal(concreteOverridesWakeup?.secondaryHint, "Timer · 5m");
+
+    // 3. A shell background task alongside a native timer shows each cleanly once.
+    const mixed = summarizeStageLiveActivity({
+      runningSubagentsCount: 0,
+      awaitingSubagentsCount: 0,
+      runningBackgroundTasks: [
+        { id: "bg:shell-1", kind: "shell", title: "Run cargo test" },
+        { id: "bg:timer-1", kind: "timer", title: "Timer · 5m" },
+      ],
+      armedTimersCount: 0,
+      hasActiveGoal: false,
+      isForegroundRunning: false,
+    });
+    assert.equal(mixed?.text, "1 background task running · 1 timer waiting");
+    assert.equal(mixed?.secondaryHint, null);
+    assert.equal(mixed?.primarySection, "tasks");
+  });
 });
 
 describe("StageActivityWave SSR rendering and interactions", () => {

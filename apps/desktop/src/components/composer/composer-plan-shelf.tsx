@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Circle,
   CirclePause,
+  Clock,
   ListTodo,
   Minus,
   X,
@@ -25,6 +26,7 @@ import {
   describePlan,
   reconcilePlanShelf,
   traceStatus,
+  type PlanActivityMode,
   type PlanRowState,
   type PlanShelfPreference,
 } from "./composer-plan-shelf-model";
@@ -58,6 +60,8 @@ function StepIcon({ state }: { state: PlanRowState }) {
   switch (state) {
     case "running":
       return <OrbitSpinner size={12} className="size-[12px] text-ink-primary motion-reduce:animate-none" />;
+    case "waiting":
+      return <Clock className="size-[12.5px] stroke-[1.8] text-ink-tertiary" />;
     case "paused":
       return <CirclePause className="size-[13px] text-ink-muted" />;
     case "completed":
@@ -81,7 +85,8 @@ interface ShelfProps {
   planSteps: readonly SessionPlanStepView[];
   sourceTurn?: number | null;
   latestTurnAnchorSeq?: number | null;
-  isForegroundRunning: boolean;
+  activityMode?: PlanActivityMode;
+  isForegroundRunning?: boolean;
   hasPendingDecisions: boolean;
 }
 
@@ -103,12 +108,15 @@ function SessionPlanShelf({
   planSteps,
   sourceTurn = null,
   latestTurnAnchorSeq = null,
-  isForegroundRunning,
+  activityMode,
+  isForegroundRunning = false,
   hasPendingDecisions,
 }: Omit<ShelfProps, "hostId" | "agentId"> & { scope: string }) {
+  const resolvedActivityMode: PlanActivityMode =
+    activityMode ?? (isForegroundRunning ? "foreground" : "stopped");
   const plan = useMemo(
-    () => describePlan(planSteps, isForegroundRunning, latestTurnAnchorSeq),
-    [planSteps, isForegroundRunning, latestTurnAnchorSeq],
+    () => describePlan(planSteps, resolvedActivityMode, latestTurnAnchorSeq),
+    [planSteps, resolvedActivityMode, latestTurnAnchorSeq],
   );
   const [saved, setSaved] = useState(() => sessionPreferences.get(scope));
   const preference = reconcilePlanShelf(saved, plan, sourceTurn);
@@ -220,9 +228,11 @@ function VisiblePlanShelf({
   const skippedHint = skipped ? t("plan.skippedCount", { count: skipped }) : "";
   const summary = headline?.title ?? t(skipped ? "plan.finished" : "plan.allCompleted");
   const statusLabel =
-    headline && (headline.state === "failed" || headline.state === "paused")
-      ? t(`plan.${headline.state}`)
-      : null;
+    headline && headline.state === "waiting"
+      ? t("plan.awaitingDecision")
+      : headline && (headline.state === "failed" || headline.state === "paused")
+        ? t(`plan.${headline.state}`)
+        : null;
   const isActivelyRunning = headline?.state === "running";
 
   return (
@@ -326,41 +336,51 @@ function VisiblePlanShelf({
               viewportClassName="max-h-[172px] overscroll-contain"
             >
               <Trace role="list" aria-label={t("plan.label")} className="gap-1 px-[14px] py-2">
-                {rows.map(({ id, state, title }) => (
-                  <TraceLine
-                    key={id}
-                    role="listitem"
-                    status={traceStatus[state]}
-                    className="min-h-[20px] items-start gap-2 text-[13px] leading-[1.45]"
-                  >
-                    <TraceIcon className="mt-[2px] size-[14px]">
-                      <StepIcon state={state} />
-                    </TraceIcon>
-                    <TraceTitle
-                      className={cn(
-                        "whitespace-pre-wrap wrap-anywhere",
-                        state === "running" && "font-medium text-ink-primary",
-                        state === "completed" &&
-                          "text-ink-tertiary line-through decoration-ink-faint/70",
-                        state === "skipped" &&
-                          "text-ink-muted line-through decoration-ink-faint/60",
-                        state === "pending" && "text-ink-secondary",
-                        state === "paused" && "text-ink-secondary",
-                      )}
+                {rows.map(({ id, state, title }) => {
+                  const rowStatusLabel =
+                    state === "waiting" ? t("plan.awaitingDecision") : t(`plan.${state}`);
+                  const showInlineStatus =
+                    state === "paused" ||
+                    state === "waiting" ||
+                    state === "skipped" ||
+                    state === "failed";
+                  return (
+                    <TraceLine
+                      key={id}
+                      role="listitem"
+                      status={traceStatus[state]}
+                      className="min-h-[20px] items-start gap-2 text-[13px] leading-[1.45]"
                     >
-                      {title}
-                      <span
+                      <TraceIcon className="mt-[2px] size-[14px]">
+                        <StepIcon state={state} />
+                      </TraceIcon>
+                      <TraceTitle
                         className={cn(
-                          state !== "paused" && state !== "skipped" && state !== "failed"
-                            ? "sr-only"
-                            : "ml-1 text-[11px] font-normal text-ink-muted no-underline",
+                          "whitespace-pre-wrap wrap-anywhere",
+                          state === "running" && "font-medium text-ink-primary",
+                          state === "completed" &&
+                            "text-ink-tertiary line-through decoration-ink-faint/70",
+                          state === "skipped" &&
+                            "text-ink-muted line-through decoration-ink-faint/60",
+                          state === "pending" && "text-ink-secondary",
+                          state === "waiting" && "text-ink-secondary",
+                          state === "paused" && "text-ink-secondary",
                         )}
                       >
-                        ({t(`plan.${state}`)})
-                      </span>
-                    </TraceTitle>
-                  </TraceLine>
-                ))}
+                        {title}
+                        <span
+                          className={cn(
+                            showInlineStatus
+                              ? "ml-1 text-[11px] font-normal text-ink-muted no-underline"
+                              : "sr-only",
+                          )}
+                        >
+                          ({rowStatusLabel})
+                        </span>
+                      </TraceTitle>
+                    </TraceLine>
+                  );
+                })}
               </Trace>
             </ScrollArea>
           </div>

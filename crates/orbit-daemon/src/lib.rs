@@ -932,24 +932,38 @@ impl DaemonRuntime {
         let sym_for_watch = Arc::clone(&symbol_index);
         let orch_for_watch = Arc::clone(&orchestrator);
         let bcast_for_watch = orchestrator.broadcast_tx.clone();
-        let workspace_watcher =
-            crate::workspace_watcher::WorkspaceWatcherManager::new(move |batch| {
+        let workspace_watcher = crate::workspace_watcher::WorkspaceWatcherManager::new(
+            move |batch| {
                 if batch.is_primary_root_event {
                     sym_for_watch.invalidate(&batch.canonical_root);
-                    let memory = orch_for_watch.memory.clone();
                     let root = batch.canonical_root.clone();
-                    let paths = if batch.revalidation_paths.is_empty() {
-                        batch.changed_paths.clone()
+                    if root.exists() {
+                        let memory = orch_for_watch.memory.clone();
+                        let paths = if batch.revalidation_paths.is_empty() {
+                            batch.changed_paths.clone()
+                        } else {
+                            batch.revalidation_paths
+                        };
+                        tokio::spawn(async move {
+                            if !root.exists() {
+                                tracing::debug!(
+                                    root = %root.display(),
+                                    "skipping project memory watcher reconciliation for deleted workspace"
+                                );
+                                return;
+                            }
+                            if let Some(cwd) = root.to_str()
+                                && let Err(error) = memory.changed(cwd, paths).await
+                            {
+                                tracing::warn!(%error, "project memory watcher reconciliation failed");
+                            }
+                        });
                     } else {
-                        batch.revalidation_paths
-                    };
-                    tokio::spawn(async move {
-                        if let Some(cwd) = root.to_str()
-                            && let Err(error) = memory.changed(cwd, paths).await
-                        {
-                            tracing::warn!(%error, "project memory watcher reconciliation failed");
-                        }
-                    });
+                        tracing::debug!(
+                            root = %root.display(),
+                            "skipping project memory watcher reconciliation for deleted workspace"
+                        );
+                    }
                 }
                 if batch.skills_or_rules_changed {
                     let orch_bg = Arc::clone(&orch_for_watch);
@@ -965,7 +979,8 @@ impl DaemonRuntime {
                     git_changed: batch.git_changed,
                     skills_or_rules_changed: batch.skills_or_rules_changed,
                 });
-            });
+            },
+        );
         orchestrator
             .set_workspace_watcher(Arc::clone(&workspace_watcher))
             .await;
@@ -6542,20 +6557,18 @@ async fn handle_wire_rpc(
                 {
                     Ok(agent) => {
                         if let Some(goal_obj) = initial_goal_objective {
-                            let _ = rt
-                                .goals
-                                .start_goal(StartGoalSpec {
-                                    agent_id: agent.agent_id.clone(),
-                                    objective: goal_obj,
-                                    criteria: Vec::new(),
-                                    verify_command: None,
-                                    max_iterations: None,
-                                    max_duration_secs: None,
-                                    dispatch_initial_prompt: false,
-                                    replace_existing: false,
-                                    from_human: true,
-                                })
-                                .await;
+                            let _ = Box::pin(rt.goals.start_goal(StartGoalSpec {
+                                agent_id: agent.agent_id.clone(),
+                                objective: goal_obj,
+                                criteria: Vec::new(),
+                                verify_command: None,
+                                max_iterations: None,
+                                max_duration_secs: None,
+                                dispatch_initial_prompt: false,
+                                replace_existing: false,
+                                from_human: true,
+                            }))
+                            .await;
                         }
                         // Subscribe before sending `AgentCreated` so no subsequent `TimelineLive`
                         // frames for the newly created agent are filtered out on this session.
@@ -8808,19 +8821,18 @@ async fn handle_wire_rpc(
             let tx = out_tx.clone();
             let zstd = *use_zstd;
             tokio::spawn(async move {
-                let reply = match goals
-                    .start_goal(StartGoalSpec {
-                        agent_id,
-                        objective,
-                        criteria,
-                        verify_command,
-                        max_iterations,
-                        max_duration_secs,
-                        dispatch_initial_prompt: dispatch_initial_prompt.unwrap_or(true),
-                        replace_existing,
-                        from_human: true,
-                    })
-                    .await
+                let reply = match Box::pin(goals.start_goal(StartGoalSpec {
+                    agent_id,
+                    objective,
+                    criteria,
+                    verify_command,
+                    max_iterations,
+                    max_duration_secs,
+                    dispatch_initial_prompt: dispatch_initial_prompt.unwrap_or(true),
+                    replace_existing,
+                    from_human: true,
+                }))
+                .await
                 {
                     Ok(goal) => WireMessage::GoalRunUpdated { request_id, goal },
                     Err(e) => rpc_err(request_id, "start_goal_failed", e),

@@ -665,6 +665,108 @@ fn macos_plist_path(role: ServiceRole) -> Option<PathBuf> {
     })
 }
 
+fn is_transient_launch_agent_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let normalized = trimmed.trim_end_matches('/');
+    if normalized.is_empty() {
+        return false;
+    }
+    if normalized == "/tmp"
+        || normalized.starts_with("/tmp/")
+        || normalized == "/private/tmp"
+        || normalized.starts_with("/private/tmp/")
+        || normalized == "/var/tmp"
+        || normalized.starts_with("/var/tmp/")
+        || normalized == "/private/var/tmp"
+        || normalized.starts_with("/private/var/tmp/")
+        || normalized == "/var/folders"
+        || normalized.starts_with("/var/folders/")
+        || normalized == "/private/var/folders"
+        || normalized.starts_with("/private/var/folders/")
+    {
+        return true;
+    }
+    normalized.contains("/.codex/tmp/")
+        || normalized.ends_with("/.codex/tmp")
+        || normalized.contains("/.orbit/tmp/")
+        || normalized.ends_with("/.orbit/tmp")
+}
+
+fn sanitize_launch_agent_path_env(path_env: &str) -> String {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for part in std::env::split_paths(path_env) {
+        if is_transient_launch_agent_path(&part) {
+            continue;
+        }
+        let cleaned = {
+            let s = part.to_string_lossy();
+            let trimmed = s.trim();
+            if trimmed.len() > 1 {
+                PathBuf::from(trimmed.trim_end_matches('/'))
+            } else {
+                PathBuf::from(trimmed)
+            }
+        };
+        if !cleaned.as_os_str().is_empty() && !entries.contains(&cleaned) {
+            entries.push(cleaned);
+        }
+    }
+    std::env::join_paths(&entries)
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|_| path_env.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacosLaunchAgentInstallAction {
+    KickstartLoaded,
+    LoadExistingUnchanged,
+    RewriteAndReload,
+}
+
+fn decide_macos_launch_agent_install_action(
+    plist_unchanged: bool,
+    is_loaded: bool,
+) -> MacosLaunchAgentInstallAction {
+    if !plist_unchanged {
+        MacosLaunchAgentInstallAction::RewriteAndReload
+    } else if is_loaded {
+        MacosLaunchAgentInstallAction::KickstartLoaded
+    } else {
+        MacosLaunchAgentInstallAction::LoadExistingUnchanged
+    }
+}
+
+fn plist_matches_existing(plist_path: &Path, desired_plist: &str) -> bool {
+    fs::read_to_string(plist_path)
+        .ok()
+        .is_some_and(|existing| existing == desired_plist)
+}
+
+fn current_macos_uid() -> Option<u32> {
+    let out = Command::new("id").arg("-u").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()
+}
+
+fn macos_launch_agent_is_loaded(service_target: &str) -> bool {
+    Command::new("launchctl")
+        .args(["print", service_target])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn render_macos_launch_agent_plist(
     role: ServiceRole,
     exe: &Path,
@@ -672,6 +774,7 @@ fn render_macos_launch_agent_plist(
     path_env: &str,
 ) -> String {
     let log_file = role.log_file(home_dir);
+    let sanitized_path_env = sanitize_launch_agent_path_env(path_env);
     // Detached `orbit shim` processes already run in their own process group (`process_group(0)`),
     // so launchd must NOT set `AbandonProcessGroup` (which would disable cleanup of unrelated
     // daemon children sharing the job's process group).
@@ -694,7 +797,7 @@ fn render_macos_launch_agent_plist(
              <key>RUST_LOG</key>\n\
              <string>info</string>\n\
              <key>PATH</key>\n\
-             <string>{path_env}</string>\n\
+             <string>{sanitized_path_env}</string>\n\
            </dict>\n\
            <key>RunAtLoad</key>\n\
            <true/>\n\
@@ -726,22 +829,63 @@ fn install_macos_launch_agent(
         fs::create_dir_all(parent)?;
     }
     let plist = render_macos_launch_agent_plist(role, exe, home_dir, path_env);
-    fs::write(&plist_path, plist)?;
+    let unchanged = plist_matches_existing(&plist_path, &plist);
+    let service_target =
+        current_macos_uid().map(|uid| format!("gui/{uid}/{}", role.launchd_label()));
+    let is_loaded = unchanged
+        && service_target
+            .as_deref()
+            .is_some_and(macos_launch_agent_is_loaded);
 
-    let _ = Command::new("launchctl")
-        .args(["unload", "-w"])
-        .arg(&plist_path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let status = Command::new("launchctl")
-        .args(["load", "-w"])
-        .arg(&plist_path)
-        .status()?;
-    if !status.success() {
-        anyhow::bail!("launchctl load failed for {}", plist_path.display());
+    match decide_macos_launch_agent_install_action(unchanged, is_loaded) {
+        MacosLaunchAgentInstallAction::KickstartLoaded => {
+            if let Some(target) = service_target.as_deref() {
+                let status = Command::new("launchctl")
+                    .args(["kickstart", "-k", target])
+                    .status()?;
+                if status.success() {
+                    return Ok(());
+                }
+            }
+            // Fallback to load without rewriting the identical plist file.
+            let status = Command::new("launchctl")
+                .args(["load", "-w"])
+                .arg(&plist_path)
+                .status()?;
+            if !status.success() {
+                anyhow::bail!("launchctl load failed for {}", plist_path.display());
+            }
+            Ok(())
+        }
+        MacosLaunchAgentInstallAction::LoadExistingUnchanged => {
+            let status = Command::new("launchctl")
+                .args(["load", "-w"])
+                .arg(&plist_path)
+                .status()?;
+            if !status.success() {
+                anyhow::bail!("launchctl load failed for {}", plist_path.display());
+            }
+            Ok(())
+        }
+        MacosLaunchAgentInstallAction::RewriteAndReload => {
+            fs::write(&plist_path, plist)?;
+
+            let _ = Command::new("launchctl")
+                .args(["unload", "-w"])
+                .arg(&plist_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let status = Command::new("launchctl")
+                .args(["load", "-w"])
+                .arg(&plist_path)
+                .status()?;
+            if !status.success() {
+                anyhow::bail!("launchctl load failed for {}", plist_path.display());
+            }
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -1380,6 +1524,73 @@ mod tests {
             daemon_unit.contains("KillMode=process\n"),
             "daemon systemd unit must set KillMode=process:\n{daemon_unit}"
         );
+    }
+
+    #[test]
+    fn test_launch_agent_path_sanitization_and_unchanged_plist_detection() {
+        let dirty_path = [
+            "/Users/tester/.local/bin",
+            "/tmp/orbit-pr3-r43.ulkszkVX/bin",
+            "/private/tmp/scratch-bin",
+            "/opt/homebrew/bin/",
+            "/Users/tester/.codex/tmp/arg0-macos/bin",
+            "/var/folders/xy/12345/T/mock",
+            "/private/var/folders/ab/999/T/bin",
+            "/var/tmp/something",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/Users/tester/.local/bin/",
+            "/usr/bin",
+            "/bin",
+        ]
+        .join(":");
+
+        let sanitized = sanitize_launch_agent_path_env(&dirty_path);
+        assert_eq!(
+            sanitized,
+            "/Users/tester/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        );
+
+        let exe = Path::new("/Users/tester/.local/bin/orbit");
+        let home = Path::new("/Users/tester/.orbit");
+        let plist = render_macos_launch_agent_plist(ServiceRole::Daemon, exe, home, &dirty_path);
+        assert!(!plist.contains("/tmp/"));
+        assert!(!plist.contains("/private/tmp"));
+        assert!(!plist.contains("/.codex/tmp"));
+        assert!(!plist.contains("/var/folders"));
+        assert!(plist.contains(
+            "<string>/Users/tester/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>"
+        ));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "orbit_plist_unchanged_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let plist_path = tmp.join("dev.orbit.daemon.plist");
+        assert!(!plist_matches_existing(&plist_path, &plist));
+        fs::write(&plist_path, &plist).expect("write plist");
+        assert!(plist_matches_existing(&plist_path, &plist));
+        assert!(!plist_matches_existing(&plist_path, &format!("{plist}\n")));
+
+        assert_eq!(
+            decide_macos_launch_agent_install_action(true, true),
+            MacosLaunchAgentInstallAction::KickstartLoaded
+        );
+        assert_eq!(
+            decide_macos_launch_agent_install_action(true, false),
+            MacosLaunchAgentInstallAction::LoadExistingUnchanged
+        );
+        assert_eq!(
+            decide_macos_launch_agent_install_action(false, true),
+            MacosLaunchAgentInstallAction::RewriteAndReload
+        );
+        assert_eq!(
+            decide_macos_launch_agent_install_action(false, false),
+            MacosLaunchAgentInstallAction::RewriteAndReload
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

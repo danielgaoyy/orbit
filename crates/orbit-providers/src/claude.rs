@@ -5334,30 +5334,83 @@ pub async fn probe_claude_quota() -> ProviderQuotaSnapshot {
     }
 }
 
-async fn load_claude_credentials_json() -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = tokio::process::Command::new("security")
-            .args([
-                "find-generic-password",
-                "-w",
-                "-s",
-                "Claude Code-credentials",
-            ])
-            .output()
-            .await
-            && out.status.success()
-        {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
-                return Some(s);
-            }
+const CLAUDE_KEYCHAIN_PROBE_OPT_IN_ENV: &str = "ORBIT_ALLOW_CLAUDE_KEYCHAIN_PROBE";
+const CLAUDE_KEYCHAIN_FAILURE_BACKOFF: Duration = Duration::from_secs(600);
+
+fn claude_keychain_probe_opt_in_from_value(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn claude_keychain_negative_cache() -> &'static std::sync::Mutex<Option<std::time::Instant>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+async fn load_claude_credentials_json_with<F, Fut>(
+    cfg_dir: &Path,
+    allow_keychain_fallback: bool,
+    negative_cache: &std::sync::Mutex<Option<std::time::Instant>>,
+    now: std::time::Instant,
+    keychain_probe: F,
+) -> Option<String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    if let Ok(raw) = tokio::fs::read_to_string(cfg_dir.join(".credentials.json")).await {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
         }
     }
 
+    if !allow_keychain_fallback {
+        return None;
+    }
+
+    {
+        let guard = match negative_cache.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(last_failure) = *guard
+            && now.saturating_duration_since(last_failure) < CLAUDE_KEYCHAIN_FAILURE_BACKOFF
+        {
+            return None;
+        }
+    }
+
+    let result = keychain_probe()
+        .await
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut guard = match negative_cache.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if result.is_some() {
+        *guard = None;
+    } else {
+        *guard = Some(now);
+    }
+
+    result
+}
+
+async fn load_claude_credentials_json() -> Option<String> {
     let cfg_dir = std::env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|_| {
+        .unwrap_or_else(|| {
             std::env::var_os("HOME")
                 .filter(|h| !h.is_empty())
                 .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
@@ -5365,9 +5418,43 @@ async fn load_claude_credentials_json() -> Option<String> {
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(".claude")
         });
-    tokio::fs::read_to_string(cfg_dir.join(".credentials.json"))
-        .await
-        .ok()
+
+    let allow_keychain = cfg!(target_os = "macos")
+        && claude_keychain_probe_opt_in_from_value(
+            std::env::var(CLAUDE_KEYCHAIN_PROBE_OPT_IN_ENV)
+                .ok()
+                .as_deref(),
+        );
+
+    load_claude_credentials_json_with(
+        &cfg_dir,
+        allow_keychain,
+        claude_keychain_negative_cache(),
+        std::time::Instant::now(),
+        || async {
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(out) = tokio::process::Command::new("security")
+                    .args([
+                        "find-generic-password",
+                        "-w",
+                        "-s",
+                        "Claude Code-credentials",
+                    ])
+                    .output()
+                    .await
+                    && out.status.success()
+                {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() {
+                        return Some(s);
+                    }
+                }
+            }
+            None
+        },
+    )
+    .await
 }
 
 fn truncate_claude(s: &str, max_chars: usize) -> String {
@@ -8623,5 +8710,122 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), actor).await;
         let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[tokio::test]
+    async fn claude_credentials_prefers_local_file_and_gates_keychain_with_backoff() {
+        use std::sync::atomic::AtomicUsize;
+
+        assert!(claude_keychain_probe_opt_in_from_value(Some("1")));
+        assert!(claude_keychain_probe_opt_in_from_value(Some("true")));
+        assert!(claude_keychain_probe_opt_in_from_value(Some(" YES ")));
+        assert!(claude_keychain_probe_opt_in_from_value(Some("On")));
+        assert!(!claude_keychain_probe_opt_in_from_value(Some("0")));
+        assert!(!claude_keychain_probe_opt_in_from_value(Some("false")));
+        assert!(!claude_keychain_probe_opt_in_from_value(Some("")));
+        assert!(!claude_keychain_probe_opt_in_from_value(None));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "orbit_claude_creds_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+        let neg_cache = std::sync::Mutex::new(None);
+        let probe_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let t0 = std::time::Instant::now();
+
+        // 1. Default (opt-in disabled): missing local file must NOT invoke Keychain probe.
+        let calls = probe_calls.clone();
+        let got =
+            load_claude_credentials_json_with(&tmp, false, &neg_cache, t0, move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some(r#"{"claudeAiOauth":{"accessToken":"from-keychain"}}"#.to_string())
+            })
+            .await;
+        assert_eq!(got, None);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Opt-in enabled + failure -> caches negative result and suppresses repeat probe within backoff.
+        let calls = probe_calls.clone();
+        let got =
+            load_claude_credentials_json_with(&tmp, true, &neg_cache, t0, move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                None
+            })
+            .await;
+        assert_eq!(got, None);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        let calls = probe_calls.clone();
+        let within_backoff = t0 + Duration::from_secs(30);
+        let got = load_claude_credentials_json_with(
+            &tmp,
+            true,
+            &neg_cache,
+            within_backoff,
+            move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some(r#"{"claudeAiOauth":{"accessToken":"should-not-run"}}"#.to_string())
+            },
+        )
+        .await;
+        assert_eq!(got, None);
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            1,
+            "negative cache must suppress repeated keychain probe during backoff"
+        );
+
+        // 3. After backoff expires -> retries and clears negative cache on success.
+        let calls = probe_calls.clone();
+        let after_backoff = t0 + CLAUDE_KEYCHAIN_FAILURE_BACKOFF + Duration::from_secs(1);
+        let got = load_claude_credentials_json_with(
+            &tmp,
+            true,
+            &neg_cache,
+            after_backoff,
+            move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some(r#"{"claudeAiOauth":{"accessToken":"from-keychain"}}"#.to_string())
+            },
+        )
+        .await;
+        assert_eq!(
+            got.as_deref(),
+            Some(r#"{"claudeAiOauth":{"accessToken":"from-keychain"}}"#)
+        );
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 2);
+        assert!(neg_cache.lock().expect("lock").is_none());
+
+        // 4. Local `.credentials.json` takes priority and never calls Keychain even when opted in.
+        std::fs::write(
+            tmp.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"from-file"}}"#,
+        )
+        .expect("write local creds");
+        let calls = probe_calls.clone();
+        let got = load_claude_credentials_json_with(
+            &tmp,
+            true,
+            &neg_cache,
+            after_backoff,
+            move || async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some(r#"{"claudeAiOauth":{"accessToken":"from-keychain"}}"#.to_string())
+            },
+        )
+        .await;
+        assert_eq!(
+            got.as_deref(),
+            Some(r#"{"claudeAiOauth":{"accessToken":"from-file"}}"#)
+        );
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            2,
+            "local .credentials.json must bypass keychain probe"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

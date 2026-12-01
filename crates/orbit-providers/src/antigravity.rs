@@ -2077,12 +2077,15 @@ async fn run_agy_actor(
                 inject_handoff_on_next_prompt = false;
                 prepend_handoff_context(pending_handoff_context.take(), &next_q.prompt)
             } else {
-                next_q.prompt
+                next_q.prompt.clone()
             };
             let next_prompt = prepend_interrupted_reply_handoff(
                 pending_interrupted_reply_handoff.take(),
                 &with_handoff,
             );
+            let (drain_shim_key, emit_activated_msg) =
+                derive_queued_drain_shim_key(&next_q, &busy_retry_counts);
+            let mut attempted_rpc_id: Option<i64> = None;
             active_turn_message_ids = next_q.message_ids.clone();
             last_dispatched_prompt = Some(QueuedDriverPrompt {
                 turn_id: next_q.turn_id.clone(),
@@ -2091,7 +2094,7 @@ async fn run_agy_actor(
                 message_id: next_q.message_id.clone(),
             });
             wakeup_tools.begin_turn();
-            if dispatch_agy_prompt(
+            if let Err(err) = dispatch_agy_prompt_inner(
                 &shim,
                 &session_id,
                 cfg.attachments_dir.as_deref(),
@@ -2108,40 +2111,55 @@ async fn run_agy_actor(
                 &mut last_ask_question_raw,
                 &evt_tx,
                 next_q.turn_id.clone(),
-                next_prompt,
-                next_q.message_id.clone(),
-                Some(next_q.message_id),
+                next_prompt.clone(),
+                drain_shim_key.clone(),
+                emit_activated_msg,
+                None,
+                None,
+                Some(&mut attempted_rpc_id),
             )
             .await
-            .is_err()
             {
                 let dropped = std::mem::take(&mut active_turn_message_ids);
+                last_dispatched_prompt = None;
+                if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
+                    record_uncertain_queued_dispatch(
+                        &mut uncertain_prompts,
+                        next_q.turn_id,
+                        drain_shim_key,
+                        next_prompt,
+                        dropped,
+                        attempted_rpc_id,
+                    );
+                } else {
+                    emit_prompt_delivery(
+                        &evt_tx,
+                        &next_q.turn_id,
+                        &dropped,
+                        AgentMessageDeliveryStatus::Dropped,
+                        None,
+                    )
+                    .await;
+                    emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers).await;
+                    emit_dropped_queued_prompts(
+                        &evt_tx,
+                        pending_interrupt_replacement.take(),
+                        &mut pending_prompts,
+                    )
+                    .await;
+                    let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
+                    return;
+                }
+            } else {
                 emit_prompt_delivery(
                     &evt_tx,
                     &next_q.turn_id,
-                    &dropped,
-                    AgentMessageDeliveryStatus::Dropped,
+                    &active_turn_message_ids,
+                    AgentMessageDeliveryStatus::Dispatched,
                     None,
                 )
                 .await;
-                emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers).await;
-                emit_dropped_queued_prompts(
-                    &evt_tx,
-                    pending_interrupt_replacement.take(),
-                    &mut pending_prompts,
-                )
-                .await;
-                let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                return;
             }
-            emit_prompt_delivery(
-                &evt_tx,
-                &next_q.turn_id,
-                &active_turn_message_ids,
-                AgentMessageDeliveryStatus::Dispatched,
-                None,
-            )
-            .await;
         }
     }
 
@@ -2219,6 +2237,7 @@ async fn run_agy_actor(
                     && pending_perms.is_empty()
                     && pending_elicits.is_empty()
                     && !reattach_router.has_pending_turns()
+                    && !uncertain_prompts.has_new_turn()
                     && let Some(next_q) = pending_interrupt_replacement
                         .take()
                         .or_else(|| pending_human_steers.pop_front())
@@ -2228,12 +2247,15 @@ async fn run_agy_actor(
                         inject_handoff_on_next_prompt = false;
                         prepend_handoff_context(pending_handoff_context.take(), &next_q.prompt)
                     } else {
-                        next_q.prompt
+                        next_q.prompt.clone()
                     };
                     let next_prompt = prepend_interrupted_reply_handoff(
                         pending_interrupted_reply_handoff.take(),
                         &with_handoff,
                     );
+                    let (drain_shim_key, emit_activated_msg) =
+                        derive_queued_drain_shim_key(&next_q, &busy_retry_counts);
+                    let mut attempted_rpc_id: Option<i64> = None;
                     active_turn_message_ids = next_q.message_ids.clone();
                     last_dispatched_prompt = Some(QueuedDriverPrompt {
                         turn_id: next_q.turn_id.clone(),
@@ -2242,7 +2264,7 @@ async fn run_agy_actor(
                         message_id: next_q.message_id.clone(),
                     });
                     wakeup_tools.begin_turn();
-                    if dispatch_agy_prompt(
+                    if let Err(err) = dispatch_agy_prompt_inner(
                         &shim,
                         &session_id,
                         cfg.attachments_dir.as_deref(),
@@ -2259,40 +2281,56 @@ async fn run_agy_actor(
                         &mut last_ask_question_raw,
                         &evt_tx,
                         next_q.turn_id.clone(),
-                        next_prompt,
-                        next_q.message_id.clone(),
-                        Some(next_q.message_id),
+                        next_prompt.clone(),
+                        drain_shim_key.clone(),
+                        emit_activated_msg,
+                        None,
+                        None,
+                        Some(&mut attempted_rpc_id),
                     )
                     .await
-                    .is_err()
                     {
                         let dropped = std::mem::take(&mut active_turn_message_ids);
+                        last_dispatched_prompt = None;
+                        if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
+                            record_uncertain_queued_dispatch(
+                                &mut uncertain_prompts,
+                                next_q.turn_id,
+                                drain_shim_key,
+                                next_prompt,
+                                dropped,
+                                attempted_rpc_id,
+                            );
+                        } else {
+                            emit_prompt_delivery(
+                                &evt_tx,
+                                &next_q.turn_id,
+                                &dropped,
+                                AgentMessageDeliveryStatus::Dropped,
+                                None,
+                            )
+                            .await;
+                            emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers)
+                                .await;
+                            emit_dropped_queued_prompts(
+                                &evt_tx,
+                                pending_interrupt_replacement.take(),
+                                &mut pending_prompts,
+                            )
+                            .await;
+                            let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
+                            break;
+                        }
+                    } else {
                         emit_prompt_delivery(
                             &evt_tx,
                             &next_q.turn_id,
-                            &dropped,
-                            AgentMessageDeliveryStatus::Dropped,
+                            &active_turn_message_ids,
+                            AgentMessageDeliveryStatus::Dispatched,
                             None,
                         )
                         .await;
-                        emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers).await;
-                        emit_dropped_queued_prompts(
-                            &evt_tx,
-                            pending_interrupt_replacement.take(),
-                            &mut pending_prompts,
-                        )
-                        .await;
-                        let _ = evt_tx.send(DriverEvent::Exited { code: None }).await;
-                        break;
                     }
-                    emit_prompt_delivery(
-                        &evt_tx,
-                        &next_q.turn_id,
-                        &active_turn_message_ids,
-                        AgentMessageDeliveryStatus::Dispatched,
-                        None,
-                    )
-                    .await;
                 }
             }
         }
@@ -2491,9 +2529,12 @@ async fn run_agy_actor(
                             .or_else(|| pending_human_steers.pop_front())
                             .or_else(|| pending_prompts.pop_front())
                         {
+                            let (drain_shim_key, emit_activated_msg) =
+                                derive_queued_drain_shim_key(&next_q, &busy_retry_counts);
+                            let mut attempted_rpc_id: Option<i64> = None;
                             active_turn_message_ids = next_q.message_ids.clone();
                             last_dispatched_prompt = Some(next_q.clone());
-                            if let Err(err) = dispatch_agy_prompt(
+                            if let Err(err) = dispatch_agy_prompt_inner(
                                 &shim,
                                 &session_id,
                                 cfg.attachments_dir.as_deref(),
@@ -2510,24 +2551,38 @@ async fn run_agy_actor(
                                 &mut last_ask_question_raw,
                                 &evt_tx,
                                 next_q.turn_id.clone(),
-                                next_q.prompt,
-                                next_q.message_id.clone(),
-                                Some(next_q.message_id),
+                                next_q.prompt.clone(),
+                                drain_shim_key.clone(),
+                                emit_activated_msg,
+                                None,
+                                None,
+                                Some(&mut attempted_rpc_id),
                             )
                             .await
                             {
                                 let dropped = std::mem::take(&mut active_turn_message_ids);
                                 last_dispatched_prompt = None;
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &next_q.turn_id,
-                                    &dropped,
-                                    AgentMessageDeliveryStatus::Dropped,
-                                    None,
-                                )
-                                .await;
-                                if matches!(err, orbit_shim::ShimError::ChannelClosed) {
-                                    break;
+                                if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
+                                    record_uncertain_queued_dispatch(
+                                        &mut uncertain_prompts,
+                                        next_q.turn_id,
+                                        drain_shim_key,
+                                        next_q.prompt,
+                                        dropped,
+                                        attempted_rpc_id,
+                                    );
+                                } else {
+                                    emit_prompt_delivery(
+                                        &evt_tx,
+                                        &next_q.turn_id,
+                                        &dropped,
+                                        AgentMessageDeliveryStatus::Dropped,
+                                        None,
+                                    )
+                                    .await;
+                                    if matches!(err, orbit_shim::ShimError::ChannelClosed) {
+                                        break;
+                                    }
                                 }
                             } else {
                                 emit_prompt_delivery(
@@ -3643,10 +3698,11 @@ async fn run_agy_actor(
                                 }
                                 transcript_monitor.sync_silent();
                             }
-                            if let Some(next) = pending_interrupt_replacement
-                                .take()
-                                .or_else(|| pending_human_steers.pop_front())
-                                .or_else(|| pending_prompts.pop_front())
+                            if !uncertain_prompts.has_new_turn()
+                                && let Some(next) = pending_interrupt_replacement
+                                    .take()
+                                    .or_else(|| pending_human_steers.pop_front())
+                                    .or_else(|| pending_prompts.pop_front())
                             {
                                 let with_handoff = if inject_handoff_on_next_prompt {
                                     inject_handoff_on_next_prompt = false;
@@ -3655,12 +3711,15 @@ async fn run_agy_actor(
                                         &next.prompt,
                                     )
                                 } else {
-                                    next.prompt
+                                    next.prompt.clone()
                                 };
                                 let effective_prompt = prepend_interrupted_reply_handoff(
                                     pending_interrupted_reply_handoff.take(),
                                     &with_handoff,
                                 );
+                                let (drain_shim_key, emit_activated_msg) =
+                                    derive_queued_drain_shim_key(&next, &busy_retry_counts);
+                                let mut attempted_rpc_id: Option<i64> = None;
                                 active_turn_message_ids = next.message_ids.clone();
                                 last_dispatched_prompt = Some(QueuedDriverPrompt {
                                     turn_id: next.turn_id.clone(),
@@ -3669,7 +3728,7 @@ async fn run_agy_actor(
                                     message_id: next.message_id.clone(),
                                 });
                                 wakeup_tools.begin_turn();
-                                if dispatch_agy_prompt(
+                                if let Err(err) = dispatch_agy_prompt_inner(
                                     &shim,
                                     &session_id,
                                     cfg.attachments_dir.as_deref(),
@@ -3686,44 +3745,59 @@ async fn run_agy_actor(
                                     &mut last_ask_question_raw,
                                     &evt_tx,
                                     next.turn_id.clone(),
-                                    effective_prompt,
-                                    next.message_id.clone(),
-                                    Some(next.message_id),
+                                    effective_prompt.clone(),
+                                    drain_shim_key.clone(),
+                                    emit_activated_msg,
+                                    None,
+                                    None,
+                                    Some(&mut attempted_rpc_id),
                                 )
                                 .await
-                                .is_err()
                                 {
                                     let dropped = std::mem::take(&mut active_turn_message_ids);
+                                    last_dispatched_prompt = None;
+                                    if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
+                                        record_uncertain_queued_dispatch(
+                                            &mut uncertain_prompts,
+                                            next.turn_id,
+                                            drain_shim_key,
+                                            effective_prompt,
+                                            dropped,
+                                            attempted_rpc_id,
+                                        );
+                                    } else {
+                                        emit_prompt_delivery(
+                                            &evt_tx,
+                                            &next.turn_id,
+                                            &dropped,
+                                            AgentMessageDeliveryStatus::Dropped,
+                                            None,
+                                        )
+                                        .await;
+                                        emit_dropped_queued_prompts(
+                                            &evt_tx,
+                                            None,
+                                            &mut pending_human_steers,
+                                        )
+                                        .await;
+                                        emit_dropped_queued_prompts(
+                                            &evt_tx,
+                                            pending_interrupt_replacement.take(),
+                                            &mut pending_prompts,
+                                        )
+                                        .await;
+                                        break;
+                                    }
+                                } else {
                                     emit_prompt_delivery(
                                         &evt_tx,
                                         &next.turn_id,
-                                        &dropped,
-                                        AgentMessageDeliveryStatus::Dropped,
+                                        &active_turn_message_ids,
+                                        AgentMessageDeliveryStatus::Dispatched,
                                         None,
                                     )
                                     .await;
-                                    emit_dropped_queued_prompts(
-                                        &evt_tx,
-                                        None,
-                                        &mut pending_human_steers,
-                                    )
-                                    .await;
-                                    emit_dropped_queued_prompts(
-                                        &evt_tx,
-                                        pending_interrupt_replacement.take(),
-                                        &mut pending_prompts,
-                                    )
-                                    .await;
-                                    break;
                                 }
-                                emit_prompt_delivery(
-                                    &evt_tx,
-                                    &next.turn_id,
-                                    &active_turn_message_ids,
-                                    AgentMessageDeliveryStatus::Dispatched,
-                                    None,
-                                )
-                                .await;
                             } else if had_autonomous_turn || had_active_wakeup {
                                 transcript_monitor.sync_silent();
                                 let _ = evt_tx
@@ -5783,6 +5857,7 @@ async fn run_agy_actor(
                                         emit_turn_activated(&evt_tx, &suspended.turn_id, None)
                                             .await;
                                     } else if !replay_still_pending
+                                        && !uncertain_prompts.has_new_turn()
                                         && let Some(next_q) = pending_interrupt_replacement
                                             .take()
                                             .or_else(|| pending_human_steers.pop_front())
@@ -5803,25 +5878,12 @@ async fn run_agy_actor(
                                             pending_interrupted_reply_handoff.take(),
                                             &with_handoff,
                                         );
-                                        let retry_attempt = busy_retry_counts
-                                            .get(&next_q.turn_id)
-                                            .copied()
-                                            .unwrap_or(0);
-                                        let base_shim_key = next_q
-                                            .message_id
-                                            .as_deref()
-                                            .or_else(|| {
-                                                next_q.message_ids.first().map(String::as_str)
-                                            });
-                                        let drain_shim_key = derive_busy_retry_shim_key(
-                                            base_shim_key,
-                                            retry_attempt,
-                                        );
-                                        let emit_activated_msg = if retry_attempt > 0 {
-                                            None
-                                        } else {
-                                            Some(next_q.message_id.clone())
-                                        };
+                                        let (drain_shim_key, emit_activated_msg) =
+                                            derive_queued_drain_shim_key(
+                                                &next_q,
+                                                &busy_retry_counts,
+                                            );
+                                        let mut attempted_rpc_id: Option<i64> = None;
                                         active_turn_message_ids = next_q.message_ids.clone();
                                         last_dispatched_prompt = Some(QueuedDriverPrompt {
                                             turn_id: next_q.turn_id.clone(),
@@ -5830,7 +5892,7 @@ async fn run_agy_actor(
                                             message_id: next_q.message_id.clone(),
                                         });
                                         wakeup_tools.begin_turn();
-                                        if dispatch_agy_prompt(
+                                        if let Err(err) = dispatch_agy_prompt_inner(
                                             &shim,
                                             &session_id,
                                             cfg.attachments_dir.as_deref(),
@@ -5847,45 +5909,63 @@ async fn run_agy_actor(
                                             &mut last_ask_question_raw,
                                             &evt_tx,
                                             next_q.turn_id.clone(),
-                                            next_prompt,
-                                            drain_shim_key,
+                                            next_prompt.clone(),
+                                            drain_shim_key.clone(),
                                             emit_activated_msg,
+                                            None,
+                                            None,
+                                            Some(&mut attempted_rpc_id),
                                         )
                                         .await
-                                        .is_err()
                                         {
                                             let dropped =
                                                 std::mem::take(&mut active_turn_message_ids);
+                                            last_dispatched_prompt = None;
+                                            if matches!(
+                                                err,
+                                                orbit_shim::ShimError::WriteAckTimedOut(_)
+                                            ) {
+                                                record_uncertain_queued_dispatch(
+                                                    &mut uncertain_prompts,
+                                                    next_q.turn_id,
+                                                    drain_shim_key,
+                                                    next_prompt,
+                                                    dropped,
+                                                    attempted_rpc_id,
+                                                );
+                                            } else {
+                                                emit_prompt_delivery(
+                                                    &evt_tx,
+                                                    &next_q.turn_id,
+                                                    &dropped,
+                                                    AgentMessageDeliveryStatus::Dropped,
+                                                    None,
+                                                )
+                                                .await;
+                                                emit_dropped_queued_prompts(
+                                                    &evt_tx,
+                                                    None,
+                                                    &mut pending_human_steers,
+                                                )
+                                                .await;
+                                                emit_dropped_queued_prompts(
+                                                    &evt_tx,
+                                                    pending_interrupt_replacement.take(),
+                                                    &mut pending_prompts,
+                                                )
+                                                .await;
+                                                break;
+                                            }
+                                        } else {
                                             emit_prompt_delivery(
                                                 &evt_tx,
                                                 &next_q.turn_id,
-                                                &dropped,
-                                                AgentMessageDeliveryStatus::Dropped,
+                                                &active_turn_message_ids,
+                                                AgentMessageDeliveryStatus::Dispatched,
                                                 None,
                                             )
                                             .await;
-                                            emit_dropped_queued_prompts(
-                                                &evt_tx,
-                                                None,
-                                                &mut pending_human_steers,
-                                            )
-                                            .await;
-                                            emit_dropped_queued_prompts(
-                                                &evt_tx,
-                                                pending_interrupt_replacement.take(),
-                                                &mut pending_prompts,
-                                            )
-                                            .await;
-                                            break;
                                         }
-                                        emit_prompt_delivery(
-                                            &evt_tx,
-                                            &next_q.turn_id,
-                                            &active_turn_message_ids,
-                                            AgentMessageDeliveryStatus::Dispatched,
-                                            None,
-                                        )
-                                        .await;
                                     } else if was_historical_recovery {
                                         // R19-01: Historical recovery finished; keep live status.
                                     } else if let Some(err_obj) = val.get("error") {
@@ -6511,15 +6591,19 @@ async fn run_agy_actor(
                         .await;
                     }
                 }
-                if let Some(next_q) = pending_interrupt_replacement
-                    .take()
-                    .or_else(|| pending_human_steers.pop_front())
-                    .or_else(|| pending_prompts.pop_front())
+                if !uncertain_prompts.has_new_turn()
+                    && let Some(next_q) = pending_interrupt_replacement
+                        .take()
+                        .or_else(|| pending_human_steers.pop_front())
+                        .or_else(|| pending_prompts.pop_front())
                 {
                     let next_prompt = prepend_interrupted_reply_handoff(
                         pending_interrupted_reply_handoff.take(),
                         &next_q.prompt,
                     );
+                    let (drain_shim_key, emit_activated_msg) =
+                        derive_queued_drain_shim_key(&next_q, &busy_retry_counts);
+                    let mut attempted_rpc_id: Option<i64> = None;
                     active_turn_message_ids = next_q.message_ids.clone();
                     last_dispatched_prompt = Some(QueuedDriverPrompt {
                         turn_id: next_q.turn_id.clone(),
@@ -6528,7 +6612,7 @@ async fn run_agy_actor(
                         message_id: next_q.message_id.clone(),
                     });
                     wakeup_tools.begin_turn();
-                    if dispatch_agy_prompt(
+                    if let Err(err) = dispatch_agy_prompt_inner(
                         &shim,
                         &session_id,
                         cfg.attachments_dir.as_deref(),
@@ -6545,40 +6629,55 @@ async fn run_agy_actor(
                         &mut last_ask_question_raw,
                         &evt_tx,
                         next_q.turn_id.clone(),
-                        next_prompt,
-                        next_q.message_id.clone(),
-                        Some(next_q.message_id),
+                        next_prompt.clone(),
+                        drain_shim_key.clone(),
+                        emit_activated_msg,
+                        None,
+                        None,
+                        Some(&mut attempted_rpc_id),
                     )
                     .await
-                    .is_err()
                     {
                         let dropped = std::mem::take(&mut active_turn_message_ids);
+                        last_dispatched_prompt = None;
+                        if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
+                            record_uncertain_queued_dispatch(
+                                &mut uncertain_prompts,
+                                next_q.turn_id,
+                                drain_shim_key,
+                                next_prompt,
+                                dropped,
+                                attempted_rpc_id,
+                            );
+                        } else {
+                            emit_prompt_delivery(
+                                &evt_tx,
+                                &next_q.turn_id,
+                                &dropped,
+                                AgentMessageDeliveryStatus::Dropped,
+                                None,
+                            )
+                            .await;
+                            emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers)
+                                .await;
+                            emit_dropped_queued_prompts(
+                                &evt_tx,
+                                pending_interrupt_replacement.take(),
+                                &mut pending_prompts,
+                            )
+                            .await;
+                            break;
+                        }
+                    } else {
                         emit_prompt_delivery(
                             &evt_tx,
                             &next_q.turn_id,
-                            &dropped,
-                            AgentMessageDeliveryStatus::Dropped,
+                            &active_turn_message_ids,
+                            AgentMessageDeliveryStatus::Dispatched,
                             None,
                         )
                         .await;
-                        emit_dropped_queued_prompts(&evt_tx, None, &mut pending_human_steers)
-                            .await;
-                        emit_dropped_queued_prompts(
-                            &evt_tx,
-                            pending_interrupt_replacement.take(),
-                            &mut pending_prompts,
-                        )
-                        .await;
-                        break;
                     }
-                    emit_prompt_delivery(
-                        &evt_tx,
-                        &next_q.turn_id,
-                        &active_turn_message_ids,
-                        AgentMessageDeliveryStatus::Dispatched,
-                        None,
-                    )
-                    .await;
                 } else {
                     let _ = evt_tx
                         .send(DriverEvent::StatusChanged(AgentStatus::Idle))
@@ -7536,21 +7635,12 @@ async fn dispatch_concurrent_prompt_from_bg_wait(
         *inject_handoff_on_next_prompt = false;
         prepend_handoff_context(pending_handoff_context.take(), &next_q.prompt)
     } else {
-        next_q.prompt
+        next_q.prompt.clone()
     };
     let next_prompt =
         prepend_interrupted_reply_handoff(pending_interrupted_reply_handoff.take(), &with_handoff);
-    let retry_attempt = busy_retry_counts.get(&next_q.turn_id).copied().unwrap_or(0);
-    let base_shim_key = next_q
-        .message_id
-        .as_deref()
-        .or_else(|| next_q.message_ids.first().map(String::as_str));
-    let dispatch_shim_key = derive_busy_retry_shim_key(base_shim_key, retry_attempt);
-    let emit_activated_msg = if retry_attempt > 0 {
-        None
-    } else {
-        Some(next_q.message_id.clone())
-    };
+    let (dispatch_shim_key, emit_activated_msg) =
+        derive_queued_drain_shim_key(&next_q, busy_retry_counts);
     let mut attempted_rpc_id: Option<i64> = None;
     *active_turn_message_ids = next_q.message_ids.clone();
     *last_dispatched_prompt = Some(QueuedDriverPrompt {
@@ -7680,7 +7770,7 @@ async fn run_agy_maintenance_pass(
     pending_interrupt_replacement: &mut Option<QueuedDriverPrompt>,
     pending_human_steers: &mut VecDeque<QueuedDriverPrompt>,
     pending_prompts: &mut VecDeque<QueuedDriverPrompt>,
-    uncertain_prompts: Option<&mut crate::driver::UncertainPromptTracker>,
+    mut uncertain_prompts: Option<&mut crate::driver::UncertainPromptTracker>,
     last_dispatched_prompt: &mut Option<QueuedDriverPrompt>,
     inject_handoff_on_next_prompt: &mut bool,
     pending_handoff_context: &mut Option<String>,
@@ -8180,10 +8270,11 @@ async fn run_agy_maintenance_pass(
                                 })
                                 .await;
                         }
-                        if let Some(next_q) = pending_interrupt_replacement
-                            .take()
-                            .or_else(|| pending_human_steers.pop_front())
-                            .or_else(|| pending_prompts.pop_front())
+                        if uncertain_prompts.as_deref().is_none_or(|u| u.is_empty())
+                            && let Some(next_q) = pending_interrupt_replacement
+                                .take()
+                                .or_else(|| pending_human_steers.pop_front())
+                                .or_else(|| pending_prompts.pop_front())
                         {
                             *autonomous_turn_id = None;
                             *autonomous_waiting_source = None;
@@ -8194,25 +8285,15 @@ async fn run_agy_maintenance_pass(
                                     &next_q.prompt,
                                 )
                             } else {
-                                next_q.prompt
+                                next_q.prompt.clone()
                             };
                             let next_prompt = prepend_interrupted_reply_handoff(
                                 pending_interrupted_reply_handoff.take(),
                                 &with_handoff,
                             );
-                            let retry_attempt =
-                                busy_retry_counts.get(&next_q.turn_id).copied().unwrap_or(0);
-                            let base_shim_key = next_q
-                                .message_id
-                                .as_deref()
-                                .or_else(|| next_q.message_ids.first().map(String::as_str));
-                            let drain_shim_key =
-                                derive_busy_retry_shim_key(base_shim_key, retry_attempt);
-                            let emit_activated_msg = if retry_attempt > 0 {
-                                None
-                            } else {
-                                Some(next_q.message_id.clone())
-                            };
+                            let (drain_shim_key, emit_activated_msg) =
+                                derive_queued_drain_shim_key(&next_q, busy_retry_counts);
+                            let mut attempted_rpc_id: Option<i64> = None;
                             *active_turn_message_ids = next_q.message_ids.clone();
                             *last_dispatched_prompt = Some(QueuedDriverPrompt {
                                 turn_id: next_q.turn_id.clone(),
@@ -8221,7 +8302,7 @@ async fn run_agy_maintenance_pass(
                                 message_id: next_q.message_id.clone(),
                             });
                             wakeup_tools.begin_turn();
-                            if dispatch_agy_prompt(
+                            if let Err(err) = dispatch_agy_prompt_inner(
                                 shim,
                                 session_id,
                                 attachments_dir,
@@ -8238,14 +8319,30 @@ async fn run_agy_maintenance_pass(
                                 last_ask_question_raw,
                                 evt_tx,
                                 next_q.turn_id.clone(),
-                                next_prompt,
-                                drain_shim_key,
+                                next_prompt.clone(),
+                                drain_shim_key.clone(),
                                 emit_activated_msg,
+                                None,
+                                None,
+                                Some(&mut attempted_rpc_id),
                             )
                             .await
-                            .is_err()
                             {
                                 let dropped = std::mem::take(active_turn_message_ids);
+                                *last_dispatched_prompt = None;
+                                if matches!(err, orbit_shim::ShimError::WriteAckTimedOut(_)) {
+                                    if let Some(uncertain) = uncertain_prompts.as_deref_mut() {
+                                        record_uncertain_queued_dispatch(
+                                            uncertain,
+                                            next_q.turn_id,
+                                            drain_shim_key,
+                                            next_prompt,
+                                            dropped,
+                                            attempted_rpc_id,
+                                        );
+                                    }
+                                    break;
+                                }
                                 emit_prompt_delivery(
                                     evt_tx,
                                     &next_q.turn_id,
@@ -10998,7 +11095,48 @@ fn derive_busy_retry_shim_key(base_message_id: Option<&str>, retry_attempt: u32)
     if retry_attempt == 0 {
         return base_message_id.map(ToOwned::to_owned);
     }
-    base_message_id.map(|mid| format!("{mid}::retry_{retry_attempt}"))
+    base_message_id.map(|mid| {
+        let root = mid.split("::retry_").next().unwrap_or(mid);
+        format!("{root}::retry_{retry_attempt}")
+    })
+}
+
+fn derive_queued_drain_shim_key(
+    next_q: &QueuedDriverPrompt,
+    busy_retry_counts: &HashMap<String, u32>,
+) -> (Option<String>, Option<Option<String>>) {
+    let retry_attempt = busy_retry_counts.get(&next_q.turn_id).copied().unwrap_or(0);
+    let base_shim_key = next_q
+        .message_id
+        .as_deref()
+        .or_else(|| next_q.message_ids.first().map(String::as_str));
+    let shim_key = derive_busy_retry_shim_key(base_shim_key, retry_attempt);
+    let emit_activated_msg = if retry_attempt > 0 {
+        None
+    } else {
+        Some(next_q.message_id.clone())
+    };
+    (shim_key, emit_activated_msg)
+}
+
+fn record_uncertain_queued_dispatch(
+    uncertain_prompts: &mut crate::driver::UncertainPromptTracker,
+    turn_id: String,
+    shim_key: Option<String>,
+    prompt: String,
+    message_ids: Vec<String>,
+    attempted_rpc_id: Option<i64>,
+) {
+    uncertain_prompts.record(crate::driver::UncertainPromptDispatch {
+        turn_id,
+        message_id: shim_key,
+        prompt,
+        message_ids,
+        rpc_key: attempted_rpc_id.map(|id| RpcId::Num(id).as_key()),
+        rpc_u64: attempted_rpc_id.and_then(|id| u64::try_from(id).ok()),
+        is_mid_turn_inject: false,
+        codex_next_had_plan_collab: false,
+    });
 }
 const IN_PROGRESS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const ACTIVE_WATCH_SAFETY_NET: Duration = Duration::from_secs(2);
@@ -29010,6 +29148,627 @@ Task logs are available at: file:///tmp/task-1295.log\n";
             }
         }
         assert!(saw_real_completion);
+
+        let _ = cmd_tx.send(DriverCommand::Shutdown).await;
+        let _ = actor.await;
+        server.abort();
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir_all(&agy_data);
+    }
+
+    #[tokio::test]
+    async fn bug02_queued_retry_write_ack_timeout_recovers_without_dropping_queue() {
+        use orbit_shim::{ShimListener, ShimWriteStatus, ShimWriteStatusEntry};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let sock_path = std::env::temp_dir().join(format!("o_agy_bug02_ackto_{short_id}.sock"));
+        let agy_data = std::env::temp_dir().join(format!("o_agy_bug02_ackto_data_{short_id}"));
+        let sess_id = format!("sess-bug02-ackto-{short_id}");
+        let logs_dir = agy_data
+            .join("brain")
+            .join(&sess_id)
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs_dir).expect("mkdir logs");
+        let tx_path = logs_dir.join("transcript_full.jsonl");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = ShimListener::bind(&sock_path).await.expect("bind shim");
+
+        let observed_keys: Arc<tokio::sync::Mutex<Vec<Option<String>>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let observed_keys_srv = Arc::clone(&observed_keys);
+        let release_busy = Arc::new(tokio::sync::Notify::new());
+        let release_busy_srv = Arc::clone(&release_busy);
+        let sess_id_srv = sess_id.clone();
+
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.expect("accept");
+            let (rh, mut wh) = stream.into_split();
+            let mut lines = BufReader::new(rh).lines();
+            let (out_tx, mut out_rx) = mpsc::channel::<ShimFrame>(64);
+            let writer = tokio::spawn(async move {
+                while let Some(frame) = out_rx.recv().await {
+                    let mut enc = serde_json::to_string(&frame).expect("enc");
+                    enc.push('\n');
+                    if wh.write_all(enc.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = wh.flush().await;
+                }
+            });
+
+            let seq = Arc::new(AtomicU64::new(1));
+            let retry_delivered_after_seq = Arc::new(AtomicU64::new(0));
+            let mut turn1_rpc_id: Option<Value> = None;
+            let mut prompt_count: usize = 0;
+
+            while let Ok(Some(raw_line)) = lines.next_line().await {
+                let Ok(frame) = serde_json::from_str::<ShimFrame>(&raw_line) else {
+                    continue;
+                };
+                match frame {
+                    ShimFrame::Attach { .. } => {
+                        let _ = out_tx
+                            .send(ShimFrame::AttachAck {
+                                latest_seq: 0,
+                                earliest_buffered_seq: 0,
+                                dispatched_prompts: vec![],
+                                prompt_tracking: true,
+                                tracking_truncated: false,
+                                evicted_through_seq: None,
+                                write_stdin_ack_supported: true,
+                                write_idempotency_supported: true,
+                                shim_instance_id: Some("mock_ackto".into()),
+                                exit_ledger_path: None,
+                                dispatched_control_ids: vec![],
+                                control_tracking: false,
+                            })
+                            .await;
+                    }
+                    ShimFrame::QueryWriteStatus {
+                        idempotency_keys,
+                        query_id,
+                    } => {
+                        let delivered_seq = retry_delivered_after_seq.load(Ordering::SeqCst);
+                        let entries = idempotency_keys
+                            .into_iter()
+                            .map(|k| ShimWriteStatusEntry {
+                                status: if k == "fin_1::retry_1" && delivered_seq > 0 {
+                                    ShimWriteStatus::Delivered {
+                                        meta: None,
+                                        dispatched_after_seq: Some(delivered_seq),
+                                        dispatched_completed_after_seq: Some(delivered_seq),
+                                    }
+                                } else {
+                                    ShimWriteStatus::InFlight { meta: None }
+                                },
+                                idempotency_key: k,
+                            })
+                            .collect();
+                        let _ = out_tx
+                            .send(ShimFrame::QueryWriteStatusAck {
+                                entries,
+                                supported: true,
+                                query_id,
+                                shim_instance_id: Some("mock_ackto".into()),
+                            })
+                            .await;
+                    }
+                    ShimFrame::WriteStdin {
+                        line,
+                        idempotency_key,
+                        write_ack_id,
+                        ..
+                    } => {
+                        let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                            continue;
+                        };
+                        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                        match method {
+                            "initialize" => {
+                                if let Some(ack_id) = write_ack_id {
+                                    let _ = out_tx
+                                        .send(ShimFrame::WriteStdinAck {
+                                            write_ack_id: ack_id,
+                                            ok: true,
+                                            error: None,
+                                            already_delivered: false,
+                                            confirmed_failed: false,
+                                        })
+                                        .await;
+                                }
+                                let s = seq.fetch_add(1, Ordering::SeqCst);
+                                let _ = out_tx
+                                    .send(ShimFrame::StdoutLine {
+                                        seq: Some(s),
+                                        line: json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req["id"],
+                                            "result": { "protocolVersion": 1 }
+                                        })
+                                        .to_string(),
+                                    })
+                                    .await;
+                            }
+                            "session/new" => {
+                                if let Some(ack_id) = write_ack_id {
+                                    let _ = out_tx
+                                        .send(ShimFrame::WriteStdinAck {
+                                            write_ack_id: ack_id,
+                                            ok: true,
+                                            error: None,
+                                            already_delivered: false,
+                                            confirmed_failed: false,
+                                        })
+                                        .await;
+                                }
+                                let s = seq.fetch_add(1, Ordering::SeqCst);
+                                let _ = out_tx
+                                    .send(ShimFrame::StdoutLine {
+                                        seq: Some(s),
+                                        line: json!({
+                                            "jsonrpc": "2.0",
+                                            "id": req["id"],
+                                            "result": { "sessionId": sess_id_srv }
+                                        })
+                                        .to_string(),
+                                    })
+                                    .await;
+                            }
+                            "session/prompt" => {
+                                prompt_count += 1;
+                                if prompt_count == 1 {
+                                    if let Some(ack_id) = write_ack_id {
+                                        let _ = out_tx
+                                            .send(ShimFrame::WriteStdinAck {
+                                                write_ack_id: ack_id,
+                                                ok: true,
+                                                error: None,
+                                                already_delivered: false,
+                                                confirmed_failed: false,
+                                            })
+                                            .await;
+                                    }
+                                    turn1_rpc_id = Some(req["id"].clone());
+                                    let steps = [
+                                        json!({
+                                            "step_index": 0,
+                                            "type": "PLANNER_RESPONSE",
+                                            "status": "DONE",
+                                            "content": "",
+                                            "tool_calls": [{
+                                                "id": "tp_ackto_bg",
+                                                "name": "run_command",
+                                                "args": { "CommandLine": "sleep 120" }
+                                            }]
+                                        }),
+                                        json!({
+                                            "step_index": 1,
+                                            "type": "GENERIC",
+                                            "status": "RUNNING",
+                                            "content": format!(
+                                                "Tool is running as a background task with task id: {sess_id_srv}/task-ackto-1\nTask Description: sleep 120"
+                                            )
+                                        }),
+                                        json!({
+                                            "step_index": 2,
+                                            "type": "PLANNER_RESPONSE",
+                                            "status": "DONE",
+                                            "content": "Turn 1 settled."
+                                        }),
+                                    ]
+                                    .iter()
+                                    .map(Value::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                                        + "\n";
+                                    std::fs::write(&tx_path, steps).expect("write tx");
+                                    let s = seq.fetch_add(1, Ordering::SeqCst);
+                                    let _ = out_tx
+                                        .send(ShimFrame::StdoutLine {
+                                            seq: Some(s),
+                                            line: json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "session/update",
+                                                "params": {
+                                                    "sessionId": sess_id_srv,
+                                                    "update": {
+                                                        "sessionUpdate": "agent_message_chunk",
+                                                        "content": { "type": "text", "text": "Turn 1 settled." }
+                                                    }
+                                                }
+                                            })
+                                            .to_string(),
+                                        })
+                                        .await;
+                                } else if prompt_count == 2 {
+                                    // Concurrent `fin_1`: ACK write, then wait until `fin_2` is
+                                    // queued behind `fin_1`, then send `session busy` followed by
+                                    // Turn 1's `end_turn` to trigger turn-end queued retry (L5855).
+                                    observed_keys_srv.lock().await.push(idempotency_key);
+                                    if let Some(ack_id) = write_ack_id {
+                                        let _ = out_tx
+                                            .send(ShimFrame::WriteStdinAck {
+                                                write_ack_id: ack_id,
+                                                ok: true,
+                                                error: None,
+                                                already_delivered: false,
+                                                confirmed_failed: false,
+                                            })
+                                            .await;
+                                    }
+                                    let out_tx_busy = out_tx.clone();
+                                    let seq_busy = Arc::clone(&seq);
+                                    let fin1_id = req["id"].clone();
+                                    let old_id = turn1_rpc_id.take();
+                                    let notify = Arc::clone(&release_busy_srv);
+                                    tokio::spawn(async move {
+                                        notify.notified().await;
+                                        let s1 = seq_busy.fetch_add(1, Ordering::SeqCst);
+                                        let _ = out_tx_busy
+                                            .send(ShimFrame::StdoutLine {
+                                                seq: Some(s1),
+                                                line: json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": fin1_id,
+                                                    "error": { "code": -32000, "message": "session busy" }
+                                                })
+                                                .to_string(),
+                                            })
+                                            .await;
+                                        if let Some(old_id) = old_id {
+                                            let s2 = seq_busy.fetch_add(1, Ordering::SeqCst);
+                                            let _ = out_tx_busy
+                                                .send(ShimFrame::StdoutLine {
+                                                    seq: Some(s2),
+                                                    line: json!({
+                                                        "jsonrpc": "2.0",
+                                                        "id": old_id,
+                                                        "result": { "stopReason": "end_turn" }
+                                                    })
+                                                    .to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    });
+                                } else if prompt_count == 3 {
+                                    // Queued retry of `fin_1` (`fin_1::retry_1`): intentionally
+                                    // withhold `WriteStdinAck` so `write_prompt_to_shim` times out
+                                    // with `ShimError::WriteAckTimedOut` after 4s, then deliver
+                                    // RPC completion after 4.35s to verify uncertain recovery!
+                                    observed_keys_srv.lock().await.push(idempotency_key);
+                                    let out_tx_delay = out_tx.clone();
+                                    let seq_delay = Arc::clone(&seq);
+                                    let delivered_seq_delay =
+                                        Arc::clone(&retry_delivered_after_seq);
+                                    let retry_id = req["id"].clone();
+                                    let sess_delay = sess_id_srv.clone();
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(Duration::from_millis(4350)).await;
+                                        let dseq =
+                                            seq_delay.load(Ordering::SeqCst).saturating_sub(1);
+                                        delivered_seq_delay.store(dseq, Ordering::SeqCst);
+                                        let s1 = seq_delay.fetch_add(1, Ordering::SeqCst);
+                                        let _ = out_tx_delay
+                                            .send(ShimFrame::StdoutLine {
+                                                seq: Some(s1),
+                                                line: json!({
+                                                    "jsonrpc": "2.0",
+                                                    "method": "session/update",
+                                                    "params": {
+                                                        "sessionId": sess_delay,
+                                                        "update": {
+                                                            "sessionUpdate": "agent_message_chunk",
+                                                            "content": { "type": "text", "text": "FIN_1_UNCERTAIN_RECOVERED" }
+                                                        }
+                                                    }
+                                                })
+                                                .to_string(),
+                                            })
+                                            .await;
+                                        let s2 = seq_delay.fetch_add(1, Ordering::SeqCst);
+                                        let _ = out_tx_delay
+                                            .send(ShimFrame::StdoutLine {
+                                                seq: Some(s2),
+                                                line: json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": retry_id,
+                                                    "result": { "stopReason": "end_turn" }
+                                                })
+                                                .to_string(),
+                                            })
+                                            .await;
+                                    });
+                                } else {
+                                    // Subsequent queued prompt `fin_2` must survive and drain cleanly!
+                                    observed_keys_srv.lock().await.push(idempotency_key);
+                                    if let Some(ack_id) = write_ack_id {
+                                        let _ = out_tx
+                                            .send(ShimFrame::WriteStdinAck {
+                                                write_ack_id: ack_id,
+                                                ok: true,
+                                                error: None,
+                                                already_delivered: false,
+                                                confirmed_failed: false,
+                                            })
+                                            .await;
+                                    }
+                                    let s1 = seq.fetch_add(1, Ordering::SeqCst);
+                                    let _ = out_tx
+                                        .send(ShimFrame::StdoutLine {
+                                            seq: Some(s1),
+                                            line: json!({
+                                                "jsonrpc": "2.0",
+                                                "method": "session/update",
+                                                "params": {
+                                                    "sessionId": sess_id_srv,
+                                                    "update": {
+                                                        "sessionUpdate": "agent_message_chunk",
+                                                        "content": { "type": "text", "text": "FIN_2_AFTER_RECOVERY_OK" }
+                                                    }
+                                                }
+                                            })
+                                            .to_string(),
+                                        })
+                                        .await;
+                                    let s2 = seq.fetch_add(1, Ordering::SeqCst);
+                                    let _ = out_tx
+                                        .send(ShimFrame::StdoutLine {
+                                            seq: Some(s2),
+                                            line: json!({
+                                                "jsonrpc": "2.0",
+                                                "id": req["id"],
+                                                "result": { "stopReason": "end_turn" }
+                                            })
+                                            .to_string(),
+                                        })
+                                        .await;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            writer.abort();
+        });
+
+        let shim = orbit_shim::ShimClient::connect_with_cursor(&sock_path, None, false)
+            .await
+            .expect("connect with attach ack");
+        assert!(
+            shim.supports_write_stdin_ack(),
+            "mock shim must advertise write_stdin_ack_supported"
+        );
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (evt_tx, mut evt_rx) = mpsc::channel(128);
+        let mut extra_env = HashMap::new();
+        extra_env.insert(
+            "ANTIGRAVITY_EXECUTABLE_DATA_DIR".into(),
+            agy_data.to_string_lossy().into_owned(),
+        );
+        let cfg = SessionLaunchConfig {
+            sandbox: None,
+            egress_proxy_url: None,
+            agent_id: "ag_bug02_ackto".into(),
+            provider: ProviderKind::Antigravity,
+            orbit_exe: PathBuf::from("/bin/true"),
+            executable: PathBuf::from("/bin/true"),
+            shim_socket: sock_path.clone(),
+            runtime_dir: std::env::temp_dir(),
+            cwd: std::env::temp_dir(),
+            extra_dirs: vec![],
+            attachments_dir: None,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::FullAccess,
+            resume_session_id: None,
+            fork_from_session_id: None,
+            native_fork_only: false,
+            mcp_spec: None,
+            system_prompt_append: None,
+            extra_env,
+            reattach_existing_shim: false,
+            shim_after_seq: None,
+            shim_seq_tracker: Arc::new(AtomicU64::new(0)),
+            persisted_active_turn_id: None,
+            persisted_turn_step_seq: 0,
+            persisted_open_assistant_segments: vec![],
+            persisted_deferred_prompts: vec![],
+            persisted_settled_turn_ids: Default::default(),
+            persisted_reattach_state: Default::default(),
+            fallback_handoff_context: None,
+            persisted_running_bg_tasks: vec![],
+            persisted_bg_wait: false,
+            persisted_initializing: false,
+            acp_agent_id: None,
+            acp_spec: None,
+        };
+        let actor = tokio::spawn(run_agy_actor(cfg, shim, false, cmd_rx, evt_tx));
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("boot")
+                .expect("ev");
+            if matches!(ev, DriverEvent::StatusChanged(AgentStatus::Idle)) {
+                break;
+            }
+        }
+
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t1".into(),
+                prompt: "Start bg task".into(),
+                behavior: ActiveTurnBehavior::Steer,
+                origin: PromptOrigin::Human,
+                message_ids: vec!["msg_t1".into()],
+                message_id: Some("msg_t1".into()),
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send t1");
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(6), evt_rx.recv())
+                .await
+                .expect("enter bgwait")
+                .expect("ev");
+            if matches!(
+                ev,
+                DriverEvent::StatusChanged(AgentStatus::AutonomousWakeup { ref source, .. })
+                    if source == "waiting:1 background task"
+            ) {
+                break;
+            }
+        }
+
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t_fin_1".into(),
+                prompt: "Subagent 1 finished".into(),
+                behavior: ActiveTurnBehavior::Queue,
+                origin: PromptOrigin::Agent,
+                message_ids: vec!["fin_1".into()],
+                message_id: Some("fin_1".into()),
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send fin_1");
+
+        // Wait for `fin_1` initial concurrent dispatch, then queue `fin_2` behind it.
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("fin_1 initial dispatch")
+                .expect("ev");
+            if let DriverEvent::PromptDeliveryUpdated {
+                message_ids,
+                status: AgentMessageDeliveryStatus::Dispatched,
+                ..
+            } = ev
+                && message_ids == vec!["fin_1".to_string()]
+            {
+                break;
+            }
+        }
+
+        cmd_tx
+            .send(DriverCommand::SendPrompt {
+                turn_id: "t_fin_2".into(),
+                prompt: "Follow-up queued prompt".into(),
+                behavior: ActiveTurnBehavior::Queue,
+                origin: PromptOrigin::Agent,
+                message_ids: vec!["fin_2".into()],
+                message_id: Some("fin_2".into()),
+                delivery_receipt: None,
+            })
+            .await
+            .expect("send fin_2");
+
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(3), evt_rx.recv())
+                .await
+                .expect("fin_2 queued")
+                .expect("ev");
+            if let DriverEvent::PromptDeliveryUpdated {
+                message_ids,
+                status: AgentMessageDeliveryStatus::Queued,
+                ..
+            } = ev
+                && message_ids == vec!["fin_2".to_string()]
+            {
+                break;
+            }
+        }
+
+        // Now release `fin_1` busy + Turn 1 `end_turn` so Turn-1 settlement drains `fin_1`
+        // through the queued retry path (`L5855`) and hits `WriteAckTimedOut`.
+        release_busy.notify_one();
+
+        let mut fin1_settled = false;
+        let mut fin2_dispatched = false;
+        let mut fin2_settled = false;
+        let mut saw_fin1_reply = false;
+        let mut saw_fin2_reply = false;
+        let mut saw_dropped = false;
+        let mut saw_exited = false;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !(fin1_settled && fin2_settled && saw_fin1_reply && saw_fin2_reply) {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for uncertain WriteAckTimedOut recovery + queued fin_2 drain: \
+                 fin1_settled={fin1_settled}, fin2_dispatched={fin2_dispatched}, fin2_settled={fin2_settled}, \
+                 saw_fin1_reply={saw_fin1_reply}, saw_fin2_reply={saw_fin2_reply}, \
+                 saw_dropped={saw_dropped}, saw_exited={saw_exited}"
+            );
+            let ev = tokio::time::timeout(remaining, evt_rx.recv())
+                .await
+                .expect("event before deadline")
+                .expect("actor channel open");
+            match ev {
+                DriverEvent::PromptDeliveryUpdated {
+                    message_ids,
+                    status,
+                    ..
+                } => {
+                    if status == AgentMessageDeliveryStatus::Dropped {
+                        saw_dropped = true;
+                    }
+                    if message_ids == vec!["fin_1".to_string()]
+                        && status == AgentMessageDeliveryStatus::Settled
+                    {
+                        fin1_settled = true;
+                    }
+                    if message_ids == vec!["fin_2".to_string()] {
+                        if status == AgentMessageDeliveryStatus::Dispatched {
+                            fin2_dispatched = true;
+                        } else if status == AgentMessageDeliveryStatus::Settled {
+                            fin2_settled = true;
+                        }
+                    }
+                }
+                DriverEvent::AssistantText { text, .. } => {
+                    if text.contains("FIN_1_UNCERTAIN_RECOVERED") {
+                        saw_fin1_reply = true;
+                    }
+                    if text.contains("FIN_2_AFTER_RECOVERY_OK") {
+                        saw_fin2_reply = true;
+                    }
+                }
+                DriverEvent::Exited { .. } => {
+                    saw_exited = true;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(
+            !saw_dropped,
+            "WriteAckTimedOut during queued retry must NEVER emit Dropped for fin_1 or fin_2"
+        );
+        assert!(
+            !saw_exited,
+            "WriteAckTimedOut during queued retry must NEVER exit the actor loop"
+        );
+        assert!(
+            fin2_dispatched && fin2_settled,
+            "subsequent queued prompt fin_2 must stay intact and drain after fin_1 recovers"
+        );
+        let keys = observed_keys.lock().await.clone();
+        assert_eq!(
+            keys,
+            vec![
+                Some("fin_1".to_string()),
+                Some("fin_1::retry_1".to_string()),
+                Some("fin_2".to_string()),
+            ],
+            "expected distinct retry shim key for fin_1 and intact subsequent fin_2 key"
+        );
 
         let _ = cmd_tx.send(DriverCommand::Shutdown).await;
         let _ = actor.await;

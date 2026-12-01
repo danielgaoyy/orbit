@@ -5654,6 +5654,7 @@ async fn handle_wire_rpc(
                 })
                 .filter(|s| !s.is_empty());
             tokio::spawn(async move {
+                let is_human_create = parent_agent_id.is_none();
                 let initial_prompt_source = parent_agent_id.as_ref().map(|pid| {
                     let resolved_title = parent_title.clone().or_else(|| {
                         let is_local_parent = parent_host_id
@@ -5707,6 +5708,7 @@ async fn handle_wire_rpc(
                             parent_agent_id,
                             parent_host_id,
                             initial_prompt_source,
+                            initial_prompt_from_human: is_human_create,
                             profile_id,
                             background,
                             auto_archive,
@@ -5735,6 +5737,7 @@ async fn handle_wire_rpc(
                                     max_duration_secs: None,
                                     dispatch_initial_prompt: false,
                                     replace_existing: false,
+                                    from_human: true,
                                 })
                                 .await;
                         }
@@ -5800,6 +5803,7 @@ async fn handle_wire_rpc(
                     target,
                     title,
                     initial_prompt,
+                    initial_prompt_from_human: parent_agent_id.is_none(),
                 },
                 parent_agent_id,
                 parent_host_id,
@@ -7958,6 +7962,7 @@ async fn handle_wire_rpc(
                         max_duration_secs,
                         dispatch_initial_prompt: dispatch_initial_prompt.unwrap_or(true),
                         replace_existing,
+                        from_human: true,
                     })
                     .await
                 {
@@ -13091,6 +13096,7 @@ mod self_upgrade_tests {
             labels: HashMap::new(),
             attention: orbit_protocol::AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,

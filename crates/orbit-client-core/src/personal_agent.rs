@@ -1219,6 +1219,7 @@ mod tests {
             labels: HashMap::new(),
             latest_seq: 5,
             created_at_rfc3339: Some(dt.to_rfc3339()),
+            last_human_prompt_at_rfc3339: None,
             updated_at_rfc3339: dt.to_rfc3339(),
             is_pinned: false,
             seen_seq: 0,

@@ -750,6 +750,11 @@ pub struct AgentSummary {
     pub attention: AttentionState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_activity_at: Option<DateTime<Utc>>,
+    /// Authoritative timestamp of the most recent human prompt sent or successfully enqueued.
+    /// Never bumped by assistant streaming, worker notifications, status/permission changes,
+    /// auto-naming, workspace moves, or board edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_human_prompt_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_prompts: Vec<QueuedPromptView>,
     /// Daemon-authoritative highest timeline `seq` read on ANY connected device (strictly monotonic).
@@ -5503,6 +5508,7 @@ mod tests {
                 labels: HashMap::new(),
                 attention: AttentionState::None,
                 last_activity_at: Some(now),
+                last_human_prompt_at: None,
                 queued_prompts: Vec::new(),
                 read_seq: 12,
                 is_pinned: false,
@@ -5684,6 +5690,7 @@ mod tests {
                 labels: HashMap::new(),
                 attention: AttentionState::None,
                 last_activity_at: Some(now),
+                last_human_prompt_at: None,
                 queued_prompts: Vec::new(),
                 read_seq: 15,
                 is_pinned: false,

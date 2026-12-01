@@ -184,6 +184,8 @@ pub struct AgentCardView {
     pub latest_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at_rfc3339: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_human_prompt_at_rfc3339: Option<String>,
     pub updated_at_rfc3339: String,
     #[serde(default)]
     pub is_pinned: bool,
@@ -1493,6 +1495,7 @@ pub fn project_agent_card(
         labels: a.labels.clone(),
         latest_seq: a.latest_seq,
         created_at_rfc3339: Some(a.created_at.to_rfc3339()),
+        last_human_prompt_at_rfc3339: a.last_human_prompt_at.map(|ts| ts.to_rfc3339()),
         updated_at_rfc3339: a.updated_at.to_rfc3339(),
         is_pinned,
         seen_seq: effective_seen_seq,

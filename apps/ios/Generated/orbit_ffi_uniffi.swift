@@ -4075,6 +4075,7 @@ public struct AgentSummary: Equatable, Hashable {
     public var labels: [String: String]
     public var attention: AttentionState
     public var lastActivityAt: Rfc3339Timestamp?
+    public var lastHumanPromptAt: Rfc3339Timestamp?
     public var queuedPrompts: [QueuedPromptView]
     public var readSeq: UInt64
     public var isPinned: Bool
@@ -4088,7 +4089,7 @@ public struct AgentSummary: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: ProviderKind, model: String?, effort: ReasoningEffort?, fastMode: Bool, mode: SessionMode, status: AgentStatus, parentAgentId: String?, parentHostId: String?, latestSeq: UInt64, timelineEpoch: UInt64, createdAt: Rfc3339Timestamp, updatedAt: Rfc3339Timestamp, archivedAt: Rfc3339Timestamp?, background: Bool, autoArchive: Bool, profileId: String?, labels: [String: String], attention: AttentionState, lastActivityAt: Rfc3339Timestamp?, queuedPrompts: [QueuedPromptView], readSeq: UInt64, isPinned: Bool, pinnedOrder: Int64, handle: String?, clusterSuggestion: WorkspaceClusterSuggestion?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?) {
+    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: ProviderKind, model: String?, effort: ReasoningEffort?, fastMode: Bool, mode: SessionMode, status: AgentStatus, parentAgentId: String?, parentHostId: String?, latestSeq: UInt64, timelineEpoch: UInt64, createdAt: Rfc3339Timestamp, updatedAt: Rfc3339Timestamp, archivedAt: Rfc3339Timestamp?, background: Bool, autoArchive: Bool, profileId: String?, labels: [String: String], attention: AttentionState, lastActivityAt: Rfc3339Timestamp?, lastHumanPromptAt: Rfc3339Timestamp?, queuedPrompts: [QueuedPromptView], readSeq: UInt64, isPinned: Bool, pinnedOrder: Int64, handle: String?, clusterSuggestion: WorkspaceClusterSuggestion?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?) {
         self.agentId = agentId
         self.workspaceId = workspaceId
         self.cwd = cwd
@@ -4112,6 +4113,7 @@ public struct AgentSummary: Equatable, Hashable {
         self.labels = labels
         self.attention = attention
         self.lastActivityAt = lastActivityAt
+        self.lastHumanPromptAt = lastHumanPromptAt
         self.queuedPrompts = queuedPrompts
         self.readSeq = readSeq
         self.isPinned = isPinned
@@ -4163,6 +4165,7 @@ public struct FfiConverterTypeAgentSummary: FfiConverterRustBuffer {
                 labels: FfiConverterDictionaryStringString.read(from: &buf), 
                 attention: FfiConverterTypeAttentionState.read(from: &buf), 
                 lastActivityAt: FfiConverterOptionTypeRfc3339Timestamp.read(from: &buf), 
+                lastHumanPromptAt: FfiConverterOptionTypeRfc3339Timestamp.read(from: &buf), 
                 queuedPrompts: FfiConverterSequenceTypeQueuedPromptView.read(from: &buf), 
                 readSeq: FfiConverterUInt64.read(from: &buf), 
                 isPinned: FfiConverterBool.read(from: &buf), 
@@ -4200,6 +4203,7 @@ public struct FfiConverterTypeAgentSummary: FfiConverterRustBuffer {
         FfiConverterDictionaryStringString.write(value.labels, into: &buf)
         FfiConverterTypeAttentionState.write(value.attention, into: &buf)
         FfiConverterOptionTypeRfc3339Timestamp.write(value.lastActivityAt, into: &buf)
+        FfiConverterOptionTypeRfc3339Timestamp.write(value.lastHumanPromptAt, into: &buf)
         FfiConverterSequenceTypeQueuedPromptView.write(value.queuedPrompts, into: &buf)
         FfiConverterUInt64.write(value.readSeq, into: &buf)
         FfiConverterBool.write(value.isPinned, into: &buf)
@@ -4874,6 +4878,7 @@ public struct FfiAgentCard: Equatable, Hashable {
     public var attentionLabel: String?
     public var latestSeq: UInt64
     public var createdAtRfc3339: String?
+    public var lastHumanPromptAtRfc3339: String?
     public var updatedAtRfc3339: String
     public var isPinned: Bool
     public var seenSeq: UInt64
@@ -4884,7 +4889,7 @@ public struct FfiAgentCard: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: FfiProviderKind, providerLabel: String, model: String?, effort: FfiReasoningEffort?, fastMode: Bool, mode: FfiSessionMode, statusLabel: String, isRunning: Bool, hasBackgroundTasks: Bool, hasArmedTimers: Bool, isAwaitingPermission: Bool, parentAgentId: String?, parentHostId: String?, archivedAtRfc3339: String?, handle: String?, clusterSuggestion: FfiWorkspaceClusterSuggestion?, worktreeBranch: String?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?, attentionLabel: String?, latestSeq: UInt64, createdAtRfc3339: String?, updatedAtRfc3339: String, isPinned: Bool, seenSeq: UInt64, isUnread: Bool, queuedPrompts: [FfiQueuedPrompt], labels: [String: String], isPersonalRouter: Bool) {
+    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: FfiProviderKind, providerLabel: String, model: String?, effort: FfiReasoningEffort?, fastMode: Bool, mode: FfiSessionMode, statusLabel: String, isRunning: Bool, hasBackgroundTasks: Bool, hasArmedTimers: Bool, isAwaitingPermission: Bool, parentAgentId: String?, parentHostId: String?, archivedAtRfc3339: String?, handle: String?, clusterSuggestion: FfiWorkspaceClusterSuggestion?, worktreeBranch: String?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?, attentionLabel: String?, latestSeq: UInt64, createdAtRfc3339: String?, lastHumanPromptAtRfc3339: String?, updatedAtRfc3339: String, isPinned: Bool, seenSeq: UInt64, isUnread: Bool, queuedPrompts: [FfiQueuedPrompt], labels: [String: String], isPersonalRouter: Bool) {
         self.agentId = agentId
         self.workspaceId = workspaceId
         self.cwd = cwd
@@ -4913,6 +4918,7 @@ public struct FfiAgentCard: Equatable, Hashable {
         self.attentionLabel = attentionLabel
         self.latestSeq = latestSeq
         self.createdAtRfc3339 = createdAtRfc3339
+        self.lastHumanPromptAtRfc3339 = lastHumanPromptAtRfc3339
         self.updatedAtRfc3339 = updatedAtRfc3339
         self.isPinned = isPinned
         self.seenSeq = seenSeq
@@ -4966,6 +4972,7 @@ public struct FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer {
                 attentionLabel: FfiConverterOptionString.read(from: &buf), 
                 latestSeq: FfiConverterUInt64.read(from: &buf), 
                 createdAtRfc3339: FfiConverterOptionString.read(from: &buf), 
+                lastHumanPromptAtRfc3339: FfiConverterOptionString.read(from: &buf), 
                 updatedAtRfc3339: FfiConverterString.read(from: &buf), 
                 isPinned: FfiConverterBool.read(from: &buf), 
                 seenSeq: FfiConverterUInt64.read(from: &buf), 
@@ -5005,6 +5012,7 @@ public struct FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.attentionLabel, into: &buf)
         FfiConverterUInt64.write(value.latestSeq, into: &buf)
         FfiConverterOptionString.write(value.createdAtRfc3339, into: &buf)
+        FfiConverterOptionString.write(value.lastHumanPromptAtRfc3339, into: &buf)
         FfiConverterString.write(value.updatedAtRfc3339, into: &buf)
         FfiConverterBool.write(value.isPinned, into: &buf)
         FfiConverterUInt64.write(value.seenSeq, into: &buf)

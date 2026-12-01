@@ -13,6 +13,8 @@ import {
   buildRunningParentThreadKeys,
   buildSidebarDisplayModel,
   collectVisibleSidebarThreads,
+  compareAgentsByRecentHumanPrompt,
+  sortWorkspaceGroupsByRecentHumanPrompt,
 } from "./sidebar-model.ts";
 
 function makeHost(id = "h1", name = "MacBook"): HostCardView {
@@ -442,6 +444,55 @@ describe("sidebar-model pure derivation & invariants", () => {
     assert.deepEqual(
       model.projectRenderModels[0].visibleConversations.map((c) => c.agent.agent_id),
       ["conv_routed"],
+    );
+  });
+
+  it("orders workspace peers and groups by last_human_prompt_at DESC with stable created_at fallback and ignores updated_at", () => {
+    const peerNewerHuman = makeAgent("peer_newer_human", "Newer Human", {
+      workspace_id: "ws_alpha",
+      created_at_rfc3339: "2026-12-01T08:00:00Z",
+      last_human_prompt_at_rfc3339: "2026-12-01T12:00:00Z",
+      updated_at_rfc3339: "2026-12-01T12:01:00Z",
+    });
+    const peerWorkerNoisy = makeAgent("peer_worker_noisy", "Worker Noisy", {
+      workspace_id: "ws_alpha",
+      created_at_rfc3339: "2026-12-01T09:00:00Z",
+      last_human_prompt_at_rfc3339: "2026-12-01T10:30:00Z",
+      updated_at_rfc3339: "2026-12-01T15:30:00Z",
+    });
+    const peerLegacyFallback = makeAgent("peer_legacy_fallback", "Legacy Fallback", {
+      workspace_id: "ws_alpha",
+      created_at_rfc3339: "2026-12-01T09:30:00Z",
+      last_human_prompt_at_rfc3339: null,
+      updated_at_rfc3339: "2026-12-01T16:00:00Z",
+    });
+    const peerBeta = makeAgent("peer_beta", "Beta Peer", {
+      workspace_id: "ws_beta",
+      created_at_rfc3339: "2026-12-01T07:00:00Z",
+      last_human_prompt_at_rfc3339: "2026-12-01T11:00:00Z",
+      updated_at_rfc3339: "2026-12-01T16:30:00Z",
+    });
+
+    const sortedPeers = [peerLegacyFallback, peerWorkerNoisy, peerNewerHuman].sort(
+      compareAgentsByRecentHumanPrompt,
+    );
+    assert.deepEqual(
+      sortedPeers.map((a) => a.agent_id),
+      ["peer_newer_human", "peer_worker_noisy", "peer_legacy_fallback"],
+    );
+
+    // Workspace groups sort by max member human prompt DESC, ignoring newer ws.updated_at from board/title edits
+    const sortedGroups = sortWorkspaceGroupsByRecentHumanPrompt(
+      [
+        { workspace_id: "ws_empty", title: "Empty", updated_at: "2026-12-01T18:00:00Z" },
+        { workspace_id: "ws_beta", title: "Beta", updated_at: "2026-12-01T17:00:00Z" },
+        { workspace_id: "ws_alpha", title: "Alpha", updated_at: "2026-12-01T09:00:00Z" },
+      ],
+      [peerNewerHuman, peerWorkerNoisy, peerLegacyFallback, peerBeta],
+    );
+    assert.deepEqual(
+      sortedGroups.map((g) => g.workspace_id),
+      ["ws_alpha", "ws_beta", "ws_empty"],
     );
   });
 });

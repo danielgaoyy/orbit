@@ -1505,6 +1505,7 @@ export interface AgentCardView {
   forked_from_agent_id?: string | null;
   forked_at_seq?: number | null;
   created_at_rfc3339?: string | null;
+  last_human_prompt_at_rfc3339?: string | null;
   updated_at_rfc3339: string;
   is_pinned: boolean;
   seen_seq: number;

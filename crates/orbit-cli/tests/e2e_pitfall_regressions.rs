@@ -1628,6 +1628,7 @@ fn make_seed_agent(agent_id: &str, ws_id: &str, cwd: &str, title: &str) -> Agent
         labels: HashMap::new(),
         attention: AttentionState::None,
         last_activity_at: Some(now),
+        last_human_prompt_at: None,
         queued_prompts: Vec::new(),
         read_seq: 0,
         is_pinned: false,

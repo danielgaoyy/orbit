@@ -330,6 +330,56 @@ fn parse_rfc3339_ms(raw: &str) -> i64 {
         .unwrap_or(0)
 }
 
+/// Effective timestamp (ms) used to order conversations in default `Recent` mode.
+/// Strictly prefers daemon-authoritative `last_human_prompt_at_rfc3339`, falling back to
+/// immutable `created_at_rfc3339` (or `0` when both are absent) and NEVER `updated_at_rfc3339`.
+/// Assistant replies, streaming finalization, worker receipts, permission/status changes,
+/// auto-naming, workspace moves, and board edits therefore never cause conversations to jump.
+pub fn effective_human_prompt_sort_ms(agent: &AgentCardView) -> i64 {
+    agent
+        .last_human_prompt_at_rfc3339
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(parse_rfc3339_ms)
+        .filter(|&ms| ms > 0)
+        .or_else(|| {
+            agent
+                .created_at_rfc3339
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(parse_rfc3339_ms)
+                .filter(|&ms| ms > 0)
+        })
+        .unwrap_or(0)
+}
+
+/// Canonical comparator for default `Recent` conversation ordering across sidebar unclassified
+/// lists, curated Workspace groups, and `HostDetailView.agents` (shared with iOS/Android/Harmony).
+/// Tie-breaks strictly by immutable `created_at_rfc3339` DESC then `agent_id` ASC (never
+/// `latest_seq` or `updated_at_rfc3339`) so streaming or worker events never flip tied rows.
+pub fn compare_agent_cards_by_recent_human_prompt(
+    a: &AgentCardView,
+    b: &AgentCardView,
+) -> std::cmp::Ordering {
+    let ta = effective_human_prompt_sort_ms(a);
+    let tb = effective_human_prompt_sort_ms(b);
+    tb.cmp(&ta)
+        .then_with(|| {
+            let ca = a
+                .created_at_rfc3339
+                .as_deref()
+                .map(parse_rfc3339_ms)
+                .unwrap_or(0);
+            let cb = b
+                .created_at_rfc3339
+                .as_deref()
+                .map(parse_rfc3339_ms)
+                .unwrap_or(0);
+            cb.cmp(&ca)
+        })
+        .then_with(|| a.agent_id.cmp(&b.agent_id))
+}
+
 pub fn resolve_branch_for_path(
     workspaces: &[WorkspaceSummary],
     discovered_projects: &[DiscoveredProject],
@@ -1189,12 +1239,11 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
                         .title
                         .to_lowercase()
                         .cmp(&b.agent.title.to_lowercase())
-                        .then_with(|| b.agent.latest_seq.cmp(&a.agent.latest_seq))
+                        .then_with(|| {
+                            compare_agent_cards_by_recent_human_prompt(&a.agent, &b.agent)
+                        })
                 } else {
-                    let ta = parse_rfc3339_ms(&a.agent.updated_at_rfc3339);
-                    let tb = parse_rfc3339_ms(&b.agent.updated_at_rfc3339);
-                    tb.cmp(&ta)
-                        .then_with(|| b.agent.latest_seq.cmp(&a.agent.latest_seq))
+                    compare_agent_cards_by_recent_human_prompt(&a.agent, &b.agent)
                 }
             });
 
@@ -1328,14 +1377,9 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
                 let has_conflict = host.workspace_conflict_ids.contains(&ws_id);
                 let sort_ts = convs
                     .iter()
-                    .map(|c| parse_rfc3339_ms(&c.agent.updated_at_rfc3339))
+                    .map(|c| effective_human_prompt_sort_ms(&c.agent))
                     .max()
-                    .unwrap_or(0)
-                    .max(
-                        ws_meta
-                            .map(|w| w.updated_at.timestamp_millis())
-                            .unwrap_or(0),
-                    );
+                    .unwrap_or(0);
                 curated_ws_list.push((
                     sort_ts,
                     SidebarWorkspaceGroupView {
@@ -1365,9 +1409,11 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
                         .to_lowercase()
                         .cmp(&wb.title.to_lowercase())
                         .then_with(|| tb.cmp(ta))
+                        .then_with(|| wa.workspace_id.cmp(&wb.workspace_id))
                 } else {
                     tb.cmp(ta)
                         .then_with(|| wa.title.to_lowercase().cmp(&wb.title.to_lowercase()))
+                        .then_with(|| wa.workspace_id.cmp(&wb.workspace_id))
                 }
             });
             group.workspaces = curated_ws_list.into_iter().map(|(_, w)| w).collect();
@@ -1654,6 +1700,7 @@ mod tests {
             labels: HashMap::new(),
             latest_seq: 5,
             created_at_rfc3339: None,
+            last_human_prompt_at_rfc3339: None,
             updated_at_rfc3339: updated_at_rfc3339.to_string(),
             is_pinned,
             seen_seq: if is_unread { 2 } else { 5 },
@@ -3233,5 +3280,248 @@ mod tests {
             assert_eq!(fw_ids, vec!["ws_unicode_shared"]);
             assert!(rk_ids.is_empty());
         }
+    }
+
+    #[test]
+    fn recent_sort_orders_threads_and_curated_workspaces_by_last_human_prompt_not_updated_at() {
+        let empty_git_repos: HashMap<String, GitReposInspectionView> = HashMap::new();
+        let empty_conflicts: HashSet<String> = HashSet::new();
+
+        // Curated workspace A has a newer human prompt (12:00) than workspace B (11:00),
+        // even though workspace B had a much newer board/title edit (`ws.updated_at` 15:00)
+        // and its member had a newer streaming/worker `updated_at` (14:00).
+        let ws_a = WorkspaceSummary {
+            workspace_id: "ws_a".into(),
+            title: "Alpha Group".into(),
+            cwd: "/repo".into(),
+            git_branch: Some("main".into()),
+            is_worktree: false,
+            updated_at: DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z")
+                .expect("ts")
+                .with_timezone(&chrono::Utc),
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: orbit_protocol::WorkspaceSetupStatus::Idle,
+            mission_goal: None,
+            project_root: Some("/repo".into()),
+            board_revision: 1,
+            title_locked: true,
+            auto_clustered: false,
+            is_curated: true,
+        };
+        let ws_b = WorkspaceSummary {
+            workspace_id: "ws_b".into(),
+            title: "Beta Group".into(),
+            cwd: "/repo".into(),
+            git_branch: Some("main".into()),
+            is_worktree: false,
+            updated_at: DateTime::parse_from_rfc3339("2026-12-01T15:00:00Z")
+                .expect("ts")
+                .with_timezone(&chrono::Utc),
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: orbit_protocol::WorkspaceSetupStatus::Idle,
+            mission_goal: None,
+            project_root: Some("/repo".into()),
+            board_revision: 9,
+            title_locked: true,
+            auto_clustered: false,
+            is_curated: true,
+        };
+        let ws_empty = WorkspaceSummary {
+            workspace_id: "ws_empty".into(),
+            title: "Empty Group".into(),
+            cwd: "/repo".into(),
+            git_branch: Some("main".into()),
+            is_worktree: false,
+            updated_at: DateTime::parse_from_rfc3339("2026-12-01T16:00:00Z")
+                .expect("ts")
+                .with_timezone(&chrono::Utc),
+            source_cwd: None,
+            base_ref: None,
+            parent_workspace_id: None,
+            archived_at: None,
+            background: false,
+            setup_status: orbit_protocol::WorkspaceSetupStatus::Idle,
+            mission_goal: None,
+            project_root: Some("/repo".into()),
+            board_revision: 12,
+            title_locked: true,
+            auto_clustered: false,
+            is_curated: true,
+        };
+
+        // Group A members:
+        // - a_newer_human: human prompt 12:00, updated_at 12:01, latest_seq 5
+        // - a_worker_noisy: human prompt 10:30, updated_at 14:30 (worker receipt/status), latest_seq 99
+        let mut a_newer_human = sample_agent(
+            "a_newer_human",
+            "/repo",
+            "2026-12-01T12:01:00Z",
+            false,
+            false,
+            false,
+            false,
+        );
+        a_newer_human.workspace_id = "ws_a".into();
+        a_newer_human.created_at_rfc3339 = Some("2026-12-01T09:00:00Z".into());
+        a_newer_human.last_human_prompt_at_rfc3339 = Some("2026-12-01T12:00:00Z".into());
+        a_newer_human.latest_seq = 5;
+
+        let mut a_worker_noisy = sample_agent(
+            "a_worker_noisy",
+            "/repo",
+            "2026-12-01T14:30:00Z",
+            false,
+            false,
+            false,
+            false,
+        );
+        a_worker_noisy.workspace_id = "ws_a".into();
+        a_worker_noisy.created_at_rfc3339 = Some("2026-12-01T09:30:00Z".into());
+        a_worker_noisy.last_human_prompt_at_rfc3339 = Some("2026-12-01T10:30:00Z".into());
+        a_worker_noisy.latest_seq = 99;
+
+        // Group B member: human prompt 11:00, updated_at 14:50
+        let mut b_member = sample_agent(
+            "b_member",
+            "/repo",
+            "2026-12-01T14:50:00Z",
+            false,
+            false,
+            false,
+            false,
+        );
+        b_member.workspace_id = "ws_b".into();
+        b_member.created_at_rfc3339 = Some("2026-12-01T08:00:00Z".into());
+        b_member.last_human_prompt_at_rfc3339 = Some("2026-12-01T11:00:00Z".into());
+
+        // Unclassified members:
+        // - u_prompted: human prompt 11:30, updated_at 11:31
+        // - u_legacy_fallback: no last_human_prompt_at, created_at 10:00, updated_at 15:30 (must NOT jump!)
+        // - u_tie_a & u_tie_b: identical last_human_prompt_at & created_at, u_tie_b has huge latest_seq (tie must stay deterministic by agent_id ASC!)
+        let mut u_prompted = sample_agent(
+            "u_prompted",
+            "/repo",
+            "2026-12-01T11:31:00Z",
+            false,
+            false,
+            false,
+            false,
+        );
+        u_prompted.workspace_id = "ws_inbox_1".into();
+        u_prompted.created_at_rfc3339 = Some("2026-12-01T08:00:00Z".into());
+        u_prompted.last_human_prompt_at_rfc3339 = Some("2026-12-01T11:30:00Z".into());
+
+        let mut u_legacy_fallback = sample_agent(
+            "u_legacy_fallback",
+            "/repo",
+            "2026-12-01T15:30:00Z",
+            false,
+            false,
+            false,
+            false,
+        );
+        u_legacy_fallback.workspace_id = "ws_inbox_2".into();
+        u_legacy_fallback.created_at_rfc3339 = Some("2026-12-01T10:00:00Z".into());
+        u_legacy_fallback.last_human_prompt_at_rfc3339 = None;
+
+        let mut u_tie_a = sample_agent(
+            "u_tie_a",
+            "/repo",
+            "2026-12-01T10:05:00Z",
+            false,
+            false,
+            false,
+            false,
+        );
+        u_tie_a.workspace_id = "ws_inbox_3".into();
+        u_tie_a.created_at_rfc3339 = Some("2026-12-01T09:00:00Z".into());
+        u_tie_a.last_human_prompt_at_rfc3339 = Some("2026-12-01T10:05:00Z".into());
+        u_tie_a.latest_seq = 1;
+
+        let mut u_tie_b = sample_agent(
+            "u_tie_b",
+            "/repo",
+            "2026-12-01T15:59:00Z",
+            false,
+            false,
+            false,
+            false,
+        );
+        u_tie_b.workspace_id = "ws_inbox_4".into();
+        u_tie_b.created_at_rfc3339 = Some("2026-12-01T09:00:00Z".into());
+        u_tie_b.last_human_prompt_at_rfc3339 = Some("2026-12-01T10:05:00Z".into());
+        u_tie_b.latest_seq = 500;
+
+        let view = build_fleet_sidebar(FleetSidebarParams {
+            revision: 1,
+            hosts: vec![SidebarHostInput {
+                host_id: "h1",
+                host_name: "Host1",
+                workspaces: &[ws_a, ws_b, ws_empty],
+                discovered_projects: &[],
+                agents: vec![
+                    (a_worker_noisy, 0),
+                    (a_newer_human, 0),
+                    (b_member, 0),
+                    (u_legacy_fallback, 0),
+                    (u_tie_b, 0),
+                    (u_tie_a, 0),
+                    (u_prompted, 0),
+                ],
+                active_git_branch: Some("main".into()),
+                git_repos_by_cwd: &empty_git_repos,
+                workspace_conflict_ids: &empty_conflicts,
+            }],
+            pinned_projects: &[],
+            project_order: &[],
+            sort: SidebarProjectSort::Recent,
+            filter: SidebarThreadFilter::All,
+            query: "",
+            active_host_id: None,
+            active_agent_id: None,
+            active_cwd: None,
+        });
+
+        let proj = &view.projects[0];
+        let ws_ids: Vec<&str> = proj
+            .workspaces
+            .iter()
+            .map(|w| w.workspace_id.as_str())
+            .collect();
+        assert_eq!(
+            ws_ids,
+            vec!["ws_a", "ws_b", "ws_empty"],
+            "curated workspaces must sort by max member last_human_prompt_at, not ws.updated_at or board edits"
+        );
+
+        let ws_a_members: Vec<&str> = proj.workspaces[0]
+            .conversations
+            .iter()
+            .map(|c| c.agent.agent_id.as_str())
+            .collect();
+        assert_eq!(
+            ws_a_members,
+            vec!["a_newer_human", "a_worker_noisy"],
+            "workspace members must sort by last_human_prompt_at, ignoring newer worker/status updated_at"
+        );
+
+        let unfiled_ids: Vec<&str> = proj
+            .unclassified_conversations
+            .iter()
+            .map(|c| c.agent.agent_id.as_str())
+            .collect();
+        assert_eq!(
+            unfiled_ids,
+            vec!["u_prompted", "u_tie_a", "u_tie_b", "u_legacy_fallback"],
+            "unclassified must sort by last_human_prompt_at DESC, deterministic tie-break by agent_id ASC (ignoring latest_seq), and stable created_at fallback (ignoring updated_at)"
+        );
     }
 }

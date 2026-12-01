@@ -459,6 +459,7 @@ mod tests {
                     auto_archive: false,
                     attention: orbit_protocol::AttentionState::Finished,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     archived_at: None,
                     labels: std::collections::HashMap::new(),
                     created_at: now,

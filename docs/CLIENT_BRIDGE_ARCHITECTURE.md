@@ -41,7 +41,7 @@ flowchart TD
   NAPI -->|"Delta Pull & Snapshot"| HarmonyUI["HarmonyOS ArkTS V2 Store"]
 ```
 
-Host detail agent cards expose the optional creation timestamp `created_at_rfc3339` across the three bridges. Desktop uses creation time to associate historical spawn calls with children when the transcript lacks an identity. Activity ordering continues to use `updated_at_rfc3339`.
+Host detail agent cards expose the optional creation timestamp `created_at_rfc3339` and monotonic last human prompt timestamp `last_human_prompt_at_rfc3339` across all bridges. Desktop uses creation time to associate historical spawn calls with children when the transcript lacks an identity. Default `Recent` conversation and curated workspace ordering (left sidebar unclassified list, workspace groups, and top peer strip via `HostDetailView.agents`) sorts strictly by `last_human_prompt_at_rfc3339` descending with immutable `created_at_rfc3339` fallback (and deterministic `agent_id` tie-breaking), so assistant replies, streaming finalization, worker notifications, status/permission transitions, auto-naming, workspace moves, and board edits never reorder threads; `Needs Attention` continues to order by `updated_at_rfc3339`, while `Pinned`, `Projects` manual order, and explicit `Manual`/`Alphabetical` modes retain their existing semantics.
 
 ### Pull-on-Notify Delta Flow
 

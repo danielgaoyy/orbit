@@ -19,6 +19,7 @@ import {
   MAX_CONCURRENT_FILE_PREFETCHES,
   isHeavyHoverPrefetchPath,
 } from "@/lib/file-prefetch";
+import { compareAgentsByRecentHumanPrompt } from "@/components/sidebar/sidebar-model";
 import {
   type ExternalEditorKind,
   type GitReviewView,
@@ -2769,11 +2770,16 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
               }
             : existingConv;
 
+          const shouldSortRecent = getState().sidebarProjectSort === "recent";
           const nextWorkspaces = proj.workspaces?.map((ws) => {
             const filtered = ws.conversations.filter((c) => c.agent.agent_id !== agentId);
             const nextConvs =
               targetWorkspaceId && ws.workspace_id === targetWorkspaceId
-                ? [...filtered, updatedConv]
+                ? shouldSortRecent
+                  ? [...filtered, updatedConv].sort((a, b) =>
+                      compareAgentsByRecentHumanPrompt(a.agent, b.agent),
+                    )
+                  : [...filtered, updatedConv]
                 : filtered;
             if (
               nextConvs.length === ws.conversations.length &&
@@ -2792,10 +2798,19 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
           const nextUnclassified =
             proj.unclassified_conversations !== undefined
               ? opts?.makeUnclassified
-                ? [
-                    ...proj.unclassified_conversations.filter((c) => c.agent.agent_id !== agentId),
-                    updatedConv,
-                  ]
+                ? shouldSortRecent
+                  ? [
+                      ...proj.unclassified_conversations.filter(
+                        (c) => c.agent.agent_id !== agentId,
+                      ),
+                      updatedConv,
+                    ].sort((a, b) => compareAgentsByRecentHumanPrompt(a.agent, b.agent))
+                  : [
+                      ...proj.unclassified_conversations.filter(
+                        (c) => c.agent.agent_id !== agentId,
+                      ),
+                      updatedConv,
+                    ]
                 : proj.unclassified_conversations.filter((c) => c.agent.agent_id !== agentId)
               : undefined;
 

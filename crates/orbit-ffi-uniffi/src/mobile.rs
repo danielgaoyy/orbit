@@ -591,6 +591,7 @@ pub struct AgentSummary {
     pub labels: HashMap<String, String>,
     pub attention: AttentionState,
     pub last_activity_at: Option<Rfc3339Timestamp>,
+    pub last_human_prompt_at: Option<Rfc3339Timestamp>,
     pub queued_prompts: Vec<QueuedPromptView>,
     pub read_seq: u64,
     pub is_pinned: bool,

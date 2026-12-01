@@ -354,16 +354,46 @@ describe("summarizeStageLiveActivity", () => {
     assert.equal(duplicateNativeId?.text, "1 timer waiting");
     assert.equal(duplicateNativeId?.secondaryHint, "Timer · 5m");
 
-    const dedupWakeupFallback = summarizeStageLiveActivity({
+    // Synthetic wakeup summary row parses explicit plural timer counts ("Waiting for 3 timers")
+    // and sums accurately with independent Orbit conditional_timers (never under-counting).
+    const syntheticMultiOnly = summarizeStageLiveActivity({
       runningSubagentsCount: 0,
       awaitingSubagentsCount: 0,
-      runningBackgroundTasks: [{ id: "wakeup:ag_1", kind: "wakeup", title: "Waiting for 1 timer" }],
+      runningBackgroundTasks: [{ id: "wakeup:ag_1", kind: "wakeup", title: "Waiting for 3 timers" }],
+      armedTimersCount: 0,
+      hasActiveGoal: false,
+      isForegroundRunning: false,
+    });
+    assert.equal(syntheticMultiOnly?.text, "3 timers waiting");
+    assert.equal(syntheticMultiOnly?.primarySection, "tasks");
+
+    const syntheticPlusConditional = summarizeStageLiveActivity({
+      runningSubagentsCount: 0,
+      awaitingSubagentsCount: 0,
+      runningBackgroundTasks: [{ id: "wakeup:ag_1", kind: "wakeup", title: "Waiting for 3 timers" }],
       armedTimersCount: 1,
       hasActiveGoal: false,
       isForegroundRunning: false,
     });
-    assert.equal(dedupWakeupFallback?.text, "1 timer waiting");
-    assert.equal(dedupWakeupFallback?.secondaryHint, null);
+    assert.equal(syntheticPlusConditional?.text, "4 timers waiting");
+    assert.equal(syntheticPlusConditional?.secondaryHint, null);
+    assert.equal(syntheticPlusConditional?.primarySection, "goals");
+
+    // When a concrete provider timer row IS present alongside a synthetic wakeup fallback,
+    // concrete entries take precedence without double-counting the synthetic row.
+    const concreteOverridesWakeup = summarizeStageLiveActivity({
+      runningSubagentsCount: 0,
+      awaitingSubagentsCount: 0,
+      runningBackgroundTasks: [
+        { id: "bg:task-1", kind: "timer", title: "Timer · 5m" },
+        { id: "wakeup:ag_1", kind: "wakeup", title: "Waiting for 1 timer" },
+      ],
+      armedTimersCount: 0,
+      hasActiveGoal: false,
+      isForegroundRunning: false,
+    });
+    assert.equal(concreteOverridesWakeup?.text, "1 timer waiting");
+    assert.equal(concreteOverridesWakeup?.secondaryHint, "Timer · 5m");
 
     // 3. A shell background task alongside a native timer shows each cleanly once.
     const mixed = summarizeStageLiveActivity({

@@ -1055,5 +1055,66 @@ describe("personal-agent-briefing-model", () => {
     nowMs += ACTIVITY_BACKOFF_SCHEDULE_MS[2] + 1;
     await coord.fetchHost("host_D", epochA, async () => []);
     assert.equal(coord.backoff.getState("host_D"), null);
+
+    // 6. Out-of-order mixed outcomes: gen=2 times out (5000ms) -> late gen=1 success MUST NOT clear backoff
+    let gen1Resolve!: (entries: PersonalAgentActivityEntry[]) => void;
+    let gen2Reject!: (err: Error) => void;
+    const pGen1 = coord.fetchHost(
+      "host_E",
+      epochA,
+      () => new Promise<PersonalAgentActivityEntry[]>((resolve) => { gen1Resolve = resolve; }),
+      { force: true },
+    );
+    const pGen2 = coord.fetchHost(
+      "host_E",
+      epochA,
+      () => new Promise<PersonalAgentActivityEntry[]>((_, reject) => { gen2Reject = reject; }),
+      { force: true },
+    );
+    gen2Reject(new Error("RPC timed out after 15s"));
+    await pGen2;
+    assert.equal(coord.getDelayMs("host_E"), ACTIVITY_BACKOFF_SCHEDULE_MS[0]);
+    gen1Resolve([entryFromA]);
+    await pGen1;
+    assert.equal(coord.getDelayMs("host_E"), ACTIVITY_BACKOFF_SCHEDULE_MS[0]);
+    assert.deepEqual(coord.getActivity("host_E"), []);
+
+    // 7. Out-of-order mixed failures: gen=2 hits unsupported -> late gen=1 timeout MUST NOT downgrade unsupported to 15000ms
+    let gen1RejectF!: (err: Error) => void;
+    let gen2RejectF!: (err: Error) => void;
+    const pF1 = coord.fetchHost(
+      "host_F",
+      epochB,
+      () => new Promise<PersonalAgentActivityEntry[]>((_, reject) => { gen1RejectF = reject; }),
+      { force: true },
+    );
+    const pF2 = coord.fetchHost(
+      "host_F",
+      epochB,
+      () => new Promise<PersonalAgentActivityEntry[]>((_, reject) => { gen2RejectF = reject; }),
+      { force: true },
+    );
+    gen2RejectF(
+      new Error("serialization error: unknown variant `list_personal_agent_activity`, expected known WireMessage variant"),
+    );
+    await pF2;
+    assert.equal(coord.backoff.getState("host_F")?.unsupported, true);
+    assert.equal(coord.getDelayMs("host_F"), null);
+    gen1RejectF(new Error("RPC timed out after 15s"));
+    await pF1;
+    assert.equal(coord.backoff.getState("host_F")?.unsupported, true);
+    assert.equal(coord.getDelayMs("host_F"), null);
+
+    // Even a subsequent forced manual timeout on the same epoch MUST NOT downgrade unsupported back to timed backoff
+    await coord.fetchHost(
+      "host_F",
+      epochB,
+      async () => {
+        throw new Error("RPC timed out after 15s");
+      },
+      { force: true },
+    );
+    assert.equal(coord.backoff.getState("host_F")?.unsupported, true);
+    assert.equal(coord.getDelayMs("host_F"), null);
   });
 });

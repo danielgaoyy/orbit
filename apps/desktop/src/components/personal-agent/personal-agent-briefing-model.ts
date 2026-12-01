@@ -663,7 +663,12 @@ export function createActivityFetchBackoffController(
     ): HostActivityBackoffEntry {
       const prev = byHost.get(hostId);
       const consecutiveFailures = (prev?.consecutiveFailures ?? 0) + 1;
-      if (isUnsupportedPersonalAgentActivityError(error)) {
+      // Once a host is proven unsupported on this epoch, never downgrade it back to a
+      // transient timed backoff on subsequent/late timeout errors until epoch changes or success.
+      if (
+        isUnsupportedPersonalAgentActivityError(error) ||
+        (prev?.unsupported && prev.hostEpoch === hostEpoch)
+      ) {
         const next: HostActivityBackoffEntry = {
           consecutiveFailures,
           nextAllowedAtMs: Number.POSITIVE_INFINITY,
@@ -722,7 +727,7 @@ export function createPersonalAgentActivityCoordinator(options?: {
   let loadingByHost: Record<string, boolean> = {};
   const inFlightByHost = new Map<string, Promise<void>>();
   const reqGenByHost = new Map<string, number>();
-  const lastSuccessGenByHost = new Map<string, number>();
+  const latestOutcomeGenByHost = new Map<string, number>();
 
   const emit = () => {
     onChange?.({ activityByHost, loadingByHost });
@@ -790,19 +795,22 @@ export function createPersonalAgentActivityCoordinator(options?: {
       const promise = (async () => {
         try {
           const entries = await fetcher(hostId);
-          const prevSuccess = lastSuccessGenByHost.get(hostId) ?? 0;
-          if (reqGen >= prevSuccess) {
-            lastSuccessGenByHost.set(hostId, reqGen);
+          // Ignore stale out-of-order responses whose generation precedes an already-settled
+          // newer outcome (success, backoff timeout, or unsupported circuit-breaker).
+          const latestOutcome = latestOutcomeGenByHost.get(hostId) ?? 0;
+          if (reqGen >= latestOutcome) {
+            latestOutcomeGenByHost.set(hostId, reqGen);
             backoff.recordSuccess(hostId);
           }
           if (reqGen === reqGenByHost.get(hostId)) {
             setHostResult(hostId, entries ?? EMPTY_HOST_ACTIVITY);
           }
         } catch (err) {
-          // Always account failures toward per-host backoff unless a strictly newer request
-          // for this same host has already succeeded.
-          const latestSuccess = lastSuccessGenByHost.get(hostId) ?? 0;
-          if (reqGen > latestSuccess) {
+          // Record failure unless a strictly newer request for this host has already settled
+          // an outcome; stale older failures never overwrite newer backoff/unsupported state.
+          const latestOutcome = latestOutcomeGenByHost.get(hostId) ?? 0;
+          if (reqGen >= latestOutcome) {
+            latestOutcomeGenByHost.set(hostId, reqGen);
             backoff.recordFailure(hostId, err, now(), hostEpoch);
           }
           if (reqGen === reqGenByHost.get(hostId)) {
@@ -823,7 +831,7 @@ export function createPersonalAgentActivityCoordinator(options?: {
       loadingByHost = {};
       inFlightByHost.clear();
       reqGenByHost.clear();
-      lastSuccessGenByHost.clear();
+      latestOutcomeGenByHost.clear();
       backoff.reset();
       emit();
     },

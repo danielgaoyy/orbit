@@ -91,7 +91,20 @@ function formatConciseTaskHint(task: StageActivityBackgroundTaskSummary | undefi
 function isSyntheticTimerWakeupTask(task: StageActivityBackgroundTaskSummary): boolean {
   if (task.kind !== "wakeup") return false;
   const title = task.title?.trim() ?? "";
-  return /\btimers?\b/i.test(title);
+  return /\btimers?\b/i.test(title) || /定时器|タイマー/.test(title);
+}
+
+function parseSyntheticTimerWakeupCount(task: StageActivityBackgroundTaskSummary): number {
+  const title = task.title?.trim() ?? "";
+  const match =
+    /\b(\d+)\s+timers?\b/i.exec(title) ??
+    /(\d+)\s*个?定时器/.exec(title) ??
+    /タイマー\s*(\d+)/.exec(title);
+  if (match) {
+    const parsed = Number.parseInt(match[1], 10);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return 1;
 }
 
 /**
@@ -103,10 +116,10 @@ function isSyntheticTimerWakeupTask(task: StageActivityBackgroundTaskSummary): b
  * standalone goals) so the stream never stacks a second animated status row beneath the live
  * step disclosure; blocking `awaiting_permission` subagents always surface immediately.
  *
- * Concrete provider-native timers (`kind === "timer"`, deduplicated by task `id`) and
- * Orbit `conditional_timers` (`armedTimersCount`) come from distinct sources and are summed
- * accurately, while synthetic `wakeup` timer fallbacks only apply when no concrete timer
- * exists from either source.
+ * Provider-native timers (`kind === "timer"` deduplicated by `id`, or synthetic `wakeup`
+ * summary fallback such as `"Waiting for 3 timers"` when concrete timer tool rows are not in
+ * the loaded tail) and Orbit `conditional_timers` (`armedTimersCount`) represent independent
+ * sources and are summed accurately.
  */
 export function summarizeStageLiveActivity(
   input: StageLiveActivityInput,
@@ -136,8 +149,11 @@ export function summarizeStageLiveActivity(
   }
   const bgCount = nonTimerBgTasks.length;
   const conditionalTimers = isForegroundRunning ? 0 : Math.max(0, Math.floor(input.armedTimersCount));
-  const concreteTimerCount = conditionalTimers + concreteTimerTasks.length;
-  const armedTimers = concreteTimerCount > 0 ? concreteTimerCount : wakeupTimerTasks.length;
+  const providerTimerCount =
+    concreteTimerTasks.length > 0
+      ? concreteTimerTasks.length
+      : wakeupTimerTasks.reduce((sum, task) => sum + parseSyntheticTimerWakeupCount(task), 0);
+  const armedTimers = conditionalTimers + providerTimerCount;
   const showGoal =
     !isForegroundRunning &&
     input.hasActiveGoal &&

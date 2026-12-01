@@ -254,6 +254,14 @@ pub fn validate_workspace_file_path(
     Ok((normalized_rel, root))
 }
 
+fn format_timer_notification_message_id(timer_id: &str) -> String {
+    if timer_id.starts_with("tmr_") {
+        timer_id.to_string()
+    } else {
+        format!("tmr_{timer_id}")
+    }
+}
+
 pub struct ConditionalTimerEngine {
     store: Arc<OrbitStore>,
     orchestrator: Arc<AgentOrchestrator>,
@@ -274,7 +282,7 @@ impl ConditionalTimerEngine {
                 let (_, ack_rx) = delivery
                     .enqueue(QueuedAgentMessage {
                         recipient_id: timer.agent_id.clone(),
-                        message_id: format!("tmr_{}", timer.timer_id),
+                        message_id: format_timer_notification_message_id(&timer.timer_id),
                         source: AgentPromptSource {
                             kind: AgentMessageKind::Heartbeat,
                             source_agent_id: None,
@@ -1850,5 +1858,21 @@ mod tests {
         assert_eq!(canceled[0].timer_id, timer.timer_id);
         assert_eq!(canceled[0].state, ConditionalTimerState::CanceledEarly);
         assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn timer_notification_message_id_avoids_double_tmr_prefix() {
+        let generated_id = format!("tmr_{}", &Uuid::new_v4().simple().to_string()[..10]);
+        let msg_id = format_timer_notification_message_id(&generated_id);
+        assert_eq!(msg_id, generated_id);
+        assert!(!msg_id.starts_with("tmr_tmr_"));
+        assert_eq!(
+            format_timer_notification_message_id("tmr_f22fe3207e"),
+            "tmr_f22fe3207e"
+        );
+        assert_eq!(
+            format_timer_notification_message_id("f22fe3207e"),
+            "tmr_f22fe3207e"
+        );
     }
 }

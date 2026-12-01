@@ -4364,8 +4364,8 @@ async fn execute_tool_inner_ops(
                 authorize_agent_control(&rt.store, caller_agent_id, &agent_id)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 let is_self_call = caller_agent_id == Some(agent_id.as_str());
-                rt.goals
-                    .start_goal(StartGoalSpec {
+                Box::pin(
+                    rt.goals.start_goal(StartGoalSpec {
                         agent_id,
                         objective,
                         criteria,
@@ -4379,9 +4379,10 @@ async fn execute_tool_inner_ops(
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
                         from_human: false,
-                    })
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                    }),
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?
             };
 
             Ok(json!({

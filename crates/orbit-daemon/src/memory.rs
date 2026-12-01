@@ -908,33 +908,51 @@ impl MemoryEngine {
             .filter(|p| p.starts_with(PREFIX))
             .cloned()
             .collect();
-        self.workspace_after_events(cwd, memory_events, move |e, root| {
-            let changed: Vec<_> = normalized
-                .into_iter()
-                .filter(|p| !p.starts_with(PREFIX))
-                .collect();
-            if changed.is_empty() {
-                return Ok(());
-            }
-            let confirmed = e.store.confirmed_memories_for_paths(root, &changed)?;
-            if confirmed.is_empty() {
-                return Ok(());
-            }
-            let now = Utc::now().timestamp_millis();
-            for mut item in confirmed {
-                item.status = MemoryStatus::NeedsRevalidation;
-                item.updated_at_ms = now;
-                if let Err(error) = write_md(root, &item, false) {
-                    tracing::warn!(id = %item.id, %error, "failed to update memory file status to needs_revalidation");
-                    continue;
+        let res = self
+            .workspace_after_events(cwd, memory_events, move |e, root| {
+                let changed: Vec<_> = normalized
+                    .into_iter()
+                    .filter(|p| !p.starts_with(PREFIX))
+                    .collect();
+                if changed.is_empty() {
+                    return Ok(());
                 }
-                if let Err(error) = e.store.index_project_memory(&item) {
-                    tracing::warn!(id = %item.id, %error, "failed to reindex memory after revalidation");
+                let confirmed = e.store.confirmed_memories_for_paths(root, &changed)?;
+                if confirmed.is_empty() {
+                    return Ok(());
                 }
+                let now = Utc::now().timestamp_millis();
+                for mut item in confirmed {
+                    item.status = MemoryStatus::NeedsRevalidation;
+                    item.updated_at_ms = now;
+                    if let Err(error) = write_md(root, &item, false) {
+                        tracing::warn!(id = %item.id, %error, "failed to update memory file status to needs_revalidation");
+                        continue;
+                    }
+                    if let Err(error) = e.store.index_project_memory(&item) {
+                        tracing::warn!(id = %item.id, %error, "failed to reindex memory after revalidation");
+                    }
+                }
+                Ok(())
+            })
+            .await;
+        match res {
+            Ok(()) => Ok(()),
+            Err(err)
+                if err
+                    .chain()
+                    .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+                    .any(|io_err| io_err.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                tracing::debug!(
+                    cwd = %cwd,
+                    %err,
+                    "ignoring project memory change event for deleted workspace directory"
+                );
+                Ok(())
             }
-            Ok(())
-        })
-        .await
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn build_confirmed_memory_context(

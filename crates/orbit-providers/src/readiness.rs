@@ -223,34 +223,9 @@ fn probe_claude_auth(
         return ProviderAuthStatus::Authenticated;
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = std::process::Command::new("security")
-            .args([
-                "find-generic-password",
-                "-w",
-                "-s",
-                "Claude Code-credentials",
-            ])
-            .output()
-            && out.status.success()
-        {
-            let raw = String::from_utf8_lossy(&out.stdout);
-            if let Ok(creds) = serde_json::from_str::<Value>(raw.trim()) {
-                let has_oauth = creds.get("claudeAiOauth").is_some_and(|v| {
-                    v.get("accessToken").is_some_and(json_string_non_empty)
-                        || json_object_non_empty(v)
-                });
-                let has_direct_token = creds.get("accessToken").is_some_and(json_string_non_empty)
-                    || creds.get("refreshToken").is_some_and(json_string_non_empty)
-                    || creds.get("apiKey").is_some_and(json_string_non_empty);
-                if has_oauth || has_direct_token {
-                    return ProviderAuthStatus::Authenticated;
-                }
-            }
-        }
-    }
-
+    // Do NOT invoke `security find-generic-password` here: background readiness probes must
+    // never read macOS Keychain secrets, which triggers repeated Keychain ACL prompts after
+    // app upgrades or ad-hoc re-signing.
     ProviderAuthStatus::Unauthenticated
 }
 
@@ -847,6 +822,67 @@ mod tests {
             assert!(entry.installed);
             assert_eq!(entry.auth_status, ProviderAuthStatus::Authenticated);
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn claude_auth_probe_checks_local_files_and_env_only() {
+        let tmp = make_temp_dir("claude_local_only");
+        let home_dir = tmp.join("home");
+        let cfg_dir = home_dir.join(".claude");
+        std::fs::create_dir_all(&cfg_dir).expect("mkdir .claude");
+
+        let empty_env = |_k: &str| -> Option<String> { None };
+
+        // No env vars and no local Claude auth files -> must stay Unauthenticated without
+        // querying macOS Keychain.
+        assert_eq!(
+            probe_claude_auth(Some(&home_dir), &empty_env),
+            ProviderAuthStatus::Unauthenticated
+        );
+
+        // `.credentials.json` with valid OAuth token -> Authenticated
+        std::fs::write(
+            cfg_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"tok-local"}}"#,
+        )
+        .expect("write .credentials.json");
+        assert_eq!(
+            probe_claude_auth(Some(&home_dir), &empty_env),
+            ProviderAuthStatus::Authenticated
+        );
+        std::fs::remove_file(cfg_dir.join(".credentials.json")).expect("rm .credentials.json");
+
+        // `settings.json` with `apiKeyHelper` -> Authenticated
+        std::fs::write(
+            cfg_dir.join("settings.json"),
+            r#"{"apiKeyHelper":"/usr/local/bin/claude-key"}"#,
+        )
+        .expect("write settings.json");
+        assert_eq!(
+            probe_claude_auth(Some(&home_dir), &empty_env),
+            ProviderAuthStatus::Authenticated
+        );
+        std::fs::remove_file(cfg_dir.join("settings.json")).expect("rm settings.json");
+
+        // `~/.claude.json` with `oauthAccount` -> Authenticated
+        std::fs::write(
+            home_dir.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"acct-123"}}"#,
+        )
+        .expect("write .claude.json");
+        assert_eq!(
+            probe_claude_auth(Some(&home_dir), &empty_env),
+            ProviderAuthStatus::Authenticated
+        );
+        std::fs::remove_file(home_dir.join(".claude.json")).expect("rm .claude.json");
+
+        // Back to Unauthenticated once local files are removed
+        assert_eq!(
+            probe_claude_auth(Some(&home_dir), &empty_env),
+            ProviderAuthStatus::Unauthenticated
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

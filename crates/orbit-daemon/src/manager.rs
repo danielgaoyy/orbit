@@ -34749,13 +34749,13 @@ mod fast_mode_orchestrator_tests {
                 .flush_queued_user_prompt_now_with_policy(aid, qid, true)
                 .await
                 .expect_err("R12-03: directory-blocked JSONL MUST fail first flush");
+            let err_first_lower = err_first.to_string().to_ascii_lowercase();
             assert!(
-                err_first
-                    .to_string()
-                    .to_ascii_lowercase()
-                    .contains("directory")
-                    || err_first.to_string().contains("21"),
-                "expected directory I/O error, got: {err_first}"
+                err_first_lower.contains("directory")
+                    || err_first_lower.contains("21")
+                    || err_first_lower.contains("access is denied")
+                    || err_first_lower.contains("os error 5"),
+                "expected directory/access I/O error, got: {err_first}"
             );
 
             // Drop old orchestrator & store completely (simulating daemon crash/restart!).

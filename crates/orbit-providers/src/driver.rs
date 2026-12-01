@@ -4552,10 +4552,7 @@ fn verify_private_regular_file(path: &std::path::Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
-    true
+    !meta.file_type().is_symlink() && meta.is_file()
 }
 
 /// Streaming O(1)-RAM inspection of a deterministic pending attribution journal file (R27-01 /

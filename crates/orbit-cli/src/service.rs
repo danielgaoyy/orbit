@@ -697,27 +697,24 @@ fn is_transient_launch_agent_path(path: &Path) -> bool {
 }
 
 fn sanitize_launch_agent_path_env(path_env: &str) -> String {
-    let mut entries: Vec<PathBuf> = Vec::new();
-    for part in std::env::split_paths(path_env) {
-        if is_transient_launch_agent_path(&part) {
+    // LaunchAgent plists always target macOS POSIX `PATH` (`:`-delimited), so split and join
+    // explicitly on `:` instead of host `std::env::split_paths` (which uses `;` on Windows).
+    let mut entries: Vec<String> = Vec::new();
+    for raw_part in path_env.split(':') {
+        let trimmed = raw_part.trim();
+        if trimmed.is_empty() || is_transient_launch_agent_path(Path::new(trimmed)) {
             continue;
         }
-        let cleaned = {
-            let s = part.to_string_lossy();
-            let trimmed = s.trim();
-            if trimmed.len() > 1 {
-                PathBuf::from(trimmed.trim_end_matches('/'))
-            } else {
-                PathBuf::from(trimmed)
-            }
+        let cleaned = if trimmed.len() > 1 {
+            trimmed.trim_end_matches('/').to_string()
+        } else {
+            trimmed.to_string()
         };
-        if !cleaned.as_os_str().is_empty() && !entries.contains(&cleaned) {
+        if !cleaned.is_empty() && !entries.contains(&cleaned) {
             entries.push(cleaned);
         }
     }
-    std::env::join_paths(&entries)
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|_| path_env.to_string())
+    entries.join(":")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

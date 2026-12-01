@@ -7741,6 +7741,8 @@ data class AgentSummary (
     , 
     var `lastActivityAt`: Rfc3339Timestamp?
     , 
+    var `lastHumanPromptAt`: Rfc3339Timestamp?
+    , 
     var `queuedPrompts`: List<QueuedPromptView>
     , 
     var `readSeq`: kotlin.ULong
@@ -7799,6 +7801,7 @@ public object FfiConverterTypeAgentSummary: FfiConverterRustBuffer<AgentSummary>
             FfiConverterMapStringString.read(buf),
             FfiConverterTypeAttentionState.read(buf),
             FfiConverterOptionalTypeRfc3339Timestamp.read(buf),
+            FfiConverterOptionalTypeRfc3339Timestamp.read(buf),
             FfiConverterSequenceTypeQueuedPromptView.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterBoolean.read(buf),
@@ -7836,6 +7839,7 @@ public object FfiConverterTypeAgentSummary: FfiConverterRustBuffer<AgentSummary>
             FfiConverterMapStringString.allocationSize(value.`labels`) +
             FfiConverterTypeAttentionState.allocationSize(value.`attention`) +
             FfiConverterOptionalTypeRfc3339Timestamp.allocationSize(value.`lastActivityAt`) +
+            FfiConverterOptionalTypeRfc3339Timestamp.allocationSize(value.`lastHumanPromptAt`) +
             FfiConverterSequenceTypeQueuedPromptView.allocationSize(value.`queuedPrompts`) +
             FfiConverterULong.allocationSize(value.`readSeq`) +
             FfiConverterBoolean.allocationSize(value.`isPinned`) +
@@ -7872,6 +7876,7 @@ public object FfiConverterTypeAgentSummary: FfiConverterRustBuffer<AgentSummary>
             FfiConverterMapStringString.write(value.`labels`, buf)
             FfiConverterTypeAttentionState.write(value.`attention`, buf)
             FfiConverterOptionalTypeRfc3339Timestamp.write(value.`lastActivityAt`, buf)
+            FfiConverterOptionalTypeRfc3339Timestamp.write(value.`lastHumanPromptAt`, buf)
             FfiConverterSequenceTypeQueuedPromptView.write(value.`queuedPrompts`, buf)
             FfiConverterULong.write(value.`readSeq`, buf)
             FfiConverterBoolean.write(value.`isPinned`, buf)
@@ -8478,6 +8483,8 @@ data class FfiAgentCard (
     , 
     var `createdAtRfc3339`: kotlin.String?
     , 
+    var `lastHumanPromptAtRfc3339`: kotlin.String?
+    , 
     var `updatedAtRfc3339`: kotlin.String
     , 
     var `isPinned`: kotlin.Boolean
@@ -8535,6 +8542,7 @@ public object FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard>
             FfiConverterOptionalString.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterULong.read(buf),
@@ -8574,6 +8582,7 @@ public object FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard>
             FfiConverterOptionalString.allocationSize(value.`attentionLabel`) +
             FfiConverterULong.allocationSize(value.`latestSeq`) +
             FfiConverterOptionalString.allocationSize(value.`createdAtRfc3339`) +
+            FfiConverterOptionalString.allocationSize(value.`lastHumanPromptAtRfc3339`) +
             FfiConverterString.allocationSize(value.`updatedAtRfc3339`) +
             FfiConverterBoolean.allocationSize(value.`isPinned`) +
             FfiConverterULong.allocationSize(value.`seenSeq`) +
@@ -8612,6 +8621,7 @@ public object FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard>
             FfiConverterOptionalString.write(value.`attentionLabel`, buf)
             FfiConverterULong.write(value.`latestSeq`, buf)
             FfiConverterOptionalString.write(value.`createdAtRfc3339`, buf)
+            FfiConverterOptionalString.write(value.`lastHumanPromptAtRfc3339`, buf)
             FfiConverterString.write(value.`updatedAtRfc3339`, buf)
             FfiConverterBoolean.write(value.`isPinned`, buf)
             FfiConverterULong.write(value.`seenSeq`, buf)

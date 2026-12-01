@@ -2404,6 +2404,7 @@ mod tests {
             labels: std::collections::HashMap::new(),
             attention: orbit_protocol::AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: vec![],
             read_seq: 2,
             is_pinned: false,

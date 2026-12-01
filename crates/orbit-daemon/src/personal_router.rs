@@ -1791,6 +1791,7 @@ fn build_router_create_spec(
         parent_agent_id: None,
         parent_host_id: None,
         initial_prompt_source: None,
+        initial_prompt_from_human: false,
         profile_id: None,
         background: false,
         auto_archive: false,

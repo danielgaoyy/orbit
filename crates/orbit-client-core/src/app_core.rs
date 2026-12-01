@@ -2679,7 +2679,7 @@ impl OrbitAppCore {
                 agent_to_card_view_with_timers(a, pref, has_running_subagents, has_armed_cond_timer)
             })
             .collect();
-        agents.sort_by(|a, b| b.updated_at_rfc3339.cmp(&a.updated_at_rfc3339));
+        agents.sort_by(crate::sidebar::compare_agent_cards_by_recent_human_prompt);
         Some(HostDetailView {
             revision: rev,
             host: state.to_card(),
@@ -7143,10 +7143,18 @@ impl OrbitAppCore {
                 }
                 WireMessage::AgentsSnapshot { agents, .. } => {
                     // Keep any 0ms optimistic `opt_*` sessions while refreshing server-confirmed ones
-                    let prev_agents: HashMap<String, (u64, u64)> = state
+                    let prev_agents: HashMap<
+                        String,
+                        (u64, u64, Option<chrono::DateTime<chrono::Utc>>),
+                    > = state
                         .agents
                         .iter()
-                        .map(|(k, v)| (k.clone(), (v.timeline_epoch, v.latest_seq)))
+                        .map(|(k, v)| {
+                            (
+                                k.clone(),
+                                (v.timeline_epoch, v.latest_seq, v.last_human_prompt_at),
+                            )
+                        })
                         .collect();
                     let is_initial_hydration = !state.initial_agents_hydrated;
                     let sync_pin_authoritative = state.host_sync_supported;
@@ -7156,12 +7164,16 @@ impl OrbitAppCore {
                         reconcile_pending_queue_ops(state, &mut a);
                         let ag_id = a.agent_id.clone();
                         let prev = prev_agents.get(&ag_id).copied();
+                        if let Some((_, _, prev_human_ts)) = prev {
+                            a.last_human_prompt_at =
+                                merge_monotonic_opt_utc(prev_human_ts, a.last_human_prompt_at);
+                        }
                         let local_max_seq = state
                             .timelines
                             .get(&ag_id)
                             .and_then(|evs| evs.iter().map(|e| e.seq).max())
                             .unwrap_or(0);
-                        let epoch_advanced = prev.is_some_and(|(ep, _)| a.timeline_epoch > ep);
+                        let epoch_advanced = prev.is_some_and(|(ep, _, _)| a.timeline_epoch > ep);
                         let seq_regressed = (is_initial_hydration || prev.is_none())
                             && local_max_seq > 0
                             && a.latest_seq < local_max_seq;
@@ -7177,7 +7189,7 @@ impl OrbitAppCore {
                             stale_replica_agents.push((ag_id.clone(), had_mem));
                             push_notify_timeline(ag_id.clone());
                         } else {
-                            if let Some((prev_ep, _)) = prev
+                            if let Some((prev_ep, _, _)) = prev
                                 && a.timeline_epoch < prev_ep
                             {
                                 a.timeline_epoch = prev_ep;
@@ -7299,6 +7311,17 @@ impl OrbitAppCore {
                     }
                     state.mark_stage_dirty(&ag_id, 0, true);
                     state.last_created_agent_id = Some(ag_id.clone());
+                    let mut agent = agent;
+                    if let Some(prev_human_ts) = state
+                        .agents
+                        .get(&ag_id)
+                        .and_then(|a| a.last_human_prompt_at)
+                    {
+                        agent.last_human_prompt_at = merge_monotonic_opt_utc(
+                            Some(prev_human_ts),
+                            agent.last_human_prompt_at,
+                        );
+                    }
                     state.agents.insert(ag_id.clone(), agent.clone());
                     forked_to_persist = Some((agent, workspace.clone()));
                     auto_subscribe_agent = Some(ag_id.clone());
@@ -7355,6 +7378,11 @@ impl OrbitAppCore {
                     let prev_epoch = prev_summary.map(|a| a.timeline_epoch);
                     let prev_pinned = prev_summary.map(|a| a.is_pinned);
                     let prev_parent_id = prev_summary.and_then(|a| a.parent_agent_id.clone());
+                    let prev_human_prompt_at = prev_summary.and_then(|a| a.last_human_prompt_at);
+                    agent.last_human_prompt_at =
+                        merge_monotonic_opt_utc(prev_human_prompt_at, agent.last_human_prompt_at);
+                    let human_prompt_ts_changed = prev_summary
+                        .is_none_or(|prev| prev.last_human_prompt_at != agent.last_human_prompt_at);
                     let stage_fields_unchanged =
                         prev_summary.is_some_and(|prev| agent_stage_meta_unchanged(prev, &agent));
                     let unread_badge_changed = prev_summary.is_none_or(|prev| {
@@ -7438,7 +7466,11 @@ impl OrbitAppCore {
                             false
                         };
                     state.agents.insert(ag_id.clone(), agent);
-                    if !stage_fields_unchanged || unread_badge_changed || perms_pruned {
+                    if !stage_fields_unchanged
+                        || unread_badge_changed
+                        || perms_pruned
+                        || human_prompt_ts_changed
+                    {
                         notify_fleet = true;
                         notify_host = true;
                     }
@@ -8010,6 +8042,17 @@ impl OrbitAppCore {
                     persist_has_older = Some((ag_id.clone(), false));
                     state.mark_stage_dirty(&ag_id, 0, true);
                     state.rewound_agents.insert(ag_id.clone());
+                    let mut agent = agent;
+                    if let Some(prev_human_ts) = state
+                        .agents
+                        .get(&ag_id)
+                        .and_then(|a| a.last_human_prompt_at)
+                    {
+                        agent.last_human_prompt_at = merge_monotonic_opt_utc(
+                            Some(prev_human_ts),
+                            agent.last_human_prompt_at,
+                        );
+                    }
                     state.agents.insert(ag_id.clone(), agent.clone());
                     rewound_to_persist = Some((agent, ordered, restored_files > 0, is_complete));
                     if !is_complete {
@@ -12189,6 +12232,7 @@ impl OrbitAppCore {
                 attention: AttentionState::None,
                 archived_at: None,
                 last_activity_at: Some(now),
+                last_human_prompt_at: None,
                 queued_prompts: Vec::new(),
                 labels: HashMap::new(),
                 latest_seq: 0,
@@ -29619,8 +29663,20 @@ fn agent_status_is_foreground_running(status: &AgentStatus) -> bool {
     }
 }
 
+fn merge_monotonic_opt_utc(
+    prev: Option<chrono::DateTime<chrono::Utc>>,
+    incoming: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    match (prev, incoming) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
 /// Returns true if all stage/card-relevant fields of `AgentSummary` are unchanged
-/// (ignoring `read_seq`, `updated_at`, and `last_activity_at`).
+/// (ignoring `read_seq`, `updated_at`, `last_activity_at`, and `last_human_prompt_at`).
 fn agent_stage_meta_unchanged(prev: &AgentSummary, next: &AgentSummary) -> bool {
     prev.workspace_id == next.workspace_id
         && prev.cwd == next.cwd
@@ -30649,6 +30705,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                 }],
             },
@@ -30773,6 +30830,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                 },
             );
@@ -31083,6 +31141,7 @@ mod tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: None,
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
         };
         let offer = PairingOffer {
@@ -31425,6 +31484,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: None,
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                 },
             );
@@ -31608,6 +31668,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: None,
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                 },
                 to_before_seq: 4,
@@ -31698,6 +31759,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::Permission,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     read_seq: 0,
                     is_pinned: false,
                     pinned_order: 0,
@@ -31851,6 +31913,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: None,
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                 }],
             },
@@ -31900,6 +31963,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: None,
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                 },
             );
@@ -31942,6 +32006,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: None,
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                 },
             },
@@ -33526,6 +33591,7 @@ mod tests {
                 labels: HashMap::new(),
                 attention: AttentionState::None,
                 last_activity_at: None,
+                last_human_prompt_at: None,
                 queued_prompts: Vec::new(),
             },
         );
@@ -33706,6 +33772,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: None,
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                 },
             );
@@ -33761,6 +33828,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: None,
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                 },
             },
@@ -33840,6 +33908,7 @@ mod tests {
             labels: HashMap::new(),
             attention: AttentionState::Finished,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -34426,6 +34495,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 9,
                     is_pinned: false,
@@ -34511,6 +34581,7 @@ mod tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq,
             is_pinned: false,
@@ -34625,6 +34696,7 @@ mod tests {
                         labels: HashMap::new(),
                         attention: AttentionState::None,
                         last_activity_at: Some(now),
+                        last_human_prompt_at: None,
                         queued_prompts: Vec::new(),
                         read_seq: 1,
                         is_pinned: false,
@@ -35386,6 +35458,7 @@ mod tests {
                 labels: HashMap::new(),
                 attention: AttentionState::None,
                 last_activity_at: Some(now),
+                last_human_prompt_at: None,
                 read_seq: 10,
                 is_pinned: false,
                 pinned_order: 0,
@@ -35599,6 +35672,7 @@ mod tests {
                 labels: HashMap::new(),
                 attention: AttentionState::None,
                 last_activity_at: Some(now),
+                last_human_prompt_at: None,
                 read_seq: 2,
                 is_pinned: false,
                 pinned_order: 0,
@@ -35653,6 +35727,7 @@ mod tests {
                 labels: HashMap::new(),
                 attention: AttentionState::None,
                 last_activity_at: Some(now),
+                last_human_prompt_at: None,
                 read_seq: 1,
                 is_pinned: false,
                 pinned_order: 0,
@@ -35957,6 +36032,7 @@ mod tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -36220,6 +36296,7 @@ mod tests {
             labels: HashMap::from([("orbit.worktree_branch".into(), "orbit/fork-auth".into())]),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 12,
             is_pinned: false,
@@ -36604,6 +36681,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: None,
+                    last_human_prompt_at: None,
                     read_seq: 0,
                     is_pinned: false,
                     pinned_order: 0,
@@ -36963,6 +37041,7 @@ mod tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: None,
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
         };
 
@@ -37610,6 +37689,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: None,
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                 },
             );
@@ -37749,6 +37829,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: None,
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                 },
                 events: (1..=3u64)
@@ -37876,6 +37957,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: None,
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                 },
             );
@@ -38204,6 +38286,7 @@ mod tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 5,
             is_pinned: false,
@@ -38323,6 +38406,7 @@ mod tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -39948,6 +40032,7 @@ mod tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 1,
             is_pinned: false,
@@ -47550,6 +47635,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 10,
                     is_pinned: false,
@@ -47669,6 +47755,7 @@ mod tests {
                 labels,
                 attention: AttentionState::None,
                 last_activity_at: Some(now),
+                last_human_prompt_at: None,
                 queued_prompts: Vec::new(),
                 read_seq: 10,
                 is_pinned: false,
@@ -47798,6 +47885,146 @@ mod tests {
             core.personal_agent_briefing(None).counts.needs_you,
             0,
             "Personal Agent needs_you count must drop to 0 once cross-host subagents are cascaded"
+        );
+    }
+
+    #[test]
+    fn host_detail_agents_and_monotonic_human_prompt_merge_stay_consistent_across_reconnect() {
+        let core = OrbitAppCore::open_in_memory().expect("core");
+        let host_id = "host_sort_test";
+        let t_create_a = chrono::DateTime::parse_from_rfc3339("2026-12-01T08:00:00Z")
+            .expect("ts")
+            .with_timezone(&chrono::Utc);
+        let t_create_b = chrono::DateTime::parse_from_rfc3339("2026-12-01T09:00:00Z")
+            .expect("ts")
+            .with_timezone(&chrono::Utc);
+        let t_human_a = chrono::DateTime::parse_from_rfc3339("2026-12-01T11:00:00Z")
+            .expect("ts")
+            .with_timezone(&chrono::Utc);
+        let t_human_b = chrono::DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z")
+            .expect("ts")
+            .with_timezone(&chrono::Utc);
+        let t_noise_b = chrono::DateTime::parse_from_rfc3339("2026-12-01T15:00:00Z")
+            .expect("ts")
+            .with_timezone(&chrono::Utc);
+
+        let mk_ag =
+            |id: &str,
+             created: chrono::DateTime<chrono::Utc>,
+             updated: chrono::DateTime<chrono::Utc>,
+             human: Option<chrono::DateTime<chrono::Utc>>| AgentSummary {
+                agent_id: id.into(),
+                workspace_id: "ws_peer".into(),
+                cwd: "/repo".into(),
+                title: id.into(),
+                provider: ProviderKind::ClaudeCode,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode: SessionMode::AcceptEdits,
+                status: AgentStatus::Idle,
+                parent_agent_id: None,
+                parent_host_id: None,
+                latest_seq: 1,
+                timeline_epoch: 0,
+                created_at: created,
+                updated_at: updated,
+                archived_at: None,
+                background: false,
+                auto_archive: false,
+                profile_id: None,
+                labels: HashMap::new(),
+                attention: AttentionState::None,
+                last_activity_at: Some(updated),
+                last_human_prompt_at: human,
+                queued_prompts: Vec::new(),
+                read_seq: 1,
+                is_pinned: false,
+                pinned_order: 0,
+                handle: None,
+                cluster_suggestion: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                acp_agent_id: None,
+            };
+
+        {
+            let mut guard = core.hosts.write().expect("hosts write");
+            let host = HostMemoryState::new(SavedHostProfile {
+                host_id: host_id.into(),
+                hostname: "test-host".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: "pk_sort".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: String::new(),
+                pairing_secret_updated_at_ms: 0,
+                state: HostConnectionState::OnlineDirect,
+            });
+            guard.insert(host_id.into(), host);
+        }
+
+        // Initial snapshot: ag_a has newer last_human_prompt_at (11:00) than ag_b (10:00),
+        // while ag_b has a much newer updated_at (15:00).
+        core.handle_inbound_wire(
+            host_id,
+            WireMessage::AgentsSnapshot {
+                request_id: Uuid::new_v4(),
+                agents: vec![
+                    mk_ag("ag_b", t_create_b, t_noise_b, Some(t_human_b)),
+                    mk_ag("ag_a", t_create_a, t_human_a, Some(t_human_a)),
+                ],
+            },
+        );
+
+        let detail = core.host_detail(host_id).expect("detail");
+        let order: Vec<&str> = detail.agents.iter().map(|a| a.agent_id.as_str()).collect();
+        assert_eq!(
+            order,
+            vec!["ag_a", "ag_b"],
+            "HostDetailView.agents (consumed by iOS/Android/Harmony peer lists) must sort by last_human_prompt_at DESC"
+        );
+
+        // Stale AgentUpdated / reconnect snapshot with None or older last_human_prompt_at must NEVER regress ag_a.
+        core.handle_inbound_wire(
+            host_id,
+            WireMessage::AgentUpdated {
+                agent: mk_ag("ag_a", t_create_a, t_noise_b, Some(t_human_b)),
+            },
+        );
+        core.handle_inbound_wire(
+            host_id,
+            WireMessage::AgentsSnapshot {
+                request_id: Uuid::new_v4(),
+                agents: vec![
+                    mk_ag("ag_b", t_create_b, t_noise_b, Some(t_human_b)),
+                    mk_ag("ag_a", t_create_a, t_noise_b, None),
+                ],
+            },
+        );
+        let detail_after_stale = core.host_detail(host_id).expect("detail after stale");
+        let ag_a_after = detail_after_stale
+            .agents
+            .iter()
+            .find(|a| a.agent_id == "ag_a")
+            .expect("ag_a");
+        assert_eq!(
+            ag_a_after.last_human_prompt_at_rfc3339.as_deref(),
+            Some(t_human_a.to_rfc3339().as_str()),
+            "client-core must preserve last_human_prompt_at monotonically across stale updates and reconnect snapshots"
+        );
+        assert_eq!(
+            detail_after_stale
+                .agents
+                .iter()
+                .map(|a| a.agent_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ag_a", "ag_b"]
         );
     }
 }

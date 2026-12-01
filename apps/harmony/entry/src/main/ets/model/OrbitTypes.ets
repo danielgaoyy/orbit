@@ -126,6 +126,7 @@ export interface AgentCardDto {
   handle?: string | null;
   latest_seq: number;
   created_at_rfc3339?: string | null;
+  last_human_prompt_at_rfc3339?: string | null;
   updated_at_rfc3339: string;
   is_pinned?: boolean;
   seen_seq?: number;

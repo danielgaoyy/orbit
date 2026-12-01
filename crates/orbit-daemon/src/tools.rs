@@ -1266,6 +1266,7 @@ async fn execute_tool_inner(
                             parent_agent_id: effective_parent_id,
                             parent_host_id: None,
                             initial_prompt_source,
+                            initial_prompt_from_human: false,
                             profile_id,
                             background,
                             auto_archive,
@@ -3557,48 +3558,45 @@ async fn execute_tool_inner_collab(
                 peer_labels.insert("orbit.workspace_helper".to_string(), "1".to_string());
             }
 
-            let peer = rt
-                .orchestrator
-                .create_and_start_agent_with_labels(
-                    CreateAgentSpec {
-                        cwd,
-                        extra_dirs: Vec::new(),
-                        title,
-                        provider,
-                        model,
-                        effort,
-                        fast_mode,
-                        mode,
-                        initial_prompt,
-                        initial_display_prompt: None,
-                        initial_badges: Vec::new(),
-                        worktree,
-                        workspace_id: Some(ws_id.clone()),
-                        // Only Human / PersonalRouter create top-level Sidebar Conversations;
-                        // worker-spawned peers stay hidden as Subagents in the Sidebar while retaining `@handle` coordination.
-                        parent_agent_id: if creates_primary {
-                            None
-                        } else {
-                            caller_agent_id.map(ToOwned::to_owned)
-                        },
-                        parent_host_id: None,
-                        initial_prompt_source,
-                        profile_id,
-                        background: false,
-                        auto_archive: false,
-                        base_ref: opt_str(args, "base_ref"),
-                        worktree_mode: parse_worktree_mode(
-                            opt_str(args, "worktree_mode").as_deref(),
-                        ),
-                        branch: opt_str(args, "branch"),
-                        pr_number: None,
-                        handle,
-                        auto_cluster: Some(false),
-                        acp_agent_id: resolved_acp_agent_id,
+            let peer = Box::pin(rt.orchestrator.create_and_start_agent_with_labels(
+                CreateAgentSpec {
+                    cwd,
+                    extra_dirs: Vec::new(),
+                    title,
+                    provider,
+                    model,
+                    effort,
+                    fast_mode,
+                    mode,
+                    initial_prompt,
+                    initial_display_prompt: None,
+                    initial_badges: Vec::new(),
+                    worktree,
+                    workspace_id: Some(ws_id.clone()),
+                    // Only Human / PersonalRouter create top-level Sidebar Conversations;
+                    // worker-spawned peers stay hidden as Subagents in the Sidebar while retaining `@handle` coordination.
+                    parent_agent_id: if creates_primary {
+                        None
+                    } else {
+                        caller_agent_id.map(ToOwned::to_owned)
                     },
-                    peer_labels,
-                )
-                .await?;
+                    parent_host_id: None,
+                    initial_prompt_source,
+                    initial_prompt_from_human: false,
+                    profile_id,
+                    background: false,
+                    auto_archive: false,
+                    base_ref: opt_str(args, "base_ref"),
+                    worktree_mode: parse_worktree_mode(opt_str(args, "worktree_mode").as_deref()),
+                    branch: opt_str(args, "branch"),
+                    pr_number: None,
+                    handle,
+                    auto_cluster: Some(false),
+                    acp_agent_id: resolved_acp_agent_id,
+                },
+                peer_labels,
+            ))
+            .await?;
             if notify_on_finish && let Some(cid) = caller_agent_id {
                 let _ = rt
                     .finish_subs
@@ -3714,24 +3712,23 @@ async fn execute_tool_inner_collab(
                 }
                 (ag, ws)
             } else {
-                let outcome = rt
-                    .orchestrator
-                    .fork_agent_with_parent(
-                        ForkAgentSpec {
-                            source_agent_id,
-                            up_to_seq,
-                            target,
-                            title,
-                            initial_prompt,
-                        },
-                        if fork_as_subagent {
-                            caller_agent_id.map(ToOwned::to_owned)
-                        } else {
-                            None
-                        },
-                        None,
-                    )
-                    .await?;
+                let outcome = Box::pin(rt.orchestrator.fork_agent_with_parent(
+                    ForkAgentSpec {
+                        source_agent_id,
+                        up_to_seq,
+                        target,
+                        title,
+                        initial_prompt,
+                        initial_prompt_from_human: false,
+                    },
+                    if fork_as_subagent {
+                        caller_agent_id.map(ToOwned::to_owned)
+                    } else {
+                        None
+                    },
+                    None,
+                ))
+                .await?;
                 (outcome.agent, outcome.workspace)
             };
 
@@ -4306,6 +4303,7 @@ async fn execute_tool_inner_ops(
                             .get("replace_existing")
                             .and_then(Value::as_bool)
                             .unwrap_or(false),
+                        from_human: false,
                     })
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -7258,6 +7256,7 @@ mod tests {
                     labels,
                     attention: orbit_protocol::AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -7405,6 +7404,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: orbit_protocol::AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -7584,6 +7584,7 @@ mod tests {
                     labels: HashMap::new(),
                     attention: orbit_protocol::AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -7948,6 +7949,7 @@ mod tests {
                 labels,
                 attention: orbit_protocol::AttentionState::None,
                 last_activity_at: Some(now),
+                last_human_prompt_at: None,
                 queued_prompts: Vec::new(),
                 read_seq: 0,
                 is_pinned: false,
@@ -8242,6 +8244,7 @@ mod tests {
             labels,
             attention: orbit_protocol::AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: true,

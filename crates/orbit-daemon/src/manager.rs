@@ -88,6 +88,8 @@ pub struct ForkAgentSpec {
     pub target: ForkTarget,
     pub title: Option<String>,
     pub initial_prompt: Option<String>,
+    /// True only when the fork's `initial_prompt` was submitted directly by a human (never MCP/router).
+    pub initial_prompt_from_human: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -221,6 +223,7 @@ pub struct CreateAgentSpec {
     pub parent_agent_id: Option<String>,
     pub parent_host_id: Option<String>,
     pub initial_prompt_source: Option<crate::messaging::AgentPromptSource>,
+    pub initial_prompt_from_human: bool,
     pub profile_id: Option<String>,
     pub background: bool,
     pub auto_archive: bool,
@@ -358,6 +361,11 @@ pub struct AgentOrchestrator {
     /// Agents whose next idle transition was caused by explicit interrupt or flush-now,
     /// suppressing automatic queue drain for that transition.
     suppress_auto_drain: RwLock<std::collections::HashSet<String>>,
+    /// `(agent_id, message_id)` pairs whose `UserPrompt` timeline row was persisted right before
+    /// `cmd_tx.send(DriverCommand::SendPrompt)` failed (e.g., driver channel closed mid-flight).
+    /// Allows the subsequent retry or re-queued drain to redeliver the command without duplicating
+    /// the timeline row or re-advancing `last_human_prompt_at`.
+    failed_prompt_dispatches: RwLock<std::collections::HashSet<(String, String)>>,
     /// Agents created with an initial prompt that has not yet been dispatched to a driver,
     /// allowing `interrupt_agent` during startup/prompt enrichment to cancel before `SendPrompt`.
     pending_initial_prompt_agents: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -495,6 +503,7 @@ impl AgentOrchestrator {
             repo_handoff_locks: RwLock::new(HashMap::new()),
             conflict_cooldowns: RwLock::new(HashMap::new()),
             suppress_auto_drain: RwLock::new(std::collections::HashSet::new()),
+            failed_prompt_dispatches: RwLock::new(std::collections::HashSet::new()),
             pending_initial_prompt_agents: std::sync::Mutex::new(std::collections::HashSet::new()),
             turn_usage_recorded: RwLock::new(std::collections::HashSet::new()),
             last_compaction: Default::default(),
@@ -1206,7 +1215,18 @@ impl AgentOrchestrator {
                     let ag_id = ag.agent_id.clone();
                     let resume_prompt = cfg.resume_prompt.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = mgr.send_prompt(&ag_id, resume_prompt).await {
+                        if let Err(e) = mgr
+                            .send_prompt_with_options_with_human_flag(
+                                &ag_id,
+                                resume_prompt,
+                                None,
+                                Vec::new(),
+                                ActiveTurnBehavior::Steer,
+                                None,
+                                false,
+                            )
+                            .await
+                        {
                             warn!(agent_id = %ag_id, error = %e, "Startup resume failed");
                         }
                     });
@@ -2582,6 +2602,7 @@ impl AgentOrchestrator {
             labels: agent_labels,
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -2686,6 +2707,9 @@ impl AgentOrchestrator {
             let tid_p = tid.clone();
             let badges_p = spec.initial_badges;
             let initial_prompt_source = spec.initial_prompt_source;
+            let record_initial_human_prompt = spec.initial_prompt_from_human
+                && summary.parent_agent_id.is_none()
+                && initial_prompt_source.is_none();
             let mark_read = summary.parent_agent_id.is_none() && initial_prompt_source.is_none();
             let dispatched_ms = Utc::now().timestamp_millis();
             let (ev, final_ag) = self
@@ -2716,6 +2740,9 @@ impl AgentOrchestrator {
                     };
                     let ev = s.append_timeline_event(&aid_p, 1, Some(&tid_p), payload)?;
                     let prompt_seq = ev.seq;
+                    if record_initial_human_prompt {
+                        let _ = s.touch_agent_human_prompt_at(&aid_p, ev.timestamp);
+                    }
                     // Authoritative multi-device sync: human's own prompt is already read by the creator.
                     if mark_read {
                         let _ = s.mark_agent_read_seq(&aid_p, Some(prompt_seq));
@@ -3212,6 +3239,7 @@ impl AgentOrchestrator {
             labels,
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -3245,6 +3273,7 @@ impl AgentOrchestrator {
             let new_agent_id_db = new_agent_id.clone();
             let up_to_seq_db = spec.up_to_seq;
             let initial_prompt_db = initial_prompt_text.clone();
+            let initial_prompt_from_human_db = spec.initial_prompt_from_human;
             self.try_store(move |s| -> anyhow::Result<ForkDbSetup> {
                 s.upsert_agent(&initial_summary_db, None)?;
 
@@ -3288,6 +3317,10 @@ impl AgentOrchestrator {
                         },
                     )?;
                     let prompt_seq = ev.seq;
+                    if initial_prompt_from_human_db && initial_summary_db.parent_agent_id.is_none()
+                    {
+                        let _ = s.touch_agent_human_prompt_at(&new_agent_id_db, ev.timestamp);
+                    }
                     let _ = s.mark_agent_read_seq(&new_agent_id_db, Some(prompt_seq));
                     Some(ForkInitialPromptEvent {
                         turn_id,
@@ -3640,6 +3673,29 @@ impl AgentOrchestrator {
         behavior: ActiveTurnBehavior,
         message_id: Option<String>,
     ) -> anyhow::Result<()> {
+        self.send_prompt_with_options_with_human_flag(
+            agent_id,
+            prompt,
+            display_prompt,
+            badges,
+            behavior,
+            message_id,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_prompt_with_options_with_human_flag(
+        self: &Arc<Self>,
+        agent_id: &str,
+        prompt: String,
+        display_prompt: Option<String>,
+        badges: Vec<PromptBadge>,
+        behavior: ActiveTurnBehavior,
+        message_id: Option<String>,
+        record_human_prompt: bool,
+    ) -> anyhow::Result<()> {
         let aid = agent_id.to_string();
         let existing_agent = self
             .try_store(move |s| s.get_agent(&aid))
@@ -3657,12 +3713,13 @@ impl AgentOrchestrator {
                 || self.has_pending_human_gates(agent_id).await;
             let pa_busy = ag.is_personal_router() && ag.status.is_foreground_busy();
             if awaiting_gate || pa_busy {
-                return Box::pin(self.enqueue_user_prompt(
+                return Box::pin(self.enqueue_user_prompt_with_human_flag(
                     agent_id,
                     prompt,
                     display_prompt,
                     badges,
-                    None,
+                    message_id,
+                    record_human_prompt,
                 ))
                 .await;
             }
@@ -3681,6 +3738,8 @@ impl AgentOrchestrator {
             behavior,
             message_id,
             existing_agent,
+            record_human_prompt,
+            false,
         )
         .await
     }
@@ -3695,6 +3754,8 @@ impl AgentOrchestrator {
         behavior: ActiveTurnBehavior,
         message_id: Option<String>,
         existing_agent: Option<AgentSummary>,
+        record_human_prompt: bool,
+        allow_redeliver_if_persisted: bool,
     ) -> anyhow::Result<()> {
         // Sending a human prompt acknowledges unread attention and unarchives if needed
         if let Some(ref ag) = existing_agent
@@ -3728,6 +3789,8 @@ impl AgentOrchestrator {
             handoff_context,
             behavior,
             message_id,
+            record_human_prompt,
+            allow_redeliver_if_persisted,
         )
         .await
     }
@@ -3743,6 +3806,26 @@ impl AgentOrchestrator {
         badges: Vec<PromptBadge>,
         queue_id: Option<String>,
     ) -> anyhow::Result<()> {
+        self.enqueue_user_prompt_with_human_flag(
+            agent_id,
+            prompt,
+            display_prompt,
+            badges,
+            queue_id,
+            true,
+        )
+        .await
+    }
+
+    async fn enqueue_user_prompt_with_human_flag(
+        self: &Arc<Self>,
+        agent_id: &str,
+        prompt: String,
+        display_prompt: Option<String>,
+        badges: Vec<PromptBadge>,
+        queue_id: Option<String>,
+        record_human_prompt: bool,
+    ) -> anyhow::Result<()> {
         let aid = agent_id.to_string();
         let ag = self
             .try_store(move |s| -> anyhow::Result<AgentSummary> {
@@ -3755,13 +3838,14 @@ impl AgentOrchestrator {
             || self.has_pending_human_gates(agent_id).await;
         if !is_busy {
             return self
-                .send_prompt_with_options(
+                .send_prompt_with_options_with_human_flag(
                     agent_id,
                     prompt,
                     display_prompt,
                     badges,
                     ActiveTurnBehavior::Steer,
-                    None,
+                    queue_id,
+                    record_human_prompt,
                 )
                 .await;
         }
@@ -3773,7 +3857,14 @@ impl AgentOrchestrator {
         let aid_enq = agent_id.to_string();
         let (saved, store_still_busy) = self
             .try_store(move |s| -> anyhow::Result<_> {
-                let saved = s.enqueue_agent_prompt(&aid_enq, &qid, &prompt, &visible, &badges)?;
+                let saved = s.enqueue_agent_prompt_with_human_flag(
+                    &aid_enq,
+                    &qid,
+                    &prompt,
+                    &visible,
+                    &badges,
+                    record_human_prompt,
+                )?;
                 let busy = s.get_agent(&aid_enq)?.is_some_and(|cur| {
                     cur.status.is_foreground_busy()
                         || matches!(cur.status, AgentStatus::AwaitingPermission { .. })
@@ -3801,14 +3892,17 @@ impl AgentOrchestrator {
                     .send(DaemonBroadcast::AgentUpdated(updated));
             }
             if let Some(item) = taken {
+                // `enqueue_agent_prompt_with_human_flag` already recorded `last_human_prompt_at`
+                // atomically when persisting the queue entry; do not double-advance on immediate drain.
                 return self
-                    .send_prompt_with_options(
+                    .send_prompt_with_options_with_human_flag(
                         agent_id,
                         item.wire_prompt,
                         Some(item.display_prompt),
                         item.badges,
                         ActiveTurnBehavior::Steer,
-                        None,
+                        Some(item.queue_id),
+                        false,
                     )
                     .await;
             }
@@ -3918,6 +4012,8 @@ impl AgentOrchestrator {
         } else {
             ActiveTurnBehavior::Steer
         };
+        // Do not re-advance `last_human_prompt_at` when flushing an already-enqueued prompt.
+        let restore_item = item.clone();
         let res = self
             .send_prompt_with_options_after_hook(
                 agent_id,
@@ -3925,12 +4021,28 @@ impl AgentOrchestrator {
                 Some(item.display_prompt),
                 item.badges,
                 behavior,
-                None,
+                Some(item.queue_id),
                 existing_agent,
+                false,
+                true,
             )
             .await;
-        if res.is_err() && should_interrupt {
-            self.suppress_auto_drain.write().await.remove(agent_id);
+        if res.is_err() {
+            if should_interrupt {
+                self.suppress_auto_drain.write().await.remove(agent_id);
+            }
+            let aid_requeue = agent_id.to_string();
+            if let Ok(Some(restored_ag)) = self
+                .with_store(move |s| {
+                    let _ = s.requeue_agent_prompt_front(&aid_requeue, &restore_item);
+                    s.get_agent(&aid_requeue).ok().flatten()
+                })
+                .await
+            {
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::AgentUpdated(restored_ag));
+            }
         }
         res
     }
@@ -4169,11 +4281,16 @@ impl AgentOrchestrator {
         handoff_context: Option<String>,
         behavior: ActiveTurnBehavior,
         message_id: Option<String>,
+        record_human_prompt: bool,
+        allow_redeliver_if_persisted: bool,
     ) -> anyhow::Result<()> {
         let cmd_tx = self
             .live_agent_tx(agent_id)
             .await
             .ok_or_else(|| anyhow::anyhow!("agent session not active"))?;
+        if cmd_tx.is_closed() {
+            anyhow::bail!("agent session channel closed");
+        }
         if let Some(timers) = self.conditional_timers().await {
             timers.notify_agent_message(agent_id, Some("user")).await;
         }
@@ -4218,64 +4335,104 @@ impl AgentOrchestrator {
             .await;
 
         let aid_persist = agent_id.to_string();
-        let tid_persist = turn_id.clone();
         let msg_id_check = msg_id.clone();
-        let duplicate_prompt = self
-            .try_store(move |s| s.has_user_prompt_message_id(&aid_persist, &msg_id_check))
+        let existing_prompt_turn = self
+            .try_store(move |s| s.find_user_prompt_turn_id(&aid_persist, &msg_id_check))
             .await
-            .unwrap_or(false);
-        if duplicate_prompt {
+            .ok()
+            .flatten();
+        let duplicate_prompt = existing_prompt_turn.is_some();
+        let effective_turn_id = existing_prompt_turn
+            .flatten()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(turn_id);
+        let dispatch_key = (agent_id.to_string(), msg_id.clone());
+        let was_failed_dispatch = self
+            .failed_prompt_dispatches
+            .read()
+            .await
+            .contains(&dispatch_key);
+        if duplicate_prompt && !was_failed_dispatch && !allow_redeliver_if_persisted {
             tracing::debug!(
                 agent_id,
                 message_id = %msg_id,
-                "Skipping duplicate UserPrompt persistence/dispatch (already recorded)"
+                "Skipping duplicate UserPrompt persistence/dispatch (already recorded and delivered)"
             );
             return Ok(());
         }
 
-        let aid_persist = agent_id.to_string();
-        let (ev, read_ag_opt) = self
-            .try_store(move |s| -> anyhow::Result<_> {
-                let ev = s.append_timeline_event(
-                    &aid_persist,
-                    1,
-                    Some(&tid_persist),
-                    TimelinePayload::UserPrompt {
-                        message_id: msg_id,
-                        text: visible_text,
-                        badges,
-                    },
-                )?;
-                let prompt_seq = ev.seq;
-                if let Some(ref oid) = tree_oid {
-                    let _ =
-                        s.save_turn_checkpoint(&aid_persist, prompt_seq, Some(&tid_persist), oid);
-                }
-                // Advance authoritative read_seq on human prompt so other devices never flash unread for user input
-                let read_ag = s
-                    .mark_agent_read_seq(&aid_persist, Some(prompt_seq))
-                    .ok()
-                    .flatten();
-                Ok((ev, read_ag))
-            })
-            .await?;
-        if let Some(read_ag) = read_ag_opt {
-            let _ = self
-                .broadcast_tx
-                .send(DaemonBroadcast::AgentUpdated(read_ag));
+        if !duplicate_prompt {
+            let aid_persist = agent_id.to_string();
+            let tid_persist = effective_turn_id.clone();
+            let msg_id_persist = msg_id.clone();
+            let (ev, read_ag_opt) = self
+                .try_store(move |s| -> anyhow::Result<_> {
+                    let ev = s.append_timeline_event(
+                        &aid_persist,
+                        1,
+                        Some(&tid_persist),
+                        TimelinePayload::UserPrompt {
+                            message_id: msg_id_persist,
+                            text: visible_text,
+                            badges,
+                        },
+                    )?;
+                    let prompt_seq = ev.seq;
+                    if record_human_prompt {
+                        let _ = s.touch_agent_human_prompt_at(&aid_persist, ev.timestamp);
+                    }
+                    if let Some(ref oid) = tree_oid {
+                        let _ = s.save_turn_checkpoint(
+                            &aid_persist,
+                            prompt_seq,
+                            Some(&tid_persist),
+                            oid,
+                        );
+                    }
+                    // Advance authoritative read_seq on human prompt so other devices never flash unread for user input
+                    let read_ag = s
+                        .mark_agent_read_seq(&aid_persist, Some(prompt_seq))
+                        .ok()
+                        .flatten();
+                    Ok((ev, read_ag))
+                })
+                .await?;
+            if let Some(read_ag) = read_ag_opt {
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::AgentUpdated(read_ag));
+            }
+            let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
+        } else {
+            tracing::debug!(
+                agent_id,
+                message_id = %msg_id,
+                turn_id = %effective_turn_id,
+                "Reusing persisted UserPrompt row and turn_id for redelivery without duplicating timeline or advancing last_human_prompt_at"
+            );
         }
-        let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
 
-        cmd_tx
+        if cmd_tx
             .send(DriverCommand::SendPrompt {
-                turn_id,
+                turn_id: effective_turn_id,
                 prompt: wire_prompt,
                 behavior,
                 origin: PromptOrigin::Human,
                 message_ids: Vec::new(),
             })
             .await
-            .map_err(|_| anyhow::anyhow!("agent session channel closed"))?;
+            .is_err()
+        {
+            self.failed_prompt_dispatches
+                .write()
+                .await
+                .insert(dispatch_key);
+            anyhow::bail!("agent session channel closed");
+        }
+        self.failed_prompt_dispatches
+            .write()
+            .await
+            .remove(&dispatch_key);
         Ok(())
     }
 
@@ -6230,13 +6387,14 @@ impl AgentOrchestrator {
             feedback.as_deref(),
             driver_is_live,
         ) {
-            self.send_prompt_with_options(
+            self.send_prompt_with_options_with_human_flag(
                 agent_id,
                 followup.wire_prompt,
                 Some(followup.display_prompt),
                 Vec::new(),
                 followup.behavior,
                 None,
+                false,
             )
             .await?;
         }
@@ -11004,7 +11162,9 @@ impl AgentOrchestrator {
                             next_item.badges.clone(),
                             None,
                             ActiveTurnBehavior::Steer,
-                            None,
+                            Some(next_item.queue_id.clone()),
+                            false,
+                            true,
                         )
                         .await
                     {
@@ -11771,6 +11931,8 @@ mod streaming_buffer_tests {
                 None,
                 ActiveTurnBehavior::Steer,
                 None,
+                true,
+                false,
             )
             .await?;
             let Some(DriverCommand::SendPrompt { prompt, .. }) = cmd_rx.recv().await else {
@@ -11865,6 +12027,7 @@ mod streaming_buffer_tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -11979,6 +12142,7 @@ mod streaming_buffer_tests {
                 target: ForkTarget::SameDirectory,
                 title: None,
                 initial_prompt: None,
+                initial_prompt_from_human: true,
             })
             .await
             .expect("same-dir full fork");
@@ -12033,6 +12197,7 @@ mod streaming_buffer_tests {
                 target: ForkTarget::SameDirectory,
                 title: None,
                 initial_prompt: None,
+                initial_prompt_from_human: true,
             })
             .await
             .expect("curated same-dir fork");
@@ -12061,6 +12226,7 @@ mod streaming_buffer_tests {
                 target: ForkTarget::SameDirectory,
                 title: Some("Alt Auth Branch".into()),
                 initial_prompt: None,
+                initial_prompt_from_human: true,
             })
             .await
             .expect("mid-thread fork");
@@ -12116,6 +12282,7 @@ mod streaming_buffer_tests {
                 },
                 title: None,
                 initial_prompt: None,
+                initial_prompt_from_human: true,
             })
             .await
             .expect_err("leading-dash branch must be rejected");
@@ -12134,6 +12301,7 @@ mod streaming_buffer_tests {
                 },
                 title: None,
                 initial_prompt: None,
+                initial_prompt_from_human: true,
             })
             .await
             .expect_err("leading-dash base_ref must be rejected");
@@ -12159,6 +12327,7 @@ mod streaming_buffer_tests {
                 },
                 title: None,
                 initial_prompt: None,
+                initial_prompt_from_human: true,
             })
             .await
             .expect("new worktree fork");
@@ -12208,6 +12377,7 @@ mod streaming_buffer_tests {
                 },
                 title: None,
                 initial_prompt: None,
+                initial_prompt_from_human: true,
             })
             .await
             .expect("nested worktree fork");
@@ -12233,6 +12403,7 @@ mod streaming_buffer_tests {
                 },
                 title: None,
                 initial_prompt: None,
+                initial_prompt_from_human: true,
             })
             .await
             .expect_err("non-git worktree fork must fail cleanly");
@@ -12322,6 +12493,7 @@ mod streaming_buffer_tests {
                 },
                 title: None,
                 initial_prompt: None,
+                initial_prompt_from_human: true,
             })
             .await
             .expect("curated worktree fork");
@@ -12462,6 +12634,7 @@ mod fast_mode_orchestrator_tests {
             parent_agent_id: None,
             parent_host_id: None,
             initial_prompt_source: None,
+            initial_prompt_from_human: false,
             profile_id: profile_id.map(ToOwned::to_owned),
             background: false,
             auto_archive: false,
@@ -12620,6 +12793,7 @@ mod fast_mode_orchestrator_tests {
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -13163,6 +13337,7 @@ mod fast_mode_orchestrator_tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -13354,6 +13529,7 @@ mod fast_mode_orchestrator_tests {
                 labels: HashMap::new(),
                 attention: AttentionState::None,
                 last_activity_at: Some(now),
+                last_human_prompt_at: None,
                 queued_prompts: Vec::new(),
                 read_seq: 0,
                 is_pinned: false,
@@ -13531,6 +13707,7 @@ mod fast_mode_orchestrator_tests {
                         labels,
                         attention: AttentionState::None,
                         last_activity_at: Some(now),
+                        last_human_prompt_at: None,
                         queued_prompts: Vec::new(),
                         read_seq: 0,
                         is_pinned: false,
@@ -13691,6 +13868,7 @@ mod fast_mode_orchestrator_tests {
                         labels: HashMap::new(),
                         attention: AttentionState::None,
                         last_activity_at: Some(now),
+                        last_human_prompt_at: None,
                         queued_prompts: Vec::new(),
                         read_seq: 0,
                         is_pinned: false,
@@ -13803,6 +13981,7 @@ mod fast_mode_orchestrator_tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -14066,6 +14245,7 @@ mod fast_mode_orchestrator_tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -14466,6 +14646,7 @@ mod fast_mode_orchestrator_tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -14996,6 +15177,7 @@ mod fast_mode_orchestrator_tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -15277,6 +15459,7 @@ mod fast_mode_orchestrator_tests {
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -15547,6 +15730,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -15725,6 +15909,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                         labels: HashMap::new(),
                         attention: AttentionState::None,
                         last_activity_at: Some(now),
+                        last_human_prompt_at: None,
                         queued_prompts: Vec::new(),
                         read_seq: 0,
                         is_pinned: false,
@@ -16107,6 +16292,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     labels: HashMap::new(),
                     attention: AttentionState::Permission,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -16416,6 +16602,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     labels: HashMap::new(),
                     attention: AttentionState::Permission,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -16745,6 +16932,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -16859,6 +17047,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -17014,6 +17203,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             queued_prompts: Vec::new(),
             read_seq: 0,
             is_pinned: false,
@@ -17228,6 +17418,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -17466,6 +17657,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     labels: HashMap::new(),
                     attention: AttentionState::None,
                     last_activity_at: Some(now),
+                    last_human_prompt_at: None,
                     queued_prompts: Vec::new(),
                     read_seq: 0,
                     is_pinned: false,
@@ -17655,6 +17847,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
             labels: HashMap::new(),
             attention: AttentionState::None,
             last_activity_at: Some(now),
+            last_human_prompt_at: None,
             read_seq: 0,
             is_pinned: false,
             pinned_order: 0,
@@ -18010,6 +18203,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                 event: Some("initial_prompt".into()),
                 permission_context: None,
             }),
+            initial_prompt_from_human: false,
             profile_id: None,
             background: false,
             auto_archive: false,
@@ -18136,6 +18330,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                 labels: HashMap::new(),
                 attention: attn,
                 last_activity_at: Some(now),
+                last_human_prompt_at: None,
                 queued_prompts: Vec::new(),
                 read_seq: 0,
                 is_pinned: false,
@@ -18373,6 +18568,638 @@ diff --git a/config/prod.env b/config/prod.env\n\
         assert!(child_after.archived_at.is_some());
         assert_eq!(child_after.status, AgentStatus::Closed);
         assert_eq!(child_after.attention, AttentionState::None);
+
+        let _ = std::fs::remove_dir_all(&home_dir);
+    }
+
+    #[tokio::test]
+    async fn human_prompt_timestamp_advances_only_on_trusted_human_send_and_enqueue_not_worker_streaming_drain_or_moves()
+     {
+        let (home_dir, store, orch) = test_orchestrator("human_prompt_mgr").await;
+
+        let t0 = Utc::now() - chrono::Duration::hours(1);
+        for (ws_id, title) in [("ws_a", "Group A"), ("ws_b", "Group B")] {
+            store
+                .upsert_workspace(&WorkspaceSummary {
+                    workspace_id: ws_id.into(),
+                    title: title.into(),
+                    cwd: home_dir.to_string_lossy().into_owned(),
+                    git_branch: None,
+                    is_worktree: false,
+                    updated_at: t0,
+                    source_cwd: None,
+                    base_ref: None,
+                    parent_workspace_id: None,
+                    archived_at: None,
+                    background: false,
+                    setup_status: WorkspaceSetupStatus::Idle,
+                    mission_goal: None,
+                    project_root: Some(home_dir.to_string_lossy().into_owned()),
+                    board_revision: 0,
+                    title_locked: false,
+                    auto_clustered: false,
+                    is_curated: true,
+                })
+                .expect("upsert ws");
+        }
+
+        let ag = AgentSummary {
+            agent_id: "ag_hp".into(),
+            workspace_id: "ws_a".into(),
+            cwd: home_dir.to_string_lossy().into_owned(),
+            title: "Human Prompt Test".into(),
+            provider: ProviderKind::ClaudeCode,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::AcceptEdits,
+            status: AgentStatus::Idle,
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 0,
+            timeline_epoch: 0,
+            created_at: t0,
+            updated_at: t0,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::None,
+            last_activity_at: Some(t0),
+            last_human_prompt_at: None,
+            queued_prompts: Vec::new(),
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: Some("lead".into()),
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        };
+        store.upsert_agent(&ag, Some("pers_hp")).expect("upsert ag");
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(32);
+        let agent_gen = orch.bump_generation("ag_hp").await;
+        orch.live_agents.write().await.insert(
+            "ag_hp".into(),
+            LiveAgentEntry {
+                generation: agent_gen,
+                cmd_tx,
+                done_notify: Arc::new(tokio::sync::Notify::new()),
+                ingest_abort: tokio::spawn(async {}).abort_handle(),
+                shim_seq_tracker: Arc::new(AtomicU64::new(0)),
+            },
+        );
+
+        // 1. Direct human send advances last_human_prompt_at; duplicate message_id retry does not.
+        orch.send_prompt_with_options(
+            "ag_hp",
+            "First real user prompt".into(),
+            None,
+            vec![],
+            ActiveTurnBehavior::Steer,
+            Some("msg_hp_1".into()),
+        )
+        .await
+        .expect("send 1");
+        let _ = cmd_rx.recv().await;
+        let ts_after_send = store
+            .get_agent("ag_hp")
+            .expect("get")
+            .expect("some")
+            .last_human_prompt_at
+            .expect("set after human send");
+
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.send_prompt_with_options(
+            "ag_hp",
+            "First real user prompt".into(),
+            None,
+            vec![],
+            ActiveTurnBehavior::Steer,
+            Some("msg_hp_1".into()),
+        )
+        .await
+        .expect("dup send");
+        assert_eq!(
+            store
+                .get_agent("ag_hp")
+                .expect("get")
+                .expect("some")
+                .last_human_prompt_at,
+            Some(ts_after_send),
+            "duplicate message_id retry must not re-advance last_human_prompt_at"
+        );
+
+        // 2. Worker completion / peer message, streaming output, status transitions, and move workspace
+        //    must NOT advance last_human_prompt_at (while still updating updated_at / last_activity_at).
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.dispatch_coalesced_batch(crate::messaging::CoalescedDispatchBatch {
+            recipient_id: "ag_hp".into(),
+            wire_prompt: "Worker finished".into(),
+            active_turn_behavior: ActiveTurnBehavior::Queue,
+            session_mode: None,
+            unarchive: false,
+            entries: vec![crate::messaging::QueuedAgentMessage {
+                recipient_id: "ag_hp".into(),
+                message_id: "am_worker_1".into(),
+                body: "Worker finished".into(),
+                active_turn_behavior: ActiveTurnBehavior::Queue,
+                session_mode: None,
+                unarchive: false,
+                source: crate::messaging::AgentPromptSource {
+                    kind: orbit_protocol::AgentMessageKind::FinishNotification,
+                    source_agent_id: Some("ag_worker".into()),
+                    source_host_id: None,
+                    source_title: Some("Worker".into()),
+                    event: Some("finished".into()),
+                    permission_context: None,
+                },
+            }],
+        })
+        .await
+        .expect("worker batch");
+        let _ = cmd_rx.recv().await;
+
+        orch.ingest_driver_event(
+            "ag_hp",
+            agent_gen,
+            DriverEvent::StatusChanged(AgentStatus::Running {
+                turn_id: "t_run".into(),
+            }),
+        )
+        .await;
+        orch.ingest_driver_event(
+            "ag_hp",
+            agent_gen,
+            DriverEvent::AssistantText {
+                item_id: "m_stream".into(),
+                text: "streaming reply".into(),
+                streaming: false,
+            },
+        )
+        .await;
+        orch.ingest_driver_event(
+            "ag_hp",
+            agent_gen,
+            DriverEvent::StatusChanged(AgentStatus::Idle),
+        )
+        .await;
+        orch.move_agent_to_workspace_v2("ag_hp", Some("ws_b".to_string()), None, false)
+            .await
+            .expect("move ws");
+
+        let after_non_human = store.get_agent("ag_hp").expect("get").expect("some");
+        assert_eq!(
+            after_non_human.last_human_prompt_at,
+            Some(ts_after_send),
+            "worker receipt, streaming, status transitions, and moving workspace must not alter last_human_prompt_at"
+        );
+        assert!(after_non_human.updated_at > ts_after_send);
+
+        // 3. Enqueue while busy advances last_human_prompt_at once; flushing/draining later does NOT re-advance.
+        store
+            .update_agent_status(
+                "ag_hp",
+                &AgentStatus::Running {
+                    turn_id: "t_busy".into(),
+                },
+            )
+            .expect("set running");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.enqueue_user_prompt(
+            "ag_hp",
+            "Queued human follow-up".into(),
+            None,
+            vec![],
+            Some("q_hp_1".into()),
+        )
+        .await
+        .expect("enqueue");
+        let ts_after_enqueue = store
+            .get_agent("ag_hp")
+            .expect("get")
+            .expect("some")
+            .last_human_prompt_at
+            .expect("set on enqueue");
+        assert!(
+            ts_after_enqueue > ts_after_send,
+            "successful enqueue while busy must advance last_human_prompt_at"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.flush_queued_user_prompt_now("ag_hp", "q_hp_1")
+            .await
+            .expect("flush queued");
+        let _ = cmd_rx.recv().await;
+        assert_eq!(
+            store
+                .get_agent("ag_hp")
+                .expect("get")
+                .expect("some")
+                .last_human_prompt_at,
+            Some(ts_after_enqueue),
+            "flushing an already-enqueued human prompt must not double-advance last_human_prompt_at"
+        );
+
+        // 4. Post-flush retry with the same queue_id (via enqueue_user_prompt OR send_prompt_with_options)
+        //    must remain idempotent and NOT re-advance last_human_prompt_at.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.enqueue_user_prompt(
+            "ag_hp",
+            "Queued human follow-up".into(),
+            None,
+            vec![],
+            Some("q_hp_1".into()),
+        )
+        .await
+        .expect("post-flush enqueue retry");
+        let ag_post_flush = store.get_agent("ag_hp").expect("get").expect("some");
+        assert!(
+            ag_post_flush.queued_prompts.is_empty(),
+            "post-flush retry of consumed queue_id must not re-enqueue"
+        );
+        assert_eq!(
+            ag_post_flush.last_human_prompt_at,
+            Some(ts_after_enqueue),
+            "post-flush enqueue retry must not re-advance last_human_prompt_at"
+        );
+
+        // 5. Option A redirect (SendPrompt while AwaitingPermission) preserves message_id as queue_id
+        //    and deduplicates retries while queued.
+        store
+            .update_agent_status(
+                "ag_hp",
+                &AgentStatus::AwaitingPermission {
+                    turn_id: "t_gate".into(),
+                    request_id: "req_gate_1".into(),
+                },
+            )
+            .expect("set awaiting perm");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.send_prompt_with_options(
+            "ag_hp",
+            "Option A queued prompt".into(),
+            None,
+            vec![],
+            ActiveTurnBehavior::Steer,
+            Some("msg_opt_a_1".into()),
+        )
+        .await
+        .expect("option a redirect");
+        let ag_opt_a = store.get_agent("ag_hp").expect("get").expect("some");
+        let ts_after_opt_a = ag_opt_a.last_human_prompt_at.expect("set after option a");
+        assert!(ts_after_opt_a > ts_after_enqueue);
+        assert_eq!(
+            ag_opt_a.queued_prompts[0].queue_id, "msg_opt_a_1",
+            "Option A redirect must preserve message_id as queue_id"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.send_prompt_with_options(
+            "ag_hp",
+            "Option A queued prompt".into(),
+            None,
+            vec![],
+            ActiveTurnBehavior::Steer,
+            Some("msg_opt_a_1".into()),
+        )
+        .await
+        .expect("option a retry");
+        let ag_opt_a_retry = store.get_agent("ag_hp").expect("get").expect("some");
+        assert_eq!(
+            ag_opt_a_retry.queued_prompts.len(),
+            1,
+            "Option A retry with same message_id must not create duplicate queue item"
+        );
+        assert_eq!(
+            ag_opt_a_retry.last_human_prompt_at,
+            Some(ts_after_opt_a),
+            "Option A retry with same message_id must not re-advance last_human_prompt_at"
+        );
+        let _ = store.remove_queued_prompt("ag_hp", "msg_opt_a_1");
+
+        // 6. Idle enqueue_user_prompt preserves queue_id as message_id so retries deduplicate.
+        store
+            .update_agent_status("ag_hp", &AgentStatus::Idle)
+            .expect("set idle");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.enqueue_user_prompt(
+            "ag_hp",
+            "Idle fast-path prompt".into(),
+            None,
+            vec![],
+            Some("q_idle_fast_1".into()),
+        )
+        .await
+        .expect("idle enqueue");
+        let _ = cmd_rx.recv().await;
+        let ts_after_idle_q = store
+            .get_agent("ag_hp")
+            .expect("get")
+            .expect("some")
+            .last_human_prompt_at
+            .expect("set after idle enqueue");
+        assert!(ts_after_idle_q > ts_after_opt_a);
+
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.enqueue_user_prompt(
+            "ag_hp",
+            "Idle fast-path prompt".into(),
+            None,
+            vec![],
+            Some("q_idle_fast_1".into()),
+        )
+        .await
+        .expect("idle enqueue retry");
+        assert_eq!(
+            store
+                .get_agent("ag_hp")
+                .expect("get")
+                .expect("some")
+                .last_human_prompt_at,
+            Some(ts_after_idle_q),
+            "idle enqueue retry with same queue_id must not re-advance last_human_prompt_at"
+        );
+
+        // 7. Blocked PrePromptSubmit hook rejects prompt and leaves last_human_prompt_at unchanged.
+        #[cfg(unix)]
+        {
+            orch.hooks
+                .upsert_hook(
+                    None,
+                    orbit_protocol::LifecycleHookRule {
+                        id: "hk_block_hp".into(),
+                        name: "Block Prompt".into(),
+                        scope: orbit_protocol::HookScope::UserGlobal,
+                        event: orbit_protocol::HookEventKind::PrePromptSubmit,
+                        matcher: None,
+                        action: orbit_protocol::HookAction::Command {
+                            command: "/bin/sh".into(),
+                            args: vec!["-c".into(), "echo blocked >&2; exit 2".into()],
+                            env: std::collections::BTreeMap::new(),
+                        },
+                        timeout_ms: 5_000,
+                        enabled: true,
+                        trusted: true,
+                        description: None,
+                    },
+                )
+                .await
+                .expect("upsert hook");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let blocked_res = orch
+                .send_prompt_with_options(
+                    "ag_hp",
+                    "Should be blocked by hook".into(),
+                    None,
+                    vec![],
+                    ActiveTurnBehavior::Steer,
+                    Some("msg_blocked_1".into()),
+                )
+                .await;
+            assert!(
+                blocked_res.is_err(),
+                "blocking PrePromptSubmit hook must reject prompt"
+            );
+            assert_eq!(
+                store
+                    .get_agent("ag_hp")
+                    .expect("get")
+                    .expect("some")
+                    .last_human_prompt_at,
+                Some(ts_after_idle_q),
+                "rejected PrePromptSubmit hook must not advance last_human_prompt_at"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&home_dir);
+    }
+
+    #[tokio::test]
+    async fn queued_prompt_post_persistence_channel_failure_requeues_and_redelivers_exactly_once() {
+        let (home_dir, store, orch) = test_orchestrator("redeliver").await;
+        let t0 = Utc::now() - chrono::Duration::hours(1);
+
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_r".into(),
+                title: "Redeliver WS".into(),
+                cwd: home_dir.to_string_lossy().into_owned(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: t0,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: Some(home_dir.to_string_lossy().into_owned()),
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("ws");
+        store
+            .upsert_agent(
+                &AgentSummary {
+                    agent_id: "ag_redeliver".into(),
+                    workspace_id: "ws_r".into(),
+                    cwd: home_dir.to_string_lossy().into_owned(),
+                    title: "Redeliver Agent".into(),
+                    provider: ProviderKind::ClaudeCode,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::AcceptEdits,
+                    status: AgentStatus::Running {
+                        turn_id: "t_busy".into(),
+                    },
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    latest_seq: 0,
+                    timeline_epoch: 0,
+                    created_at: t0,
+                    updated_at: t0,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: AttentionState::None,
+                    last_activity_at: Some(t0),
+                    last_human_prompt_at: None,
+                    queued_prompts: Vec::new(),
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                },
+                None,
+            )
+            .expect("agent");
+
+        // 1. Enqueue while busy -> stamps last_human_prompt_at once.
+        orch.enqueue_user_prompt(
+            "ag_redeliver",
+            "Recoverable queued prompt".into(),
+            None,
+            vec![],
+            Some("q_fail_1".into()),
+        )
+        .await
+        .expect("enqueue");
+        let ts_enqueued = store
+            .get_agent("ag_redeliver")
+            .expect("get")
+            .expect("some")
+            .last_human_prompt_at
+            .expect("stamped on enqueue");
+
+        // 2. Trigger failure directly via production `flush_queued_user_prompt_now` with a full
+        //    capacity-1 channel whose receiver drops mid-send, forcing `cmd_tx.send().await` to
+        //    fail AFTER `UserPrompt` has been persisted in SQLite. Production flush must return Err
+        //    AND automatically re-queue the item at front!
+        let (full_tx, full_rx) = mpsc::channel::<DriverCommand>(1);
+        full_tx
+            .try_send(DriverCommand::Interrupt)
+            .expect("fill capacity-1 channel");
+        orch.live_agents.write().await.insert(
+            "ag_redeliver".into(),
+            LiveAgentEntry {
+                generation: orch.bump_generation("ag_redeliver").await,
+                cmd_tx: full_tx,
+                done_notify: Arc::new(tokio::sync::Notify::new()),
+                ingest_abort: tokio::spawn(async {}).abort_handle(),
+                shim_seq_tracker: Arc::new(AtomicU64::new(0)),
+            },
+        );
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            drop(full_rx);
+        });
+        let first_err = orch
+            .flush_queued_user_prompt_now("ag_redeliver", "q_fail_1")
+            .await;
+        assert!(
+            first_err.is_err(),
+            "closing channel mid-send must return Err from flush_queued_user_prompt_now"
+        );
+        let persisted_turn_id = store
+            .find_user_prompt_turn_id("ag_redeliver", "q_fail_1")
+            .expect("find turn id")
+            .expect("UserPrompt row was persisted before channel closed")
+            .expect("UserPrompt must have a non-empty turn_id");
+        assert_eq!(
+            store
+                .get_agent("ag_redeliver")
+                .expect("get")
+                .expect("some")
+                .queued_prompts
+                .iter()
+                .map(|q| q.queue_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["q_fail_1"],
+            "failed flush_queued_user_prompt_now must automatically restore the queued item"
+        );
+
+        // 3. Recover live driver and flush/retry -> must deliver EXACTLY ONCE with the SAME
+        //    turn_id, reuse existing UserPrompt timeline row, and NOT re-advance last_human_prompt_at.
+        let (recovered_tx, mut recovered_rx) = mpsc::channel::<DriverCommand>(8);
+        orch.live_agents.write().await.insert(
+            "ag_redeliver".into(),
+            LiveAgentEntry {
+                generation: orch.bump_generation("ag_redeliver").await,
+                cmd_tx: recovered_tx,
+                done_notify: Arc::new(tokio::sync::Notify::new()),
+                ingest_abort: tokio::spawn(async {}).abort_handle(),
+                shim_seq_tracker: Arc::new(AtomicU64::new(0)),
+            },
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        orch.flush_queued_user_prompt_now("ag_redeliver", "q_fail_1")
+            .await
+            .expect("redeliver after driver recovery");
+        match recovered_rx.try_recv() {
+            Ok(DriverCommand::SendPrompt {
+                turn_id, prompt, ..
+            }) => {
+                assert!(prompt.contains("Recoverable queued prompt"));
+                assert_eq!(
+                    turn_id, persisted_turn_id,
+                    "redelivered SendPrompt must preserve original persisted turn_id"
+                );
+            }
+            other => panic!("expected SendPrompt redelivery, got {other:?}"),
+        }
+        assert!(
+            recovered_rx.try_recv().is_err(),
+            "must deliver exactly once"
+        );
+
+        let (events, _) = store
+            .fetch_timeline_since("ag_redeliver", 0, 50)
+            .expect("timeline");
+        let matching_prompts = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    &e.payload,
+                    TimelinePayload::UserPrompt { message_id, .. } if message_id == "q_fail_1"
+                )
+            })
+            .count();
+        assert_eq!(
+            matching_prompts, 1,
+            "redelivery must reuse existing UserPrompt row without creating duplicates"
+        );
+        assert_eq!(
+            store
+                .get_agent("ag_redeliver")
+                .expect("get")
+                .expect("some")
+                .last_human_prompt_at,
+            Some(ts_enqueued),
+            "redelivery must not re-advance last_human_prompt_at"
+        );
+
+        // 4. Subsequent retries after successful delivery must be idempotent no-ops.
+        store
+            .update_agent_status("ag_redeliver", &AgentStatus::Idle)
+            .expect("idle");
+        orch.send_prompt_with_options(
+            "ag_redeliver",
+            "Recoverable queued prompt".into(),
+            None,
+            vec![],
+            ActiveTurnBehavior::Steer,
+            Some("q_fail_1".into()),
+        )
+        .await
+        .expect("post-success retry");
+        assert!(
+            recovered_rx.try_recv().is_err(),
+            "already-delivered message_id must not redeliver again"
+        );
+        assert_eq!(
+            store
+                .get_agent("ag_redeliver")
+                .expect("get")
+                .expect("some")
+                .last_human_prompt_at,
+            Some(ts_enqueued)
+        );
 
         let _ = std::fs::remove_dir_all(&home_dir);
     }

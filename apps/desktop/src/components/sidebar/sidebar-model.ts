@@ -90,6 +90,89 @@ export function isSidebarAgentArchived(
   return Boolean(archivedThreads[threadKey(hostId, agent.agent_id)]);
 }
 
+function parseRfc3339Ms(raw: string | null | undefined): number {
+  if (!raw) return 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
+/**
+ * Mirrors Rust `orbit_client_core::sidebar::effective_human_prompt_sort_ms`:
+ * prefers `last_human_prompt_at_rfc3339`, falls back to immutable `created_at_rfc3339`
+ * (or `0` if both are absent), and NEVER reads `updated_at_rfc3339`.
+ */
+export function effectiveHumanPromptSortMs(
+  agent: Pick<AgentCardView, "last_human_prompt_at_rfc3339" | "created_at_rfc3339">,
+): number {
+  const humanMs = parseRfc3339Ms(agent.last_human_prompt_at_rfc3339);
+  if (humanMs > 0) return humanMs;
+  return parseRfc3339Ms(agent.created_at_rfc3339);
+}
+
+/**
+ * Mirrors Rust `orbit_client_core::sidebar::compare_agent_cards_by_recent_human_prompt`:
+ * `effectiveHumanPromptSortMs` DESC, then immutable `created_at_rfc3339` DESC, then `agent_id` ASC.
+ */
+export function compareAgentsByRecentHumanPrompt(
+  a: Pick<AgentCardView, "agent_id" | "last_human_prompt_at_rfc3339" | "created_at_rfc3339">,
+  b: Pick<AgentCardView, "agent_id" | "last_human_prompt_at_rfc3339" | "created_at_rfc3339">,
+): number {
+  const ta = effectiveHumanPromptSortMs(a);
+  const tb = effectiveHumanPromptSortMs(b);
+  if (tb !== ta) return tb - ta;
+  const ca = parseRfc3339Ms(a.created_at_rfc3339);
+  const cb = parseRfc3339Ms(b.created_at_rfc3339);
+  if (cb !== ca) return cb - ca;
+  if (a.agent_id < b.agent_id) return -1;
+  if (a.agent_id > b.agent_id) return 1;
+  return 0;
+}
+
+/**
+ * Mirrors Rust curated workspace group ordering in default `Recent` mode:
+ * sorts by max member `effectiveHumanPromptSortMs` DESC (ignoring `ws.updated_at`),
+ * then `title` (case-insensitive) ASC, then `workspace_id` ASC.
+ */
+export function sortWorkspaceGroupsByRecentHumanPrompt<
+  W extends { workspace_id: string; title: string },
+>(
+  workspaces: readonly W[],
+  agents: readonly Pick<
+    AgentCardView,
+    | "agent_id"
+    | "workspace_id"
+    | "archived_at_rfc3339"
+    | "background"
+    | "parent_agent_id"
+    | "labels"
+    | "handle"
+    | "last_human_prompt_at_rfc3339"
+    | "created_at_rfc3339"
+  >[],
+): W[] {
+  const maxByWs = new Map<string, number>();
+  for (const ag of agents) {
+    if (ag.archived_at_rfc3339 || ag.background || isSubagentCard(ag)) continue;
+    const ts = effectiveHumanPromptSortMs(ag);
+    const prev = maxByWs.get(ag.workspace_id) ?? 0;
+    if (ts > prev) maxByWs.set(ag.workspace_id, ts);
+  }
+  return [...workspaces].sort((a, b) => {
+    const ta = maxByWs.get(a.workspace_id) ?? 0;
+    const tb = maxByWs.get(b.workspace_id) ?? 0;
+    if (tb !== ta) return tb - ta;
+    const titleA = a.title.toLowerCase();
+    const titleB = b.title.toLowerCase();
+    if (titleA < titleB) return -1;
+    if (titleA > titleB) return 1;
+    if (a.workspace_id < b.workspace_id) return -1;
+    if (a.workspace_id > b.workspace_id) return 1;
+    return 0;
+  });
+}
+
 export function applyManualThreadOrder(
   list: SidebarConversationView[],
   manualIds: readonly string[] | undefined,

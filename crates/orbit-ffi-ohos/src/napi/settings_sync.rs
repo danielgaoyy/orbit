@@ -142,10 +142,10 @@ impl OrbitHarmonyCore {
         agent_id: String,
         question_request_id: String,
         answers_json: String,
-    ) -> Result<()> {
-        self.facade
-            .answer_question(&host_id, &agent_id, &question_request_id, &answers_json)
-            .map_err(Error::from_reason)
+    ) -> AsyncTask<MobileRpcTask<()>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.answer_question(&host_id, &agent_id, &question_request_id, &answers_json)
+        })
     }
 
     #[napi]

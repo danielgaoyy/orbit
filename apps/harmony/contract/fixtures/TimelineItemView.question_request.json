@@ -14,5 +14,6 @@
   "request_id": "question",
   "resolved_answers": null,
   "seq": 6,
-  "timestamp_ms": 150
+  "timestamp_ms": 150,
+  "turn_id": "turn-0"
 }

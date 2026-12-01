@@ -371,13 +371,17 @@ describe("composer directive submission", () => {
 
 describe("composer caret triggers", () => {
   it("matches leading-only slash and anywhere-whitespace mention grammar at every caret boundary", () => {
-    for (const text of [
-      "/plan", "  /goal", "\n/review", "prefix /plan suffix", "see /src/main.rs then type here",
-      "\\/goal escaped", "如何实现 /goal 命令", "如何实现 \\/goal 命令",
-      "@file", "read @src/main.rs next", "mail@host a@b/c",
-      "/x@y @x/y @a@b //", "x\t/@\n@file  /", "你好　/计划 接续　@文件",
-      "前缀@无效 🪐 /计划", "",
-    ]) {
+    const sharedFixture = JSON.parse(
+      readFileSync(
+        resolve(
+          import.meta.dirname,
+          "../../../harmony/entry/src/ohosTest/ets/test/composer-caret-vectors.json",
+        ),
+        "utf8",
+      ),
+    ) as { vectors: string[] };
+    assert.ok(Array.isArray(sharedFixture.vectors) && sharedFixture.vectors.length >= 15);
+    for (const text of sharedFixture.vectors) {
       for (let pos = 0; pos <= text.length; pos++) {
         const prefix = text.slice(0, pos);
         const expected = /^\s*\/([^\s/]*)$/.test(prefix) ? "slash"

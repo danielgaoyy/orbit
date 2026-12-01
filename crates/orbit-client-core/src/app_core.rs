@@ -835,6 +835,8 @@ type PendingGitMutationTx =
 
 type PendingGitCollabQueryTx = tokio::sync::oneshot::Sender<Result<GitCollabQueryResult, String>>;
 
+type PendingQueueRemovalEntry = (Uuid, String, Option<(usize, QueuedPromptView)>);
+
 struct HostMemoryState {
     profile: SavedHostProfile,
     is_local: bool,
@@ -844,6 +846,7 @@ struct HostMemoryState {
     last_ping_ms: Option<u32>,
     daemon_version: Option<String>,
     daemon_protocol_version: Option<u32>,
+    supports_safe_queue_flush: bool,
     os_arch: Option<String>,
     reconnect_attempt: u32,
     ssh_heal_attempted: bool,
@@ -851,13 +854,28 @@ struct HostMemoryState {
     connecting_in_flight: bool,
     reconnect_scheduled: bool,
     session_gen: u64,
+    /// Watch channel broadcasting every `session_gen` / transport replacement so in-flight
+    /// capacity waits (e.g. protective flush awaiting `reserve_wire_permit`) cancel immediately (R5-02).
+    session_gen_tx: tokio::sync::watch::Sender<u64>,
     available_providers: Vec<ProviderKind>,
     session: Option<HostSessionHandle>,
     transient_requests: Vec<WireMessage>,
     outbox_writer: Arc<tokio::sync::Mutex<()>>,
     pending_queue_adds: HashMap<String, Vec<(Uuid, QueuedPromptView)>>,
-    pending_queue_removals: HashMap<String, Vec<(Uuid, String)>>,
-    pending_queue_reorders: HashMap<String, (Uuid, Vec<String>)>,
+    /// Queue IDs added optimistically on this client that have NEVER been confirmed by daemon
+    /// `Ack` or an authoritative `HostStateSnapshot`/`AgentUpdated`. Survives disconnect so a
+    /// retained unconfirmed row is NEVER misrepresented as `is_optimistic: false` (R6-03).
+    optimistic_queue_add_ids: HashMap<String, HashSet<String>>,
+    /// Queue IDs whose optimistic `EnqueuePrompt` was explicitly rejected by daemon `RpcError`
+    /// (or lost across disconnect and absent from the next authoritative snapshot) so UI clients
+    /// transition them to `failed_retryable` instead of assuming consumption (R5-05 / R6-03).
+    rejected_queue_add_ids: HashMap<String, Vec<String>>,
+    /// Optimistic server-side queue removals awaiting `Ack` or `AgentUpdated` confirmation.
+    /// Stores `(request_id, queue_id, Option<(original_index, removed_item)>)` so async callers
+    /// can restore the removed entry if the daemon rejects or disconnects.
+    pending_queue_removals: HashMap<String, Vec<PendingQueueRemovalEntry>>,
+    pending_queue_reorders: HashMap<String, (Uuid, Vec<String>, Vec<QueuedPromptView>)>,
+    pending_queue_acks: HashMap<Uuid, tokio::sync::oneshot::Sender<Result<(), String>>>,
     pending_attachment_acks:
         HashMap<Uuid, tokio::sync::oneshot::Sender<Result<AttachmentStageAck, String>>>,
     pending_file_reads:
@@ -947,6 +965,10 @@ struct HostMemoryState {
         HashMap<Uuid, tokio::sync::oneshot::Sender<Result<UsageInsightsSnapshot, String>>>,
     pending_context_occupancy:
         HashMap<Uuid, tokio::sync::oneshot::Sender<Result<ContextOccupancyBreakdown, String>>>,
+    pending_control_op_status: HashMap<
+        Uuid,
+        tokio::sync::oneshot::Sender<Result<orbit_protocol::ControlOperationStatusView, String>>,
+    >,
     pending_lifecycle_hooks:
         HashMap<Uuid, tokio::sync::oneshot::Sender<Result<LifecycleHooksSnapshotView, String>>>,
     pending_lifecycle_hook_tests:
@@ -1105,6 +1127,7 @@ impl HostMemoryState {
             last_ping_ms: None,
             daemon_version: None,
             daemon_protocol_version: None,
+            supports_safe_queue_flush: false,
             os_arch: None,
             reconnect_attempt: 0,
             ssh_heal_attempted: false,
@@ -1112,6 +1135,7 @@ impl HostMemoryState {
             connecting_in_flight: false,
             reconnect_scheduled: false,
             session_gen: 0,
+            session_gen_tx: tokio::sync::watch::channel(0u64).0,
             available_providers: vec![
                 ProviderKind::Antigravity,
                 ProviderKind::Codex,
@@ -1121,8 +1145,11 @@ impl HostMemoryState {
             transient_requests: Vec::new(),
             outbox_writer: Arc::default(),
             pending_queue_adds: HashMap::new(),
+            optimistic_queue_add_ids: HashMap::new(),
+            rejected_queue_add_ids: HashMap::new(),
             pending_queue_removals: HashMap::new(),
             pending_queue_reorders: HashMap::new(),
+            pending_queue_acks: HashMap::new(),
             pending_attachment_acks: HashMap::new(),
             pending_file_reads: HashMap::new(),
             pending_symbol_searches: HashMap::new(),
@@ -1173,6 +1200,7 @@ impl HostMemoryState {
             pending_lsp_workspace_edits: HashMap::new(),
             pending_usage_insights: HashMap::new(),
             pending_context_occupancy: HashMap::new(),
+            pending_control_op_status: HashMap::new(),
             pending_lifecycle_hooks: HashMap::new(),
             pending_lifecycle_hook_tests: HashMap::new(),
             pending_timer_creates: HashMap::new(),
@@ -1663,6 +1691,7 @@ impl HostMemoryState {
             agent_count: active_agent_count,
             pending_approval_count,
             supports_server_queue: self.daemon_protocol_version.is_some_and(|pv| pv >= 4),
+            supports_safe_queue_flush: self.supports_safe_queue_flush,
             is_local: self.is_local,
         }
     }
@@ -2196,7 +2225,14 @@ impl OrbitAppCore {
                 let has_running_subagents =
                     active_subagent_parents.contains(&(host_id.to_string(), a.agent_id.clone()));
                 let has_armed_cond_timer = armed_timer_agents.contains(&a.agent_id);
-                agent_to_card_view_with_timers(a, pref, has_running_subagents, has_armed_cond_timer)
+                let mut card = agent_to_card_view_with_timers(
+                    a,
+                    pref,
+                    has_running_subagents,
+                    has_armed_cond_timer,
+                );
+                annotate_agent_card_queue_state(&mut card, state);
+                card
             })
             .collect();
         agents.sort_by(|a, b| b.updated_at_rfc3339.cmp(&a.updated_at_rfc3339));
@@ -2524,10 +2560,61 @@ impl OrbitAppCore {
                             .partition_point(|&start| start <= base_item_idx)
                             .saturating_sub(1)
                     };
-                    let start_item_idx = if replace_from_turn_idx == 0 {
-                        0
-                    } else {
-                        cached.turn_item_starts[replace_from_turn_idx]
+                    // Fixpoint widening (R8-02 / R9-02): scan the ENTIRE replay range
+                    // `cached.items[start_item_idx..]` (not just newly appended `base_item_idx..`)
+                    // until fixed point so any item in the replayed suffix whose authoritative
+                    // `turn_id` belongs to an earlier preserved turn pulls `replace_from_turn_idx`
+                    // back to that turn, keeping incremental projection identical to cold replay.
+                    let stage_turn_matches_id = |t: &stage::StageTurnView, tid: &str| -> bool {
+                        if t.user_prompt.as_ref().and_then(TimelineItemView::turn_id) == Some(tid)
+                            || t.agent_message.as_ref().and_then(TimelineItemView::turn_id)
+                                == Some(tid)
+                            || t.terminal_reply
+                                .as_ref()
+                                .and_then(TimelineItemView::turn_id)
+                                == Some(tid)
+                            || t.last_assistant_reply
+                                .as_ref()
+                                .and_then(TimelineItemView::turn_id)
+                                == Some(tid)
+                            || t.folded_steps.iter().any(|it| it.turn_id() == Some(tid))
+                            || t.notices.iter().any(|it| it.turn_id() == Some(tid))
+                        {
+                            return true;
+                        }
+                        t.live_segments.iter().any(|seg| match seg {
+                            stage::TurnLiveSegmentView::StepGroup { items, .. } => {
+                                items.iter().any(|it| it.turn_id() == Some(tid))
+                            }
+                            stage::TurnLiveSegmentView::AssistantMessage { item, .. }
+                            | stage::TurnLiveSegmentView::AgentMessage { item, .. }
+                            | stage::TurnLiveSegmentView::Notice { item, .. } => {
+                                item.turn_id() == Some(tid)
+                            }
+                            stage::TurnLiveSegmentView::Compaction { .. }
+                            | stage::TurnLiveSegmentView::Wakeup { .. } => false,
+                        })
+                    };
+                    let start_item_idx = loop {
+                        let candidate_start = if replace_from_turn_idx == 0 {
+                            0
+                        } else {
+                            cached.turn_item_starts[replace_from_turn_idx]
+                        };
+                        let mut widened = replace_from_turn_idx;
+                        for item in &cached.items[candidate_start..] {
+                            if let Some(tid) = item.turn_id()
+                                && let Some(earlier_idx) = cached.turns[..widened]
+                                    .iter()
+                                    .rposition(|t| stage_turn_matches_id(t, tid))
+                            {
+                                widened = earlier_idx;
+                            }
+                        }
+                        if widened == replace_from_turn_idx {
+                            break candidate_start;
+                        }
+                        replace_from_turn_idx = widened;
                     };
                     cached.turns.truncate(replace_from_turn_idx);
                     cached.turn_item_starts.truncate(replace_from_turn_idx);
@@ -3122,7 +3209,10 @@ impl OrbitAppCore {
                 let pref = prefs_guard
                     .as_ref()
                     .and_then(|p| p.get(&(host_id.to_string(), a.agent_id.clone())));
-                agent_to_card_view_with_timers(a, pref, has_running_subagents, has_armed_cond)
+                let mut card =
+                    agent_to_card_view_with_timers(a, pref, has_running_subagents, has_armed_cond);
+                annotate_agent_card_queue_state(&mut card, host_state);
+                card
             })
         };
         let agent_cwd = agent_card.as_ref().map(|a| a.cwd.clone());
@@ -5010,9 +5100,14 @@ impl OrbitAppCore {
             }
             if reconnect {
                 // Tear down active transport immediately when reconfiguring route mode / endpoints
-                // so a DirectOnly switch never lingers on a previously dialed Relay session.
+                // so a DirectOnly switch never lingers on a previously dialed Relay session, and
+                // clear session-bound capabilities & generation so no pre-Welcome flush can leak.
                 h.session = None;
+                h.supports_safe_queue_flush = false;
+                h.session_gen = h.session_gen.wrapping_add(1);
+                let _ = h.session_gen_tx.send(h.session_gen);
                 h.connecting_in_flight = false;
+                fail_pending_host_requests(h, "Host reconfiguring route before request completed");
                 h.profile.state = if matches!(h.profile.route_mode, HostRouteMode::DirectOnly) {
                     HostConnectionState::ConnectingDirect
                 } else {
@@ -5204,7 +5299,7 @@ impl OrbitAppCore {
     }
 
     async fn connect_host_task(self: &Arc<Self>, host_id: &str) {
-        let (profile, is_local_host, has_online_bridge) = {
+        let (profile, is_local_host, has_online_bridge, dial_gen) = {
             let Ok(mut guard) = self.hosts.write() else {
                 return;
             };
@@ -5227,6 +5322,10 @@ impl OrbitAppCore {
             };
             h.last_error = None;
             h.session = None;
+            h.supports_safe_queue_flush = false;
+            h.session_gen = h.session_gen.wrapping_add(1);
+            let dial_gen = h.session_gen;
+            let _ = h.session_gen_tx.send(dial_gen);
             h.caught_up_agents.clear();
             h.timeline_loading_older.clear();
             h.pending_tail_catchups.clear();
@@ -5242,7 +5341,7 @@ impl OrbitAppCore {
                 h.agent_req_by_req_id.clear();
             }
             fail_pending_host_requests(h, "Host reconnecting before request completed");
-            (h.profile.clone(), h.is_local, online_bridge)
+            (h.profile.clone(), h.is_local, online_bridge, dial_gen)
         };
         self.emit(|revision| CoreNotification::FleetChanged { revision });
 
@@ -5369,6 +5468,9 @@ impl OrbitAppCore {
                     let Some(h) = guard.get_mut(host_id) else {
                         return;
                     };
+                    if h.session_gen != dial_gen {
+                        return;
+                    }
                     h.connecting_in_flight = false;
                     h.reconnect_scheduled = false;
                     h.reconnect_attempt = 0;
@@ -5378,6 +5480,14 @@ impl OrbitAppCore {
                     h.last_error = None;
                     h.session_gen = h.session_gen.wrapping_add(1);
                     let conn_gen = h.session_gen;
+                    let _ = h.session_gen_tx.send(conn_gen);
+                    // Bind `supports_safe_queue_flush` strictly to this new connection generation:
+                    // reset to `false` until this generation's `Welcome` explicitly advertises it
+                    // (or adopt it atomically under the same lock when already bundled with handle).
+                    h.supports_safe_queue_flush = welcome_host
+                        .as_ref()
+                        .is_some_and(|host_info| host_info.supports_safe_queue_flush);
+                    fail_pending_host_requests(h, "Host session replaced before request completed");
                     h.session = Some(handle.clone());
                     h.caught_up_agents.clear();
                     h.slot_attach_dispatched_gen.clear();
@@ -5405,7 +5515,11 @@ impl OrbitAppCore {
                     (outbox, resubs, resub_subagents, resub_terms, conn_gen)
                 };
                 if let Some(host_info) = welcome_host {
-                    self.handle_inbound_wire(host_id, WireMessage::Welcome { host: host_info });
+                    self.handle_inbound_wire_for_gen(
+                        host_id,
+                        Some(conn_gen),
+                        WireMessage::Welcome { host: host_info },
+                    );
                 } else {
                     self.emit(|revision| CoreNotification::FleetChanged { revision });
                     self.emit(|revision| CoreNotification::HostChanged {
@@ -5435,7 +5549,11 @@ impl OrbitAppCore {
                                 }
                                 match ev {
                                     ClientInboundEvent::Wire(wire) => {
-                                        loop_core.handle_inbound_wire(&owned_host_id, wire);
+                                        loop_core.handle_inbound_wire_for_gen(
+                                            &owned_host_id,
+                                            Some(conn_gen),
+                                            wire,
+                                        );
                                     }
                                     ClientInboundEvent::Terminal(term) => {
                                         loop_core.handle_inbound_terminal(&owned_host_id, term);
@@ -5698,107 +5816,128 @@ impl OrbitAppCore {
                 }
             }
             Err(err) => {
-                tracing::warn!(host_id = %host_id, error = %err, "Host connection attempt failed");
-                let is_identity_mismatch =
-                    matches!(err, ClientCoreError::HostIdentityMismatch { .. });
+                self.handle_connect_host_error(host_id, dial_gen, err);
+            }
+        }
+    }
+
+    /// Handles a failed host connection dial for `dial_gen`. Verifies under `self.hosts.write()`
+    /// that `dial_gen == h.session_gen && h.session.is_none()` BEFORE clearing any SQLite replica
+    /// or in-memory caches so a stale failed dial (including `HostIdentityMismatch`) can NEVER
+    /// wipe a newer active connection's local replica (R4-01).
+    fn handle_connect_host_error(
+        self: &Arc<Self>,
+        host_id: &str,
+        dial_gen: u64,
+        err: ClientCoreError,
+    ) {
+        tracing::warn!(host_id = %host_id, error = %err, "Host connection attempt failed");
+        let is_identity_mismatch = matches!(err, ClientCoreError::HostIdentityMismatch { .. });
+        let mut ssh_self_heal_alias: Option<String> = None;
+        let mut backoff_ms = None;
+        let mut stale_dial = false;
+        if let Ok(mut guard) = self.hosts.write()
+            && let Some(h) = guard.get_mut(host_id)
+        {
+            if h.session_gen != dial_gen || h.session.is_some() {
+                stale_dial = true;
+            } else {
                 if is_identity_mismatch {
                     let _ = self.store.clear_host_replica(host_id);
                 }
+                h.connecting_in_flight = false;
+                h.profile.state = HostConnectionState::Disconnected;
+                h.via_ssh_tunnel = false;
+                h.supports_safe_queue_flush = false;
+                h.last_error = Some(err.to_string());
+                h.reconnect_attempt = h.reconnect_attempt.saturating_add(1);
 
-                let mut ssh_self_heal_alias: Option<String> = None;
-                let mut backoff_ms = None;
-                if let Ok(mut guard) = self.hosts.write()
-                    && let Some(h) = guard.get_mut(host_id)
-                {
-                    h.connecting_in_flight = false;
-                    h.profile.state = HostConnectionState::Disconnected;
-                    h.via_ssh_tunnel = false;
-                    h.last_error = Some(err.to_string());
-                    h.reconnect_attempt = h.reconnect_attempt.saturating_add(1);
-
-                    if is_identity_mismatch {
-                        h.workspaces.clear();
-                        h.agents.clear();
-                        h.discovered_projects.clear();
-                        h.timelines.clear();
-                        h.full_outline_prompts.clear();
-                        h.pending_epoch_outline_fallback.clear();
-                        h.timeline_has_older.clear();
-                        h.timeline_loading_older.clear();
-                        h.pending_tail_catchups.clear();
-                        h.stage_cache.clear();
-                        h.stage_dirty.clear();
-                    }
-
-                    if cfg!(any(target_os = "macos", target_os = "linux"))
-                        && !h.ssh_heal_attempted
-                        && let Some(ref alias) = h.profile.ssh_alias
-                        && !alias.trim().is_empty()
-                        && (is_identity_mismatch || h.reconnect_attempt == 1)
-                    {
-                        h.ssh_heal_attempted = true;
-                        ssh_self_heal_alias = Some(alias.trim().to_string());
-                    } else {
-                        backoff_ms = Some(match h.reconnect_attempt {
-                            1 => 2000,
-                            2 => 4000,
-                            3 => 7000,
-                            _ => 12000,
-                        });
-                    }
+                if is_identity_mismatch {
+                    h.workspaces.clear();
+                    h.agents.clear();
+                    h.discovered_projects.clear();
+                    h.timelines.clear();
+                    h.full_outline_prompts.clear();
+                    h.pending_epoch_outline_fallback.clear();
+                    h.timeline_has_older.clear();
+                    h.timeline_loading_older.clear();
+                    h.pending_tail_catchups.clear();
+                    h.stage_cache.clear();
+                    h.stage_dirty.clear();
                 }
-                self.emit(|revision| CoreNotification::FleetChanged { revision });
-                self.emit(|revision| CoreNotification::HostChanged {
-                    revision,
-                    host_id: host_id.to_string(),
-                });
 
-                // Zero-touch Multi-User SSH Self-Healing:
-                // Automatically upgrades remote CLI/Daemon, isolates onto a conflict-free per-user port,
-                // updates local port & endpoint metadata, and reconnects immediately!
-                if let Some(alias) = ssh_self_heal_alias {
-                    let heal_core = Arc::clone(self);
-                    let owned_id = host_id.to_string();
-                    tokio::spawn(async move {
-                        let healed = tokio::task::spawn_blocking(move || {
-                            bootstrap_ssh_host_and_pair(&alias, None)
-                        })
+                if cfg!(any(target_os = "macos", target_os = "linux"))
+                    && !h.ssh_heal_attempted
+                    && let Some(ref alias) = h.profile.ssh_alias
+                    && !alias.trim().is_empty()
+                    && (is_identity_mismatch || h.reconnect_attempt == 1)
+                {
+                    h.ssh_heal_attempted = true;
+                    ssh_self_heal_alias = Some(alias.trim().to_string());
+                } else {
+                    backoff_ms = Some(match h.reconnect_attempt {
+                        1 => 2000,
+                        2 => 4000,
+                        3 => 7000,
+                        _ => 12000,
+                    });
+                }
+            }
+        } else {
+            return;
+        }
+        if stale_dial {
+            return;
+        }
+        self.emit(|revision| CoreNotification::FleetChanged { revision });
+        self.emit(|revision| CoreNotification::HostChanged {
+            revision,
+            host_id: host_id.to_string(),
+        });
+
+        // Zero-touch Multi-User SSH Self-Healing:
+        // Automatically upgrades remote CLI/Daemon, isolates onto a conflict-free per-user port,
+        // updates local port & endpoint metadata, and reconnects immediately!
+        if let Some(alias) = ssh_self_heal_alias {
+            let heal_core = Arc::clone(self);
+            let owned_id = host_id.to_string();
+            tokio::spawn(async move {
+                let healed =
+                    tokio::task::spawn_blocking(move || bootstrap_ssh_host_and_pair(&alias, None))
                         .await
                         .ok()
                         .and_then(Result::ok);
 
-                        if let Some(uri) = healed
-                            && let Ok(offer) = PairingOffer::from_qr_uri(&uri)
-                            && offer.host_id == owned_id
+                if let Some(uri) = healed
+                    && let Ok(offer) = PairingOffer::from_qr_uri(&uri)
+                    && offer.host_id == owned_id
+                {
+                    let new_port = extract_ws_port(&offer.direct_endpoints).unwrap_or(6868);
+                    let mut maybe_stored = None;
+                    if let Ok(mut guard) = heal_core.hosts.write()
+                        && let Some(h) = guard.get_mut(&owned_id)
+                    {
+                        h.profile.remote_daemon_port = new_port;
+                        h.profile.direct_endpoints = offer.direct_endpoints;
+                        h.profile.daemon_pubkey_b64 = offer.daemon_pubkey_b64;
+                        if !offer.pairing_secret.trim().is_empty()
+                            && h.profile.pairing_secret != offer.pairing_secret
                         {
-                            let new_port = extract_ws_port(&offer.direct_endpoints).unwrap_or(6868);
-                            let mut maybe_stored = None;
-                            if let Ok(mut guard) = heal_core.hosts.write()
-                                && let Some(h) = guard.get_mut(&owned_id)
-                            {
-                                h.profile.remote_daemon_port = new_port;
-                                h.profile.direct_endpoints = offer.direct_endpoints;
-                                h.profile.daemon_pubkey_b64 = offer.daemon_pubkey_b64;
-                                if !offer.pairing_secret.trim().is_empty()
-                                    && h.profile.pairing_secret != offer.pairing_secret
-                                {
-                                    h.profile.pairing_secret = offer.pairing_secret;
-                                    h.profile.pairing_secret_updated_at_ms = now_unix_ms();
-                                }
-                                maybe_stored = Some(h.to_stored_host());
-                            }
-                            if let Some(stored) = maybe_stored {
-                                let _ = heal_core.store.upsert_client_host(&stored);
-                            }
-                            heal_core.connect_host_async(owned_id);
-                        } else {
-                            heal_core.schedule_reconnect(owned_id, 3000);
+                            h.profile.pairing_secret = offer.pairing_secret;
+                            h.profile.pairing_secret_updated_at_ms = now_unix_ms();
                         }
-                    });
-                } else if let Some(delay) = backoff_ms {
-                    self.schedule_reconnect(host_id.to_string(), delay);
+                        maybe_stored = Some(h.to_stored_host());
+                    }
+                    if let Some(stored) = maybe_stored {
+                        let _ = heal_core.store.upsert_client_host(&stored);
+                    }
+                    heal_core.connect_host_async(owned_id);
+                } else {
+                    heal_core.schedule_reconnect(owned_id, 3000);
                 }
-            }
+            });
+        } else if let Some(delay) = backoff_ms {
+            self.schedule_reconnect(host_id.to_string(), delay);
         }
     }
 
@@ -5820,7 +5959,9 @@ impl OrbitAppCore {
             // Non-destructive disconnect: keep ALL workspaces, agents & timelines intact!
             h.profile.state = HostConnectionState::Disconnected;
             h.via_ssh_tunnel = false;
+            h.supports_safe_queue_flush = false;
             h.session = None;
+            let _ = h.session_gen_tx.send(h.session_gen);
             h.caught_up_agents.clear();
             h.timeline_loading_older.clear();
             h.pending_tail_catchups.clear();
@@ -5836,6 +5977,7 @@ impl OrbitAppCore {
             {
                 h.agent_req_by_req_id.clear();
                 h.pending_queue_adds.clear();
+                h.rejected_queue_add_ids.clear();
                 h.pending_queue_removals.clear();
                 h.pending_queue_reorders.clear();
             }
@@ -5887,7 +6029,17 @@ impl OrbitAppCore {
         });
     }
 
+    #[cfg(test)]
     fn handle_inbound_wire(self: &Arc<Self>, host_id: &str, msg: WireMessage) {
+        self.handle_inbound_wire_for_gen(host_id, None, msg);
+    }
+
+    fn handle_inbound_wire_for_gen(
+        self: &Arc<Self>,
+        host_id: &str,
+        expected_gen: Option<u64>,
+        msg: WireMessage,
+    ) {
         let mut notify_fleet = false;
         let mut notify_host = false;
         let mut notify_timeline_agents: Vec<String> = Vec::new();
@@ -5925,155 +6077,382 @@ impl OrbitAppCore {
         let mut persist_has_older: Option<(String, bool)> = None;
         let mut history_page_to_persist: Option<Vec<TimelineEvent>> = None;
 
+        let mut stale_gen_drop = false;
         if let Ok(mut guard) = self.hosts.write()
             && let Some(state) = guard.get_mut(host_id)
         {
-            match msg {
-                WireMessage::Welcome { host } => {
-                    state.profile.hostname = host.hostname;
-                    state.daemon_version = Some(host.daemon_version);
-                    state.daemon_protocol_version = Some(host.protocol_version);
-                    state.os_arch = Some(format!("{} / {}", host.os, host.arch));
-                    if !host.available_providers.is_empty() {
-                        state.available_providers = host.available_providers;
-                    }
-                    let has_pending_relay_override = state.pending_relay_override
-                        || state
-                            .transient_requests
-                            .iter()
-                            .any(|m| matches!(m, WireMessage::ConfigureHostRelay { .. }));
-                    if let Some(daemon_relay) = normalize_relay_input(host.relay_url.as_deref()) {
-                        if should_adopt_daemon_relay(
-                            state.profile.relay_url.as_deref(),
-                            &daemon_relay,
-                            state.is_local,
-                            has_pending_relay_override,
-                        ) {
-                            state.profile.relay_url = Some(daemon_relay.clone());
-                            adopted_daemon_relay = true;
+            if let Some(gen_id) = expected_gen
+                && state.session_gen != gen_id
+            {
+                stale_gen_drop = true;
+            } else {
+                match msg {
+                    WireMessage::Welcome { host } => {
+                        state.profile.hostname = host.hostname;
+                        state.daemon_version = Some(host.daemon_version);
+                        state.daemon_protocol_version = Some(host.protocol_version);
+                        state.supports_safe_queue_flush = host.supports_safe_queue_flush;
+                        state.os_arch = Some(format!("{} / {}", host.os, host.arch));
+                        if !host.available_providers.is_empty() {
+                            state.available_providers = host.available_providers;
                         }
-                        if !is_legacy_ssh_relay_without_ft(&daemon_relay)
-                            && (state.profile.relay_url.as_deref() == Some(daemon_relay.as_str())
-                                || !has_pending_relay_override)
+                        let has_pending_relay_override = state.pending_relay_override
+                            || state
+                                .transient_requests
+                                .iter()
+                                .any(|m| matches!(m, WireMessage::ConfigureHostRelay { .. }));
+                        if let Some(daemon_relay) = normalize_relay_input(host.relay_url.as_deref())
                         {
-                            adopted_modern_relay = Some(daemon_relay);
+                            if should_adopt_daemon_relay(
+                                state.profile.relay_url.as_deref(),
+                                &daemon_relay,
+                                state.is_local,
+                                has_pending_relay_override,
+                            ) {
+                                state.profile.relay_url = Some(daemon_relay.clone());
+                                adopted_daemon_relay = true;
+                            }
+                            if !is_legacy_ssh_relay_without_ft(&daemon_relay)
+                                && (state.profile.relay_url.as_deref()
+                                    == Some(daemon_relay.as_str())
+                                    || !has_pending_relay_override)
+                            {
+                                adopted_modern_relay = Some(daemon_relay);
+                            }
                         }
-                    }
-                    for ep in filter_shareable_endpoints(&host.direct_endpoints) {
-                        if !state.profile.direct_endpoints.contains(&ep) {
-                            state.profile.direct_endpoints.push(ep);
-                            adopted_daemon_relay = true;
+                        for ep in filter_shareable_endpoints(&host.direct_endpoints) {
+                            if !state.profile.direct_endpoints.contains(&ep) {
+                                state.profile.direct_endpoints.push(ep);
+                                adopted_daemon_relay = true;
+                            }
                         }
-                    }
-                    host_to_persist = Some(state.to_stored_host());
-                    notify_fleet = true;
-                    notify_host = true;
-                }
-                WireMessage::Pong { ts_ms } => {
-                    let now = unix_ms_now();
-                    if now >= ts_ms && (now - ts_ms) < 60_000 {
-                        state.last_ping_ms = Some((now - ts_ms) as u32);
+                        host_to_persist = Some(state.to_stored_host());
                         notify_fleet = true;
+                        notify_host = true;
                     }
-                }
-                WireMessage::DiscoveredProjectsSnapshot { projects, .. } => {
-                    state.discovered_projects = projects;
-                    notify_host = true;
-                }
-                WireMessage::DirectoryEntriesResponse {
-                    current_path,
-                    parent_path,
-                    entries,
-                    ..
-                } => {
-                    state.directory_listing = Some(DirectoryListingView {
+                    WireMessage::Pong { ts_ms } => {
+                        let now = unix_ms_now();
+                        if now >= ts_ms && (now - ts_ms) < 60_000 {
+                            state.last_ping_ms = Some((now - ts_ms) as u32);
+                            notify_fleet = true;
+                        }
+                    }
+                    WireMessage::DiscoveredProjectsSnapshot { projects, .. } => {
+                        state.discovered_projects = projects;
+                        notify_host = true;
+                    }
+                    WireMessage::DirectoryEntriesResponse {
                         current_path,
                         parent_path,
                         entries,
-                    });
-                    notify_host = true;
-                }
-                WireMessage::ModelsSnapshot { models, .. } => {
-                    for (prov, list) in models {
-                        if !list.is_empty() {
-                            state.models_by_provider.insert(prov, list);
-                        }
-                    }
-                    notify_host = true;
-                }
-                WireMessage::WorkspacesSnapshot { workspaces, .. } => {
-                    state.workspaces = workspaces;
-                    notify_fleet = true;
-                    notify_host = true;
-                }
-                WireMessage::WorkspaceCreated { workspace, .. }
-                | WireMessage::WorkspaceUpdated { workspace } => {
-                    state
-                        .workspaces
-                        .retain(|w| w.workspace_id != workspace.workspace_id);
-                    state.workspaces.insert(0, workspace);
-                    notify_fleet = true;
-                    notify_host = true;
-                }
-                WireMessage::WorkspaceFilesChanged {
-                    cwd,
-                    skills_or_rules_changed,
-                    ..
-                } => {
-                    notify_git_cwd = Some(cwd);
-                    if skills_or_rules_changed {
+                        ..
+                    } => {
+                        state.directory_listing = Some(DirectoryListingView {
+                            current_path,
+                            parent_path,
+                            entries,
+                        });
                         notify_host = true;
                     }
-                }
-                WireMessage::WorkspaceSetupProgress { .. } => {
-                    notify_host = true;
-                }
-                WireMessage::WorkspaceScriptsSnapshot {
-                    workspace_id,
-                    scripts,
-                    ..
-                } => {
-                    state.workspace_scripts.insert(workspace_id, scripts);
-                    notify_host = true;
-                }
-                WireMessage::WorkspaceScriptUpdated { script } => {
-                    let list = state
-                        .workspace_scripts
-                        .entry(script.workspace_id.clone())
-                        .or_default();
-                    if let Some(slot) = list.iter_mut().find(|s| s.name == script.name) {
-                        *slot = script;
-                    } else {
-                        list.push(script);
+                    WireMessage::ModelsSnapshot { models, .. } => {
+                        for (prov, list) in models {
+                            if !list.is_empty() {
+                                state.models_by_provider.insert(prov, list);
+                            }
+                        }
+                        notify_host = true;
                     }
-                    notify_host = true;
-                }
-                WireMessage::AgentsSnapshot { agents, .. } => {
-                    // Keep any 0ms optimistic `opt_*` sessions while refreshing server-confirmed ones
-                    let prev_agents: HashMap<String, (u64, u64)> = state
-                        .agents
-                        .iter()
-                        .map(|(k, v)| (k.clone(), (v.timeline_epoch, v.latest_seq)))
-                        .collect();
-                    let is_initial_hydration = !state.initial_agents_hydrated;
-                    let sync_pin_authoritative = state.host_sync_supported;
-                    state.initial_agents_hydrated = true;
-                    state.agents.retain(|k, _| k.starts_with("opt_"));
-                    for mut a in agents {
-                        reconcile_pending_queue_ops(state, &mut a);
-                        let ag_id = a.agent_id.clone();
-                        let prev = prev_agents.get(&ag_id).copied();
+                    WireMessage::WorkspacesSnapshot { workspaces, .. } => {
+                        state.workspaces = workspaces;
+                        notify_fleet = true;
+                        notify_host = true;
+                    }
+                    WireMessage::WorkspaceCreated { workspace, .. }
+                    | WireMessage::WorkspaceUpdated { workspace } => {
+                        state
+                            .workspaces
+                            .retain(|w| w.workspace_id != workspace.workspace_id);
+                        state.workspaces.insert(0, workspace);
+                        notify_fleet = true;
+                        notify_host = true;
+                    }
+                    WireMessage::WorkspaceFilesChanged {
+                        cwd,
+                        skills_or_rules_changed,
+                        ..
+                    } => {
+                        notify_git_cwd = Some(cwd);
+                        if skills_or_rules_changed {
+                            notify_host = true;
+                        }
+                    }
+                    WireMessage::WorkspaceSetupProgress { .. } => {
+                        notify_host = true;
+                    }
+                    WireMessage::WorkspaceScriptsSnapshot {
+                        workspace_id,
+                        scripts,
+                        ..
+                    } => {
+                        state.workspace_scripts.insert(workspace_id, scripts);
+                        notify_host = true;
+                    }
+                    WireMessage::WorkspaceScriptUpdated { script } => {
+                        let list = state
+                            .workspace_scripts
+                            .entry(script.workspace_id.clone())
+                            .or_default();
+                        if let Some(slot) = list.iter_mut().find(|s| s.name == script.name) {
+                            *slot = script;
+                        } else {
+                            list.push(script);
+                        }
+                        notify_host = true;
+                    }
+                    WireMessage::AgentsSnapshot { agents, .. } => {
+                        // Keep any 0ms optimistic `opt_*` sessions while refreshing server-confirmed ones
+                        let prev_agents: HashMap<String, (u64, u64)> = state
+                            .agents
+                            .iter()
+                            .map(|(k, v)| (k.clone(), (v.timeline_epoch, v.latest_seq)))
+                            .collect();
+                        let is_initial_hydration = !state.initial_agents_hydrated;
+                        let sync_pin_authoritative = state.host_sync_supported;
+                        state.initial_agents_hydrated = true;
+                        state.agents.retain(|k, _| k.starts_with("opt_"));
+                        for mut a in agents {
+                            reconcile_pending_queue_ops(state, &mut a);
+                            let ag_id = a.agent_id.clone();
+                            let prev = prev_agents.get(&ag_id).copied();
+                            let local_max_seq = state
+                                .timelines
+                                .get(&ag_id)
+                                .and_then(|evs| evs.iter().map(|e| e.seq).max())
+                                .unwrap_or(0);
+                            let epoch_advanced = prev.is_some_and(|(ep, _)| a.timeline_epoch > ep);
+                            let seq_regressed = (is_initial_hydration || prev.is_none())
+                                && local_max_seq > 0
+                                && a.latest_seq < local_max_seq;
+                            if epoch_advanced || seq_regressed {
+                                state.stash_epoch_outline_fallback(&ag_id, a.latest_seq);
+                                let had_mem = state.timelines.remove(&ag_id).is_some();
+                                state.caught_up_agents.remove(&ag_id);
+                                state.timeline_has_older.remove(&ag_id);
+                                state.timeline_loading_older.remove(&ag_id);
+                                state.pending_tail_catchups.remove(&ag_id);
+                                state.mark_stage_dirty(&ag_id, 0, true);
+                                state.rewound_agents.insert(ag_id.clone());
+                                stale_replica_agents.push((ag_id.clone(), had_mem));
+                                push_notify_timeline(ag_id.clone());
+                            } else {
+                                if let Some((prev_ep, _)) = prev
+                                    && a.timeline_epoch < prev_ep
+                                {
+                                    a.timeline_epoch = prev_ep;
+                                }
+                                if local_max_seq > a.latest_seq {
+                                    a.latest_seq = local_max_seq;
+                                }
+                                if state.stage_cache.contains_key(&ag_id) {
+                                    state.mark_stage_meta_dirty(&ag_id);
+                                    push_notify_timeline(ag_id.clone());
+                                }
+                            }
+                            if is_initial_hydration && a.latest_seq > 0 {
+                                let seed_seq =
+                                    if a.read_seq == 0 && a.attention == AttentionState::None {
+                                        a.latest_seq
+                                    } else {
+                                        a.read_seq
+                                    };
+                                initial_seen_seeds.push((ag_id.clone(), seed_seq));
+                            }
+                            let pin_sync = if sync_pin_authoritative || a.is_pinned {
+                                Some((a.is_pinned, a.pinned_order))
+                            } else {
+                                None
+                            };
+                            if a.read_seq > 0 || pin_sync.is_some() {
+                                server_pref_syncs.push((ag_id.clone(), a.read_seq, pin_sync));
+                            }
+                            state.agents.insert(ag_id, a);
+                        }
+                        notify_fleet = true;
+                        notify_host = true;
+                    }
+                    WireMessage::AgentCreated {
+                        request_id,
+                        mut agent,
+                    } => {
+                        let ag_id = agent.agent_id.clone();
+                        let was_cancelled_opt =
+                            state.cancelled_optimistic_req_ids.remove(&request_id);
+                        if was_cancelled_opt {
+                            agent.status = AgentStatus::Idle;
+                            state.cancelled_optimistic_agents.insert(ag_id.clone());
+                            cancel_created_agent = Some(ag_id.clone());
+                        }
+                        if let Some(opt_id) = state.optimistic_by_req_id.remove(&request_id) {
+                            state.agents.remove(&opt_id);
+                            state.full_outline_prompts.remove(&opt_id);
+                            state.pending_epoch_outline_fallback.remove(&opt_id);
+                            if let Some(opt_tl) = state.timelines.remove(&opt_id)
+                                && !state.timelines.contains_key(&ag_id)
+                            {
+                                state.timelines.insert(ag_id.clone(), opt_tl);
+                            }
+                            if let Some(opt_cache) = state.stage_cache.remove(&opt_id)
+                                && !state.stage_cache.contains_key(&ag_id)
+                            {
+                                state.stage_cache.insert(ag_id.clone(), opt_cache);
+                            }
+                            if let Some(opt_dirty) = state.stage_dirty.remove(&opt_id) {
+                                state.stage_dirty.entry(ag_id.clone()).or_insert(opt_dirty);
+                            }
+                            state.mark_stage_meta_dirty(&ag_id);
+                            state
+                                .replaced_optimistic_agents
+                                .insert(opt_id.clone(), ag_id.clone());
+                            migrated_opt_pref = Some((opt_id, ag_id.clone()));
+                        } else {
+                            state.mark_stage_dirty(&ag_id, 0, true);
+                        }
+                        if let Some(ref parent_id) = agent.parent_agent_id {
+                            state.mark_stage_meta_dirty(parent_id);
+                            push_notify_timeline(parent_id.clone());
+                        }
+                        if agent.read_seq > 0 || agent.is_pinned {
+                            server_pref_syncs.push((
+                                ag_id.clone(),
+                                agent.read_seq,
+                                agent.is_pinned.then_some((true, agent.pinned_order)),
+                            ));
+                        }
+                        state.last_created_agent_id = Some(ag_id.clone());
+                        if !matches!(agent.status, AgentStatus::AwaitingPermission { .. }) {
+                            state.pending_permissions.retain(|p| p.agent_id != ag_id);
+                        }
+                        state.agents.insert(ag_id.clone(), agent);
+                        auto_subscribe_agent = Some(ag_id.clone());
+                        notify_fleet = true;
+                        notify_host = true;
+                        push_notify_timeline(ag_id);
+                    }
+                    WireMessage::AgentForked {
+                        request_id,
+                        agent,
+                        workspace,
+                    } => {
+                        let ag_id = agent.agent_id.clone();
+                        if let Some(ref ws) = workspace {
+                            state
+                                .workspaces
+                                .retain(|w| w.workspace_id != ws.workspace_id);
+                            state.workspaces.insert(0, ws.clone());
+                        }
+                        let agent_card = {
+                            let prefs_guard = self.thread_prefs.read().ok();
+                            let existing_pref = prefs_guard
+                                .as_ref()
+                                .and_then(|p| p.get(&(host_id.to_string(), ag_id.clone())));
+                            let has_armed_cond =
+                                collect_agents_with_armed_timers(state).contains(&ag_id);
+                            agent_to_card_view_with_timers(
+                                &agent,
+                                existing_pref,
+                                false,
+                                has_armed_cond,
+                            )
+                        };
+                        if agent.read_seq > 0 || agent.is_pinned {
+                            server_pref_syncs.push((
+                                ag_id.clone(),
+                                agent.read_seq,
+                                agent.is_pinned.then_some((true, agent.pinned_order)),
+                            ));
+                        }
+                        state.mark_stage_dirty(&ag_id, 0, true);
+                        state.last_created_agent_id = Some(ag_id.clone());
+                        state.agents.insert(ag_id.clone(), agent.clone());
+                        forked_to_persist = Some((agent, workspace.clone()));
+                        auto_subscribe_agent = Some(ag_id.clone());
+                        if let Some(tx) = state.pending_forks.remove(&request_id) {
+                            let _ = tx.send(Ok(ForkAgentResultView {
+                                agent: agent_card,
+                                workspace,
+                            }));
+                        }
+                        notify_fleet = true;
+                        notify_host = true;
+                        push_notify_timeline(ag_id);
+                    }
+                    WireMessage::WorktreeHandoffPreviewResult {
+                        request_id,
+                        preview,
+                    } => {
+                        if let Some(tx) = state.pending_handoff_previews.remove(&request_id) {
+                            let _ = tx.send(Ok(preview));
+                        }
+                    }
+                    WireMessage::WorktreeHandoffExecuted {
+                        request_id,
+                        outcome,
+                    } => {
+                        if let Some(ref ws) = outcome.target_workspace {
+                            if let Some(slot) = state
+                                .workspaces
+                                .iter_mut()
+                                .find(|w| w.workspace_id == ws.workspace_id)
+                            {
+                                *slot = ws.clone();
+                            } else {
+                                state.workspaces.push(ws.clone());
+                            }
+                            notify_host = true;
+                            notify_fleet = true;
+                        }
+                        if let Some(tx) = state.pending_handoff_executes.remove(&request_id) {
+                            let _ = tx.send(Ok(outcome));
+                        }
+                    }
+                    WireMessage::AgentUpdated { mut agent } => {
+                        reconcile_pending_queue_ops(state, &mut agent);
+                        let ag_id = agent.agent_id.clone();
+                        if state.cancelled_optimistic_agents.contains(&ag_id) {
+                            if !agent.status.is_foreground_busy() {
+                                state.cancelled_optimistic_agents.remove(&ag_id);
+                            } else {
+                                agent.status = AgentStatus::Idle;
+                            }
+                        }
+                        let prev_summary = state.agents.get(&ag_id);
+                        let prev_epoch = prev_summary.map(|a| a.timeline_epoch);
+                        let prev_pinned = prev_summary.map(|a| a.is_pinned);
+                        let prev_parent_id = prev_summary.and_then(|a| a.parent_agent_id.clone());
+                        let stage_fields_unchanged = prev_summary
+                            .is_some_and(|prev| agent_stage_meta_unchanged(prev, &agent));
+                        let unread_badge_changed = prev_summary.is_none_or(|prev| {
+                            let prev_running = agent_status_is_foreground_running(&prev.status);
+                            let next_running = agent_status_is_foreground_running(&agent.status);
+                            let prev_unread = !prev_running
+                                && (prev.attention != AttentionState::None
+                                    || (prev.latest_seq > 0 && prev.latest_seq > prev.read_seq));
+                            let next_unread = !next_running
+                                && (agent.attention != AttentionState::None
+                                    || (agent.latest_seq > 0 && agent.latest_seq > agent.read_seq));
+                            prev_unread != next_unread || prev.attention != agent.attention
+                        });
                         let local_max_seq = state
                             .timelines
                             .get(&ag_id)
                             .and_then(|evs| evs.iter().map(|e| e.seq).max())
                             .unwrap_or(0);
-                        let epoch_advanced = prev.is_some_and(|(ep, _)| a.timeline_epoch > ep);
-                        let seq_regressed = (is_initial_hydration || prev.is_none())
+                        let epoch_advanced = prev_epoch.is_some_and(|ep| agent.timeline_epoch > ep);
+                        let seq_regressed = prev_epoch.is_none()
                             && local_max_seq > 0
-                            && a.latest_seq < local_max_seq;
+                            && agent.latest_seq < local_max_seq;
                         if epoch_advanced || seq_regressed {
-                            state.stash_epoch_outline_fallback(&ag_id, a.latest_seq);
+                            state.stash_epoch_outline_fallback(&ag_id, agent.latest_seq);
                             let had_mem = state.timelines.remove(&ag_id).is_some();
                             state.caught_up_agents.remove(&ag_id);
                             state.timeline_has_older.remove(&ag_id);
@@ -6082,608 +6461,398 @@ impl OrbitAppCore {
                             state.mark_stage_dirty(&ag_id, 0, true);
                             state.rewound_agents.insert(ag_id.clone());
                             stale_replica_agents.push((ag_id.clone(), had_mem));
-                            push_notify_timeline(ag_id.clone());
                         } else {
-                            if let Some((prev_ep, _)) = prev
-                                && a.timeline_epoch < prev_ep
+                            if let Some(prev_ep) = prev_epoch
+                                && agent.timeline_epoch < prev_ep
                             {
-                                a.timeline_epoch = prev_ep;
+                                agent.timeline_epoch = prev_ep;
                             }
-                            if local_max_seq > a.latest_seq {
-                                a.latest_seq = local_max_seq;
+                            if local_max_seq > agent.latest_seq {
+                                agent.latest_seq = local_max_seq;
                             }
-                            if state.stage_cache.contains_key(&ag_id) {
+                            if !stage_fields_unchanged {
                                 state.mark_stage_meta_dirty(&ag_id);
-                                push_notify_timeline(ag_id.clone());
                             }
                         }
-                        if is_initial_hydration && a.latest_seq > 0 {
-                            let seed_seq = if a.read_seq == 0 && a.attention == AttentionState::None
+                        if !stage_fields_unchanged {
+                            if let Some(ref parent_id) = agent.parent_agent_id {
+                                state.mark_stage_meta_dirty(parent_id);
+                                push_notify_timeline(parent_id.clone());
+                            }
+                            if let Some(prev_pid) = prev_parent_id
+                                && agent.parent_agent_id.as_deref() != Some(prev_pid.as_str())
                             {
-                                a.latest_seq
-                            } else {
-                                a.read_seq
-                            };
-                            initial_seen_seeds.push((ag_id.clone(), seed_seq));
+                                state.mark_stage_meta_dirty(&prev_pid);
+                                push_notify_timeline(prev_pid);
+                            }
                         }
-                        let pin_sync = if sync_pin_authoritative || a.is_pinned {
-                            Some((a.is_pinned, a.pinned_order))
+                        let pin_sync = if state.host_sync_supported
+                            || agent.is_pinned
+                            || prev_pinned.is_some_and(|p| p != agent.is_pinned)
+                        {
+                            Some((agent.is_pinned, agent.pinned_order))
                         } else {
                             None
                         };
-                        if a.read_seq > 0 || pin_sync.is_some() {
-                            server_pref_syncs.push((ag_id.clone(), a.read_seq, pin_sync));
+                        if agent.read_seq > 0 || pin_sync.is_some() {
+                            server_pref_syncs.push((ag_id.clone(), agent.read_seq, pin_sync));
                         }
-                        state.agents.insert(ag_id, a);
-                    }
-                    notify_fleet = true;
-                    notify_host = true;
-                }
-                WireMessage::AgentCreated {
-                    request_id,
-                    mut agent,
-                } => {
-                    let ag_id = agent.agent_id.clone();
-                    let was_cancelled_opt = state.cancelled_optimistic_req_ids.remove(&request_id);
-                    if was_cancelled_opt {
-                        agent.status = AgentStatus::Idle;
-                        state.cancelled_optimistic_agents.insert(ag_id.clone());
-                        cancel_created_agent = Some(ag_id.clone());
-                    }
-                    if let Some(opt_id) = state.optimistic_by_req_id.remove(&request_id) {
-                        state.agents.remove(&opt_id);
-                        state.full_outline_prompts.remove(&opt_id);
-                        state.pending_epoch_outline_fallback.remove(&opt_id);
-                        if let Some(opt_tl) = state.timelines.remove(&opt_id)
-                            && !state.timelines.contains_key(&ag_id)
-                        {
-                            state.timelines.insert(ag_id.clone(), opt_tl);
-                        }
-                        if let Some(opt_cache) = state.stage_cache.remove(&opt_id)
-                            && !state.stage_cache.contains_key(&ag_id)
-                        {
-                            state.stage_cache.insert(ag_id.clone(), opt_cache);
-                        }
-                        if let Some(opt_dirty) = state.stage_dirty.remove(&opt_id) {
-                            state.stage_dirty.entry(ag_id.clone()).or_insert(opt_dirty);
-                        }
-                        state.mark_stage_meta_dirty(&ag_id);
-                        state
-                            .replaced_optimistic_agents
-                            .insert(opt_id.clone(), ag_id.clone());
-                        migrated_opt_pref = Some((opt_id, ag_id.clone()));
-                    } else {
-                        state.mark_stage_dirty(&ag_id, 0, true);
-                    }
-                    if let Some(ref parent_id) = agent.parent_agent_id {
-                        state.mark_stage_meta_dirty(parent_id);
-                        push_notify_timeline(parent_id.clone());
-                    }
-                    if agent.read_seq > 0 || agent.is_pinned {
-                        server_pref_syncs.push((
-                            ag_id.clone(),
-                            agent.read_seq,
-                            agent.is_pinned.then_some((true, agent.pinned_order)),
-                        ));
-                    }
-                    state.last_created_agent_id = Some(ag_id.clone());
-                    if !matches!(agent.status, AgentStatus::AwaitingPermission { .. }) {
-                        state.pending_permissions.retain(|p| p.agent_id != ag_id);
-                    }
-                    state.agents.insert(ag_id.clone(), agent);
-                    auto_subscribe_agent = Some(ag_id.clone());
-                    notify_fleet = true;
-                    notify_host = true;
-                    push_notify_timeline(ag_id);
-                }
-                WireMessage::AgentForked {
-                    request_id,
-                    agent,
-                    workspace,
-                } => {
-                    let ag_id = agent.agent_id.clone();
-                    if let Some(ref ws) = workspace {
-                        state
-                            .workspaces
-                            .retain(|w| w.workspace_id != ws.workspace_id);
-                        state.workspaces.insert(0, ws.clone());
-                    }
-                    let agent_card = {
-                        let prefs_guard = self.thread_prefs.read().ok();
-                        let existing_pref = prefs_guard
-                            .as_ref()
-                            .and_then(|p| p.get(&(host_id.to_string(), ag_id.clone())));
-                        let has_armed_cond =
-                            collect_agents_with_armed_timers(state).contains(&ag_id);
-                        agent_to_card_view_with_timers(&agent, existing_pref, false, has_armed_cond)
-                    };
-                    if agent.read_seq > 0 || agent.is_pinned {
-                        server_pref_syncs.push((
-                            ag_id.clone(),
-                            agent.read_seq,
-                            agent.is_pinned.then_some((true, agent.pinned_order)),
-                        ));
-                    }
-                    state.mark_stage_dirty(&ag_id, 0, true);
-                    state.last_created_agent_id = Some(ag_id.clone());
-                    state.agents.insert(ag_id.clone(), agent.clone());
-                    forked_to_persist = Some((agent, workspace.clone()));
-                    auto_subscribe_agent = Some(ag_id.clone());
-                    if let Some(tx) = state.pending_forks.remove(&request_id) {
-                        let _ = tx.send(Ok(ForkAgentResultView {
-                            agent: agent_card,
-                            workspace,
-                        }));
-                    }
-                    notify_fleet = true;
-                    notify_host = true;
-                    push_notify_timeline(ag_id);
-                }
-                WireMessage::WorktreeHandoffPreviewResult {
-                    request_id,
-                    preview,
-                } => {
-                    if let Some(tx) = state.pending_handoff_previews.remove(&request_id) {
-                        let _ = tx.send(Ok(preview));
-                    }
-                }
-                WireMessage::WorktreeHandoffExecuted {
-                    request_id,
-                    outcome,
-                } => {
-                    if let Some(ref ws) = outcome.target_workspace {
-                        if let Some(slot) = state
-                            .workspaces
-                            .iter_mut()
-                            .find(|w| w.workspace_id == ws.workspace_id)
-                        {
-                            *slot = ws.clone();
-                        } else {
-                            state.workspaces.push(ws.clone());
-                        }
-                        notify_host = true;
-                        notify_fleet = true;
-                    }
-                    if let Some(tx) = state.pending_handoff_executes.remove(&request_id) {
-                        let _ = tx.send(Ok(outcome));
-                    }
-                }
-                WireMessage::AgentUpdated { mut agent } => {
-                    reconcile_pending_queue_ops(state, &mut agent);
-                    let ag_id = agent.agent_id.clone();
-                    if state.cancelled_optimistic_agents.contains(&ag_id) {
-                        if !agent.status.is_foreground_busy() {
-                            state.cancelled_optimistic_agents.remove(&ag_id);
-                        } else {
-                            agent.status = AgentStatus::Idle;
-                        }
-                    }
-                    let prev_summary = state.agents.get(&ag_id);
-                    let prev_epoch = prev_summary.map(|a| a.timeline_epoch);
-                    let prev_pinned = prev_summary.map(|a| a.is_pinned);
-                    let prev_parent_id = prev_summary.and_then(|a| a.parent_agent_id.clone());
-                    let stage_fields_unchanged =
-                        prev_summary.is_some_and(|prev| agent_stage_meta_unchanged(prev, &agent));
-                    let unread_badge_changed = prev_summary.is_none_or(|prev| {
-                        let prev_running = agent_status_is_foreground_running(&prev.status);
-                        let next_running = agent_status_is_foreground_running(&agent.status);
-                        let prev_unread = !prev_running
-                            && (prev.attention != AttentionState::None
-                                || (prev.latest_seq > 0 && prev.latest_seq > prev.read_seq));
-                        let next_unread = !next_running
-                            && (agent.attention != AttentionState::None
-                                || (agent.latest_seq > 0 && agent.latest_seq > agent.read_seq));
-                        prev_unread != next_unread || prev.attention != agent.attention
-                    });
-                    let local_max_seq = state
-                        .timelines
-                        .get(&ag_id)
-                        .and_then(|evs| evs.iter().map(|e| e.seq).max())
-                        .unwrap_or(0);
-                    let epoch_advanced = prev_epoch.is_some_and(|ep| agent.timeline_epoch > ep);
-                    let seq_regressed = prev_epoch.is_none()
-                        && local_max_seq > 0
-                        && agent.latest_seq < local_max_seq;
-                    if epoch_advanced || seq_regressed {
-                        state.stash_epoch_outline_fallback(&ag_id, agent.latest_seq);
-                        let had_mem = state.timelines.remove(&ag_id).is_some();
-                        state.caught_up_agents.remove(&ag_id);
-                        state.timeline_has_older.remove(&ag_id);
-                        state.timeline_loading_older.remove(&ag_id);
-                        state.pending_tail_catchups.remove(&ag_id);
-                        state.mark_stage_dirty(&ag_id, 0, true);
-                        state.rewound_agents.insert(ag_id.clone());
-                        stale_replica_agents.push((ag_id.clone(), had_mem));
-                    } else {
-                        if let Some(prev_ep) = prev_epoch
-                            && agent.timeline_epoch < prev_ep
-                        {
-                            agent.timeline_epoch = prev_ep;
-                        }
-                        if local_max_seq > agent.latest_seq {
-                            agent.latest_seq = local_max_seq;
-                        }
-                        if !stage_fields_unchanged {
-                            state.mark_stage_meta_dirty(&ag_id);
-                        }
-                    }
-                    if !stage_fields_unchanged {
-                        if let Some(ref parent_id) = agent.parent_agent_id {
-                            state.mark_stage_meta_dirty(parent_id);
-                            push_notify_timeline(parent_id.clone());
-                        }
-                        if let Some(prev_pid) = prev_parent_id
-                            && agent.parent_agent_id.as_deref() != Some(prev_pid.as_str())
-                        {
-                            state.mark_stage_meta_dirty(&prev_pid);
-                            push_notify_timeline(prev_pid);
-                        }
-                    }
-                    let pin_sync = if state.host_sync_supported
-                        || agent.is_pinned
-                        || prev_pinned.is_some_and(|p| p != agent.is_pinned)
-                    {
-                        Some((agent.is_pinned, agent.pinned_order))
-                    } else {
-                        None
-                    };
-                    if agent.read_seq > 0 || pin_sync.is_some() {
-                        server_pref_syncs.push((ag_id.clone(), agent.read_seq, pin_sync));
-                    }
-                    let perms_pruned =
-                        if !matches!(agent.status, AgentStatus::AwaitingPermission { .. }) {
-                            let before = state.pending_permissions.len();
-                            state.pending_permissions.retain(|p| p.agent_id != ag_id);
-                            state.pending_permissions.len() != before
-                        } else {
-                            false
-                        };
-                    state.agents.insert(ag_id.clone(), agent);
-                    if !stage_fields_unchanged || unread_badge_changed || perms_pruned {
-                        notify_fleet = true;
-                        notify_host = true;
-                    }
-                    if epoch_advanced || seq_regressed || !stage_fields_unchanged {
-                        push_notify_timeline(ag_id);
-                    }
-                }
-                WireMessage::AgentDeleted { agent_id } => {
-                    let parent_id = state
-                        .agents
-                        .get(&agent_id)
-                        .and_then(|a| a.parent_agent_id.clone());
-                    state.agents.remove(&agent_id);
-                    state.pending_permissions.retain(|p| p.agent_id != agent_id);
-                    state.cancelled_optimistic_agents.remove(&agent_id);
-                    state.timelines.remove(&agent_id);
-                    state.full_outline_prompts.remove(&agent_id);
-                    state.pending_epoch_outline_fallback.remove(&agent_id);
-                    state.timeline_has_older.remove(&agent_id);
-                    state.timeline_loading_older.remove(&agent_id);
-                    state.pending_tail_catchups.remove(&agent_id);
-                    state.conditional_timers.retain(|t| t.agent_id != agent_id);
-                    state.pending_permissions.retain(|p| p.agent_id != agent_id);
-                    state.provider_subagents.remove(&agent_id);
-                    state
-                        .provider_subagent_timelines
-                        .retain(|(pid, _), _| pid != &agent_id);
-                    state
-                        .provider_subagent_access_order
-                        .retain(|(pid, _)| pid != &agent_id);
-                    if state
-                        .active_provider_subagent
-                        .as_ref()
-                        .is_some_and(|(pid, _)| pid == &agent_id)
-                    {
-                        state.active_provider_subagent = None;
-                    }
-                    state
-                        .subscribed_provider_subagents
-                        .retain(|(pid, _)| pid != &agent_id);
-                    state.stage_cache.remove(&agent_id);
-                    state.stage_access_order.retain(|id| id != &agent_id);
-                    state.stage_dirty.remove(&agent_id);
-                    state.caught_up_agents.remove(&agent_id);
-                    state.rewound_agents.remove(&agent_id);
-                    if let Some(pid) = parent_id {
-                        state.mark_stage_meta_dirty(&pid);
-                        push_notify_timeline(pid);
-                    }
-                    notify_fleet = true;
-                    notify_host = true;
-                }
-                WireMessage::PendingPermissionsSnapshot { permissions, .. } => {
-                    state.pending_permissions = permissions;
-                    notify_host = true;
-                }
-                WireMessage::ProfilesSnapshot { profiles, .. } => {
-                    state.profiles = profiles;
-                    notify_host = true;
-                }
-                WireMessage::ProfileUpserted { profile, .. } => {
-                    if let Some(slot) = state
-                        .profiles
-                        .iter_mut()
-                        .find(|p| p.profile_id == profile.profile_id)
-                    {
-                        *slot = profile;
-                    } else {
-                        state.profiles.push(profile);
-                    }
-                    notify_host = true;
-                }
-                WireMessage::AcpAgentsSnapshot {
-                    request_id,
-                    agents,
-                    warning,
-                } => {
-                    let has_installed = agents.iter().any(|a| a.installed && a.spec.enabled);
-                    if has_installed && !state.available_providers.contains(&ProviderKind::Acp) {
-                        state.available_providers.push(ProviderKind::Acp);
-                        notify_fleet = true;
-                    } else if !has_installed
-                        && state.available_providers.contains(&ProviderKind::Acp)
-                    {
-                        state
-                            .available_providers
-                            .retain(|p| *p != ProviderKind::Acp);
-                        notify_fleet = true;
-                    }
-                    state.acp_agents = agents.clone();
-                    if let Some(tx) = state.pending_acp_snapshots.remove(&request_id) {
-                        let _ = tx.send(Ok(crate::contract::AcpRegistryRefreshView {
-                            agents,
-                            warning,
-                        }));
-                    }
-                    notify_host = true;
-                }
-                WireMessage::AcpAgentProbeResult { request_id, result } => {
-                    if let Some(tx) = state.pending_acp_probes.remove(&request_id) {
-                        let _ = tx.send(Ok(result));
-                    }
-                }
-                WireMessage::ExternalMcpServersSnapshot {
-                    request_id,
-                    servers,
-                } => {
-                    if let Some(tx) = state.pending_mcp_snapshots.remove(&request_id) {
-                        let _ = tx.send(Ok(servers));
-                    }
-                }
-                WireMessage::ExternalMcpProbeResponse {
-                    request_id,
-                    server_id: _,
-                    result,
-                } => {
-                    if let Some(tx) = state.pending_mcp_probes.remove(&request_id) {
-                        let _ = tx.send(Ok(result));
-                    }
-                }
-                WireMessage::ArtifactsSnapshot {
-                    request_id,
-                    artifacts,
-                } => {
-                    let pending = state.pending_artifact_lists.remove(&request_id);
-                    let was_unsolicited_unfiltered = state
-                        .unsolicited_unfiltered_artifact_reqs
-                        .remove(&request_id);
-                    let is_unfiltered = pending.as_ref().is_some_and(|(unfiltered, _)| *unfiltered)
-                        || was_unsolicited_unfiltered;
-                    if is_unfiltered {
-                        state.artifacts = artifacts.clone();
-                    } else {
-                        for item in &artifacts {
-                            upsert_cached_artifact(&mut state.artifacts, item.clone());
-                        }
-                    }
-                    state.artifacts.sort_by(|a, b| {
-                        b.updated_at
-                            .cmp(&a.updated_at)
-                            .then_with(|| a.artifact_id.cmp(&b.artifact_id))
-                    });
-                    if let Some((_, tx)) = pending {
-                        let _ = tx.send(Ok(artifacts));
-                    }
-                    notify_host = true;
-                }
-                WireMessage::ArtifactContent {
-                    request_id,
-                    artifact,
-                } => {
-                    let latest_rev = artifact
-                        .revisions
-                        .first()
-                        .map(|r| r.version)
-                        .unwrap_or(artifact.summary.version);
-                    let cached_ver = state
-                        .artifacts
-                        .iter()
-                        .find(|a| a.artifact_id == artifact.summary.artifact_id)
-                        .map(|a| a.version)
-                        .unwrap_or(0);
-                    if artifact.summary.version >= latest_rev
-                        && artifact.summary.version >= cached_ver
-                    {
-                        upsert_cached_artifact(&mut state.artifacts, artifact.summary.clone());
-                    }
-                    if let Some(tx) = state.pending_artifact_reads.remove(&request_id) {
-                        let _ = tx.send(Ok(artifact));
-                    }
-                    notify_host = true;
-                }
-                WireMessage::ArtifactUpdated {
-                    request_id,
-                    artifact,
-                } => {
-                    upsert_cached_artifact(&mut state.artifacts, artifact.clone());
-                    if let Some(rid) = request_id
-                        && let Some(tx) = state.pending_artifact_upserts.remove(&rid)
-                    {
-                        let _ = tx.send(Ok(artifact));
-                    }
-                    notify_host = true;
-                }
-                WireMessage::ArtifactDeleted {
-                    request_id,
-                    artifact_id,
-                } => {
-                    state.artifacts.retain(|a| a.artifact_id != artifact_id);
-                    if let Some(rid) = request_id
-                        && let Some(tx) = state.pending_artifact_deletes.remove(&rid)
-                    {
-                        let _ = tx.send(Ok(artifact_id));
-                    }
-                    notify_host = true;
-                }
-                WireMessage::McpResourceResponse {
-                    request_id,
-                    content,
-                    ..
-                } => {
-                    if let Some(tx) = state.pending_mcp_resource_reads.remove(&request_id) {
-                        let _ = tx.send(Ok(content));
-                    }
-                }
-                WireMessage::ArtifactMcpToolResponse {
-                    request_id,
-                    outcome,
-                    ..
-                } => {
-                    if let Some(tx) = state.pending_artifact_mcp_tool_calls.remove(&request_id) {
-                        let _ = tx.send(Ok(outcome));
-                    }
-                }
-                WireMessage::SchedulesSnapshot { schedules, .. } => {
-                    state.schedules = schedules;
-                    notify_host = true;
-                }
-                WireMessage::ScheduleCreated { schedule, .. }
-                | WireMessage::ScheduleUpdated { schedule } => {
-                    if let Some(slot) = state
-                        .schedules
-                        .iter_mut()
-                        .find(|s| s.schedule_id == schedule.schedule_id)
-                    {
-                        *slot = schedule;
-                    } else {
-                        state.schedules.insert(0, schedule);
-                    }
-                    notify_host = true;
-                }
-                WireMessage::ScheduleDeleted { schedule_id } => {
-                    state.schedules.retain(|s| s.schedule_id != schedule_id);
-                    state.schedule_runs.remove(&schedule_id);
-                    notify_host = true;
-                }
-                WireMessage::ScheduleRunsSnapshot {
-                    schedule_id, runs, ..
-                } => {
-                    state.schedule_runs.insert(schedule_id, runs);
-                    notify_host = true;
-                }
-                WireMessage::ConnectedHostsSnapshot { hosts, .. } => {
-                    state.connected_hosts = hosts;
-                    notify_host = true;
-                }
-                WireMessage::ConnectedHostAdded { host, .. }
-                | WireMessage::ConnectedHostUpdated { host } => {
-                    if let Some(slot) = state
-                        .connected_hosts
-                        .iter_mut()
-                        .find(|h| h.registration_id == host.registration_id)
-                    {
-                        *slot = host;
-                    } else {
-                        state.connected_hosts.push(host);
-                    }
-                    notify_host = true;
-                }
-                WireMessage::ConnectedHostRemoved { registration_id } => {
-                    state
-                        .connected_hosts
-                        .retain(|h| h.registration_id != registration_id);
-                    notify_host = true;
-                }
-                WireMessage::OrchestrationConfigSnapshot { config, .. } => {
-                    state.orchestration_config = config;
-                    notify_host = true;
-                }
-                WireMessage::KeepAwakeStatusSnapshot { status, .. }
-                | WireMessage::KeepAwakeStatusUpdated { status } => {
-                    state.orchestration_config.keep_awake_while_running = status.enabled;
-                    state.keep_awake_status = Some(status);
-                    notify_host = true;
-                }
-                WireMessage::OrchestrationSkillsSnapshot { skills, .. } => {
-                    state.orchestration_skills = skills;
-                    notify_host = true;
-                }
-                WireMessage::ManagedSkillsSnapshot { request_id, skills } => {
-                    if let Some((req_cwd, tx)) =
-                        state.pending_managed_skills_lists.remove(&request_id)
-                    {
-                        if req_cwd == state.active_managed_skills_cwd {
-                            state.managed_skills = skills.clone();
+                        let perms_pruned =
+                            if !matches!(agent.status, AgentStatus::AwaitingPermission { .. }) {
+                                let before = state.pending_permissions.len();
+                                state.pending_permissions.retain(|p| p.agent_id != ag_id);
+                                state.pending_permissions.len() != before
+                            } else {
+                                false
+                            };
+                        state.agents.insert(ag_id.clone(), agent);
+                        if !stage_fields_unchanged || unread_badge_changed || perms_pruned {
+                            notify_fleet = true;
                             notify_host = true;
                         }
-                        let _ = tx.send(Ok(skills));
-                    } else if state.background_managed_skills_reqs.remove(&request_id) {
-                        // Never let an unsolicited `cwd: None` boot/refresh snapshot clobber an active project-scoped skills list.
-                        if state.active_managed_skills_cwd.is_none() {
+                        if epoch_advanced || seq_regressed || !stage_fields_unchanged {
+                            push_notify_timeline(ag_id);
+                        }
+                    }
+                    WireMessage::AgentDeleted { agent_id } => {
+                        let parent_id = state
+                            .agents
+                            .get(&agent_id)
+                            .and_then(|a| a.parent_agent_id.clone());
+                        state.agents.remove(&agent_id);
+                        state.pending_permissions.retain(|p| p.agent_id != agent_id);
+                        state.cancelled_optimistic_agents.remove(&agent_id);
+                        state.timelines.remove(&agent_id);
+                        state.full_outline_prompts.remove(&agent_id);
+                        state.pending_epoch_outline_fallback.remove(&agent_id);
+                        state.timeline_has_older.remove(&agent_id);
+                        state.timeline_loading_older.remove(&agent_id);
+                        state.pending_tail_catchups.remove(&agent_id);
+                        state.conditional_timers.retain(|t| t.agent_id != agent_id);
+                        state.pending_permissions.retain(|p| p.agent_id != agent_id);
+                        state.provider_subagents.remove(&agent_id);
+                        state
+                            .provider_subagent_timelines
+                            .retain(|(pid, _), _| pid != &agent_id);
+                        state
+                            .provider_subagent_access_order
+                            .retain(|(pid, _)| pid != &agent_id);
+                        if state
+                            .active_provider_subagent
+                            .as_ref()
+                            .is_some_and(|(pid, _)| pid == &agent_id)
+                        {
+                            state.active_provider_subagent = None;
+                        }
+                        state
+                            .subscribed_provider_subagents
+                            .retain(|(pid, _)| pid != &agent_id);
+                        state.stage_cache.remove(&agent_id);
+                        state.stage_access_order.retain(|id| id != &agent_id);
+                        state.stage_dirty.remove(&agent_id);
+                        state.caught_up_agents.remove(&agent_id);
+                        state.rewound_agents.remove(&agent_id);
+                        if let Some(pid) = parent_id {
+                            state.mark_stage_meta_dirty(&pid);
+                            push_notify_timeline(pid);
+                        }
+                        notify_fleet = true;
+                        notify_host = true;
+                    }
+                    WireMessage::PendingPermissionsSnapshot { permissions, .. } => {
+                        state.pending_permissions = permissions;
+                        notify_host = true;
+                    }
+                    WireMessage::ProfilesSnapshot { profiles, .. } => {
+                        state.profiles = profiles;
+                        notify_host = true;
+                    }
+                    WireMessage::ProfileUpserted { profile, .. } => {
+                        if let Some(slot) = state
+                            .profiles
+                            .iter_mut()
+                            .find(|p| p.profile_id == profile.profile_id)
+                        {
+                            *slot = profile;
+                        } else {
+                            state.profiles.push(profile);
+                        }
+                        notify_host = true;
+                    }
+                    WireMessage::AcpAgentsSnapshot {
+                        request_id,
+                        agents,
+                        warning,
+                    } => {
+                        let has_installed = agents.iter().any(|a| a.installed && a.spec.enabled);
+                        if has_installed && !state.available_providers.contains(&ProviderKind::Acp)
+                        {
+                            state.available_providers.push(ProviderKind::Acp);
+                            notify_fleet = true;
+                        } else if !has_installed
+                            && state.available_providers.contains(&ProviderKind::Acp)
+                        {
+                            state
+                                .available_providers
+                                .retain(|p| *p != ProviderKind::Acp);
+                            notify_fleet = true;
+                        }
+                        state.acp_agents = agents.clone();
+                        if let Some(tx) = state.pending_acp_snapshots.remove(&request_id) {
+                            let _ = tx.send(Ok(crate::contract::AcpRegistryRefreshView {
+                                agents,
+                                warning,
+                            }));
+                        }
+                        notify_host = true;
+                    }
+                    WireMessage::AcpAgentProbeResult { request_id, result } => {
+                        if let Some(tx) = state.pending_acp_probes.remove(&request_id) {
+                            let _ = tx.send(Ok(result));
+                        }
+                    }
+                    WireMessage::ExternalMcpServersSnapshot {
+                        request_id,
+                        servers,
+                    } => {
+                        if let Some(tx) = state.pending_mcp_snapshots.remove(&request_id) {
+                            let _ = tx.send(Ok(servers));
+                        }
+                    }
+                    WireMessage::ExternalMcpProbeResponse {
+                        request_id,
+                        server_id: _,
+                        result,
+                    } => {
+                        if let Some(tx) = state.pending_mcp_probes.remove(&request_id) {
+                            let _ = tx.send(Ok(result));
+                        }
+                    }
+                    WireMessage::ArtifactsSnapshot {
+                        request_id,
+                        artifacts,
+                    } => {
+                        let pending = state.pending_artifact_lists.remove(&request_id);
+                        let was_unsolicited_unfiltered = state
+                            .unsolicited_unfiltered_artifact_reqs
+                            .remove(&request_id);
+                        let is_unfiltered =
+                            pending.as_ref().is_some_and(|(unfiltered, _)| *unfiltered)
+                                || was_unsolicited_unfiltered;
+                        if is_unfiltered {
+                            state.artifacts = artifacts.clone();
+                        } else {
+                            for item in &artifacts {
+                                upsert_cached_artifact(&mut state.artifacts, item.clone());
+                            }
+                        }
+                        state.artifacts.sort_by(|a, b| {
+                            b.updated_at
+                                .cmp(&a.updated_at)
+                                .then_with(|| a.artifact_id.cmp(&b.artifact_id))
+                        });
+                        if let Some((_, tx)) = pending {
+                            let _ = tx.send(Ok(artifacts));
+                        }
+                        notify_host = true;
+                    }
+                    WireMessage::ArtifactContent {
+                        request_id,
+                        artifact,
+                    } => {
+                        let latest_rev = artifact
+                            .revisions
+                            .first()
+                            .map(|r| r.version)
+                            .unwrap_or(artifact.summary.version);
+                        let cached_ver = state
+                            .artifacts
+                            .iter()
+                            .find(|a| a.artifact_id == artifact.summary.artifact_id)
+                            .map(|a| a.version)
+                            .unwrap_or(0);
+                        if artifact.summary.version >= latest_rev
+                            && artifact.summary.version >= cached_ver
+                        {
+                            upsert_cached_artifact(&mut state.artifacts, artifact.summary.clone());
+                        }
+                        if let Some(tx) = state.pending_artifact_reads.remove(&request_id) {
+                            let _ = tx.send(Ok(artifact));
+                        }
+                        notify_host = true;
+                    }
+                    WireMessage::ArtifactUpdated {
+                        request_id,
+                        artifact,
+                    } => {
+                        upsert_cached_artifact(&mut state.artifacts, artifact.clone());
+                        if let Some(rid) = request_id
+                            && let Some(tx) = state.pending_artifact_upserts.remove(&rid)
+                        {
+                            let _ = tx.send(Ok(artifact));
+                        }
+                        notify_host = true;
+                    }
+                    WireMessage::ArtifactDeleted {
+                        request_id,
+                        artifact_id,
+                    } => {
+                        state.artifacts.retain(|a| a.artifact_id != artifact_id);
+                        if let Some(rid) = request_id
+                            && let Some(tx) = state.pending_artifact_deletes.remove(&rid)
+                        {
+                            let _ = tx.send(Ok(artifact_id));
+                        }
+                        notify_host = true;
+                    }
+                    WireMessage::McpResourceResponse {
+                        request_id,
+                        content,
+                        ..
+                    } => {
+                        if let Some(tx) = state.pending_mcp_resource_reads.remove(&request_id) {
+                            let _ = tx.send(Ok(content));
+                        }
+                    }
+                    WireMessage::ArtifactMcpToolResponse {
+                        request_id,
+                        outcome,
+                        ..
+                    } => {
+                        if let Some(tx) = state.pending_artifact_mcp_tool_calls.remove(&request_id)
+                        {
+                            let _ = tx.send(Ok(outcome));
+                        }
+                    }
+                    WireMessage::SchedulesSnapshot { schedules, .. } => {
+                        state.schedules = schedules;
+                        notify_host = true;
+                    }
+                    WireMessage::ScheduleCreated { schedule, .. }
+                    | WireMessage::ScheduleUpdated { schedule } => {
+                        if let Some(slot) = state
+                            .schedules
+                            .iter_mut()
+                            .find(|s| s.schedule_id == schedule.schedule_id)
+                        {
+                            *slot = schedule;
+                        } else {
+                            state.schedules.insert(0, schedule);
+                        }
+                        notify_host = true;
+                    }
+                    WireMessage::ScheduleDeleted { schedule_id } => {
+                        state.schedules.retain(|s| s.schedule_id != schedule_id);
+                        state.schedule_runs.remove(&schedule_id);
+                        notify_host = true;
+                    }
+                    WireMessage::ScheduleRunsSnapshot {
+                        schedule_id, runs, ..
+                    } => {
+                        state.schedule_runs.insert(schedule_id, runs);
+                        notify_host = true;
+                    }
+                    WireMessage::ConnectedHostsSnapshot { hosts, .. } => {
+                        state.connected_hosts = hosts;
+                        notify_host = true;
+                    }
+                    WireMessage::ConnectedHostAdded { host, .. }
+                    | WireMessage::ConnectedHostUpdated { host } => {
+                        if let Some(slot) = state
+                            .connected_hosts
+                            .iter_mut()
+                            .find(|h| h.registration_id == host.registration_id)
+                        {
+                            *slot = host;
+                        } else {
+                            state.connected_hosts.push(host);
+                        }
+                        notify_host = true;
+                    }
+                    WireMessage::ConnectedHostRemoved { registration_id } => {
+                        state
+                            .connected_hosts
+                            .retain(|h| h.registration_id != registration_id);
+                        notify_host = true;
+                    }
+                    WireMessage::OrchestrationConfigSnapshot { config, .. } => {
+                        state.orchestration_config = config;
+                        notify_host = true;
+                    }
+                    WireMessage::KeepAwakeStatusSnapshot { status, .. }
+                    | WireMessage::KeepAwakeStatusUpdated { status } => {
+                        state.orchestration_config.keep_awake_while_running = status.enabled;
+                        state.keep_awake_status = Some(status);
+                        notify_host = true;
+                    }
+                    WireMessage::OrchestrationSkillsSnapshot { skills, .. } => {
+                        state.orchestration_skills = skills;
+                        notify_host = true;
+                    }
+                    WireMessage::ManagedSkillsSnapshot { request_id, skills } => {
+                        if let Some((req_cwd, tx)) =
+                            state.pending_managed_skills_lists.remove(&request_id)
+                        {
+                            if req_cwd == state.active_managed_skills_cwd {
+                                state.managed_skills = skills.clone();
+                                notify_host = true;
+                            }
+                            let _ = tx.send(Ok(skills));
+                        } else if state.background_managed_skills_reqs.remove(&request_id) {
+                            // Never let an unsolicited `cwd: None` boot/refresh snapshot clobber an active project-scoped skills list.
+                            if state.active_managed_skills_cwd.is_none() {
+                                state.managed_skills = skills;
+                                notify_host = true;
+                            }
+                        } else if state.active_managed_skills_cwd.is_none() {
                             state.managed_skills = skills;
                             notify_host = true;
                         }
-                    } else if state.active_managed_skills_cwd.is_none() {
-                        state.managed_skills = skills;
+                    }
+                    WireMessage::ManagedSkillContentResponse {
+                        request_id,
+                        skill_id,
+                        content,
+                        etag,
+                    } => {
+                        if let Some(tx) = state.pending_managed_skill_reads.remove(&request_id) {
+                            let _ = tx.send(Ok(ManagedSkillContentView {
+                                skill_id,
+                                content,
+                                etag,
+                            }));
+                        }
+                    }
+                    WireMessage::ProviderSubagentsSnapshot {
+                        parent_agent_id,
+                        subagents,
+                        ..
+                    } => {
+                        let prev_had_running = state
+                            .provider_subagents
+                            .get(&parent_agent_id)
+                            .is_some_and(|subs| {
+                                subs.iter().any(|s| {
+                                    s.status == orbit_protocol::ProviderSubagentStatus::Running
+                                })
+                            });
+                        let next_had_running = subagents
+                            .iter()
+                            .any(|s| s.status == orbit_protocol::ProviderSubagentStatus::Running);
+                        state.mark_stage_meta_dirty(&parent_agent_id);
+                        push_notify_timeline(parent_agent_id.clone());
+                        state.provider_subagents.insert(parent_agent_id, subagents);
+                        state.enforce_provider_subagent_timeline_bounds(None);
+                        if prev_had_running != next_had_running {
+                            notify_fleet = true;
+                        }
                         notify_host = true;
                     }
-                }
-                WireMessage::ManagedSkillContentResponse {
-                    request_id,
-                    skill_id,
-                    content,
-                    etag,
-                } => {
-                    if let Some(tx) = state.pending_managed_skill_reads.remove(&request_id) {
-                        let _ = tx.send(Ok(ManagedSkillContentView {
-                            skill_id,
-                            content,
-                            etag,
-                        }));
-                    }
-                }
-                WireMessage::ProviderSubagentsSnapshot {
-                    parent_agent_id,
-                    subagents,
-                    ..
-                } => {
-                    let prev_had_running = state
-                        .provider_subagents
-                        .get(&parent_agent_id)
-                        .is_some_and(|subs| {
-                            subs.iter().any(|s| {
-                                s.status == orbit_protocol::ProviderSubagentStatus::Running
-                            })
-                        });
-                    let next_had_running = subagents
-                        .iter()
-                        .any(|s| s.status == orbit_protocol::ProviderSubagentStatus::Running);
-                    state.mark_stage_meta_dirty(&parent_agent_id);
-                    push_notify_timeline(parent_agent_id.clone());
-                    state.provider_subagents.insert(parent_agent_id, subagents);
-                    state.enforce_provider_subagent_timeline_bounds(None);
-                    if prev_had_running != next_had_running {
-                        notify_fleet = true;
-                    }
-                    notify_host = true;
-                }
-                WireMessage::ProviderSubagentUpdated { subagent } => {
-                    let parent_id = subagent.parent_agent_id.clone();
-                    let finished =
-                        subagent.status != orbit_protocol::ProviderSubagentStatus::Running;
-                    let prev_had_running =
-                        state
+                    WireMessage::ProviderSubagentUpdated { subagent } => {
+                        let parent_id = subagent.parent_agent_id.clone();
+                        let finished =
+                            subagent.status != orbit_protocol::ProviderSubagentStatus::Running;
+                        let prev_had_running = state
                             .provider_subagents
                             .get(&parent_id)
                             .is_some_and(|subs| {
@@ -6691,1741 +6860,1781 @@ impl OrbitAppCore {
                                     s.status == orbit_protocol::ProviderSubagentStatus::Running
                                 })
                             });
-                    let list = state
-                        .provider_subagents
-                        .entry(parent_id.clone())
-                        .or_default();
-                    if let Some(slot) = list
-                        .iter_mut()
-                        .find(|s| s.subagent_id == subagent.subagent_id)
-                    {
-                        *slot = subagent;
-                    } else {
-                        list.push(subagent);
-                    }
-                    let next_had_running = list
-                        .iter()
-                        .any(|s| s.status == orbit_protocol::ProviderSubagentStatus::Running);
-                    if finished {
-                        state.enforce_provider_subagent_timeline_bounds(None);
-                    }
-                    state.mark_stage_meta_dirty(&parent_id);
-                    push_notify_timeline(parent_id);
-                    if prev_had_running != next_had_running {
-                        notify_fleet = true;
-                    }
-                    notify_host = true;
-                }
-                WireMessage::ProviderSubagentTimelineCatchup {
-                    parent_agent_id,
-                    subagent_id,
-                    events,
-                    has_more,
-                    ..
-                } => {
-                    let key = (parent_agent_id, subagent_id);
-                    let list = state
-                        .provider_subagent_timelines
-                        .entry(key.clone())
-                        .or_default();
-                    let prev_max_seq = list.iter().map(|e| e.seq).max().unwrap_or(0);
-                    let batch_max_seq = events.iter().map(|e| e.seq).max();
-                    let mut seq_to_idx: HashMap<u64, usize> = list
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, e)| (e.seq, idx))
-                        .collect();
-                    let mut logical_to_idx: HashMap<(&'static str, String), usize> = list
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(idx, e)| {
-                            provider_subagent_logical_key(&e.payload).map(|k| (k, idx))
-                        })
-                        .collect();
-                    let mut advanced = false;
-                    let mut inserted_any = false;
-                    for ev in events {
-                        if ev.seq > prev_max_seq {
-                            advanced = true;
-                        }
-                        let lkey = provider_subagent_logical_key(&ev.payload);
-                        if let Some(&idx) = seq_to_idx.get(&ev.seq) {
-                            list[idx] = ev;
-                            if let Some(k) = lkey {
-                                logical_to_idx.insert(k, idx);
-                            }
-                        } else if let Some(ref k) = lkey
-                            && let Some(&idx) = logical_to_idx.get(k)
-                        {
-                            if ev.seq >= list[idx].seq {
-                                seq_to_idx.remove(&list[idx].seq);
-                                seq_to_idx.insert(ev.seq, idx);
-                                if ev.seq > list[idx].seq {
-                                    inserted_any = true;
-                                }
-                                list[idx] = ev;
-                            }
-                        } else {
-                            let idx = list.len();
-                            seq_to_idx.insert(ev.seq, idx);
-                            if let Some(k) = lkey {
-                                logical_to_idx.insert(k, idx);
-                            }
-                            list.push(ev);
-                            inserted_any = true;
-                        }
-                    }
-                    list.sort_by_key(|e| e.seq);
-                    if has_more
-                        && let Some(next_since) = batch_max_seq
-                        && next_since > 0
-                        && (advanced || inserted_any)
-                    {
-                        continue_subagent_catchup =
-                            Some((key.0.clone(), key.1.clone(), next_since));
-                    }
-                    state.touch_provider_subagent_lru(&key);
-                    state.enforce_provider_subagent_timeline_bounds(Some(&key));
-                    notify_host = true;
-                }
-                WireMessage::ProviderSubagentTimelineLive { event } => {
-                    let key = (event.parent_agent_id.clone(), event.subagent_id.clone());
-                    let list = state
-                        .provider_subagent_timelines
-                        .entry(key.clone())
-                        .or_default();
-                    let lkey = provider_subagent_logical_key(&event.payload);
-                    if let Some(slot) = list.iter_mut().find(|e| e.seq == event.seq) {
-                        *slot = event;
-                    } else if let Some(ref k) = lkey
-                        && let Some(slot) = list
+                        let list = state
+                            .provider_subagents
+                            .entry(parent_id.clone())
+                            .or_default();
+                        if let Some(slot) = list
                             .iter_mut()
-                            .find(|e| provider_subagent_logical_key(&e.payload).as_ref() == Some(k))
-                    {
-                        if event.seq >= slot.seq {
-                            *slot = event;
-                            list.sort_by_key(|e| e.seq);
+                            .find(|s| s.subagent_id == subagent.subagent_id)
+                        {
+                            *slot = subagent;
+                        } else {
+                            list.push(subagent);
                         }
-                    } else {
-                        list.push(event);
+                        let next_had_running = list
+                            .iter()
+                            .any(|s| s.status == orbit_protocol::ProviderSubagentStatus::Running);
+                        if finished {
+                            state.enforce_provider_subagent_timeline_bounds(None);
+                        }
+                        state.mark_stage_meta_dirty(&parent_id);
+                        push_notify_timeline(parent_id);
+                        if prev_had_running != next_had_running {
+                            notify_fleet = true;
+                        }
+                        notify_host = true;
                     }
-                    state.touch_provider_subagent_lru(&key);
-                    state.enforce_provider_subagent_timeline_bounds(Some(&key));
-                    notify_host = true;
-                }
-                WireMessage::RewindPreviewResult {
-                    request_id,
-                    agent_id,
-                    to_seq,
-                    checkpoint_kind,
-                    files,
-                    external_conflicts,
-                } => {
-                    if let Some(tx) = state.pending_rewind_previews.remove(&request_id) {
-                        let mapped_files: Vec<crate::contract::RewindPreviewFileView> = files
-                            .into_iter()
-                            .map(|f| {
-                                let diff_file = if f.reverse_unified_diff.trim().is_empty() {
-                                    None
-                                } else {
-                                    parse_unified_diff(&f.reverse_unified_diff)
-                                        .into_iter()
-                                        .next()
-                                };
-                                crate::contract::RewindPreviewFileView {
-                                    path: f.path,
-                                    action: f.action,
-                                    additions: f.additions,
-                                    deletions: f.deletions,
-                                    reverse_unified_diff: f.reverse_unified_diff,
-                                    has_external_conflict: f.has_external_conflict,
-                                    diff_file,
-                                }
+                    WireMessage::ProviderSubagentTimelineCatchup {
+                        parent_agent_id,
+                        subagent_id,
+                        events,
+                        has_more,
+                        ..
+                    } => {
+                        let key = (parent_agent_id, subagent_id);
+                        let list = state
+                            .provider_subagent_timelines
+                            .entry(key.clone())
+                            .or_default();
+                        let prev_max_seq = list.iter().map(|e| e.seq).max().unwrap_or(0);
+                        let batch_max_seq = events.iter().map(|e| e.seq).max();
+                        let mut seq_to_idx: HashMap<u64, usize> = list
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, e)| (e.seq, idx))
+                            .collect();
+                        let mut logical_to_idx: HashMap<(&'static str, String), usize> = list
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, e)| {
+                                provider_subagent_logical_key(&e.payload).map(|k| (k, idx))
                             })
                             .collect();
-                        let _ = tx.send(Ok(crate::contract::RewindPreviewView {
-                            agent_id,
-                            to_seq,
-                            checkpoint_kind,
-                            files: mapped_files,
-                            external_conflicts,
-                        }));
-                    }
-                }
-                WireMessage::AgentRewound {
-                    request_id,
-                    agent,
-                    events,
-                    restored_files,
-                    restored_prompt,
-                    notice,
-                    to_before_seq,
-                } => {
-                    let ag_id = agent.agent_id.clone();
-                    rewound_seen_reset = Some((ag_id.clone(), agent.latest_seq));
-                    let agent_card = {
-                        let prefs_guard = self.thread_prefs.read().ok();
-                        let existing_pref = prefs_guard
-                            .as_ref()
-                            .and_then(|p| p.get(&(host_id.to_string(), ag_id.clone())));
-                        let reset_pref = ClientThreadPref {
-                            host_id: host_id.to_string(),
-                            agent_id: ag_id.clone(),
-                            seen_seq: agent.latest_seq,
-                            is_pinned: existing_pref.is_some_and(|p| p.is_pinned),
-                            pinned_order: existing_pref.map(|p| p.pinned_order).unwrap_or(0),
-                            updated_at_ms: existing_pref.map(|p| p.updated_at_ms).unwrap_or(0),
-                        };
-                        let has_running_subagents = host_agent_has_running_subagents(state, &ag_id);
-                        let has_armed_cond =
-                            collect_agents_with_armed_timers(state).contains(&ag_id);
-                        agent_to_card_view_with_timers(
-                            &agent,
-                            Some(&reset_pref),
-                            has_running_subagents,
-                            has_armed_cond,
-                        )
-                    };
-                    let mut ordered = events;
-                    ordered.sort_by_key(|e| e.seq);
-                    let last_seq = ordered.last().map(|e| e.seq).unwrap_or(0);
-                    let is_complete = last_seq >= agent.latest_seq;
-                    state.pending_epoch_outline_fallback.remove(&ag_id);
-                    if let Some(prompts) = state.full_outline_prompts.get_mut(&ag_id) {
-                        prompts.truncate(prompts.partition_point(|prompt| {
-                            prompt.seq < to_before_seq && prompt.seq <= agent.latest_seq
-                        }));
-                    }
-                    for event in &ordered {
-                        state.observe_outline_prompt(event);
-                    }
-                    state.timelines.insert(ag_id.clone(), ordered.clone());
-                    if is_complete {
-                        state.caught_up_agents.insert(ag_id.clone());
-                    } else {
-                        state.caught_up_agents.remove(&ag_id);
-                    }
-                    state.timeline_has_older.remove(&ag_id);
-                    state.timeline_loading_older.remove(&ag_id);
-                    state.pending_tail_catchups.remove(&ag_id);
-                    persist_has_older = Some((ag_id.clone(), false));
-                    state.mark_stage_dirty(&ag_id, 0, true);
-                    state.rewound_agents.insert(ag_id.clone());
-                    state.agents.insert(ag_id.clone(), agent.clone());
-                    rewound_to_persist = Some((agent, ordered, restored_files > 0, is_complete));
-                    if !is_complete {
-                        continue_catchup = Some((ag_id.clone(), last_seq));
-                    }
-                    if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_rewinds.remove(&req_id)
-                    {
-                        let _ = tx.send(Ok(RewindAgentResultView {
-                            agent: agent_card,
-                            restored_files,
-                            restored_prompt,
-                            notice,
-                        }));
-                    }
-                    notify_fleet = true;
-                    notify_host = true;
-                    push_notify_timeline(ag_id);
-                }
-                WireMessage::TimelineCatchup {
-                    agent_id,
-                    events,
-                    has_more,
-                    has_older_history,
-                    mut outline_prompts,
-                    ..
-                } => {
-                    let epoch_fallback = state.pending_epoch_outline_fallback.remove(&agent_id);
-                    let min_incoming_pos_seq =
-                        events.iter().filter(|e| e.seq > 0).map(|e| e.seq).min();
-                    let max_incoming_seq = events.iter().map(|e| e.seq).max().unwrap_or(0);
-                    if !outline_prompts.is_empty() {
-                        outline_prompts.sort_by_key(|prompt| prompt.seq);
-                        outline_prompts.dedup_by_key(|prompt| prompt.seq);
-                        if epoch_fallback.is_none()
-                            && !state.rewound_agents.contains(&agent_id)
-                            && let Some(existing) = state.full_outline_prompts.get(&agent_id)
-                        {
-                            let catchup_horizon = outline_prompts
-                                .last()
-                                .map(|prompt| prompt.seq)
-                                .unwrap_or(0)
-                                .max(max_incoming_seq);
-                            for live_prompt in existing {
-                                if live_prompt.seq > catchup_horizon {
-                                    outline_prompts.push(live_prompt.clone());
-                                }
+                        let mut advanced = false;
+                        let mut inserted_any = false;
+                        for ev in events {
+                            if ev.seq > prev_max_seq {
+                                advanced = true;
                             }
-                            outline_prompts.sort_by_key(|prompt| prompt.seq);
-                            outline_prompts.dedup_by_key(|prompt| prompt.seq);
+                            let lkey = provider_subagent_logical_key(&ev.payload);
+                            if let Some(&idx) = seq_to_idx.get(&ev.seq) {
+                                list[idx] = ev;
+                                if let Some(k) = lkey {
+                                    logical_to_idx.insert(k, idx);
+                                }
+                            } else if let Some(ref k) = lkey
+                                && let Some(&idx) = logical_to_idx.get(k)
+                            {
+                                if ev.seq >= list[idx].seq {
+                                    seq_to_idx.remove(&list[idx].seq);
+                                    seq_to_idx.insert(ev.seq, idx);
+                                    if ev.seq > list[idx].seq {
+                                        inserted_any = true;
+                                    }
+                                    list[idx] = ev;
+                                }
+                            } else {
+                                let idx = list.len();
+                                seq_to_idx.insert(ev.seq, idx);
+                                if let Some(k) = lkey {
+                                    logical_to_idx.insert(k, idx);
+                                }
+                                list.push(ev);
+                                inserted_any = true;
+                            }
                         }
-                        if state.full_outline_prompts.get(&agent_id) != Some(&outline_prompts) {
-                            state
-                                .full_outline_prompts
-                                .insert(agent_id.clone(), outline_prompts);
-                            state.mark_stage_meta_dirty(&agent_id);
+                        list.sort_by_key(|e| e.seq);
+                        if has_more
+                            && let Some(next_since) = batch_max_seq
+                            && next_since > 0
+                            && (advanced || inserted_any)
+                        {
+                            continue_subagent_catchup =
+                                Some((key.0.clone(), key.1.clone(), next_since));
                         }
-                    } else {
-                        let mut outline_changed = false;
-                        for event in &events {
-                            outline_changed |= state.observe_outline_prompt(event);
+                        state.touch_provider_subagent_lru(&key);
+                        state.enforce_provider_subagent_timeline_bounds(Some(&key));
+                        notify_host = true;
+                    }
+                    WireMessage::ProviderSubagentTimelineLive { event } => {
+                        let key = (event.parent_agent_id.clone(), event.subagent_id.clone());
+                        let list = state
+                            .provider_subagent_timelines
+                            .entry(key.clone())
+                            .or_default();
+                        let lkey = provider_subagent_logical_key(&event.payload);
+                        if let Some(slot) = list.iter_mut().find(|e| e.seq == event.seq) {
+                            *slot = event;
+                        } else if let Some(ref k) = lkey
+                            && let Some(slot) = list.iter_mut().find(|e| {
+                                provider_subagent_logical_key(&e.payload).as_ref() == Some(k)
+                            })
+                        {
+                            if event.seq >= slot.seq {
+                                *slot = event;
+                                list.sort_by_key(|e| e.seq);
+                            }
+                        } else {
+                            list.push(event);
                         }
-                        if has_older_history && let Some(fallback) = epoch_fallback {
-                            let pre_tail: Vec<TimelineOutlinePrompt> = fallback
+                        state.touch_provider_subagent_lru(&key);
+                        state.enforce_provider_subagent_timeline_bounds(Some(&key));
+                        notify_host = true;
+                    }
+                    WireMessage::RewindPreviewResult {
+                        request_id,
+                        agent_id,
+                        to_seq,
+                        checkpoint_kind,
+                        files,
+                        external_conflicts,
+                    } => {
+                        if let Some(tx) = state.pending_rewind_previews.remove(&request_id) {
+                            let mapped_files: Vec<crate::contract::RewindPreviewFileView> = files
                                 .into_iter()
-                                .filter(|prompt| {
-                                    min_incoming_pos_seq.is_none_or(|min_s| prompt.seq < min_s)
+                                .map(|f| {
+                                    let diff_file = if f.reverse_unified_diff.trim().is_empty() {
+                                        None
+                                    } else {
+                                        parse_unified_diff(&f.reverse_unified_diff)
+                                            .into_iter()
+                                            .next()
+                                    };
+                                    crate::contract::RewindPreviewFileView {
+                                        path: f.path,
+                                        action: f.action,
+                                        additions: f.additions,
+                                        deletions: f.deletions,
+                                        reverse_unified_diff: f.reverse_unified_diff,
+                                        has_external_conflict: f.has_external_conflict,
+                                        diff_file,
+                                    }
                                 })
                                 .collect();
-                            outline_changed |= state.merge_outline_prompts(&agent_id, &pre_tail);
-                        }
-                        if outline_changed {
-                            state.mark_stage_meta_dirty(&agent_id);
+                            let _ = tx.send(Ok(crate::contract::RewindPreviewView {
+                                agent_id,
+                                to_seq,
+                                checkpoint_kind,
+                                files: mapped_files,
+                                external_conflicts,
+                            }));
                         }
                     }
-                    let was_tail = state.pending_tail_catchups.remove(&agent_id);
-                    if was_tail || has_older_history {
+                    WireMessage::AgentRewound {
+                        request_id,
+                        agent,
+                        events,
+                        restored_files,
+                        restored_prompt,
+                        notice,
+                        to_before_seq,
+                    } => {
+                        let ag_id = agent.agent_id.clone();
+                        rewound_seen_reset = Some((ag_id.clone(), agent.latest_seq));
+                        let agent_card = {
+                            let prefs_guard = self.thread_prefs.read().ok();
+                            let existing_pref = prefs_guard
+                                .as_ref()
+                                .and_then(|p| p.get(&(host_id.to_string(), ag_id.clone())));
+                            let reset_pref = ClientThreadPref {
+                                host_id: host_id.to_string(),
+                                agent_id: ag_id.clone(),
+                                seen_seq: agent.latest_seq,
+                                is_pinned: existing_pref.is_some_and(|p| p.is_pinned),
+                                pinned_order: existing_pref.map(|p| p.pinned_order).unwrap_or(0),
+                                updated_at_ms: existing_pref.map(|p| p.updated_at_ms).unwrap_or(0),
+                            };
+                            let has_running_subagents =
+                                host_agent_has_running_subagents(state, &ag_id);
+                            let has_armed_cond =
+                                collect_agents_with_armed_timers(state).contains(&ag_id);
+                            agent_to_card_view_with_timers(
+                                &agent,
+                                Some(&reset_pref),
+                                has_running_subagents,
+                                has_armed_cond,
+                            )
+                        };
+                        let mut ordered = events;
+                        ordered.sort_by_key(|e| e.seq);
+                        let last_seq = ordered.last().map(|e| e.seq).unwrap_or(0);
+                        let is_complete = last_seq >= agent.latest_seq;
+                        state.pending_epoch_outline_fallback.remove(&ag_id);
+                        if let Some(prompts) = state.full_outline_prompts.get_mut(&ag_id) {
+                            prompts.truncate(prompts.partition_point(|prompt| {
+                                prompt.seq < to_before_seq && prompt.seq <= agent.latest_seq
+                            }));
+                        }
+                        for event in &ordered {
+                            state.observe_outline_prompt(event);
+                        }
+                        state.timelines.insert(ag_id.clone(), ordered.clone());
+                        if is_complete {
+                            state.caught_up_agents.insert(ag_id.clone());
+                        } else {
+                            state.caught_up_agents.remove(&ag_id);
+                        }
+                        state.timeline_has_older.remove(&ag_id);
+                        state.timeline_loading_older.remove(&ag_id);
+                        state.pending_tail_catchups.remove(&ag_id);
+                        persist_has_older = Some((ag_id.clone(), false));
+                        state.mark_stage_dirty(&ag_id, 0, true);
+                        state.rewound_agents.insert(ag_id.clone());
+                        state.agents.insert(ag_id.clone(), agent.clone());
+                        rewound_to_persist =
+                            Some((agent, ordered, restored_files > 0, is_complete));
+                        if !is_complete {
+                            continue_catchup = Some((ag_id.clone(), last_seq));
+                        }
+                        if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_rewinds.remove(&req_id)
+                        {
+                            let _ = tx.send(Ok(RewindAgentResultView {
+                                agent: agent_card,
+                                restored_files,
+                                restored_prompt,
+                                notice,
+                            }));
+                        }
+                        notify_fleet = true;
+                        notify_host = true;
+                        push_notify_timeline(ag_id);
+                    }
+                    WireMessage::TimelineCatchup {
+                        agent_id,
+                        events,
+                        has_more,
+                        has_older_history,
+                        mut outline_prompts,
+                        ..
+                    } => {
+                        let epoch_fallback = state.pending_epoch_outline_fallback.remove(&agent_id);
+                        let min_incoming_pos_seq =
+                            events.iter().filter(|e| e.seq > 0).map(|e| e.seq).min();
+                        let max_incoming_seq = events.iter().map(|e| e.seq).max().unwrap_or(0);
+                        if !outline_prompts.is_empty() {
+                            outline_prompts.sort_by_key(|prompt| prompt.seq);
+                            outline_prompts.dedup_by_key(|prompt| prompt.seq);
+                            if epoch_fallback.is_none()
+                                && !state.rewound_agents.contains(&agent_id)
+                                && let Some(existing) = state.full_outline_prompts.get(&agent_id)
+                            {
+                                let catchup_horizon = outline_prompts
+                                    .last()
+                                    .map(|prompt| prompt.seq)
+                                    .unwrap_or(0)
+                                    .max(max_incoming_seq);
+                                for live_prompt in existing {
+                                    if live_prompt.seq > catchup_horizon {
+                                        outline_prompts.push(live_prompt.clone());
+                                    }
+                                }
+                                outline_prompts.sort_by_key(|prompt| prompt.seq);
+                                outline_prompts.dedup_by_key(|prompt| prompt.seq);
+                            }
+                            if state.full_outline_prompts.get(&agent_id) != Some(&outline_prompts) {
+                                state
+                                    .full_outline_prompts
+                                    .insert(agent_id.clone(), outline_prompts);
+                                state.mark_stage_meta_dirty(&agent_id);
+                            }
+                        } else {
+                            let mut outline_changed = false;
+                            for event in &events {
+                                outline_changed |= state.observe_outline_prompt(event);
+                            }
+                            if has_older_history && let Some(fallback) = epoch_fallback {
+                                let pre_tail: Vec<TimelineOutlinePrompt> = fallback
+                                    .into_iter()
+                                    .filter(|prompt| {
+                                        min_incoming_pos_seq.is_none_or(|min_s| prompt.seq < min_s)
+                                    })
+                                    .collect();
+                                outline_changed |=
+                                    state.merge_outline_prompts(&agent_id, &pre_tail);
+                            }
+                            if outline_changed {
+                                state.mark_stage_meta_dirty(&agent_id);
+                            }
+                        }
+                        let was_tail = state.pending_tail_catchups.remove(&agent_id);
+                        if was_tail || has_older_history {
+                            state
+                                .timeline_has_older
+                                .insert(agent_id.clone(), has_older_history);
+                            persist_has_older = Some((agent_id.clone(), has_older_history));
+                        }
+
+                        let mut ordered = events;
+                        ordered.sort_by_key(|e| e.seq);
+                        let min_incoming_seq = ordered.first().map(|e| e.seq);
+                        let max_seq = ordered.last().map(|e| e.seq);
+
+                        let (is_backfill, min_dirty, min_aux_dirty) = {
+                            let list = state.timelines.entry(agent_id.clone()).or_default();
+                            let existing_max_seq = list.iter().map(|e| e.seq).max().unwrap_or(0);
+                            let is_backfill = min_incoming_seq.is_some_and(|min_s| {
+                                existing_max_seq > 0 && min_s <= existing_max_seq
+                            });
+
+                            let (min_dirty, min_aux_dirty) = if is_backfill {
+                                let mut combined = std::mem::take(list);
+                                combined.extend(ordered);
+                                combined.sort_by_key(|e| (e.seq == 0, e.seq));
+                                let mut rebuilt = Vec::with_capacity(combined.len());
+                                for ev in combined {
+                                    coalesce_or_push_timeline(&mut rebuilt, ev);
+                                }
+                                *list = rebuilt;
+                                (None, true)
+                            } else {
+                                let mut min_d: Option<usize> = None;
+                                let mut any_aux = false;
+                                for ev in ordered {
+                                    let idx = coalesce_or_push_timeline(list, ev);
+                                    any_aux |= payload_affects_auxiliary_state(&list[idx].payload);
+                                    let d = dirty_index_for_event(list, idx, &list[idx].payload);
+                                    min_d = Some(min_d.map_or(d, |prev| prev.min(d)));
+                                }
+                                (min_d, any_aux)
+                            };
+                            (is_backfill, min_dirty, min_aux_dirty)
+                        };
+
+                        if is_backfill {
+                            state.rewound_agents.insert(agent_id.clone());
+                            state.mark_stage_dirty(&agent_id, 0, true);
+                        } else if let Some(d) = min_dirty {
+                            state.mark_stage_dirty_with_aux(&agent_id, d, false, min_aux_dirty);
+                        }
+
+                        if has_more && let Some(next_since) = max_seq {
+                            state.caught_up_agents.remove(&agent_id);
+                            continue_catchup = Some((agent_id.clone(), next_since));
+                        } else {
+                            state.caught_up_agents.insert(agent_id.clone());
+                            if let Some(catchup_max) = max_seq {
+                                catchup_completed_cursor = Some((agent_id.clone(), catchup_max));
+                            }
+                        }
+                        push_notify_timeline(agent_id);
+                    }
+                    WireMessage::TimelineHistoryPage {
+                        agent_id,
+                        events,
+                        has_more_older,
+                        ..
+                    } => {
+                        state.timeline_loading_older.remove(&agent_id);
                         state
                             .timeline_has_older
-                            .insert(agent_id.clone(), has_older_history);
-                        persist_has_older = Some((agent_id.clone(), has_older_history));
-                    }
-
-                    let mut ordered = events;
-                    ordered.sort_by_key(|e| e.seq);
-                    let min_incoming_seq = ordered.first().map(|e| e.seq);
-                    let max_seq = ordered.last().map(|e| e.seq);
-
-                    let (is_backfill, min_dirty, min_aux_dirty) = {
-                        let list = state.timelines.entry(agent_id.clone()).or_default();
-                        let existing_max_seq = list.iter().map(|e| e.seq).max().unwrap_or(0);
-                        let is_backfill = min_incoming_seq
-                            .is_some_and(|min_s| existing_max_seq > 0 && min_s <= existing_max_seq);
-
-                        let (min_dirty, min_aux_dirty) = if is_backfill {
+                            .insert(agent_id.clone(), has_more_older);
+                        persist_has_older = Some((agent_id.clone(), has_more_older));
+                        if !events.is_empty() {
+                            for event in &events {
+                                state.observe_outline_prompt(event);
+                            }
+                            history_page_to_persist = Some(events.clone());
+                            let list = state.timelines.entry(agent_id.clone()).or_default();
                             let mut combined = std::mem::take(list);
-                            combined.extend(ordered);
+                            combined.extend(events);
                             combined.sort_by_key(|e| (e.seq == 0, e.seq));
                             let mut rebuilt = Vec::with_capacity(combined.len());
                             for ev in combined {
                                 coalesce_or_push_timeline(&mut rebuilt, ev);
                             }
                             *list = rebuilt;
-                            (None, true)
-                        } else {
-                            let mut min_d: Option<usize> = None;
-                            let mut any_aux = false;
-                            for ev in ordered {
-                                let idx = coalesce_or_push_timeline(list, ev);
-                                any_aux |= payload_affects_auxiliary_state(&list[idx].payload);
-                                let d = dirty_index_for_event(list, idx, &list[idx].payload);
-                                min_d = Some(min_d.map_or(d, |prev| prev.min(d)));
+                            state.mark_stage_dirty(&agent_id, 0, true);
+                        }
+                        push_notify_timeline(agent_id);
+                    }
+                    WireMessage::HostRelayConfigured { .. } => {
+                        state.pending_relay_override = false;
+                    }
+                    WireMessage::TimelineLive { event } => {
+                        let agent_id = event.agent_id.clone();
+                        state.observe_outline_prompt(&event);
+                        let live_seq = event.seq;
+                        let is_status_changed =
+                            matches!(event.payload, TimelinePayload::StatusChanged { .. });
+                        let mut parent_to_notify_meta: Option<String> = None;
+                        if let TimelinePayload::StatusChanged { ref status } = event.payload
+                            && let Some(ag) = state.agents.get_mut(&agent_id)
+                        {
+                            ag.status = status.clone();
+                            if ag.parent_host_id.as_deref().is_none_or(|ph| ph == host_id) {
+                                parent_to_notify_meta = ag.parent_agent_id.clone();
                             }
-                            (min_d, any_aux)
-                        };
-                        (is_backfill, min_dirty, min_aux_dirty)
-                    };
-
-                    if is_backfill {
-                        state.rewound_agents.insert(agent_id.clone());
-                        state.mark_stage_dirty(&agent_id, 0, true);
-                    } else if let Some(d) = min_dirty {
-                        state.mark_stage_dirty_with_aux(&agent_id, d, false, min_aux_dirty);
-                    }
-
-                    if has_more && let Some(next_since) = max_seq {
-                        state.caught_up_agents.remove(&agent_id);
-                        continue_catchup = Some((agent_id.clone(), next_since));
-                    } else {
-                        state.caught_up_agents.insert(agent_id.clone());
-                        if let Some(catchup_max) = max_seq {
-                            catchup_completed_cursor = Some((agent_id.clone(), catchup_max));
+                            notify_fleet = true;
+                            notify_host = true;
                         }
-                    }
-                    push_notify_timeline(agent_id);
-                }
-                WireMessage::TimelineHistoryPage {
-                    agent_id,
-                    events,
-                    has_more_older,
-                    ..
-                } => {
-                    state.timeline_loading_older.remove(&agent_id);
-                    state
-                        .timeline_has_older
-                        .insert(agent_id.clone(), has_more_older);
-                    persist_has_older = Some((agent_id.clone(), has_more_older));
-                    if !events.is_empty() {
-                        for event in &events {
-                            state.observe_outline_prompt(event);
+                        if live_seq > 0
+                            && let Some(ag) = state.agents.get_mut(&agent_id)
+                            && live_seq > ag.latest_seq
+                        {
+                            ag.latest_seq = live_seq;
                         }
-                        history_page_to_persist = Some(events.clone());
                         let list = state.timelines.entry(agent_id.clone()).or_default();
-                        let mut combined = std::mem::take(list);
-                        combined.extend(events);
-                        combined.sort_by_key(|e| (e.seq == 0, e.seq));
-                        let mut rebuilt = Vec::with_capacity(combined.len());
-                        for ev in combined {
-                            coalesce_or_push_timeline(&mut rebuilt, ev);
+                        let idx = coalesce_or_push_timeline(list, event);
+                        let dirty_idx = dirty_index_for_event(list, idx, &list[idx].payload);
+                        let aux_dirty = payload_affects_auxiliary_state(&list[idx].payload);
+                        state.mark_stage_dirty_with_aux(&agent_id, dirty_idx, false, aux_dirty);
+                        if is_status_changed {
+                            state.mark_stage_meta_dirty(&agent_id);
+                            if let Some(pid) = parent_to_notify_meta {
+                                state.mark_stage_meta_dirty(&pid);
+                                push_notify_timeline(pid);
+                            }
                         }
-                        *list = rebuilt;
-                        state.mark_stage_dirty(&agent_id, 0, true);
-                    }
-                    push_notify_timeline(agent_id);
-                }
-                WireMessage::HostRelayConfigured { .. } => {
-                    state.pending_relay_override = false;
-                }
-                WireMessage::TimelineLive { event } => {
-                    let agent_id = event.agent_id.clone();
-                    state.observe_outline_prompt(&event);
-                    let live_seq = event.seq;
-                    let is_status_changed =
-                        matches!(event.payload, TimelinePayload::StatusChanged { .. });
-                    let mut parent_to_notify_meta: Option<String> = None;
-                    if let TimelinePayload::StatusChanged { ref status } = event.payload
-                        && let Some(ag) = state.agents.get_mut(&agent_id)
-                    {
-                        ag.status = status.clone();
-                        if ag.parent_host_id.as_deref().is_none_or(|ph| ph == host_id) {
-                            parent_to_notify_meta = ag.parent_agent_id.clone();
+                        // Only advance the persistent contiguous cursor once this connection has
+                        // completed TimelineCatchup for `agent_id`; never jump over an un-synced gap.
+                        if live_seq > 0 && state.caught_up_agents.contains(&agent_id) {
+                            live_event_cursor = Some((agent_id.clone(), live_seq));
                         }
-                        notify_fleet = true;
-                        notify_host = true;
+                        push_notify_timeline(agent_id);
                     }
-                    if live_seq > 0
-                        && let Some(ag) = state.agents.get_mut(&agent_id)
-                        && live_seq > ag.latest_seq
-                    {
-                        ag.latest_seq = live_seq;
-                    }
-                    let list = state.timelines.entry(agent_id.clone()).or_default();
-                    let idx = coalesce_or_push_timeline(list, event);
-                    let dirty_idx = dirty_index_for_event(list, idx, &list[idx].payload);
-                    let aux_dirty = payload_affects_auxiliary_state(&list[idx].payload);
-                    state.mark_stage_dirty_with_aux(&agent_id, dirty_idx, false, aux_dirty);
-                    if is_status_changed {
-                        state.mark_stage_meta_dirty(&agent_id);
-                        if let Some(pid) = parent_to_notify_meta {
-                            state.mark_stage_meta_dirty(&pid);
-                            push_notify_timeline(pid);
-                        }
-                    }
-                    // Only advance the persistent contiguous cursor once this connection has
-                    // completed TimelineCatchup for `agent_id`; never jump over an un-synced gap.
-                    if live_seq > 0 && state.caught_up_agents.contains(&agent_id) {
-                        live_event_cursor = Some((agent_id.clone(), live_seq));
-                    }
-                    push_notify_timeline(agent_id);
-                }
-                WireMessage::GitStatusResponse { status, .. } => {
-                    let cwd = status.cwd.clone();
-                    let norm_cwd = crate::sidebar::normalize_project_path(&cwd);
-                    state.git_repos_by_cwd.insert(
-                        norm_cwd.clone(),
-                        GitReposInspectionView {
-                            path: norm_cwd,
-                            is_git_repo: status.is_git_repo,
-                            git_branch: status.branch.clone(),
-                            nested_git_repos: status.nested_git_repos.clone(),
-                        },
-                    );
-                    state.git_statuses.insert(cwd.clone(), status);
-                    notify_git_cwd = Some(cwd);
-                }
-                WireMessage::GitReposResponse {
-                    request_id,
-                    cwd,
-                    is_git_repo,
-                    git_branch,
-                    repos,
-                } => {
-                    let norm_path = crate::sidebar::normalize_project_path(&cwd);
-                    let view = GitReposInspectionView {
-                        path: norm_path.clone(),
-                        is_git_repo,
-                        git_branch,
-                        nested_git_repos: repos,
-                    };
-                    state.git_repos_by_cwd.insert(norm_path, view.clone());
-                    if let Some(tx) = state.pending_git_repo_inspections.remove(&request_id) {
-                        let _ = tx.send(Ok(view));
-                    }
-                    notify_fleet = true;
-                    notify_host = true;
-                }
-                WireMessage::HostSyncStateSnapshot {
-                    state: sync_state, ..
-                } => {
-                    state.host_sync_supported = true;
-                    state.host_sync_state = sync_state.clone();
-                    host_sync_to_apply = Some((sync_state, false));
-                    notify_fleet = true;
-                    notify_host = true;
-                }
-                WireMessage::HostSyncStateUpdated { state: sync_state } => {
-                    state.host_sync_supported = true;
-                    state.host_sync_state = sync_state.clone();
-                    host_sync_to_apply = Some((sync_state, true));
-                    notify_fleet = true;
-                    notify_host = true;
-                }
-                WireMessage::WorkspaceBoardSnapshot { board, .. }
-                | WireMessage::WorkspaceBoardUpdated { board } => {
-                    let ws_id = board.workspace_id.clone();
-                    let rev = board.revision;
-                    if let Some(ws) = state
-                        .workspaces
-                        .iter_mut()
-                        .find(|w| w.workspace_id == ws_id)
-                    {
-                        ws.board_revision = rev;
-                    }
-                    state.workspace_boards.insert(ws_id, board);
-                    notify_fleet = true;
-                    notify_host = true;
-                }
-                WireMessage::ConversationHarvested {
-                    agent_id, summary, ..
-                } => {
-                    state.pending_permissions.retain(|p| p.agent_id != agent_id);
-                    if let Some(ag) = state.agents.get_mut(&agent_id) {
-                        if ag.archived_at.is_none() {
-                            ag.archived_at = Some(chrono::Utc::now());
-                        }
-                        if !summary.trim().is_empty() {
-                            ag.task_summary = Some(summary);
-                        }
-                    }
-                    notify_fleet = true;
-                    notify_host = true;
-                }
-                WireMessage::WorkspaceEventsSnapshot {
-                    workspace_id,
-                    events,
-                    ..
-                } => {
-                    state.workspace_events.insert(workspace_id, events);
-                    notify_fleet = true;
-                    notify_host = true;
-                }
-                WireMessage::WorkspaceEventRecorded { event } => {
-                    let ws_id = event.workspace_id.clone();
-                    let is_board_reset = event.kind == WorkspaceEventKind::BoardUpdated
-                        && event.summary.starts_with("Reset Shared Board");
-                    let list = state.workspace_events.entry(ws_id).or_default();
-                    if is_board_reset {
-                        list.retain(|existing| existing.seq >= event.seq);
-                    }
-                    if !list.iter().any(|existing| existing.seq == event.seq) {
-                        list.insert(0, event);
-                        if list.len() > 200 {
-                            list.truncate(200);
-                        }
-                    }
-                    notify_fleet = true;
-                    notify_host = true;
-                }
-                WireMessage::WorkspaceOrganizeProgress { event } => {
-                    let norm_root = crate::sidebar::normalize_project_path(&event.project_root);
-                    state
-                        .workspace_organize_status
-                        .insert(norm_root, event.clone());
-                    state
-                        .workspace_organize_status
-                        .insert(event.project_root.clone(), event);
-                    notify_fleet = true;
-                    notify_host = true;
-                }
-                WireMessage::GitDiffResponse {
-                    cwd,
-                    path,
-                    unified_diff,
-                    ..
-                } => {
-                    let key = format!("{cwd}::{}", path.as_deref().unwrap_or("__all__"));
-                    state.git_diffs.insert(key, unified_diff);
-                    notify_git_cwd = Some(cwd);
-                }
-                WireMessage::GitMutationResult {
-                    request_id,
-                    cwd,
-                    result,
-                    status,
-                } => {
-                    let status_refreshed = if let Some(status_snap) = status {
+                    WireMessage::GitStatusResponse { status, .. } => {
+                        let cwd = status.cwd.clone();
                         let norm_cwd = crate::sidebar::normalize_project_path(&cwd);
                         state.git_repos_by_cwd.insert(
                             norm_cwd.clone(),
                             GitReposInspectionView {
                                 path: norm_cwd,
-                                is_git_repo: status_snap.is_git_repo,
-                                git_branch: status_snap.branch.clone(),
-                                nested_git_repos: status_snap.nested_git_repos.clone(),
+                                is_git_repo: status.is_git_repo,
+                                git_branch: status.branch.clone(),
+                                nested_git_repos: status.nested_git_repos.clone(),
                             },
                         );
-                        let remaining_paths: HashSet<&str> =
-                            status_snap.files.iter().map(|f| f.path.as_str()).collect();
-                        state.git_diffs.retain(|key, _| {
-                            let Some((stored_cwd, suffix)) = key.rsplit_once("::") else {
-                                return true;
-                            };
-                            if !cwd_paths_equivalent(stored_cwd, &cwd) {
-                                return true;
-                            }
-                            if remaining_paths.is_empty() {
-                                return false;
-                            }
-                            suffix == "__all__" || remaining_paths.contains(suffix)
-                        });
-                        state.git_statuses.insert(cwd.clone(), status_snap);
+                        state.git_statuses.insert(cwd.clone(), status);
                         notify_git_cwd = Some(cwd);
-                        true
-                    } else {
-                        false
-                    };
-                    if let Some(tx) = state.pending_git_mutations.remove(&request_id) {
-                        let _ = tx.send(Ok((result, status_refreshed)));
                     }
-                }
-                WireMessage::GitCollabResponse {
-                    request_id,
-                    payload,
-                    ..
-                } => {
-                    if let Some(tx) = state.pending_git_collab_queries.remove(&request_id) {
-                        let _ = tx.send(Ok(payload));
-                    }
-                }
-                WireMessage::WorkspaceFilesResponse { cwd, files, .. } => {
-                    state.workspace_files.insert(cwd.clone(), files);
-                    notify_git_cwd = Some(cwd);
-                }
-                WireMessage::WorkspaceSymbolsResponse {
-                    request_id,
-                    symbols,
-                    truncated,
-                    ..
-                } => {
-                    if let Some(tx) = state.pending_symbol_searches.remove(&request_id) {
-                        let _ = tx.send(Ok((symbols, truncated)));
-                    }
-                }
-                WireMessage::SearchMessagesResult { request_id, hits } => {
-                    if let Some(tx) = state.pending_message_searches.remove(&request_id) {
-                        let _ = tx.send(Ok(hits));
-                    }
-                }
-                WireMessage::WorkspaceFileContentResponse {
-                    request_id,
-                    resolved_path,
-                    content_kind,
-                    mime_type,
-                    content,
-                    size_bytes,
-                    truncated,
-                    etag,
-                    mtime_unix_ms,
-                    writable,
-                    line_ending,
-                    ..
-                } => {
-                    if let Some(tx) = state.pending_file_reads.remove(&request_id) {
-                        let _ = tx.send(Ok(RawFileReadResponse {
-                            resolved_path,
-                            content_kind,
-                            mime_type,
-                            content,
-                            size_bytes,
-                            truncated,
-                            etag,
-                            mtime_unix_ms,
-                            writable,
-                            line_ending,
-                        }));
-                    }
-                }
-                WireMessage::WorkspaceFileWritten {
-                    request_id,
-                    cwd,
-                    path,
-                    etag,
-                    size_bytes,
-                    mtime_unix_ms,
-                    conflict,
-                } => {
-                    if let Some(tx) = state.pending_file_writes.remove(&request_id) {
-                        let _ = tx.send(Ok(WorkspaceFileWriteResultView {
-                            host_id: state.profile.host_id.clone(),
-                            cwd,
-                            path,
-                            etag,
-                            size_bytes,
-                            mtime_unix_ms,
-                            conflict,
-                        }));
-                    }
-                }
-                WireMessage::WorkspaceEntryMutated {
-                    request_id,
-                    cwd,
-                    path,
-                    new_path,
-                    action,
-                } => {
-                    if let Some(tx) = state.pending_file_mutations.remove(&request_id) {
-                        let _ = tx.send(Ok(WorkspaceEntryMutationResultView {
-                            host_id: state.profile.host_id.clone(),
-                            cwd,
-                            path,
-                            new_path,
-                            action,
-                        }));
-                    }
-                }
-                WireMessage::InstructionFilesSnapshot {
-                    request_id,
-                    cwd,
-                    files,
-                    total_tokens,
-                    merged_preview,
-                } => {
-                    if let Some(tx) = state.pending_instruction_lists.remove(&request_id) {
-                        let _ = tx.send(Ok(InstructionFilesSnapshotView {
-                            host_id: state.profile.host_id.clone(),
-                            cwd,
-                            files,
-                            total_tokens,
-                            merged_preview,
-                        }));
-                    }
-                }
-                WireMessage::InstructionFileContentResponse {
-                    request_id,
-                    cwd,
-                    path,
-                    content,
-                    etag,
-                    exists,
-                } => {
-                    if let Some(tx) = state.pending_instruction_reads.remove(&request_id) {
-                        let _ = tx.send(Ok(InstructionFileContentView {
-                            host_id: state.profile.host_id.clone(),
-                            cwd,
-                            path,
-                            content,
-                            etag,
-                            exists,
-                        }));
-                    }
-                }
-                WireMessage::InstructionFileSavedResponse {
-                    request_id,
-                    cwd,
-                    path,
-                    etag,
-                    size_bytes,
-                    approx_tokens,
-                } => {
-                    if let Some(tx) = state.pending_instruction_saves.remove(&request_id) {
-                        let _ = tx.send(Ok(InstructionFileSavedView {
-                            host_id: state.profile.host_id.clone(),
-                            cwd,
-                            path,
-                            etag,
-                            size_bytes,
-                            approx_tokens,
-                        }));
-                    }
-                }
-                WireMessage::PathRulesSnapshot {
-                    request_id,
-                    cwd,
-                    rules,
-                    total_always_tokens,
-                    token_budget_warning,
-                } => {
-                    if !state.path_rules_by_cwd.contains_key(&cwd)
-                        && state.path_rules_by_cwd.len() >= 24
-                        && let Some(evict_key) = state.path_rules_by_cwd.keys().next().cloned()
-                    {
-                        state.path_rules_by_cwd.remove(&evict_key);
-                    }
-                    state.path_rules_by_cwd.insert(cwd.clone(), rules.clone());
-                    if let Some(tx) = state.pending_path_rules.remove(&request_id) {
-                        let _ = tx.send(Ok(PathRulesSnapshotView {
-                            host_id: state.profile.host_id.clone(),
-                            cwd,
-                            rules,
-                            total_always_tokens,
-                            token_budget_warning,
-                        }));
-                    }
-                }
-                WireMessage::MatchedPathRulesResponse {
-                    request_id,
-                    cwd,
-                    matched,
-                    injected_markdown,
-                    total_tokens,
-                } => {
-                    if let Some(tx) = state.pending_path_rule_matches.remove(&request_id) {
-                        let _ = tx.send(Ok(MatchedPathRulesView {
-                            host_id: state.profile.host_id.clone(),
-                            cwd,
-                            matched,
-                            injected_markdown,
-                            total_tokens,
-                        }));
-                    }
-                }
-                WireMessage::LspServersSnapshot {
-                    request_id,
-                    servers,
-                    ..
-                } => {
-                    if let Some(tx) = state.pending_lsp_servers.remove(&request_id) {
-                        let _ = tx.send(Ok(servers));
-                    }
-                }
-                WireMessage::LspSymbolsResponse {
-                    request_id,
-                    symbols,
-                    ..
-                } => {
-                    if let Some(tx) = state.pending_lsp_symbols.remove(&request_id) {
-                        let _ = tx.send(Ok(symbols));
-                    }
-                }
-                WireMessage::LspDiagnosticsResponse {
-                    request_id,
-                    diagnostics,
-                    ..
-                } => {
-                    if let Some(tx) = state.pending_lsp_diagnostics.remove(&request_id) {
-                        let _ = tx.send(Ok(diagnostics));
-                    }
-                }
-                WireMessage::LspLocationsResponse {
-                    request_id,
-                    locations,
-                    ..
-                } => {
-                    if let Some(tx) = state.pending_lsp_locations.remove(&request_id) {
-                        let _ = tx.send(Ok(locations));
-                    }
-                }
-                WireMessage::LspHoverResponse {
-                    request_id, hover, ..
-                } => {
-                    if let Some(tx) = state.pending_lsp_hover.remove(&request_id) {
-                        let _ = tx.send(Ok(hover));
-                    }
-                }
-                WireMessage::LspReferencesResponse {
-                    request_id,
-                    references,
-                    ..
-                } => {
-                    if let Some(tx) = state.pending_lsp_references.remove(&request_id) {
-                        let _ = tx.send(Ok(references));
-                    }
-                }
-                WireMessage::LspCompletionResponse {
-                    request_id, items, ..
-                } => {
-                    if let Some(tx) = state.pending_lsp_completions.remove(&request_id) {
-                        let _ = tx.send(Ok(items));
-                    }
-                }
-                WireMessage::LspCodeActionResponse {
-                    request_id,
-                    actions,
-                    ..
-                } => {
-                    if let Some(tx) = state.pending_lsp_code_actions.remove(&request_id) {
-                        let _ = tx.send(Ok(actions));
-                    }
-                }
-                WireMessage::LspWorkspaceEditResponse {
-                    request_id, result, ..
-                } => {
-                    if let Some(tx) = state.pending_lsp_workspace_edits.remove(&request_id) {
-                        let _ = tx.send(Ok(result));
-                    }
-                }
-                WireMessage::UsageInsightsResponse {
-                    request_id,
-                    snapshot,
-                } => {
-                    if let Some(tx) = state.pending_usage_insights.remove(&request_id) {
-                        let _ = tx.send(Ok(snapshot));
-                    }
-                }
-                WireMessage::ContextOccupancyResponse {
-                    request_id,
-                    breakdown,
-                } => {
-                    if let Some(tx) = state.pending_context_occupancy.remove(&request_id) {
-                        let _ = tx.send(Ok(breakdown));
-                    }
-                }
-                WireMessage::LifecycleHooksSnapshot {
-                    request_id,
-                    hooks,
-                    recent_executions,
-                    project_hooks_trusted,
-                } => {
-                    if let Some(tx) = state.pending_lifecycle_hooks.remove(&request_id) {
-                        let _ = tx.send(Ok(LifecycleHooksSnapshotView {
-                            hooks,
-                            recent_executions,
-                            project_hooks_trusted,
-                        }));
-                    }
-                }
-                WireMessage::HookTestResultResponse { request_id, record } => {
-                    if let Some(tx) = state.pending_lifecycle_hook_tests.remove(&request_id) {
-                        let _ = tx.send(Ok(record));
-                    }
-                }
-                WireMessage::EventTriggersSnapshot {
-                    request_id,
-                    triggers,
-                    recent_deliveries,
-                    base_webhook_url,
-                } => {
-                    if let Some(tx) = state.pending_event_triggers.remove(&request_id) {
-                        let _ = tx.send(Ok(EventTriggersSnapshotView {
-                            triggers,
-                            recent_deliveries,
-                            base_webhook_url,
-                        }));
-                    }
-                }
-                WireMessage::EventTriggerTestResponse {
-                    request_id,
-                    delivery,
-                } => {
-                    if let Some(tx) = state.pending_event_trigger_tests.remove(&request_id) {
-                        let _ = tx.send(Ok(delivery));
-                    }
-                }
-                WireMessage::ConditionalTimerCreated { request_id, timer } => {
-                    upsert_conditional_timer_record(&mut state.conditional_timers, timer.clone());
-                    if let Some(tx) = state.pending_timer_creates.remove(&request_id) {
-                        let _ = tx.send(Ok(timer));
-                    }
-                    notify_host = true;
-                }
-                WireMessage::ConditionalTimersSnapshot { request_id, timers } => {
-                    if state.background_timer_list_reqs.remove(&request_id) {
-                        state.conditional_timers = timers.clone();
-                        notify_host = true;
-                    }
-                    if let Some(tx) = state.pending_timer_lists.remove(&request_id) {
-                        let _ = tx.send(Ok(timers));
-                    }
-                }
-                WireMessage::ConditionalTimerUpdated { request_id, timer } => {
-                    upsert_conditional_timer_record(&mut state.conditional_timers, timer.clone());
-                    if let Some(tx) = state.pending_timer_updates.remove(&request_id) {
-                        let _ = tx.send(Ok(timer));
-                    }
-                    notify_host = true;
-                }
-                WireMessage::ConditionalTimerEvent { timer } => {
-                    upsert_conditional_timer_record(&mut state.conditional_timers, timer);
-                    notify_host = true;
-                }
-                WireMessage::FimConfigState { request_id, config } => {
-                    if let Some(tx) = state.pending_fim_configs.remove(&request_id) {
-                        let _ = tx.send(Ok(config));
-                    }
-                }
-                WireMessage::InlineEditPrediction {
-                    request_id,
-                    completion,
-                    latency_ms,
-                    source,
-                } => {
-                    if let Some(tx) = state.pending_inline_edits.remove(&request_id) {
-                        let _ = tx.send(Ok(InlineEditResult {
-                            request_id,
-                            completion,
-                            latency_ms,
-                            source,
-                        }));
-                    }
-                }
-                WireMessage::PrPatrolCompleted { request_id, report } => {
-                    if let Some(tx) = state.pending_pr_patrols.remove(&request_id) {
-                        let _ = tx.send(Ok(report));
-                    }
-                }
-                WireMessage::GuardianConfigSnapshot {
-                    request_id,
-                    config,
-                    recent_audits,
-                } => {
-                    if let Some(tx) = state.pending_guardian_configs.remove(&request_id) {
-                        let _ = tx.send(Ok(GuardianConfigSnapshotView {
-                            config,
-                            recent_audits,
-                        }));
-                    }
-                }
-                WireMessage::PermissionRulesSnapshot { request_id, rules } => {
-                    if let Some(tx) = state.pending_permission_rule_lists.remove(&request_id) {
-                        let _ = tx.send(Ok(rules));
-                    }
-                }
-                WireMessage::PermissionRuleUpdated { request_id, rule } => {
-                    if let Some(tx) = state.pending_permission_rule_updates.remove(&request_id) {
-                        let _ = tx.send(Ok(rule));
-                    }
-                }
-                WireMessage::PermissionRuleDeleted {
-                    request_id,
-                    deleted,
-                    ..
-                } => {
-                    if let Some(tx) = state.pending_permission_rule_deletes.remove(&request_id) {
-                        let _ = tx.send(Ok(deleted));
-                    }
-                }
-                WireMessage::PermissionsBatchResolved {
-                    request_id,
-                    resolved_count,
-                    skipped_count,
-                    skipped_reasons,
-                } => {
-                    if let Some(tx) = state.pending_permission_batch_resolves.remove(&request_id) {
-                        let _ = tx.send(Ok(ResolvePermissionsBatchResult {
-                            resolved_count,
-                            skipped_count,
-                            skipped_reasons,
-                        }));
-                    }
-                }
-                WireMessage::ImChannelsSnapshot {
-                    request_id,
-                    channels,
-                    bindings,
-                    base_webhook_url,
-                } => {
-                    if let Some(tx) = state.pending_im_channels.remove(&request_id) {
-                        let _ = tx.send(Ok(ImChannelsSnapshotView {
-                            channels,
-                            bindings,
-                            base_webhook_url,
-                        }));
-                    }
-                }
-                WireMessage::ImChannelTestResponse {
-                    request_id,
-                    ok,
-                    detail,
-                } => {
-                    if let Some(tx) = state.pending_im_channel_tests.remove(&request_id) {
-                        let _ = tx.send(Ok(ImChannelTestResultView { ok, detail }));
-                    }
-                }
-                WireMessage::PersonalRouterStatusSnapshot { request_id, status } => {
-                    if let Some(tx) = state.pending_router_statuses.remove(&request_id) {
-                        let _ = tx.send(Ok(status));
-                    }
-                }
-                WireMessage::RouterCapabilitiesResponse {
-                    request_id,
-                    capabilities,
-                } => {
-                    if let Some(tx) = state.pending_router_probes.remove(&request_id) {
-                        let _ = tx.send(Ok(capabilities));
-                    }
-                }
-                WireMessage::FleetRouterHostsSnapshot { request_id, hosts } => {
-                    if let Some(tx) = state.pending_fleet_router_hosts.remove(&request_id) {
-                        let _ = tx.send(Ok(hosts));
-                    }
-                }
-                WireMessage::HermesBridgeConfigResponse { request_id, bundle } => {
-                    if let Some(tx) = state.pending_hermes_bridge_exports.remove(&request_id) {
-                        let _ = tx.send(Ok(bundle));
-                    }
-                }
-                WireMessage::PushDevicesSnapshot {
-                    request_id,
-                    devices,
-                    preferences,
-                } => {
-                    if let Some(tx) = state.pending_push_snapshots.remove(&request_id) {
-                        let _ = tx.send(Ok(PushDevicesSnapshotView {
-                            devices,
-                            preferences,
-                        }));
-                    }
-                }
-                WireMessage::PushTestResponse {
-                    request_id,
-                    attempted,
-                    delivered,
-                    detail,
-                } => {
-                    if let Some(tx) = state.pending_push_tests.remove(&request_id) {
-                        let _ = tx.send(Ok(PushTestResultView {
-                            attempted,
-                            delivered,
-                            detail,
-                        }));
-                    }
-                }
-                WireMessage::GoalRunsSnapshot { request_id, goals } => {
-                    if let Some(tx) = state.pending_goal_lists.remove(&request_id) {
-                        let _ = tx.send(Ok(goals.clone()));
-                    } else {
-                        state.goal_runs = goals;
-                        notify_host = true;
-                    }
-                }
-                WireMessage::GoalRunUpdated { request_id, goal } => {
-                    upsert_cached_goal(&mut state.goal_runs, goal.clone());
-                    if let Some(tx) = state.pending_goal_updates.remove(&request_id) {
-                        let _ = tx.send(Ok(goal));
-                    }
-                    notify_host = true;
-                }
-                WireMessage::GoalRunEvent { goal } => {
-                    upsert_cached_goal(&mut state.goal_runs, goal);
-                    notify_host = true;
-                }
-                WireMessage::MonitorWatchesSnapshot {
-                    request_id,
-                    monitors,
-                } => {
-                    if let Some(tx) = state.pending_monitor_lists.remove(&request_id) {
-                        let _ = tx.send(Ok(monitors.clone()));
-                    } else {
-                        state.monitor_watches = monitors;
-                        notify_host = true;
-                    }
-                }
-                WireMessage::MonitorWatchUpdated {
-                    request_id,
-                    monitor,
-                } => {
-                    upsert_cached_monitor(&mut state.monitor_watches, monitor.clone());
-                    if let Some(tx) = state.pending_monitor_updates.remove(&request_id) {
-                        let _ = tx.send(Ok(monitor));
-                    }
-                    notify_host = true;
-                }
-                WireMessage::MonitorWatchEvent { monitor } => {
-                    upsert_cached_monitor(&mut state.monitor_watches, monitor);
-                    notify_host = true;
-                }
-                WireMessage::BrowserSessionsSnapshot {
-                    request_id,
-                    sessions,
-                    policy,
-                    chrome_binary,
-                } => {
-                    if let Some(tx) = state.pending_browser_snapshots.remove(&request_id) {
-                        let _ = tx.send(Ok(BrowserSessionsSnapshotView {
-                            host_id: host_id.to_string(),
-                            sessions,
-                            policy,
-                            chrome_binary,
-                        }));
-                    }
-                }
-                WireMessage::BrowserSessionUpdated {
-                    request_id,
-                    session,
-                } => {
-                    if let Some(tx) = state.pending_browser_sessions.remove(&request_id) {
-                        let _ = tx.send(Ok(session));
-                    }
-                }
-                WireMessage::BrowserActionResponse {
-                    request_id,
-                    session,
-                    elements,
-                    screenshot_base64,
-                    text_excerpt,
-                    captcha_detected,
-                    picked_element,
-                } => {
-                    if let Some(tx) = state.pending_browser_actions.remove(&request_id) {
-                        let _ = tx.send(Ok(BrowserActionResponseView {
-                            host_id: host_id.to_string(),
-                            session,
-                            elements,
-                            screenshot_base64,
-                            text_excerpt,
-                            captcha_detected,
-                            picked_element,
-                        }));
-                    }
-                }
-                WireMessage::PreviewTunnelOpened {
-                    request_id,
-                    target_port,
-                    ..
-                } => {
-                    if let Some(tx) = state.pending_preview_tunnels.remove(&request_id) {
-                        let _ = tx.send(Ok(target_port));
-                    }
-                }
-                WireMessage::PreviewTunnelData {
-                    tunnel_id,
-                    payload_b64,
-                } => {
-                    if let Err(reason) = enqueue_client_preview_tunnel_data(
-                        &mut state.active_preview_tunnels,
-                        tunnel_id,
-                        &payload_b64,
-                    ) && let Some(handle) = state.session.clone()
-                    {
-                        preview_tunnels_to_close.push((handle, tunnel_id, reason));
-                    }
-                }
-                WireMessage::PreviewTunnelClose { tunnel_id, .. } => {
-                    state.active_preview_tunnels.remove(&tunnel_id);
-                }
-                WireMessage::WorkflowRunsSnapshot { request_id, runs } => {
-                    if let Some(tx) = state.pending_workflow_lists.remove(&request_id) {
-                        let _ = tx.send(Ok(runs.clone()));
-                    } else {
-                        state.workflow_runs = runs;
-                        notify_host = true;
-                    }
-                }
-                WireMessage::WorkflowRunUpdated { request_id, run } => {
-                    upsert_cached_workflow_run(&mut state.workflow_runs, run.clone());
-                    if let Some(tx) = state.pending_workflow_updates.remove(&request_id) {
-                        let _ = tx.send(Ok(run));
-                    }
-                    notify_host = true;
-                }
-                WireMessage::WorkflowRunEvent { run } => {
-                    upsert_cached_workflow_run(&mut state.workflow_runs, run);
-                    notify_host = true;
-                }
-                WireMessage::SideQuestionDelta {
-                    request_id,
-                    text_delta,
-                } => {
-                    if let Some(tx) = state.pending_side_questions.get(&request_id) {
-                        let _ = tx.send(SideQuestionStreamEvent::Delta {
-                            request_id: request_id.to_string(),
-                            text_delta,
-                        });
-                    }
-                }
-                WireMessage::SideQuestionDone {
-                    request_id,
-                    full_text,
-                    error,
-                } => {
-                    if let Some(tx) = state.pending_side_questions.remove(&request_id) {
-                        let _ = tx.send(SideQuestionStreamEvent::Done {
-                            request_id: request_id.to_string(),
-                            full_text,
-                            error,
-                        });
-                    }
-                }
-                WireMessage::TerminalsSnapshot { terminals, .. } => {
-                    state.terminals = terminals;
-                    notify_host = true;
-                }
-                WireMessage::TerminalAttached {
-                    request_id,
-                    terminal,
-                    slot,
-                } => {
-                    if let Some(tx) = state.pending_upgrade_terminals.remove(&request_id) {
-                        let _ = tx.send(Ok(terminal.terminal_id));
-                    } else {
-                        let slot = slot.max(1);
-                        let tid = terminal.terminal_id.clone();
-                        let was_silent = state.silent_attach_req_ids.remove(&request_id);
-                        state.slot_terminal_ids.insert(slot, tid.clone());
-                        state
-                            .slot_attach_dispatched_gen
-                            .insert(slot, state.session_gen);
-                        state.slot_confirmed_gen.insert(slot, state.session_gen);
-                        let _ = state.emulator_slot_mut(slot);
-                        if let Some(pending_raw) = state.pending_slot_raw_history.remove(&slot) {
-                            let resync_bytes = state
-                                .terminal_emulators
-                                .get(&slot)
-                                .map(TerminalGridEmulator::render_resync_bytes)
-                                .unwrap_or_else(|| TERMINAL_RESYNC_RESET_SEQ.to_vec());
-                            let hist = state.terminal_raw_history.entry(tid.clone()).or_default();
-                            append_terminal_history_or_resync(
-                                hist,
-                                &pending_raw,
-                                MAX_TERMINAL_RAW_HISTORY_BYTES,
-                                || resync_bytes.clone(),
-                            );
-                            self.dispatch_terminal_binary_bytes(
-                                host_id,
-                                slot,
-                                Some(tid.as_str()),
-                                &pending_raw,
-                                || resync_bytes.clone(),
-                            );
+                    WireMessage::GitReposResponse {
+                        request_id,
+                        cwd,
+                        is_git_repo,
+                        git_branch,
+                        repos,
+                    } => {
+                        let norm_path = crate::sidebar::normalize_project_path(&cwd);
+                        let view = GitReposInspectionView {
+                            path: norm_path.clone(),
+                            is_git_repo,
+                            git_branch,
+                            nested_git_repos: repos,
+                        };
+                        state.git_repos_by_cwd.insert(norm_path, view.clone());
+                        if let Some(tx) = state.pending_git_repo_inspections.remove(&request_id) {
+                            let _ = tx.send(Ok(view));
                         }
-                        if let Some(pending_frames) = state.pending_slot_frames.remove(&slot)
-                            && !pending_frames.is_empty()
-                            && let Some(handle) = state.session.clone()
+                        notify_fleet = true;
+                        notify_host = true;
+                    }
+                    WireMessage::HostSyncStateSnapshot {
+                        state: sync_state, ..
+                    } => {
+                        state.host_sync_supported = true;
+                        state.host_sync_state = sync_state.clone();
+                        host_sync_to_apply = Some((sync_state, false));
+                        notify_fleet = true;
+                        notify_host = true;
+                    }
+                    WireMessage::HostSyncStateUpdated { state: sync_state } => {
+                        state.host_sync_supported = true;
+                        state.host_sync_state = sync_state.clone();
+                        host_sync_to_apply = Some((sync_state, true));
+                        notify_fleet = true;
+                        notify_host = true;
+                    }
+                    WireMessage::WorkspaceBoardSnapshot { board, .. }
+                    | WireMessage::WorkspaceBoardUpdated { board } => {
+                        let ws_id = board.workspace_id.clone();
+                        let rev = board.revision;
+                        if let Some(ws) = state
+                            .workspaces
+                            .iter_mut()
+                            .find(|w| w.workspace_id == ws_id)
                         {
-                            flush_terminal_frames = Some((handle, pending_frames));
+                            ws.board_revision = rev;
                         }
-                        if !was_silent || state.active_terminal_id.is_none() {
-                            state.active_terminal_id = Some(tid);
-                            state.active_terminal_slot = slot;
+                        state.workspace_boards.insert(ws_id, board);
+                        notify_fleet = true;
+                        notify_host = true;
+                    }
+                    WireMessage::ConversationHarvested {
+                        agent_id, summary, ..
+                    } => {
+                        state.pending_permissions.retain(|p| p.agent_id != agent_id);
+                        if let Some(ag) = state.agents.get_mut(&agent_id) {
+                            if ag.archived_at.is_none() {
+                                ag.archived_at = Some(chrono::Utc::now());
+                            }
+                            if !summary.trim().is_empty() {
+                                ag.task_summary = Some(summary);
+                            }
                         }
+                        notify_fleet = true;
+                        notify_host = true;
+                    }
+                    WireMessage::WorkspaceEventsSnapshot {
+                        workspace_id,
+                        events,
+                        ..
+                    } => {
+                        state.workspace_events.insert(workspace_id, events);
+                        notify_fleet = true;
+                        notify_host = true;
+                    }
+                    WireMessage::WorkspaceEventRecorded { event } => {
+                        let ws_id = event.workspace_id.clone();
+                        let is_board_reset = event.kind == WorkspaceEventKind::BoardUpdated
+                            && event.summary.starts_with("Reset Shared Board");
+                        let list = state.workspace_events.entry(ws_id).or_default();
+                        if is_board_reset {
+                            list.retain(|existing| existing.seq >= event.seq);
+                        }
+                        if !list.iter().any(|existing| existing.seq == event.seq) {
+                            list.insert(0, event);
+                            if list.len() > 200 {
+                                list.truncate(200);
+                            }
+                        }
+                        notify_fleet = true;
+                        notify_host = true;
+                    }
+                    WireMessage::WorkspaceOrganizeProgress { event } => {
+                        let norm_root = crate::sidebar::normalize_project_path(&event.project_root);
                         state
-                            .terminals
-                            .retain(|t| t.terminal_id != terminal.terminal_id);
-                        state.terminals.insert(0, terminal);
+                            .workspace_organize_status
+                            .insert(norm_root, event.clone());
+                        state
+                            .workspace_organize_status
+                            .insert(event.project_root.clone(), event);
+                        notify_fleet = true;
                         notify_host = true;
                     }
-                }
-                WireMessage::QuotaReport { snapshots, .. } => {
-                    state.quotas = snapshots;
-                    notify_host = true;
-                }
-                WireMessage::ProviderModelsSnapshot { catalogs, .. } => {
-                    state.provider_catalogs = catalogs;
-                    notify_host = true;
-                }
-                WireMessage::Ack { request_id } => {
-                    state.agent_req_by_req_id.remove(&request_id);
-                    clear_pending_queue_op_by_req(state, request_id, false);
-                    if let Some(tx) = state.pending_daemon_upgrades.remove(&request_id) {
-                        let _ = tx.send(Ok(()));
+                    WireMessage::GitDiffResponse {
+                        cwd,
+                        path,
+                        unified_diff,
+                        ..
+                    } => {
+                        let key = format!("{cwd}::{}", path.as_deref().unwrap_or("__all__"));
+                        state.git_diffs.insert(key, unified_diff);
+                        notify_git_cwd = Some(cwd);
                     }
-                    if let Some(tx) = state.pending_plan_approval_acks.remove(&request_id) {
-                        let _ = tx.send(Ok(()));
+                    WireMessage::GitMutationResult {
+                        request_id,
+                        cwd,
+                        result,
+                        status,
+                    } => {
+                        let status_refreshed = if let Some(status_snap) = status {
+                            let norm_cwd = crate::sidebar::normalize_project_path(&cwd);
+                            state.git_repos_by_cwd.insert(
+                                norm_cwd.clone(),
+                                GitReposInspectionView {
+                                    path: norm_cwd,
+                                    is_git_repo: status_snap.is_git_repo,
+                                    git_branch: status_snap.branch.clone(),
+                                    nested_git_repos: status_snap.nested_git_repos.clone(),
+                                },
+                            );
+                            let remaining_paths: HashSet<&str> =
+                                status_snap.files.iter().map(|f| f.path.as_str()).collect();
+                            state.git_diffs.retain(|key, _| {
+                                let Some((stored_cwd, suffix)) = key.rsplit_once("::") else {
+                                    return true;
+                                };
+                                if !cwd_paths_equivalent(stored_cwd, &cwd) {
+                                    return true;
+                                }
+                                if remaining_paths.is_empty() {
+                                    return false;
+                                }
+                                suffix == "__all__" || remaining_paths.contains(suffix)
+                            });
+                            state.git_statuses.insert(cwd.clone(), status_snap);
+                            notify_git_cwd = Some(cwd);
+                            true
+                        } else {
+                            false
+                        };
+                        if let Some(tx) = state.pending_git_mutations.remove(&request_id) {
+                            let _ = tx.send(Ok((result, status_refreshed)));
+                        }
                     }
-                }
-                WireMessage::AttachmentStaged {
-                    request_id,
-                    completed,
-                    path,
-                    filename,
-                    size_bytes,
-                    ..
-                } => {
-                    if let Some(tx) = state.pending_attachment_acks.remove(&request_id) {
-                        let _ = tx.send(Ok(AttachmentStageAck {
-                            completed,
-                            path,
-                            filename,
-                            size_bytes,
-                        }));
+                    WireMessage::GitCollabResponse {
+                        request_id,
+                        payload,
+                        ..
+                    } => {
+                        if let Some(tx) = state.pending_git_collab_queries.remove(&request_id) {
+                            let _ = tx.send(Ok(payload));
+                        }
                     }
-                }
-                WireMessage::RpcError {
-                    request_id,
-                    code,
-                    message,
-                } => {
-                    if let Some(req_id) = request_id
-                        && clear_pending_queue_op_by_req(state, req_id, true)
-                    {
+                    WireMessage::WorkspaceFilesResponse { cwd, files, .. } => {
+                        state.workspace_files.insert(cwd.clone(), files);
+                        notify_git_cwd = Some(cwd);
+                    }
+                    WireMessage::WorkspaceSymbolsResponse {
+                        request_id,
+                        symbols,
+                        truncated,
+                        ..
+                    } => {
+                        if let Some(tx) = state.pending_symbol_searches.remove(&request_id) {
+                            let _ = tx.send(Ok((symbols, truncated)));
+                        }
+                    }
+                    WireMessage::SearchMessagesResult { request_id, hits } => {
+                        if let Some(tx) = state.pending_message_searches.remove(&request_id) {
+                            let _ = tx.send(Ok(hits));
+                        }
+                    }
+                    WireMessage::WorkspaceFileContentResponse {
+                        request_id,
+                        resolved_path,
+                        content_kind,
+                        mime_type,
+                        content,
+                        size_bytes,
+                        truncated,
+                        etag,
+                        mtime_unix_ms,
+                        writable,
+                        line_ending,
+                        ..
+                    } => {
+                        if let Some(tx) = state.pending_file_reads.remove(&request_id) {
+                            let _ = tx.send(Ok(RawFileReadResponse {
+                                resolved_path,
+                                content_kind,
+                                mime_type,
+                                content,
+                                size_bytes,
+                                truncated,
+                                etag,
+                                mtime_unix_ms,
+                                writable,
+                                line_ending,
+                            }));
+                        }
+                    }
+                    WireMessage::WorkspaceFileWritten {
+                        request_id,
+                        cwd,
+                        path,
+                        etag,
+                        size_bytes,
+                        mtime_unix_ms,
+                        conflict,
+                    } => {
+                        if let Some(tx) = state.pending_file_writes.remove(&request_id) {
+                            let _ = tx.send(Ok(WorkspaceFileWriteResultView {
+                                host_id: state.profile.host_id.clone(),
+                                cwd,
+                                path,
+                                etag,
+                                size_bytes,
+                                mtime_unix_ms,
+                                conflict,
+                            }));
+                        }
+                    }
+                    WireMessage::WorkspaceEntryMutated {
+                        request_id,
+                        cwd,
+                        path,
+                        new_path,
+                        action,
+                    } => {
+                        if let Some(tx) = state.pending_file_mutations.remove(&request_id) {
+                            let _ = tx.send(Ok(WorkspaceEntryMutationResultView {
+                                host_id: state.profile.host_id.clone(),
+                                cwd,
+                                path,
+                                new_path,
+                                action,
+                            }));
+                        }
+                    }
+                    WireMessage::InstructionFilesSnapshot {
+                        request_id,
+                        cwd,
+                        files,
+                        total_tokens,
+                        merged_preview,
+                    } => {
+                        if let Some(tx) = state.pending_instruction_lists.remove(&request_id) {
+                            let _ = tx.send(Ok(InstructionFilesSnapshotView {
+                                host_id: state.profile.host_id.clone(),
+                                cwd,
+                                files,
+                                total_tokens,
+                                merged_preview,
+                            }));
+                        }
+                    }
+                    WireMessage::InstructionFileContentResponse {
+                        request_id,
+                        cwd,
+                        path,
+                        content,
+                        etag,
+                        exists,
+                    } => {
+                        if let Some(tx) = state.pending_instruction_reads.remove(&request_id) {
+                            let _ = tx.send(Ok(InstructionFileContentView {
+                                host_id: state.profile.host_id.clone(),
+                                cwd,
+                                path,
+                                content,
+                                etag,
+                                exists,
+                            }));
+                        }
+                    }
+                    WireMessage::InstructionFileSavedResponse {
+                        request_id,
+                        cwd,
+                        path,
+                        etag,
+                        size_bytes,
+                        approx_tokens,
+                    } => {
+                        if let Some(tx) = state.pending_instruction_saves.remove(&request_id) {
+                            let _ = tx.send(Ok(InstructionFileSavedView {
+                                host_id: state.profile.host_id.clone(),
+                                cwd,
+                                path,
+                                etag,
+                                size_bytes,
+                                approx_tokens,
+                            }));
+                        }
+                    }
+                    WireMessage::PathRulesSnapshot {
+                        request_id,
+                        cwd,
+                        rules,
+                        total_always_tokens,
+                        token_budget_warning,
+                    } => {
+                        if !state.path_rules_by_cwd.contains_key(&cwd)
+                            && state.path_rules_by_cwd.len() >= 24
+                            && let Some(evict_key) = state.path_rules_by_cwd.keys().next().cloned()
+                        {
+                            state.path_rules_by_cwd.remove(&evict_key);
+                        }
+                        state.path_rules_by_cwd.insert(cwd.clone(), rules.clone());
+                        if let Some(tx) = state.pending_path_rules.remove(&request_id) {
+                            let _ = tx.send(Ok(PathRulesSnapshotView {
+                                host_id: state.profile.host_id.clone(),
+                                cwd,
+                                rules,
+                                total_always_tokens,
+                                token_budget_warning,
+                            }));
+                        }
+                    }
+                    WireMessage::MatchedPathRulesResponse {
+                        request_id,
+                        cwd,
+                        matched,
+                        injected_markdown,
+                        total_tokens,
+                    } => {
+                        if let Some(tx) = state.pending_path_rule_matches.remove(&request_id) {
+                            let _ = tx.send(Ok(MatchedPathRulesView {
+                                host_id: state.profile.host_id.clone(),
+                                cwd,
+                                matched,
+                                injected_markdown,
+                                total_tokens,
+                            }));
+                        }
+                    }
+                    WireMessage::LspServersSnapshot {
+                        request_id,
+                        servers,
+                        ..
+                    } => {
+                        if let Some(tx) = state.pending_lsp_servers.remove(&request_id) {
+                            let _ = tx.send(Ok(servers));
+                        }
+                    }
+                    WireMessage::LspSymbolsResponse {
+                        request_id,
+                        symbols,
+                        ..
+                    } => {
+                        if let Some(tx) = state.pending_lsp_symbols.remove(&request_id) {
+                            let _ = tx.send(Ok(symbols));
+                        }
+                    }
+                    WireMessage::LspDiagnosticsResponse {
+                        request_id,
+                        diagnostics,
+                        ..
+                    } => {
+                        if let Some(tx) = state.pending_lsp_diagnostics.remove(&request_id) {
+                            let _ = tx.send(Ok(diagnostics));
+                        }
+                    }
+                    WireMessage::LspLocationsResponse {
+                        request_id,
+                        locations,
+                        ..
+                    } => {
+                        if let Some(tx) = state.pending_lsp_locations.remove(&request_id) {
+                            let _ = tx.send(Ok(locations));
+                        }
+                    }
+                    WireMessage::LspHoverResponse {
+                        request_id, hover, ..
+                    } => {
+                        if let Some(tx) = state.pending_lsp_hover.remove(&request_id) {
+                            let _ = tx.send(Ok(hover));
+                        }
+                    }
+                    WireMessage::LspReferencesResponse {
+                        request_id,
+                        references,
+                        ..
+                    } => {
+                        if let Some(tx) = state.pending_lsp_references.remove(&request_id) {
+                            let _ = tx.send(Ok(references));
+                        }
+                    }
+                    WireMessage::LspCompletionResponse {
+                        request_id, items, ..
+                    } => {
+                        if let Some(tx) = state.pending_lsp_completions.remove(&request_id) {
+                            let _ = tx.send(Ok(items));
+                        }
+                    }
+                    WireMessage::LspCodeActionResponse {
+                        request_id,
+                        actions,
+                        ..
+                    } => {
+                        if let Some(tx) = state.pending_lsp_code_actions.remove(&request_id) {
+                            let _ = tx.send(Ok(actions));
+                        }
+                    }
+                    WireMessage::LspWorkspaceEditResponse {
+                        request_id, result, ..
+                    } => {
+                        if let Some(tx) = state.pending_lsp_workspace_edits.remove(&request_id) {
+                            let _ = tx.send(Ok(result));
+                        }
+                    }
+                    WireMessage::UsageInsightsResponse {
+                        request_id,
+                        snapshot,
+                    } => {
+                        if let Some(tx) = state.pending_usage_insights.remove(&request_id) {
+                            let _ = tx.send(Ok(snapshot));
+                        }
+                    }
+                    WireMessage::ContextOccupancyResponse {
+                        request_id,
+                        breakdown,
+                    } => {
+                        if let Some(tx) = state.pending_context_occupancy.remove(&request_id) {
+                            let _ = tx.send(Ok(breakdown));
+                        }
+                    }
+                    WireMessage::ControlOperationStatus { request_id, status } => {
+                        if let Some(tx) = state.pending_control_op_status.remove(&request_id) {
+                            let _ = tx.send(Ok(status));
+                        }
+                    }
+                    WireMessage::LifecycleHooksSnapshot {
+                        request_id,
+                        hooks,
+                        recent_executions,
+                        project_hooks_trusted,
+                    } => {
+                        if let Some(tx) = state.pending_lifecycle_hooks.remove(&request_id) {
+                            let _ = tx.send(Ok(LifecycleHooksSnapshotView {
+                                hooks,
+                                recent_executions,
+                                project_hooks_trusted,
+                            }));
+                        }
+                    }
+                    WireMessage::HookTestResultResponse { request_id, record } => {
+                        if let Some(tx) = state.pending_lifecycle_hook_tests.remove(&request_id) {
+                            let _ = tx.send(Ok(record));
+                        }
+                    }
+                    WireMessage::EventTriggersSnapshot {
+                        request_id,
+                        triggers,
+                        recent_deliveries,
+                        base_webhook_url,
+                    } => {
+                        if let Some(tx) = state.pending_event_triggers.remove(&request_id) {
+                            let _ = tx.send(Ok(EventTriggersSnapshotView {
+                                triggers,
+                                recent_deliveries,
+                                base_webhook_url,
+                            }));
+                        }
+                    }
+                    WireMessage::EventTriggerTestResponse {
+                        request_id,
+                        delivery,
+                    } => {
+                        if let Some(tx) = state.pending_event_trigger_tests.remove(&request_id) {
+                            let _ = tx.send(Ok(delivery));
+                        }
+                    }
+                    WireMessage::ConditionalTimerCreated { request_id, timer } => {
+                        upsert_conditional_timer_record(
+                            &mut state.conditional_timers,
+                            timer.clone(),
+                        );
+                        if let Some(tx) = state.pending_timer_creates.remove(&request_id) {
+                            let _ = tx.send(Ok(timer));
+                        }
                         notify_host = true;
                     }
-                    let formatted_err = format!("[{code}] {message}");
-                    if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_attachment_acks.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_file_reads.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_symbol_searches.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_message_searches.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_file_writes.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_file_mutations.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_instruction_lists.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_instruction_reads.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_instruction_saves.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_rewinds.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_rewind_previews.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_forks.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_handoff_previews.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_handoff_executes.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_daemon_upgrades.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_plan_approval_acks.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_upgrade_terminals.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_git_repo_inspections.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_git_mutations.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_git_collab_queries.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_acp_probes.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_acp_snapshots.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_mcp_snapshots.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_mcp_probes.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some((_, tx)) = state.pending_artifact_lists.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_artifact_reads.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_artifact_upserts.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_path_rules.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_path_rule_matches.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_artifact_deletes.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_mcp_resource_reads.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_artifact_mcp_tool_calls.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some((_, tx)) = state.pending_managed_skills_lists.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_managed_skill_reads.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_lsp_servers.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_lsp_symbols.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_lsp_diagnostics.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_lsp_locations.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_lsp_hover.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_lsp_references.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_lsp_completions.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_lsp_code_actions.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_lsp_workspace_edits.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_usage_insights.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_context_occupancy.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_lifecycle_hooks.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_lifecycle_hook_tests.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_event_triggers.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_event_trigger_tests.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_timer_creates.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_timer_lists.remove(&req_id)
-                    {
-                        state.background_timer_list_reqs.remove(&req_id);
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_timer_updates.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && state.background_timer_list_reqs.remove(&req_id)
-                    {
-                        // Ignore unsupported/transient background timer list errors on older daemons.
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_fim_configs.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_inline_edits.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_pr_patrols.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_guardian_configs.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_permission_rule_lists.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_permission_rule_updates.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_permission_rule_deletes.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_permission_batch_resolves.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_goal_updates.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_goal_lists.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_monitor_updates.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_monitor_lists.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_browser_snapshots.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_browser_sessions.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_browser_actions.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_preview_tunnels.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_workflow_updates.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_workflow_lists.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_im_channels.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_im_channel_tests.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_push_snapshots.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_push_tests.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_router_statuses.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_router_probes.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_fleet_router_hosts.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_hermes_bridge_exports.remove(&req_id)
-                    {
-                        let _ = tx.send(Err(formatted_err));
-                    } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_side_questions.remove(&req_id)
-                    {
-                        let _ = tx.send(SideQuestionStreamEvent::Done {
-                            request_id: req_id.to_string(),
-                            full_text: String::new(),
-                            error: Some(formatted_err),
-                        });
-                    } else if code.starts_with("voice_") {
-                        // Voice RPC fallback/control errors are correlated directly by request_id;
-                        // do not overwrite host-level `last_error`.
-                    } else {
-                        state.last_error = Some(formatted_err.clone());
-                        if let Some(req_id) = request_id {
-                            state.cancelled_optimistic_req_ids.remove(&req_id);
-                            if let Some(opt_id) = state.optimistic_by_req_id.remove(&req_id) {
-                                record_agent_rpc_error(
-                                    state,
-                                    &opt_id,
-                                    &message,
-                                    message.clone(),
-                                    true,
-                                );
-                                notify_fleet = true;
-                                push_notify_timeline(opt_id);
-                            } else if let Some(agent_id) = state.agent_req_by_req_id.remove(&req_id)
+                    WireMessage::ConditionalTimersSnapshot { request_id, timers } => {
+                        if state.background_timer_list_reqs.remove(&request_id) {
+                            state.conditional_timers = timers.clone();
+                            notify_host = true;
+                        }
+                        if let Some(tx) = state.pending_timer_lists.remove(&request_id) {
+                            let _ = tx.send(Ok(timers));
+                        }
+                    }
+                    WireMessage::ConditionalTimerUpdated { request_id, timer } => {
+                        upsert_conditional_timer_record(
+                            &mut state.conditional_timers,
+                            timer.clone(),
+                        );
+                        if let Some(tx) = state.pending_timer_updates.remove(&request_id) {
+                            let _ = tx.send(Ok(timer));
+                        }
+                        notify_host = true;
+                    }
+                    WireMessage::ConditionalTimerEvent { timer } => {
+                        upsert_conditional_timer_record(&mut state.conditional_timers, timer);
+                        notify_host = true;
+                    }
+                    WireMessage::FimConfigState { request_id, config } => {
+                        if let Some(tx) = state.pending_fim_configs.remove(&request_id) {
+                            let _ = tx.send(Ok(config));
+                        }
+                    }
+                    WireMessage::InlineEditPrediction {
+                        request_id,
+                        completion,
+                        latency_ms,
+                        source,
+                    } => {
+                        if let Some(tx) = state.pending_inline_edits.remove(&request_id) {
+                            let _ = tx.send(Ok(InlineEditResult {
+                                request_id,
+                                completion,
+                                latency_ms,
+                                source,
+                            }));
+                        }
+                    }
+                    WireMessage::PrPatrolCompleted { request_id, report } => {
+                        if let Some(tx) = state.pending_pr_patrols.remove(&request_id) {
+                            let _ = tx.send(Ok(report));
+                        }
+                    }
+                    WireMessage::GuardianConfigSnapshot {
+                        request_id,
+                        config,
+                        recent_audits,
+                    } => {
+                        if let Some(tx) = state.pending_guardian_configs.remove(&request_id) {
+                            let _ = tx.send(Ok(GuardianConfigSnapshotView {
+                                config,
+                                recent_audits,
+                            }));
+                        }
+                    }
+                    WireMessage::PermissionRulesSnapshot { request_id, rules } => {
+                        if let Some(tx) = state.pending_permission_rule_lists.remove(&request_id) {
+                            let _ = tx.send(Ok(rules));
+                        }
+                    }
+                    WireMessage::PermissionRuleUpdated { request_id, rule } => {
+                        if let Some(tx) = state.pending_permission_rule_updates.remove(&request_id)
+                        {
+                            let _ = tx.send(Ok(rule));
+                        }
+                    }
+                    WireMessage::PermissionRuleDeleted {
+                        request_id,
+                        deleted,
+                        ..
+                    } => {
+                        if let Some(tx) = state.pending_permission_rule_deletes.remove(&request_id)
+                        {
+                            let _ = tx.send(Ok(deleted));
+                        }
+                    }
+                    WireMessage::PermissionsBatchResolved {
+                        request_id,
+                        resolved_count,
+                        skipped_count,
+                        skipped_reasons,
+                    } => {
+                        if let Some(tx) =
+                            state.pending_permission_batch_resolves.remove(&request_id)
+                        {
+                            let _ = tx.send(Ok(ResolvePermissionsBatchResult {
+                                resolved_count,
+                                skipped_count,
+                                skipped_reasons,
+                            }));
+                        }
+                    }
+                    WireMessage::ImChannelsSnapshot {
+                        request_id,
+                        channels,
+                        bindings,
+                        base_webhook_url,
+                    } => {
+                        if let Some(tx) = state.pending_im_channels.remove(&request_id) {
+                            let _ = tx.send(Ok(ImChannelsSnapshotView {
+                                channels,
+                                bindings,
+                                base_webhook_url,
+                            }));
+                        }
+                    }
+                    WireMessage::ImChannelTestResponse {
+                        request_id,
+                        ok,
+                        detail,
+                    } => {
+                        if let Some(tx) = state.pending_im_channel_tests.remove(&request_id) {
+                            let _ = tx.send(Ok(ImChannelTestResultView { ok, detail }));
+                        }
+                    }
+                    WireMessage::PersonalRouterStatusSnapshot { request_id, status } => {
+                        if let Some(tx) = state.pending_router_statuses.remove(&request_id) {
+                            let _ = tx.send(Ok(status));
+                        }
+                    }
+                    WireMessage::RouterCapabilitiesResponse {
+                        request_id,
+                        capabilities,
+                    } => {
+                        if let Some(tx) = state.pending_router_probes.remove(&request_id) {
+                            let _ = tx.send(Ok(capabilities));
+                        }
+                    }
+                    WireMessage::FleetRouterHostsSnapshot { request_id, hosts } => {
+                        if let Some(tx) = state.pending_fleet_router_hosts.remove(&request_id) {
+                            let _ = tx.send(Ok(hosts));
+                        }
+                    }
+                    WireMessage::HermesBridgeConfigResponse { request_id, bundle } => {
+                        if let Some(tx) = state.pending_hermes_bridge_exports.remove(&request_id) {
+                            let _ = tx.send(Ok(bundle));
+                        }
+                    }
+                    WireMessage::PushDevicesSnapshot {
+                        request_id,
+                        devices,
+                        preferences,
+                    } => {
+                        if let Some(tx) = state.pending_push_snapshots.remove(&request_id) {
+                            let _ = tx.send(Ok(PushDevicesSnapshotView {
+                                devices,
+                                preferences,
+                            }));
+                        }
+                    }
+                    WireMessage::PushTestResponse {
+                        request_id,
+                        attempted,
+                        delivered,
+                        detail,
+                    } => {
+                        if let Some(tx) = state.pending_push_tests.remove(&request_id) {
+                            let _ = tx.send(Ok(PushTestResultView {
+                                attempted,
+                                delivered,
+                                detail,
+                            }));
+                        }
+                    }
+                    WireMessage::GoalRunsSnapshot { request_id, goals } => {
+                        if let Some(tx) = state.pending_goal_lists.remove(&request_id) {
+                            let _ = tx.send(Ok(goals.clone()));
+                        } else {
+                            state.goal_runs = goals;
+                            notify_host = true;
+                        }
+                    }
+                    WireMessage::GoalRunUpdated { request_id, goal } => {
+                        upsert_cached_goal(&mut state.goal_runs, goal.clone());
+                        if let Some(tx) = state.pending_goal_updates.remove(&request_id) {
+                            let _ = tx.send(Ok(goal));
+                        }
+                        notify_host = true;
+                    }
+                    WireMessage::GoalRunEvent { goal } => {
+                        upsert_cached_goal(&mut state.goal_runs, goal);
+                        notify_host = true;
+                    }
+                    WireMessage::MonitorWatchesSnapshot {
+                        request_id,
+                        monitors,
+                    } => {
+                        if let Some(tx) = state.pending_monitor_lists.remove(&request_id) {
+                            let _ = tx.send(Ok(monitors.clone()));
+                        } else {
+                            state.monitor_watches = monitors;
+                            notify_host = true;
+                        }
+                    }
+                    WireMessage::MonitorWatchUpdated {
+                        request_id,
+                        monitor,
+                    } => {
+                        upsert_cached_monitor(&mut state.monitor_watches, monitor.clone());
+                        if let Some(tx) = state.pending_monitor_updates.remove(&request_id) {
+                            let _ = tx.send(Ok(monitor));
+                        }
+                        notify_host = true;
+                    }
+                    WireMessage::MonitorWatchEvent { monitor } => {
+                        upsert_cached_monitor(&mut state.monitor_watches, monitor);
+                        notify_host = true;
+                    }
+                    WireMessage::BrowserSessionsSnapshot {
+                        request_id,
+                        sessions,
+                        policy,
+                        chrome_binary,
+                    } => {
+                        if let Some(tx) = state.pending_browser_snapshots.remove(&request_id) {
+                            let _ = tx.send(Ok(BrowserSessionsSnapshotView {
+                                host_id: host_id.to_string(),
+                                sessions,
+                                policy,
+                                chrome_binary,
+                            }));
+                        }
+                    }
+                    WireMessage::BrowserSessionUpdated {
+                        request_id,
+                        session,
+                    } => {
+                        if let Some(tx) = state.pending_browser_sessions.remove(&request_id) {
+                            let _ = tx.send(Ok(session));
+                        }
+                    }
+                    WireMessage::BrowserActionResponse {
+                        request_id,
+                        session,
+                        elements,
+                        screenshot_base64,
+                        text_excerpt,
+                        captcha_detected,
+                        picked_element,
+                    } => {
+                        if let Some(tx) = state.pending_browser_actions.remove(&request_id) {
+                            let _ = tx.send(Ok(BrowserActionResponseView {
+                                host_id: host_id.to_string(),
+                                session,
+                                elements,
+                                screenshot_base64,
+                                text_excerpt,
+                                captcha_detected,
+                                picked_element,
+                            }));
+                        }
+                    }
+                    WireMessage::PreviewTunnelOpened {
+                        request_id,
+                        target_port,
+                        ..
+                    } => {
+                        if let Some(tx) = state.pending_preview_tunnels.remove(&request_id) {
+                            let _ = tx.send(Ok(target_port));
+                        }
+                    }
+                    WireMessage::PreviewTunnelData {
+                        tunnel_id,
+                        payload_b64,
+                    } => {
+                        if let Err(reason) = enqueue_client_preview_tunnel_data(
+                            &mut state.active_preview_tunnels,
+                            tunnel_id,
+                            &payload_b64,
+                        ) && let Some(handle) = state.session.clone()
+                        {
+                            preview_tunnels_to_close.push((handle, tunnel_id, reason));
+                        }
+                    }
+                    WireMessage::PreviewTunnelClose { tunnel_id, .. } => {
+                        state.active_preview_tunnels.remove(&tunnel_id);
+                    }
+                    WireMessage::WorkflowRunsSnapshot { request_id, runs } => {
+                        if let Some(tx) = state.pending_workflow_lists.remove(&request_id) {
+                            let _ = tx.send(Ok(runs.clone()));
+                        } else {
+                            state.workflow_runs = runs;
+                            notify_host = true;
+                        }
+                    }
+                    WireMessage::WorkflowRunUpdated { request_id, run } => {
+                        upsert_cached_workflow_run(&mut state.workflow_runs, run.clone());
+                        if let Some(tx) = state.pending_workflow_updates.remove(&request_id) {
+                            let _ = tx.send(Ok(run));
+                        }
+                        notify_host = true;
+                    }
+                    WireMessage::WorkflowRunEvent { run } => {
+                        upsert_cached_workflow_run(&mut state.workflow_runs, run);
+                        notify_host = true;
+                    }
+                    WireMessage::SideQuestionDelta {
+                        request_id,
+                        text_delta,
+                    } => {
+                        if let Some(tx) = state.pending_side_questions.get(&request_id) {
+                            let _ = tx.send(SideQuestionStreamEvent::Delta {
+                                request_id: request_id.to_string(),
+                                text_delta,
+                            });
+                        }
+                    }
+                    WireMessage::SideQuestionDone {
+                        request_id,
+                        full_text,
+                        error,
+                    } => {
+                        if let Some(tx) = state.pending_side_questions.remove(&request_id) {
+                            let _ = tx.send(SideQuestionStreamEvent::Done {
+                                request_id: request_id.to_string(),
+                                full_text,
+                                error,
+                            });
+                        }
+                    }
+                    WireMessage::TerminalsSnapshot { terminals, .. } => {
+                        state.terminals = terminals;
+                        notify_host = true;
+                    }
+                    WireMessage::TerminalAttached {
+                        request_id,
+                        terminal,
+                        slot,
+                    } => {
+                        if let Some(tx) = state.pending_upgrade_terminals.remove(&request_id) {
+                            let _ = tx.send(Ok(terminal.terminal_id));
+                        } else {
+                            let slot = slot.max(1);
+                            let tid = terminal.terminal_id.clone();
+                            let was_silent = state.silent_attach_req_ids.remove(&request_id);
+                            state.slot_terminal_ids.insert(slot, tid.clone());
+                            state
+                                .slot_attach_dispatched_gen
+                                .insert(slot, state.session_gen);
+                            state.slot_confirmed_gen.insert(slot, state.session_gen);
+                            let _ = state.emulator_slot_mut(slot);
+                            if let Some(pending_raw) = state.pending_slot_raw_history.remove(&slot)
                             {
-                                let is_pending_turn =
+                                let resync_bytes = state
+                                    .terminal_emulators
+                                    .get(&slot)
+                                    .map(TerminalGridEmulator::render_resync_bytes)
+                                    .unwrap_or_else(|| TERMINAL_RESYNC_RESET_SEQ.to_vec());
+                                let hist =
+                                    state.terminal_raw_history.entry(tid.clone()).or_default();
+                                append_terminal_history_or_resync(
+                                    hist,
+                                    &pending_raw,
+                                    MAX_TERMINAL_RAW_HISTORY_BYTES,
+                                    || resync_bytes.clone(),
+                                );
+                                self.dispatch_terminal_binary_bytes(
+                                    host_id,
+                                    slot,
+                                    Some(tid.as_str()),
+                                    &pending_raw,
+                                    || resync_bytes.clone(),
+                                );
+                            }
+                            if let Some(pending_frames) = state.pending_slot_frames.remove(&slot)
+                                && !pending_frames.is_empty()
+                                && let Some(handle) = state.session.clone()
+                            {
+                                flush_terminal_frames = Some((handle, pending_frames));
+                            }
+                            if !was_silent || state.active_terminal_id.is_none() {
+                                state.active_terminal_id = Some(tid);
+                                state.active_terminal_slot = slot;
+                            }
+                            state
+                                .terminals
+                                .retain(|t| t.terminal_id != terminal.terminal_id);
+                            state.terminals.insert(0, terminal);
+                            notify_host = true;
+                        }
+                    }
+                    WireMessage::QuotaReport { snapshots, .. } => {
+                        state.quotas = snapshots;
+                        notify_host = true;
+                    }
+                    WireMessage::ProviderModelsSnapshot { catalogs, .. } => {
+                        state.provider_catalogs = catalogs;
+                        notify_host = true;
+                    }
+                    WireMessage::Ack { request_id } => {
+                        state.agent_req_by_req_id.remove(&request_id);
+                        clear_pending_queue_op_by_req(state, request_id, false);
+                        if let Some(tx) = state.pending_queue_acks.remove(&request_id) {
+                            let _ = tx.send(Ok(()));
+                        }
+                        if let Some(tx) = state.pending_daemon_upgrades.remove(&request_id) {
+                            let _ = tx.send(Ok(()));
+                        }
+                        if let Some(tx) = state.pending_plan_approval_acks.remove(&request_id) {
+                            let _ = tx.send(Ok(()));
+                        }
+                    }
+                    WireMessage::AttachmentStaged {
+                        request_id,
+                        completed,
+                        path,
+                        filename,
+                        size_bytes,
+                        ..
+                    } => {
+                        if let Some(tx) = state.pending_attachment_acks.remove(&request_id) {
+                            let _ = tx.send(Ok(AttachmentStageAck {
+                                completed,
+                                path,
+                                filename,
+                                size_bytes,
+                            }));
+                        }
+                    }
+                    WireMessage::RpcError {
+                        request_id,
+                        code,
+                        message,
+                    } => {
+                        if let Some(req_id) = request_id
+                            && clear_pending_queue_op_by_req(state, req_id, true)
+                        {
+                            notify_host = true;
+                        }
+                        let formatted_err = format!("[{code}] {message}");
+                        if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_queue_acks.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_attachment_acks.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_file_reads.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_symbol_searches.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_message_searches.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_file_writes.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_file_mutations.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_instruction_lists.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_instruction_reads.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_instruction_saves.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_rewinds.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_rewind_previews.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_forks.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_handoff_previews.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_handoff_executes.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_daemon_upgrades.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_plan_approval_acks.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_upgrade_terminals.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_git_repo_inspections.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_git_mutations.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_git_collab_queries.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_acp_probes.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_acp_snapshots.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_mcp_snapshots.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_mcp_probes.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some((_, tx)) = state.pending_artifact_lists.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_artifact_reads.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_artifact_upserts.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_path_rules.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_path_rule_matches.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_artifact_deletes.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_mcp_resource_reads.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_artifact_mcp_tool_calls.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some((_, tx)) =
+                                state.pending_managed_skills_lists.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_managed_skill_reads.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_lsp_servers.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_lsp_symbols.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_lsp_diagnostics.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_lsp_locations.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_lsp_hover.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_lsp_references.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_lsp_completions.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_lsp_code_actions.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_lsp_workspace_edits.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_usage_insights.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_context_occupancy.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_control_op_status.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_lifecycle_hooks.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_lifecycle_hook_tests.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_event_triggers.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_event_trigger_tests.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_timer_creates.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_timer_lists.remove(&req_id)
+                        {
+                            state.background_timer_list_reqs.remove(&req_id);
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_timer_updates.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && state.background_timer_list_reqs.remove(&req_id)
+                        {
+                            // Ignore unsupported/transient background timer list errors on older daemons.
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_fim_configs.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_inline_edits.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_pr_patrols.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_guardian_configs.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_permission_rule_lists.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_permission_rule_updates.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_permission_rule_deletes.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) =
+                                state.pending_permission_batch_resolves.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_goal_updates.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_goal_lists.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_monitor_updates.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_monitor_lists.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_browser_snapshots.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_browser_sessions.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_browser_actions.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_preview_tunnels.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_workflow_updates.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_workflow_lists.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_im_channels.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_im_channel_tests.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_push_snapshots.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_push_tests.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_router_statuses.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_router_probes.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_fleet_router_hosts.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_hermes_bridge_exports.remove(&req_id)
+                        {
+                            let _ = tx.send(Err(formatted_err));
+                        } else if let Some(req_id) = request_id
+                            && let Some(tx) = state.pending_side_questions.remove(&req_id)
+                        {
+                            let _ = tx.send(SideQuestionStreamEvent::Done {
+                                request_id: req_id.to_string(),
+                                full_text: String::new(),
+                                error: Some(formatted_err),
+                            });
+                        } else if code.starts_with("voice_") {
+                            // Voice RPC fallback/control errors are correlated directly by request_id;
+                            // do not overwrite host-level `last_error`.
+                        } else {
+                            state.last_error = Some(formatted_err.clone());
+                            if let Some(req_id) = request_id {
+                                state.cancelled_optimistic_req_ids.remove(&req_id);
+                                if let Some(opt_id) = state.optimistic_by_req_id.remove(&req_id) {
+                                    record_agent_rpc_error(
+                                        state,
+                                        &opt_id,
+                                        &message,
+                                        message.clone(),
+                                        true,
+                                    );
+                                    notify_fleet = true;
+                                    push_notify_timeline(opt_id);
+                                } else if let Some(agent_id) =
+                                    state.agent_req_by_req_id.remove(&req_id)
+                                {
+                                    let is_pending_turn =
                                     state.agents.get(&agent_id).is_some_and(|ag| {
                                         matches!(
                                             &ag.status,
                                             AgentStatus::Running { turn_id } if turn_id == "pending"
                                         )
                                     });
-                                let reset_status = is_pending_turn || code == "send_prompt_failed";
-                                record_agent_rpc_error(
-                                    state,
-                                    &agent_id,
-                                    &message,
-                                    formatted_err,
-                                    reset_status,
-                                );
-                                if reset_status {
-                                    notify_fleet = true;
+                                    let reset_status =
+                                        is_pending_turn || code == "send_prompt_failed";
+                                    record_agent_rpc_error(
+                                        state,
+                                        &agent_id,
+                                        &message,
+                                        formatted_err,
+                                        reset_status,
+                                    );
+                                    if reset_status {
+                                        notify_fleet = true;
+                                    }
+                                    push_notify_timeline(agent_id);
                                 }
-                                push_notify_timeline(agent_id);
                             }
+                            notify_host = true;
                         }
-                        notify_host = true;
                     }
-                }
-                WireMessage::FleetVaultChanged {
-                    vault_fingerprint, ..
-                } => {
-                    let known = self
-                        .last_vault_fingerprint
-                        .read()
-                        .ok()
-                        .and_then(|g| g.clone());
-                    if known.as_deref() != Some(vault_fingerprint.as_str()) {
-                        schedule_vault_refresh = true;
+                    WireMessage::FleetVaultChanged {
+                        vault_fingerprint, ..
+                    } => {
+                        let known = self
+                            .last_vault_fingerprint
+                            .read()
+                            .ok()
+                            .and_then(|g| g.clone());
+                        if known.as_deref() != Some(vault_fingerprint.as_str()) {
+                            schedule_vault_refresh = true;
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
+        }
+        if stale_gen_drop {
+            return;
         }
 
         if schedule_vault_refresh {
@@ -9796,6 +10005,288 @@ impl OrbitAppCore {
         );
     }
 
+    /// Async variant of `send_prompt_with_meta` that awaits the daemon's `request_id`-matched
+    /// `Ack` or `RpcError` on the active connection generation. On transport failure, disconnect,
+    /// timeout, or daemon rejection, removes the unconfirmed optimistic `seq == 0` `UserPrompt`
+    /// so legacy local-queue auto-drain can safely retain the queued item and its attachments (R3-07).
+    pub async fn send_prompt_with_meta_async(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+        prompt: &str,
+        display_prompt: Option<String>,
+        badges: Vec<PromptBadge>,
+    ) -> Result<(), String> {
+        self.send_prompt_with_meta_and_id_async(
+            host_id,
+            agent_id,
+            prompt,
+            display_prompt,
+            badges,
+            None,
+        )
+        .await
+    }
+
+    /// Stable-`message_id` async variant of `send_prompt_with_meta_async` (R4-08).
+    /// Reuses caller-supplied `stable_message_id` across retries so daemon-side deduplication
+    /// (`has_user_prompt_message_id`) prevents double execution after a lost Ack, and first checks
+    /// the authoritative (`seq > 0`) timeline so retries against older daemons after reconnect also
+    /// settle idempotently without re-sending an already-persisted prompt.
+    pub async fn send_prompt_with_meta_and_id_async(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+        prompt: &str,
+        display_prompt: Option<String>,
+        badges: Vec<PromptBadge>,
+        stable_message_id: Option<String>,
+    ) -> Result<(), String> {
+        self.send_prompt_with_behavior_and_id_async(
+            host_id,
+            agent_id,
+            prompt,
+            display_prompt,
+            badges,
+            ActiveTurnBehavior::Steer,
+            stable_message_id,
+        )
+        .await
+    }
+
+    /// Ack-awaited `SendPrompt` with explicit `ActiveTurnBehavior` and stable `message_id`
+    /// (R4-08 / R6-04). Waits for daemon `request_id`-matched `Ack` or `RpcError` (rolling back
+    /// the optimistic timeline bubble on rejection, disconnect, or timeout).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_prompt_with_behavior_and_id_async(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+        prompt: &str,
+        display_prompt: Option<String>,
+        badges: Vec<PromptBadge>,
+        active_turn_behavior: ActiveTurnBehavior,
+        stable_message_id: Option<String>,
+    ) -> Result<(), String> {
+        let now = Utc::now();
+        let req_id = Uuid::new_v4();
+        let visible_text = display_prompt.clone().unwrap_or_else(|| prompt.to_string());
+        let opt_msg_id = stable_message_id
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| format!("u_{}", Uuid::new_v4().simple()));
+        let core = Arc::clone(self);
+        let owned_host_id = host_id.to_string();
+        let owned_agent_id = agent_id.to_string();
+        let owned_prompt = prompt.to_string();
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+
+        self.runtime.spawn(async move {
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let (session, prev_status) = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&owned_host_id) {
+                    Some(h) => {
+                        // Authoritative timeline dedup check before re-sending (R4-08): if a
+                        // previous attempt already persisted `UserPrompt { message_id }` (seq > 0)
+                        // on the daemon before the Ack was lost, treat retry as already delivered.
+                        let already_persisted =
+                            h.timelines.get(&owned_agent_id).is_some_and(|evs| {
+                                evs.iter().any(|ev| {
+                                    ev.seq > 0
+                                        && matches!(
+                                            &ev.payload,
+                                            TimelinePayload::UserPrompt { message_id, .. }
+                                                if message_id == &opt_msg_id
+                                        )
+                                })
+                            });
+                        if already_persisted {
+                            let _ = res_tx.send(Ok(()));
+                            return;
+                        }
+                        let Some(session) = h.session.clone() else {
+                            let _ = res_tx
+                                .send(Err("Host is disconnected; reconnect before sending prompt"
+                                    .to_string()));
+                            return;
+                        };
+                        h.cancelled_optimistic_agents.remove(&owned_agent_id);
+                        let prev_status = h.agents.get(&owned_agent_id).map(|ag| ag.status.clone());
+                        if let Some(ag) = h.agents.get_mut(&owned_agent_id) {
+                            ag.status = AgentStatus::Running {
+                                turn_id: "pending".into(),
+                            };
+                            ag.archived_at = None;
+                            ag.updated_at = now;
+                        }
+                        if !owned_agent_id.starts_with("opt_") {
+                            h.agent_req_by_req_id.insert(req_id, owned_agent_id.clone());
+                        }
+                        let list = h.timelines.entry(owned_agent_id.clone()).or_default();
+                        let push_idx = list.len();
+                        list.push(TimelineEvent {
+                            seq: 0,
+                            epoch: 1,
+                            agent_id: owned_agent_id.clone(),
+                            turn_id: None,
+                            timestamp: now,
+                            payload: TimelinePayload::UserPrompt {
+                                message_id: opt_msg_id.clone(),
+                                text: visible_text,
+                                badges: badges.clone(),
+                            },
+                        });
+                        h.mark_stage_dirty(&owned_agent_id, push_idx, false);
+                        h.mark_stage_meta_dirty(&owned_agent_id);
+                        h.pending_queue_acks.insert(req_id, ack_tx);
+                        (session, prev_status)
+                    }
+                    None => {
+                        let _ = res_tx.send(Err(format!("host `{owned_host_id}` not found")));
+                        return;
+                    }
+                },
+                Err(_) => {
+                    let _ = res_tx.send(Err("host state lock poisoned".to_string()));
+                    return;
+                }
+            };
+
+            core.emit(|revision| CoreNotification::HostChanged {
+                revision,
+                host_id: owned_host_id.clone(),
+            });
+            core.emit(|revision| CoreNotification::TimelineChanged {
+                revision,
+                host_id: owned_host_id.clone(),
+                agent_id: owned_agent_id.clone(),
+            });
+
+            let rollback_optimistic =
+                |core: &Arc<OrbitAppCore>,
+                 host_id: &str,
+                 agent_id: &str,
+                 msg_id: &str,
+                 prev_status: Option<AgentStatus>| {
+                    let mut mutated_timeline = false;
+                    let mut mutated_host = false;
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(host_id)
+                    {
+                        h.pending_queue_acks.remove(&req_id);
+                        h.agent_req_by_req_id.remove(&req_id);
+                        if let Some(list) = h.timelines.get_mut(agent_id) {
+                            let before_len = list.len();
+                            list.retain(|ev| {
+                                !(ev.seq == 0
+                                    && matches!(
+                                        &ev.payload,
+                                        TimelinePayload::UserPrompt { message_id, .. }
+                                            if message_id == msg_id
+                                    ))
+                            });
+                            if list.len() != before_len {
+                                mutated_timeline = true;
+                                h.mark_stage_dirty(agent_id, 0, true);
+                            }
+                        }
+                        if let Some(prev) = prev_status
+                            && let Some(ag) = h.agents.get_mut(agent_id)
+                            && matches!(
+                                &ag.status,
+                                AgentStatus::Running { turn_id } if turn_id == "pending"
+                            )
+                        {
+                            ag.status = prev;
+                            mutated_host = true;
+                        }
+                        if mutated_timeline || mutated_host {
+                            h.mark_stage_meta_dirty(agent_id);
+                        }
+                    }
+                    if mutated_host {
+                        core.emit(|revision| CoreNotification::HostChanged {
+                            revision,
+                            host_id: host_id.to_string(),
+                        });
+                    }
+                    if mutated_timeline {
+                        core.emit(|revision| CoreNotification::TimelineChanged {
+                            revision,
+                            host_id: host_id.to_string(),
+                            agent_id: agent_id.to_string(),
+                        });
+                    }
+                };
+
+            if let Err(e) = session
+                .send_wire(WireMessage::SendPrompt {
+                    request_id: req_id,
+                    agent_id: owned_agent_id.clone(),
+                    prompt: owned_prompt,
+                    display_prompt,
+                    badges,
+                    active_turn_behavior,
+                    message_id: Some(opt_msg_id.clone()),
+                    caller_agent_id: None,
+                    caller_host_id: None,
+                    caller_title: None,
+                    notify_on_finish: None,
+                })
+                .await
+            {
+                rollback_optimistic(
+                    &core,
+                    &owned_host_id,
+                    &owned_agent_id,
+                    &opt_msg_id,
+                    prev_status,
+                );
+                let _ = res_tx.send(Err(format!("failed to send prompt: {e}")));
+                return;
+            }
+
+            let outcome = match tokio::time::timeout(Duration::from_secs(20), ack_rx).await {
+                Ok(Ok(Ok(()))) => Ok(()),
+                Ok(Ok(Err(rpc_err))) => {
+                    rollback_optimistic(
+                        &core,
+                        &owned_host_id,
+                        &owned_agent_id,
+                        &opt_msg_id,
+                        prev_status,
+                    );
+                    Err(rpc_err)
+                }
+                Ok(Err(_)) => {
+                    rollback_optimistic(
+                        &core,
+                        &owned_host_id,
+                        &owned_agent_id,
+                        &opt_msg_id,
+                        prev_status,
+                    );
+                    Err("Host disconnected while sending prompt".to_string())
+                }
+                Err(_) => {
+                    rollback_optimistic(
+                        &core,
+                        &owned_host_id,
+                        &owned_agent_id,
+                        &opt_msg_id,
+                        prev_status,
+                    );
+                    Err("Timed out waiting for daemon to confirm prompt".to_string())
+                }
+            };
+            let _ = res_tx.send(outcome);
+        });
+
+        res_rx
+            .await
+            .map_err(|_| "Send prompt task canceled".to_string())?
+    }
+
     pub fn send_prompt_with_behavior(
         self: &Arc<Self>,
         host_id: &str,
@@ -9805,10 +10296,35 @@ impl OrbitAppCore {
         badges: Vec<PromptBadge>,
         active_turn_behavior: ActiveTurnBehavior,
     ) {
+        self.send_prompt_with_behavior_and_id(
+            host_id,
+            agent_id,
+            prompt,
+            display_prompt,
+            badges,
+            active_turn_behavior,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_prompt_with_behavior_and_id(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+        prompt: &str,
+        display_prompt: Option<String>,
+        badges: Vec<PromptBadge>,
+        active_turn_behavior: ActiveTurnBehavior,
+        stable_message_id: Option<String>,
+    ) {
         let now = Utc::now();
         let req_id = Uuid::new_v4();
         let visible_text = display_prompt.clone().unwrap_or_else(|| prompt.to_string());
-        let opt_msg_id = format!("u_{}", Uuid::new_v4().simple());
+        let opt_msg_id = stable_message_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("u_{}", Uuid::new_v4().simple()));
         if let Ok(mut guard) = self.hosts.write()
             && let Some(h) = guard.get_mut(host_id)
         {
@@ -9899,12 +10415,22 @@ impl OrbitAppCore {
                 ag.queued_prompts.push(qv.clone());
             }
             if let Some(rems) = h.pending_queue_removals.get_mut(agent_id) {
-                rems.retain(|(_, rem_id)| rem_id != &qid);
+                rems.retain(|(_, rem_id, _)| rem_id != &qid);
+            }
+            if let Some(rejs) = h.rejected_queue_add_ids.get_mut(agent_id) {
+                rejs.retain(|id| id != &qid);
+                if rejs.is_empty() {
+                    h.rejected_queue_add_ids.remove(agent_id);
+                }
             }
             h.pending_queue_adds
                 .entry(agent_id.to_string())
                 .or_default()
                 .push((req_id, qv));
+            h.optimistic_queue_add_ids
+                .entry(agent_id.to_string())
+                .or_default()
+                .insert(qid.clone());
             h.mark_stage_meta_dirty(agent_id);
         }
 
@@ -9933,14 +10459,24 @@ impl OrbitAppCore {
             && let Some(h) = guard.get_mut(host_id)
             && let Some(ag) = h.agents.get_mut(agent_id)
         {
-            ag.queued_prompts.retain(|q| q.queue_id != queue_id);
+            let removed_with_idx = ag
+                .queued_prompts
+                .iter()
+                .position(|q| q.queue_id == queue_id)
+                .map(|idx| (idx, ag.queued_prompts.remove(idx)));
             if let Some(adds) = h.pending_queue_adds.get_mut(agent_id) {
                 adds.retain(|(_, qv)| qv.queue_id != queue_id);
+            }
+            if let Some(opt_ids) = h.optimistic_queue_add_ids.get_mut(agent_id) {
+                opt_ids.remove(queue_id);
+                if opt_ids.is_empty() {
+                    h.optimistic_queue_add_ids.remove(agent_id);
+                }
             }
             h.pending_queue_removals
                 .entry(agent_id.to_string())
                 .or_default()
-                .push((req_id, queue_id.to_string()));
+                .push((req_id, queue_id.to_string(), removed_with_idx));
             h.mark_stage_meta_dirty(agent_id);
         }
 
@@ -9959,6 +10495,146 @@ impl OrbitAppCore {
         );
     }
 
+    /// Async queue removal awaiting daemon `request_id`-matched `Ack` or `RpcError` on the active
+    /// connection generation, rolling back the removed item if the daemon rejects or disconnects (R3-06).
+    pub async fn remove_queued_prompt_async(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+        queue_id: &str,
+    ) -> Result<(), String> {
+        let core = Arc::clone(self);
+        let owned_host_id = host_id.to_string();
+        let owned_agent_id = agent_id.to_string();
+        let owned_queue_id = queue_id.to_string();
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let session = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&owned_host_id) {
+                    Some(h) => {
+                        let Some(session) = h.session.clone() else {
+                            let _ = res_tx.send(Err(
+                                "Host is disconnected; reconnect before removing queued prompt"
+                                    .to_string(),
+                            ));
+                            return;
+                        };
+                        if let Some(ag) = h.agents.get_mut(&owned_agent_id) {
+                            let removed_with_idx = ag
+                                .queued_prompts
+                                .iter()
+                                .position(|q| q.queue_id == owned_queue_id)
+                                .map(|idx| (idx, ag.queued_prompts.remove(idx)));
+                            if let Some(adds) = h.pending_queue_adds.get_mut(&owned_agent_id) {
+                                adds.retain(|(_, qv)| qv.queue_id != owned_queue_id);
+                            }
+                            if let Some(opt_ids) =
+                                h.optimistic_queue_add_ids.get_mut(&owned_agent_id)
+                            {
+                                opt_ids.remove(&owned_queue_id);
+                                if opt_ids.is_empty() {
+                                    h.optimistic_queue_add_ids.remove(&owned_agent_id);
+                                }
+                            }
+                            h.pending_queue_removals
+                                .entry(owned_agent_id.clone())
+                                .or_default()
+                                .push((req_id, owned_queue_id.clone(), removed_with_idx));
+                            h.mark_stage_meta_dirty(&owned_agent_id);
+                        }
+                        if !owned_agent_id.starts_with("opt_") {
+                            h.agent_req_by_req_id.insert(req_id, owned_agent_id.clone());
+                        }
+                        h.pending_queue_acks.insert(req_id, ack_tx);
+                        session
+                    }
+                    None => {
+                        let _ = res_tx.send(Err(format!("host `{owned_host_id}` not found")));
+                        return;
+                    }
+                },
+                Err(_) => {
+                    let _ = res_tx.send(Err("host state lock poisoned".to_string()));
+                    return;
+                }
+            };
+
+            core.emit(|revision| CoreNotification::HostChanged {
+                revision,
+                host_id: owned_host_id.clone(),
+            });
+
+            if let Err(e) = session
+                .send_wire(WireMessage::RemoveQueuedPrompt {
+                    request_id: req_id,
+                    agent_id: owned_agent_id,
+                    queue_id: owned_queue_id,
+                })
+                .await
+            {
+                let mut rolled_back = false;
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&owned_host_id)
+                {
+                    h.pending_queue_acks.remove(&req_id);
+                    rolled_back = clear_pending_queue_op_by_req(h, req_id, true);
+                }
+                if rolled_back {
+                    core.emit(|revision| CoreNotification::HostChanged {
+                        revision,
+                        host_id: owned_host_id.clone(),
+                    });
+                }
+                let _ = res_tx.send(Err(format!("failed to remove queued prompt: {e}")));
+                return;
+            }
+
+            let outcome = match tokio::time::timeout(Duration::from_secs(20), ack_rx).await {
+                Ok(Ok(Ok(()))) => Ok(()),
+                Ok(Ok(Err(rpc_err))) => Err(rpc_err),
+                Ok(Err(_)) => {
+                    let mut rolled_back = false;
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&owned_host_id)
+                    {
+                        rolled_back = clear_pending_queue_op_by_req(h, req_id, true);
+                    }
+                    if rolled_back {
+                        core.emit(|revision| CoreNotification::HostChanged {
+                            revision,
+                            host_id: owned_host_id.clone(),
+                        });
+                    }
+                    Err("Host disconnected while removing queued prompt".to_string())
+                }
+                Err(_) => {
+                    let mut rolled_back = false;
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&owned_host_id)
+                    {
+                        h.pending_queue_acks.remove(&req_id);
+                        rolled_back = clear_pending_queue_op_by_req(h, req_id, true);
+                    }
+                    if rolled_back {
+                        core.emit(|revision| CoreNotification::HostChanged {
+                            revision,
+                            host_id: owned_host_id.clone(),
+                        });
+                    }
+                    Err("Timed out waiting for daemon to remove queued prompt".to_string())
+                }
+            };
+            let _ = res_tx.send(outcome);
+        });
+
+        res_rx
+            .await
+            .map_err(|_| "Remove queued prompt task canceled".to_string())?
+    }
+
     pub fn flush_queued_prompt_now(
         self: &Arc<Self>,
         host_id: &str,
@@ -9974,10 +10650,16 @@ impl OrbitAppCore {
             if let Some(adds) = h.pending_queue_adds.get_mut(agent_id) {
                 adds.retain(|(_, qv)| qv.queue_id != queue_id);
             }
+            if let Some(opt_ids) = h.optimistic_queue_add_ids.get_mut(agent_id) {
+                opt_ids.remove(queue_id);
+                if opt_ids.is_empty() {
+                    h.optimistic_queue_add_ids.remove(agent_id);
+                }
+            }
             h.pending_queue_removals
                 .entry(agent_id.to_string())
                 .or_default()
-                .push((req_id, queue_id.to_string()));
+                .push((req_id, queue_id.to_string(), None));
             h.mark_stage_meta_dirty(agent_id);
         }
 
@@ -9992,8 +10674,308 @@ impl OrbitAppCore {
                 request_id: req_id,
                 agent_id: agent_id.to_string(),
                 queue_id: queue_id.to_string(),
+                steer_only_if_no_pending_gates: false,
             },
         );
+    }
+
+    /// Non-destructive server-side steer by `queue_id` that refuses to cancel pending human
+    /// permissions/questions on BOTH client and daemon, reserves outbound channel capacity outside
+    /// `hosts` lock, then re-verifies `(session_gen, session, supports_safe_queue_flush)` and
+    /// pending gates under a single write lock before synchronously committing to the reserved
+    /// slot — guaranteeing a superseded/old channel receives 0 flush frames (R3-01 / R4-02).
+    pub fn flush_queued_prompt_now_preserving_gates(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+        queue_id: &str,
+    ) -> Result<(), String> {
+        let (session, captured_gen, mut gen_rx) = {
+            let guard = self
+                .hosts
+                .read()
+                .map_err(|_| "host state lock poisoned".to_string())?;
+            let Some(h) = guard.get(host_id) else {
+                return Err(format!("host `{host_id}` not found"));
+            };
+            Self::validate_safe_queue_flush_locked(h, agent_id)?;
+            let Some(session) = h.session.clone() else {
+                return Err(
+                    "Host is disconnected; reconnect before steering queued prompts".to_string(),
+                );
+            };
+            if session.is_closed() {
+                return Err(
+                    "Host is disconnected; reconnect before steering queued prompts".to_string(),
+                );
+            }
+            (session, h.session_gen, h.session_gen_tx.subscribe())
+        };
+        let core = Arc::clone(self);
+        let owned_host_id = host_id.to_string();
+        let owned_agent_id = agent_id.to_string();
+        let owned_queue_id = queue_id.to_string();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        self.runtime.spawn(async move {
+            let mut check_interval = tokio::time::interval(Duration::from_millis(25));
+            check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            check_interval.tick().await;
+            let permit = loop {
+                tokio::select! {
+                    biased;
+                    _ = gen_rx.changed() => return,
+                    _ = tokio::time::sleep_until(deadline) => return,
+                    permit_res = session.reserve_wire_permit() => {
+                        match permit_res {
+                            Ok(p) => break p,
+                            Err(_) => return,
+                        }
+                    }
+                    _ = check_interval.tick() => {
+                        let still_valid = core.hosts.read().ok().is_some_and(|guard| {
+                            guard.get(&owned_host_id).is_some_and(|h| {
+                                h.session_gen == captured_gen
+                                    && h.session
+                                        .as_ref()
+                                        .is_some_and(|live| live.same_channel(&session))
+                                    && !session.is_closed()
+                                    && Self::validate_safe_queue_flush_locked(h, &owned_agent_id).is_ok()
+                            })
+                        });
+                        if !still_valid {
+                            return;
+                        }
+                    }
+                }
+            };
+            let req_id = Uuid::new_v4();
+            if let Ok(mut guard) = core.hosts.write()
+                && let Some(h) = guard.get_mut(&owned_host_id)
+                && h.session_gen == captured_gen
+                && h.session
+                    .as_ref()
+                    .is_some_and(|live| live.same_channel(&session))
+                && !session.is_closed()
+                && Self::validate_safe_queue_flush_locked(h, &owned_agent_id).is_ok()
+            {
+                if !owned_agent_id.starts_with("opt_") {
+                    h.agent_req_by_req_id.insert(req_id, owned_agent_id.clone());
+                }
+                permit.send(crate::OutboundPayload::Wire(
+                    WireMessage::FlushQueuedPromptNow {
+                        request_id: req_id,
+                        agent_id: owned_agent_id,
+                        queue_id: owned_queue_id,
+                        steer_only_if_no_pending_gates: true,
+                    },
+                ));
+            }
+        });
+        Ok(())
+    }
+
+    fn validate_safe_queue_flush_locked(h: &HostMemoryState, agent_id: &str) -> Result<(), String> {
+        if !h.supports_safe_queue_flush {
+            return Err(
+                "Host daemon does not support gate-preserving queue flush; upgrade daemon or wait for the current turn to finish"
+                    .to_string(),
+            );
+        }
+        let awaiting_agent = h
+            .agents
+            .get(agent_id)
+            .is_some_and(|ag| matches!(ag.status, AgentStatus::AwaitingPermission { .. }));
+        let has_pending_perm = h.pending_permissions.iter().any(|p| p.agent_id == agent_id);
+        let has_pending_question = host_agent_has_unresolved_questions(h, agent_id);
+        if awaiting_agent || has_pending_perm || has_pending_question {
+            return Err("Resolve pending approval before steering queued prompts".to_string());
+        }
+        Ok(())
+    }
+
+    /// Async variant of `flush_queued_prompt_now_preserving_gates` that reserves outbound channel
+    /// capacity OUTSIDE `hosts` lock with generation-change cancellation (`session_gen_tx`) and
+    /// one overall operation deadline covering BOTH permit reservation and daemon Ack, then
+    /// atomically re-verifies `(session_gen, session identity, supports_safe_queue_flush)` and
+    /// pending human gates under a single `hosts.write()` lock before synchronously submitting
+    /// on the reserved permit (R3-01 / R4-02 / R5-02).
+    pub async fn flush_queued_prompt_now_preserving_gates_async(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+        queue_id: &str,
+    ) -> Result<(), String> {
+        let core = Arc::clone(self);
+        let owned_host_id = host_id.to_string();
+        let owned_agent_id = agent_id.to_string();
+        let owned_queue_id = queue_id.to_string();
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+
+        self.runtime.spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            // Phase 1: snapshot candidate `(session, session_gen, gen_rx)` and validate capability + gates.
+            let candidate = match core.hosts.read() {
+                Ok(guard) => match guard.get(&owned_host_id) {
+                    Some(h) => {
+                        if let Err(err) = Self::validate_safe_queue_flush_locked(h, &owned_agent_id)
+                        {
+                            Err(err)
+                        } else if let Some(session) = h.session.clone() {
+                            if session.is_closed() {
+                                Err(
+                                    "Host is disconnected; reconnect before steering queued prompts"
+                                        .to_string(),
+                                )
+                            } else {
+                                Ok((session, h.session_gen, h.session_gen_tx.subscribe()))
+                            }
+                        } else {
+                            Err(
+                                "Host is disconnected; reconnect before steering queued prompts"
+                                    .to_string(),
+                            )
+                        }
+                    }
+                    None => Err(format!("host `{owned_host_id}` not found")),
+                },
+                Err(_) => Err("host state lock poisoned".to_string()),
+            };
+            let (session, captured_gen, mut gen_rx) = match candidate {
+                Ok(triple) => triple,
+                Err(err) => {
+                    let _ = res_tx.send(Err(err));
+                    return;
+                }
+            };
+
+            // Phase 2: reserve outbound slot OUTSIDE `hosts` lock while racing against generation
+            // changes (`gen_rx.changed()` + defensive 25ms check) and the unified overall `deadline`
+            // so a full old channel NEVER hangs past a reconnect/generation swap (R5-02).
+            let mut check_interval = tokio::time::interval(Duration::from_millis(25));
+            check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            check_interval.tick().await;
+            let permit = loop {
+                tokio::select! {
+                    biased;
+                    _ = gen_rx.changed() => {
+                        let _ = res_tx.send(Err(
+                            "Host connection changed while steering queued prompt; retry safely"
+                                .to_string(),
+                        ));
+                        return;
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        let _ = res_tx.send(Err(
+                            "Timed out waiting for outbound connection capacity to steer queued prompt"
+                                .to_string(),
+                        ));
+                        return;
+                    }
+                    permit_res = session.reserve_wire_permit() => {
+                        match permit_res {
+                            Ok(p) => break p,
+                            Err(e) => {
+                                let _ = res_tx.send(Err(format!("failed to send steer request: {e}")));
+                                return;
+                            }
+                        }
+                    }
+                    _ = check_interval.tick() => {
+                        let still_valid = core.hosts.read().ok().is_some_and(|guard| {
+                            guard.get(&owned_host_id).is_some_and(|h| {
+                                h.session_gen == captured_gen
+                                    && h.session
+                                        .as_ref()
+                                        .is_some_and(|live| live.same_channel(&session))
+                                    && !session.is_closed()
+                                    && Self::validate_safe_queue_flush_locked(h, &owned_agent_id).is_ok()
+                            })
+                        });
+                        if !still_valid {
+                            let _ = res_tx.send(Err(
+                                "Host connection changed while steering queued prompt; retry safely"
+                                    .to_string(),
+                            ));
+                            return;
+                        }
+                    }
+                }
+            };
+
+            // Phase 3: under ONE write lock, re-verify generation, channel identity, capability,
+            // and pending gates, then register Ack and synchronously commit to the reserved permit.
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let req_id = Uuid::new_v4();
+            let commit_res: Result<(), String> = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&owned_host_id) {
+                    Some(h) => {
+                        if h.session_gen != captured_gen
+                            || !h
+                                .session
+                                .as_ref()
+                                .is_some_and(|live| live.same_channel(&session))
+                            || session.is_closed()
+                        {
+                            drop(permit);
+                            Err(
+                                "Host connection changed while steering queued prompt; retry safely"
+                                    .to_string(),
+                            )
+                        } else if let Err(err) =
+                            Self::validate_safe_queue_flush_locked(h, &owned_agent_id)
+                        {
+                            drop(permit);
+                            Err(err)
+                        } else {
+                            h.pending_queue_acks.insert(req_id, ack_tx);
+                            if !owned_agent_id.starts_with("opt_") {
+                                h.agent_req_by_req_id.insert(req_id, owned_agent_id.clone());
+                            }
+                            permit.send(crate::OutboundPayload::Wire(
+                                WireMessage::FlushQueuedPromptNow {
+                                    request_id: req_id,
+                                    agent_id: owned_agent_id,
+                                    queue_id: owned_queue_id,
+                                    steer_only_if_no_pending_gates: true,
+                                },
+                            ));
+                            Ok(())
+                        }
+                    }
+                    None => {
+                        drop(permit);
+                        Err(format!("host `{owned_host_id}` not found"))
+                    }
+                },
+                Err(_) => {
+                    drop(permit);
+                    Err("host state lock poisoned".to_string())
+                }
+            };
+            if let Err(err) = commit_res {
+                let _ = res_tx.send(Err(err));
+                return;
+            }
+
+            let outcome = match tokio::time::timeout_at(deadline, ack_rx).await {
+                Ok(Ok(Ok(()))) => Ok(()),
+                Ok(Ok(Err(rpc_err))) => Err(rpc_err),
+                Ok(Err(_)) => Err("Host disconnected while steering queued prompt".to_string()),
+                Err(_) => {
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&owned_host_id)
+                    {
+                        h.pending_queue_acks.remove(&req_id);
+                    }
+                    Err("Timed out waiting for daemon to confirm queued prompt steer".to_string())
+                }
+            };
+            let _ = res_tx.send(outcome);
+        });
+
+        res_rx
+            .await
+            .map_err(|_| "Queued prompt steer task canceled".to_string())?
     }
 
     pub fn reorder_queued_prompts(
@@ -10003,18 +10985,37 @@ impl OrbitAppCore {
         queue_ids: Vec<String>,
     ) {
         let req_id = Uuid::new_v4();
+        self.apply_optimistic_queue_reorder(host_id, agent_id, req_id, &queue_ids);
+        self.dispatch_wire_queued(
+            host_id,
+            WireMessage::ReorderQueuedPrompts {
+                request_id: req_id,
+                agent_id: agent_id.to_string(),
+                queue_ids,
+            },
+        );
+    }
+
+    fn apply_optimistic_queue_reorder(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        req_id: Uuid,
+        queue_ids: &[String],
+    ) {
         if let Ok(mut guard) = self.hosts.write()
             && let Some(h) = guard.get_mut(host_id)
             && let Some(ag) = h.agents.get_mut(agent_id)
             && ag.queued_prompts.len() >= 2
         {
+            let previous_order = ag.queued_prompts.clone();
             let mut by_id: std::collections::HashMap<String, orbit_protocol::QueuedPromptView> = ag
                 .queued_prompts
                 .drain(..)
                 .map(|q| (q.queue_id.clone(), q))
                 .collect();
             let mut reordered = Vec::with_capacity(by_id.len());
-            for qid in &queue_ids {
+            for qid in queue_ids {
                 if let Some(item) = by_id.remove(qid) {
                     reordered.push(item);
                 }
@@ -10024,8 +11025,10 @@ impl OrbitAppCore {
             remaining.sort_by_key(|q| q.created_at);
             reordered.extend(remaining);
             ag.queued_prompts = reordered;
-            h.pending_queue_reorders
-                .insert(agent_id.to_string(), (req_id, queue_ids.clone()));
+            h.pending_queue_reorders.insert(
+                agent_id.to_string(),
+                (req_id, queue_ids.to_vec(), previous_order),
+            );
             h.mark_stage_meta_dirty(agent_id);
         }
 
@@ -10033,15 +11036,151 @@ impl OrbitAppCore {
             revision,
             host_id: host_id.to_string(),
         });
+    }
 
-        self.dispatch_wire_queued(
-            host_id,
-            WireMessage::ReorderQueuedPrompts {
-                request_id: req_id,
-                agent_id: agent_id.to_string(),
-                queue_ids,
-            },
-        );
+    /// Async queue reorder awaiting the daemon's `request_id`-matched `Ack` or `RpcError`,
+    /// rolling back `ag.queued_prompts` to its pre-reorder order if the daemon rejects or
+    /// disconnects before confirming.
+    pub async fn reorder_queued_prompts_async(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+        queue_ids: Vec<String>,
+    ) -> Result<(), String> {
+        let core = Arc::clone(self);
+        let owned_host_id = host_id.to_string();
+        let owned_agent_id = agent_id.to_string();
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let session = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&owned_host_id) {
+                    Some(h) => {
+                        let Some(session) = h.session.clone() else {
+                            let _ = res_tx.send(Err(
+                                "Host is disconnected; reconnect before reordering queued prompts"
+                                    .to_string(),
+                            ));
+                            return;
+                        };
+                        if let Some(ag) = h.agents.get_mut(&owned_agent_id)
+                            && ag.queued_prompts.len() >= 2
+                        {
+                            let previous_order = ag.queued_prompts.clone();
+                            let mut by_id: std::collections::HashMap<
+                                String,
+                                orbit_protocol::QueuedPromptView,
+                            > = ag
+                                .queued_prompts
+                                .drain(..)
+                                .map(|q| (q.queue_id.clone(), q))
+                                .collect();
+                            let mut reordered = Vec::with_capacity(by_id.len());
+                            for qid in &queue_ids {
+                                if let Some(item) = by_id.remove(qid) {
+                                    reordered.push(item);
+                                }
+                            }
+                            let mut remaining: Vec<_> = by_id.into_values().collect();
+                            remaining.sort_by_key(|q| q.created_at);
+                            reordered.extend(remaining);
+                            ag.queued_prompts = reordered;
+                            h.pending_queue_reorders.insert(
+                                owned_agent_id.clone(),
+                                (req_id, queue_ids.clone(), previous_order),
+                            );
+                            h.mark_stage_meta_dirty(&owned_agent_id);
+                        }
+                        if !owned_agent_id.starts_with("opt_") {
+                            h.agent_req_by_req_id.insert(req_id, owned_agent_id.clone());
+                        }
+                        h.pending_queue_acks.insert(req_id, ack_tx);
+                        session
+                    }
+                    None => {
+                        let _ = res_tx.send(Err(format!("host `{owned_host_id}` not found")));
+                        return;
+                    }
+                },
+                Err(_) => {
+                    let _ = res_tx.send(Err("host state lock poisoned".to_string()));
+                    return;
+                }
+            };
+
+            core.emit(|revision| CoreNotification::HostChanged {
+                revision,
+                host_id: owned_host_id.clone(),
+            });
+
+            if let Err(e) = session
+                .send_wire(WireMessage::ReorderQueuedPrompts {
+                    request_id: req_id,
+                    agent_id: owned_agent_id,
+                    queue_ids,
+                })
+                .await
+            {
+                let mut rolled_back = false;
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&owned_host_id)
+                {
+                    h.pending_queue_acks.remove(&req_id);
+                    rolled_back = clear_pending_queue_op_by_req(h, req_id, true);
+                }
+                if rolled_back {
+                    core.emit(|revision| CoreNotification::HostChanged {
+                        revision,
+                        host_id: owned_host_id.clone(),
+                    });
+                }
+                let _ = res_tx.send(Err(format!("failed to send queue reorder: {e}")));
+                return;
+            }
+
+            let outcome = match tokio::time::timeout(Duration::from_secs(20), ack_rx).await {
+                Ok(Ok(Ok(()))) => Ok(()),
+                Ok(Ok(Err(rpc_err))) => Err(rpc_err),
+                Ok(Err(_)) => {
+                    let mut rolled_back = false;
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&owned_host_id)
+                    {
+                        rolled_back = clear_pending_queue_op_by_req(h, req_id, true);
+                    }
+                    if rolled_back {
+                        core.emit(|revision| CoreNotification::HostChanged {
+                            revision,
+                            host_id: owned_host_id.clone(),
+                        });
+                    }
+                    Err("Host disconnected while reordering queued prompts".to_string())
+                }
+                Err(_) => {
+                    let mut rolled_back = false;
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&owned_host_id)
+                    {
+                        h.pending_queue_acks.remove(&req_id);
+                        rolled_back = clear_pending_queue_op_by_req(h, req_id, true);
+                    }
+                    if rolled_back {
+                        core.emit(|revision| CoreNotification::HostChanged {
+                            revision,
+                            host_id: owned_host_id.clone(),
+                        });
+                    }
+                    Err("Timed out waiting for daemon to confirm queue reorder".to_string())
+                }
+            };
+            let _ = res_tx.send(outcome);
+        });
+
+        res_rx
+            .await
+            .map_err(|_| "Queue reorder task canceled".to_string())?
     }
 
     pub fn interrupt_agent(&self, host_id: &str, agent_id: &str) {
@@ -13577,6 +14716,88 @@ impl OrbitAppCore {
                 answers,
             },
         );
+    }
+
+    pub async fn answer_question_async(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+        question_request_id: &str,
+        answers: Vec<Vec<String>>,
+    ) -> Result<(), String> {
+        let core = Arc::clone(self);
+        let owned_host_id = host_id.to_string();
+        let owned_agent_id = agent_id.to_string();
+        let owned_qreq_id = question_request_id.to_string();
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let session = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&owned_host_id) {
+                    Some(h) => {
+                        let Some(session) = h.session.clone() else {
+                            let _ = res_tx.send(Err(
+                                "Host is disconnected; reconnect before answering question"
+                                    .to_string(),
+                            ));
+                            return;
+                        };
+                        if !owned_agent_id.starts_with("opt_") {
+                            h.agent_req_by_req_id.insert(req_id, owned_agent_id.clone());
+                        }
+                        h.pending_queue_acks.insert(req_id, ack_tx);
+                        session
+                    }
+                    None => {
+                        let _ = res_tx.send(Err(format!("host `{owned_host_id}` not found")));
+                        return;
+                    }
+                },
+                Err(_) => {
+                    let _ = res_tx.send(Err("host state lock poisoned".to_string()));
+                    return;
+                }
+            };
+
+            if let Err(e) = session
+                .send_wire(WireMessage::AnswerQuestion {
+                    request_id: req_id,
+                    agent_id: owned_agent_id,
+                    question_request_id: owned_qreq_id,
+                    answers,
+                })
+                .await
+            {
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&owned_host_id)
+                {
+                    h.pending_queue_acks.remove(&req_id);
+                }
+                let _ = res_tx.send(Err(format!("failed to send question answer: {e}")));
+                return;
+            }
+
+            let outcome = match tokio::time::timeout(Duration::from_secs(20), ack_rx).await {
+                Ok(Ok(Ok(()))) => Ok(()),
+                Ok(Ok(Err(rpc_err))) => Err(rpc_err),
+                Ok(Err(_)) => Err("Host disconnected while answering question".to_string()),
+                Err(_) => {
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&owned_host_id)
+                    {
+                        h.pending_queue_acks.remove(&req_id);
+                    }
+                    Err("Timed out waiting for daemon to confirm question answer".to_string())
+                }
+            };
+            let _ = res_tx.send(outcome);
+        });
+
+        res_rx
+            .await
+            .map_err(|_| "Answer question task canceled".to_string())?
     }
 
     pub fn fetch_git_status(self: &Arc<Self>, host_id: &str, cwd: &str) {
@@ -20778,6 +21999,101 @@ impl OrbitAppCore {
             .map_err(|_| "context occupancy task cancelled".to_string())?
     }
 
+    /// Queries the durable per-operation status of a runtime control command (`op_id = ctrl_...`)
+    /// on any connected host over authenticated RPC (`R38-05`).
+    pub async fn get_control_operation_status_on_host(
+        self: &Arc<Self>,
+        host_id: &str,
+        op_id: &str,
+    ) -> Result<orbit_protocol::ControlOperationStatusView, String> {
+        let host_id = host_id.to_string();
+        let op_id = op_id.trim().to_string();
+        if op_id.is_empty() {
+            return Ok(orbit_protocol::ControlOperationStatusView {
+                found: false,
+                op_id,
+                agent_id: None,
+                aggregate_status: "not_found".into(),
+                error: None,
+                items: Vec::new(),
+            });
+        }
+        let session = {
+            let guard = self
+                .hosts
+                .read()
+                .map_err(|_| "host state lock poisoned".to_string())?;
+            let h = guard
+                .get(&host_id)
+                .ok_or_else(|| format!("host `{host_id}` not found"))?;
+            h.session.clone()
+        };
+        let Some(session) = session else {
+            return Err(
+                "Host is disconnected; reconnect to inspect control operation status".into(),
+            );
+        };
+
+        let core = Arc::clone(self);
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            let register_err = match core.hosts.write() {
+                Ok(mut guard) => match guard.get_mut(&host_id) {
+                    Some(h) if h.session.is_some() => {
+                        h.pending_control_op_status.insert(req_id, ack_tx);
+                        None
+                    }
+                    Some(_) => Some(
+                        "Host disconnected before fetching control operation status".to_string(),
+                    ),
+                    None => Some(format!("host `{host_id}` removed")),
+                },
+                Err(_) => Some("host state lock poisoned".to_string()),
+            };
+            if let Some(err) = register_err {
+                let _ = res_tx.send(Err(err));
+                return;
+            }
+            if let Err(e) = session
+                .send_wire(WireMessage::GetControlOperationStatus {
+                    request_id: req_id,
+                    op_id,
+                })
+                .await
+            {
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&host_id)
+                {
+                    h.pending_control_op_status.remove(&req_id);
+                }
+                let _ = res_tx.send(Err(format!(
+                    "failed to send control operation status request: {e}"
+                )));
+                return;
+            }
+            let out = match tokio::time::timeout(Duration::from_secs(15), ack_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => {
+                    Err("Host disconnected while fetching control operation status".to_string())
+                }
+                Err(_) => {
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&host_id)
+                    {
+                        h.pending_control_op_status.remove(&req_id);
+                    }
+                    Err("Timed out waiting for control operation status".to_string())
+                }
+            };
+            let _ = res_tx.send(out);
+        });
+        res_rx
+            .await
+            .map_err(|_| "control operation status task cancelled".to_string())?
+    }
+
     pub async fn start_goal_run_on_host(
         self: &Arc<Self>,
         req: StartGoalRunRequest,
@@ -24748,8 +26064,81 @@ struct AttachmentUploadTarget<'a> {
     daemon_protocol_version: Option<u32>,
 }
 
+fn host_agent_has_unresolved_questions(h: &HostMemoryState, agent_id: &str) -> bool {
+    let Some(events) = h.timelines.get(agent_id) else {
+        return false;
+    };
+    let mut resolved: HashSet<&str> = HashSet::new();
+    for ev in events {
+        if let TimelinePayload::QuestionResolved { request_id, .. } = &ev.payload {
+            resolved.insert(request_id.as_str());
+        }
+    }
+    events.iter().any(|ev| {
+        matches!(
+            &ev.payload,
+            TimelinePayload::QuestionRequest { request_id, .. }
+                if !resolved.contains(request_id.as_str())
+        )
+    })
+}
+
 fn reconcile_pending_queue_ops(state: &mut HostMemoryState, agent: &mut AgentSummary) {
     let ag_id = agent.agent_id.as_str();
+    if let Some(rejs) = state.rejected_queue_add_ids.get_mut(ag_id) {
+        rejs.retain(|rid| !agent.queued_prompts.iter().any(|q| &q.queue_id == rid));
+        if rejs.is_empty() {
+            state.rejected_queue_add_ids.remove(ag_id);
+        }
+    }
+    if let Some(opt_ids) = state.optimistic_queue_add_ids.get_mut(ag_id) {
+        let mut lost_after_disconnect = Vec::new();
+        opt_ids.retain(|qid| {
+            // Daemon authoritative snapshot confirms this row -> no longer optimistic.
+            if agent.queued_prompts.iter().any(|q| &q.queue_id == qid) {
+                return false;
+            }
+            // Still awaiting confirmation on an active in-flight EnqueuePrompt -> stay optimistic.
+            let still_pending = state
+                .pending_queue_adds
+                .get(ag_id)
+                .is_some_and(|adds| adds.iter().any(|(_, pq)| &pq.queue_id == qid));
+            if still_pending {
+                return true;
+            }
+            // Disconnected before daemon confirmed AND absent from the new authoritative snapshot:
+            // mark rejected unless authoritative timeline already recorded `u_q_<qid>` (R6-03).
+            let expected_msg_id = format!("u_q_{qid}");
+            let already_on_timeline = state.timelines.get(ag_id).is_some_and(|evs| {
+                evs.iter().any(|ev| {
+                    ev.seq > 0
+                        && matches!(
+                            &ev.payload,
+                            TimelinePayload::UserPrompt { message_id, .. }
+                                if message_id == &expected_msg_id
+                        )
+                })
+            });
+            if !already_on_timeline {
+                lost_after_disconnect.push(qid.clone());
+            }
+            false
+        });
+        if opt_ids.is_empty() {
+            state.optimistic_queue_add_ids.remove(ag_id);
+        }
+        if !lost_after_disconnect.is_empty() {
+            let rejs = state
+                .rejected_queue_add_ids
+                .entry(ag_id.to_string())
+                .or_default();
+            for qid in lost_after_disconnect {
+                if !rejs.iter().any(|existing| existing == &qid) {
+                    rejs.push(qid);
+                }
+            }
+        }
+    }
     if let Some(adds) = state.pending_queue_adds.get_mut(ag_id) {
         adds.retain(|(_, qv)| {
             !agent
@@ -24765,15 +26154,15 @@ fn reconcile_pending_queue_ops(state: &mut HostMemoryState, agent: &mut AgentSum
         }
     }
     if let Some(removals) = state.pending_queue_removals.get_mut(ag_id) {
-        removals.retain(|(_, qid)| agent.queued_prompts.iter().any(|q| q.queue_id == *qid));
-        for (_, qid) in removals.iter() {
+        removals.retain(|(_, qid, _)| agent.queued_prompts.iter().any(|q| q.queue_id == *qid));
+        for (_, qid, _) in removals.iter() {
             agent.queued_prompts.retain(|q| q.queue_id != *qid);
         }
         if removals.is_empty() {
             state.pending_queue_removals.remove(ag_id);
         }
     }
-    if let Some((_, desired_ids)) = state.pending_queue_reorders.get(ag_id) {
+    if let Some((_, desired_ids, _)) = state.pending_queue_reorders.get(ag_id) {
         let matches_desired = {
             let mut desired_iter = desired_ids
                 .iter()
@@ -24809,28 +26198,60 @@ fn reconcile_pending_queue_ops(state: &mut HostMemoryState, agent: &mut AgentSum
 fn clear_pending_queue_op_by_req(
     state: &mut HostMemoryState,
     req_id: Uuid,
-    rollback_failed_add: bool,
+    rollback_failed_op: bool,
 ) -> bool {
     let mut changed = false;
     let mut empty_add_keys = Vec::new();
+    let mut dirty_add_agents = Vec::new();
     for (ag_id, list) in state.pending_queue_adds.iter_mut() {
+        let mut acked_qids = Vec::new();
         let mut rolled_back_qids = Vec::new();
         list.retain(|(rid, qv)| {
             if *rid == req_id {
-                if rollback_failed_add {
+                if rollback_failed_op {
                     rolled_back_qids.push(qv.queue_id.clone());
+                } else {
+                    acked_qids.push(qv.queue_id.clone());
                 }
                 false
             } else {
                 true
             }
         });
-        if !rolled_back_qids.is_empty()
-            && let Some(ag) = state.agents.get_mut(ag_id)
+        if !acked_qids.is_empty()
+            && let Some(opt_ids) = state.optimistic_queue_add_ids.get_mut(ag_id)
         {
-            ag.queued_prompts
-                .retain(|q| !rolled_back_qids.iter().any(|id| id == &q.queue_id));
-            changed = true;
+            for qid in &acked_qids {
+                opt_ids.remove(qid);
+            }
+            if opt_ids.is_empty() {
+                state.optimistic_queue_add_ids.remove(ag_id);
+            }
+        }
+        if !rolled_back_qids.is_empty() {
+            if let Some(opt_ids) = state.optimistic_queue_add_ids.get_mut(ag_id) {
+                for qid in &rolled_back_qids {
+                    opt_ids.remove(qid);
+                }
+                if opt_ids.is_empty() {
+                    state.optimistic_queue_add_ids.remove(ag_id);
+                }
+            }
+            if let Some(ag) = state.agents.get_mut(ag_id) {
+                ag.queued_prompts
+                    .retain(|q| !rolled_back_qids.iter().any(|id| id == &q.queue_id));
+                let rejs = state
+                    .rejected_queue_add_ids
+                    .entry(ag_id.clone())
+                    .or_default();
+                for qid in &rolled_back_qids {
+                    if !rejs.iter().any(|existing| existing == qid) {
+                        rejs.push(qid.clone());
+                    }
+                }
+                dirty_add_agents.push(ag_id.clone());
+                changed = true;
+            }
         }
         if list.is_empty() {
             empty_add_keys.push(ag_id.clone());
@@ -24839,10 +26260,36 @@ fn clear_pending_queue_op_by_req(
     for k in empty_add_keys {
         state.pending_queue_adds.remove(&k);
     }
+    for ag_id in dirty_add_agents {
+        state.mark_stage_meta_dirty(&ag_id);
+    }
 
     let mut empty_rem_keys = Vec::new();
+    let mut dirty_rem_agents = Vec::new();
     for (ag_id, list) in state.pending_queue_removals.iter_mut() {
-        list.retain(|(rid, _)| *rid != req_id);
+        let mut restored_items: Vec<(usize, QueuedPromptView)> = Vec::new();
+        list.retain(|(rid, _, backup)| {
+            if *rid == req_id {
+                if rollback_failed_op && let Some(item) = backup.clone() {
+                    restored_items.push(item);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if !restored_items.is_empty()
+            && let Some(ag) = state.agents.get_mut(ag_id)
+        {
+            for (orig_idx, qv) in restored_items {
+                if !ag.queued_prompts.iter().any(|q| q.queue_id == qv.queue_id) {
+                    let insert_at = orig_idx.min(ag.queued_prompts.len());
+                    ag.queued_prompts.insert(insert_at, qv);
+                    changed = true;
+                }
+            }
+            dirty_rem_agents.push(ag_id.clone());
+        }
         if list.is_empty() {
             empty_rem_keys.push(ag_id.clone());
         }
@@ -24850,9 +26297,44 @@ fn clear_pending_queue_op_by_req(
     for k in empty_rem_keys {
         state.pending_queue_removals.remove(&k);
     }
-    state
+    for ag_id in dirty_rem_agents {
+        state.mark_stage_meta_dirty(&ag_id);
+    }
+    let reorder_agents: Vec<String> = state
         .pending_queue_reorders
-        .retain(|_, (rid, _)| *rid != req_id);
+        .iter()
+        .filter(|(_, (rid, _, _))| *rid == req_id)
+        .map(|(ag_id, _)| ag_id.clone())
+        .collect();
+    for ag_id in reorder_agents {
+        if let Some((_, _, previous_order)) = state.pending_queue_reorders.remove(&ag_id)
+            && rollback_failed_op
+            && let Some(ag) = state.agents.get_mut(&ag_id)
+        {
+            // Restore only the relative ordering of still-present items from `previous_order`
+            // while preserving any concurrently enqueued items (e.g. item C) at the tail (R3-06).
+            let mut current_by_id: HashMap<String, QueuedPromptView> = HashMap::new();
+            let mut current_order_ids: Vec<String> = Vec::with_capacity(ag.queued_prompts.len());
+            for q in ag.queued_prompts.drain(..) {
+                current_order_ids.push(q.queue_id.clone());
+                current_by_id.insert(q.queue_id.clone(), q);
+            }
+            let mut restored = Vec::with_capacity(current_by_id.len());
+            for prev in &previous_order {
+                if let Some(item) = current_by_id.remove(&prev.queue_id) {
+                    restored.push(item);
+                }
+            }
+            for qid in current_order_ids {
+                if let Some(item) = current_by_id.remove(&qid) {
+                    restored.push(item);
+                }
+            }
+            ag.queued_prompts = restored;
+            state.mark_stage_meta_dirty(&ag_id);
+            changed = true;
+        }
+    }
     changed
 }
 
@@ -25228,6 +26710,9 @@ fn fail_pending_host_requests(h: &mut HostMemoryState, reason: &str) {
     for (_, tx) in h.pending_context_occupancy.drain() {
         let _ = tx.send(Err(reason.to_string()));
     }
+    for (_, tx) in h.pending_control_op_status.drain() {
+        let _ = tx.send(Err(reason.to_string()));
+    }
     for (_, tx) in h.pending_lifecycle_hooks.drain() {
         let _ = tx.send(Err(reason.to_string()));
     }
@@ -25342,6 +26827,9 @@ fn fail_pending_host_requests(h: &mut HostMemoryState, reason: &str) {
     // Dropping pending daemon-upgrade ack senders lets `upgrade_host_daemon_over_wire` observe
     // `RecvError` immediately when the remote daemon disconnects to hot-restart.
     h.pending_daemon_upgrades.clear();
+    for (_, tx) in h.pending_queue_acks.drain() {
+        let _ = tx.send(Err(reason.to_string()));
+    }
     for (_, tx) in h.pending_plan_approval_acks.drain() {
         let _ = tx.send(Err(reason.to_string()));
     }
@@ -26417,6 +27905,28 @@ fn collect_agents_with_armed_timers(state: &HostMemoryState) -> HashSet<String> 
         .filter(|t| t.state.is_armed())
         .map(|t| t.agent_id.clone())
         .collect()
+}
+
+fn annotate_agent_card_queue_state(card: &mut AgentCardView, h: &HostMemoryState) {
+    let pending_adds = h.pending_queue_adds.get(&card.agent_id);
+    let optimistic_ids = h.optimistic_queue_add_ids.get(&card.agent_id);
+    if pending_adds.is_some_and(|adds| !adds.is_empty())
+        || optimistic_ids.is_some_and(|ids| !ids.is_empty())
+    {
+        for q in &mut card.queued_prompts {
+            let in_pending = pending_adds
+                .is_some_and(|adds| adds.iter().any(|(_, pq)| pq.queue_id == q.queue_id));
+            let in_opt = optimistic_ids.is_some_and(|ids| ids.contains(&q.queue_id));
+            if in_pending || in_opt {
+                q.is_optimistic = true;
+            }
+        }
+    }
+    if let Some(rejs) = h.rejected_queue_add_ids.get(&card.agent_id)
+        && !rejs.is_empty()
+    {
+        card.rejected_queue_ids = rejs.clone();
+    }
 }
 
 fn agent_to_card_view(a: &AgentSummary, pref: Option<&ClientThreadPref>) -> AgentCardView {
@@ -33721,6 +35231,7 @@ mod tests {
                     available_providers: vec![],
                     relay_url: Some("https://relay.example.com".into()),
                     direct_endpoints: vec![],
+                    supports_safe_queue_flush: false,
                 },
             },
         );
@@ -33913,6 +35424,7 @@ mod tests {
                     available_providers: vec![],
                     relay_url: None,
                     direct_endpoints: vec![],
+                    supports_safe_queue_flush: false,
                 },
             },
         );
@@ -34580,6 +36092,7 @@ mod tests {
                         "ws://127.0.0.1:6868/ws".into(),
                         "ws://100.102.176.111:6868/ws".into(),
                     ],
+                    supports_safe_queue_flush: false,
                 },
             },
         );
@@ -34828,6 +36341,7 @@ mod tests {
                     available_providers: vec![],
                     relay_url: Some(modern_url.into()),
                     direct_endpoints: vec!["ws://127.0.0.1:6868/ws".into()],
+                    supports_safe_queue_flush: true,
                 },
             },
         );
@@ -34873,6 +36387,7 @@ mod tests {
                     available_providers: vec![],
                     relay_url: Some(modern_url.into()),
                     direct_endpoints: vec![],
+                    supports_safe_queue_flush: true,
                 },
             },
         );
@@ -37282,6 +38797,2084 @@ mod tests {
             hosts.get(&h2).expect("h2").profile.relay_url.as_deref(),
             Some(relay_url),
             "Auto host must receive authenticated fleet relay"
+        );
+    }
+
+    #[test]
+    fn safe_queue_flush_capability_negotiation_and_reorder_rollback() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
+        let hid = kp.host_id().expect("hid");
+        let offer = PairingOffer {
+            host_id: hid.clone(),
+            hostname: "legacy-v4".into(),
+            daemon_pubkey_b64: kp.public_key_b64.clone(),
+            direct_endpoints: vec!["ws://127.0.0.1:16868/ws".into()],
+            relay_url: None,
+            pairing_secret: "sec".into(),
+        };
+        core.pair_host(&offer.to_qr_uri().expect("uri"))
+            .expect("pair");
+        // Pin host to deterministic in-memory test transport (prevent background dial race).
+        {
+            let mut guard = core.hosts.write().expect("write");
+            let h = guard.get_mut(&hid).expect("host");
+            h.connecting_in_flight = true;
+            h.session_gen = h.session_gen.wrapping_add(10);
+        }
+
+        // 1. Old v4 daemon Welcome payload omits `supports_safe_queue_flush`.
+        let legacy_host_json = serde_json::json!({
+            "host_id": hid,
+            "hostname": "legacy-v4",
+            "os": "linux",
+            "arch": "aarch64",
+            "public_key_b64": kp.public_key_b64,
+            "protocol_version": 4,
+            "daemon_version": "0.11.6",
+            "available_providers": []
+        });
+        let legacy_host: orbit_protocol::HostInfo =
+            serde_json::from_value(legacy_host_json).expect("decode legacy v4 HostInfo");
+        assert!(
+            !legacy_host.supports_safe_queue_flush,
+            "old v4 HostInfo must decode supports_safe_queue_flush as false"
+        );
+        core.handle_inbound_wire(&hid, WireMessage::Welcome { host: legacy_host });
+        let detail_old = core.host_detail(&hid).expect("detail");
+        assert!(detail_old.host.supports_server_queue);
+        assert!(!detail_old.host.supports_safe_queue_flush);
+
+        let err_old = core
+            .flush_queued_prompt_now_preserving_gates(&hid, "ag_1", "q_1")
+            .expect_err("must reject protective flush on legacy v4 daemon");
+        assert!(
+            err_old.contains("does not support gate-preserving queue flush"),
+            "unexpected error: {err_old}"
+        );
+
+        // 2. New daemon Welcome payload advertises `supports_safe_queue_flush: true`.
+        core.handle_inbound_wire(
+            &hid,
+            WireMessage::Welcome {
+                host: orbit_protocol::HostInfo {
+                    host_id: hid.clone(),
+                    hostname: "modern-v4".into(),
+                    os: "linux".into(),
+                    arch: "aarch64".into(),
+                    public_key_b64: kp.public_key_b64,
+                    protocol_version: orbit_protocol::PROTOCOL_VERSION,
+                    daemon_version: "0.11.7".into(),
+                    available_providers: vec![],
+                    relay_url: None,
+                    direct_endpoints: vec![],
+                    supports_safe_queue_flush: true,
+                },
+            },
+        );
+        let detail_new = core.host_detail(&hid).expect("detail");
+        assert!(detail_new.host.supports_safe_queue_flush);
+
+        // 3. Pending unresolved QuestionRequest on target agent also blocks protective flush.
+        let now = Utc::now();
+        core.handle_inbound_wire(
+            &hid,
+            WireMessage::AgentsSnapshot {
+                request_id: Uuid::nil(),
+                agents: vec![AgentSummary {
+                    agent_id: "ag_1".into(),
+                    workspace_id: "ws_1".into(),
+                    cwd: "/tmp/ws".into(),
+                    title: "Worker".into(),
+                    provider: ProviderKind::Codex,
+                    acp_agent_id: None,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::Auto,
+                    status: AgentStatus::Running {
+                        turn_id: "t1".into(),
+                    },
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: AttentionState::None,
+                    last_activity_at: Some(now),
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    queued_prompts: vec![
+                        QueuedPromptView {
+                            queue_id: "q_a".into(),
+                            display_text: "A".into(),
+                            badges: vec![],
+                            created_at: now,
+                        },
+                        QueuedPromptView {
+                            queue_id: "q_b".into(),
+                            display_text: "B".into(),
+                            badges: vec![],
+                            created_at: now,
+                        },
+                    ],
+                    latest_seq: 1,
+                    timeline_epoch: 0,
+                    created_at: now,
+                    updated_at: now,
+                }],
+            },
+        );
+        core.handle_inbound_wire(
+            &hid,
+            WireMessage::TimelineLive {
+                event: TimelineEvent {
+                    agent_id: "ag_1".into(),
+                    seq: 1,
+                    epoch: 1,
+                    turn_id: Some("t1".into()),
+                    timestamp: now,
+                    payload: TimelinePayload::QuestionRequest {
+                        request_id: "qreq_1".into(),
+                        questions: vec![orbit_protocol::QuestionItem {
+                            id: "q1".into(),
+                            header: None,
+                            question: "Proceed?".into(),
+                            options: vec!["Yes".into()],
+                            is_multi_select: false,
+                        }],
+                    },
+                },
+            },
+        );
+        let err_q = core
+            .flush_queued_prompt_now_preserving_gates(&hid, "ag_1", "q_a")
+            .expect_err("unresolved question must block protective flush");
+        assert!(err_q.contains("Resolve pending approval"));
+
+        // 4. Optimistic queue reorder rolls back to exact previous order on RpcError.
+        core.reorder_queued_prompts(&hid, "ag_1", vec!["q_b".into(), "q_a".into()]);
+        let req_id = {
+            let guard = core.hosts.read().expect("read");
+            let h = guard.get(&hid).expect("host");
+            let ids: Vec<&str> = h
+                .agents
+                .get("ag_1")
+                .expect("ag")
+                .queued_prompts
+                .iter()
+                .map(|q| q.queue_id.as_str())
+                .collect();
+            assert_eq!(ids, vec!["q_b", "q_a"]);
+            h.pending_queue_reorders.get("ag_1").expect("pending").0
+        };
+        core.handle_inbound_wire(
+            &hid,
+            WireMessage::RpcError {
+                request_id: Some(req_id),
+                code: "reorder_queued_prompts_failed".into(),
+                message: "simulated rejection".into(),
+            },
+        );
+        let rolled_back_ids: Vec<String> = core
+            .hosts
+            .read()
+            .expect("read")
+            .get(&hid)
+            .expect("host")
+            .agents
+            .get("ag_1")
+            .expect("ag")
+            .queued_prompts
+            .iter()
+            .map(|q| q.queue_id.clone())
+            .collect();
+        assert_eq!(rolled_back_ids, vec!["q_a", "q_b"]);
+    }
+
+    #[test]
+    fn r3_01_safe_queue_flush_bound_to_session_gen_and_pre_welcome_window_sends_zero() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
+        let hid = kp.host_id().expect("hid");
+        let offer = PairingOffer {
+            host_id: hid.clone(),
+            hostname: "reconn-host".into(),
+            daemon_pubkey_b64: kp.public_key_b64.clone(),
+            direct_endpoints: vec!["ws://127.0.0.1:16868/ws".into()],
+            relay_url: Some("wss://relay.example.invalid".into()),
+            pairing_secret: "sec".into(),
+        };
+        core.pair_host(&offer.to_qr_uri().expect("uri"))
+            .expect("pair");
+
+        // 1. Generation 1 connects to a modern daemon advertising `supports_safe_queue_flush = true`.
+        let (handle1, _rx1) = crate::HostSessionHandle::new_test_channel();
+        let gen1 = {
+            let mut guard = core.hosts.write().expect("write");
+            let h = guard.get_mut(&hid).expect("host");
+            h.connecting_in_flight = true;
+            h.session_gen = h.session_gen.wrapping_add(10);
+            h.session = Some(handle1);
+            h.session_gen
+        };
+        let modern_welcome = orbit_protocol::HostInfo {
+            host_id: hid.clone(),
+            hostname: "reconn-host".into(),
+            os: "linux".into(),
+            arch: "aarch64".into(),
+            public_key_b64: kp.public_key_b64.clone(),
+            protocol_version: orbit_protocol::PROTOCOL_VERSION,
+            daemon_version: "0.11.7".into(),
+            available_providers: vec![],
+            relay_url: None,
+            direct_endpoints: vec![],
+            supports_safe_queue_flush: true,
+        };
+        core.handle_inbound_wire_for_gen(
+            &hid,
+            Some(gen1),
+            WireMessage::Welcome {
+                host: modern_welcome.clone(),
+            },
+        );
+        assert!(
+            core.host_detail(&hid)
+                .expect("detail")
+                .host
+                .supports_safe_queue_flush
+        );
+
+        // 2. Reconfigure route with `reconnect = true` -> capability MUST clear immediately & gen bumps.
+        let card_after_reconf = core
+            .update_host_config(
+                &hid,
+                None,
+                Some(HostRouteMode::RelayOnly),
+                None,
+                None,
+                None,
+                None,
+                true,
+            )
+            .expect("reconfigure");
+        assert!(
+            !card_after_reconf.supports_safe_queue_flush,
+            "reconfiguring route must clear supports_safe_queue_flush immediately"
+        );
+
+        // 3. Publish a brand-new Relay handle (`welcome_host: None`) BEFORE Welcome arrives!
+        let (handle2, mut rx2) = crate::HostSessionHandle::new_test_channel();
+        let gen2 = {
+            let mut guard = core.hosts.write().expect("write");
+            let h = guard.get_mut(&hid).expect("host");
+            h.connecting_in_flight = true;
+            h.session_gen = h.session_gen.wrapping_add(10);
+            h.supports_safe_queue_flush = false;
+            h.session = Some(handle2);
+            h.session_gen
+        };
+        assert_ne!(gen1, gen2);
+
+        // A stale gen1 Welcome arriving late must NOT flip capability on gen2!
+        core.handle_inbound_wire_for_gen(
+            &hid,
+            Some(gen1),
+            WireMessage::Welcome {
+                host: modern_welcome.clone(),
+            },
+        );
+        assert!(
+            !core
+                .host_detail(&hid)
+                .expect("detail")
+                .host
+                .supports_safe_queue_flush
+        );
+
+        // Both async and sync protective flush during the pre-Welcome window MUST fail and send 0 frames!
+        let err_async = core
+            .runtime
+            .block_on(core.flush_queued_prompt_now_preserving_gates_async(&hid, "ag_1", "q_1"))
+            .expect_err("pre-Welcome protective flush must be rejected");
+        assert!(err_async.contains("does not support gate-preserving queue flush"));
+        let err_sync = core
+            .flush_queued_prompt_now_preserving_gates(&hid, "ag_1", "q_1")
+            .expect_err("pre-Welcome sync protective flush must be rejected");
+        assert!(err_sync.contains("does not support gate-preserving queue flush"));
+        assert!(
+            rx2.try_recv().is_err(),
+            "zero protective flush frames may be transmitted before current-gen Welcome arrives"
+        );
+
+        // 4. Once current-gen Welcome advertises true, async flush transmits on rx2 and awaits Ack.
+        core.handle_inbound_wire_for_gen(
+            &hid,
+            Some(gen2),
+            WireMessage::Welcome {
+                host: modern_welcome,
+            },
+        );
+        let core_ack = Arc::clone(&core);
+        let hid_ack = hid.clone();
+        let res = core.runtime.block_on(async move {
+            let flush_fut =
+                core_ack.flush_queued_prompt_now_preserving_gates_async(&hid_ack, "ag_1", "q_1");
+            let responder = async {
+                let wire = tokio::time::timeout(Duration::from_secs(2), rx2.recv())
+                    .await
+                    .expect("recv timeout")
+                    .expect("wire msg");
+                match wire {
+                    crate::OutboundPayload::Wire(WireMessage::FlushQueuedPromptNow {
+                        request_id,
+                        steer_only_if_no_pending_gates,
+                        ..
+                    }) => {
+                        assert!(steer_only_if_no_pending_gates);
+                        core_ack.handle_inbound_wire_for_gen(
+                            &hid_ack,
+                            Some(gen2),
+                            WireMessage::Ack { request_id },
+                        );
+                    }
+                    other => panic!("expected FlushQueuedPromptNow, got {other:?}"),
+                }
+            };
+            let (flush_res, ()) = tokio::join!(flush_fut, responder);
+            flush_res
+        });
+        assert!(res.is_ok(), "confirmed safe flush must succeed: {res:?}");
+    }
+
+    #[test]
+    fn r3_06_r3_07_r3_10_async_queue_reorder_preserves_c_remove_rollback_and_answer_ack() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
+        let hid = kp.host_id().expect("hid");
+        let offer = PairingOffer {
+            host_id: hid.clone(),
+            hostname: "async-rpc-host".into(),
+            daemon_pubkey_b64: kp.public_key_b64.clone(),
+            direct_endpoints: vec!["ws://127.0.0.1:16868/ws".into()],
+            relay_url: None,
+            pairing_secret: "sec".into(),
+        };
+        core.pair_host(&offer.to_qr_uri().expect("uri"))
+            .expect("pair");
+        let (handle, mut rx) = crate::HostSessionHandle::new_test_channel();
+        let now = Utc::now();
+        {
+            let mut guard = core.hosts.write().expect("write");
+            let h = guard.get_mut(&hid).expect("host");
+            h.connecting_in_flight = true;
+            h.session_gen = h.session_gen.wrapping_add(10);
+            h.session = Some(handle);
+            h.agents.insert(
+                "ag_1".into(),
+                AgentSummary {
+                    agent_id: "ag_1".into(),
+                    workspace_id: "ws_1".into(),
+                    cwd: "/tmp/ws".into(),
+                    title: "Worker".into(),
+                    provider: ProviderKind::Codex,
+                    acp_agent_id: None,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::Auto,
+                    status: AgentStatus::Idle,
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: AttentionState::None,
+                    last_activity_at: Some(now),
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    queued_prompts: vec![
+                        QueuedPromptView {
+                            queue_id: "q_a".into(),
+                            display_text: "A".into(),
+                            badges: vec![],
+                            created_at: now,
+                        },
+                        QueuedPromptView {
+                            queue_id: "q_b".into(),
+                            display_text: "B".into(),
+                            badges: vec![],
+                            created_at: now,
+                        },
+                    ],
+                    latest_seq: 1,
+                    timeline_epoch: 0,
+                    created_at: now,
+                    updated_at: now,
+                },
+            );
+        }
+
+        // 1. Reorder [q_b, q_a], concurrently enqueue q_c while in-flight, then reject reorder -> [q_a, q_b, q_c]!
+        let core_r = Arc::clone(&core);
+        let hid_r = hid.clone();
+        core.runtime.block_on(async move {
+            let reorder_fut = core_r.reorder_queued_prompts_async(
+                &hid_r,
+                "ag_1",
+                vec!["q_b".into(), "q_a".into()],
+            );
+            let responder = async {
+                let wire = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("timeout")
+                    .expect("msg");
+                let req_id = match wire {
+                    crate::OutboundPayload::Wire(WireMessage::ReorderQueuedPrompts {
+                        request_id,
+                        ..
+                    }) => request_id,
+                    other => panic!("expected ReorderQueuedPrompts, got {other:?}"),
+                };
+                // Concurrently enqueue q_c BEFORE reorder rejection arrives!
+                let _ = core_r.enqueue_prompt(
+                    &hid_r,
+                    "ag_1",
+                    "C",
+                    Some("C".into()),
+                    vec![],
+                    Some("q_c".into()),
+                );
+                // Drain the EnqueuePrompt wire message
+                let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+                core_r.handle_inbound_wire(
+                    &hid_r,
+                    WireMessage::RpcError {
+                        request_id: Some(req_id),
+                        code: "reorder_failed".into(),
+                        message: "rejected".into(),
+                    },
+                );
+            };
+            let (res, ()) = tokio::join!(reorder_fut, responder);
+            assert!(res.is_err());
+
+            let ids_after: Vec<String> = core_r
+                .hosts
+                .read()
+                .expect("read")
+                .get(&hid_r)
+                .expect("host")
+                .agents
+                .get("ag_1")
+                .expect("ag")
+                .queued_prompts
+                .iter()
+                .map(|q| q.queue_id.clone())
+                .collect();
+            assert_eq!(
+                ids_after,
+                vec!["q_a", "q_b", "q_c"],
+                "failed reorder rollback must preserve concurrently added item q_c"
+            );
+
+            // 2. remove_queued_prompt_async restores item at original slot on RpcError.
+            let rem_fut = core_r.remove_queued_prompt_async(&hid_r, "ag_1", "q_b");
+            let rem_resp = async {
+                let wire = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("timeout")
+                    .expect("msg");
+                let req_id = match wire {
+                    crate::OutboundPayload::Wire(WireMessage::RemoveQueuedPrompt {
+                        request_id,
+                        ..
+                    }) => request_id,
+                    other => panic!("expected RemoveQueuedPrompt, got {other:?}"),
+                };
+                core_r.handle_inbound_wire(
+                    &hid_r,
+                    WireMessage::RpcError {
+                        request_id: Some(req_id),
+                        code: "remove_failed".into(),
+                        message: "denied".into(),
+                    },
+                );
+            };
+            let (rem_res, ()) = tokio::join!(rem_fut, rem_resp);
+            assert!(rem_res.is_err());
+            let ids_after_rem: Vec<String> = core_r
+                .hosts
+                .read()
+                .expect("read")
+                .get(&hid_r)
+                .expect("host")
+                .agents
+                .get("ag_1")
+                .expect("ag")
+                .queued_prompts
+                .iter()
+                .map(|q| q.queue_id.clone())
+                .collect();
+            assert_eq!(ids_after_rem, vec!["q_a", "q_b", "q_c"]);
+
+            // 3. send_prompt_with_meta_async rolls back optimistic UserPrompt on RpcError.
+            let send_fut = core_r.send_prompt_with_meta_async(
+                &hid_r,
+                "ag_1",
+                "hello",
+                Some("hello".into()),
+                vec![],
+            );
+            let send_resp = async {
+                let wire = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("timeout")
+                    .expect("msg");
+                let req_id = match wire {
+                    crate::OutboundPayload::Wire(WireMessage::SendPrompt {
+                        request_id, ..
+                    }) => request_id,
+                    other => panic!("expected SendPrompt, got {other:?}"),
+                };
+                core_r.handle_inbound_wire(
+                    &hid_r,
+                    WireMessage::RpcError {
+                        request_id: Some(req_id),
+                        code: "send_prompt_failed".into(),
+                        message: "busy".into(),
+                    },
+                );
+            };
+            let (send_res, ()) = tokio::join!(send_fut, send_resp);
+            assert!(send_res.is_err());
+            let timeline_len = core_r
+                .hosts
+                .read()
+                .expect("read")
+                .get(&hid_r)
+                .expect("host")
+                .timelines
+                .get("ag_1")
+                .map_or(0, Vec::len);
+            assert_eq!(
+                timeline_len, 0,
+                "rejected async SendPrompt must roll back its optimistic seq=0 UserPrompt"
+            );
+
+            // 4. answer_question_async propagates daemon RpcError and resolves Ok on Ack.
+            let ans_err_fut =
+                core_r.answer_question_async(&hid_r, "ag_1", "qreq_1", vec![vec!["Yes".into()]]);
+            let ans_err_resp = async {
+                let wire = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("timeout")
+                    .expect("msg");
+                let req_id = match wire {
+                    crate::OutboundPayload::Wire(WireMessage::AnswerQuestion {
+                        request_id,
+                        ..
+                    }) => request_id,
+                    other => panic!("expected AnswerQuestion, got {other:?}"),
+                };
+                core_r.handle_inbound_wire(
+                    &hid_r,
+                    WireMessage::RpcError {
+                        request_id: Some(req_id),
+                        code: "answer_question_failed".into(),
+                        message: "expired".into(),
+                    },
+                );
+            };
+            let (ans_err, ()) = tokio::join!(ans_err_fut, ans_err_resp);
+            assert!(ans_err.is_err());
+
+            let ans_ok_fut =
+                core_r.answer_question_async(&hid_r, "ag_1", "qreq_1", vec![vec!["Yes".into()]]);
+            let ans_ok_resp = async {
+                let wire = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("timeout")
+                    .expect("msg");
+                let req_id = match wire {
+                    crate::OutboundPayload::Wire(WireMessage::AnswerQuestion {
+                        request_id,
+                        ..
+                    }) => request_id,
+                    other => panic!("expected AnswerQuestion, got {other:?}"),
+                };
+                core_r.handle_inbound_wire(&hid_r, WireMessage::Ack { request_id: req_id });
+            };
+            let (ans_ok, ()) = tokio::join!(ans_ok_fut, ans_ok_resp);
+            assert!(ans_ok.is_ok());
+        });
+    }
+
+    #[test]
+    fn project_timeline_preserves_legacy_agent_message_fields_and_dedups_user_prompt_slash() {
+        let now = Utc::now();
+        let events = vec![
+            TimelineEvent {
+                agent_id: "ag_compat".into(),
+                seq: 1,
+                epoch: 1,
+                turn_id: Some("t1".into()),
+                timestamp: now,
+                payload: TimelinePayload::UserPrompt {
+                    message_id: "u1".into(),
+                    text: "/plan Show the result.".into(),
+                    badges: vec![orbit_protocol::PromptBadge {
+                        kind: "slash".into(),
+                        label: "/plan".into(),
+                        path: None,
+                    }],
+                },
+            },
+            TimelineEvent {
+                agent_id: "ag_compat".into(),
+                seq: 2,
+                epoch: 1,
+                turn_id: Some("t2".into()),
+                timestamp: now,
+                payload: TimelinePayload::UserPrompt {
+                    message_id: "u2".into(),
+                    text: "Attached file: `src/parser.rs` explains how the parser works.".into(),
+                    badges: vec![],
+                },
+            },
+            TimelineEvent {
+                agent_id: "ag_compat".into(),
+                seq: 3,
+                epoch: 1,
+                turn_id: Some("t3".into()),
+                timestamp: now,
+                payload: TimelinePayload::UserPrompt {
+                    message_id: "u3".into(),
+                    text: "Attached image file: `/tmp/shot.png`\nCheck this layout".into(),
+                    badges: vec![],
+                },
+            },
+            TimelineEvent {
+                agent_id: "ag_compat".into(),
+                seq: 4,
+                epoch: 1,
+                turn_id: Some("t4".into()),
+                timestamp: now,
+                payload: TimelinePayload::AgentMessage {
+                    message_id: "am_env".into(),
+                    kind: orbit_protocol::AgentMessageKind::DirectMessage,
+                    source_agent_id: None,
+                    source_host_id: None,
+                    source_title: None,
+                    event: None,
+                    text: "<orbit-system version=\"1\" kind=\"agent-message\" source-agent-id=\"child\" source-host-id=\"A\" source-agent-title=\"Worker\" event=\"sent\">\nPlease review\n</orbit-system>".into(),
+                    permission_context: None,
+                    delivery_status: None,
+                    delivery_turn_id: None,
+                    blocking_turn_id: None,
+                    queued_at_ms: None,
+                    dispatched_at_ms: None,
+                    settled_at_ms: None,
+                },
+            },
+        ];
+        let items = crate::viewmodel::project_timeline_items(&events, None);
+        assert_eq!(items.len(), 4);
+        match &items[0] {
+            TimelineItemView::UserPrompt {
+                display_text,
+                slash_directive,
+                ..
+            } => {
+                assert_eq!(display_text, "Show the result.");
+                assert_eq!(slash_directive.as_deref(), Some("/plan"));
+            }
+            other => panic!("expected UserPrompt, got {other:?}"),
+        }
+        match &items[1] {
+            TimelineItemView::UserPrompt {
+                display_text,
+                inferred_badges,
+                ..
+            } => {
+                assert_eq!(
+                    display_text,
+                    "Attached file: `src/parser.rs` explains how the parser works."
+                );
+                assert!(inferred_badges.is_empty());
+            }
+            other => panic!("expected UserPrompt, got {other:?}"),
+        }
+        match &items[2] {
+            TimelineItemView::UserPrompt {
+                display_text,
+                badges,
+                inferred_badges,
+                ..
+            } => {
+                assert_eq!(display_text, "Check this layout");
+                assert!(
+                    badges.is_empty(),
+                    "existing badges field must stay untouched"
+                );
+                assert_eq!(inferred_badges.len(), 1);
+                assert_eq!(inferred_badges[0].kind, "image");
+                assert_eq!(inferred_badges[0].label, "shot.png");
+                assert_eq!(inferred_badges[0].path.as_deref(), Some("/tmp/shot.png"));
+            }
+            other => panic!("expected UserPrompt, got {other:?}"),
+        }
+        match &items[3] {
+            TimelineItemView::AgentMessage {
+                source_agent_id,
+                source_host_id,
+                source_title,
+                event,
+                display_source_agent_id,
+                display_source_host_id,
+                display_source_title,
+                display_event,
+                clean_text,
+                ..
+            } => {
+                assert_eq!(
+                    *source_agent_id, None,
+                    "legacy source_agent_id must stay None"
+                );
+                assert_eq!(
+                    *source_host_id, None,
+                    "legacy source_host_id must stay None"
+                );
+                assert_eq!(*source_title, None, "legacy source_title must stay None");
+                assert_eq!(*event, None, "legacy event must stay None");
+                assert_eq!(display_source_agent_id.as_deref(), Some("child"));
+                assert_eq!(display_source_host_id.as_deref(), Some("A"));
+                assert_eq!(display_source_title.as_deref(), Some("Worker"));
+                assert_eq!(display_event.as_deref(), Some("sent"));
+                assert_eq!(clean_text.as_deref(), Some("Please review"));
+            }
+            other => panic!("expected AgentMessage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn r4_01_stale_dial_identity_mismatch_preserves_new_generation_sqlite_replica() {
+        let dir = std::env::temp_dir().join(format!("orbit_r4_01_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("client.db");
+        let core = OrbitAppCore::open(&db_path, false).expect("open sqlite core");
+
+        let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
+        let hid = kp.host_id().expect("hid");
+        let offer = PairingOffer {
+            host_id: hid.clone(),
+            hostname: "r4-host".into(),
+            daemon_pubkey_b64: kp.public_key_b64.clone(),
+            direct_endpoints: vec!["ws://127.0.0.1:16869/ws".into()],
+            relay_url: None,
+            pairing_secret: "sec".into(),
+        };
+        core.pair_host(&offer.to_qr_uri().expect("uri"))
+            .expect("pair");
+
+        // Record an older dial generation, then advance to a newer active generation with real
+        // persisted SQLite workspace, agent, and timeline data.
+        let (handle_new, _rx_new) = crate::HostSessionHandle::new_test_channel();
+        let (stale_dial_gen, new_gen) = {
+            let mut guard = core.hosts.write().expect("write");
+            let h = guard.get_mut(&hid).expect("host");
+            h.connecting_in_flight = true;
+            let old_gen = h.session_gen.wrapping_add(10);
+            let live_gen = old_gen.wrapping_add(1);
+            h.session_gen = live_gen;
+            h.session = Some(handle_new);
+            (old_gen, live_gen)
+        };
+        let now = Utc::now();
+        core.handle_inbound_wire_for_gen(
+            &hid,
+            Some(new_gen),
+            WireMessage::WorkspaceUpdated {
+                workspace: orbit_protocol::WorkspaceSummary {
+                    workspace_id: "ws_live".into(),
+                    title: "Live WS".into(),
+                    cwd: "/tmp/ws_live".into(),
+                    git_branch: None,
+                    is_worktree: false,
+                    updated_at: now,
+                    source_cwd: None,
+                    base_ref: None,
+                    parent_workspace_id: None,
+                    archived_at: None,
+                    background: false,
+                    setup_status: orbit_protocol::WorkspaceSetupStatus::default(),
+                    mission_goal: None,
+                    project_root: None,
+                    board_revision: 0,
+                    title_locked: false,
+                    auto_clustered: false,
+                    is_curated: false,
+                },
+            },
+        );
+        core.handle_inbound_wire_for_gen(
+            &hid,
+            Some(new_gen),
+            WireMessage::AgentUpdated {
+                agent: orbit_protocol::AgentSummary {
+                    agent_id: "ag_live".into(),
+                    workspace_id: "ws_live".into(),
+                    cwd: "/tmp/ws_live".into(),
+                    title: "Live Agent".into(),
+                    provider: orbit_protocol::ProviderKind::ClaudeCode,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: orbit_protocol::SessionMode::Default,
+                    status: AgentStatus::Idle,
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    latest_seq: 1,
+                    timeline_epoch: 1,
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: std::collections::HashMap::new(),
+                    attention: orbit_protocol::AttentionState::None,
+                    last_activity_at: Some(now),
+                    queued_prompts: Vec::new(),
+                    read_seq: 1,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                },
+            },
+        );
+        let live_ev = TimelineEvent {
+            seq: 1,
+            epoch: 1,
+            agent_id: "ag_live".into(),
+            turn_id: Some("t1".into()),
+            timestamp: now,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "u_live_1".into(),
+                text: "preserved across stale dial mismatch".into(),
+                badges: vec![],
+            },
+        };
+        core.handle_inbound_wire_for_gen(
+            &hid,
+            Some(new_gen),
+            WireMessage::TimelineLive {
+                event: live_ev.clone(),
+            },
+        );
+        core.store
+            .upsert_replica_timeline_event_for_host(&hid, &live_ev)
+            .expect("seed host-attributed sqlite replica event");
+        let pre_events = core
+            .store
+            .fetch_replica_timeline("ag_live", 50)
+            .expect("load pre");
+        assert_eq!(pre_events.len(), 1);
+
+        // Deliver the stale dial's `HostIdentityMismatch` error -> MUST be a complete no-op!
+        core.handle_connect_host_error(
+            &hid,
+            stale_dial_gen,
+            ClientCoreError::HostIdentityMismatch {
+                expected: hid.clone(),
+                actual: "wrong_host_id".into(),
+            },
+        );
+
+        let post_events = core
+            .store
+            .fetch_replica_timeline("ag_live", 50)
+            .expect("load post");
+        assert_eq!(
+            post_events.len(),
+            1,
+            "stale dial HostIdentityMismatch MUST NOT wipe newer generation SQLite timeline replica"
+        );
+        let detail = core.host_detail(&hid).expect("detail");
+        assert_eq!(detail.agents.len(), 1);
+        assert_eq!(detail.workspaces.len(), 1);
+        assert!(
+            core.hosts
+                .read()
+                .expect("read")
+                .get(&hid)
+                .expect("host")
+                .session
+                .is_some(),
+            "active generation handle must remain intact"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r4_02_full_channel_flush_aborts_on_generation_swap_with_zero_old_channel_frames() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
+        let hid = kp.host_id().expect("hid");
+        let offer = PairingOffer {
+            host_id: hid.clone(),
+            hostname: "full-chan-host".into(),
+            daemon_pubkey_b64: kp.public_key_b64.clone(),
+            direct_endpoints: vec!["ws://127.0.0.1:16870/ws".into()],
+            relay_url: None,
+            pairing_secret: "sec".into(),
+        };
+        core.pair_host(&offer.to_qr_uri().expect("uri"))
+            .expect("pair");
+
+        let (handle1, mut rx1) = crate::HostSessionHandle::new_test_channel();
+        // Fill all 32 slots of the test channel so `reserve_wire_permit().await` blocks outside lock.
+        core.runtime.block_on(async {
+            for _ in 0..32 {
+                handle1
+                    .send_wire(WireMessage::Ping { ts_ms: 1 })
+                    .await
+                    .expect("fill slot");
+            }
+        });
+        let gen1 = {
+            let mut guard = core.hosts.write().expect("write");
+            let h = guard.get_mut(&hid).expect("host");
+            h.connecting_in_flight = true;
+            h.session_gen = h.session_gen.wrapping_add(10);
+            h.supports_safe_queue_flush = true;
+            h.session = Some(handle1);
+            h.session_gen
+        };
+
+        let core_bg = Arc::clone(&core);
+        let core_swap = Arc::clone(&core);
+        let hid_bg = hid.clone();
+        let flush_res = core.runtime.block_on(async move {
+            let flush_task = tokio::spawn(async move {
+                core_bg
+                    .flush_queued_prompt_now_preserving_gates_async(&hid_bg, "ag_1", "q_full")
+                    .await
+            });
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            // Swap to next generation with a fresh channel while flush is awaiting old capacity.
+            let (handle2, mut rx2) = crate::HostSessionHandle::new_test_channel();
+            {
+                let mut guard = core_swap.hosts.write().expect("write");
+                let h = guard.get_mut(&hid).expect("host");
+                h.session_gen = gen1.wrapping_add(1);
+                h.supports_safe_queue_flush = true;
+                h.session = Some(handle2);
+            }
+
+            // Drain all 32 filler frames from old channel so old permit resolves.
+            let mut old_flush_count = 0usize;
+            for _ in 0..32 {
+                if let Some(crate::OutboundPayload::Wire(WireMessage::FlushQueuedPromptNow {
+                    ..
+                })) = rx1.recv().await
+                {
+                    old_flush_count += 1;
+                }
+            }
+
+            let res = flush_task.await.expect("join flush");
+            while let Ok(payload) = rx1.try_recv() {
+                if matches!(
+                    payload,
+                    crate::OutboundPayload::Wire(WireMessage::FlushQueuedPromptNow { .. })
+                ) {
+                    old_flush_count += 1;
+                }
+            }
+            let mut new_flush_count = 0usize;
+            while let Ok(payload) = rx2.try_recv() {
+                if matches!(
+                    payload,
+                    crate::OutboundPayload::Wire(WireMessage::FlushQueuedPromptNow { .. })
+                ) {
+                    new_flush_count += 1;
+                }
+            }
+            (res, old_flush_count, new_flush_count)
+        });
+
+        assert!(
+            flush_res.0.is_err(),
+            "superseded flush must fail with Err after generation swap"
+        );
+        assert_eq!(
+            flush_res.1, 0,
+            "old superseded channel MUST receive 0 FlushQueuedPromptNow frames"
+        );
+        assert_eq!(
+            flush_res.2, 0,
+            "new channel MUST receive 0 stale FlushQueuedPromptNow frames"
+        );
+    }
+
+    #[test]
+    fn r4_08_send_prompt_with_meta_reuses_stable_message_id_and_skips_confirmed_timeline() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
+        let hid = kp.host_id().expect("hid");
+        let offer = PairingOffer {
+            host_id: hid.clone(),
+            hostname: "dedup-host".into(),
+            daemon_pubkey_b64: kp.public_key_b64.clone(),
+            direct_endpoints: vec!["ws://127.0.0.1:16871/ws".into()],
+            relay_url: None,
+            pairing_secret: "sec".into(),
+        };
+        core.pair_host(&offer.to_qr_uri().expect("uri"))
+            .expect("pair");
+
+        // Attempt 1: send with stable `u_q_item1`, then simulate disconnect before Ack!
+        let (handle1, mut rx1) = crate::HostSessionHandle::new_test_channel();
+        let gen1 = {
+            let mut guard = core.hosts.write().expect("write");
+            let h = guard.get_mut(&hid).expect("host");
+            h.connecting_in_flight = true;
+            h.session_gen = h.session_gen.wrapping_add(10);
+            h.session = Some(handle1);
+            h.session_gen
+        };
+        let first_msg_id = core.runtime.block_on(async {
+            let send_fut = core.send_prompt_with_meta_and_id_async(
+                &hid,
+                "ag_1",
+                "retry prompt",
+                Some("retry prompt".into()),
+                vec![],
+                Some("u_q_item1".into()),
+            );
+            let drop_fut = async {
+                let wire = tokio::time::timeout(Duration::from_secs(2), rx1.recv())
+                    .await
+                    .expect("recv1 timeout")
+                    .expect("wire1");
+                let msg_id = match wire {
+                    crate::OutboundPayload::Wire(WireMessage::SendPrompt {
+                        message_id, ..
+                    }) => message_id,
+                    other => panic!("expected SendPrompt, got {other:?}"),
+                };
+                // Drop all pending acks (simulating disconnect before Ack arrives).
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&hid)
+                {
+                    h.pending_queue_acks.clear();
+                    h.session = None;
+                }
+                msg_id
+            };
+            let (res1, msg_id1) = tokio::join!(send_fut, drop_fut);
+            assert!(res1.is_err(), "disconnect before Ack must return Err");
+            msg_id1
+        });
+        assert_eq!(first_msg_id.as_deref(), Some("u_q_item1"));
+
+        // Attempt 2 (reconnect, timeline does NOT yet have u_q_item1): MUST reuse identical message_id!
+        let (handle2, mut rx2) = crate::HostSessionHandle::new_test_channel();
+        let gen2 = gen1.wrapping_add(1);
+        {
+            let mut guard = core.hosts.write().expect("write");
+            let h = guard.get_mut(&hid).expect("host");
+            h.connecting_in_flight = true;
+            h.session_gen = gen2;
+            h.session = Some(handle2);
+        }
+        let second_msg_id = core.runtime.block_on(async {
+            let send_fut = core.send_prompt_with_meta_and_id_async(
+                &hid,
+                "ag_1",
+                "retry prompt",
+                Some("retry prompt".into()),
+                vec![],
+                Some("u_q_item1".into()),
+            );
+            let ack_fut = async {
+                let wire = tokio::time::timeout(Duration::from_secs(2), rx2.recv())
+                    .await
+                    .expect("recv2 timeout")
+                    .expect("wire2");
+                let (req_id, msg_id) = match wire {
+                    crate::OutboundPayload::Wire(WireMessage::SendPrompt {
+                        request_id,
+                        message_id,
+                        ..
+                    }) => (request_id, message_id),
+                    other => panic!("expected SendPrompt, got {other:?}"),
+                };
+                core.handle_inbound_wire_for_gen(
+                    &hid,
+                    Some(gen2),
+                    WireMessage::Ack { request_id: req_id },
+                );
+                msg_id
+            };
+            let (res2, msg_id2) = tokio::join!(send_fut, ack_fut);
+            assert!(res2.is_ok(), "retry with Ack must succeed: {res2:?}");
+            msg_id2
+        });
+        assert_eq!(second_msg_id, first_msg_id);
+
+        // Attempt 3: authoritative timeline (`seq > 0`) already contains `u_q_item1` ->
+        // MUST settle `Ok(())` without transmitting a duplicate wire frame!
+        core.handle_inbound_wire_for_gen(
+            &hid,
+            Some(gen2),
+            WireMessage::TimelineLive {
+                event: TimelineEvent {
+                    seq: 5,
+                    epoch: 1,
+                    agent_id: "ag_1".into(),
+                    turn_id: Some("t5".into()),
+                    timestamp: Utc::now(),
+                    payload: TimelinePayload::UserPrompt {
+                        message_id: "u_q_item1".into(),
+                        text: "retry prompt".into(),
+                        badges: vec![],
+                    },
+                },
+            },
+        );
+        core.runtime.block_on(async {
+            core.send_prompt_with_meta_and_id_async(
+                &hid,
+                "ag_1",
+                "retry prompt",
+                Some("retry prompt".into()),
+                vec![],
+                Some("u_q_item1".into()),
+            )
+            .await
+            .expect("already-confirmed timeline prompt must settle Ok without resending");
+            assert!(
+                rx2.try_recv().is_err(),
+                "already-confirmed prompt must emit 0 outbound SendPrompt frames"
+            );
+        });
+    }
+
+    #[test]
+    fn r5_02_full_channel_flush_cancels_immediately_on_generation_swap_without_draining_old() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
+        let hid = kp.host_id().expect("hid");
+        let offer = PairingOffer {
+            host_id: hid.clone(),
+            hostname: "r5-02-host".into(),
+            daemon_pubkey_b64: kp.public_key_b64.clone(),
+            direct_endpoints: vec!["ws://127.0.0.1:16872/ws".into()],
+            relay_url: Some("wss://relay.example.invalid".into()),
+            pairing_secret: "sec".into(),
+        };
+        core.pair_host(&offer.to_qr_uri().expect("uri"))
+            .expect("pair");
+
+        let (handle1, mut rx1) = crate::HostSessionHandle::new_test_channel();
+        // Fill all 32 slots and KEEP them full (never draining rx1 before expecting cancellation!).
+        core.runtime.block_on(async {
+            for _ in 0..32 {
+                handle1
+                    .send_wire(WireMessage::Ping { ts_ms: 1 })
+                    .await
+                    .expect("fill slot");
+            }
+        });
+        let gen1 = {
+            let mut guard = core.hosts.write().expect("write");
+            let h = guard.get_mut(&hid).expect("host");
+            h.connecting_in_flight = true;
+            h.session_gen = h.session_gen.wrapping_add(10);
+            h.supports_safe_queue_flush = true;
+            h.session = Some(handle1);
+            let _ = h.session_gen_tx.send(h.session_gen);
+            h.session_gen
+        };
+
+        let core_bg = Arc::clone(&core);
+        let core_swap = Arc::clone(&core);
+        let hid_bg = hid.clone();
+        let (elapsed, flush_res, old_flushes, new_flushes) = core.runtime.block_on(async move {
+            let flush_task = tokio::spawn(async move {
+                core_bg
+                    .flush_queued_prompt_now_preserving_gates_async(&hid_bg, "ag_1", "q_r5_02")
+                    .await
+            });
+            tokio::time::sleep(Duration::from_millis(30)).await;
+
+            // Swap to a brand-new Relay handle (pre-Welcome: supports_safe_queue_flush = false)
+            // WITHOUT draining any slots from rx1.
+            let started = std::time::Instant::now();
+            let (handle2, mut rx2) = crate::HostSessionHandle::new_test_channel();
+            {
+                let mut guard = core_swap.hosts.write().expect("write");
+                let h = guard.get_mut(&hid).expect("host");
+                h.session_gen = gen1.wrapping_add(1);
+                h.supports_safe_queue_flush = false;
+                h.session = Some(handle2);
+                let _ = h.session_gen_tx.send(h.session_gen);
+            }
+
+            let res = tokio::time::timeout(Duration::from_secs(2), flush_task)
+                .await
+                .expect("flush must cancel immediately on generation swap instead of hanging 20.5s")
+                .expect("join flush");
+            let elapsed = started.elapsed();
+
+            let mut old_flushes = 0usize;
+            while let Ok(payload) = rx1.try_recv() {
+                if matches!(
+                    payload,
+                    crate::OutboundPayload::Wire(WireMessage::FlushQueuedPromptNow { .. })
+                ) {
+                    old_flushes += 1;
+                }
+            }
+            let mut new_flushes = 0usize;
+            while let Ok(payload) = rx2.try_recv() {
+                if matches!(
+                    payload,
+                    crate::OutboundPayload::Wire(WireMessage::FlushQueuedPromptNow { .. })
+                ) {
+                    new_flushes += 1;
+                }
+            }
+            (elapsed, res, old_flushes, new_flushes)
+        });
+
+        assert!(flush_res.is_err());
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "generation swap must cancel permit wait immediately, took {elapsed:?}"
+        );
+        assert_eq!(old_flushes, 0);
+        assert_eq!(new_flushes, 0);
+    }
+
+    #[test]
+    fn r5_05_optimistic_enqueue_projection_distinguished_from_authoritative_and_rpc_error_recorded()
+    {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
+        let hid = kp.host_id().expect("hid");
+        let offer = PairingOffer {
+            host_id: hid.clone(),
+            hostname: "r5-05-host".into(),
+            daemon_pubkey_b64: kp.public_key_b64.clone(),
+            direct_endpoints: vec!["ws://127.0.0.1:16873/ws".into()],
+            relay_url: None,
+            pairing_secret: "sec".into(),
+        };
+        core.pair_host(&offer.to_qr_uri().expect("uri"))
+            .expect("pair");
+
+        let (handle, mut rx) = crate::HostSessionHandle::new_test_channel();
+        let session_gen = {
+            let mut guard = core.hosts.write().expect("write");
+            let h = guard.get_mut(&hid).expect("host");
+            h.connecting_in_flight = true;
+            h.session_gen = h.session_gen.wrapping_add(10);
+            h.session = Some(handle);
+            let _ = h.session_gen_tx.send(h.session_gen);
+            h.session_gen
+        };
+        let now = Utc::now();
+        let make_ag = |queued: Vec<QueuedPromptView>| orbit_protocol::AgentSummary {
+            agent_id: "ag_opt".into(),
+            workspace_id: "ws_opt".into(),
+            cwd: "/tmp/ws_opt".into(),
+            title: "Opt Agent".into(),
+            provider: orbit_protocol::ProviderKind::ClaudeCode,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: orbit_protocol::SessionMode::Default,
+            status: AgentStatus::Running {
+                turn_id: "t_run".into(),
+            },
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 1,
+            timeline_epoch: 1,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: std::collections::HashMap::new(),
+            attention: orbit_protocol::AttentionState::None,
+            last_activity_at: Some(now),
+            queued_prompts: queued,
+            read_seq: 1,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        };
+        core.handle_inbound_wire_for_gen(
+            &hid,
+            Some(session_gen),
+            WireMessage::AgentUpdated {
+                agent: make_ag(vec![]),
+            },
+        );
+
+        // 1. Enqueue `q_rej`: before daemon reply, HostDetail marks `is_optimistic = true`.
+        let qid1 = core.enqueue_prompt(
+            &hid,
+            "ag_opt",
+            "rejected item",
+            Some("rejected item".into()),
+            vec![],
+            Some("q_rej".into()),
+        );
+        assert_eq!(qid1, "q_rej");
+        let req_id1 = core.runtime.block_on(async {
+            let wire = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("recv timeout")
+                .expect("wire");
+            match wire {
+                crate::OutboundPayload::Wire(WireMessage::EnqueuePrompt { request_id, .. }) => {
+                    request_id
+                }
+                crate::OutboundPayload::ConfirmedWire(
+                    WireMessage::EnqueuePrompt { request_id, .. },
+                    ack_tx,
+                ) => {
+                    let _ = ack_tx.send(Ok(()));
+                    request_id
+                }
+                other => panic!("expected EnqueuePrompt, got {other:?}"),
+            }
+        });
+
+        let detail_pre = core.host_detail(&hid).expect("detail pre");
+        let ag_pre = detail_pre
+            .agents
+            .iter()
+            .find(|a| a.agent_id == "ag_opt")
+            .expect("ag_opt");
+        assert_eq!(ag_pre.queued_prompts.len(), 1);
+        assert_eq!(ag_pre.queued_prompts[0].queue_id, "q_rej");
+        assert!(
+            ag_pre.queued_prompts[0].is_optimistic,
+            "unconfirmed client-local enqueue MUST have is_optimistic = true"
+        );
+        assert!(ag_pre.rejected_queue_ids.is_empty());
+
+        // 2. Daemon rejects with RpcError -> rolled back AND exposed in `rejected_queue_ids`.
+        core.handle_inbound_wire_for_gen(
+            &hid,
+            Some(session_gen),
+            WireMessage::RpcError {
+                request_id: Some(req_id1),
+                code: "enqueue_failed".into(),
+                message: "policy denied".into(),
+            },
+        );
+        let detail_post_err = core.host_detail(&hid).expect("detail post err");
+        let ag_post_err = detail_post_err
+            .agents
+            .iter()
+            .find(|a| a.agent_id == "ag_opt")
+            .expect("ag_opt");
+        assert!(ag_post_err.queued_prompts.is_empty());
+        assert_eq!(ag_post_err.rejected_queue_ids, vec!["q_rej"]);
+
+        // 3. Enqueue `q_ok` and receive authoritative AgentUpdated -> `is_optimistic = false`.
+        let _ = core.enqueue_prompt(
+            &hid,
+            "ag_opt",
+            "accepted item",
+            Some("accepted item".into()),
+            vec![],
+            Some("q_ok".into()),
+        );
+        core.handle_inbound_wire_for_gen(
+            &hid,
+            Some(session_gen),
+            WireMessage::AgentUpdated {
+                agent: make_ag(vec![QueuedPromptView {
+                    queue_id: "q_ok".into(),
+                    display_text: "accepted item".into(),
+                    badges: vec![],
+                    created_at: now,
+                }]),
+            },
+        );
+        let detail_confirmed = core.host_detail(&hid).expect("detail confirmed");
+        let ag_confirmed = detail_confirmed
+            .agents
+            .iter()
+            .find(|a| a.agent_id == "ag_opt")
+            .expect("ag_opt");
+        assert_eq!(ag_confirmed.queued_prompts.len(), 1);
+        assert_eq!(ag_confirmed.queued_prompts[0].queue_id, "q_ok");
+        assert!(
+            !ag_confirmed.queued_prompts[0].is_optimistic,
+            "daemon-confirmed queue row MUST have is_optimistic = false"
+        );
+    }
+
+    #[test]
+    fn r6_03_disconnect_preserves_optimistic_flag_and_reconnect_empty_snapshot_marks_rejected() {
+        let core = OrbitAppCore::open_in_memory().expect("core");
+        let hid = "h_r6_03".to_string();
+        let (handle1, mut rx1) = crate::HostSessionHandle::new_test_channel();
+        let gen1 = 10u64;
+        {
+            let mut mem = HostMemoryState::new(SavedHostProfile {
+                host_id: hid.clone(),
+                hostname: "R6-03 Host".into(),
+                daemon_pubkey_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: "sec".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                state: HostConnectionState::OnlineDirect,
+                pairing_secret_updated_at_ms: 0,
+            });
+            mem.connecting_in_flight = true;
+            mem.reconnect_scheduled = true;
+            mem.session_gen = gen1;
+            mem.session = Some(handle1);
+            let _ = mem.session_gen_tx.send(gen1);
+            core.hosts.write().expect("write").insert(hid.clone(), mem);
+        }
+        let now = Utc::now();
+        let make_ag = |queued: Vec<QueuedPromptView>| orbit_protocol::AgentSummary {
+            agent_id: "ag_r6_03".into(),
+            workspace_id: "ws_r6_03".into(),
+            cwd: "/tmp/ws_r6_03".into(),
+            title: "R6-03 Agent".into(),
+            provider: orbit_protocol::ProviderKind::ClaudeCode,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: orbit_protocol::SessionMode::Default,
+            status: AgentStatus::Running {
+                turn_id: "t_r6_03".into(),
+            },
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 1,
+            timeline_epoch: 1,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: std::collections::HashMap::new(),
+            attention: orbit_protocol::AttentionState::None,
+            last_activity_at: Some(now),
+            queued_prompts: queued,
+            read_seq: 1,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        };
+        core.handle_inbound_wire_for_gen(
+            &hid,
+            Some(gen1),
+            WireMessage::AgentUpdated {
+                agent: make_ag(vec![]),
+            },
+        );
+
+        // 1. Enqueue `q_drop`: local transport write succeeds, daemon Ack has NOT arrived yet.
+        let _ = core.enqueue_prompt(
+            &hid,
+            "ag_r6_03",
+            "lost across disconnect",
+            Some("lost across disconnect".into()),
+            vec![],
+            Some("q_drop".into()),
+        );
+        core.runtime.block_on(async {
+            let wire = tokio::time::timeout(Duration::from_secs(2), rx1.recv())
+                .await
+                .expect("recv")
+                .expect("wire");
+            if let crate::OutboundPayload::ConfirmedWire(_, ack_tx) = wire {
+                let _ = ack_tx.send(Ok(()));
+            }
+            // Wait deterministically for the transport-write receipt to delete the SQLite outbox
+            // entry (so `has_pending_outbox == false`, matching the exact R6-03 disconnect path).
+            for _ in 0..100 {
+                if core
+                    .store
+                    .has_pending_outbox(&hid)
+                    .is_ok_and(|pending| !pending)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        assert!(
+            !core.store.has_pending_outbox(&hid).expect("outbox check"),
+            "outbox must be drained after transport ConfirmedWire receipt"
+        );
+        let detail_1 = core.host_detail(&hid).expect("detail 1");
+        let ag_1 = detail_1
+            .agents
+            .iter()
+            .find(|a| a.agent_id == "ag_r6_03")
+            .expect("ag_1");
+        assert_eq!(ag_1.queued_prompts.len(), 1);
+        assert!(
+            ag_1.queued_prompts[0].is_optimistic,
+            "HostDetail #1 must mark unconfirmed enqueue as is_optimistic = true"
+        );
+
+        // 2. Production disconnect BEFORE daemon Ack -> pending_queue_adds cleared,
+        //    yet HostDetail #2 MUST STILL mark `q_drop` as `is_optimistic = true` (R6-03)!
+        core.handle_unexpected_disconnect(&hid, Some(gen1));
+        let detail_2 = core.host_detail(&hid).expect("detail 2");
+        let ag_2 = detail_2
+            .agents
+            .iter()
+            .find(|a| a.agent_id == "ag_r6_03")
+            .expect("ag_2");
+        assert_eq!(ag_2.queued_prompts.len(), 1);
+        assert!(
+            ag_2.queued_prompts[0].is_optimistic,
+            "HostDetail #2 after disconnect MUST NEVER downgrade unconfirmed row to is_optimistic = false (R6-03)"
+        );
+
+        // 3. Reconnect on new generation & receive authoritative empty AgentsSnapshot ->
+        //    HostDetail #3 MUST NOT present `q_drop` as confirmed AND marks it in rejected_queue_ids!
+        let (handle2, _rx2) = crate::HostSessionHandle::new_test_channel();
+        let gen2 = {
+            let mut guard = core.hosts.write().expect("write");
+            let h = guard.get_mut(&hid).expect("host");
+            h.profile.state = HostConnectionState::OnlineDirect;
+            h.session_gen = h.session_gen.wrapping_add(1);
+            h.session = Some(handle2);
+            let _ = h.session_gen_tx.send(h.session_gen);
+            h.session_gen
+        };
+        core.handle_inbound_wire_for_gen(
+            &hid,
+            Some(gen2),
+            WireMessage::AgentsSnapshot {
+                request_id: Uuid::new_v4(),
+                agents: vec![make_ag(vec![])],
+            },
+        );
+        let detail_3 = core.host_detail(&hid).expect("detail 3");
+        let ag_3 = detail_3
+            .agents
+            .iter()
+            .find(|a| a.agent_id == "ag_r6_03")
+            .expect("ag_3");
+        assert!(ag_3.queued_prompts.is_empty());
+        assert_eq!(
+            ag_3.rejected_queue_ids,
+            vec!["q_drop"],
+            "HostDetail #3 after reconnect empty snapshot must mark lost unconfirmed enqueue rejected for retry (R6-03)"
+        );
+    }
+
+    #[test]
+    fn r6_04_send_prompt_with_behavior_and_id_async_awaits_ack_and_rolls_back_on_rpc_error() {
+        let core = OrbitAppCore::open_in_memory().expect("core");
+        let hid = "h_r6_04".to_string();
+        let (handle, mut rx) = crate::HostSessionHandle::new_test_channel();
+        let session_gen = 10u64;
+        {
+            let mut mem = HostMemoryState::new(SavedHostProfile {
+                host_id: hid.clone(),
+                hostname: "R6-04 Host".into(),
+                daemon_pubkey_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: "sec".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                state: HostConnectionState::OnlineDirect,
+                pairing_secret_updated_at_ms: 0,
+            });
+            mem.connecting_in_flight = true;
+            mem.reconnect_scheduled = true;
+            mem.session_gen = session_gen;
+            mem.session = Some(handle);
+            let _ = mem.session_gen_tx.send(session_gen);
+            core.hosts.write().expect("write").insert(hid.clone(), mem);
+        }
+        let err = core.runtime.block_on(async {
+            let send_fut = core.send_prompt_with_behavior_and_id_async(
+                &hid,
+                "ag_r6_04",
+                "steer retry",
+                Some("steer retry".into()),
+                vec![],
+                ActiveTurnBehavior::Steer,
+                Some("u_q_r6_04".into()),
+            );
+            let reject_fut = async {
+                let wire = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("recv")
+                    .expect("wire");
+                let req_id = match wire {
+                    crate::OutboundPayload::Wire(WireMessage::SendPrompt {
+                        request_id,
+                        active_turn_behavior,
+                        message_id,
+                        ..
+                    }) => {
+                        assert_eq!(active_turn_behavior, ActiveTurnBehavior::Steer);
+                        assert_eq!(message_id.as_deref(), Some("u_q_r6_04"));
+                        request_id
+                    }
+                    other => panic!("expected Wire(SendPrompt), got {other:?}"),
+                };
+                // Reject with RpcError -> future MUST return Err (NOT synchronous Ok) (R6-04).
+                core.handle_inbound_wire_for_gen(
+                    &hid,
+                    Some(session_gen),
+                    WireMessage::RpcError {
+                        request_id: Some(req_id),
+                        code: "steer_denied".into(),
+                        message: "rejected by daemon".into(),
+                    },
+                );
+            };
+            let (res, ()) = tokio::join!(send_fut, reject_fut);
+            res.expect_err("RpcError must reject send_prompt_with_behavior_and_id_async")
+        });
+        assert!(err.contains("rejected by daemon"));
+    }
+
+    #[test]
+    fn r8_02_delayed_turn_recovery_groups_subsequent_live_reply_under_original_turn() {
+        let now = Utc::now();
+        let mk_ev = |seq: u64, turn_id: &str, payload: TimelinePayload| TimelineEvent {
+            agent_id: "ag_r8_02".into(),
+            seq,
+            epoch: 1,
+            turn_id: Some(turn_id.to_string()),
+            timestamp: now,
+            payload,
+        };
+        let events = vec![
+            mk_ev(
+                1,
+                "turn_b",
+                TimelinePayload::UserPrompt {
+                    message_id: "u_b".into(),
+                    text: "Prompt B".into(),
+                    badges: vec![],
+                },
+            ),
+            mk_ev(
+                2,
+                "turn_b",
+                TimelinePayload::AssistantMessage {
+                    item_id: "asst_b1".into(),
+                    text: "new-reply".into(),
+                    streaming: false,
+                },
+            ),
+            mk_ev(
+                3,
+                "turn_a",
+                TimelinePayload::UserPrompt {
+                    message_id: "u_q_a".into(),
+                    text: "Prompt A".into(),
+                    badges: vec![],
+                },
+            ),
+            mk_ev(
+                4,
+                "turn_a",
+                TimelinePayload::AssistantMessage {
+                    item_id: "asst_a1".into(),
+                    text: "old-reply".into(),
+                    streaming: false,
+                },
+            ),
+            mk_ev(
+                5,
+                "turn_b",
+                TimelinePayload::AssistantMessage {
+                    item_id: "asst_b2".into(),
+                    text: "b-later-final".into(),
+                    streaming: false,
+                },
+            ),
+        ];
+
+        let extract_assistant_texts = |turn: &stage::StageTurnView| -> Vec<String> {
+            turn.live_segments
+                .iter()
+                .filter_map(|seg| match seg {
+                    stage::TurnLiveSegmentView::AssistantMessage {
+                        item: TimelineItemView::AssistantMessage { text, .. },
+                        ..
+                    } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. Batch projection via `project_timeline_items` + `process_timeline_turns_slice`:
+        let projected = project_timeline_items(&events, Some("/repo"));
+        let turns = stage::process_timeline_turns_slice(&projected, 0, 0, Some("/repo")).turns;
+        assert_eq!(turns.len(), 2);
+        assert_eq!(
+            extract_assistant_texts(&turns[0]),
+            vec!["new-reply".to_string(), "b-later-final".to_string()]
+        );
+        assert_eq!(
+            extract_assistant_texts(&turns[1]),
+            vec!["old-reply".to_string()]
+        );
+
+        // 2. Live incremental `OrbitAppCore` projection (event-by-event `TimelineLive` with
+        // tail widening on seq 5):
+        let core = OrbitAppCore::open_in_memory().expect("core");
+        let hid = "host_r8_02".to_string();
+        let (handle, _rx) = crate::HostSessionHandle::new_test_channel();
+        let session_gen = 1u64;
+        {
+            let mut mem = HostMemoryState::new(SavedHostProfile {
+                host_id: hid.clone(),
+                hostname: "R8-02 Host".into(),
+                daemon_pubkey_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: "sec".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                state: HostConnectionState::OnlineDirect,
+                pairing_secret_updated_at_ms: 0,
+            });
+            mem.session_gen = session_gen;
+            mem.session = Some(handle);
+            let _ = mem.session_gen_tx.send(session_gen);
+            core.hosts.write().expect("write").insert(hid.clone(), mem);
+        }
+        core.handle_inbound_wire_for_gen(
+            &hid,
+            Some(session_gen),
+            WireMessage::AgentsSnapshot {
+                request_id: Uuid::new_v4(),
+                agents: vec![AgentSummary {
+                    agent_id: "ag_r8_02".into(),
+                    workspace_id: "ws_1".into(),
+                    cwd: "/repo".into(),
+                    title: "R8-02 Agent".into(),
+                    provider: ProviderKind::ClaudeCode,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::Default,
+                    status: AgentStatus::Running {
+                        turn_id: "turn_b".into(),
+                    },
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    latest_seq: 0,
+                    timeline_epoch: 1,
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: AttentionState::None,
+                    last_activity_at: Some(now),
+                    queued_prompts: vec![],
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                }],
+            },
+        );
+        // Deliver seq 1..4 first and project stage so cached turns = [Turn B, Turn A].
+        for ev in &events[..4] {
+            core.handle_inbound_wire_for_gen(
+                &hid,
+                Some(session_gen),
+                WireMessage::TimelineLive { event: ev.clone() },
+            );
+        }
+        let mid_stage = core.agent_stage_delta(&hid, "ag_r8_02", 0);
+        assert_eq!(mid_stage.total_turn_count, 2);
+
+        // Now deliver seq 5 (`b-later-final`, `turn_id = Some("turn_b")`) incrementally!
+        core.handle_inbound_wire_for_gen(
+            &hid,
+            Some(session_gen),
+            WireMessage::TimelineLive {
+                event: events[4].clone(),
+            },
+        );
+        let live_stage = core.agent_stage_delta(&hid, "ag_r8_02", mid_stage.revision);
+        assert_eq!(
+            live_stage.replace_from_turn_index, 0,
+            "incremental delta MUST widen replace_from_turn_index back to Turn B (0)"
+        );
+        assert_eq!(live_stage.changed_turns.len(), 2);
+        assert_eq!(
+            extract_assistant_texts(&live_stage.changed_turns[0]),
+            vec!["new-reply".to_string(), "b-later-final".to_string()],
+            "incremental OrbitAppCore stage MUST attach b-later-final back to Turn B (R8-02)"
+        );
+        assert_eq!(
+            extract_assistant_texts(&live_stage.changed_turns[1]),
+            vec!["old-reply".to_string()],
+            "Turn A MUST contain ONLY old-reply (R8-02)"
+        );
+
+        // 3. R9-02 Counterexample ①: seq 6 is a normal Turn C UserPrompt -> incremental delta
+        // MUST match full cold projection turn-by-turn (b-later-final ONLY in B, NEVER duplicated in A!).
+        let seq6_turn_c = mk_ev(
+            6,
+            "turn_c",
+            TimelinePayload::UserPrompt {
+                message_id: "u_c".into(),
+                text: "Prompt C".into(),
+                badges: vec![],
+            },
+        );
+        core.handle_inbound_wire_for_gen(
+            &hid,
+            Some(session_gen),
+            WireMessage::TimelineLive {
+                event: seq6_turn_c.clone(),
+            },
+        );
+        let inc_c_delta = core.agent_stage_delta(&hid, "ag_r8_02", live_stage.revision);
+        assert_eq!(
+            inc_c_delta.replace_from_turn_index, 0,
+            "seq 6 Turn C MUST fixpoint-widen back to Turn B (0) because seq 5 in suffix belongs to B (R9-02)"
+        );
+        let inc_c_full = core.agent_stage_delta(&hid, "ag_r8_02", 0);
+        let mut events_with_c = events.clone();
+        events_with_c.push(seq6_turn_c);
+        let cold_c = stage::process_timeline_turns_slice(
+            &project_timeline_items(&events_with_c, Some("/repo")),
+            0,
+            0,
+            Some("/repo"),
+        )
+        .turns;
+        assert_eq!(inc_c_full.changed_turns.len(), 3);
+        assert_eq!(cold_c.len(), 3);
+        for (idx, (inc_turn, cold_turn)) in inc_c_full
+            .changed_turns
+            .iter()
+            .zip(cold_c.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                extract_assistant_texts(inc_turn),
+                extract_assistant_texts(cold_turn),
+                "R9-02 Turn C counterexample: incremental turn {idx} MUST equal cold turn {idx}"
+            );
+        }
+        assert_eq!(
+            extract_assistant_texts(&inc_c_full.changed_turns[0]),
+            vec!["new-reply".to_string(), "b-later-final".to_string()]
+        );
+        assert_eq!(
+            extract_assistant_texts(&inc_c_full.changed_turns[1]),
+            vec!["old-reply".to_string()]
+        );
+        assert!(extract_assistant_texts(&inc_c_full.changed_turns[2]).is_empty());
+
+        // 4. R9-02 Counterexample ②: fresh core with seq 1..=5, then seq 6 is a subsequent
+        // Turn A assistant reply (`a-later-final`) -> incremental MUST equal cold turn-by-turn!
+        let core2 = OrbitAppCore::open_in_memory().expect("core2");
+        let (handle2, _rx2) = crate::HostSessionHandle::new_test_channel();
+        {
+            let mut mem = HostMemoryState::new(SavedHostProfile {
+                host_id: hid.clone(),
+                hostname: "R9-02 Host".into(),
+                daemon_pubkey_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: "sec".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                state: HostConnectionState::OnlineDirect,
+                pairing_secret_updated_at_ms: 0,
+            });
+            mem.session_gen = session_gen;
+            mem.session = Some(handle2);
+            let _ = mem.session_gen_tx.send(session_gen);
+            core2.hosts.write().expect("write").insert(hid.clone(), mem);
+        }
+        core2.handle_inbound_wire_for_gen(
+            &hid,
+            Some(session_gen),
+            WireMessage::AgentsSnapshot {
+                request_id: Uuid::new_v4(),
+                agents: vec![AgentSummary {
+                    agent_id: "ag_r8_02".into(),
+                    workspace_id: "ws_1".into(),
+                    cwd: "/repo".into(),
+                    title: "R9-02 Agent".into(),
+                    provider: ProviderKind::ClaudeCode,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::Default,
+                    status: AgentStatus::Running {
+                        turn_id: "turn_b".into(),
+                    },
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    latest_seq: 0,
+                    timeline_epoch: 1,
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: AttentionState::None,
+                    last_activity_at: Some(now),
+                    queued_prompts: vec![],
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                }],
+            },
+        );
+        for ev in &events {
+            core2.handle_inbound_wire_for_gen(
+                &hid,
+                Some(session_gen),
+                WireMessage::TimelineLive { event: ev.clone() },
+            );
+            let _ = core2.agent_stage_delta(&hid, "ag_r8_02", 0);
+        }
+        let rev_before_a2 = core2.agent_stage_delta(&hid, "ag_r8_02", 0).revision;
+        let seq6_turn_a_reply = mk_ev(
+            6,
+            "turn_a",
+            TimelinePayload::AssistantMessage {
+                item_id: "asst_a2".into(),
+                text: "a-later-final".into(),
+                streaming: false,
+            },
+        );
+        core2.handle_inbound_wire_for_gen(
+            &hid,
+            Some(session_gen),
+            WireMessage::TimelineLive {
+                event: seq6_turn_a_reply.clone(),
+            },
+        );
+        let inc_a2_delta = core2.agent_stage_delta(&hid, "ag_r8_02", rev_before_a2);
+        assert_eq!(
+            inc_a2_delta.replace_from_turn_index, 0,
+            "seq 6 Turn A reply MUST fixpoint-widen back to Turn B (0) (R9-02)"
+        );
+        let inc_a2_full = core2.agent_stage_delta(&hid, "ag_r8_02", 0);
+        let mut events_with_a2 = events.clone();
+        events_with_a2.push(seq6_turn_a_reply);
+        let cold_a2 = stage::process_timeline_turns_slice(
+            &project_timeline_items(&events_with_a2, Some("/repo")),
+            0,
+            0,
+            Some("/repo"),
+        )
+        .turns;
+        assert_eq!(inc_a2_full.changed_turns.len(), 2);
+        assert_eq!(cold_a2.len(), 2);
+        for (idx, (inc_turn, cold_turn)) in inc_a2_full
+            .changed_turns
+            .iter()
+            .zip(cold_a2.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                extract_assistant_texts(inc_turn),
+                extract_assistant_texts(cold_turn),
+                "R9-02 Turn A reply counterexample: incremental turn {idx} MUST equal cold turn {idx}"
+            );
+        }
+        assert_eq!(
+            extract_assistant_texts(&inc_a2_full.changed_turns[0]),
+            vec!["new-reply".to_string(), "b-later-final".to_string()]
+        );
+        assert_eq!(
+            extract_assistant_texts(&inc_a2_full.changed_turns[1]),
+            vec!["old-reply".to_string(), "a-later-final".to_string()]
         );
     }
 }

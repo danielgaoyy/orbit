@@ -24,8 +24,10 @@ fn recorded_frames_drive_scoped_invalidation_and_delta_pulls() {
     });
     let fixture = include_str!("../../../apps/harmony/contract/fixtures/AgentStageDeltaView.json");
     let first: AgentStageDeltaView = serde_json::from_str(fixture).expect("stage fixture");
+    let base_revision = first.revision;
+    let next_revision = base_revision + 1;
     let mut second = first.clone();
-    second.revision += 1;
+    second.revision = next_revision;
     second.reset = false;
     second.replace_from_turn_index = 1;
     second.total_turn_count = 2;
@@ -34,7 +36,7 @@ fn recorded_frames_drive_scoped_invalidation_and_delta_pulls() {
     facade
         .debug_replay_stage_deltas_json("host", "agent", &frames)
         .expect("start replay");
-    for revision in [2, 3] {
+    for revision in [base_revision, next_revision] {
         let event: Value = serde_json::from_str(
             &rx.recv_timeout(Duration::from_secs(2))
                 .expect("timeline callback"),
@@ -54,8 +56,15 @@ fn recorded_frames_drive_scoped_invalidation_and_delta_pulls() {
         .expect("stage delta")
     };
     assert_eq!(pull("host", "agent", 0).changed_turns.len(), 2);
-    assert_eq!(pull("host", "agent", 2).replace_from_turn_index, 1);
-    assert!(pull("host", "agent", 3).changed_turns.is_empty());
+    assert_eq!(
+        pull("host", "agent", base_revision).replace_from_turn_index,
+        1
+    );
+    assert!(
+        pull("host", "agent", next_revision)
+            .changed_turns
+            .is_empty()
+    );
     assert_eq!(pull("other", "agent", 0).total_turn_count, 0);
     assert_eq!(pull("host", "other", 0).total_turn_count, 0);
     let request = json!({"host_id":"host","agent_id":"agent","turn_limit":1});

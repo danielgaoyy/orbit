@@ -8,6 +8,7 @@
           "inline_code": false,
           "italic": false,
           "link_url": null,
+          "math_complex": false,
           "strikethrough": false,
           "text": "Finished."
         }
@@ -19,5 +20,6 @@
   "seq": 3,
   "streaming": false,
   "text": "Finished.",
-  "timestamp_ms": 75
+  "timestamp_ms": 75,
+  "turn_id": "turn-0"
 }

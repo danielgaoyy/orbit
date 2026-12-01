@@ -714,7 +714,25 @@ impl OrbitStore {
             return Ok(());
         }
 
-        bind_vals.push(SqlValue::Text(Utc::now().to_rfc3339()));
+        let mut ts_fields: Vec<&str> = Vec::new();
+        if model.is_some() {
+            ts_fields.push("model");
+        }
+        if effort.is_some() {
+            ts_fields.push("effort");
+        }
+        if mode.is_some() {
+            ts_fields.push("mode");
+        }
+        if fast_mode.is_some() {
+            ts_fields.push("fast_mode");
+        }
+        let now_str = if ts_fields.is_empty() {
+            Utc::now().to_rfc3339()
+        } else {
+            Self::next_monotonic_field_timestamp_tx(&tx, agent_id, &ts_fields)?
+        };
+        bind_vals.push(SqlValue::Text(now_str.clone()));
         set_clauses.push(format!("updated_at = ?{}", bind_vals.len()));
         bind_vals.push(SqlValue::Text(agent_id.to_string()));
         let sql = format!(
@@ -723,6 +741,28 @@ impl OrbitStore {
             bind_vals.len()
         );
         tx.execute(&sql, rusqlite::params_from_iter(bind_vals))?;
+        if model.is_some() || effort.is_some() || mode.is_some() || fast_mode.is_some() {
+            let ver = Self::allocate_next_field_version_tx(&tx)?;
+            if model.is_some() {
+                Self::advance_agent_field_version_tx(&tx, agent_id, "model", ver, &now_str, "")?;
+            }
+            if effort.is_some() {
+                Self::advance_agent_field_version_tx(&tx, agent_id, "effort", ver, &now_str, "")?;
+            }
+            if mode.is_some() {
+                Self::advance_agent_field_version_tx(&tx, agent_id, "mode", ver, &now_str, "")?;
+            }
+            if fast_mode.is_some() {
+                Self::advance_agent_field_version_tx(
+                    &tx,
+                    agent_id,
+                    "fast_mode",
+                    ver,
+                    &now_str,
+                    "",
+                )?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1344,9 +1384,55 @@ impl OrbitStore {
         &self,
         desc: &ProviderSubagentDescriptor,
     ) -> Result<(), StoreError> {
-        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let _ = self.upsert_provider_subagent_inner(desc, None)?;
+        Ok(())
+    }
+
+    /// Atomically upserts a provider subagent descriptor AND advances
+    /// `pending_turn_replay_checkpoints` in ONE SQLite transaction (R11-04).
+    /// Returns `Ok(false)` when `spill_index` was already committed earlier.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_provider_subagent_with_replay_checkpoint(
+        &self,
+        desc: &ProviderSubagentDescriptor,
+        agent_id: &str,
+        message_id: &str,
+        checkpoint_turn_id: &str,
+        spill_index: u64,
+        next_byte_offset: u64,
+    ) -> Result<bool, StoreError> {
+        self.upsert_provider_subagent_inner(
+            desc,
+            Some((
+                agent_id,
+                message_id,
+                checkpoint_turn_id,
+                spill_index,
+                next_byte_offset,
+            )),
+        )
+    }
+
+    fn upsert_provider_subagent_inner(
+        &self,
+        desc: &ProviderSubagentDescriptor,
+        replay_cp: Option<(&str, &str, &str, u64, u64)>,
+    ) -> Result<bool, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        if let Some((cp_agent_id, cp_msg_id, _, spill_index, _)) = replay_cp
+            && Self::replay_checkpoint_already_committed_in_tx(
+                &tx,
+                cp_agent_id,
+                cp_msg_id,
+                spill_index,
+            )?
+        {
+            tx.commit()?;
+            return Ok(false);
+        }
         let status_json = serde_json::to_string(&desc.status)?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO provider_subagents (
                 parent_agent_id, subagent_id, parent_subagent_id, title, subtitle, model,
                 status_json, created_at, updated_at
@@ -1375,7 +1461,15 @@ impl OrbitStore {
                 desc.updated_at.to_rfc3339(),
             ],
         )?;
-        Ok(())
+        if let Some((cp_agent_id, msg_id, cp_tid, spill_index, next_byte_offset)) = replay_cp {
+            Self::upsert_replay_checkpoint_in_tx(
+                &tx,
+                cp_agent_id,
+                Some((msg_id, cp_tid, spill_index, next_byte_offset)),
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn list_provider_subagents(
@@ -1553,8 +1647,72 @@ impl OrbitStore {
         subagent_id: &str,
         payload: TimelinePayload,
     ) -> Result<(ProviderSubagentEvent, bool), StoreError> {
+        let (ev_opt, mutated) = self.append_provider_subagent_event_upsert_inner(
+            parent_agent_id,
+            subagent_id,
+            payload,
+            None,
+        )?;
+        let ev = ev_opt.ok_or_else(|| {
+            StoreError::InvalidArgument(
+                "uncheckpointed provider subagent timeline append returned None".into(),
+            )
+        })?;
+        Ok((ev, mutated))
+    }
+
+    /// Appends/upserts a provider subagent timeline event AND advances
+    /// `pending_turn_replay_checkpoints` in ONE atomic SQLite transaction (R11-04).
+    ///
+    /// If checkpoint persistence fails, the entire SQLite transaction rolls back so the retry
+    /// commits both the event (`mutated == true`) and checkpoint together and emits exactly one
+    /// `ProviderSubagentTimelineLive` broadcast. Returns `Ok(None)` when `spill_index` was already
+    /// committed earlier.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_provider_subagent_timeline_event_with_replay_checkpoint(
+        &self,
+        parent_agent_id: &str,
+        subagent_id: &str,
+        payload: TimelinePayload,
+        message_id: &str,
+        checkpoint_turn_id: &str,
+        spill_index: u64,
+        next_byte_offset: u64,
+    ) -> Result<Option<(ProviderSubagentEvent, bool)>, StoreError> {
+        let (ev_opt, mutated) = self.append_provider_subagent_event_upsert_inner(
+            parent_agent_id,
+            subagent_id,
+            payload,
+            Some((
+                message_id,
+                checkpoint_turn_id,
+                spill_index,
+                next_byte_offset,
+            )),
+        )?;
+        Ok(ev_opt.map(|ev| (ev, mutated)))
+    }
+
+    fn append_provider_subagent_event_upsert_inner(
+        &self,
+        parent_agent_id: &str,
+        subagent_id: &str,
+        payload: TimelinePayload,
+        replay_cp: Option<(&str, &str, u64, u64)>,
+    ) -> Result<(Option<ProviderSubagentEvent>, bool), StoreError> {
         let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some((cp_msg_id, _, spill_index, _)) = replay_cp
+            && Self::replay_checkpoint_already_committed_in_tx(
+                &tx,
+                parent_agent_id,
+                cp_msg_id,
+                spill_index,
+            )?
+        {
+            tx.commit()?;
+            return Ok((None, false));
+        }
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         let payload_json = serde_json::to_string(&payload)?;
@@ -1581,15 +1739,16 @@ impl OrbitStore {
                 .optional()?;
             if let Some((existing_seq, existing_json, existing_ts)) = existing {
                 if existing_json == payload_json {
+                    Self::upsert_replay_checkpoint_in_tx(&tx, parent_agent_id, replay_cp)?;
                     tx.commit()?;
                     return Ok((
-                        ProviderSubagentEvent {
+                        Some(ProviderSubagentEvent {
                             seq: existing_seq as u64,
                             parent_agent_id: parent_agent_id.to_string(),
                             subagent_id: subagent_id.to_string(),
                             timestamp: parse_ts(&existing_ts),
                             payload,
-                        },
+                        }),
                         false,
                     ));
                 }
@@ -1611,15 +1770,16 @@ impl OrbitStore {
                         }
                     )
                 {
+                    Self::upsert_replay_checkpoint_in_tx(&tx, parent_agent_id, replay_cp)?;
                     tx.commit()?;
                     return Ok((
-                        ProviderSubagentEvent {
+                        Some(ProviderSubagentEvent {
                             seq: existing_seq as u64,
                             parent_agent_id: parent_agent_id.to_string(),
                             subagent_id: subagent_id.to_string(),
                             timestamp: parse_ts(&existing_ts),
                             payload: existing_payload,
-                        },
+                        }),
                         false,
                     ));
                 }
@@ -1629,15 +1789,16 @@ impl OrbitStore {
                      WHERE seq = ?3",
                     params![payload_json, next_updated_seq, existing_seq],
                 )?;
+                Self::upsert_replay_checkpoint_in_tx(&tx, parent_agent_id, replay_cp)?;
                 tx.commit()?;
                 return Ok((
-                    ProviderSubagentEvent {
+                    Some(ProviderSubagentEvent {
                         seq: existing_seq as u64,
                         parent_agent_id: parent_agent_id.to_string(),
                         subagent_id: subagent_id.to_string(),
                         timestamp: parse_ts(&existing_ts),
                         payload,
-                    },
+                    }),
                     true,
                 ));
             } else {
@@ -1661,15 +1822,16 @@ impl OrbitStore {
                         "UPDATE provider_subagent_events SET dedupe_key = ?1 WHERE seq = ?2",
                         params![dkey, legacy_seq],
                     );
+                    Self::upsert_replay_checkpoint_in_tx(&tx, parent_agent_id, replay_cp)?;
                     tx.commit()?;
                     return Ok((
-                        ProviderSubagentEvent {
+                        Some(ProviderSubagentEvent {
                             seq: legacy_seq as u64,
                             parent_agent_id: parent_agent_id.to_string(),
                             subagent_id: subagent_id.to_string(),
                             timestamp: parse_ts(&legacy_ts),
                             payload,
-                        },
+                        }),
                         false,
                     ));
                 }
@@ -1696,15 +1858,16 @@ impl OrbitStore {
                 params![seq as i64, seq as i64],
             )?;
         }
+        Self::upsert_replay_checkpoint_in_tx(&tx, parent_agent_id, replay_cp)?;
         tx.commit()?;
         Ok((
-            ProviderSubagentEvent {
+            Some(ProviderSubagentEvent {
                 seq,
                 parent_agent_id: parent_agent_id.to_string(),
                 subagent_id: subagent_id.to_string(),
                 timestamp: now,
                 payload,
-            },
+            }),
             true,
         ))
     }

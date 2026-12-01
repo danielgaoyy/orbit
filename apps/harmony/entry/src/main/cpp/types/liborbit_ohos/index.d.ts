@@ -57,11 +57,11 @@ export class OrbitHarmonyCore {
   openAgentTimeline(hostId: string, agentId: string): void;
   loadOlderAgentTimeline(hostId: string, agentId: string, limitEvents: number): boolean;
   sendPrompt(hostId: string, agentId: string, prompt: string): void;
-  sendPromptWithMeta(hostId: string, agentId: string, prompt: string, displayPrompt?: string | null, badgesJson?: string | null): void;
+  sendPromptWithMeta(hostId: string, agentId: string, prompt: string, displayPrompt?: string | null, badgesJson?: string | null, messageId?: string | null): Promise<void>;
   enqueuePrompt(hostId: string, agentId: string, prompt: string, displayPrompt?: string | null, badgesJson?: string | null, queueId?: string | null): string;
-  removeQueuedPrompt(hostId: string, agentId: string, queueId: string): void;
-  flushQueuedPromptNow(hostId: string, agentId: string, queueId: string): void;
-  reorderQueuedPrompts(hostId: string, agentId: string, queueIdsJson: string): void;
+  removeQueuedPrompt(hostId: string, agentId: string, queueId: string): Promise<void>;
+  flushQueuedPromptNow(hostId: string, agentId: string, queueId: string): Promise<void>;
+  reorderQueuedPrompts(hostId: string, agentId: string, queueIdsJson: string): Promise<void>;
   interruptAgent(hostId: string, agentId: string): void;
   interruptAgentAndContinue(hostId: string, agentId: string): void;
   setSessionMode(hostId: string, agentId: string, mode: string): void;
@@ -72,7 +72,7 @@ export class OrbitHarmonyCore {
   unarchiveAgent(hostId: string, agentId: string): void;
   deleteAgent(hostId: string, agentId: string): void;
   resolvePermission(hostId: string, agentId: string, permissionRequestId: string, decision: string): void;
-  answerQuestion(hostId: string, agentId: string, questionRequestId: string, answersJson: string): void;
+  answerQuestion(hostId: string, agentId: string, questionRequestId: string, answersJson: string): Promise<void>;
   fetchGitStatus(hostId: string, cwd: string): void;
   fetchGitDiff(hostId: string, cwd: string, path: string | null | undefined, staged: boolean): void;
   fetchWorkspaceFiles(hostId: string, cwd: string): void;
@@ -227,7 +227,13 @@ export class OrbitHarmonyCore {
   static openInMemory(): OrbitHarmonyCore;
   subscribe(callback: (err: Error | null, payloadJson: string) => void): void;
   subscribeCoalesced(minIntervalMs: number, callback: (err: Error | null, payloadJson: string) => void): void;
+  sendPromptWithBehaviorJson(reqJson: string): Promise<void>;
+  getControlOperationStatusJson(hostId: string, opId: string): Promise<string>;
   debugReplayStageDeltasJson(hostId: string, agentId: string, framesJson: string): void;
+  compactAgentContextJson(hostId: string, agentId: string): Promise<void>;
+  getContextOccupancyJson(hostId: string, agentId: string): Promise<string>;
+  previewRewindAgentJson(hostId: string, agentId: string, toSeq: number): Promise<string>;
+  updateAgentJson(reqJson: string): void;
   personalAgentBriefingJson(primaryRouterHostId?: string | null): string;
   agentStageTurnsSliceJson(hostId: string, agentId: string, startTurnIndex: number, count: number): string;
   listPersonalAgentActivityJson(hostId: string, limit: number, sinceMs?: number | null): Promise<string>;

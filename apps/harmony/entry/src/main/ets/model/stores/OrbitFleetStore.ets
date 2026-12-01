@@ -37,6 +37,23 @@ export class OrbitFleetStore {
   private bridge: OrbitFleetBridge | null = null;
   private fleetGen: number = 0;
   private hostGen: number = 0;
+  private hostGenById: Map<string, number> = new Map<string, number>();
+
+  public bumpHostDetailGeneration(hostId: string): number {
+    if (hostId.length === 0) {
+      return 0;
+    }
+    const next = (this.hostGenById.get(hostId) ?? 0) + 1;
+    this.hostGenById.set(hostId, next);
+    if (hostId === this.selectedHostId) {
+      this.hostGen += 1;
+    }
+    return next;
+  }
+
+  public getHostDetailGeneration(hostId: string): number {
+    return this.hostGenById.get(hostId) ?? 0;
+  }
   private sidebarGen: number = 0;
 
   public bindBridge(bridge: OrbitFleetBridge | null): void {
@@ -182,9 +199,7 @@ export class OrbitFleetStore {
     if (this.bridge === null || hostId.length === 0) {
       return null;
     }
-    if (hostId === this.selectedHostId) {
-      this.hostGen += 1;
-    }
+    this.bumpHostDetailGeneration(hostId);
     try {
       const detail = JSON.parse(this.bridge.hostDetailJson(hostId)) as HostDetailDto | null;
       if (detail !== null) {
@@ -207,12 +222,15 @@ export class OrbitFleetStore {
       return null;
     }
     const isSelected = hostId === this.selectedHostId;
-    if (isSelected) {
-      this.hostGen += 1;
-    }
+    const reqHostGen = this.bumpHostDetailGeneration(hostId);
     const reqGen = this.hostGen;
     try {
       const raw = await this.bridge.hostDetailJsonAsync(hostId);
+      // Drop stale HostDetail responses whenever a newer reload or local mutation advanced
+      // this host's generation so out-of-order snapshots never overwrite newer state (R3-06).
+      if ((this.hostGenById.get(hostId) ?? 0) !== reqHostGen) {
+        return null;
+      }
       const detail = JSON.parse(raw) as HostDetailDto | null;
       if (detail !== null) {
         this.hostDetailById.set(hostId, detail);

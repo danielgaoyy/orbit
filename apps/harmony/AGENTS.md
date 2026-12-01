@@ -22,3 +22,4 @@
    ```
 
 8. **状态拉取与恢复**。Fleet、Host、Sidebar 和 Stage 的大载荷使用异步 N-API。Stage 按 `(host_id, agent_id)` 保存两个 revision 与窗口起点，`aux_unchanged` 时复用五个辅助字段。普通 `fleet_changed` 只刷新 Fleet 与 Briefing；收到 `resync_required` 时按可见 scope 重新拉取。SQLite 以单键 `orbit.drafts.v1` 保存整个草稿包，包内使用会话键 `${hostId}::${agentId}` 或新会话键 `draft::${hostId}`。详见[客户端桥接契约](../../docs/CLIENT_BRIDGE_ARCHITECTURE.md#harmonyos-n-api)。
+9. **列表零 WebView 与渲染红线**：Stage 列表项（`StreamStage`、`StageTurnView`、`RichMarkdownView`、`DiagramBlockView`）严禁出现 `<Web>` 实例或在 `build()` 中执行 FFI / 正则 / `split` / `sort`。Diagram 使用持久化目录对账的 `OrbitDiagramSvgCache`（`context.cacheDir/diagrams/<sha1>.svg` + `index.json` 原子写入，冷启与 `onMemoryLevel` 严格收敛至 ≤48 / ≤8 项）配合原生 `Image` 渲染；复杂 LaTeX 与图表放大统一复用根级懒加载全局唯一 `OrbitWebviewHost`；剪贴板图片粘贴统一走 `PasteButton` 安全控件并冻结会话快照。

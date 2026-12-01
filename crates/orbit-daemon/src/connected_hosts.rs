@@ -633,6 +633,7 @@ fn extract_response_request_id(msg: &WireMessage) -> Option<Uuid> {
         | WireMessage::LspWorkspaceEditResponse { request_id, .. }
         | WireMessage::UsageInsightsResponse { request_id, .. }
         | WireMessage::ContextOccupancyResponse { request_id, .. }
+        | WireMessage::ControlOperationStatus { request_id, .. }
         | WireMessage::LifecycleHooksSnapshot { request_id, .. }
         | WireMessage::HookTestResultResponse { request_id, .. }
         | WireMessage::ConditionalTimerCreated { request_id, .. }

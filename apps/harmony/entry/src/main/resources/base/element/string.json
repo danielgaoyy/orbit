@@ -178,6 +178,10 @@
     { "name": "sidebar_needs_attention", "value": "Needs Attention" },
     { "name": "sidebar_pinned", "value": "Pinned" },
     { "name": "sidebar_projects", "value": "Projects" },
-    { "name": "settings_upgrade_daemon", "value": "Upgrade Daemon Over Wire" }
+    { "name": "settings_upgrade_daemon", "value": "Upgrade Daemon Over Wire" },
+    { "name": "stage_stalled_hint", "value": "No visible progress for over 2 minutes" },
+    { "name": "stage_thinking_active", "value": "Thinking…" },
+    { "name": "stage_thinking_prefix", "value": "Thinking" },
+    { "name": "stage_thought_settled", "value": "Thought" }
   ]
 }

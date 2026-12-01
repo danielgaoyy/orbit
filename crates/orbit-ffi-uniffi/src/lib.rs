@@ -1351,6 +1351,17 @@ impl From<orbit_protocol::QueuedPromptView> for FfiQueuedPrompt {
     }
 }
 
+impl From<orbit_client_core::viewmodel::AgentQueuedPromptView> for FfiQueuedPrompt {
+    fn from(q: orbit_client_core::viewmodel::AgentQueuedPromptView) -> Self {
+        Self {
+            queue_id: q.queue_id,
+            display_text: q.display_text,
+            badges: q.badges.into_iter().map(Into::into).collect(),
+            created_at_rfc3339: q.created_at.to_rfc3339(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiAgentCard {
     pub agent_id: String,
@@ -2351,6 +2362,7 @@ impl From<RichBlockView> for FfiRichBlock {
                 language,
                 raw_code,
                 lines,
+                ..
             } => Self::CodeBlock {
                 language,
                 raw_code,
@@ -2381,7 +2393,7 @@ impl From<RichBlockView> for FfiRichBlock {
                 headers: headers.into_iter().map(Into::into).collect(),
                 rows: rows.into_iter().map(Into::into).collect(),
             },
-            RichBlockView::MathBlock { tex, math_ml } => Self::MathBlock { tex, math_ml },
+            RichBlockView::MathBlock { tex, math_ml, .. } => Self::MathBlock { tex, math_ml },
             RichBlockView::HorizontalRule => Self::HorizontalRule,
         }
     }
@@ -2895,6 +2907,7 @@ impl From<TimelineItemView> for FfiTimelineItem {
                 badges,
                 blocks,
                 timestamp_ms,
+                ..
             } => Self::UserPrompt {
                 seq,
                 message_id,
@@ -2908,6 +2921,7 @@ impl From<TimelineItemView> for FfiTimelineItem {
                 item_id,
                 text,
                 timestamp_ms,
+                ..
             } => {
                 let headline = extract_thinking_headline(&text, true);
                 Self::AssistantThinking {
@@ -2925,6 +2939,7 @@ impl From<TimelineItemView> for FfiTimelineItem {
                 streaming,
                 blocks,
                 timestamp_ms,
+                ..
             } => Self::AssistantMessage {
                 seq,
                 item_id,
@@ -2996,6 +3011,7 @@ impl From<TimelineItemView> for FfiTimelineItem {
                 questions,
                 resolved_answers,
                 timestamp_ms,
+                ..
             } => Self::QuestionRequest {
                 seq,
                 request_id,
@@ -3008,6 +3024,7 @@ impl From<TimelineItemView> for FfiTimelineItem {
                 level,
                 message,
                 timestamp_ms,
+                ..
             } => Self::Notice {
                 seq,
                 level,
@@ -3032,6 +3049,7 @@ impl From<TimelineItemView> for FfiTimelineItem {
                 settled_at_ms,
                 blocks,
                 timestamp_ms,
+                ..
             } => Self::AgentMessage {
                 seq,
                 message_id,
@@ -3249,6 +3267,7 @@ impl From<TurnLiveSegmentView> for FfiTurnLiveSegment {
                 latest_activity_ms,
                 has_following_content,
                 has_running_step,
+                ..
             } => Self::StepGroup {
                 key,
                 first_seq,

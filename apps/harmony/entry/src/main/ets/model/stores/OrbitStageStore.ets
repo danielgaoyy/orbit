@@ -171,6 +171,7 @@ export interface OrbitStageDeltaAppliedCallback {
 export class OrbitStageStore {
   @Trace public activeSession: OrbitStageSession | null = null;
   @Trace public activeRevision: number = 0;
+  @Trace public activeAuxRevision: number = 0;
   @Trace public activePendingPlanApproval: PendingPlanApprovalDto | null = null;
   @Trace public activeTurnKey: string = '';
 
@@ -242,6 +243,7 @@ export class OrbitStageStore {
     }
     this.activeSession = null;
     this.activeRevision = 0;
+    this.activeAuxRevision = 0;
     this.activePendingPlanApproval = null;
     this.activeTurnKey = '';
   }
@@ -255,6 +257,7 @@ export class OrbitStageStore {
       if (this.activeSession !== null && this.activeSession.key === key) {
         this.activeSession = null;
         this.activeRevision = 0;
+        this.activeAuxRevision = 0;
         this.activePendingPlanApproval = null;
         this.activeTurnKey = '';
       }
@@ -552,6 +555,9 @@ export class OrbitStageStore {
   private syncActiveSessionMirrors(session: OrbitStageSession): void {
     if (this.activeRevision !== session.revision) {
       this.activeRevision = session.revision;
+    }
+    if (this.activeAuxRevision !== session.auxRevision) {
+      this.activeAuxRevision = session.auxRevision;
     }
     if (this.activePendingPlanApproval !== session.pendingPlanApproval) {
       this.activePendingPlanApproval = session.pendingPlanApproval;

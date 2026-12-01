@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use std::collections::HashMap;
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct OhosThreadPrefSeed {
@@ -86,4 +87,39 @@ pub(crate) struct OhosUpdateSchedulePayload {
     pub(crate) max_runs: Option<u32>,
     #[serde(default)]
     pub(crate) archive_on_finish: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct OhosSendPromptWithBehaviorPayload {
+    pub(crate) host_id: String,
+    pub(crate) agent_id: String,
+    pub(crate) prompt: String,
+    #[serde(default)]
+    pub(crate) display_prompt: Option<String>,
+    #[serde(default)]
+    pub(crate) badges_json: Option<String>,
+    #[serde(default)]
+    pub(crate) behavior: String,
+    #[serde(default)]
+    pub(crate) message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+pub struct OhosUpdateAgentPayload {
+    pub host_id: String,
+    pub agent_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub fast_mode: Option<bool>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub labels: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub handle: Option<String>,
 }

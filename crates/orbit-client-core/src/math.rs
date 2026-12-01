@@ -14,9 +14,17 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 const MAX_MATH_INPUT_BYTES: usize = 64 * 1024;
+const MAX_UNICODE_FALLBACK_BYTES: usize = 4 * 1024;
+const MAX_UNICODE_FALLBACK_DEPTH: usize = 32;
 const MAX_RECURSION_DEPTH: usize = 64;
 const MAX_TOKENS: usize = 32_768;
 const MAX_TABLE_CELLS: usize = 4_096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MathUnicodeFallback {
+    pub text: String,
+    pub complex: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MathDisplay {
@@ -2837,6 +2845,746 @@ fn push_xml_escaped(out: &mut String, raw: &str) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// LaTeX → Unicode Fallback Converter (zero-WebView mobile rendering)
+// ---------------------------------------------------------------------------
+
+/// Converts simple LaTeX math into a readable Unicode string and flags complex
+/// constructs (`\begin{...}`, nested `\frac`, `\overbrace`/`\underbrace`,
+/// unmapped macros, or inputs exceeding 4 KiB) that should fall back to MathML.
+pub fn latex_to_unicode_fallback(tex: &str) -> MathUnicodeFallback {
+    if tex.len() > MAX_UNICODE_FALLBACK_BYTES {
+        return MathUnicodeFallback {
+            text: tex.to_string(),
+            complex: true,
+        };
+    }
+
+    let trimmed = tex.trim();
+    if trimmed.is_empty() {
+        return MathUnicodeFallback {
+            text: String::new(),
+            complex: false,
+        };
+    }
+
+    let mut conv = UnicodeFallbackConverter::new(trimmed);
+    let text = conv.convert_until(None);
+    MathUnicodeFallback {
+        text: collapse_ascii_spaces(text.trim()),
+        complex: conv.complex,
+    }
+}
+
+struct UnicodeFallbackConverter<'a> {
+    src: &'a str,
+    pos: usize,
+    depth: usize,
+    frac_depth: usize,
+    complex: bool,
+}
+
+impl<'a> UnicodeFallbackConverter<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            pos: 0,
+            depth: 0,
+            frac_depth: 0,
+            complex: false,
+        }
+    }
+
+    fn rest(&self) -> &'a str {
+        self.src.get(self.pos..).unwrap_or("")
+    }
+
+    fn peek_char(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let ch = self.peek_char()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(ch) = self.peek_char() {
+            if ch.is_whitespace() {
+                self.pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn convert_until(&mut self, stop: Option<char>) -> String {
+        if self.depth >= MAX_UNICODE_FALLBACK_DEPTH {
+            self.complex = true;
+            return String::new();
+        }
+        self.depth += 1;
+        let mut out = String::new();
+        while let Some(ch) = self.peek_char() {
+            if Some(ch) == stop {
+                self.pos += ch.len_utf8();
+                break;
+            }
+            if ch == '}' && stop.is_none() {
+                self.pos += 1;
+                continue;
+            }
+            match ch {
+                '{' => {
+                    self.pos += 1;
+                    let inner = self.convert_until(Some('}'));
+                    out.push_str(&inner);
+                }
+                '^' => {
+                    self.pos += 1;
+                    let arg = self.read_script_arg();
+                    push_superscript(&mut out, &arg);
+                }
+                '_' => {
+                    self.pos += 1;
+                    let arg = self.read_script_arg();
+                    push_subscript(&mut out, &arg);
+                }
+                '\\' => {
+                    self.pos += 1;
+                    self.consume_command(&mut out);
+                }
+                '~' => {
+                    self.pos += 1;
+                    out.push(' ');
+                }
+                '&' => {
+                    self.pos += 1;
+                    out.push(' ');
+                }
+                '\'' => {
+                    let mut primes = 0usize;
+                    while self.peek_char() == Some('\'') {
+                        self.pos += 1;
+                        primes += 1;
+                    }
+                    out.push_str(&primes_to_unicode(primes));
+                }
+                c if c.is_whitespace() => {
+                    self.skip_ws();
+                    if !out.is_empty() && !out.ends_with(' ') {
+                        out.push(' ');
+                    }
+                }
+                _ => {
+                    self.pos += ch.len_utf8();
+                    out.push(ch);
+                }
+            }
+        }
+        self.depth = self.depth.saturating_sub(1);
+        out
+    }
+
+    fn read_group_or_atom(&mut self) -> String {
+        self.skip_ws();
+        match self.peek_char() {
+            Some('{') => {
+                self.pos += 1;
+                self.convert_until(Some('}'))
+            }
+            Some('\\') => {
+                self.pos += 1;
+                let mut atom = String::new();
+                self.consume_command(&mut atom);
+                atom
+            }
+            Some(ch) => {
+                self.pos += ch.len_utf8();
+                ch.to_string()
+            }
+            None => String::new(),
+        }
+    }
+
+    fn read_script_arg(&mut self) -> String {
+        self.read_group_or_atom().trim().to_string()
+    }
+
+    fn read_raw_group(&mut self) -> String {
+        self.skip_ws();
+        if self.peek_char() != Some('{') {
+            return self.next_char().map(|c| c.to_string()).unwrap_or_default();
+        }
+        self.pos += 1;
+        let mut depth = 1usize;
+        let mut out = String::new();
+        while let Some(ch) = self.next_char() {
+            match ch {
+                '\\' => {
+                    if let Some(esc) = self.next_char() {
+                        match esc {
+                            '{' | '}' | '%' | '$' | '&' | '#' | '_' | ' ' => out.push(esc),
+                            _ => {
+                                out.push('\\');
+                                out.push(esc);
+                            }
+                        }
+                    }
+                }
+                '{' => {
+                    depth += 1;
+                    out.push('{');
+                }
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    out.push('}');
+                }
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    fn push_text_group_content(&mut self, out: &mut String, raw: &str) {
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.peek().copied() {
+                    Some(esc)
+                        if matches!(
+                            esc,
+                            '{' | '}' | '%' | '$' | '&' | '#' | '_' | ' ' | ',' | ';' | '!'
+                        ) =>
+                    {
+                        chars.next();
+                        if matches!(esc, ',' | ';' | ' ') {
+                            out.push(' ');
+                        } else if esc != '!' {
+                            out.push(esc);
+                        }
+                    }
+                    Some(esc) if esc.is_ascii_alphabetic() => {
+                        // Unmapped LaTeX control sequence inside `\text{...}` -> route to complex MathML.
+                        self.complex = true;
+                        out.push('\\');
+                        while let Some(c) = chars.peek().copied() {
+                            if c.is_ascii_alphabetic() {
+                                out.push(c);
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    Some(other) => {
+                        self.complex = true;
+                        out.push('\\');
+                        out.push(other);
+                        chars.next();
+                    }
+                    None => {
+                        self.complex = true;
+                        out.push('\\');
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+    }
+
+    fn read_optional_bracket(&mut self) -> Option<String> {
+        self.skip_ws();
+        if self.peek_char() != Some('[') {
+            return None;
+        }
+        self.pos += 1;
+        Some(self.convert_until(Some(']')).trim().to_string())
+    }
+
+    fn read_command_name(&mut self) -> String {
+        let Some(first) = self.peek_char() else {
+            return String::new();
+        };
+        if !first.is_ascii_alphabetic() {
+            self.pos += first.len_utf8();
+            return first.to_string();
+        }
+        let start = self.pos;
+        while let Some(ch) = self.peek_char() {
+            if ch.is_ascii_alphabetic() {
+                self.pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        self.src.get(start..self.pos).unwrap_or("").to_string()
+    }
+
+    fn consume_command(&mut self, out: &mut String) {
+        let cmd = self.read_command_name();
+        if cmd.is_empty() {
+            return;
+        }
+
+        // Complex structural macros
+        match cmd.as_str() {
+            "begin" | "end" => {
+                self.complex = true;
+                let env = self.read_raw_group();
+                out.push('\\');
+                out.push_str(&cmd);
+                if !env.is_empty() {
+                    out.push('{');
+                    out.push_str(&env);
+                    out.push('}');
+                }
+                return;
+            }
+            "overbrace" | "underbrace" => {
+                self.complex = true;
+                let inner = self.read_group_or_atom();
+                out.push_str(&inner);
+                return;
+            }
+            "frac" | "dfrac" | "tfrac" | "cfrac" => {
+                self.frac_depth += 1;
+                if self.frac_depth >= 2 {
+                    self.complex = true;
+                }
+                let num = self.read_group_or_atom().trim().to_string();
+                let den = self.read_group_or_atom().trim().to_string();
+                self.frac_depth = self.frac_depth.saturating_sub(1);
+                push_fraction_text(out, &num, &den);
+                // Disambiguate `\frac{1}{2}x` (`1/2·x`) from `\frac{1}{2x}` (`1/(2x)`).
+                if let Some(next_ch) = self.peek_char()
+                    && (next_ch.is_ascii_alphanumeric() || next_ch == '(' || next_ch == '\\')
+                {
+                    // Avoid inserting `·` before spacing/delimiter commands like `\,` or `\right`.
+                    let is_multiplicative_next = if next_ch == '\\' {
+                        let rest = &self.src[self.pos + 1..];
+                        rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                            && !rest.starts_with("right")
+                            && !rest.starts_with("quad")
+                            && !rest.starts_with("qquad")
+                            && !rest.starts_with("cdot")
+                            && !rest.starts_with("times")
+                    } else {
+                        true
+                    };
+                    if is_multiplicative_next {
+                        out.push('·');
+                    }
+                }
+                return;
+            }
+            "sqrt" => {
+                let degree = self.read_optional_bracket();
+                let body = self.read_group_or_atom().trim().to_string();
+                push_sqrt_text(out, degree.as_deref(), &body);
+                return;
+            }
+            "text" | "textrm" | "textbf" | "textit" | "texttt" | "operatorname" => {
+                let raw = self.read_raw_group();
+                self.push_text_group_content(out, &raw);
+                return;
+            }
+            "mathrm" | "mathbf" | "mathit" | "mathsf" | "mathtt" | "mathcal" | "mathfrak"
+            | "boldsymbol" | "bm" => {
+                let inner = self.read_group_or_atom();
+                out.push_str(&inner);
+                return;
+            }
+            "mathbb" => {
+                let inner = self.read_group_or_atom();
+                for ch in inner.chars() {
+                    out.push(map_blackboard_bold_char(ch).unwrap_or(ch));
+                }
+                return;
+            }
+            "hat" | "widehat" => {
+                let inner = self.read_group_or_atom();
+                push_combining_accent(out, &inner, '\u{0302}');
+                return;
+            }
+            "bar" | "overline" => {
+                let inner = self.read_group_or_atom();
+                push_combining_accent(out, &inner, '\u{0304}');
+                return;
+            }
+            "tilde" | "widetilde" => {
+                let inner = self.read_group_or_atom();
+                push_combining_accent(out, &inner, '\u{0303}');
+                return;
+            }
+            "vec" => {
+                let inner = self.read_group_or_atom();
+                push_combining_accent(out, &inner, '\u{20D7}');
+                return;
+            }
+            "dot" => {
+                let inner = self.read_group_or_atom();
+                push_combining_accent(out, &inner, '\u{0307}');
+                return;
+            }
+            "ddot" => {
+                let inner = self.read_group_or_atom();
+                push_combining_accent(out, &inner, '\u{0308}');
+                return;
+            }
+            "underline" => {
+                let inner = self.read_group_or_atom();
+                out.push_str(&inner);
+                return;
+            }
+            "left" | "right" | "middle" | "big" | "Big" | "bigg" | "Bigg" | "bigl" | "bigr"
+            | "Bigl" | "Bigr" | "biggl" | "biggr" | "Biggl" | "Biggr" => {
+                self.skip_ws();
+                if self.peek_char() == Some('.') {
+                    self.pos += 1;
+                }
+                return;
+            }
+            "limits" | "nolimits" | "displaystyle" | "textstyle" | "scriptstyle"
+            | "scriptscriptstyle" => {
+                return;
+            }
+            "bmod" | "mod" => {
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                out.push_str("mod ");
+                return;
+            }
+            "pmod" => {
+                let inner = self.read_group_or_atom();
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                out.push_str("(mod ");
+                out.push_str(inner.trim());
+                out.push(')');
+                return;
+            }
+            "\\" => {
+                out.push('\n');
+                return;
+            }
+            "%" | "$" | "&" | "#" | "_" => {
+                out.push_str(&cmd);
+                return;
+            }
+            _ => {}
+        }
+
+        if spacing_command_width(&cmd).is_some() {
+            if cmd != "!" && cmd != "negthinspace" && !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            return;
+        }
+        if let Some((sym, _)) = greek_letter(&cmd) {
+            out.push_str(sym);
+            return;
+        }
+        if let Some(sym) = big_operator_symbol(&cmd) {
+            out.push_str(sym);
+            return;
+        }
+        if let Some(name) = named_function_text(&cmd) {
+            if out
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            {
+                out.push(' ');
+            }
+            out.push_str(name);
+            return;
+        }
+        if let Some(sym) = delimiter_command(&cmd) {
+            out.push_str(sym);
+            return;
+        }
+        if let Some(sym) = math_symbol(&cmd) {
+            out.push_str(sym);
+            return;
+        }
+        if let Some((sym, _)) = misc_identifier_symbol(&cmd) {
+            out.push_str(sym);
+            return;
+        }
+
+        // Any other macro is unmapped → mark complex.
+        self.complex = true;
+        out.push('\\');
+        out.push_str(&cmd);
+    }
+}
+
+fn to_unicode_superscript(ch: char) -> Option<char> {
+    match ch {
+        '0' => Some('⁰'),
+        '1' => Some('¹'),
+        '2' => Some('²'),
+        '3' => Some('³'),
+        '4' => Some('⁴'),
+        '5' => Some('⁵'),
+        '6' => Some('⁶'),
+        '7' => Some('⁷'),
+        '8' => Some('⁸'),
+        '9' => Some('⁹'),
+        '+' => Some('⁺'),
+        '-' | '\u{2212}' => Some('⁻'),
+        '=' => Some('⁼'),
+        '(' => Some('⁽'),
+        ')' => Some('⁾'),
+        'a' => Some('ᵃ'),
+        'b' => Some('ᵇ'),
+        'c' => Some('ᶜ'),
+        'd' => Some('ᵈ'),
+        'e' => Some('ᵉ'),
+        'f' => Some('ᶠ'),
+        'g' => Some('ᵍ'),
+        'h' => Some('ʰ'),
+        'i' => Some('ⁱ'),
+        'j' => Some('ʲ'),
+        'k' => Some('ᵏ'),
+        'l' => Some('ˡ'),
+        'm' => Some('ᵐ'),
+        'n' => Some('ⁿ'),
+        'o' => Some('ᵒ'),
+        'p' => Some('ᵖ'),
+        'r' => Some('ʳ'),
+        's' => Some('ˢ'),
+        't' => Some('ᵗ'),
+        'u' => Some('ᵘ'),
+        'v' => Some('ᵛ'),
+        'w' => Some('ʷ'),
+        'x' => Some('ˣ'),
+        'y' => Some('ʸ'),
+        'z' => Some('ᶻ'),
+        'A' => Some('ᴬ'),
+        'B' => Some('ᴮ'),
+        'D' => Some('ᴰ'),
+        'E' => Some('ᴱ'),
+        'G' => Some('ᴳ'),
+        'H' => Some('ᴴ'),
+        'I' => Some('ᴵ'),
+        'J' => Some('ᴶ'),
+        'K' => Some('ᴷ'),
+        'L' => Some('ᴸ'),
+        'M' => Some('ᴹ'),
+        'N' => Some('ᴺ'),
+        'O' => Some('ᴼ'),
+        'P' => Some('ᴾ'),
+        'R' => Some('ᴿ'),
+        'T' => Some('ᵀ'),
+        'U' => Some('ᵁ'),
+        'V' => Some('ⱽ'),
+        'W' => Some('ᵂ'),
+        _ => None,
+    }
+}
+
+fn to_unicode_subscript(ch: char) -> Option<char> {
+    match ch {
+        '0' => Some('₀'),
+        '1' => Some('₁'),
+        '2' => Some('₂'),
+        '3' => Some('₃'),
+        '4' => Some('₄'),
+        '5' => Some('₅'),
+        '6' => Some('₆'),
+        '7' => Some('₇'),
+        '8' => Some('₈'),
+        '9' => Some('₉'),
+        '+' => Some('₊'),
+        '-' | '\u{2212}' => Some('₋'),
+        '=' => Some('₌'),
+        '(' => Some('₍'),
+        ')' => Some('₎'),
+        'a' => Some('ₐ'),
+        'e' => Some('ₑ'),
+        'h' => Some('ₕ'),
+        'i' => Some('ᵢ'),
+        'j' => Some('ⱼ'),
+        'k' => Some('ₖ'),
+        'l' => Some('ₗ'),
+        'm' => Some('ₘ'),
+        'n' => Some('ₙ'),
+        'o' => Some('ₒ'),
+        'p' => Some('ₚ'),
+        'r' => Some('ᵣ'),
+        's' => Some('ₛ'),
+        't' => Some('ₜ'),
+        'u' => Some('ᵤ'),
+        'v' => Some('ᵥ'),
+        'x' => Some('ₓ'),
+        'β' => Some('ᵦ'),
+        'γ' => Some('ᵧ'),
+        'ρ' => Some('ᵨ'),
+        'φ' => Some('ᵩ'),
+        'χ' => Some('ᵪ'),
+        _ => None,
+    }
+}
+
+fn map_blackboard_bold_char(ch: char) -> Option<char> {
+    match ch {
+        'C' => Some('ℂ'),
+        'H' => Some('ℍ'),
+        'N' => Some('ℕ'),
+        'P' => Some('ℙ'),
+        'Q' => Some('ℚ'),
+        'R' => Some('ℝ'),
+        'Z' => Some('ℤ'),
+        'E' => Some('𝔼'),
+        'F' => Some('𝔽'),
+        _ => None,
+    }
+}
+
+fn push_superscript(out: &mut String, arg: &str) {
+    if arg.is_empty() {
+        return;
+    }
+    let compact: String = arg.chars().filter(|c| !c.is_whitespace()).collect();
+    if !compact.is_empty() && compact.chars().all(|c| to_unicode_superscript(c).is_some()) {
+        for ch in compact.chars() {
+            if let Some(sup) = to_unicode_superscript(ch) {
+                out.push(sup);
+            }
+        }
+    } else {
+        out.push_str("^(");
+        out.push_str(arg);
+        out.push(')');
+    }
+}
+
+fn push_subscript(out: &mut String, arg: &str) {
+    if arg.is_empty() {
+        return;
+    }
+    let compact: String = arg.chars().filter(|c| !c.is_whitespace()).collect();
+    if !compact.is_empty() && compact.chars().all(|c| to_unicode_subscript(c).is_some()) {
+        for ch in compact.chars() {
+            if let Some(sub) = to_unicode_subscript(ch) {
+                out.push(sub);
+            }
+        }
+    } else {
+        out.push_str("_(");
+        out.push_str(arg);
+        out.push(')');
+    }
+}
+
+fn is_simple_math_atom(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.chars().count() == 1 {
+        return true;
+    }
+    // Only pure numeric literals (e.g. `2`, `10`, `3.14`) are simple multi-char atoms;
+    // products like `2x` or `xy` must be parenthesized (`1/(2x)`) so denominator precedence
+    // cannot be misread as `(1/2)x`.
+    if trimmed.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && trimmed.chars().any(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    if trimmed.starts_with('(') && trimmed.ends_with(')') {
+        let mut depth = 0i32;
+        for (idx, ch) in trimmed.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 && idx + 1 < trimmed.len() {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        return depth == 0;
+    }
+    false
+}
+
+fn push_fraction_text(out: &mut String, num: &str, den: &str) {
+    if is_simple_math_atom(num) {
+        out.push_str(num);
+    } else {
+        out.push('(');
+        out.push_str(num);
+        out.push(')');
+    }
+    out.push('/');
+    if is_simple_math_atom(den) {
+        out.push_str(den);
+    } else {
+        out.push('(');
+        out.push_str(den);
+        out.push(')');
+    }
+}
+
+fn push_sqrt_text(out: &mut String, degree: Option<&str>, body: &str) {
+    match degree.map(str::trim) {
+        None | Some("") | Some("2") => out.push('√'),
+        Some("3") => out.push('∛'),
+        Some("4") => out.push('∜'),
+        Some(deg) => {
+            push_superscript(out, deg);
+            out.push('√');
+        }
+    }
+    if is_simple_math_atom(body) {
+        out.push_str(body);
+    } else {
+        out.push('(');
+        out.push_str(body);
+        out.push(')');
+    }
+}
+
+fn push_combining_accent(out: &mut String, inner: &str, mark: char) {
+    let trimmed = inner.trim();
+    if trimmed.chars().count() == 1 {
+        out.push_str(trimmed);
+        out.push(mark);
+    } else {
+        out.push_str(trimmed);
+    }
+}
+
+fn collapse_ascii_spaces(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    for ch in s.chars() {
+        if ch == ' ' {
+            if !prev_space {
+                out.push(' ');
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+            out.push(ch);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3118,5 +3866,88 @@ x = "\(also fenced\)"
             start.elapsed() < std::time::Duration::from_secs(2),
             "preprocessor must run in strictly O(N) time"
         );
+    }
+
+    #[test]
+    fn latex_to_unicode_fallback_covers_30_plus_fixtures_and_complexity_guards() {
+        // Simple & moderate fixtures (must NOT be flagged complex)
+        let simple_cases: &[(&str, &str)] = &[
+            ("x + y = z", "x + y = z"),
+            ("E = mc^2", "E = mc²"),
+            ("a^2 + b^2 = c^2", "a² + b² = c²"),
+            ("x_{10} + x_i", "x₁₀ + xᵢ"),
+            ("H_2O", "H₂O"),
+            (r"\alpha + \beta = \gamma", "α + β = γ"),
+            (r"\Delta \theta \le \pi", "Δ θ ≤ π"),
+            (r"\Omega \neq \emptyset", "Ω ≠ ∅"),
+            (r"\varepsilon \approx \varphi", "ε ≈ φ"),
+            (r"a^{2n+1}", "a²ⁿ⁺¹"),
+            (r"x^{q}", "x^(q)"),
+            (r"a_{\alpha}", "a_(α)"),
+            (r"e^{i\pi} + 1 = 0", "e^(iπ) + 1 = 0"),
+            (r"\frac{1}{2}", "1/2"),
+            (r"\frac{1}{2}x", "1/2·x"),
+            (r"\frac{1}{2x}", "1/(2x)"),
+            (r"\frac{a + b}{c + d}", "(a + b)/(c + d)"),
+            (r"\dfrac{\sqrt{\pi}}{2}", "(√π)/2"),
+            (r"\sqrt{x^2 + y^2}", "√(x² + y²)"),
+            (r"\sqrt[3]{27} = 3", "∛27 = 3"),
+            (r"\sqrt[4]{16} = 2", "∜16 = 2"),
+            (
+                r"\sum_{i=1}^{n} i = \frac{n(n+1)}{2}",
+                "∑ᵢ₌₁ⁿ i = (n(n+1))/2",
+            ),
+            (r"\int_0^\infty e^{-x^2}\,dx", "∫₀^(∞) e^(-x²) dx"),
+            (r"\prod_{k=1}^{n} a_k", "∏ₖ₌₁ⁿ aₖ"),
+            (r"x \in A \subseteq B \cup C", "x ∈ A ⊆ B ∪ C"),
+            (r"\forall x \exists y, x \to y", "∀ x ∃ y, x → y"),
+            (r"a \cdot b \times c \pm d", "a ⋅ b × c ± d"),
+            (r"\text{where } x \ge 0", "where x ≥ 0"),
+            (r"\mathbb{R}^3 \cap \mathbb{Z}", "ℝ³ ∩ ℤ"),
+            (r"\sin(\theta) + \cos(\theta)", "sin(θ) + cos(θ)"),
+            (r"\lim_{n \to \infty} a_n", "lim_(n → ∞) aₙ"),
+            (r"\left( x + 1 \right)", "( x + 1 )"),
+        ];
+        assert!(simple_cases.len() >= 30);
+
+        for (tex, expected) in simple_cases {
+            let res = latex_to_unicode_fallback(tex);
+            assert!(
+                !res.complex,
+                "expected simple fallback for `{tex}`, got complex=true (text={:?})",
+                res.text
+            );
+            assert_eq!(res.text, *expected, "mismatch for `{tex}`");
+        }
+
+        // Complex fixtures (MUST be flagged complex = true)
+        let complex_cases: &[&str] = &[
+            r"\begin{pmatrix} 1 & 0 \\ 0 & 1 \end{pmatrix}",
+            r"\begin{align} a &= b \\ c &= d \end{align}",
+            r"\begin{cases} x & x > 0 \\ -x & x \le 0 \end{cases}",
+            r"\frac{\frac{1}{2}}{3}",
+            r"\frac{1}{1 + \frac{1}{x}}",
+            r"\overbrace{a + b + c}^{3}",
+            r"\underbrace{x_1 + \dots + x_n}_{n}",
+            r"\customunmappedmacro{x} + 1",
+            r"a + \nonexistentcmd",
+            r"\text{speed \unmapped} + v",
+        ];
+
+        for tex in complex_cases {
+            let res = latex_to_unicode_fallback(tex);
+            assert!(
+                res.complex,
+                "expected complex=true for `{tex}`, got complex=false (text={:?})",
+                res.text
+            );
+        }
+
+        // > 4 KiB complexity guard: returns immediately without transforming
+        let huge = format!("\\alpha + {}", "x^2 + ".repeat(800));
+        assert!(huge.len() > MAX_UNICODE_FALLBACK_BYTES);
+        let huge_res = latex_to_unicode_fallback(&huge);
+        assert!(huge_res.complex);
+        assert_eq!(huge_res.text, huge);
     }
 }

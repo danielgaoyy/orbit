@@ -1,119 +1,106 @@
-import { webview } from '@kit.ArkWeb';
 import {
   HighlightedLineDto,
   RenderDiagramViewDto
 } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
-import { OrbitTokens, orbitTextMeta, orbitTextMono } from '../../theme/OrbitTokens';
+import {
+  OrbitTokens,
+  orbitButtonMeta,
+  orbitTextMeta,
+  orbitTextMono
+} from '../../theme/OrbitTokens';
 import { OrbitCopyIconButton } from '../common/OrbitCommonControls';
+import { OrbitDiagramSvgCache } from './DiagramSvgCache';
 import { CodeHighlightBox } from './RichMarkdownView';
 
-function buildHarmonyDiagramHtml(svg: string, isDark: boolean, zoomable: boolean): string {
-  const fgHex = isDark ? '#F4F4F5' : '#18181B';
-  const viewport = zoomable
-    ? '<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">'
-    : '<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">';
-  const overflowMode = zoomable ? 'auto' : 'hidden';
-  const padPx = zoomable ? '16px' : '8px';
-  return [
-    '<!doctype html>',
-    '<html><head><meta charset="utf-8">',
-    viewport,
-    '<style>',
-    `html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: transparent; color: ${fgHex}; overflow: ${overflowMode}; font-family: sans-serif; }`,
-    `.wrap { width: 100%; min-height: 100%; display: flex; align-items: center; justify-content: center; box-sizing: border-box; padding: ${padPx}; }`,
-    'svg { display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; }',
-    '</style></head>',
-    `<body><div class="wrap">${svg}</div></body></html>`
-  ].join('\n');
-}
-
+/**
+ * Zero-WebView inline diagram renderer.
+ * Fetches pre-rendered SVG from core, writes it to `<cacheDir>/diagrams/<sha1>.svg`
+ * via the 48-entry LRU `OrbitDiagramSvgCache`, and renders with native `Image('file://...')`.
+ * Tapping the diagram opens the globally unique lazy `OrbitWebviewHost` Lightbox.
+ */
 @ComponentV2
 export struct DiagramBlockView {
   @Param diagramKind: string = 'mermaid';
   @Param diagramLanguage: string = '';
   @Param diagramSource: string = '';
+  @Param diagramRawCodeLines: string[] = [];
   @Param diagramLines: HighlightedLineDto[] = [];
 
   @Local renderedView: RenderDiagramViewDto | null = null;
+  @Local svgFilePath: string = '';
+  @Local renderFailed: boolean = false;
   @Local isLoading: boolean = true;
   @Local viewMode: string = 'diagram'; // 'diagram' | 'code'
-  @Local showFullSheet: boolean = false;
 
-  private inlineWebCtrl: webview.WebviewController = new webview.WebviewController();
-  private fullWebCtrl: webview.WebviewController = new webview.WebviewController();
-  private inlineAttached: boolean = false;
-  private fullAttached: boolean = false;
-  private lastInlineHtml: string = '';
-  private lastFullHtml: string = '';
   private requestSeq: number = 0;
+  private lastInputSignature: string = '';
 
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
   aboutToAppear(): void {
-    void this.requestRender();
+    void this.requestRender(false);
   }
 
   @Monitor('diagramKind', 'diagramSource', 'store.palette')
-  onDiagramInputsChanged(): void {
-    void this.requestRender();
+  onDiagramInputsChanged(_mon: IMonitor): void {
+    void this.requestRender(false);
   }
 
-  private async requestRender(): Promise<void> {
-    this.requestSeq++;
+  private async requestRender(forceRetry: boolean): Promise<void> {
+    this.requestSeq += 1;
     const curSeq = this.requestSeq;
+    const inputSig = `${this.diagramKind}::${this.diagramSource}`;
+    const sourceChanged = inputSig !== this.lastInputSignature;
+    this.lastInputSignature = inputSig;
     this.isLoading = true;
+    this.renderFailed = false;
+    const isDark = this.store.palette.isDark;
+    const themeKey = isDark ? 'dark' : 'light';
+
+    if (forceRetry && this.renderedView !== null && this.renderedView.svg !== null) {
+      OrbitDiagramSvgCache.getInstance().invalidateEntry(this.renderedView.svg, themeKey);
+    }
+
     const view = await this.store.renderDiagram(
       this.diagramKind,
       this.diagramSource,
-      this.store.palette.isDark
+      isDark
     );
     if (curSeq !== this.requestSeq) {
       return;
     }
     this.renderedView = view;
+    if (
+      view !== null &&
+      view.error === null &&
+      view.svg !== null &&
+      view.svg.trim().length > 0
+    ) {
+      const path = await OrbitDiagramSvgCache.getInstance().getOrWriteSvgFileAsync(
+        view.svg,
+        themeKey
+      );
+      if (curSeq !== this.requestSeq) {
+        return;
+      }
+      if (path !== null && path.length > 0) {
+        this.svgFilePath = path;
+        this.renderFailed = false;
+        if (forceRetry || sourceChanged) {
+          this.viewMode = 'diagram';
+        }
+      } else {
+        this.svgFilePath = '';
+        this.renderFailed = true;
+        this.viewMode = 'code';
+      }
+    } else {
+      this.svgFilePath = '';
+      this.renderFailed = true;
+      this.viewMode = 'code';
+    }
     this.isLoading = false;
-    this.syncInlineWebHtml();
-  }
-
-  private syncInlineWebHtml(): void {
-    if (!this.inlineAttached || this.renderedView === null || this.renderedView.svg === null) {
-      return;
-    }
-    const nextHtml = buildHarmonyDiagramHtml(
-      this.renderedView.svg,
-      this.store.palette.isDark,
-      false
-    );
-    if (nextHtml === this.lastInlineHtml) {
-      return;
-    }
-    this.lastInlineHtml = nextHtml;
-    try {
-      this.inlineWebCtrl.loadData(nextHtml, 'text/html', 'UTF-8');
-    } catch (_err) {
-      // Controller may detach during fast scroll recycling
-    }
-  }
-
-  private syncFullWebHtml(): void {
-    if (!this.fullAttached || this.renderedView === null || this.renderedView.svg === null) {
-      return;
-    }
-    const nextHtml = buildHarmonyDiagramHtml(
-      this.renderedView.svg,
-      this.store.palette.isDark,
-      true
-    );
-    if (nextHtml === this.lastFullHtml) {
-      return;
-    }
-    this.lastFullHtml = nextHtml;
-    try {
-      this.fullWebCtrl.loadData(nextHtml, 'text/html', 'UTF-8');
-    } catch (_err) {
-      // Ignore transient lifecycle errors
-    }
   }
 
   @Computed
@@ -137,8 +124,10 @@ export struct DiagramBlockView {
   }
 
   @Computed
-  get hasValidSvg(): boolean {
+  get hasRenderableImage(): boolean {
     return (
+      !this.renderFailed &&
+      this.svgFilePath.length > 0 &&
       this.renderedView !== null &&
       this.renderedView.error === null &&
       this.renderedView.svg !== null &&
@@ -156,61 +145,17 @@ export struct DiagramBlockView {
     return Math.max(130, Math.min(400, est));
   }
 
-  @Builder
-  private renderFullSheetBuilder() {
-    Column() {
-      Row({ space: OrbitTokens.SPACE_SM }) {
-        Text(this.headerLabel)
-          .attributeModifier(orbitTextMono(this.store.palette.fgPrimary, FontWeight.Medium))
-          .layoutWeight(1)
-
-        OrbitCopyIconButton({
-          content: this.diagramSource,
-          toastLabel: 'Copied diagram source',
-          accessibilityLabel: 'Copy diagram source',
-          buttonSize: OrbitTokens.HIT_COMPACT
-        })
-
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(16)
-            .fontColor([this.store.palette.iconPrimary])
-        }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
-        .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText('Close diagram')
-        .onClick(() => {
-          this.showFullSheet = false;
-        })
-      }
-      .width('100%')
-      .padding({
-        left: OrbitTokens.SPACE_LG,
-        right: OrbitTokens.SPACE_MD,
-        top: OrbitTokens.SPACE_SM,
-        bottom: OrbitTokens.SPACE_SM
-      })
-      .border({
-        width: { bottom: OrbitTokens.HAIRLINE },
-        color: this.store.palette.hairline
-      })
-
-      Web({ src: '', controller: this.fullWebCtrl })
-        .javaScriptAccess(false)
-        .zoomAccess(true)
-        .backgroundColor(Color.Transparent)
-        .layoutWeight(1)
-        .width('100%')
-        .onControllerAttached(() => {
-          this.fullAttached = true;
-          this.lastFullHtml = '';
-          this.syncFullWebHtml();
-        })
+  private openLightbox(): void {
+    const svg = this.renderedView?.svg ?? '';
+    if (svg.length === 0) {
+      return;
     }
-    .width('100%')
-    .height('100%')
-    .backgroundColor(this.store.palette.canvas)
+    this.store.openDiagramLightbox(
+      this.headerLabel,
+      svg,
+      this.diagramSource,
+      this.store.palette.isDark
+    );
   }
 
   build() {
@@ -226,7 +171,7 @@ export struct DiagramBlockView {
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
 
-        if (this.hasValidSvg) {
+        if (this.hasRenderableImage) {
           Row({ space: 2 }) {
             Button('Diagram', { type: ButtonType.Normal, stateEffect: true })
               .height(26)
@@ -276,13 +221,19 @@ export struct DiagramBlockView {
           .backgroundColor(Color.Transparent)
           .accessibilityText('Expand diagram')
           .onClick(() => {
-            this.showFullSheet = true;
-            this.store.triggerHaptic(6);
+            this.openLightbox();
           })
-        } else if (this.renderedView !== null && this.renderedView.error !== null) {
-          Text('Code view')
-            .attributeModifier(orbitTextMeta(this.store.palette.statusWarning, FontWeight.Medium))
-            .padding({ left: 6, right: 6 })
+        } else if (!this.isLoading) {
+          Button('Render', { type: ButtonType.Capsule, stateEffect: true })
+            .attributeModifier(
+              orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft)
+            )
+            .height(26)
+            .padding({ left: 10, right: 10 })
+            .onClick(() => {
+              void this.requestRender(true);
+              this.store.triggerHaptic(6);
+            })
         }
 
         OrbitCopyIconButton({
@@ -301,24 +252,23 @@ export struct DiagramBlockView {
         color: this.store.palette.hairline
       })
 
-      if (this.viewMode === 'diagram' && this.hasValidSvg) {
+      if (this.viewMode === 'diagram' && this.hasRenderableImage) {
         Stack({ alignContent: Alignment.Center }) {
-          Web({ src: '', controller: this.inlineWebCtrl })
-            .javaScriptAccess(false)
-            .zoomAccess(false)
-            .backgroundColor(Color.Transparent)
+          Image(`file://${this.svgFilePath}`)
             .width('100%')
             .height(this.inlineCardHeightVp)
-            .onControllerAttached(() => {
-              this.inlineAttached = true;
-              this.lastInlineHtml = '';
-              this.syncInlineWebHtml();
+            .objectFit(ImageFit.Contain)
+            .draggable(false)
+            .padding(OrbitTokens.SPACE_SM)
+            .onError(() => {
+              this.renderFailed = true;
+              this.viewMode = 'code';
             })
         }
         .width('100%')
         .height(this.inlineCardHeightVp)
         .onClick(() => {
-          this.showFullSheet = true;
+          this.openLightbox();
         })
       } else if (this.isLoading && this.viewMode === 'diagram') {
         Row({ space: OrbitTokens.SPACE_SM }) {
@@ -333,10 +283,30 @@ export struct DiagramBlockView {
         .height(96)
         .justifyContent(FlexAlign.Center)
       } else {
-        Column() {
+        Column({ space: OrbitTokens.SPACE_XS }) {
+          if (this.renderFailed) {
+            Row({ space: OrbitTokens.SPACE_SM }) {
+              Text('Code view · diagram preview unavailable')
+                .attributeModifier(orbitTextMeta(this.store.palette.statusWarning, FontWeight.Medium))
+                .layoutWeight(1)
+              Button('Retry', { type: ButtonType.Capsule, stateEffect: true })
+                .attributeModifier(
+                  orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
+                )
+                .height(26)
+                .padding({ left: 10, right: 10 })
+                .onClick(() => {
+                  void this.requestRender(true);
+                })
+            }
+            .width('100%')
+            .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: OrbitTokens.SPACE_XS })
+            .alignItems(VerticalAlign.Center)
+          }
           CodeHighlightBox({
             language: this.diagramLanguage,
             rawCode: this.diagramSource,
+            rawCodeLines: this.diagramRawCodeLines,
             lines: this.diagramLines
           })
         }
@@ -352,10 +322,5 @@ export struct DiagramBlockView {
       color: this.store.palette.hairline
     })
     .clip(true)
-    .bindSheet($$this.showFullSheet, this.renderFullSheetBuilder, {
-      detents: [SheetSize.LARGE],
-      dragBar: true,
-      backgroundColor: this.store.palette.canvas
-    })
   }
 }

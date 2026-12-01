@@ -1,8 +1,8 @@
 use super::{
-    OhosCoreFacade, effort_to_slug, parse_badges_json, parse_client_platform, parse_effort_opt,
-    parse_mode_str, parse_provider_str, parse_string_vec_json,
+    OhosCoreFacade, block_on_core_rpc, effort_to_slug, parse_badges_json, parse_client_platform,
+    parse_effort_opt, parse_mode_str, parse_provider_str, parse_string_vec_json,
 };
-use crate::dto::OhosAskSideQuestionPayload;
+use crate::dto::{OhosAskSideQuestionPayload, OhosSendPromptWithBehaviorPayload};
 use orbit_client_core::app_core::{AskSideQuestionRequest, CreateAgentRequest};
 use orbit_client_core::catalog::{
     default_effort_description as core_default_effort_description,
@@ -15,7 +15,7 @@ use orbit_client_core::composer::ComposePromptRequest;
 use orbit_client_core::contract::{
     CreateSessionRequest, MentionRankRequest, ModelSelectionRequest, SendPromptRequest,
 };
-use orbit_protocol::{ProviderModelCatalog, ProviderModelSpec};
+use orbit_protocol::{ActiveTurnBehavior, ProviderModelCatalog, ProviderModelSpec};
 
 impl OhosCoreFacade {
     pub fn get_composer_draft_json(&self, draft_key: &str) -> Result<Option<String>, String> {
@@ -191,6 +191,7 @@ impl OhosCoreFacade {
         self.inner.send_prompt(host_id, agent_id, prompt);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn send_prompt_with_meta(
         &self,
         host_id: &str,
@@ -198,11 +199,42 @@ impl OhosCoreFacade {
         prompt: &str,
         display_prompt: Option<String>,
         badges_json: Option<&str>,
+        message_id: Option<String>,
     ) -> Result<(), String> {
         let badges = parse_badges_json(badges_json)?;
-        self.inner
-            .send_prompt_with_meta(host_id, agent_id, prompt, display_prompt, badges);
-        Ok(())
+        block_on_core_rpc(self.inner.send_prompt_with_meta_and_id_async(
+            host_id,
+            agent_id,
+            prompt,
+            display_prompt,
+            badges,
+            message_id,
+        ))
+    }
+
+    pub fn send_prompt_with_behavior_json(&self, req_json: &str) -> Result<(), String> {
+        let payload: OhosSendPromptWithBehaviorPayload = serde_json::from_str(req_json)
+            .map_err(|e| format!("invalid send_prompt payload: {e}"))?;
+        let badges = parse_badges_json(payload.badges_json.as_deref())?;
+        let behavior = match payload.behavior.trim().to_ascii_lowercase().as_str() {
+            "steer" => ActiveTurnBehavior::Steer,
+            "interrupt" | "interrupt_and_send" => ActiveTurnBehavior::Interrupt,
+            "queue" | "" => ActiveTurnBehavior::Queue,
+            other => {
+                return Err(format!(
+                    "unsupported active turn behavior `{other}` (expected steer | queue | interrupt)"
+                ));
+            }
+        };
+        block_on_core_rpc(self.inner.send_prompt_with_behavior_and_id_async(
+            &payload.host_id,
+            &payload.agent_id,
+            &payload.prompt,
+            payload.display_prompt,
+            badges,
+            behavior,
+            payload.message_id,
+        ))
     }
 
     pub fn enqueue_prompt(
@@ -220,13 +252,28 @@ impl OhosCoreFacade {
             .enqueue_prompt(host_id, agent_id, prompt, display_prompt, badges, queue_id))
     }
 
-    pub fn remove_queued_prompt(&self, host_id: &str, agent_id: &str, queue_id: &str) {
-        self.inner.remove_queued_prompt(host_id, agent_id, queue_id);
+    pub fn remove_queued_prompt(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        queue_id: &str,
+    ) -> Result<(), String> {
+        block_on_core_rpc(
+            self.inner
+                .remove_queued_prompt_async(host_id, agent_id, queue_id),
+        )
     }
 
-    pub fn flush_queued_prompt_now(&self, host_id: &str, agent_id: &str, queue_id: &str) {
-        self.inner
-            .flush_queued_prompt_now(host_id, agent_id, queue_id);
+    pub fn flush_queued_prompt_now(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+        queue_id: &str,
+    ) -> Result<(), String> {
+        block_on_core_rpc(
+            self.inner
+                .flush_queued_prompt_now_preserving_gates_async(host_id, agent_id, queue_id),
+        )
     }
 
     pub fn reorder_queued_prompts(
@@ -237,9 +284,22 @@ impl OhosCoreFacade {
     ) -> Result<(), String> {
         let queue_ids: Vec<String> = serde_json::from_str(queue_ids_json)
             .map_err(|e| format!("invalid queue_ids_json: {e}"))?;
-        self.inner
-            .reorder_queued_prompts(host_id, agent_id, queue_ids);
-        Ok(())
+        block_on_core_rpc(
+            self.inner
+                .reorder_queued_prompts_async(host_id, agent_id, queue_ids),
+        )
+    }
+
+    pub fn get_control_operation_status_json(
+        &self,
+        host_id: &str,
+        op_id: &str,
+    ) -> Result<String, String> {
+        let status = block_on_core_rpc(
+            self.inner
+                .get_control_operation_status_on_host(host_id, op_id),
+        )?;
+        serde_json::to_string(&status).map_err(|e| e.to_string())
     }
 
     pub fn build_side_question_context(

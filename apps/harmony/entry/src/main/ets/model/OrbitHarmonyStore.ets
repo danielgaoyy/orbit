@@ -17,7 +17,9 @@ import {
   ComposerQuoteInputDto,
   ConditionalTimerRecordDto,
   ConnectedHostSummaryDto,
+  ContextOccupancyBreakdownDto,
   ControlGoalRunRequestDto,
+  ControlOperationStatusDto,
   ConversationSearchHitDto,
   CreateSchedulePayloadDto,
   CreateSessionRequestDto,
@@ -55,6 +57,7 @@ import {
   MonitorWatchRecordDto,
   OrbitMeshPeerRow,
   PendingPlanApprovalDto,
+  PendingPermissionSummaryDto,
   PermissionBatchItemDto,
   PersonalAgentActivityEntryDto,
   PersonalAgentBriefingDto,
@@ -73,12 +76,15 @@ import {
   RenderDiagramViewDto,
   ResolvedModelSelectionDto,
   RewindAgentResultDto,
+  RewindPreviewDto,
   RouterHostCapabilitiesDto,
+  RouterRecommendationDto,
   RouterStatusSnapshotDto,
   ScheduleRunRecordDto,
   ScheduleSpecDto,
   SearchMessagesRequestDto,
   SearchMessagesResponseDto,
+  SendPromptWithBehaviorRequestDto,
   SessionPlanStepDto,
   SessionSubagentEntryDto,
   SessionUsageDto,
@@ -95,6 +101,8 @@ import {
   TimelineItemDto,
   TimerConditionDto,
   ToolStepDescriptorDto,
+  UpdateAgentRequestDto,
+  UpdateGoalRunRequestDto,
   WorkflowRunRecordDto,
   WorkspaceBoardSnapshotDto,
   WorkspaceDto,
@@ -113,6 +121,30 @@ import {
   OrbitTokens,
   resolveOrbitPalette
 } from '../theme/OrbitTokens';
+import { OrbitDiagramSvgCache } from '../components/stage/DiagramSvgCache';
+import {
+  buildDiagramLightboxHtml,
+  buildMathLightboxHtml
+} from '../components/stage/OrbitWebviewHost';
+import {
+  ActiveTurnSendBehavior,
+  ServerQueueItemSyncState,
+  buildCrossDeviceUniqueQueueId,
+  generateRandomHexNonce,
+  reconcileServerQueueMirrorItem,
+  resolvePromptDispatchMode,
+  rollbackQueueOrderPreservingNewItems,
+  shouldShowLocalQueueMirrorItem
+} from '../components/composer/ComposerDispatchLogic';
+import {
+  GoalReadStartSnapshot,
+  PendingServerGoalCandidate,
+  addDismissedGoalId,
+  applyPendingServerGoalOnWriteFailure,
+  mergeGoalRunsPreservingNewerWrites,
+  selectSessionGoalRun
+} from '../components/composer/ComposerGoalShelfModel';
+import { QuestionDraftCoordinator } from '../components/stage/DecisionDockLogic';
 import { OrbitCoreBridge } from './OrbitCoreBridge';
 import { OrbitVoiceInputController } from './OrbitVoiceInput';
 import { orbitLogInfo, orbitLogWarn } from './OrbitLogger';
@@ -142,17 +174,20 @@ import { OrbitFleetStore } from './stores/OrbitFleetStore';
 import { OrbitPersonalAgentStore } from './stores/OrbitPersonalAgentStore';
 import {
   OrbitComposerStore,
-  OrbitComposerToastSink
+  OrbitComposerToastSink,
+  composerDraftScopeKey
 } from './stores/OrbitComposerStore';
 import {
   checkHarmonyNotificationEnabled,
   publishOrbitDeepLinkNotification,
+  readAuthorizedClipboardImagePngAsync,
   readAuthorizedClipboardText,
   readUriBytesAsync,
   registerHarmonyPushToken,
   requestHarmonyNotificationPermission,
   scanPairingQrCode,
   triggerNativeHaptic,
+  unlinkTempClipboardPreview,
   writeClipboardText
 } from './OrbitDeviceBridge';
 
@@ -293,6 +328,26 @@ class OrbitStoreComposerToastAdapter implements OrbitComposerToastSink {
   }
 }
 
+interface ComposerDraftExtras {
+  badges: PromptBadgeDto[];
+  quotedSnippets: QuotedDiffSnippet[];
+  stagedAttachments: ComposerAttachmentItem[];
+  inlineMentions: InlineMentionRegistration[];
+  worktreeBranch: string;
+}
+
+interface PendingIdleDraftSnapshot {
+  hostId: string;
+  agentId: string;
+  rawText: string;
+  slashDirective: string;
+  badges: PromptBadgeDto[];
+  quotedSnippets: QuotedDiffSnippet[];
+  stagedAttachments: ComposerAttachmentItem[];
+  inlineMentions: InlineMentionRegistration[];
+  worktreeBranch: string;
+}
+
 @ObservedV2
 export class OrbitHarmonyStore {
   private static instance: OrbitHarmonyStore | null = null;
@@ -395,11 +450,34 @@ export class OrbitHarmonyStore {
   @Trace public scheduleRunsById: Record<string, ScheduleRunRecordDto[]> = {};
   @Trace public collapsedProjectIds: string[] = [];
   @Trace public slashCommands: SlashCommandDto[] = [];
+  private slashCommandsByScope: Map<string, SlashCommandDto[]> = new Map<string, SlashCommandDto[]>();
   private cachedFallbackCatalogs: ProviderModelCatalogDto[] = [];
   private diagramRenderCache: Map<string, RenderDiagramViewDto> = new Map<string, RenderDiagramViewDto>();
   private diagramRenderOrder: string[] = [];
   private pinnedThreadsFilePath: string = '';
   private draftPrefsFilePath: string = '';
+  private appCacheDir: string = '';
+
+  // PR-3 Stage & Composer State (Clock, Reduced Motion, Lightbox, Occupancy, Send Behavior, Goal Shelf)
+  @Trace public liveClockSec: number = Math.floor(Date.now() / 1000);
+  @Trace public reducedMotion: boolean = false;
+  @Trace public activeTurnSendBehavior: ActiveTurnSendBehavior = 'queue';
+  @Trace public dismissedGoalIds: string[] = [];
+  @Trace public webviewLightboxVisible: boolean = false;
+  @Trace public webviewLightboxTitle: string = '';
+  @Trace public webviewLightboxKind: 'diagram' | 'math' = 'diagram';
+  @Trace public webviewLightboxHtml: string = '';
+  @Trace public webviewLightboxSource: string = '';
+  @Trace public contextOccupancy: ContextOccupancyBreakdownDto | null = null;
+  @Trace public contextOccupancyHostId: string = '';
+  @Trace public contextOccupancyAgentId: string = '';
+  @Trace public contextOccupancyBusy: boolean = false;
+  @Trace public compactContextBusy: boolean = false;
+  @Trace public composerHasVoiceOrigin: boolean = false;
+  private liveClockTimerId: number = -1;
+  private contextOccupancySeq: number = 0;
+  private composerAttachmentGeneration: number = 0;
+  private activeStagingCount: number = 0;
   @Trace public draftUseWorktree: boolean = false;
   @Trace public sideQuestionActive: boolean = false;
   @Trace public sideQuestionStreaming: boolean = false;
@@ -445,7 +523,28 @@ export class OrbitHarmonyStore {
   @Trace public worktreeBranch: string = '';
   @Trace public workspaceFiles: string[] = [];
   @Trace public activeQueuedPrompts: QueuedPromptItem[] = [];
+  @Trace public queueOpsRevision: number = 0;
   public queuedPromptsByAgent: Map<string, QueuedPromptItem[]> = new Map<string, QueuedPromptItem[]>();
+  public readonly questionDrafts: QuestionDraftCoordinator = new QuestionDraftCoordinator();
+  private inFlightFlushQueueKeys: Set<string> = new Set<string>();
+  private inFlightRemoveQueueKeys: Set<string> = new Set<string>();
+  private inFlightLegacyDrainAgents: Set<string> = new Set<string>();
+  private serverQueueSyncStateByKey: Map<string, ServerQueueItemSyncState> =
+    new Map<string, ServerQueueItemSyncState>();
+  private queueReorderGenByAgent: Map<string, number> = new Map<string, number>();
+  private goalWriteVersionByKey: Map<string, number> = new Map<string, number>();
+  private goalCommittedVersionByKey: Map<string, number> = new Map<string, number>();
+  private inFlightGoalWritesByKey: Map<string, number> = new Map<string, number>();
+  private pendingServerGoalByKey: Map<string, PendingServerGoalCandidate> =
+    new Map<string, PendingServerGoalCandidate>();
+  private lastAppliedGoalListReadSeqByHost: Map<string, number> = new Map<string, number>();
+  private goalListReadSeq: number = 0;
+  private inFlightQuestionAnswerKeys: Set<string> = new Set<string>();
+  private draftExtrasByScope: Map<string, ComposerDraftExtras> =
+    new Map<string, ComposerDraftExtras>();
+  private readonly storeInstanceNonce: string = OrbitHarmonyStore.generateEntropyHex(8);
+  private queueIdCounter: number = 0;
+  private outboundPromptCounter: number = 0;
 
   // Git Working Tree Inspector State
   @Trace public gitStatus: GitStatusSnapshotDto | null = null;
@@ -774,13 +873,7 @@ export class OrbitHarmonyStore {
       } catch (err) {
         orbitLogWarn('OrbitStore', 'Failed to parse fallback catalogs', err as Object);
       }
-      try {
-        this.slashCommands = JSON.parse(
-          this.bridge.slashCommandsJson('harmony', null)
-        ) as SlashCommandDto[];
-      } catch (err) {
-        orbitLogWarn('OrbitStore', 'Failed to parse slash commands', err as Object);
-      }
+      this.preloadSlashCommandsForCurrentScope();
 
       this.bridge.subscribeEvents((err: Error | null, payloadJson: string) => {
         if (err !== null || payloadJson.length === 0) {
@@ -825,6 +918,10 @@ export class OrbitHarmonyStore {
 
   public bindContext(ctx: common.Context): void {
     this.prefsStore.init(ctx);
+    this.appCacheDir = ctx.cacheDir;
+    OrbitDiagramSvgCache.getInstance().init(ctx.cacheDir);
+    this.activeTurnSendBehavior = this.prefsStore.getActiveTurnSendBehavior();
+    this.dismissedGoalIds = this.prefsStore.loadDismissedGoalIds();
   }
 
   public bindApplicationContext(ctx: common.ApplicationContext): void {
@@ -879,6 +976,9 @@ export class OrbitHarmonyStore {
 
   public onMemoryPressure(): void {
     this.stageStore.trimBackgroundCaches();
+    OrbitDiagramSvgCache.getInstance().trimOnMemoryPressure();
+    this.diagramRenderCache.clear();
+    this.diagramRenderOrder = [];
     if (!this.showGitDiffSheet && !this.showInlineDiffInspector) {
       this.gitDiffFiles = [];
     }
@@ -888,6 +988,7 @@ export class OrbitHarmonyStore {
   }
 
   public dispose(): void {
+    this.stopLiveClock();
     if (this.toastTimerId !== -1) {
       clearTimeout(this.toastTimerId);
       this.toastTimerId = -1;
@@ -1177,6 +1278,7 @@ export class OrbitHarmonyStore {
   // Lifecycle & Network Hooks
 
   public onAppForeground(): void {
+    this.syncLiveClockState();
     if (this.bridge !== null) {
       try {
         this.bridge.onAppForeground();
@@ -1195,6 +1297,7 @@ export class OrbitHarmonyStore {
   }
 
   public onAppBackground(): void {
+    this.stopLiveClock();
     this.composerStore.flushNow();
     if (this.bridge !== null) {
       try {
@@ -1564,6 +1667,39 @@ export class OrbitHarmonyStore {
     return false;
   }
 
+  public selectedHostSupportsSafeQueueFlush(): boolean {
+    return this.hostSupportsSafeQueueFlushById(this.selectedHostId);
+  }
+
+  private hostSupportsSafeQueueFlushById(hostId: string): boolean {
+    if (this.currentHostDetail !== null && this.currentHostDetail.host.host_id === hostId) {
+      return this.currentHostDetail.host.supports_safe_queue_flush === true;
+    }
+    for (let i = 0; i < this.hosts.length; i++) {
+      if (this.hosts[i].host_id === hostId) {
+        return this.hosts[i].supports_safe_queue_flush === true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Returns `true` only when immediate tray Send/Steer can execute safely without risking
+   * cancelling a pending human permission or question gate:
+   * - Never allowed while awaiting permission or question;
+   * - On server-queue hosts, requires explicit daemon capability `supports_safe_queue_flush === true`
+   *   so connecting to an older v4 daemon never silently degrades to destructive Interrupt (P0-A).
+   */
+  public canSafelyFlushActiveQueuedPrompt(): boolean {
+    if (this.isActiveAgentAwaitingPermission()) {
+      return false;
+    }
+    if (this.selectedHostSupportsServerQueue()) {
+      return this.selectedHostSupportsSafeQueueFlush();
+    }
+    return true;
+  }
+
   private syncActiveQueuedPrompts(): void {
     if (this.selectedHostId.length === 0 || this.selectedAgentId.length === 0) {
       this.activeQueuedPrompts = [];
@@ -1583,39 +1719,55 @@ export class OrbitHarmonyStore {
       }
       const serverList: QueuedPromptDto[] | undefined =
         activeAgent !== null ? activeAgent.queued_prompts : undefined;
-      if (serverList === undefined || serverList.length === 0) {
-        this.activeQueuedPrompts = [];
-        return;
-      }
       const merged: QueuedPromptItem[] = [];
-      for (let i = 0; i < serverList.length; i++) {
-        const sq = serverList[i];
-        let cached: QueuedPromptItem | null = null;
-        if (localList !== undefined) {
-          for (let j = 0; j < localList.length; j++) {
-            if (localList[j].id === sq.queue_id) {
-              cached = localList[j];
-              break;
+      const seenServerIds: Set<string> = new Set<string>();
+      if (serverList !== undefined) {
+        for (let i = 0; i < serverList.length; i++) {
+          const sq = serverList[i];
+          seenServerIds.add(sq.queue_id);
+          let cached: QueuedPromptItem | null = null;
+          if (localList !== undefined) {
+            for (let j = 0; j < localList.length; j++) {
+              if (localList[j].id === sq.queue_id) {
+                cached = localList[j];
+                break;
+              }
             }
           }
+          if (cached !== null) {
+            merged.push(cached);
+          } else {
+            const sqBadges: PromptBadgeDto[] = sq.badges !== undefined ? sq.badges : [];
+            merged.push({
+              id: sq.queue_id,
+              messageId: `u_q_${sq.queue_id}`,
+              hostKey: key,
+              rawText: sq.display_text,
+              displayPrompt: sq.display_text,
+              wirePrompt: sq.display_text,
+              badgesJson: sqBadges.length > 0 ? JSON.stringify(sqBadges) : null,
+              badges: sqBadges,
+              quotedSnippets: [],
+              stagedAttachments: [],
+              inlineMentions: [],
+              createdAtMs: Date.now()
+            });
+          }
         }
-        if (cached !== null) {
-          merged.push(cached);
-        } else {
-          const sqBadges: PromptBadgeDto[] = sq.badges !== undefined ? sq.badges : [];
-          merged.push({
-            id: sq.queue_id,
-            hostKey: key,
-            rawText: sq.display_text,
-            displayPrompt: sq.display_text,
-            wirePrompt: sq.display_text,
-            badgesJson: sqBadges.length > 0 ? JSON.stringify(sqBadges) : null,
-            badges: sqBadges,
-            quotedSnippets: [],
-            stagedAttachments: [],
-            inlineMentions: [],
-            createdAtMs: Date.now()
-          });
+      }
+      // Keep locally enqueued items awaiting confirmation or retained in retryable-failed state
+      // visible in the tray so stale/empty HostDetails never hide them (R3-06 / R4-06).
+      if (localList !== undefined) {
+        for (let i = 0; i < localList.length; i++) {
+          const localItem = localList[i];
+          const flightKey = `${key}::${localItem.id}`;
+          const inFlightOp =
+            this.inFlightFlushQueueKeys.has(flightKey) ||
+            this.inFlightRemoveQueueKeys.has(flightKey);
+          const syncState = this.serverQueueSyncStateByKey.get(flightKey);
+          if (shouldShowLocalQueueMirrorItem(seenServerIds.has(localItem.id), inFlightOp, syncState)) {
+            merged.push(localItem);
+          }
         }
       }
       this.activeQueuedPrompts = merged;
@@ -1632,6 +1784,74 @@ export class OrbitHarmonyStore {
     this.activeQueuedPrompts = copy;
   }
 
+  private hasPendingGatesForTargetAgent(hostId: string, agent: AgentCardDto): boolean {
+    if (
+      agent.is_awaiting_permission ||
+      agent.status.state === 'awaiting_permission'
+    ) {
+      return true;
+    }
+    const detail = this.currentHostDetail;
+    if (detail !== null && detail.host.host_id === hostId && detail.pending_permissions !== undefined) {
+      for (let i = 0; i < detail.pending_permissions.length; i++) {
+        if (detail.pending_permissions[i].agent_id === agent.agent_id) {
+          return true;
+        }
+      }
+    }
+    const targetSession = this.stageStore.getSession(hostId, agent.agent_id);
+    if (
+      targetSession !== null &&
+      (targetSession.pendingPermissions.length > 0 || targetSession.pendingQuestions.length > 0)
+    ) {
+      return true;
+    }
+    if (
+      hostId === this.selectedHostId &&
+      agent.agent_id === this.selectedAgentId &&
+      (this.pendingPermissions.length > 0 || this.pendingQuestions.length > 0)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private isQueueItemOpInFlight(flightKey: string): boolean {
+    return this.inFlightFlushQueueKeys.has(flightKey) || this.inFlightRemoveQueueKeys.has(flightKey);
+  }
+
+  private markQueueItemFlushInFlight(flightKey: string): void {
+    this.inFlightFlushQueueKeys.add(flightKey);
+    this.queueOpsRevision += 1;
+  }
+
+  private clearQueueItemFlushInFlight(flightKey: string): void {
+    if (this.inFlightFlushQueueKeys.delete(flightKey)) {
+      this.queueOpsRevision += 1;
+    }
+  }
+
+  private markQueueItemRemoveInFlight(flightKey: string): void {
+    this.inFlightRemoveQueueKeys.add(flightKey);
+    this.queueOpsRevision += 1;
+  }
+
+  private clearQueueItemRemoveInFlight(flightKey: string): void {
+    if (this.inFlightRemoveQueueKeys.delete(flightKey)) {
+      this.queueOpsRevision += 1;
+    }
+  }
+
+  public isActiveQueueItemBusy(itemId: string): boolean {
+    // Subscribe ArkUI views to reactive `queueOpsRevision` updates when in-flight sets change (R7-05).
+    const rev = this.queueOpsRevision;
+    if (rev < 0 || this.selectedHostId.length === 0 || this.selectedAgentId.length === 0) {
+      return false;
+    }
+    const flightKey = `${this.agentQueueKey(this.selectedHostId, this.selectedAgentId)}::${itemId}`;
+    return this.isQueueItemOpInFlight(flightKey);
+  }
+
   private drainQueuedPromptsForAgentIfIdle(hostId: string, agent: AgentCardDto): void {
     if (this.bridge === null || hostId.length === 0 || agent.agent_id.length === 0) {
       return;
@@ -1641,51 +1861,121 @@ export class OrbitHarmonyStore {
     }
     if (
       agent.is_running ||
-      agent.is_awaiting_permission ||
       agent.status.state === 'running' ||
       agent.status.state === 'initializing' ||
-      agent.status.state === 'awaiting_permission' ||
-      agent.status.state === 'closed'
-    ) {
-      return;
-    }
-    if (
-      agent.agent_id === this.selectedAgentId &&
-      (this.pendingPermissions.length > 0 || this.pendingQuestions.length > 0)
+      agent.status.state === 'closed' ||
+      this.hasPendingGatesForTargetAgent(hostId, agent)
     ) {
       return;
     }
     const key = this.agentQueueKey(hostId, agent.agent_id);
+    if (this.inFlightLegacyDrainAgents.has(key)) {
+      return;
+    }
     const queue = this.queuedPromptsByAgent.get(key);
     if (queue === undefined || queue.length === 0) {
       return;
     }
     const nextItem = queue[0];
-    const rest: QueuedPromptItem[] = [];
-    for (let i = 1; i < queue.length; i++) {
-      rest.push(queue[i]);
+    const flightKey = `${key}::${nextItem.id}`;
+    if (this.isQueueItemOpInFlight(flightKey)) {
+      return;
     }
-    if (rest.length > 0) {
-      this.queuedPromptsByAgent.set(key, rest);
-    } else {
-      this.queuedPromptsByAgent.delete(key);
+    this.inFlightLegacyDrainAgents.add(key);
+    this.markQueueItemFlushInFlight(flightKey);
+    void this.executeLegacyQueueDrainItem(hostId, agent.agent_id, key, flightKey, nextItem);
+  }
+
+  private resolveStableQueueMessageId(item: QueuedPromptItem): string {
+    if (item.messageId !== undefined && item.messageId.trim().length > 0) {
+      return item.messageId.trim();
+    }
+    return `u_q_${item.id}`;
+  }
+
+  private hasConfirmedAuthoritativePromptMessageId(
+    hostId: string,
+    agentId: string,
+    messageId: string
+  ): boolean {
+    if (messageId.length === 0) {
+      return false;
+    }
+    const session = this.stageStore.getSession(hostId, agentId);
+    if (session === null) {
+      return false;
+    }
+    const expectedKey = `user_prompt:${messageId}`;
+    for (let i = 0; i < session.turns.length; i++) {
+      const prompt = session.turns[i].userPrompt;
+      if (prompt !== null && prompt.seq > 0 && prompt.itemKey === expectedKey) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async executeLegacyQueueDrainItem(
+    hostId: string,
+    agentId: string,
+    key: string,
+    flightKey: string,
+    nextItem: QueuedPromptItem
+  ): Promise<void> {
+    if (this.bridge === null) {
+      this.inFlightLegacyDrainAgents.delete(key);
+      this.clearQueueItemFlushInFlight(flightKey);
+      return;
+    }
+    const stableMessageId = this.resolveStableQueueMessageId(nextItem);
+    // Keep the pending queued mirror and original staged attachments intact until daemon
+    // Ack confirms delivery; reuse stable `messageId` and skip re-sending if the authoritative
+    // timeline already recorded this `UserPrompt` (`seq > 0`) before a lost Ack (R3-07 / R4-08).
+    if (!this.hasConfirmedAuthoritativePromptMessageId(hostId, agentId, stableMessageId)) {
+      try {
+        await this.bridge.sendPromptWithMeta(
+          hostId,
+          agentId,
+          nextItem.wirePrompt,
+          nextItem.displayPrompt,
+          nextItem.badgesJson,
+          stableMessageId
+        );
+      } catch (e) {
+        this.inFlightLegacyDrainAgents.delete(key);
+        this.clearQueueItemFlushInFlight(flightKey);
+        this.syncActiveQueuedPrompts();
+        this.showToast((e as Error).message || 'Failed to send queued prompt', true);
+        return;
+      }
+    }
+    this.inFlightLegacyDrainAgents.delete(key);
+    this.clearQueueItemFlushInFlight(flightKey);
+    const latestQueue = this.queuedPromptsByAgent.get(key);
+    let removedAttachments: ComposerAttachmentItem[] = [];
+    if (latestQueue !== undefined) {
+      const rest: QueuedPromptItem[] = [];
+      let removed = false;
+      for (let i = 0; i < latestQueue.length; i++) {
+        if (!removed && latestQueue[i].id === nextItem.id) {
+          removed = true;
+          removedAttachments = latestQueue[i].stagedAttachments;
+        } else {
+          rest.push(latestQueue[i]);
+        }
+      }
+      if (rest.length > 0) {
+        this.queuedPromptsByAgent.set(key, rest);
+      } else {
+        this.queuedPromptsByAgent.delete(key);
+      }
     }
     this.syncActiveQueuedPrompts();
-    try {
-      this.bridge.sendPromptWithMeta(
-        hostId,
-        agent.agent_id,
-        nextItem.wirePrompt,
-        nextItem.displayPrompt,
-        nextItem.badgesJson
-      );
-      if (hostId === this.selectedHostId && agent.agent_id === this.selectedAgentId) {
-        this.reloadStage();
-      }
-      this.showToast('Sent queued prompt', false);
-    } catch (e) {
-      this.showToast((e as Error).message, true);
+    this.cleanupStagedAttachmentTempPreviews(removedAttachments);
+    if (hostId === this.selectedHostId && agentId === this.selectedAgentId) {
+      this.reloadStage();
     }
+    this.showToast('Sent queued prompt', false);
   }
 
   public resolveWorkspaceBranch(cwd: string): string {
@@ -1731,23 +2021,33 @@ export class OrbitHarmonyStore {
     if (hostId.length === 0) {
       return;
     }
+    // Capture source draft scope BEFORE mutating `selectedHostId` so host A's badges/quotes/
+    // attachments are saved into host A's scope and NEVER leak into host B (P0 · R5-01).
+    const prevScopeKey = this.currentComposerDraftExtrasScopeKey();
     const changed = this.fleetStore.setSelectedHostId(hostId);
     if (changed) {
+      this.saveActiveDraftExtrasToScopeKey(prevScopeKey);
       this.automationsRefreshSeq += 1;
       this.sideQuestionGen += 1;
       this.sideQuestionStreaming = false;
+      this.invalidateComposerTransientState(false);
+      this.clearContextOccupancy();
       this.selectedAgentId = '';
+      this.isNewSessionDraft = false;
       this.currentAgent = null;
       this.stageStore.clearActiveSession();
       this.composerStore.setActiveScope(hostId, '');
+      this.loadDraftExtrasForScope(hostId, '');
       this.schedules = [];
       this.conditionalTimers = [];
       this.goalRuns = [];
+      this.pendingServerGoalByKey.clear();
       this.monitorWatches = [];
       this.workflowRuns = [];
       this.automationsLoading = false;
       this.resetWorkspaceBoardState();
       this.syncActiveQueuedPrompts();
+      this.preloadSlashCommandsForCurrentScope();
     }
     this.reloadHostAsync(hostId);
     this.refreshSidebarAsync();
@@ -1763,9 +2063,10 @@ export class OrbitHarmonyStore {
     if (this.bridge === null || hostId.length === 0) {
       return;
     }
+    const goalReadStart = this.snapshotGoalReadStartForHost(hostId);
     const detail = this.fleetStore.reloadHostSync(hostId);
     if (detail !== null) {
-      this.onHostDetailLoaded(hostId, detail);
+      this.onHostDetailLoaded(hostId, detail, goalReadStart);
     }
   }
 
@@ -1773,23 +2074,41 @@ export class OrbitHarmonyStore {
     if (this.bridge === null || hostId.length === 0) {
       return;
     }
+    const goalReadStart = this.snapshotGoalReadStartForHost(hostId);
     this.fleetStore.reloadHostAsync(hostId).then((detail: HostDetailDto | null): void => {
       if (detail !== null && hostId === this.selectedHostId) {
-        this.onHostDetailLoaded(hostId, detail);
+        this.onHostDetailLoaded(hostId, detail, goalReadStart);
       }
     }).catch((err: Object) => {
       orbitLogWarn('OrbitStore', 'reloadHostAsync failed', err);
     });
   }
 
-  private onHostDetailLoaded(hostId: string, detail: HostDetailDto): void {
+  private onHostDetailLoaded(
+    hostId: string,
+    detail: HostDetailDto,
+    goalReadStart: GoalReadStartSnapshot | null = null
+  ): void {
     if (this.bridge === null) {
       return;
     }
     try {
       this.schedules = detail.schedules ?? [];
       this.conditionalTimers = detail.conditional_timers ?? [];
-      this.goalRuns = detail.goal_runs ?? [];
+      const effectiveGoalReadStart =
+        goalReadStart !== null ? goalReadStart : this.snapshotGoalReadStartForHost(hostId);
+      const nextGoals = detail.goal_runs ?? [];
+      this.goalRuns = mergeGoalRunsPreservingNewerWrites(
+        hostId,
+        this.goalRuns,
+        nextGoals,
+        this.goalWriteVersionByKey,
+        this.goalCommittedVersionByKey,
+        effectiveGoalReadStart,
+        this.inFlightGoalWritesByKey,
+        this.pendingServerGoalByKey,
+        this.lastAppliedGoalListReadSeqByHost
+      );
       this.monitorWatches = detail.monitor_watches ?? [];
       this.workflowRuns = detail.workflow_runs ?? [];
       this.syncActiveWorkspaceBoardFromDetail(detail);
@@ -1810,6 +2129,13 @@ export class OrbitHarmonyStore {
             const existing = this.queuedPromptsByAgent.get(newKey) ?? [];
             this.queuedPromptsByAgent.delete(oldKey);
             this.queuedPromptsByAgent.set(newKey, existing.concat(pendingQueue));
+          }
+          const oldDraftKey = composerDraftScopeKey(hostId, oldOptId);
+          const newDraftKey = composerDraftScopeKey(hostId, newAgentId);
+          const oldExtras = this.draftExtrasByScope.get(oldDraftKey);
+          if (oldExtras !== undefined) {
+            this.draftExtrasByScope.delete(oldDraftKey);
+            this.draftExtrasByScope.set(newDraftKey, oldExtras);
           }
           this.composerStore.remapScope(hostId, oldOptId, hostId, newAgentId);
           this.stageStore.dropSession(hostId, oldOptId);
@@ -1846,7 +2172,7 @@ export class OrbitHarmonyStore {
         !this.isNewSessionDraft &&
         detail.agents.length > 0 &&
         this.stageTurns.length === 0 &&
-        this.composerText.length === 0
+        !this.hasComposerDraftContent()
       ) {
         this.selectAgent(detail.agents[0].agent_id);
       }
@@ -1869,6 +2195,89 @@ export class OrbitHarmonyStore {
         }
       }
       this.refreshSidebarAsync();
+
+      if (detail.host.supports_server_queue === true) {
+        // Authoritative daemon detail arrived: clean up temp clipboard previews ONLY for locally
+        // mirrored queued prompts confirmed consumed/deleted on server, NEVER wiping newer
+        // unconfirmed optimistic enqueues when a stale/empty HostDetail arrives (R3-06 / P1-13 / R7-04).
+        const attachmentsToCleanup: ComposerAttachmentItem[] = [];
+        for (let i = 0; i < detail.agents.length; i++) {
+          const ag = detail.agents[i];
+          const key = this.agentQueueKey(hostId, ag.agent_id);
+          const localList = this.queuedPromptsByAgent.get(key);
+          if (localList === undefined || localList.length === 0) {
+            continue;
+          }
+          const authoritativeServerIds: Set<string> = new Set<string>();
+          const optimisticServerIds: Set<string> = new Set<string>();
+          const hostConnected =
+            detail.host.connection_state === 'online_direct' ||
+            detail.host.connection_state === 'online_relay';
+          const sq = ag.queued_prompts ?? [];
+          for (let sIdx = 0; sIdx < sq.length; sIdx++) {
+            if (sq[sIdx].is_optimistic === true || !hostConnected) {
+              optimisticServerIds.add(sq[sIdx].queue_id);
+            } else {
+              authoritativeServerIds.add(sq[sIdx].queue_id);
+            }
+          }
+          const rejectedServerIds: Set<string> = new Set<string>();
+          const rejs = ag.rejected_queue_ids ?? [];
+          for (let rIdx = 0; rIdx < rejs.length; rIdx++) {
+            rejectedServerIds.add(rejs[rIdx]);
+          }
+          const surviving: QueuedPromptItem[] = [];
+          for (let lIdx = 0; lIdx < localList.length; lIdx++) {
+            const item = localList[lIdx];
+            const flightKey = `${key}::${item.id}`;
+            const inAuthoritativeQueue = authoritativeServerIds.has(item.id);
+            const inOptimisticQueue = optimisticServerIds.has(item.id);
+            const isServerRejected = rejectedServerIds.has(item.id);
+            const inFlightOp = this.isQueueItemOpInFlight(flightKey);
+            const syncState = this.serverQueueSyncStateByKey.get(flightKey);
+            const stableMsgId = this.resolveStableQueueMessageId(item);
+            const confirmedInTimeline =
+              !inAuthoritativeQueue &&
+              !inOptimisticQueue &&
+              !inFlightOp &&
+              (syncState === 'pending_server_confirm' || syncState === 'failed_retryable') &&
+              this.hasConfirmedAuthoritativePromptMessageId(hostId, ag.agent_id, stableMsgId);
+            const action = reconcileServerQueueMirrorItem(
+              inAuthoritativeQueue,
+              inFlightOp,
+              syncState,
+              confirmedInTimeline,
+              inOptimisticQueue,
+              isServerRejected
+            );
+            if (action === 'mark_failed_retryable') {
+              this.serverQueueSyncStateByKey.set(flightKey, 'failed_retryable');
+              surviving.push(item);
+            } else if (action === 'keep_confirmed') {
+              this.serverQueueSyncStateByKey.set(flightKey, 'confirmed_queued');
+              surviving.push(item);
+            } else if (action === 'keep_unchanged') {
+              surviving.push(item);
+            } else {
+              this.serverQueueSyncStateByKey.delete(flightKey);
+              for (let aIdx = 0; aIdx < item.stagedAttachments.length; aIdx++) {
+                attachmentsToCleanup.push(item.stagedAttachments[aIdx]);
+              }
+            }
+          }
+          if (surviving.length > 0) {
+            this.queuedPromptsByAgent.set(key, surviving);
+          } else {
+            this.queuedPromptsByAgent.delete(key);
+          }
+        }
+        if (hostId === this.selectedHostId && this.selectedAgentId.length > 0) {
+          this.syncActiveQueuedPrompts();
+        }
+        if (attachmentsToCleanup.length > 0) {
+          this.cleanupStagedAttachmentTempPreviews(attachmentsToCleanup);
+        }
+      }
 
       for (let i = 0; i < detail.agents.length; i++) {
         this.drainQueuedPromptsForAgentIfIdle(hostId, detail.agents[i]);
@@ -1907,14 +2316,20 @@ export class OrbitHarmonyStore {
 
   public startNewSessionDraft(cwd?: string): void {
     this.showGlobalOverview = false;
+    const prevScopeKey = this.currentComposerDraftExtrasScopeKey();
+    this.saveActiveDraftExtrasToScopeKey(prevScopeKey);
+    this.invalidateComposerTransientState(false);
+    this.clearContextOccupancy();
     this.isNewSessionDraft = true;
     this.selectedAgentId = '';
     this.currentAgent = null;
     this.stageStore.clearActiveSession();
     this.composerStore.setActiveScope(this.selectedHostId, '');
+    this.loadDraftExtrasForScope(this.selectedHostId, '');
     this.activeSessionUsage = null;
     this.syncDefaultModelAndEffort(this.composerProvider);
     this.syncActiveQueuedPrompts();
+    this.preloadSlashCommandsForCurrentScope();
     if (cwd !== undefined && cwd.length > 0) {
       this.setActiveCwd(cwd);
     } else if (this.currentHostDetail !== null) {
@@ -1933,15 +2348,26 @@ export class OrbitHarmonyStore {
     if (agentId.length === 0) {
       return;
     }
+    const agentChanged = this.selectedAgentId !== agentId || this.isNewSessionDraft;
     this.showGlobalOverview = false;
+    const prevScopeKey = this.currentComposerDraftExtrasScopeKey();
+    if (agentChanged) {
+      this.saveActiveDraftExtrasToScopeKey(prevScopeKey);
+      this.invalidateComposerTransientState(false);
+      this.clearContextOccupancy();
+    }
     this.isNewSessionDraft = false;
     this.selectedAgentId = agentId;
     this.activeSessionUsage = null;
     if (this.selectedHostId.length > 0) {
       this.fleetStore.clearConversationDirty(this.selectedHostId, agentId);
       this.composerStore.setActiveScope(this.selectedHostId, agentId);
+      if (agentChanged) {
+        this.loadDraftExtrasForScope(this.selectedHostId, agentId);
+      }
       this.stageStore.activateSession(this.selectedHostId, agentId);
     }
+    this.preloadSlashCommandsForCurrentScope();
     if (this.bridge !== null && this.selectedHostId.length > 0) {
       const agents = this.currentHostDetail?.agents ?? [];
       let matchedSeq = 0;
@@ -1962,6 +2388,7 @@ export class OrbitHarmonyStore {
       this.bridge.listProviderSubagents(this.selectedHostId, agentId);
       this.reloadStage();
       this.refreshSessionUsage();
+      void this.refreshContextOccupancy();
       if (this.currentHostDetail !== null) {
         this.syncActiveWorkspaceBoardFromDetail(this.currentHostDetail);
       } else {
@@ -1969,6 +2396,7 @@ export class OrbitHarmonyStore {
       }
       this.refreshSidebarAsync();
     }
+    this.syncLiveClockState();
     this.triggerHaptic(8);
   }
 
@@ -1993,11 +2421,13 @@ export class OrbitHarmonyStore {
   }
 
   private onStageDeltaApplied(session: OrbitStageSession, delta: AgentStageDeltaDto): void {
-    if (
-      this.bridge === null ||
-      session.hostId !== this.selectedHostId ||
-      session.agentId !== this.selectedAgentId
-    ) {
+    if (this.bridge === null) {
+      return;
+    }
+    // Always reconcile pending / failed_retryable server-queue mirrors against newly arrived
+    // authoritative timeline turns even for non-selected sessions (R5-06 / R7-04).
+    this.reconcilePendingQueueMirrorsWithTimeline(session.hostId, session.agentId);
+    if (session.hostId !== this.selectedHostId || session.agentId !== this.selectedAgentId) {
       return;
     }
     if (delta.agent !== null) {
@@ -2052,11 +2482,60 @@ export class OrbitHarmonyStore {
         );
         if (!delta.agent.is_running) {
           this.refreshSidebarAsync();
+          void this.refreshContextOccupancy();
         }
       }
       this.drainQueuedPromptsForAgentIfIdle(this.selectedHostId, delta.agent);
     } else if (!this.isNewSessionDraft && this.selectedAgentId.length > 0) {
       this.bridge.markAgentSeen(this.selectedHostId, this.selectedAgentId, delta.latest_seq);
+    }
+    this.syncLiveClockState();
+  }
+
+  private reconcilePendingQueueMirrorsWithTimeline(hostId: string, agentId: string): void {
+    if (!this.hostSupportsServerQueueById(hostId)) {
+      return;
+    }
+    const key = this.agentQueueKey(hostId, agentId);
+    const localList = this.queuedPromptsByAgent.get(key);
+    if (localList === undefined || localList.length === 0) {
+      return;
+    }
+    let mutated = false;
+    const surviving: QueuedPromptItem[] = [];
+    const attachmentsToCleanup: ComposerAttachmentItem[] = [];
+    for (let i = 0; i < localList.length; i++) {
+      const item = localList[i];
+      const flightKey = `${key}::${item.id}`;
+      const syncState = this.serverQueueSyncStateByKey.get(flightKey);
+      const inFlightOp = this.isQueueItemOpInFlight(flightKey);
+      const stableMsgId = this.resolveStableQueueMessageId(item);
+      if (
+        !inFlightOp &&
+        (syncState === 'pending_server_confirm' || syncState === 'failed_retryable') &&
+        this.hasConfirmedAuthoritativePromptMessageId(hostId, agentId, stableMsgId)
+      ) {
+        this.serverQueueSyncStateByKey.delete(flightKey);
+        for (let aIdx = 0; aIdx < item.stagedAttachments.length; aIdx++) {
+          attachmentsToCleanup.push(item.stagedAttachments[aIdx]);
+        }
+        mutated = true;
+      } else {
+        surviving.push(item);
+      }
+    }
+    if (mutated) {
+      if (surviving.length > 0) {
+        this.queuedPromptsByAgent.set(key, surviving);
+      } else {
+        this.queuedPromptsByAgent.delete(key);
+      }
+      if (hostId === this.selectedHostId && agentId === this.selectedAgentId) {
+        this.syncActiveQueuedPrompts();
+      }
+      if (attachmentsToCleanup.length > 0) {
+        this.cleanupStagedAttachmentTempPreviews(attachmentsToCleanup);
+      }
     }
   }
 
@@ -2187,12 +2666,17 @@ export class OrbitHarmonyStore {
     try {
       this.bridge.removeHost(hostId);
       this.fleetStore.removeCachedHost(hostId);
+      this.disposeAllDraftExtrasForHost(hostId);
       if (this.selectedHostId === hostId) {
+        this.invalidateComposerTransientState(false);
         this.fleetStore.setSelectedHostId('');
         this.selectedAgentId = '';
+        this.isNewSessionDraft = false;
         this.currentAgent = null;
         this.stageStore.clearActiveSession();
         this.composerStore.setActiveScope('', '');
+        this.loadDraftExtrasForScope('', '');
+        this.pendingServerGoalByKey.clear();
       }
       this.reloadFleet();
     } catch (e) {
@@ -2347,21 +2831,53 @@ export class OrbitHarmonyStore {
     this.triggerHaptic(8);
   }
 
-  public filterSlashCommands(query: string): SlashCommandDto[] {
-    const clean = query.trim();
-    if (clean.length === 0 && this.slashCommands.length > 0) {
-      return this.slashCommands;
+  public preloadSlashCommandsForCurrentScope(): void {
+    const scopeKey = `${this.selectedHostId}::${this.selectedAgentId}`;
+    const cached = this.slashCommandsByScope.get(scopeKey);
+    if (cached !== undefined) {
+      this.slashCommands = cached;
+      return;
     }
     if (this.bridge !== null) {
       try {
-        return JSON.parse(
-          this.bridge.slashCommandsJson('harmony', clean.length > 0 ? clean : null)
+        const fetched = JSON.parse(
+          this.bridge.slashCommandsJson('harmony', null)
         ) as SlashCommandDto[];
+        this.slashCommandsByScope.set(scopeKey, fetched);
+        this.slashCommands = fetched;
+        return;
       } catch (err) {
-        orbitLogWarn('OrbitStore', 'filterSlashCommands failed', err as Object);
+        orbitLogWarn('OrbitStore', 'preloadSlashCommandsForCurrentScope failed', err as Object);
       }
     }
-    return this.slashCommands;
+    this.slashCommandsByScope.set(scopeKey, this.slashCommands);
+  }
+
+  /**
+   * Pure in-memory filter over preloaded `this.slashCommands` (ZERO FFI calls and
+   * ZERO `@Trace` mutations inside `@Computed` / `build()`).
+   */
+  public filterSlashCommands(query: string): SlashCommandDto[] {
+    const source = this.slashCommands;
+    const clean = query.trim().toLowerCase();
+    if (clean.length === 0) {
+      return source;
+    }
+    const filtered: SlashCommandDto[] = [];
+    for (let i = 0; i < source.length; i++) {
+      const cmd = source[i];
+      const cmdLower = cmd.command.toLowerCase();
+      const idLower = cmd.id.toLowerCase();
+      const descLower = cmd.description.toLowerCase();
+      if (
+        cmdLower.indexOf(clean) >= 0 ||
+        idLower.indexOf(clean) >= 0 ||
+        descLower.indexOf(clean) >= 0
+      ) {
+        filtered.push(cmd);
+      }
+    }
+    return filtered;
   }
 
   public rankMentionCandidates(query: string, limit: number = 11): MentionCandidateDto[] {
@@ -2524,13 +3040,345 @@ export class OrbitHarmonyStore {
 
   public removeStagedAttachment(id: string): void {
     const next: ComposerAttachmentItem[] = [];
+    const removed: ComposerAttachmentItem[] = [];
     for (let i = 0; i < this.stagedAttachments.length; i++) {
-      if (this.stagedAttachments[i].id !== id) {
-        next.push(this.stagedAttachments[i]);
+      const att = this.stagedAttachments[i];
+      if (att.id !== id) {
+        next.push(att);
+      } else {
+        removed.push(att);
       }
     }
     this.stagedAttachments = next;
+    // Persist the updated attachment list back to the active scope snapshot BEFORE checking
+    // remaining references so removing the last image from a reloaded draft immediately drops
+    // its stale snapshot reference and unlinks the temporary PNG (R8-04).
+    this.saveActiveDraftExtrasToScopeKey(this.currentComposerDraftExtrasScopeKey());
+    this.cleanupStagedAttachmentTempPreviews(removed);
     this.triggerHaptic(6);
+  }
+
+  private normalizeAttachmentLocalPath(localUriOrPath: string): string {
+    const clean = localUriOrPath.trim();
+    if (clean.length === 0) {
+      return '';
+    }
+    return clean.startsWith('file://') ? clean.substring('file://'.length) : clean;
+  }
+
+  private isAttachmentLocalPathStillReferenced(localUriOrPath: string): boolean {
+    const target = this.normalizeAttachmentLocalPath(localUriOrPath);
+    if (target.length === 0) {
+      return false;
+    }
+    for (let i = 0; i < this.stagedAttachments.length; i++) {
+      if (this.normalizeAttachmentLocalPath(this.stagedAttachments[i].localUri) === target) {
+        return true;
+      }
+    }
+    let referencedInDrafts = false;
+    this.draftExtrasByScope.forEach((extras: ComposerDraftExtras): void => {
+      if (referencedInDrafts) {
+        return;
+      }
+      for (let i = 0; i < extras.stagedAttachments.length; i++) {
+        if (this.normalizeAttachmentLocalPath(extras.stagedAttachments[i].localUri) === target) {
+          referencedInDrafts = true;
+          return;
+        }
+      }
+    });
+    if (referencedInDrafts) {
+      return true;
+    }
+    let referencedInQueues = false;
+    this.queuedPromptsByAgent.forEach((items: QueuedPromptItem[]): void => {
+      if (referencedInQueues) {
+        return;
+      }
+      for (let i = 0; i < items.length; i++) {
+        const atts = items[i].stagedAttachments;
+        for (let j = 0; j < atts.length; j++) {
+          if (this.normalizeAttachmentLocalPath(atts[j].localUri) === target) {
+            referencedInQueues = true;
+            return;
+          }
+        }
+      }
+    });
+    if (referencedInQueues) {
+      return true;
+    }
+    for (let i = 0; i < this.activeQueuedPrompts.length; i++) {
+      const atts = this.activeQueuedPrompts[i].stagedAttachments;
+      for (let j = 0; j < atts.length; j++) {
+        if (this.normalizeAttachmentLocalPath(atts[j].localUri) === target) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private unlinkAttachmentIfUnreferenced(localUriOrPath: string): void {
+    const target = this.normalizeAttachmentLocalPath(localUriOrPath);
+    if (target.length === 0) {
+      return;
+    }
+    if (this.isAttachmentLocalPathStillReferenced(target)) {
+      return;
+    }
+    unlinkTempClipboardPreview(target, this.appCacheDir);
+  }
+
+  private cleanupStagedAttachmentTempPreviews(items: ComposerAttachmentItem[]): void {
+    const seen: Set<string> = new Set<string>();
+    for (let i = 0; i < items.length; i++) {
+      const norm = this.normalizeAttachmentLocalPath(items[i].localUri);
+      if (norm.length === 0 || seen.has(norm)) {
+        continue;
+      }
+      seen.add(norm);
+      this.unlinkAttachmentIfUnreferenced(norm);
+    }
+  }
+
+  public activeComposerDraftScopeKey(): string {
+    return `${this.selectedHostId}::${this.isNewSessionDraft ? '__draft__' : this.selectedAgentId}`;
+  }
+
+  public currentComposerAttachmentGeneration(): number {
+    return this.composerAttachmentGeneration;
+  }
+
+  private static generateEntropyHex(hexChars: number): string {
+    try {
+      const uuid = util.generateRandomUUID(true);
+      if (typeof uuid === 'string' && uuid.length > 0) {
+        const clean = uuid.replace(/-/g, '').toLowerCase();
+        if (clean.length >= hexChars) {
+          return clean.slice(0, hexChars);
+        }
+      }
+    } catch (_err) {
+      // Fall back to pure JS entropy generator in host test environments.
+    }
+    return generateRandomHexNonce(hexChars);
+  }
+
+  private nextUniqueQueueId(nowMs: number): string {
+    this.queueIdCounter += 1;
+    return buildCrossDeviceUniqueQueueId(
+      nowMs,
+      this.storeInstanceNonce,
+      this.queueIdCounter,
+      OrbitHarmonyStore.generateEntropyHex(12)
+    );
+  }
+
+  private currentComposerDraftExtrasScopeKey(): string {
+    return composerDraftScopeKey(
+      this.selectedHostId,
+      this.isNewSessionDraft ? '' : this.selectedAgentId
+    );
+  }
+
+  private saveActiveDraftExtrasToScopeKey(scopeKey: string): void {
+    if (scopeKey.length === 0) {
+      return;
+    }
+    const hasExtras =
+      this.composerBadges.length > 0 ||
+      this.quotedSnippets.length > 0 ||
+      this.stagedAttachments.length > 0 ||
+      this.inlineMentions.length > 0 ||
+      this.worktreeBranch.length > 0;
+    if (!hasExtras) {
+      this.draftExtrasByScope.delete(scopeKey);
+      return;
+    }
+    this.draftExtrasByScope.set(scopeKey, {
+      badges: this.composerBadges.slice(),
+      quotedSnippets: this.quotedSnippets.slice(),
+      stagedAttachments: this.stagedAttachments.slice(),
+      inlineMentions: this.inlineMentions.slice(),
+      worktreeBranch: this.worktreeBranch
+    });
+  }
+
+  private disposeAllDraftExtrasForHost(hostId: string): void {
+    if (hostId.length === 0) {
+      return;
+    }
+    const agentPrefix = `${hostId}::`;
+    const draftKey = composerDraftScopeKey(hostId, '');
+    const toRemove: string[] = [];
+    const attachmentsToClean: ComposerAttachmentItem[] = [];
+    this.draftExtrasByScope.forEach((extras: ComposerDraftExtras, key: string): void => {
+      if (key === draftKey || key.startsWith(agentPrefix)) {
+        for (let i = 0; i < extras.stagedAttachments.length; i++) {
+          attachmentsToClean.push(extras.stagedAttachments[i]);
+        }
+        toRemove.push(key);
+      }
+    });
+    for (let i = 0; i < toRemove.length; i++) {
+      this.draftExtrasByScope.delete(toRemove[i]);
+    }
+    if (attachmentsToClean.length > 0) {
+      this.cleanupStagedAttachmentTempPreviews(attachmentsToClean);
+    }
+  }
+
+  private loadDraftExtrasForScope(hostId: string, agentId: string): void {
+    const scopeKey = composerDraftScopeKey(hostId, agentId);
+    const saved = scopeKey.length > 0 ? this.draftExtrasByScope.get(scopeKey) : undefined;
+    if (saved === undefined) {
+      this.composerBadges = [];
+      this.quotedSnippets = [];
+      this.stagedAttachments = [];
+      this.inlineMentions = [];
+      this.worktreeBranch = '';
+      return;
+    }
+    this.composerBadges = saved.badges.slice();
+    this.quotedSnippets = saved.quotedSnippets.slice();
+    this.stagedAttachments = saved.stagedAttachments.slice();
+    this.inlineMentions = saved.inlineMentions.slice();
+    this.worktreeBranch = saved.worktreeBranch;
+  }
+
+  private disposeDraftExtrasForScope(hostId: string, agentId: string): void {
+    const scopeKey = composerDraftScopeKey(hostId, agentId);
+    if (scopeKey.length === 0) {
+      return;
+    }
+    const saved = this.draftExtrasByScope.get(scopeKey);
+    if (saved !== undefined) {
+      this.draftExtrasByScope.delete(scopeKey);
+      this.cleanupStagedAttachmentTempPreviews(saved.stagedAttachments);
+    }
+  }
+
+  private restoreContentIntoDraftScope(
+    targetHostId: string,
+    targetAgentId: string,
+    rawText: string,
+    slashDirective: string,
+    badges: PromptBadgeDto[],
+    quotes: QuotedDiffSnippet[],
+    attachments: ComposerAttachmentItem[],
+    mentions: InlineMentionRegistration[],
+    worktreeBranch: string,
+    prepend: boolean
+  ): void {
+    this.composerStore.mergeTextIntoScope(
+      targetHostId,
+      targetAgentId,
+      rawText,
+      prepend,
+      slashDirective
+    );
+    const targetScopeKey = composerDraftScopeKey(targetHostId, targetAgentId);
+    if (targetScopeKey.length === 0) {
+      return;
+    }
+    const isCurrentlyActive = targetScopeKey === this.currentComposerDraftExtrasScopeKey();
+    const baseExtras: ComposerDraftExtras = isCurrentlyActive
+      ? {
+          badges: this.composerBadges.slice(),
+          quotedSnippets: this.quotedSnippets.slice(),
+          stagedAttachments: this.stagedAttachments.slice(),
+          inlineMentions: this.inlineMentions.slice(),
+          worktreeBranch: this.worktreeBranch
+        }
+      : (this.draftExtrasByScope.get(targetScopeKey) ?? {
+          badges: [],
+          quotedSnippets: [],
+          stagedAttachments: [],
+          inlineMentions: [],
+          worktreeBranch: ''
+        });
+
+    const mergedBadges: PromptBadgeDto[] = [];
+    const primaryBadges = prepend ? badges : baseExtras.badges;
+    const secondaryBadges = prepend ? baseExtras.badges : badges;
+    for (let i = 0; i < primaryBadges.length; i++) {
+      mergedBadges.push(primaryBadges[i]);
+    }
+    for (let i = 0; i < secondaryBadges.length; i++) {
+      let exists = false;
+      for (let j = 0; j < mergedBadges.length; j++) {
+        if (mergedBadges[j].label === secondaryBadges[i].label) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        mergedBadges.push(secondaryBadges[i]);
+      }
+    }
+
+    const mergedQuotes: QuotedDiffSnippet[] = prepend
+      ? quotes.concat(baseExtras.quotedSnippets)
+      : baseExtras.quotedSnippets.concat(quotes);
+    const mergedAttachments: ComposerAttachmentItem[] = [];
+    const seenAttachmentIds: Set<string> = new Set<string>();
+    const orderedAttachments = prepend
+      ? attachments.concat(baseExtras.stagedAttachments)
+      : baseExtras.stagedAttachments.concat(attachments);
+    for (let i = 0; i < orderedAttachments.length; i++) {
+      const att = orderedAttachments[i];
+      if (!seenAttachmentIds.has(att.id)) {
+        seenAttachmentIds.add(att.id);
+        mergedAttachments.push(att);
+      }
+    }
+    const mergedMentions: InlineMentionRegistration[] = prepend
+      ? mentions.concat(baseExtras.inlineMentions)
+      : baseExtras.inlineMentions.concat(mentions);
+    const mergedWorktree = baseExtras.worktreeBranch.length > 0
+      ? baseExtras.worktreeBranch
+      : worktreeBranch;
+
+    const updatedExtras: ComposerDraftExtras = {
+      badges: mergedBadges,
+      quotedSnippets: mergedQuotes,
+      stagedAttachments: mergedAttachments,
+      inlineMentions: mergedMentions,
+      worktreeBranch: mergedWorktree
+    };
+    const hasExtras =
+      updatedExtras.badges.length > 0 ||
+      updatedExtras.quotedSnippets.length > 0 ||
+      updatedExtras.stagedAttachments.length > 0 ||
+      updatedExtras.inlineMentions.length > 0 ||
+      updatedExtras.worktreeBranch.length > 0;
+    if (hasExtras) {
+      this.draftExtrasByScope.set(targetScopeKey, updatedExtras);
+    } else {
+      this.draftExtrasByScope.delete(targetScopeKey);
+    }
+    if (isCurrentlyActive) {
+      this.composerBadges = mergedBadges;
+      this.quotedSnippets = mergedQuotes;
+      this.stagedAttachments = mergedAttachments;
+      this.inlineMentions = mergedMentions;
+      this.worktreeBranch = mergedWorktree;
+    }
+  }
+
+  private invalidateComposerTransientState(clearStaged: boolean): void {
+    this.composerAttachmentGeneration += 1;
+    this.activeStagingCount = 0;
+    this.isStagingAttachment = false;
+    this.composerHasVoiceOrigin = false;
+    if (clearStaged && this.stagedAttachments.length > 0) {
+      const toClean = this.stagedAttachments.slice();
+      this.stagedAttachments = [];
+      this.saveActiveDraftExtrasToScopeKey(this.currentComposerDraftExtrasScopeKey());
+      this.cleanupStagedAttachmentTempPreviews(toClean);
+    }
   }
 
   private async stageUriAttachment(
@@ -2546,16 +3394,34 @@ export class OrbitHarmonyStore {
       this.showToast('Select a host first to attach files', true);
       return;
     }
+    const targetHostId = this.selectedHostId;
+    const targetScopeKey = this.activeComposerDraftScopeKey();
+    const targetGen = this.composerAttachmentGeneration;
+    this.activeStagingCount += 1;
     this.isStagingAttachment = true;
     try {
       const loaded = await readUriBytesAsync(uri, fallbackName, fallbackMime);
+      if (
+        targetGen !== this.composerAttachmentGeneration ||
+        targetScopeKey !== this.activeComposerDraftScopeKey() ||
+        targetHostId !== this.selectedHostId
+      ) {
+        return;
+      }
       const isImage = forceImage || loaded.mimeType.startsWith('image/');
       const rawJson = await this.bridge.stageAttachmentJson(
-        this.selectedHostId,
+        targetHostId,
         loaded.filename,
         loaded.mimeType,
         loaded.bytes
       );
+      if (
+        targetGen !== this.composerAttachmentGeneration ||
+        targetScopeKey !== this.activeComposerDraftScopeKey() ||
+        targetHostId !== this.selectedHostId
+      ) {
+        return;
+      }
       const staged = JSON.parse(rawJson) as StagedAttachmentDto;
       const item: ComposerAttachmentItem = {
         id: `att_${Date.now()}_${this.stagedAttachments.length}`,
@@ -2569,9 +3435,14 @@ export class OrbitHarmonyStore {
       this.triggerHaptic(10);
     } catch (e) {
       orbitLogWarn('OrbitStore', 'stageUriAttachment failed', e as Object);
-      this.showToast((e as Error).message || 'Failed to attach file', true);
+      if (targetGen === this.composerAttachmentGeneration && targetHostId === this.selectedHostId) {
+        this.showToast((e as Error).message || 'Failed to attach file', true);
+      }
     } finally {
-      this.isStagingAttachment = false;
+      if (targetGen === this.composerAttachmentGeneration) {
+        this.activeStagingCount = Math.max(0, this.activeStagingCount - 1);
+        this.isStagingAttachment = this.activeStagingCount > 0;
+      }
     }
   }
 
@@ -3140,15 +4011,85 @@ export class OrbitHarmonyStore {
     }
   }
 
+  private normalizeCompactComposedForQueue(
+    composed: ComposedPromptDto | null,
+    rawFallback: string
+  ): ComposedPromptDto {
+    const fallbackBadges: PromptBadgeDto[] = [
+      { kind: 'slash', label: '/compact', path: null }
+    ];
+    const finalWire =
+      composed !== null && composed.wire_prompt.trim().length > 0
+        ? composed.wire_prompt
+        : rawFallback;
+    const finalDisplay =
+      composed !== null && composed.display_prompt.trim().length > 0
+        ? composed.display_prompt
+        : '/compact';
+    const finalBadges =
+      composed !== null && composed.badges.length > 0
+        ? composed.badges
+        : fallbackBadges;
+    return {
+      wire_prompt: finalWire,
+      display_prompt: finalDisplay,
+      badges: finalBadges,
+      effective_directive:
+        composed !== null && composed.effective_directive !== undefined && composed.effective_directive !== null
+          ? composed.effective_directive
+          : 'compact',
+      is_empty: false,
+      is_btw: false,
+      btw_question: null,
+      is_compact: true
+    };
+  }
+
   public submitSlashCompact(extraFocus: string = ''): void {
-    if (this.bridge === null || this.selectedHostId.length === 0 || this.isNewSessionDraft || this.selectedAgentId.length === 0) {
+    if (
+      this.bridge === null ||
+      this.selectedHostId.length === 0 ||
+      this.isNewSessionDraft ||
+      this.selectedAgentId.length === 0
+    ) {
       this.showToast('Start an active session first to compact context', false);
       return;
     }
+    const cleanFocus = extraFocus.trim();
     const provider = this.currentAgent !== null ? this.currentAgent.provider : this.composerProvider;
+    const rawCompact = cleanFocus.length > 0 ? `/compact ${cleanFocus}` : '/compact';
+    if (this.isActiveAgentAwaitingPermission() || this.isActiveAgentRunning()) {
+      // Directly persist the composed `/compact` prompt into the queue WITHOUT re-entering
+      // `submitComposerWithBehavior` / `enqueueCurrentDraft` (prevents P0-B infinite recursion).
+      let compactComposed: ComposedPromptDto | null = null;
+      const compactReq: ComposePromptRequestDto = {
+        provider: provider,
+        raw_text: cleanFocus,
+        explicit_directive: 'compact',
+        host_id: this.selectedHostId,
+        cwd: this.activeCwd.length > 0 ? this.activeCwd : null,
+        contexts: [],
+        quotes: [],
+        pastes: []
+      };
+      try {
+        compactComposed = JSON.parse(
+          this.bridge.composePromptJson(JSON.stringify(compactReq))
+        ) as ComposedPromptDto;
+      } catch (_err) {
+        compactComposed = null;
+      }
+      const queuePayload = this.normalizeCompactComposedForQueue(compactComposed, rawCompact);
+      this.enqueueComposedPromptItem(queuePayload, rawCompact, false, false);
+      return;
+    }
+    if (cleanFocus.length === 0) {
+      void this.compactActiveAgentContext(this.selectedHostId, this.selectedAgentId);
+      return;
+    }
     const req: ComposePromptRequestDto = {
       provider: provider,
-      raw_text: extraFocus.trim(),
+      raw_text: cleanFocus,
       explicit_directive: 'compact',
       host_id: this.selectedHostId,
       cwd: this.activeCwd.length > 0 ? this.activeCwd : null,
@@ -3159,17 +4100,135 @@ export class OrbitHarmonyStore {
     try {
       const composed = JSON.parse(this.bridge.composePromptJson(JSON.stringify(req))) as ComposedPromptDto;
       const badgesJson = composed.badges.length > 0 ? JSON.stringify(composed.badges) : null;
-      this.bridge.sendPromptWithMeta(
-        this.selectedHostId,
-        this.selectedAgentId,
-        composed.wire_prompt,
-        composed.display_prompt,
-        badgesJson
-      );
-      this.reloadStage();
-      this.triggerHaptic(12);
+      const targetHostId = this.selectedHostId;
+      const targetAgentId = this.selectedAgentId;
+      Promise.resolve(
+        this.bridge.sendPromptWithMeta(
+          targetHostId,
+          targetAgentId,
+          composed.wire_prompt,
+          composed.display_prompt,
+          badgesJson
+        )
+      ).then((): void => {
+        if (this.selectedHostId === targetHostId && this.selectedAgentId === targetAgentId) {
+          this.reloadStage();
+        }
+        this.triggerHaptic(12);
+      }).catch((err: Object): void => {
+        this.showToast((err as Error).message || 'Failed to compact context', true);
+      });
     } catch (e) {
       this.showToast((e as Error).message, true);
+    }
+  }
+
+  private enqueueComposedPromptItem(
+    composed: ComposedPromptDto,
+    rawInput: string,
+    clearActiveDraft: boolean,
+    discardDraftAttachments: boolean = false
+  ): void {
+    if (this.selectedHostId.length === 0 || this.selectedAgentId.length === 0) {
+      return;
+    }
+    const targetHostId = this.selectedHostId;
+    const targetAgentId = this.selectedAgentId;
+    const copiedBadges: PromptBadgeDto[] = [];
+    for (let i = 0; i < composed.badges.length; i++) {
+      copiedBadges.push(composed.badges[i]);
+    }
+    const copiedQuotes: QuotedDiffSnippet[] = [];
+    const copiedAttachments: ComposerAttachmentItem[] = [];
+    const copiedMentions: InlineMentionRegistration[] = [];
+    if (clearActiveDraft && !discardDraftAttachments) {
+      for (let i = 0; i < this.quotedSnippets.length; i++) {
+        copiedQuotes.push(this.quotedSnippets[i]);
+      }
+      for (let i = 0; i < this.stagedAttachments.length; i++) {
+        copiedAttachments.push(this.stagedAttachments[i]);
+      }
+      for (let i = 0; i < this.inlineMentions.length; i++) {
+        copiedMentions.push(this.inlineMentions[i]);
+      }
+    }
+
+    const key = this.agentQueueKey(targetHostId, targetAgentId);
+    const existing = this.queuedPromptsByAgent.get(key);
+    const nextList: QueuedPromptItem[] = [];
+    if (existing !== undefined) {
+      for (let i = 0; i < existing.length; i++) {
+        nextList.push(existing[i]);
+      }
+    }
+    const nowMs = Date.now();
+    const queueId = this.nextUniqueQueueId(nowMs);
+    const item: QueuedPromptItem = {
+      id: queueId,
+      messageId: `u_q_${queueId}`,
+      hostKey: key,
+      rawText: rawInput,
+      displayPrompt: composed.display_prompt,
+      wirePrompt: composed.wire_prompt,
+      badgesJson: copiedBadges.length > 0 ? JSON.stringify(copiedBadges) : null,
+      badges: copiedBadges,
+      quotedSnippets: copiedQuotes,
+      stagedAttachments: copiedAttachments,
+      inlineMentions: copiedMentions,
+      createdAtMs: nowMs
+    };
+    nextList.push(item);
+    this.queuedPromptsByAgent.set(key, nextList);
+    if (this.selectedHostSupportsServerQueue() && this.bridge !== null) {
+      const flightKey = `${key}::${item.id}`;
+      this.serverQueueSyncStateByKey.set(flightKey, 'pending_server_confirm');
+      this.fleetStore.bumpHostDetailGeneration(targetHostId);
+      try {
+        this.bridge.enqueuePrompt(
+          targetHostId,
+          targetAgentId,
+          item.wirePrompt,
+          item.displayPrompt,
+          item.badgesJson,
+          item.id
+        );
+      } catch (_err) {
+        // Explicit retryable failure state: NEVER deleted or unlinked on unrelated HostDetail
+        // snapshots or `latest_seq` advances (R4-06).
+        this.serverQueueSyncStateByKey.set(flightKey, 'failed_retryable');
+      }
+    }
+    this.syncActiveQueuedPrompts();
+
+    if (clearActiveDraft) {
+      const discardedAttachments: ComposerAttachmentItem[] = discardDraftAttachments
+        ? this.stagedAttachments.slice()
+        : [];
+      this.composerStore.clearActiveDraft(true);
+      this.composerHasVoiceOrigin = false;
+      this.composerBadges = [];
+      this.stagedAttachments = [];
+      this.inlineMentions = [];
+      this.quotedSnippets = [];
+      // Clear active draft & sync its scope snapshot BEFORE checking attachment references so
+      // `/compact` enqueue with discarded draft images releases the last reference and unlinks
+      // the temporary PNG immediately (R8-04).
+      this.saveActiveDraftExtrasToScopeKey(this.currentComposerDraftExtrasScopeKey());
+      if (discardedAttachments.length > 0) {
+        this.cleanupStagedAttachmentTempPreviews(discardedAttachments);
+      }
+    }
+    this.showToast('Queued next prompt', false);
+    this.triggerHaptic(12);
+
+    // On legacy non-server-queue hosts, if an idle agent queued via voice (P1-6), drain immediately.
+    if (
+      !this.selectedHostSupportsServerQueue() &&
+      this.currentAgent !== null &&
+      !this.isActiveAgentRunning() &&
+      !this.isActiveAgentAwaitingPermission()
+    ) {
+      this.drainQueuedPromptsForAgentIfIdle(targetHostId, this.currentAgent);
     }
   }
 
@@ -3201,92 +4260,56 @@ export class OrbitHarmonyStore {
       return;
     }
     if (composed.is_compact) {
-      this.composerText = '';
-      this.activeSlashDirective = '';
-      this.submitSlashCompact(composed.display_prompt);
+      // Forward the already-composed DTO directly into the queue without re-composing or
+      // double-stripping leading `/compact` from legitimate focus like `/compact syntax` (R3-02).
+      const queuePayload = this.normalizeCompactComposedForQueue(composed, rawInput);
+      this.enqueueComposedPromptItem(queuePayload, rawInput, true, true);
       return;
     }
-    if (this.selectedHostId.length === 0 || this.selectedAgentId.length === 0) {
-      return;
-    }
-
-    const copiedBadges: PromptBadgeDto[] = [];
-    for (let i = 0; i < composed.badges.length; i++) {
-      copiedBadges.push(composed.badges[i]);
-    }
-    const copiedQuotes: QuotedDiffSnippet[] = [];
-    for (let i = 0; i < this.quotedSnippets.length; i++) {
-      copiedQuotes.push(this.quotedSnippets[i]);
-    }
-    const copiedAttachments: ComposerAttachmentItem[] = [];
-    for (let i = 0; i < this.stagedAttachments.length; i++) {
-      copiedAttachments.push(this.stagedAttachments[i]);
-    }
-    const copiedMentions: InlineMentionRegistration[] = [];
-    for (let i = 0; i < this.inlineMentions.length; i++) {
-      copiedMentions.push(this.inlineMentions[i]);
-    }
-
-    const key = this.agentQueueKey(this.selectedHostId, this.selectedAgentId);
-    const existing = this.queuedPromptsByAgent.get(key);
-    const nextList: QueuedPromptItem[] = [];
-    if (existing !== undefined) {
-      for (let i = 0; i < existing.length; i++) {
-        nextList.push(existing[i]);
-      }
-    }
-    const nowMs = Date.now();
-    const item: QueuedPromptItem = {
-      id: `q_${nowMs}_${nextList.length}`,
-      hostKey: key,
-      rawText: rawInput,
-      displayPrompt: composed.display_prompt,
-      wirePrompt: composed.wire_prompt,
-      badgesJson: copiedBadges.length > 0 ? JSON.stringify(copiedBadges) : null,
-      badges: copiedBadges,
-      quotedSnippets: copiedQuotes,
-      stagedAttachments: copiedAttachments,
-      inlineMentions: copiedMentions,
-      createdAtMs: nowMs
-    };
-    nextList.push(item);
-    this.queuedPromptsByAgent.set(key, nextList);
-    if (this.selectedHostSupportsServerQueue() && this.bridge !== null) {
-      try {
-        this.bridge.enqueuePrompt(
-          this.selectedHostId,
-          this.selectedAgentId,
-          item.wirePrompt,
-          item.displayPrompt,
-          item.badgesJson,
-          item.id
-        );
-      } catch (_err) {
-        // Fallback to local cache already saved above
-      }
-    }
-    this.syncActiveQueuedPrompts();
-
-    this.composerStore.clearActiveDraft(true);
-    this.composerBadges = [];
-    this.stagedAttachments = [];
-    this.inlineMentions = [];
-    this.quotedSnippets = [];
-    this.showToast('Queued next prompt', false);
-    this.triggerHaptic(12);
+    this.enqueueComposedPromptItem(composed, rawInput, true, false);
   }
 
-  public removeQueuedPrompt(itemId: string): void {
+  public async removeQueuedPrompt(itemId: string): Promise<void> {
     if (this.selectedHostId.length === 0 || this.selectedAgentId.length === 0) {
       return;
     }
-    const key = this.agentQueueKey(this.selectedHostId, this.selectedAgentId);
+    const targetHostId = this.selectedHostId;
+    const targetAgentId = this.selectedAgentId;
+    const key = this.agentQueueKey(targetHostId, targetAgentId);
+    const flightKey = `${key}::${itemId}`;
+    // Mutual exclusion across Edit / Remove / Send / Steer on the same `queue_id` (R7-05).
+    if (this.isQueueItemOpInFlight(flightKey)) {
+      return;
+    }
+    const syncState = this.serverQueueSyncStateByKey.get(flightKey);
+    if (
+      this.hostSupportsServerQueueById(targetHostId) &&
+      this.bridge !== null &&
+      syncState !== 'failed_retryable'
+    ) {
+      this.markQueueItemRemoveInFlight(flightKey);
+      // Confirm bridge / daemon removal BEFORE removing local entry or unlinking PNG previews (R3-06).
+      try {
+        await this.bridge.removeQueuedPrompt(targetHostId, targetAgentId, itemId);
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'removeQueuedPrompt failed', err as Object);
+        this.showToast((err as Error).message || 'Failed to remove queued prompt', true);
+        return;
+      } finally {
+        this.clearQueueItemRemoveInFlight(flightKey);
+      }
+      this.fleetStore.bumpHostDetailGeneration(targetHostId);
+    }
+    this.serverQueueSyncStateByKey.delete(flightKey);
     const existing = this.queuedPromptsByAgent.get(key);
+    let removedItem: QueuedPromptItem | null = null;
     if (existing !== undefined) {
       const nextList: QueuedPromptItem[] = [];
       for (let i = 0; i < existing.length; i++) {
         if (existing[i].id !== itemId) {
           nextList.push(existing[i]);
+        } else {
+          removedItem = existing[i];
         }
       }
       if (nextList.length > 0) {
@@ -3295,22 +4318,29 @@ export class OrbitHarmonyStore {
         this.queuedPromptsByAgent.delete(key);
       }
     }
-    if (this.selectedHostSupportsServerQueue() && this.bridge !== null) {
-      try {
-        this.bridge.removeQueuedPrompt(this.selectedHostId, this.selectedAgentId, itemId);
-      } catch (_err) {
-        // Ignore transient disconnect
-      }
+    if (this.selectedHostId === targetHostId && this.selectedAgentId === targetAgentId) {
+      this.syncActiveQueuedPrompts();
     }
-    this.syncActiveQueuedPrompts();
+    if (removedItem !== null) {
+      this.cleanupStagedAttachmentTempPreviews(removedItem.stagedAttachments);
+    }
     this.triggerHaptic(8);
   }
 
-  public editQueuedPrompt(itemId: string): void {
+  public async editQueuedPrompt(itemId: string): Promise<void> {
     if (this.selectedHostId.length === 0 || this.selectedAgentId.length === 0) {
       return;
     }
-    const key = this.agentQueueKey(this.selectedHostId, this.selectedAgentId);
+    const targetHostId = this.selectedHostId;
+    const targetAgentId = this.selectedAgentId;
+    const key = this.agentQueueKey(targetHostId, targetAgentId);
+    const flightKey = `${key}::${itemId}`;
+    // Mutual exclusion: block Edit while Steer / Send / Remove is in flight for the same item so
+    // an in-flight Steer Ack can never race with draft ownership handoff (R7-05).
+    if (this.isQueueItemOpInFlight(flightKey)) {
+      return;
+    }
+    const syncState = this.serverQueueSyncStateByKey.get(flightKey);
     let target: QueuedPromptItem | null = null;
     for (let i = 0; i < this.activeQueuedPrompts.length; i++) {
       if (this.activeQueuedPrompts[i].id === itemId) {
@@ -3321,6 +4351,24 @@ export class OrbitHarmonyStore {
     if (target === null) {
       return;
     }
+    if (
+      this.hostSupportsServerQueueById(targetHostId) &&
+      this.bridge !== null &&
+      syncState !== 'failed_retryable'
+    ) {
+      this.markQueueItemRemoveInFlight(flightKey);
+      try {
+        await this.bridge.removeQueuedPrompt(targetHostId, targetAgentId, itemId);
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'editQueuedPrompt remove failed', err as Object);
+        this.showToast((err as Error).message || 'Failed to edit queued prompt', true);
+        return;
+      } finally {
+        this.clearQueueItemRemoveInFlight(flightKey);
+      }
+      this.fleetStore.bumpHostDetailGeneration(targetHostId);
+    }
+    this.serverQueueSyncStateByKey.delete(flightKey);
     const existing = this.queuedPromptsByAgent.get(key);
     if (existing !== undefined) {
       const nextList: QueuedPromptItem[] = [];
@@ -3335,69 +4383,28 @@ export class OrbitHarmonyStore {
         this.queuedPromptsByAgent.delete(key);
       }
     }
-    if (this.selectedHostSupportsServerQueue() && this.bridge !== null) {
-      try {
-        this.bridge.removeQueuedPrompt(this.selectedHostId, this.selectedAgentId, itemId);
-      } catch (_err) {
-        // Ignore transient disconnect
-      }
+    // Unconditionally hand off text, badges, quotes, mentions, and staged attachments (with live
+    // PNG preview ownership) back to the captured origin scope `(targetHostId, targetAgentId)`,
+    // even if the user switched sessions while awaiting removal Ack (R4-07).
+    this.restoreContentIntoDraftScope(
+      targetHostId,
+      targetAgentId,
+      target.rawText,
+      '',
+      target.badges,
+      target.quotedSnippets,
+      target.stagedAttachments,
+      target.inlineMentions,
+      '',
+      false
+    );
+    if (this.selectedHostId === targetHostId && this.selectedAgentId === targetAgentId) {
+      this.syncActiveQueuedPrompts();
+      this.triggerHaptic(8);
     }
-    this.syncActiveQueuedPrompts();
-
-    if (this.composerText.trim().length > 0 && target.rawText.length > 0) {
-      this.composerText = `${this.composerText}\n${target.rawText}`;
-    } else if (target.rawText.length > 0) {
-      this.composerText = target.rawText;
-    }
-
-    const mergedBadges: PromptBadgeDto[] = [];
-    for (let i = 0; i < this.composerBadges.length; i++) {
-      mergedBadges.push(this.composerBadges[i]);
-    }
-    for (let i = 0; i < target.badges.length; i++) {
-      let exists = false;
-      for (let j = 0; j < mergedBadges.length; j++) {
-        if (mergedBadges[j].label === target.badges[i].label) {
-          exists = true;
-          break;
-        }
-      }
-      if (!exists) {
-        mergedBadges.push(target.badges[i]);
-      }
-    }
-    this.composerBadges = mergedBadges;
-
-    const mergedQuotes: QuotedDiffSnippet[] = [];
-    for (let i = 0; i < this.quotedSnippets.length; i++) {
-      mergedQuotes.push(this.quotedSnippets[i]);
-    }
-    for (let i = 0; i < target.quotedSnippets.length; i++) {
-      mergedQuotes.push(target.quotedSnippets[i]);
-    }
-    this.quotedSnippets = mergedQuotes;
-
-    const mergedAttachments: ComposerAttachmentItem[] = [];
-    for (let i = 0; i < this.stagedAttachments.length; i++) {
-      mergedAttachments.push(this.stagedAttachments[i]);
-    }
-    for (let i = 0; i < target.stagedAttachments.length; i++) {
-      mergedAttachments.push(target.stagedAttachments[i]);
-    }
-    this.stagedAttachments = mergedAttachments;
-
-    const mergedMentions: InlineMentionRegistration[] = [];
-    for (let i = 0; i < this.inlineMentions.length; i++) {
-      mergedMentions.push(this.inlineMentions[i]);
-    }
-    for (let i = 0; i < target.inlineMentions.length; i++) {
-      mergedMentions.push(target.inlineMentions[i]);
-    }
-    this.inlineMentions = mergedMentions;
-    this.triggerHaptic(8);
   }
 
-  public sendQueuedPromptNow(itemId: string): void {
+  public async sendQueuedPromptNow(itemId: string): Promise<void> {
     if (
       this.bridge === null ||
       this.selectedHostId.length === 0 ||
@@ -3405,14 +4412,48 @@ export class OrbitHarmonyStore {
     ) {
       return;
     }
-    const key = this.agentQueueKey(this.selectedHostId, this.selectedAgentId);
-    if (this.selectedHostSupportsServerQueue()) {
+    if (this.isActiveAgentAwaitingPermission()) {
+      this.showToast('Resolve pending approval before sending queued prompt', false);
+      return;
+    }
+    const targetHostId = this.selectedHostId;
+    const targetAgentId = this.selectedAgentId;
+    const key = this.agentQueueKey(targetHostId, targetAgentId);
+    const flightKey = `${key}::${itemId}`;
+    // Mutual exclusion across Edit / Remove / Send / Steer on the same `queue_id` (R7-05).
+    if (this.isQueueItemOpInFlight(flightKey)) {
+      return;
+    }
+    const syncState = this.serverQueueSyncStateByKey.get(flightKey);
+    if (this.hostSupportsServerQueueById(targetHostId) && syncState !== 'failed_retryable') {
+      if (!this.hostSupportsSafeQueueFlushById(targetHostId)) {
+        this.showToast('Upgrade host daemon to send queued prompts safely', false);
+        return;
+      }
+      this.markQueueItemFlushInFlight(flightKey);
+      try {
+        // Await daemon `request_id`-matched Ack before clearing pending mirror or attachments (P1-5).
+        await this.bridge.flushQueuedPromptNow(targetHostId, targetAgentId, itemId);
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'sendQueuedPromptNow flush failed', err as Object);
+        this.showToast((err as Error).message || 'Could not send queued prompt', true);
+        return;
+      } finally {
+        this.clearQueueItemFlushInFlight(flightKey);
+      }
+      this.serverQueueSyncStateByKey.delete(flightKey);
+      this.fleetStore.bumpHostDetailGeneration(targetHostId);
       const existingLocal = this.queuedPromptsByAgent.get(key);
+      const removedAttachments: ComposerAttachmentItem[] = [];
       if (existingLocal !== undefined) {
         const restLocal: QueuedPromptItem[] = [];
         for (let i = 0; i < existingLocal.length; i++) {
           if (existingLocal[i].id !== itemId) {
             restLocal.push(existingLocal[i]);
+          } else {
+            for (let aIdx = 0; aIdx < existingLocal[i].stagedAttachments.length; aIdx++) {
+              removedAttachments.push(existingLocal[i].stagedAttachments[aIdx]);
+            }
           }
         }
         if (restLocal.length > 0) {
@@ -3421,12 +4462,13 @@ export class OrbitHarmonyStore {
           this.queuedPromptsByAgent.delete(key);
         }
       }
-      try {
-        this.bridge.flushQueuedPromptNow(this.selectedHostId, this.selectedAgentId, itemId);
-      } catch (_err) {
-        // Ignore transient disconnect
+      if (this.selectedHostId === targetHostId && this.selectedAgentId === targetAgentId) {
+        this.syncActiveQueuedPrompts();
+        this.reloadStage();
       }
-      this.syncActiveQueuedPrompts();
+      if (removedAttachments.length > 0) {
+        this.cleanupStagedAttachmentTempPreviews(removedAttachments);
+      }
       this.triggerHaptic(10);
       return;
     }
@@ -3435,63 +4477,80 @@ export class OrbitHarmonyStore {
       return;
     }
     let target: QueuedPromptItem | null = null;
-    const nextList: QueuedPromptItem[] = [];
     for (let i = 0; i < existing.length; i++) {
       if (existing[i].id === itemId && target === null) {
         target = existing[i];
-      } else {
-        nextList.push(existing[i]);
       }
     }
     if (target === null) {
       return;
     }
-    if (nextList.length > 0) {
-      this.queuedPromptsByAgent.set(key, nextList);
-    } else {
-      this.queuedPromptsByAgent.delete(key);
-    }
-    this.syncActiveQueuedPrompts();
-
+    const stableMessageId = this.resolveStableQueueMessageId(target);
+    this.markQueueItemFlushInFlight(flightKey);
     try {
-      if (this.isActiveAgentRunning()) {
-        this.bridge.interruptAgent(this.selectedHostId, this.selectedAgentId);
+      if (!this.hasConfirmedAuthoritativePromptMessageId(targetHostId, targetAgentId, stableMessageId)) {
+        if (!this.hostSupportsServerQueueById(targetHostId) && this.isActiveAgentRunning()) {
+          this.bridge.interruptAgent(targetHostId, targetAgentId);
+        }
+        await this.bridge.sendPromptWithMeta(
+          targetHostId,
+          targetAgentId,
+          target.wirePrompt,
+          target.displayPrompt,
+          target.badgesJson,
+          stableMessageId
+        );
       }
-      this.bridge.sendPromptWithMeta(
-        this.selectedHostId,
-        this.selectedAgentId,
-        target.wirePrompt,
-        target.displayPrompt,
-        target.badgesJson
-      );
-      this.reloadStage();
-      this.triggerHaptic(14);
     } catch (e) {
-      this.showToast((e as Error).message, true);
+      this.showToast((e as Error).message || 'Failed to send queued prompt', true);
+      return;
+    } finally {
+      this.clearQueueItemFlushInFlight(flightKey);
     }
+    this.serverQueueSyncStateByKey.delete(flightKey);
+    const latest = this.queuedPromptsByAgent.get(key);
+    let removedFromMirror = false;
+    if (latest !== undefined) {
+      const nextList: QueuedPromptItem[] = [];
+      for (let i = 0; i < latest.length; i++) {
+        if (latest[i].id !== itemId) {
+          nextList.push(latest[i]);
+        } else {
+          removedFromMirror = true;
+        }
+      }
+      if (nextList.length > 0) {
+        this.queuedPromptsByAgent.set(key, nextList);
+      } else {
+        this.queuedPromptsByAgent.delete(key);
+      }
+    }
+    if (this.selectedHostId === targetHostId && this.selectedAgentId === targetAgentId) {
+      this.syncActiveQueuedPrompts();
+      this.reloadStage();
+    }
+    if (removedFromMirror) {
+      this.cleanupStagedAttachmentTempPreviews(target.stagedAttachments);
+    }
+    this.triggerHaptic(14);
   }
 
-  public submitComposerPrompt(overridePrompt?: string): void {
+  public submitComposerPrompt(overridePrompt?: string, isVoice: boolean = false): void {
+    const effectiveVoice = isVoice || (overridePrompt === undefined && this.composerHasVoiceOrigin);
+    this.submitComposerWithBehavior(this.activeTurnSendBehavior, overridePrompt, effectiveVoice);
+  }
+
+  private dispatchIdlePrompt(overridePrompt?: string): void {
     const rawInput = (overridePrompt !== undefined ? overridePrompt : this.composerText).trim();
-    if (
-      overridePrompt === undefined &&
-      !this.hasComposerDraftContent()
-    ) {
+    if (overridePrompt === undefined && !this.hasComposerDraftContent()) {
       return;
     }
     if (overridePrompt !== undefined && rawInput.length === 0) {
       return;
     }
     if (this.bridge === null || this.selectedHostId.length === 0) {
-      this.showToast(
-        this.selectedHostId.length === 0
-          ? 'Pair or select a host first'
-          : 'Native core unavailable in previewer',
-        true
-      );
       return;
     }
-
     const composed = this.composePromptViaCore(
       rawInput,
       overridePrompt === undefined ? this.activeSlashDirective : '',
@@ -3507,6 +4566,7 @@ export class OrbitHarmonyStore {
       const q = (composed.btw_question ?? '').trim();
       this.composerText = '';
       this.activeSlashDirective = '';
+      this.composerHasVoiceOrigin = false;
       if (q.length > 0) {
         this.askSideQuestion(q);
       } else {
@@ -3515,14 +4575,108 @@ export class OrbitHarmonyStore {
       return;
     }
     if (overridePrompt === undefined && composed.is_compact) {
-      this.composerText = '';
-      this.activeSlashDirective = '';
-      this.submitSlashCompact(composed.display_prompt);
-      return;
-    }
-
-    if (overridePrompt === undefined && this.isActiveAgentRunning()) {
-      this.enqueueCurrentDraft();
+      if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
+        const toClean = this.stagedAttachments.slice();
+        this.composerStore.clearActiveDraft(true);
+        this.composerHasVoiceOrigin = false;
+        this.composerBadges = [];
+        this.stagedAttachments = [];
+        this.inlineMentions = [];
+        this.quotedSnippets = [];
+        this.saveActiveDraftExtrasToScopeKey(this.currentComposerDraftExtrasScopeKey());
+        this.cleanupStagedAttachmentTempPreviews(toClean);
+        this.showToast('Start an active session first to compact context', false);
+        return;
+      }
+      const targetHostId = this.selectedHostId;
+      const targetAgentId = this.selectedAgentId;
+      const compactSnapshot: PendingIdleDraftSnapshot = {
+        hostId: targetHostId,
+        agentId: targetAgentId,
+        rawText: this.composerText,
+        slashDirective: this.activeSlashDirective,
+        badges: this.composerBadges.slice(),
+        quotedSnippets: this.quotedSnippets.slice(),
+        stagedAttachments: this.stagedAttachments.slice(),
+        inlineMentions: this.inlineMentions.slice(),
+        worktreeBranch: this.worktreeBranch
+      };
+      this.composerStore.clearActiveDraft(true);
+      this.composerHasVoiceOrigin = false;
+      this.composerBadges = [];
+      this.stagedAttachments = [];
+      this.inlineMentions = [];
+      this.quotedSnippets = [];
+      this.draftExtrasByScope.delete(composerDraftScopeKey(targetHostId, targetAgentId));
+      if (composed.display_prompt.trim().length === 0) {
+        // Keep bare `/compact` snapshot & PNG alive until `compactActiveAgentContext` settles;
+        // release PNG only when it returns true, and restore losslessly on false/rejection (R5-09).
+        void this.compactActiveAgentContext(targetHostId, targetAgentId).then((ok: boolean): void => {
+          if (ok) {
+            this.cleanupStagedAttachmentTempPreviews(compactSnapshot.stagedAttachments);
+          } else {
+            this.restoreContentIntoDraftScope(
+              compactSnapshot.hostId,
+              compactSnapshot.agentId,
+              compactSnapshot.rawText,
+              compactSnapshot.slashDirective,
+              compactSnapshot.badges,
+              compactSnapshot.quotedSnippets,
+              compactSnapshot.stagedAttachments,
+              compactSnapshot.inlineMentions,
+              compactSnapshot.worktreeBranch,
+              true
+            );
+          }
+        }).catch((): void => {
+          this.restoreContentIntoDraftScope(
+            compactSnapshot.hostId,
+            compactSnapshot.agentId,
+            compactSnapshot.rawText,
+            compactSnapshot.slashDirective,
+            compactSnapshot.badges,
+            compactSnapshot.quotedSnippets,
+            compactSnapshot.stagedAttachments,
+            compactSnapshot.inlineMentions,
+            compactSnapshot.worktreeBranch,
+            true
+          );
+        });
+        return;
+      }
+      const compactBadgesJson = composed.badges.length > 0 ? JSON.stringify(composed.badges) : null;
+      this.outboundPromptCounter += 1;
+      const compactMsgId = `u_c_${Date.now()}_${this.storeInstanceNonce}_${this.outboundPromptCounter}_${OrbitHarmonyStore.generateEntropyHex(8)}`;
+      Promise.resolve(
+        this.bridge.sendPromptWithMeta(
+          targetHostId,
+          targetAgentId,
+          composed.wire_prompt,
+          composed.display_prompt,
+          compactBadgesJson,
+          compactMsgId
+        )
+      ).then((): void => {
+        this.cleanupStagedAttachmentTempPreviews(compactSnapshot.stagedAttachments);
+        if (this.selectedHostId === targetHostId && this.selectedAgentId === targetAgentId) {
+          this.reloadStage();
+        }
+        this.triggerHaptic(12);
+      }).catch((err: Object): void => {
+        this.restoreContentIntoDraftScope(
+          compactSnapshot.hostId,
+          compactSnapshot.agentId,
+          compactSnapshot.rawText,
+          compactSnapshot.slashDirective,
+          compactSnapshot.badges,
+          compactSnapshot.quotedSnippets,
+          compactSnapshot.stagedAttachments,
+          compactSnapshot.inlineMentions,
+          compactSnapshot.worktreeBranch,
+          true
+        );
+        this.showToast((err as Error).message || 'Failed to compact context', true);
+      });
       return;
     }
 
@@ -3530,56 +4684,140 @@ export class OrbitHarmonyStore {
 
     try {
       if (this.selectedAgentId.length > 0 && !this.isNewSessionDraft) {
-        this.bridge.sendPromptWithMeta(
-          this.selectedHostId,
-          this.selectedAgentId,
-          composed.wire_prompt,
-          composed.display_prompt,
-          badgesJson
-        );
+        const targetHostId = this.selectedHostId;
+        const targetAgentId = this.selectedAgentId;
+        const pendingSnapshot: PendingIdleDraftSnapshot | null = overridePrompt === undefined
+          ? {
+              hostId: targetHostId,
+              agentId: targetAgentId,
+              rawText: this.composerText,
+              slashDirective: this.activeSlashDirective,
+              badges: this.composerBadges.slice(),
+              quotedSnippets: this.quotedSnippets.slice(),
+              stagedAttachments: this.stagedAttachments.slice(),
+              inlineMentions: this.inlineMentions.slice(),
+              worktreeBranch: this.worktreeBranch
+            }
+          : null;
+        // Retain pending draft & PNG previews until daemon Ack confirms delivery; restore
+        // losslessly into origin scope (prepending before any newly typed text) on failure (R4-09).
+        if (pendingSnapshot !== null) {
+          this.composerStore.clearActiveDraft(true);
+          this.composerHasVoiceOrigin = false;
+          this.composerBadges = [];
+          this.stagedAttachments = [];
+          this.inlineMentions = [];
+          this.quotedSnippets = [];
+          this.worktreeBranch = '';
+          this.draftExtrasByScope.delete(composerDraftScopeKey(targetHostId, targetAgentId));
+        }
+        this.outboundPromptCounter += 1;
+        const stableMsgId = `u_p_${Date.now()}_${this.storeInstanceNonce}_${this.outboundPromptCounter}_${OrbitHarmonyStore.generateEntropyHex(8)}`;
+        let sendPromise: Promise<void>;
+        try {
+          sendPromise = Promise.resolve(
+            this.bridge.sendPromptWithMeta(
+              targetHostId,
+              targetAgentId,
+              composed.wire_prompt,
+              composed.display_prompt,
+              badgesJson,
+              stableMsgId
+            )
+          );
+        } catch (syncErr) {
+          if (pendingSnapshot !== null) {
+            this.restoreContentIntoDraftScope(
+              pendingSnapshot.hostId,
+              pendingSnapshot.agentId,
+              pendingSnapshot.rawText,
+              pendingSnapshot.slashDirective,
+              pendingSnapshot.badges,
+              pendingSnapshot.quotedSnippets,
+              pendingSnapshot.stagedAttachments,
+              pendingSnapshot.inlineMentions,
+              pendingSnapshot.worktreeBranch,
+              true
+            );
+          }
+          this.showToast((syncErr as Error).message || 'Failed to send prompt', true);
+          return;
+        }
+        sendPromise.then((): void => {
+          if (pendingSnapshot !== null) {
+            this.cleanupStagedAttachmentTempPreviews(pendingSnapshot.stagedAttachments);
+          }
+          if (this.selectedHostId === targetHostId && this.selectedAgentId === targetAgentId) {
+            this.reloadStage();
+          }
+        }).catch((err: Object): void => {
+          if (pendingSnapshot !== null) {
+            this.restoreContentIntoDraftScope(
+              pendingSnapshot.hostId,
+              pendingSnapshot.agentId,
+              pendingSnapshot.rawText,
+              pendingSnapshot.slashDirective,
+              pendingSnapshot.badges,
+              pendingSnapshot.quotedSnippets,
+              pendingSnapshot.stagedAttachments,
+              pendingSnapshot.inlineMentions,
+              pendingSnapshot.worktreeBranch,
+              true
+            );
+          }
+          this.showToast((err as Error).message || 'Failed to send prompt', true);
+        });
         this.reloadStage();
-      } else {
-        const modelOpt = this.composerModel.trim().length > 0 ? this.composerModel.trim() : null;
-        const effortOpt = this.composerEffort.trim().length > 0 ? this.composerEffort.trim() : null;
-        const wtOpt = this.worktreeBranch.trim().length > 0
-          ? this.worktreeBranch.trim()
-          : (this.draftUseWorktree ? 'auto' : null);
-        const createReq: CreateSessionRequestDto = {
-          host_id: this.selectedHostId,
-          cwd: this.activeCwd,
-          extra_dirs: [],
-          provider: this.composerProvider,
-          acp_agent_id: null,
-          model: modelOpt,
-          effort: effortOpt,
-          fast_mode: this.composerFastMode,
-          mode: normalizeModeSlug(this.composerMode),
-          initial_prompt: composed.wire_prompt,
-          initial_display_prompt: composed.display_prompt,
-          initial_badges: composed.badges,
-          worktree_branch: wtOpt,
-          workspace_id: null,
-          handle: null,
-          auto_cluster: null
-        };
-        const optId = this.bridge.createSessionJson(JSON.stringify(createReq));
-        this.composerStore.clearActiveDraft(true);
-        this.selectedAgentId = optId;
-        this.isNewSessionDraft = false;
-        this.composerStore.setActiveScope(this.selectedHostId, optId);
-        this.stageStore.activateSession(this.selectedHostId, optId);
-        this.syncActiveQueuedPrompts();
-        this.reloadHostAsync(this.selectedHostId);
-        this.reloadStage();
+        this.triggerHaptic(14);
+        return;
       }
+      const modelOpt = this.composerModel.trim().length > 0 ? this.composerModel.trim() : null;
+      const effortOpt = this.composerEffort.trim().length > 0 ? this.composerEffort.trim() : null;
+      const wtOpt = this.worktreeBranch.trim().length > 0
+        ? this.worktreeBranch.trim()
+        : (this.draftUseWorktree ? 'auto' : null);
+      const createReq: CreateSessionRequestDto = {
+        host_id: this.selectedHostId,
+        cwd: this.activeCwd,
+        extra_dirs: [],
+        provider: this.composerProvider,
+        acp_agent_id: null,
+        model: modelOpt,
+        effort: effortOpt,
+        fast_mode: this.composerFastMode,
+        mode: normalizeModeSlug(this.composerMode),
+        initial_prompt: composed.wire_prompt,
+        initial_display_prompt: composed.display_prompt,
+        initial_badges: composed.badges,
+        worktree_branch: wtOpt,
+        workspace_id: null,
+        handle: null,
+        auto_cluster: null
+      };
+      const optId = this.bridge.createSessionJson(JSON.stringify(createReq));
       if (overridePrompt === undefined) {
+        const draftKey = this.currentComposerDraftExtrasScopeKey();
+        const toClean = this.stagedAttachments.slice();
         this.composerStore.clearActiveDraft(true);
+        this.composerHasVoiceOrigin = false;
         this.composerBadges = [];
         this.stagedAttachments = [];
         this.inlineMentions = [];
         this.quotedSnippets = [];
         this.worktreeBranch = '';
+        if (draftKey.length > 0) {
+          this.draftExtrasByScope.delete(draftKey);
+        }
+        this.cleanupStagedAttachmentTempPreviews(toClean);
       }
+      this.selectedAgentId = optId;
+      this.isNewSessionDraft = false;
+      this.composerStore.setActiveScope(this.selectedHostId, optId);
+      this.loadDraftExtrasForScope(this.selectedHostId, optId);
+      this.stageStore.activateSession(this.selectedHostId, optId);
+      this.syncActiveQueuedPrompts();
+      this.reloadHostAsync(this.selectedHostId);
+      this.reloadStage();
       this.triggerHaptic(14);
     } catch (e) {
       this.showToast((e as Error).message, true);
@@ -3664,6 +4902,7 @@ export class OrbitHarmonyStore {
     }
     try {
       this.bridge.archiveAgent(this.selectedHostId, agentId);
+      this.disposeDraftExtrasForScope(this.selectedHostId, agentId);
       if (this.selectedAgentId === agentId) {
         this.startNewSessionDraft();
       }
@@ -3691,22 +4930,46 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public answerQuestion(requestId: string, answers: string[][]): void {
-    if (this.bridge === null || this.selectedHostId.length === 0 || this.selectedAgentId.length === 0) {
-      return;
+  public async answerQuestion(
+    requestId: string,
+    answers: string[][],
+    hostIdOverride?: string,
+    agentIdOverride?: string
+  ): Promise<boolean> {
+    const targetHostId =
+      hostIdOverride !== undefined && hostIdOverride.length > 0
+        ? hostIdOverride
+        : this.selectedHostId;
+    const targetAgentId =
+      agentIdOverride !== undefined && agentIdOverride.length > 0
+        ? agentIdOverride
+        : this.selectedAgentId;
+    if (this.bridge === null || targetHostId.length === 0 || targetAgentId.length === 0) {
+      return false;
     }
+    const flightKey = `${targetHostId}::${targetAgentId}::${requestId}`;
+    if (this.inFlightQuestionAnswerKeys.has(flightKey)) {
+      return false;
+    }
+    this.inFlightQuestionAnswerKeys.add(flightKey);
     try {
-      this.bridge.answerQuestion(
-        this.selectedHostId,
-        this.selectedAgentId,
+      await this.bridge.answerQuestion(
+        targetHostId,
+        targetAgentId,
         requestId,
         JSON.stringify(answers)
       );
       this.triggerHaptic(14);
-      this.reloadStage();
+      if (this.selectedHostId === targetHostId && this.selectedAgentId === targetAgentId) {
+        this.reloadStage();
+      }
+      return true;
     } catch (err) {
       orbitLogWarn('OrbitStore', 'answerQuestion failed', err as Object);
-      this.showToast('Failed to submit answer', true);
+      this.showToast((err as Error).message || 'Failed to submit answer', true);
+      return false;
+    } finally {
+      this.inFlightQuestionAnswerKeys.delete(flightKey);
     }
   }
 
@@ -4405,6 +5668,7 @@ export class OrbitHarmonyStore {
     }
     try {
       this.bridge.deleteAgent(this.selectedHostId, agentId);
+      this.disposeDraftExtrasForScope(this.selectedHostId, agentId);
       if (this.selectedAgentId === agentId) {
         this.startNewSessionDraft();
       }
@@ -4639,6 +5903,11 @@ export class OrbitHarmonyStore {
       orbitLogWarn('OrbitStore', 'refreshAutomations host refresh failed', err as Object);
     }
 
+    // Snapshot every goal's write + committed versions AND allocate a shared per-host monotonic
+    // `readSeq` AFTER the synchronous `reloadHost(hostId)` and immediately BEFORE dispatching the
+    // async `listGoalRunsJson` RPC so `HostDetail` and `automations` reads strictly order against
+    // each other (R3-05 / R4-05 / R7-06).
+    const goalReadStart = this.snapshotGoalReadStartForHost(hostId);
     const bridgeRef = this.bridge;
     const settled: (string | null)[] = await Promise.all<string | null>([
       this.settleAutomationJson(
@@ -4672,7 +5941,18 @@ export class OrbitHarmonyStore {
     }
     if (settled[1] !== null) {
       try {
-        this.goalRuns = JSON.parse(settled[1]) as GoalRunRecordDto[];
+        const refreshedGoals = JSON.parse(settled[1]) as GoalRunRecordDto[];
+        this.goalRuns = mergeGoalRunsPreservingNewerWrites(
+          hostId,
+          this.goalRuns,
+          refreshedGoals,
+          this.goalWriteVersionByKey,
+          this.goalCommittedVersionByKey,
+          goalReadStart,
+          this.inFlightGoalWritesByKey,
+          this.pendingServerGoalByKey,
+          this.lastAppliedGoalListReadSeqByHost
+        );
       } catch (err) {
         orbitLogWarn('OrbitStore', 'parse goalRuns failed', err as Object);
       }
@@ -4853,6 +6133,10 @@ export class OrbitHarmonyStore {
       return;
     }
     const hostId = this.selectedHostId;
+    const writeVersion = this.bumpGoalWriteVersion(hostId, goalId);
+    const vKey = this.goalVersionKey(hostId, goalId);
+    this.inFlightGoalWritesByKey.set(vKey, (this.inFlightGoalWritesByKey.get(vKey) ?? 0) + 1);
+    let writeCommitted = false;
     const req: ControlGoalRunRequestDto = {
       host_id: hostId,
       goal_id: goalId,
@@ -4860,7 +6144,7 @@ export class OrbitHarmonyStore {
     };
     try {
       const json = await this.bridge.controlGoalRunJson(JSON.stringify(req));
-      if (this.selectedHostId !== hostId) {
+      if (this.selectedHostId !== hostId || !this.isLatestGoalWriteVersion(hostId, goalId, writeVersion)) {
         return;
       }
       const updated = JSON.parse(json) as GoalRunRecordDto;
@@ -4878,6 +6162,9 @@ export class OrbitHarmonyStore {
         next.push(updated);
       }
       this.goalRuns = next;
+      this.pendingServerGoalByKey.delete(vKey);
+      this.bumpGoalCommittedVersion(hostId, goalId);
+      writeCommitted = true;
       const label = action === 'pause'
         ? 'Goal paused'
         : (action === 'resume' ? 'Goal resumed' : (action === 'cancel' ? 'Goal stopped' : 'Goal verifying'));
@@ -4887,6 +6174,24 @@ export class OrbitHarmonyStore {
       orbitLogWarn('OrbitStore', 'controlGoalRun failed', err as Object);
       if (this.selectedHostId === hostId) {
         this.showToast((err as Error).message || 'Failed to update goal', true);
+      }
+    } finally {
+      const rem = (this.inFlightGoalWritesByKey.get(vKey) ?? 1) - 1;
+      if (rem > 0) {
+        this.inFlightGoalWritesByKey.set(vKey, rem);
+      } else {
+        this.inFlightGoalWritesByKey.delete(vKey);
+      }
+      if (rem <= 0 && !writeCommitted && this.selectedHostId === hostId) {
+        this.goalRuns = applyPendingServerGoalOnWriteFailure(
+          hostId,
+          goalId,
+          this.goalRuns,
+          this.goalCommittedVersionByKey,
+          this.inFlightGoalWritesByKey,
+          this.pendingServerGoalByKey,
+          this.lastAppliedGoalListReadSeqByHost
+        );
       }
     }
   }
@@ -5386,6 +6691,7 @@ export class OrbitHarmonyStore {
         if (clean.length > 0) {
           const prefix = this.composerText.trim().length > 0 ? `${this.composerText.trimEnd()} ` : '';
           this.composerText = `${prefix}${clean}`;
+          this.composerHasVoiceOrigin = true;
           this.triggerHaptic(8);
         }
       },
@@ -5419,6 +6725,7 @@ export class OrbitHarmonyStore {
     if (candidate.length > 0) {
       const prefix = this.composerText.trim().length > 0 ? `${this.composerText.trimEnd()} ` : '';
       this.composerText = `${prefix}${candidate}`;
+      this.composerHasVoiceOrigin = true;
       this.triggerHaptic(10);
     }
   }
@@ -6456,6 +7763,960 @@ export class OrbitHarmonyStore {
       orbitLogWarn('OrbitStore', 'exportAgentTranscriptJson failed', err as Object);
       this.showToast((err as Error).message || 'Export failed', true);
       return null;
+    }
+  }
+
+  // 18. PR-3 Stage & Composer Parity Helpers (Clock, Lightbox, Occupancy, Steer/Queue, Goal Shelf)
+
+  public getAppCacheDir(): string {
+    return this.appCacheDir;
+  }
+
+  public syncLiveClockState(): void {
+    const shouldTick = this.isActiveAgentRunning();
+    if (shouldTick) {
+      this.liveClockSec = Math.floor(Date.now() / 1000);
+      if (this.liveClockTimerId === -1) {
+        this.liveClockTimerId = setInterval(() => {
+          this.liveClockSec = Math.floor(Date.now() / 1000);
+        }, 1000);
+      }
+    } else {
+      this.stopLiveClock();
+    }
+  }
+
+  private stopLiveClock(): void {
+    if (this.liveClockTimerId !== -1) {
+      clearInterval(this.liveClockTimerId);
+      this.liveClockTimerId = -1;
+    }
+  }
+
+  public setActiveTurnSendBehavior(behavior: ActiveTurnSendBehavior): void {
+    this.activeTurnSendBehavior = behavior;
+    this.prefsStore.setActiveTurnSendBehavior(behavior);
+    this.triggerHaptic(6);
+  }
+
+  public selectAgentOnHost(hostId: string, agentId: string): void {
+    const cleanAgent = agentId.trim();
+    if (cleanAgent.length === 0) {
+      return;
+    }
+    const cleanHost = hostId.trim();
+    if (cleanHost.length > 0 && cleanHost !== this.selectedHostId) {
+      this.selectHost(cleanHost);
+    }
+    this.selectAgent(cleanAgent);
+  }
+
+  public findRouterRecommendation(
+    requestId: string,
+    agentId?: string
+  ): RouterRecommendationDto | null {
+    const cleanId = requestId.trim();
+    if (cleanId.length === 0 || this.currentHostDetail === null) {
+      return null;
+    }
+    const cleanAgent = (agentId ?? this.selectedAgentId).trim();
+    const summaries: PendingPermissionSummaryDto[] = this.currentHostDetail.pending_permissions ?? [];
+    for (let i = 0; i < summaries.length; i++) {
+      if (
+        summaries[i].request_id === cleanId &&
+        (cleanAgent.length === 0 || summaries[i].agent_id === cleanAgent)
+      ) {
+        const rec = summaries[i].router_recommendation;
+        return rec !== undefined && rec !== null ? rec : null;
+      }
+    }
+    return null;
+  }
+
+  public openDiagramLightbox(
+    title: string,
+    svg: string,
+    source: string,
+    isDark: boolean
+  ): void {
+    if (svg.trim().length === 0) {
+      return;
+    }
+    this.webviewLightboxKind = 'diagram';
+    this.webviewLightboxTitle = title;
+    this.webviewLightboxSource = source;
+    this.webviewLightboxHtml = buildDiagramLightboxHtml(svg, isDark);
+    this.webviewLightboxVisible = true;
+    this.triggerHaptic(6);
+  }
+
+  public openMathLightbox(tex: string, mathMl: string, isDark: boolean): void {
+    this.webviewLightboxKind = 'math';
+    this.webviewLightboxTitle = 'Formula';
+    this.webviewLightboxSource = tex;
+    this.webviewLightboxHtml = buildMathLightboxHtml(tex, mathMl, isDark);
+    this.webviewLightboxVisible = true;
+    this.triggerHaptic(6);
+  }
+
+  public closeWebviewLightbox(): void {
+    if (this.webviewLightboxVisible) {
+      this.webviewLightboxVisible = false;
+    }
+    this.webviewLightboxHtml = '';
+  }
+
+  public isActiveAgentAwaitingPermission(): boolean {
+    if (this.pendingPermissions.length > 0 || this.pendingQuestions.length > 0) {
+      return true;
+    }
+    if (this.currentAgent !== null) {
+      return (
+        this.currentAgent.is_awaiting_permission ||
+        this.currentAgent.status.state === 'awaiting_permission'
+      );
+    }
+    return false;
+  }
+
+  public submitComposerWithBehavior(
+    behavior: ActiveTurnSendBehavior,
+    overridePrompt?: string,
+    isVoice: boolean = false
+  ): void {
+    const rawInput = (overridePrompt !== undefined ? overridePrompt : this.composerText).trim();
+    if (overridePrompt === undefined && !this.hasComposerDraftContent()) {
+      return;
+    }
+    if (overridePrompt !== undefined && rawInput.length === 0) {
+      return;
+    }
+    if (this.bridge === null || this.selectedHostId.length === 0) {
+      this.showToast(
+        this.selectedHostId.length === 0
+          ? 'Pair or select a host first'
+          : 'Native core unavailable in previewer',
+        true
+      );
+      return;
+    }
+
+    const hasActiveAgent = this.selectedAgentId.length > 0 && !this.isNewSessionDraft;
+    const agent = this.currentAgent;
+    const effectiveVoice = isVoice || (overridePrompt === undefined && this.composerHasVoiceOrigin);
+    const mode = resolvePromptDispatchMode({
+      hasActiveAgent: hasActiveAgent,
+      isRunning: this.isActiveAgentRunning(),
+      statusState: agent !== null ? agent.status.state : 'idle',
+      statusLabel: agent !== null ? agent.status_label : '',
+      isAwaitingPermission: agent !== null ? agent.is_awaiting_permission : false,
+      hasPendingPermissions: this.pendingPermissions.length > 0,
+      hasPendingQuestions: this.pendingQuestions.length > 0,
+      hasBackgroundTasks: agent !== null ? agent.has_background_tasks : undefined,
+      hasArmedTimers: agent !== null && agent.has_armed_timers === true,
+      supportsServerQueue: this.selectedHostSupportsServerQueue(),
+      wantsSteer: behavior === 'steer',
+      wantsInterrupt: behavior === 'interrupt',
+      isVoice: effectiveVoice
+    });
+
+    if (mode === 'send_idle') {
+      this.dispatchIdlePrompt(overridePrompt);
+      return;
+    }
+    if (mode === 'enqueue_server' || mode === 'enqueue_local') {
+      if (overridePrompt !== undefined) {
+        this.composerText = overridePrompt;
+      }
+      this.enqueueCurrentDraft();
+      return;
+    }
+    if (this.isActiveAgentAwaitingPermission()) {
+      if (overridePrompt !== undefined) {
+        this.composerText = overridePrompt;
+      }
+      this.enqueueCurrentDraft();
+      return;
+    }
+
+    // Active-turn steer or interrupt dispatch via core `send_prompt_with_behavior_json`
+    const composed = this.composePromptViaCore(
+      rawInput,
+      overridePrompt === undefined ? this.activeSlashDirective : '',
+      overridePrompt === undefined ? this.composerBadges : [],
+      overridePrompt === undefined ? this.quotedSnippets : [],
+      overridePrompt === undefined ? this.stagedAttachments : [],
+      overridePrompt === undefined ? this.inlineMentions : []
+    );
+    if (composed === null || composed.is_empty) {
+      return;
+    }
+    if (overridePrompt === undefined && composed.is_btw) {
+      const q = (composed.btw_question ?? '').trim();
+      this.composerText = '';
+      this.activeSlashDirective = '';
+      this.composerHasVoiceOrigin = false;
+      if (q.length > 0) {
+        this.askSideQuestion(q);
+      } else {
+        this.openSideQuestionSheet();
+      }
+      return;
+    }
+    if (overridePrompt === undefined && composed.is_compact) {
+      // Forward the already-composed DTO directly into the queue without re-composing or
+      // stripping legitimate focus like `/compact syntax` (R3-02).
+      const queuePayload = this.normalizeCompactComposedForQueue(composed, rawInput);
+      this.enqueueComposedPromptItem(queuePayload, rawInput, true, true);
+      return;
+    }
+
+    const badgesJson = composed.badges.length > 0 ? JSON.stringify(composed.badges) : null;
+    const targetHostId = this.selectedHostId;
+    const targetAgentId = this.selectedAgentId;
+    const stableMsgId = `u_${this.nextUniqueQueueId(Date.now())}`;
+    const draftSnapshot: PendingIdleDraftSnapshot | null = overridePrompt === undefined
+      ? {
+          hostId: targetHostId,
+          agentId: targetAgentId,
+          rawText: this.composerText,
+          slashDirective: this.activeSlashDirective,
+          badges: this.composerBadges.slice(),
+          quotedSnippets: this.quotedSnippets.slice(),
+          stagedAttachments: this.stagedAttachments.slice(),
+          inlineMentions: this.inlineMentions.slice(),
+          worktreeBranch: this.worktreeBranch
+        }
+      : null;
+    if (draftSnapshot !== null) {
+      this.composerStore.clearActiveDraft(true);
+      this.composerHasVoiceOrigin = false;
+      this.composerBadges = [];
+      this.stagedAttachments = [];
+      this.inlineMentions = [];
+      this.quotedSnippets = [];
+      this.draftExtrasByScope.delete(composerDraftScopeKey(targetHostId, targetAgentId));
+    }
+    const req: SendPromptWithBehaviorRequestDto = {
+      host_id: targetHostId,
+      agent_id: targetAgentId,
+      prompt: composed.wire_prompt,
+      display_prompt: composed.display_prompt,
+      badges_json: badgesJson,
+      behavior: mode === 'interrupt' ? 'interrupt' : 'steer',
+      message_id: stableMsgId
+    };
+    // Await remote Ack/RpcError BEFORE unlinking temporary clipboard previews or showing success
+    // toast, restoring the full draft snapshot losslessly on rejection (R6-04 parity).
+    void Promise.resolve(this.bridge.sendPromptWithBehaviorJson(JSON.stringify(req))).then((): void => {
+      if (draftSnapshot !== null) {
+        this.cleanupStagedAttachmentTempPreviews(draftSnapshot.stagedAttachments);
+      }
+      if (this.selectedHostId === targetHostId && this.selectedAgentId === targetAgentId) {
+        this.reloadStage();
+      }
+      this.showToast(mode === 'interrupt' ? 'Interrupted & sent prompt' : 'Steering active turn', false);
+      this.triggerHaptic(14);
+    }).catch((e: Object): void => {
+      if (draftSnapshot !== null) {
+        this.restoreContentIntoDraftScope(
+          draftSnapshot.hostId,
+          draftSnapshot.agentId,
+          draftSnapshot.rawText,
+          draftSnapshot.slashDirective,
+          draftSnapshot.badges,
+          draftSnapshot.quotedSnippets,
+          draftSnapshot.stagedAttachments,
+          draftSnapshot.inlineMentions,
+          draftSnapshot.worktreeBranch,
+          true
+        );
+      }
+      this.showToast((e as Error).message || 'Failed to send prompt', true);
+    });
+  }
+
+  public async reorderQueuedPrompts(orderedIds: string[]): Promise<void> {
+    if (this.selectedHostId.length === 0 || this.selectedAgentId.length === 0 || orderedIds.length === 0) {
+      return;
+    }
+    const targetHostId = this.selectedHostId;
+    const targetAgentId = this.selectedAgentId;
+    const key = this.agentQueueKey(targetHostId, targetAgentId);
+    const prevOrderIds: string[] = [];
+    for (let i = 0; i < this.activeQueuedPrompts.length; i++) {
+      prevOrderIds.push(this.activeQueuedPrompts[i].id);
+    }
+    const current = this.activeQueuedPrompts;
+    const byId: Map<string, QueuedPromptItem> = new Map<string, QueuedPromptItem>();
+    for (let i = 0; i < current.length; i++) {
+      byId.set(current[i].id, current[i]);
+    }
+    const reordered: QueuedPromptItem[] = [];
+    for (let i = 0; i < orderedIds.length; i++) {
+      const found = byId.get(orderedIds[i]);
+      if (found !== undefined) {
+        reordered.push(found);
+        byId.delete(orderedIds[i]);
+      }
+    }
+    byId.forEach((leftover: QueuedPromptItem): void => {
+      reordered.push(leftover);
+    });
+    const nextReorderGen = (this.queueReorderGenByAgent.get(key) ?? 0) + 1;
+    this.queueReorderGenByAgent.set(key, nextReorderGen);
+    this.queuedPromptsByAgent.set(key, reordered);
+    this.activeQueuedPrompts = reordered;
+
+    if (this.hostSupportsServerQueueById(targetHostId) && this.bridge !== null) {
+      this.fleetStore.bumpHostDetailGeneration(targetHostId);
+      try {
+        await this.bridge.reorderQueuedPrompts(
+          targetHostId,
+          targetAgentId,
+          JSON.stringify(orderedIds)
+        );
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'reorderQueuedPrompts failed', err as Object);
+        // Rollback ONLY relative order of still-present pre-reorder items while preserving any
+        // items concurrently enqueued while the reorder was in flight (e.g. item C, R3-06).
+        if (this.queueReorderGenByAgent.get(key) === nextReorderGen) {
+          const currentStored = this.queuedPromptsByAgent.get(key);
+          if (currentStored !== undefined) {
+            const restoredStored = rollbackQueueOrderPreservingNewItems(
+              currentStored,
+              prevOrderIds,
+              (it: QueuedPromptItem): string => it.id
+            );
+            this.queuedPromptsByAgent.set(key, restoredStored);
+          }
+          if (this.selectedHostId === targetHostId && this.selectedAgentId === targetAgentId) {
+            this.activeQueuedPrompts = rollbackQueueOrderPreservingNewItems(
+              this.activeQueuedPrompts,
+              prevOrderIds,
+              (it: QueuedPromptItem): string => it.id
+            );
+          }
+        }
+        this.showToast((err as Error).message || 'Failed to reorder queue', true);
+        return;
+      }
+    }
+    this.triggerHaptic(6);
+  }
+
+  public moveQueuedPrompt(itemId: string, delta: number): void {
+    if (this.isActiveQueueItemBusy(itemId)) {
+      return;
+    }
+    const items = this.activeQueuedPrompts;
+    let idx = -1;
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].id === itemId) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx < 0) {
+      return;
+    }
+    const nextIdx = idx + delta;
+    if (nextIdx < 0 || nextIdx >= items.length) {
+      return;
+    }
+    const ids: string[] = [];
+    for (let i = 0; i < items.length; i++) {
+      ids.push(items[i].id);
+    }
+    const moved = ids[idx];
+    ids[idx] = ids[nextIdx];
+    ids[nextIdx] = moved;
+    void this.reorderQueuedPrompts(ids);
+  }
+
+  public async steerQueuedPromptNow(itemId: string): Promise<void> {
+    if (this.bridge === null || this.selectedHostId.length === 0 || this.selectedAgentId.length === 0) {
+      return;
+    }
+    if (this.isActiveAgentAwaitingPermission()) {
+      this.showToast('Resolve pending approval before steering', false);
+      return;
+    }
+    const targetHostId = this.selectedHostId;
+    const targetAgentId = this.selectedAgentId;
+    const key = this.agentQueueKey(targetHostId, targetAgentId);
+    const flightKey = `${key}::${itemId}`;
+    // Mutual exclusion across Edit / Remove / Send / Steer on the same `queue_id` (R7-05).
+    if (this.isQueueItemOpInFlight(flightKey)) {
+      return;
+    }
+    const syncState = this.serverQueueSyncStateByKey.get(flightKey);
+    if (this.hostSupportsServerQueueById(targetHostId) && syncState !== 'failed_retryable') {
+      if (!this.hostSupportsSafeQueueFlushById(targetHostId)) {
+        this.showToast('Upgrade host daemon to steer queued prompts safely', false);
+        return;
+      }
+      this.markQueueItemFlushInFlight(flightKey);
+      // Delegate atomically to daemon and await `request_id`-matched Ack before clearing
+      // pending mirror, attachments, or displaying success toast (P1-5 / P0-A).
+      try {
+        await this.bridge.flushQueuedPromptNow(targetHostId, targetAgentId, itemId);
+      } catch (e) {
+        this.showToast((e as Error).message || 'Steer failed', true);
+        return;
+      } finally {
+        this.clearQueueItemFlushInFlight(flightKey);
+      }
+      this.serverQueueSyncStateByKey.delete(flightKey);
+      this.fleetStore.bumpHostDetailGeneration(targetHostId);
+      const existingLocal = this.queuedPromptsByAgent.get(key);
+      const removedAttachments: ComposerAttachmentItem[] = [];
+      if (existingLocal !== undefined) {
+        const restLocal: QueuedPromptItem[] = [];
+        for (let i = 0; i < existingLocal.length; i++) {
+          if (existingLocal[i].id !== itemId) {
+            restLocal.push(existingLocal[i]);
+          } else {
+            for (let aIdx = 0; aIdx < existingLocal[i].stagedAttachments.length; aIdx++) {
+              removedAttachments.push(existingLocal[i].stagedAttachments[aIdx]);
+            }
+          }
+        }
+        if (restLocal.length > 0) {
+          this.queuedPromptsByAgent.set(key, restLocal);
+        } else {
+          this.queuedPromptsByAgent.delete(key);
+        }
+      }
+      if (this.selectedHostId === targetHostId && this.selectedAgentId === targetAgentId) {
+        this.syncActiveQueuedPrompts();
+        this.reloadStage();
+      }
+      if (removedAttachments.length > 0) {
+        this.cleanupStagedAttachmentTempPreviews(removedAttachments);
+      }
+      this.showToast('Steering queued prompt', false);
+      this.triggerHaptic(12);
+      return;
+    }
+
+    let target: QueuedPromptItem | null = null;
+    const localMirror = this.queuedPromptsByAgent.get(key);
+    if (localMirror !== undefined) {
+      for (let i = 0; i < localMirror.length; i++) {
+        if (localMirror[i].id === itemId) {
+          target = localMirror[i];
+          break;
+        }
+      }
+    }
+    if (target === null) {
+      for (let i = 0; i < this.activeQueuedPrompts.length; i++) {
+        if (this.activeQueuedPrompts[i].id === itemId) {
+          target = this.activeQueuedPrompts[i];
+          break;
+        }
+      }
+    }
+    if (target === null) {
+      return;
+    }
+    const stableMessageId = this.resolveStableQueueMessageId(target);
+    const prevSyncState = syncState;
+    const req: SendPromptWithBehaviorRequestDto = {
+      host_id: targetHostId,
+      agent_id: targetAgentId,
+      prompt: target.wirePrompt,
+      display_prompt: target.displayPrompt,
+      badges_json: target.badgesJson,
+      behavior: 'steer',
+      message_id: stableMessageId
+    };
+    this.markQueueItemFlushInFlight(flightKey);
+    if (this.hostSupportsServerQueueById(targetHostId)) {
+      this.serverQueueSyncStateByKey.set(flightKey, 'pending_server_confirm');
+    }
+    // Await daemon Ack/RpcError BEFORE deleting local mirror, unlinking PNG previews, or showing
+    // success toast; on rejection restore `failed_retryable` with 0 PNG unlinks (R6-04 / R7-05).
+    try {
+      if (!this.hasConfirmedAuthoritativePromptMessageId(targetHostId, targetAgentId, stableMessageId)) {
+        await this.bridge.sendPromptWithBehaviorJson(JSON.stringify(req));
+      }
+    } catch (e) {
+      if (this.hostSupportsServerQueueById(targetHostId) || prevSyncState === 'failed_retryable') {
+        this.serverQueueSyncStateByKey.set(flightKey, 'failed_retryable');
+      }
+      if (this.selectedHostId === targetHostId && this.selectedAgentId === targetAgentId) {
+        this.syncActiveQueuedPrompts();
+      }
+      this.showToast((e as Error).message || 'Steer failed', true);
+      return;
+    } finally {
+      this.clearQueueItemFlushInFlight(flightKey);
+    }
+    this.serverQueueSyncStateByKey.delete(flightKey);
+    const latestLocal = this.queuedPromptsByAgent.get(key);
+    let removedFromMirror = false;
+    if (latestLocal !== undefined) {
+      const restLocal: QueuedPromptItem[] = [];
+      for (let i = 0; i < latestLocal.length; i++) {
+        if (latestLocal[i].id !== itemId) {
+          restLocal.push(latestLocal[i]);
+        } else {
+          removedFromMirror = true;
+        }
+      }
+      if (restLocal.length > 0) {
+        this.queuedPromptsByAgent.set(key, restLocal);
+      } else {
+        this.queuedPromptsByAgent.delete(key);
+      }
+    }
+    if (this.selectedHostId === targetHostId && this.selectedAgentId === targetAgentId) {
+      this.syncActiveQueuedPrompts();
+      this.reloadStage();
+    }
+    if (removedFromMirror) {
+      this.cleanupStagedAttachmentTempPreviews(target.stagedAttachments);
+    }
+    this.showToast('Steering queued prompt', false);
+    this.triggerHaptic(12);
+  }
+
+  public async pasteAuthorizedClipboardImageForActiveScope(): Promise<boolean> {
+    if (this.bridge === null || this.selectedHostId.length === 0) {
+      this.showToast('Select a host first to attach images', true);
+      return false;
+    }
+    // Freeze session target at the EXACT moment the user taps PasteButton (P0-3).
+    const targetHostId = this.selectedHostId;
+    const targetDraftScopeKey = this.activeComposerDraftScopeKey();
+    const targetGeneration = this.composerAttachmentGeneration;
+    this.activeStagingCount += 1;
+    this.isStagingAttachment = true;
+    let previewPathToClean = '';
+    try {
+      const encoded = await readAuthorizedClipboardImagePngAsync(this.appCacheDir);
+      if (encoded === null || encoded.bytes.length === 0) {
+        if (
+          targetGeneration === this.composerAttachmentGeneration &&
+          targetDraftScopeKey === this.activeComposerDraftScopeKey()
+        ) {
+          this.showToast('No image in clipboard', false);
+        }
+        return false;
+      }
+      previewPathToClean = encoded.previewPath;
+      if (
+        targetGeneration !== this.composerAttachmentGeneration ||
+        targetDraftScopeKey !== this.activeComposerDraftScopeKey() ||
+        targetHostId !== this.selectedHostId
+      ) {
+        unlinkTempClipboardPreview(previewPathToClean, this.appCacheDir);
+        return false;
+      }
+      const rawJson = await this.bridge.stageAttachmentJson(
+        targetHostId,
+        encoded.filename,
+        'image/png',
+        encoded.bytes
+      );
+      if (
+        targetGeneration !== this.composerAttachmentGeneration ||
+        targetDraftScopeKey !== this.activeComposerDraftScopeKey() ||
+        targetHostId !== this.selectedHostId
+      ) {
+        unlinkTempClipboardPreview(previewPathToClean, this.appCacheDir);
+        return false;
+      }
+      const staged = JSON.parse(rawJson) as StagedAttachmentDto;
+      const item: ComposerAttachmentItem = {
+        id: `att_clip_${Date.now()}_${this.stagedAttachments.length}`,
+        path: staged.path,
+        filename: staged.filename.length > 0 ? staged.filename : encoded.filename,
+        sizeBytes: staged.size_bytes,
+        isImage: true,
+        localUri: encoded.localUri
+      };
+      this.stagedAttachments = this.stagedAttachments.concat([item]);
+      previewPathToClean = '';
+      this.showToast('Pasted image from clipboard', false);
+      this.triggerHaptic(10);
+      return true;
+    } catch (e) {
+      if (previewPathToClean.length > 0) {
+        unlinkTempClipboardPreview(previewPathToClean, this.appCacheDir);
+      }
+      orbitLogWarn('OrbitStore', 'pasteAuthorizedClipboardImageForActiveScope failed', e as Object);
+      if (
+        targetGeneration === this.composerAttachmentGeneration &&
+        targetHostId === this.selectedHostId
+      ) {
+        this.showToast((e as Error).message || 'Failed to paste image', true);
+      }
+      return false;
+    } finally {
+      if (targetGeneration === this.composerAttachmentGeneration) {
+        this.activeStagingCount = Math.max(0, this.activeStagingCount - 1);
+        this.isStagingAttachment = this.activeStagingCount > 0;
+      }
+    }
+  }
+
+  public async stageClipboardImageForScope(
+    targetHostId: string,
+    targetDraftScopeKey: string,
+    targetGeneration: number,
+    bytes: Uint8Array,
+    filename: string,
+    mimeType: string,
+    localUri: string
+  ): Promise<boolean> {
+    if (bytes.length === 0) {
+      unlinkTempClipboardPreview(localUri, this.appCacheDir);
+      return false;
+    }
+    if (
+      this.bridge === null ||
+      targetHostId.length === 0 ||
+      targetGeneration !== this.composerAttachmentGeneration ||
+      targetDraftScopeKey !== this.activeComposerDraftScopeKey() ||
+      targetHostId !== this.selectedHostId
+    ) {
+      unlinkTempClipboardPreview(localUri, this.appCacheDir);
+      return false;
+    }
+    this.activeStagingCount += 1;
+    this.isStagingAttachment = true;
+    try {
+      const rawJson = await this.bridge.stageAttachmentJson(
+        targetHostId,
+        filename,
+        mimeType,
+        bytes
+      );
+      if (
+        targetGeneration !== this.composerAttachmentGeneration ||
+        targetDraftScopeKey !== this.activeComposerDraftScopeKey() ||
+        targetHostId !== this.selectedHostId
+      ) {
+        unlinkTempClipboardPreview(localUri, this.appCacheDir);
+        return false;
+      }
+      const staged = JSON.parse(rawJson) as StagedAttachmentDto;
+      const item: ComposerAttachmentItem = {
+        id: `att_clip_${Date.now()}_${this.stagedAttachments.length}`,
+        path: staged.path,
+        filename: staged.filename.length > 0 ? staged.filename : filename,
+        sizeBytes: staged.size_bytes,
+        isImage: true,
+        localUri: localUri
+      };
+      this.stagedAttachments = this.stagedAttachments.concat([item]);
+      this.showToast('Pasted image from clipboard', false);
+      this.triggerHaptic(10);
+      return true;
+    } catch (e) {
+      unlinkTempClipboardPreview(localUri, this.appCacheDir);
+      orbitLogWarn('OrbitStore', 'stageClipboardImageForScope failed', e as Object);
+      if (targetGeneration === this.composerAttachmentGeneration && targetHostId === this.selectedHostId) {
+        this.showToast((e as Error).message || 'Failed to paste image', true);
+      }
+      return false;
+    } finally {
+      if (targetGeneration === this.composerAttachmentGeneration) {
+        this.activeStagingCount = Math.max(0, this.activeStagingCount - 1);
+        this.isStagingAttachment = this.activeStagingCount > 0;
+      }
+    }
+  }
+
+  public async stageClipboardImage(
+    bytes: Uint8Array,
+    filename: string,
+    mimeType: string,
+    localUri: string
+  ): Promise<void> {
+    await this.stageClipboardImageForScope(
+      this.selectedHostId,
+      this.activeComposerDraftScopeKey(),
+      this.composerAttachmentGeneration,
+      bytes,
+      filename,
+      mimeType,
+      localUri
+    );
+  }
+
+  public clearContextOccupancy(): void {
+    this.contextOccupancySeq += 1;
+    this.contextOccupancy = null;
+    this.contextOccupancyHostId = '';
+    this.contextOccupancyAgentId = '';
+    this.contextOccupancyBusy = false;
+  }
+
+  public async refreshContextOccupancy(): Promise<ContextOccupancyBreakdownDto | null> {
+    if (
+      this.bridge === null ||
+      this.selectedHostId.length === 0 ||
+      this.selectedAgentId.length === 0 ||
+      this.isNewSessionDraft
+    ) {
+      this.clearContextOccupancy();
+      return null;
+    }
+    const hostId = this.selectedHostId;
+    const agentId = this.selectedAgentId;
+    this.contextOccupancySeq += 1;
+    const curSeq = this.contextOccupancySeq;
+    this.contextOccupancyBusy = true;
+    try {
+      const raw = await this.bridge.getContextOccupancyJson(hostId, agentId);
+      if (
+        curSeq !== this.contextOccupancySeq ||
+        this.selectedHostId !== hostId ||
+        this.selectedAgentId !== agentId
+      ) {
+        return null;
+      }
+      const parsed = JSON.parse(raw) as ContextOccupancyBreakdownDto;
+      this.contextOccupancy = parsed;
+      this.contextOccupancyHostId = hostId;
+      this.contextOccupancyAgentId = agentId;
+      return parsed;
+    } catch (_err) {
+      if (curSeq === this.contextOccupancySeq) {
+        this.contextOccupancy = null;
+        this.contextOccupancyHostId = '';
+        this.contextOccupancyAgentId = '';
+      }
+      return null;
+    } finally {
+      if (curSeq === this.contextOccupancySeq) {
+        this.contextOccupancyBusy = false;
+      }
+    }
+  }
+
+  public async getControlOperationStatus(
+    hostId: string,
+    opId: string
+  ): Promise<ControlOperationStatusDto | null> {
+    const trimmedOpId = opId.trim();
+    if (this.bridge === null || hostId.trim().length === 0 || trimmedOpId.length === 0) {
+      return null;
+    }
+    try {
+      const raw = await this.bridge.getControlOperationStatusJson(hostId, trimmedOpId);
+      return JSON.parse(raw) as ControlOperationStatusDto;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  public async compactActiveAgentContext(
+    expectedHostId?: string,
+    expectedAgentId?: string
+  ): Promise<boolean> {
+    if (
+      this.bridge === null ||
+      this.selectedHostId.length === 0 ||
+      this.selectedAgentId.length === 0 ||
+      this.isNewSessionDraft ||
+      this.compactContextBusy
+    ) {
+      return false;
+    }
+    const hostId = expectedHostId !== undefined && expectedHostId.length > 0
+      ? expectedHostId
+      : this.selectedHostId;
+    const agentId = expectedAgentId !== undefined && expectedAgentId.length > 0
+      ? expectedAgentId
+      : this.selectedAgentId;
+    if (hostId !== this.selectedHostId || agentId !== this.selectedAgentId) {
+      return false;
+    }
+    if (this.isActiveAgentAwaitingPermission()) {
+      this.showToast('Resolve pending approval before compacting context', false);
+      return false;
+    }
+    this.compactContextBusy = true;
+    try {
+      await this.bridge.compactAgentContextJson(hostId, agentId);
+      this.showToast('Compacting context…', false);
+      this.triggerHaptic(12);
+      if (this.selectedHostId === hostId && this.selectedAgentId === agentId) {
+        this.reloadStage();
+        void this.refreshContextOccupancy();
+      }
+      return true;
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'compactAgentContextJson failed', err as Object);
+      this.showToast((err as Error).message || 'Context compaction failed', true);
+      return false;
+    } finally {
+      this.compactContextBusy = false;
+    }
+  }
+
+  public async previewRewindAgent(toSeq: number): Promise<RewindPreviewDto | null> {
+    if (
+      this.bridge === null ||
+      this.selectedHostId.length === 0 ||
+      this.selectedAgentId.length === 0
+    ) {
+      return null;
+    }
+    try {
+      const raw = await this.bridge.previewRewindAgentJson(
+        this.selectedHostId,
+        this.selectedAgentId,
+        toSeq
+      );
+      return JSON.parse(raw) as RewindPreviewDto;
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'previewRewindAgentJson failed', err as Object);
+      return null;
+    }
+  }
+
+  public updateAgentConfig(req: UpdateAgentRequestDto): void {
+    if (this.bridge === null) {
+      return;
+    }
+    try {
+      this.bridge.updateAgentJson(JSON.stringify(req));
+      this.reloadHostAsync(req.host_id);
+      this.triggerHaptic(8);
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'updateAgentJson failed', err as Object);
+      this.showToast((err as Error).message || 'Failed to update agent', true);
+    }
+  }
+
+  public activeSessionGoal(): GoalRunRecordDto | null {
+    if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
+      return null;
+    }
+    return selectSessionGoalRun(this.goalRuns, this.selectedAgentId);
+  }
+
+  public dismissGoalInShelf(goalId: string): void {
+    const next = addDismissedGoalId(this.dismissedGoalIds, goalId);
+    this.dismissedGoalIds = next;
+    this.prefsStore.saveDismissedGoalIds(next);
+  }
+
+  private goalVersionKey(hostId: string, goalId: string): string {
+    return `${hostId}::${goalId}`;
+  }
+
+  private bumpGoalWriteVersion(hostId: string, goalId: string): number {
+    const key = this.goalVersionKey(hostId, goalId);
+    const next = (this.goalWriteVersionByKey.get(key) ?? 0) + 1;
+    this.goalWriteVersionByKey.set(key, next);
+    return next;
+  }
+
+  private isLatestGoalWriteVersion(hostId: string, goalId: string, expectedVersion: number): boolean {
+    const key = this.goalVersionKey(hostId, goalId);
+    return (this.goalWriteVersionByKey.get(key) ?? 0) === expectedVersion;
+  }
+
+  private bumpGoalCommittedVersion(hostId: string, goalId: string): number {
+    const key = this.goalVersionKey(hostId, goalId);
+    const next = (this.goalCommittedVersionByKey.get(key) ?? 0) + 1;
+    this.goalCommittedVersionByKey.set(key, next);
+    return next;
+  }
+
+  private snapshotGoalReadStartForHost(hostId: string): GoalReadStartSnapshot {
+    const writeSnap: Map<string, number> = new Map<string, number>();
+    const committedSnap: Map<string, number> = new Map<string, number>();
+    const prefix = `${hostId}::`;
+    this.goalWriteVersionByKey.forEach((ver: number, k: string): void => {
+      if (k.startsWith(prefix)) {
+        writeSnap.set(k, ver);
+      }
+    });
+    this.goalCommittedVersionByKey.forEach((ver: number, k: string): void => {
+      if (k.startsWith(prefix)) {
+        committedSnap.set(k, ver);
+      }
+    });
+    this.goalListReadSeq += 1;
+    return {
+      writeVersions: writeSnap,
+      committedVersions: committedSnap,
+      readSeq: this.goalListReadSeq
+    };
+  }
+
+  public async updateGoalRun(req: UpdateGoalRunRequestDto): Promise<boolean> {
+    if (this.bridge === null || req.host_id.length === 0 || req.goal_id.length === 0) {
+      return false;
+    }
+    const writeVersion = this.bumpGoalWriteVersion(req.host_id, req.goal_id);
+    const vKey = this.goalVersionKey(req.host_id, req.goal_id);
+    this.inFlightGoalWritesByKey.set(vKey, (this.inFlightGoalWritesByKey.get(vKey) ?? 0) + 1);
+    let writeCommitted = false;
+    try {
+      const json = await this.bridge.updateGoalRunJson(JSON.stringify(req));
+      const updated = JSON.parse(json) as GoalRunRecordDto;
+      // Reject both cross-host late responses AND stale same-goal out-of-order responses (P0-4 / R3-05).
+      if (!this.isLatestGoalWriteVersion(req.host_id, req.goal_id, writeVersion)) {
+        return false;
+      }
+      if (this.selectedHostId === req.host_id) {
+        const next: GoalRunRecordDto[] = [];
+        let replaced = false;
+        for (let i = 0; i < this.goalRuns.length; i++) {
+          if (this.goalRuns[i].goal_id === updated.goal_id) {
+            next.push(updated);
+            replaced = true;
+          } else {
+            next.push(this.goalRuns[i]);
+          }
+        }
+        if (!replaced) {
+          next.push(updated);
+        }
+        this.goalRuns = next;
+        this.pendingServerGoalByKey.delete(vKey);
+        this.bumpGoalCommittedVersion(req.host_id, req.goal_id);
+        writeCommitted = true;
+        this.showToast('Goal updated', false);
+        this.triggerHaptic(10);
+      }
+      return true;
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'updateGoalRunJson failed', err as Object);
+      if (
+        this.selectedHostId === req.host_id &&
+        this.isLatestGoalWriteVersion(req.host_id, req.goal_id, writeVersion)
+      ) {
+        this.showToast((err as Error).message || 'Failed to update goal', true);
+      }
+      return false;
+    } finally {
+      const rem = (this.inFlightGoalWritesByKey.get(vKey) ?? 1) - 1;
+      if (rem > 0) {
+        this.inFlightGoalWritesByKey.set(vKey, rem);
+      } else {
+        this.inFlightGoalWritesByKey.delete(vKey);
+      }
+      if (rem <= 0 && !writeCommitted && this.selectedHostId === req.host_id) {
+        this.goalRuns = applyPendingServerGoalOnWriteFailure(
+          req.host_id,
+          req.goal_id,
+          this.goalRuns,
+          this.goalCommittedVersionByKey,
+          this.inFlightGoalWritesByKey,
+          this.pendingServerGoalByKey,
+          this.lastAppliedGoalListReadSeqByHost
+        );
+      }
     }
   }
 }

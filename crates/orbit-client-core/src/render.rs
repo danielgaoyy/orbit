@@ -26,6 +26,10 @@ pub struct InlineSpanView {
     pub link_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub math_ml: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub math_unicode: Option<String>,
+    #[serde(default)]
+    pub math_complex: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +95,8 @@ pub enum RichBlockView {
         language: String,
         raw_code: String,
         lines: Vec<HighlightedLineView>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagram_kind: Option<String>,
     },
     ListItem {
         ordered: bool,
@@ -111,6 +117,8 @@ pub enum RichBlockView {
     MathBlock {
         tex: String,
         math_ml: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unicode_fallback: Option<String>,
     },
     HorizontalRule,
 }
@@ -761,6 +769,8 @@ fn push_inline_span(
         inline_code,
         link_url: link_url.clone(),
         math_ml: None,
+        math_unicode: None,
+        math_complex: false,
     });
 }
 
@@ -778,6 +788,7 @@ fn push_inline_math_span(
         return;
     }
     let math_ml = crate::math::render_latex_to_mathml(trimmed, display);
+    let fallback = crate::math::latex_to_unicode_fallback(trimmed);
     spans.push(InlineSpanView {
         text: trimmed.to_string(),
         bold,
@@ -786,6 +797,8 @@ fn push_inline_math_span(
         inline_code: false,
         link_url: link_url.clone(),
         math_ml: Some(math_ml),
+        math_unicode: Some(fallback.text),
+        math_complex: fallback.complex,
     });
 }
 
@@ -1040,17 +1053,33 @@ pub fn parse_markdown_blocks_with_math(
                             &tex,
                             crate::math::MathDisplay::Block,
                         );
-                        blocks.push(RichBlockView::MathBlock { tex, math_ml });
+                        let fallback = crate::math::latex_to_unicode_fallback(&tex);
+                        let unicode_fallback = (!fallback.complex && !fallback.text.is_empty())
+                            .then_some(fallback.text);
+                        blocks.push(RichBlockView::MathBlock {
+                            tex,
+                            math_ml,
+                            unicode_fallback,
+                        });
                     } else {
                         let lines = if is_streaming_tail {
                             plain_code_lines(&raw_code)
                         } else {
                             highlight_code_lines(&language, &raw_code)
                         };
+                        let diagram_kind =
+                            crate::diagram::detect_diagram_kind(&language, &raw_code).map(|kind| {
+                                match kind {
+                                    crate::diagram::DiagramKind::Mermaid => "mermaid".to_string(),
+                                    crate::diagram::DiagramKind::Svg => "svg".to_string(),
+                                    crate::diagram::DiagramKind::Graphviz => "graphviz".to_string(),
+                                }
+                            });
                         blocks.push(RichBlockView::CodeBlock {
                             language,
                             raw_code,
                             lines,
+                            diagram_kind,
                         });
                     }
                     code_buf.clear();
@@ -1280,9 +1309,13 @@ pub fn parse_markdown_blocks_with_math(
                             trimmed,
                             crate::math::MathDisplay::Block,
                         );
+                        let fallback = crate::math::latex_to_unicode_fallback(trimmed);
+                        let unicode_fallback = (!fallback.complex && !fallback.text.is_empty())
+                            .then_some(fallback.text);
                         blocks.push(RichBlockView::MathBlock {
                             tex: trimmed.to_string(),
                             math_ml,
+                            unicode_fallback,
                         });
                     }
                 }
@@ -2314,6 +2347,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 language,
                 raw_code,
                 lines,
+                ..
             }) => {
                 assert_eq!(language, "rust");
                 assert!(raw_code.contains("unique_streaming_prefix_9911"));
@@ -2388,7 +2422,7 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         for (idx, block) in blocks.iter().enumerate().take(5).skip(1) {
             match block {
-                RichBlockView::MathBlock { tex, math_ml } => {
+                RichBlockView::MathBlock { tex, math_ml, .. } => {
                     assert!(!tex.is_empty());
                     assert!(
                         math_ml.contains("display=\"block\""),
@@ -2419,7 +2453,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(blocks.len(), 2, "blocks: {blocks:#?}");
         assert!(matches!(blocks[0], RichBlockView::Paragraph { .. }));
         match &blocks[1] {
-            RichBlockView::MathBlock { tex, math_ml } => {
+            RichBlockView::MathBlock { tex, math_ml, .. } => {
                 assert!(tex.contains("x_1 + x_2"));
                 assert!(math_ml.contains("<msub><mi>x</mi><mn>1</mn></msub>"));
             }
@@ -2565,5 +2599,69 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         emu.clear();
         assert!(emu.scrollback_lines().is_empty());
+    }
+
+    #[test]
+    fn code_blocks_populate_diagram_kind_and_math_populates_unicode_fallback() {
+        let md = concat!(
+            "```mermaid\ngraph TD\nA --> B\n```\n\n",
+            "```graphviz\ndigraph G { a -> b }\n```\n\n",
+            "```dot\ndigraph D { x -> y }\n```\n\n",
+            "```svg\n<svg viewBox=\"0 0 10 10\"><circle cx=\"5\" cy=\"5\" r=\"4\"/></svg>\n```\n\n",
+            "```xml\n<svg viewBox=\"0 0 10 10\"></svg>\n```\n\n",
+            "```rust\nfn main() {}\n```\n\n",
+            "Inline simple $E = mc^2$ and complex $\\begin{pmatrix} 1 & 0 \\\\ 0 & 1 \\end{pmatrix}$.\n\n",
+            "$$a^2 + b^2 = c^2$$\n\n",
+            "$$\\begin{cases} x & x > 0 \\\\ -x & x \\le 0 \\end{cases}$$\n"
+        );
+        let blocks = parse_markdown_blocks(md, false);
+        assert_eq!(blocks.len(), 9, "blocks: {blocks:#?}");
+
+        let expected_diagram_kinds = [
+            Some("mermaid"),
+            Some("graphviz"),
+            Some("graphviz"),
+            Some("svg"),
+            Some("svg"),
+            None,
+        ];
+        for (idx, expected) in expected_diagram_kinds.iter().enumerate() {
+            match &blocks[idx] {
+                RichBlockView::CodeBlock { diagram_kind, .. } => {
+                    assert_eq!(diagram_kind.as_deref(), *expected, "block {idx}");
+                }
+                other => panic!("expected CodeBlock at {idx}, got {other:?}"),
+            }
+        }
+
+        match &blocks[6] {
+            RichBlockView::Paragraph { spans } => {
+                let math_spans: Vec<_> = spans.iter().filter(|s| s.math_ml.is_some()).collect();
+                assert_eq!(math_spans.len(), 2);
+                assert_eq!(math_spans[0].math_unicode.as_deref(), Some("E = mc²"));
+                assert!(!math_spans[0].math_complex);
+                assert!(math_spans[1].math_complex);
+                assert!(math_spans[1].math_unicode.is_some());
+            }
+            other => panic!("expected Paragraph at 6, got {other:?}"),
+        }
+
+        match &blocks[7] {
+            RichBlockView::MathBlock {
+                unicode_fallback, ..
+            } => {
+                assert_eq!(unicode_fallback.as_deref(), Some("a² + b² = c²"));
+            }
+            other => panic!("expected simple MathBlock at 7, got {other:?}"),
+        }
+
+        match &blocks[8] {
+            RichBlockView::MathBlock {
+                unicode_fallback, ..
+            } => {
+                assert!(unicode_fallback.is_none());
+            }
+            other => panic!("expected complex MathBlock at 8, got {other:?}"),
+        }
     }
 }

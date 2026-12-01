@@ -1,6 +1,7 @@
 import { common, Want, wantAgent } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
+import { image } from '@kit.ImageKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { pushService } from '@kit.PushKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
@@ -65,14 +66,196 @@ export function writeClipboardText(text: string): boolean {
   }
 }
 
-export async function readAuthorizedClipboardText(): Promise<string> {
+export interface ClipboardImagePngResult {
+  bytes: Uint8Array;
+  filename: string;
+  previewPath: string;
+  localUri: string;
+}
+
+async function readAuthorizedPasteboardData(): Promise<pasteboard.PasteData | null> {
   try {
     const pb = pasteboard.getSystemPasteboard();
-    const data = await pb.getData();
-    return data.getPrimaryText().trim();
+    return await pb.getData();
   } catch (err) {
     orbitLogWarn('OrbitClipboard', 'Failed to read pasteboard', err as Object);
+    return null;
+  }
+}
+
+export async function readAuthorizedClipboardText(): Promise<string> {
+  const data = await readAuthorizedPasteboardData();
+  if (data === null) {
     return '';
+  }
+  try {
+    return data.getPrimaryText().trim();
+  } catch (err) {
+    orbitLogWarn('OrbitClipboard', 'Failed to extract clipboard text', err as Object);
+    return '';
+  }
+}
+
+/**
+ * Reads an image PixelMap from the system pasteboard ONLY after a HarmonyOS `PasteButton`
+ * security grant, encodes it to PNG asynchronously, releases native `PixelMap` & `ImagePacker`
+ * resources deterministically in `finally`, and writes a temporary preview file asynchronously.
+ */
+let clipboardPreviewCounter: number = 0;
+
+const FILE_WRITE_CHUNK_BYTES: number = 64 * 1024;
+
+/**
+ * Writes the full byte buffer to `fd` in bounded 64 KiB chunks, looping over short writes and
+ * rejecting zero-progress or over-length writes so callers never publish a partial preview PNG
+ * and sustained small short-writes never cause quadratic slice copying (R3-09 / Nit 2).
+ */
+export async function writeCompleteFileBufferAsync(
+  fd: number,
+  bytes: Uint8Array
+): Promise<void> {
+  const totalBytes = bytes.byteLength;
+  let writtenTotal = 0;
+  while (writtenTotal < totalBytes) {
+    const remaining = totalBytes - writtenTotal;
+    const chunkLen = Math.min(remaining, FILE_WRITE_CHUNK_BYTES);
+    const chunk = bytes.buffer.slice(
+      bytes.byteOffset + writtenTotal,
+      bytes.byteOffset + writtenTotal + chunkLen
+    );
+    let written = 0;
+    try {
+      written = await fileIo.write(fd, chunk);
+    } catch (err) {
+      throw err as Error;
+    }
+    if (
+      typeof written !== 'number' ||
+      !Number.isFinite(written) ||
+      written <= 0 ||
+      written > chunkLen
+    ) {
+      throw new Error(`Short write: wrote ${writtenTotal}/${totalBytes} bytes`);
+    }
+    writtenTotal += written;
+  }
+}
+
+export async function readAuthorizedClipboardImagePngAsync(
+  cacheDir: string
+): Promise<ClipboardImagePngResult | null> {
+  const data = await readAuthorizedPasteboardData();
+  if (data === null || !data.hasType(pasteboard.MIMETYPE_PIXELMAP)) {
+    return null;
+  }
+  const pixelMap = data.getPrimaryPixelMap();
+  if (pixelMap === null || pixelMap === undefined) {
+    return null;
+  }
+  let packer: image.ImagePacker | null = null;
+  let arrayBuf: ArrayBuffer | null = null;
+  try {
+    packer = image.createImagePacker();
+    const packOpts: image.PackingOption = {
+      format: 'image/png',
+      quality: 92
+    };
+    arrayBuf = await packer.packToData(pixelMap, packOpts);
+  } catch (packErr) {
+    orbitLogWarn('OrbitClipboard', 'Failed to encode clipboard image', packErr as Object);
+    return null;
+  } finally {
+    if (packer !== null) {
+      try {
+        await packer.release();
+      } catch (_releaseErr) {
+        // Ignore release race
+      }
+    }
+    try {
+      await pixelMap.release();
+    } catch (_pmReleaseErr) {
+      // Ignore release race
+    }
+  }
+  if (arrayBuf === null) {
+    return null;
+  }
+  const bytes = new Uint8Array(arrayBuf);
+  clipboardPreviewCounter += 1;
+  const filename = `clipboard_${Date.now()}_${clipboardPreviewCounter}.png`;
+  let previewPath = '';
+  let localUri = '';
+  const trimmedCacheDir = cacheDir.trim();
+  if (trimmedCacheDir.length > 0) {
+    const base = trimmedCacheDir.endsWith('/')
+      ? trimmedCacheDir.substring(0, trimmedCacheDir.length - 1)
+      : trimmedCacheDir;
+    const candidatePath = `${base}/${filename}`;
+    let fd: fileIo.File | null = null;
+    let writeSucceeded = false;
+    try {
+      fd = await fileIo.open(
+        candidatePath,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY
+      );
+      await writeCompleteFileBufferAsync(fd.fd, bytes);
+      writeSucceeded = true;
+    } catch (_writeErr) {
+      writeSucceeded = false;
+    } finally {
+      if (fd !== null) {
+        try {
+          await fileIo.close(fd.fd);
+        } catch (_closeErr) {
+          // Ignore close error
+        }
+      }
+    }
+    if (writeSucceeded) {
+      previewPath = candidatePath;
+      localUri = `file://${candidatePath}`;
+    } else {
+      // Always unlink partial preview files after closing the descriptor (P1-13).
+      try {
+        fileIo.unlinkSync(candidatePath);
+      } catch (_unlinkErr) {
+        // Ignore if open itself failed before file creation
+      }
+      previewPath = '';
+      localUri = '';
+    }
+  }
+  return {
+    bytes: bytes,
+    filename: filename,
+    previewPath: previewPath,
+    localUri: localUri
+  };
+}
+
+export function unlinkTempClipboardPreview(localUriOrPath: string, cacheDir: string): void {
+  const clean = localUriOrPath.trim();
+  if (clean.length === 0) {
+    return;
+  }
+  const path = clean.startsWith('file://') ? clean.substring('file://'.length) : clean;
+  const trimmedCache = cacheDir.trim();
+  if (trimmedCache.length === 0) {
+    return;
+  }
+  const base = trimmedCache.endsWith('/')
+    ? trimmedCache.substring(0, trimmedCache.length - 1)
+    : trimmedCache;
+  if (!path.startsWith(`${base}/clipboard_`)) {
+    return;
+  }
+  try {
+    if (fileIo.accessSync(path)) {
+      fileIo.unlinkSync(path);
+    }
+  } catch (_err) {
+    // Ignore cleanup race
   }
 }
 

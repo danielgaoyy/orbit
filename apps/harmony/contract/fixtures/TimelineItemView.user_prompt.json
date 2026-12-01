@@ -1,5 +1,10 @@
 {
-  "badges": [],
+  "badges": [
+    {
+      "kind": "slash",
+      "label": "/plan"
+    }
+  ],
   "blocks": [
     {
       "kind": "paragraph",
@@ -9,15 +14,20 @@
           "inline_code": false,
           "italic": false,
           "link_url": null,
+          "math_complex": false,
           "strikethrough": false,
-          "text": "Show the result."
+          "text": "/plan Show the result."
         }
       ]
     }
   ],
+  "display_text": "Show the result.",
+  "inferred_badges": [],
   "item_type": "user_prompt",
   "message_id": "prompt-1",
   "seq": 1,
-  "text": "Show the result.",
-  "timestamp_ms": 25
+  "slash_directive": "/plan",
+  "text": "/plan Show the result.",
+  "timestamp_ms": 25,
+  "turn_id": "turn-0"
 }

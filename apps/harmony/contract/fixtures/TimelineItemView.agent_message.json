@@ -1,9 +1,29 @@
 {
   "blocking_turn_id": "prior-turn",
-  "blocks": [],
+  "blocks": [
+    {
+      "kind": "paragraph",
+      "spans": [
+        {
+          "bold": false,
+          "inline_code": false,
+          "italic": false,
+          "link_url": null,
+          "math_complex": false,
+          "strikethrough": false,
+          "text": "Ready"
+        }
+      ]
+    }
+  ],
+  "clean_text": "Ready",
   "delivery_status": "settled",
   "delivery_turn_id": "turn",
   "dispatched_at_ms": 175,
+  "display_event": "review",
+  "display_source_agent_id": "peer",
+  "display_source_host_id": "replay-host",
+  "display_source_title": "Peer",
   "event": "review",
   "item_type": "agent_message",
   "kind": "direct_message",
@@ -30,5 +50,7 @@
   "source_host_id": "replay-host",
   "source_title": "Peer",
   "text": "Ready",
-  "timestamp_ms": 200
+  "timestamp_ms": 200,
+  "turn_id": "turn-0",
+  "visibility": "inline_card"
 }

@@ -23,6 +23,7 @@ import { PersonalOverviewView } from './PersonalOverviewView';
 import { StreamStage } from '../stage/StreamStage';
 import { PlanReviewCard } from '../stage/PlanReviewCard';
 import { StickyDecisionDock } from '../stage/StickyDecisionDock';
+import { OrbitWebviewHost } from '../stage/OrbitWebviewHost';
 import { OmniComposer } from '../composer/OmniComposer';
 import { ContextPickerSheet } from '../composer/ContextPickerSheet';
 import { GitDiffSheet } from '../sheets/GitDiffSheet';
@@ -972,6 +973,9 @@ export struct AdaptiveWorkspace {
           },
           this.store.palette.canvas
         ))
+
+      // Globally unique lazy WebView Lightbox host for Diagrams & Complex MathML
+      OrbitWebviewHost()
     }
     .width('100%')
     .height('100%')

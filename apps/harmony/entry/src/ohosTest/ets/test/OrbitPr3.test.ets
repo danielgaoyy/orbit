@@ -1,0 +1,1663 @@
+import { describe, expect, it } from '@ohos/hypium';
+import caretVectorsFixture from './composer-caret-vectors.json';
+import {
+  ControlOperationItemDto,
+  ControlOperationStatusDto,
+  GoalRunRecordDto,
+  QuestionItemDto,
+  RichBlockDto,
+  StageTurnDto,
+  TimelineItemDto,
+  TurnFoldHintDto,
+  TurnWorkCountsDto
+} from '../../../main/ets/model/OrbitTypes';
+import {
+  OrbitRichBlockModel,
+  OrbitStageTurnModel,
+  OrbitTimelineItemModel,
+  computeRichBlockContentSig,
+  extractQuotedSourceText
+} from '../../../main/ets/model/viewmodels/OrbitStageModels';
+import {
+  StepItemSummaryInput,
+  findTrailingUnrecoveredFailureStartFromSummaries,
+  isAgentMessageVisible,
+  isTurnStalled,
+  reconcileEarlierStepsRevealOnAnchorChange,
+  resolveAgentVisibility,
+  resolveStepFoldCounts,
+  shouldAutoExpandToolRow
+} from '../../../main/ets/components/stage/StageFoldLogic';
+import {
+  separatePromptBadges,
+  stripDuplicatedLeadingDirective
+} from '../../../main/ets/components/stage/StagePromptLogic';
+import { buildMathLightboxHtml } from '../../../main/ets/components/stage/OrbitLightboxHtml';
+import {
+  OrbitCustomAnswerDraftModel,
+  QuestionDraftCoordinator,
+  areAllQuestionsAnswered,
+  updateQuestionOptionSelection
+} from '../../../main/ets/components/stage/DecisionDockLogic';
+import {
+  DIAGRAM_SVG_CACHE_MAX_ENTRIES,
+  DiagramCacheLru,
+  computeSha1Hex,
+  reconcileDiskSvgFiles
+} from '../../../main/ets/components/stage/DiagramSvgCache';
+import {
+  GOAL_SUCCEEDED_AUTO_DISMISS_MS,
+  GoalReadStartSnapshot,
+  GoalShelfState,
+  GoalTailTurnSnapshot,
+  PendingServerGoalCandidate,
+  addDismissedGoalId,
+  applyPendingServerGoalOnWriteFailure,
+  createInitialGoalShelfState,
+  detectNewTurnAppendedForScope,
+  mergeGoalRunsPreservingNewerWrites,
+  reconcileGoalShelf,
+  resolveGoalElapsedSecs
+} from '../../../main/ets/components/composer/ComposerGoalShelfModel';
+import {
+  buildCrossDeviceUniqueQueueId,
+  createInitialComposerCaretState,
+  detectActiveTriggerKind,
+  generateRandomHexNonce,
+  isAgentBackgroundWaiting,
+  mergeComposerTextParts,
+  reconcileComposerCaretOnChange,
+  reconcileComposerCaretOnSelection,
+  reconcileServerQueueMirrorItem,
+  resolveContextOccupancyLevel,
+  resolvePromptDispatchMode,
+  rollbackQueueOrderPreservingNewItems,
+  shouldShowLocalQueueMirrorItem
+} from '../../../main/ets/components/composer/ComposerDispatchLogic';
+
+function emptyWorkCounts(): TurnWorkCountsDto {
+  return {
+    edited_file_count: 0,
+    created_file_count: 0,
+    command_count: 0,
+    read_file_count: 0,
+    search_count: 0,
+    subagent_count: 0,
+    mcp_server_count: 0,
+    other_tool_count: 0,
+    thought_count: 0,
+    narration_count: 0,
+    action_steps: 0,
+    total_steps: 0,
+    failed_count: 0,
+    denied_count: 0,
+    unrecovered_failure_count: 0,
+    additions: 0,
+    deletions: 0
+  };
+}
+
+function makeGoal(
+  id: string,
+  status: string,
+  startedAtMs: number,
+  updatedAtMs: number,
+  finishedAtMs: number | null,
+  activeDurationSecs?: number
+): GoalRunRecordDto {
+  return {
+    goal_id: id,
+    agent_id: 'agent-1',
+    workspace_id: 'ws-1',
+    objective: `Objective ${id}`,
+    criteria: [
+      { id: 'c1', label: 'Build passes', passed: status === 'succeeded' },
+      { id: 'c2', label: 'Tests pass', passed: status === 'succeeded' }
+    ],
+    verify_command: 'cargo test',
+    max_iterations: 5,
+    current_iteration: 1,
+    max_duration_secs: 1800,
+    status: status,
+    active_duration_secs: activeDurationSecs,
+    started_at_ms: startedAtMs,
+    updated_at_ms: updatedAtMs,
+    finished_at_ms: finishedAtMs
+  };
+}
+
+function makeFoldHint(
+  hiddenCount: number,
+  trailingFailureStart: number | null,
+  isWorkedOnly: boolean = false
+): TurnFoldHintDto {
+  return {
+    threshold: 12,
+    recent_visible: 8,
+    hidden_count: hiddenCount,
+    is_worked_only_foldable: isWorkedOnly,
+    trailing_failure_start: trailingFailureStart
+  };
+}
+
+function makeToolItems(count: number, startSeq: number, lastStatus: string): TimelineItemDto[] {
+  const out: TimelineItemDto[] = [];
+  for (let i = 0; i < count; i++) {
+    out.push({
+      item_type: 'tool_call',
+      seq: startSeq + i,
+      call_id: `call-${startSeq + i}`,
+      status: i === count - 1 ? lastStatus : 'completed',
+      summary_title: `Step ${i}`,
+      timestamp_ms: (startSeq + i) * 1000
+    });
+  }
+  return out;
+}
+
+export default function orbitPr3Test(): void {
+  describe('OrbitPr3StageAndComposer', () => {
+    it('stageFoldThresholds', 0, () => {
+      const s11 = resolveStepFoldCounts(11, makeFoldHint(0, null), false);
+      expect(s11.isCollapsible).assertFalse();
+      expect(s11.hiddenCount).assertEqual(0);
+      expect(s11.startIndex).assertEqual(0);
+
+      const s12 = resolveStepFoldCounts(12, makeFoldHint(0, null), false);
+      expect(s12.isCollapsible).assertFalse();
+      expect(s12.hiddenCount).assertEqual(0);
+
+      const s13 = resolveStepFoldCounts(13, makeFoldHint(5, null), false);
+      expect(s13.isCollapsible).assertTrue();
+      expect(s13.hiddenCount).assertEqual(5);
+      expect(s13.startIndex).assertEqual(5);
+
+      const s25Collapsed = resolveStepFoldCounts(25, makeFoldHint(17, null), false);
+      expect(s25Collapsed.hiddenCount).assertEqual(17);
+      const s25Revealed = resolveStepFoldCounts(25, makeFoldHint(17, null), true);
+      expect(s25Revealed.hiddenCount).assertEqual(0);
+      expect(s25Revealed.startIndex).assertEqual(0);
+
+      expect(reconcileEarlierStepsRevealOnAnchorChange(0, 42, true)).assertTrue();
+      expect(reconcileEarlierStepsRevealOnAnchorChange(42, 42, true)).assertTrue();
+      expect(reconcileEarlierStepsRevealOnAnchorChange(42, 10, true)).assertFalse();
+      expect(reconcileEarlierStepsRevealOnAnchorChange(42, 0, true)).assertFalse();
+      expect(reconcileEarlierStepsRevealOnAnchorChange(0, 42, false)).assertFalse();
+
+      expect(isTurnStalled(true, 200_000, 79_999)).assertTrue();
+      expect(isTurnStalled(true, 200_000, 80_000)).assertFalse();
+      expect(isTurnStalled(false, 500_000, 0)).assertFalse();
+    });
+
+    it('stageTurnModelWireSegmentsAndReactivity', 0, () => {
+      // Exercises all 6 wire segment kinds (`step_group`, `assistant_message`, `agent_message`,
+      // `notice`, `compaction`, `wakeup`), two independent 13-step groups, and in-place
+      // `@Trace` reactivity when a tool transitions `running -> failed` under the same `itemKey`.
+      const group0Items = makeToolItems(13, 10, 'completed');
+      const group1ItemsRunning = makeToolItems(13, 30, 'running');
+      const turnDto: StageTurnDto = {
+        key: 'turn-prompt-1',
+        turn_index: 0,
+        anchor_seq: 0,
+        user_prompt: {
+          item_type: 'user_prompt',
+          seq: 1,
+          message_id: 'prompt-1',
+          text: '/plan Ship PR-3',
+          display_text: 'Ship PR-3',
+          slash_directive: '/plan',
+          badges: [
+            { kind: 'slash', label: '/plan', path: null },
+            { kind: 'file', label: 'stage.rs', path: 'crates/orbit-client-core/src/stage.rs' }
+          ]
+        },
+        is_compaction_command: false,
+        folded_steps: [],
+        work_counts: emptyWorkCounts(),
+        work_summary_label: 'Ran 26 steps',
+        work_summary_live_label: 'Working…',
+        work_summary_includes_failure: false,
+        thought_duration_ms: null,
+        turn_duration_ms: null,
+        terminal_reply: null,
+        notices: [],
+        live_segments: [
+          {
+            kind: 'step_group',
+            key: 'steps-tool-10',
+            first_seq: 10,
+            items: group0Items,
+            work_ordinal: 0,
+            fold_hint: makeFoldHint(5, null, false),
+            has_following_content: true,
+            has_running_step: false
+          },
+          {
+            kind: 'assistant_message',
+            key: 'msg-mid',
+            item: { item_type: 'assistant_message', seq: 25, item_id: 'mid', text: 'Halfway' }
+          },
+          {
+            kind: 'agent_message',
+            key: 'am-26',
+            item: {
+              item_type: 'agent_message',
+              seq: 26,
+              message_id: 'am-26',
+              visibility: 'inline_card',
+              clean_text: 'Worker failed',
+              text: 'Agent w1 failed.\n<agent-response>Worker failed</agent-response>'
+            }
+          },
+          {
+            kind: 'notice',
+            key: 'notice-27',
+            item: { item_type: 'notice', seq: 27, level: 'warning', message: 'Check logs' }
+          },
+          { kind: 'compaction', key: 'compact-28', label: 'Context compacted' },
+          { kind: 'wakeup', key: 'wakeup-29', label: 'Resumed from timer' },
+          {
+            kind: 'step_group',
+            key: 'steps-tool-30',
+            first_seq: 30,
+            items: group1ItemsRunning,
+            work_ordinal: 1,
+            fold_hint: makeFoldHint(5, null, false),
+            has_following_content: false,
+            has_running_step: true
+          }
+        ],
+        turn_diffs: [],
+        has_error: false,
+        has_unrecovered_error: false,
+        has_active_item: true,
+        started_at_ms: 1000,
+        completed_at_ms: null,
+        fold_hint: makeFoldHint(5, null, false)
+      };
+
+      const model = new OrbitStageTurnModel(turnDto);
+      expect(model.displaySegments.length).assertEqual(7);
+      expect(model.displaySegments[0].kind).assertEqual('step_group');
+      expect(model.displaySegments[1].kind).assertEqual('assistant_message');
+      expect(model.displaySegments[2].kind).assertEqual('agent_message');
+      expect(model.displaySegments[3].kind).assertEqual('notice');
+      expect(model.displaySegments[4].kind).assertEqual('compaction');
+      expect(model.displaySegments[5].kind).assertEqual('wakeup');
+      expect(model.displaySegments[6].kind).assertEqual('step_group');
+      expect(model.displaySegments[0].workOrdinal).assertEqual(0);
+      expect(model.displaySegments[6].workOrdinal).assertEqual(1);
+
+      // Reveal group 0 ONLY — group 1 stays collapsed
+      model.displaySegments[0].earlierStepsRevealed = true;
+      model.displaySegments[0].earlierStepsAnchorSeq = 0;
+      expect(model.displaySegments[0].earlierStepsRevealed).assertTrue();
+      expect(model.displaySegments[6].earlierStepsRevealed).assertFalse();
+
+      // Capture exact reference to the last tool item in group 1 before transition
+      const lastToolRef = model.displaySegments[6].items[12];
+      expect(lastToolRef.itemKey).assertEqual('tool_call:call-42');
+      expect(lastToolRef.isTrailingFailure).assertFalse();
+
+      // Transition anchorSeq 0 -> 50 and last tool running -> failed under identical itemKey
+      const updatedDto: StageTurnDto = {
+        key: turnDto.key,
+        turn_index: turnDto.turn_index,
+        anchor_seq: 50,
+        user_prompt: turnDto.user_prompt,
+        is_compaction_command: false,
+        folded_steps: [],
+        work_counts: emptyWorkCounts(),
+        work_summary_label: turnDto.work_summary_label,
+        work_summary_live_label: turnDto.work_summary_live_label,
+        work_summary_includes_failure: true,
+        thought_duration_ms: null,
+        turn_duration_ms: null,
+        terminal_reply: null,
+        notices: [],
+        live_segments: [
+          turnDto.live_segments[0],
+          turnDto.live_segments[1],
+          turnDto.live_segments[2],
+          turnDto.live_segments[3],
+          turnDto.live_segments[4],
+          turnDto.live_segments[5],
+          {
+            kind: 'step_group',
+            key: 'steps-tool-30',
+            first_seq: 30,
+            items: makeToolItems(13, 30, 'failed'),
+            work_ordinal: 1,
+            fold_hint: makeFoldHint(5, 12, false),
+            has_following_content: false,
+            has_running_step: false
+          }
+        ],
+        turn_diffs: [],
+        has_error: true,
+        has_unrecovered_error: true,
+        has_active_item: false,
+        started_at_ms: 1000,
+        completed_at_ms: 45_000,
+        fold_hint: makeFoldHint(5, 12, false)
+      };
+
+      model.patchFromDto(updatedDto);
+      // Same object instance updated reactively in place!
+      expect(model.displaySegments[6].items[12] === lastToolRef).assertTrue();
+      expect(lastToolRef.status).assertEqual('failed');
+      expect(lastToolRef.isTrailingFailure).assertTrue();
+      // Optimistic anchor 0 -> 50 preserved group 0 reveal while group 1 stays collapsed
+      expect(model.displaySegments[0].earlierStepsRevealed).assertTrue();
+      expect(model.displaySegments[0].earlierStepsAnchorSeq).assertEqual(50);
+      expect(model.displaySegments[6].earlierStepsRevealed).assertFalse();
+    });
+
+    it('promptBubbleRichBlockAndMathLightboxParity', 0, () => {
+      // Slash badge deduplication (P1-18)
+      const sep = separatePromptBadges('/plan', [
+        { kind: 'slash', label: '/plan', path: null },
+        { kind: 'file', label: 'main.rs', path: 'src/main.rs' }
+      ]);
+      expect(sep.slashDirective).assertEqual('/plan');
+      expect(sep.attachmentBadges.length).assertEqual(1);
+      expect(sep.attachmentBadges[0].label).assertEqual('main.rs');
+
+      // Table contentSig distinguishes alignments and cell boundaries (P1-9)
+      const tblA: RichBlockDto = {
+        kind: 'table',
+        alignments: ['left', 'right'],
+        headers: ['H1', 'H2'],
+        rows: [['a', 'bc']]
+      };
+      const tblB: RichBlockDto = {
+        kind: 'table',
+        alignments: ['right', 'left'],
+        headers: ['H1', 'H2'],
+        rows: [['a', 'bc']]
+      };
+      const tblC: RichBlockDto = {
+        kind: 'table',
+        alignments: ['left', 'right'],
+        headers: ['H1', 'H2'],
+        rows: [['ab', 'c']]
+      };
+      expect(computeRichBlockContentSig(tblA) !== computeRichBlockContentSig(tblB)).assertTrue();
+      expect(computeRichBlockContentSig(tblA) !== computeRichBlockContentSig(tblC)).assertTrue();
+
+      // renderedPlainText aligns exactly with rendered Span character stream (P1-10)
+      const listBlk = new OrbitRichBlockModel('list_item#0', {
+        kind: 'list_item',
+        ordered: false,
+        checked: null,
+        spans: [
+          { text: 'Use ', bold: false, italic: false, strikethrough: false, inline_code: false, link_url: null },
+          { text: 'foo', bold: false, italic: false, strikethrough: false, inline_code: true, link_url: null },
+          {
+            text: '\\alpha^2',
+            bold: false,
+            italic: false,
+            strikethrough: false,
+            inline_code: false,
+            link_url: null,
+            math_unicode: 'α²',
+            math_complex: false
+          },
+          {
+            text: '\\begin{matrix}1\\end{matrix}',
+            bold: false,
+            italic: false,
+            strikethrough: false,
+            inline_code: false,
+            link_url: null,
+            math_complex: true
+          }
+        ]
+      });
+      expect(listBlk.renderedPlainText).assertEqual('•  Use  foo α² 公式 ');
+
+      // Math Lightbox emits `<pre class="tex">` once when mathMl is empty (P1-10)
+      const emptyMlHtml = buildMathLightboxHtml('x^2 + y^2', '', true);
+      const firstPre = emptyMlHtml.indexOf('<pre class="tex">');
+      const lastPre = emptyMlHtml.lastIndexOf('<pre class="tex">');
+      expect(firstPre >= 0).assertTrue();
+      expect(firstPre).assertEqual(lastPre);
+    });
+
+    it('trailingFailureStart', 0, () => {
+      const allFailed: StepItemSummaryInput[] = [
+        { itemType: 'tool_call', status: 'failed' },
+        { itemType: 'tool_call', status: 'denied' }
+      ];
+      expect(findTrailingUnrecoveredFailureStartFromSummaries(allFailed)).assertEqual(0);
+
+      const allRecovered: StepItemSummaryInput[] = [
+        { itemType: 'tool_call', status: 'failed' },
+        { itemType: 'tool_call', status: 'completed' }
+      ];
+      expect(findTrailingUnrecoveredFailureStartFromSummaries(allRecovered)).assertEqual(null);
+
+      const midRecovered: StepItemSummaryInput[] = [
+        { itemType: 'tool_call', status: 'failed' },
+        { itemType: 'tool_call', status: 'completed' },
+        { itemType: 'tool_call', status: 'denied' },
+        { itemType: 'tool_call', status: 'failed' },
+        { itemType: 'assistant_thinking', status: '' }
+      ];
+      const trailingStart = findTrailingUnrecoveredFailureStartFromSummaries(midRecovered);
+      expect(trailingStart).assertEqual(2);
+      expect(shouldAutoExpandToolRow(0, 'tool_call', 'failed', trailingStart)).assertFalse();
+      expect(shouldAutoExpandToolRow(2, 'tool_call', 'denied', trailingStart)).assertTrue();
+      expect(shouldAutoExpandToolRow(3, 'tool_call', 'failed', trailingStart)).assertTrue();
+      expect(shouldAutoExpandToolRow(4, 'assistant_thinking', '', trailingStart)).assertFalse();
+
+      const noTools: StepItemSummaryInput[] = [
+        { itemType: 'assistant_thinking', status: '' },
+        { itemType: 'assistant_message', status: '' }
+      ];
+      expect(findTrailingUnrecoveredFailureStartFromSummaries(noTools)).assertEqual(null);
+    });
+
+    it('visibilityRules', 0, () => {
+      expect(resolveAgentVisibility('hidden')).assertEqual('hidden');
+      expect(isAgentMessageVisible('hidden')).assertFalse();
+      expect(resolveAgentVisibility('direct_prompt_bubble')).assertEqual('direct_prompt_bubble');
+      expect(isAgentMessageVisible('direct_prompt_bubble')).assertTrue();
+      expect(resolveAgentVisibility('inline_card')).assertEqual('inline_card');
+      expect(isAgentMessageVisible('inline_card')).assertTrue();
+      expect(resolveAgentVisibility('')).assertEqual('inline_card');
+      expect(isAgentMessageVisible('unknown')).assertTrue();
+    });
+
+    it('composerTriggerAt', 0, () => {
+      // Single shared vector JSON consumed by BOTH desktop (`composer-polish.test.ts`) and HarmonyOS!
+      const vectors: string[] = caretVectorsFixture.vectors;
+      expect(vectors.length >= 15).assertTrue();
+
+      for (let v = 0; v < vectors.length; v++) {
+        const text = vectors[v];
+        for (let pos = 0; pos <= text.length; pos++) {
+          const prefix = text.slice(0, pos);
+          const expected = /^\s*\/([^\s/]*)$/.test(prefix)
+            ? 'slash'
+            : /(?:^|\s)@([^\s@]*)$/.test(prefix)
+              ? 'mention'
+              : null;
+          const actual = detectActiveTriggerKind(text, pos);
+          expect(actual).assertEqual(expected);
+        }
+      }
+    });
+
+    it('goalShelfReconcileAndElapsed', 0, () => {
+      // Live running goal ticks forward on top of `active_duration_secs` (P1-14)
+      const runningGoal = makeGoal('g-tick', 'running', 1000, 10_000, null, 45);
+      expect(resolveGoalElapsedSecs(runningGoal, 25_000)).assertEqual(60);
+      const pausedGoal = makeGoal('g-paused', 'paused', 1000, 10_000, null, 45);
+      expect(resolveGoalElapsedSecs(pausedGoal, 25_000)).assertEqual(45);
+
+      // Prepending older history keeps tailTurnKey unchanged -> NEVER false newTurnStarted (P1-14)
+      const prevTail: GoalTailTurnSnapshot = {
+        scopeKey: 'h1::a1',
+        tailTurnKey: 'turn-99',
+        totalTurnCount: 100
+      };
+      expect(detectNewTurnAppendedForScope(prevTail, 'h1::a1', 'turn-99', 150)).assertFalse();
+      expect(detectNewTurnAppendedForScope(prevTail, 'h1::a2', 'turn-100', 101)).assertFalse();
+      expect(detectNewTurnAppendedForScope(prevTail, 'h1::a1', 'turn-100', 101)).assertTrue();
+
+      const emptyDismissed: Set<string> = new Set<string>();
+      let state = createInitialGoalShelfState();
+
+      const stale = makeGoal('g-stale', 'succeeded', 1000, 2000, 2000);
+      let res = reconcileGoalShelf(state, {
+        goal: stale,
+        nowMs: 100_000,
+        dismissedGoalIds: emptyDismissed,
+        newTurnStarted: false
+      });
+      expect(res.state.visibleGoal).assertEqual(null);
+
+      const live = makeGoal('g-live', 'running', 10_000, 12_000, null);
+      res = reconcileGoalShelf(state, {
+        goal: live,
+        nowMs: 12_500,
+        dismissedGoalIds: emptyDismissed,
+        newTurnStarted: false
+      });
+      state = res.state;
+      expect(state.visibleGoal !== null).assertTrue();
+      expect(state.visibleGoal?.goal_id).assertEqual('g-live');
+
+      const liveDone = makeGoal('g-live', 'succeeded', 10_000, 15_000, 15_000);
+      res = reconcileGoalShelf(state, {
+        goal: liveDone,
+        nowMs: 15_000,
+        dismissedGoalIds: emptyDismissed,
+        newTurnStarted: false
+      });
+      state = res.state;
+      expect(state.visibleGoal !== null).assertTrue();
+      expect(res.autoDismissGoalId).assertEqual(null);
+
+      res = reconcileGoalShelf(state, {
+        goal: liveDone,
+        nowMs: 15_000 + GOAL_SUCCEEDED_AUTO_DISMISS_MS - 100,
+        dismissedGoalIds: emptyDismissed,
+        newTurnStarted: false
+      });
+      state = res.state;
+      expect(state.visibleGoal !== null).assertTrue();
+
+      const expandedState: GoalShelfState = {
+        visibleGoal: state.visibleGoal,
+        seenLiveActiveGoalId: state.seenLiveActiveGoalId,
+        pendingSucceededSinceMs: state.pendingSucceededSinceMs,
+        expanded: true
+      };
+      res = reconcileGoalShelf(expandedState, {
+        goal: liveDone,
+        nowMs: 15_000 + GOAL_SUCCEEDED_AUTO_DISMISS_MS + 500,
+        dismissedGoalIds: emptyDismissed,
+        newTurnStarted: false
+      });
+      expect(res.state.visibleGoal !== null).assertTrue();
+
+      res = reconcileGoalShelf(state, {
+        goal: liveDone,
+        nowMs: 15_000 + GOAL_SUCCEEDED_AUTO_DISMISS_MS,
+        dismissedGoalIds: emptyDismissed,
+        newTurnStarted: false
+      });
+      expect(res.state.visibleGoal).assertEqual(null);
+      expect(res.autoDismissGoalId).assertEqual('g-live');
+
+      const dismissedList = addDismissedGoalId([], 'g-live');
+      const dismissedSet: Set<string> = new Set<string>(dismissedList);
+      const hiddenAgain = reconcileGoalShelf(createInitialGoalShelfState(), {
+        goal: live,
+        nowMs: 16_000,
+        dismissedGoalIds: dismissedSet,
+        newTurnStarted: false
+      });
+      expect(hiddenAgain.state.visibleGoal).assertEqual(null);
+
+      const nextGoal = makeGoal('g-next', 'paused', 20_000, 21_000, null);
+      const nextRes = reconcileGoalShelf(hiddenAgain.state, {
+        goal: nextGoal,
+        nowMs: 21_500,
+        dismissedGoalIds: dismissedSet,
+        newTurnStarted: false
+      });
+      expect(nextRes.state.visibleGoal?.goal_id).assertEqual('g-next');
+    });
+
+    it('resolvePromptDispatchModeAndOccupancy', 0, () => {
+      // Legacy status_label fallback for background tasks (P1-6)
+      expect(isAgentBackgroundWaiting(undefined, 'Running (2 background tasks)')).assertTrue();
+      expect(isAgentBackgroundWaiting(undefined, 'Waiting for timer')).assertTrue();
+      expect(isAgentBackgroundWaiting(false, 'Running (2 background tasks)')).assertFalse();
+
+      expect(resolvePromptDispatchMode({
+        hasActiveAgent: true,
+        isRunning: true,
+        statusState: 'running',
+        statusLabel: 'Running (1 background task)',
+        isAwaitingPermission: false,
+        hasPendingPermissions: false,
+        hasPendingQuestions: false,
+        supportsServerQueue: true,
+        wantsSteer: true
+      })).assertEqual('send_idle');
+
+      expect(resolvePromptDispatchMode({
+        hasActiveAgent: true,
+        isRunning: true,
+        statusState: 'awaiting_permission',
+        isAwaitingPermission: true,
+        hasPendingPermissions: true,
+        hasPendingQuestions: false,
+        hasBackgroundTasks: false,
+        supportsServerQueue: true,
+        wantsSteer: true,
+        wantsInterrupt: true
+      })).assertEqual('enqueue_server');
+
+      expect(resolvePromptDispatchMode({
+        hasActiveAgent: true,
+        isRunning: true,
+        statusState: 'running',
+        isAwaitingPermission: false,
+        hasPendingPermissions: false,
+        hasPendingQuestions: false,
+        hasBackgroundTasks: false,
+        supportsServerQueue: true,
+        wantsSteer: true,
+        isVoice: true
+      })).assertEqual('enqueue_server');
+
+      // Context occupancy strictly checks raw float thresholds (P1-7)
+      expect(resolveContextOccupancyLevel(69.9)).assertEqual('normal');
+      expect(resolveContextOccupancyLevel(70.0)).assertEqual('warning');
+      expect(resolveContextOccupancyLevel(89.5)).assertEqual('warning');
+      expect(resolveContextOccupancyLevel(90.0)).assertEqual('critical');
+      expect(resolveContextOccupancyLevel(100.0)).assertEqual('critical');
+    });
+
+    it('decisionQuestionFormSemantics', 0, () => {
+      const qs: QuestionItemDto[] = [
+        { id: 'q1', header: null, question: 'Pick one', options: ['A', 'B'], is_multi_select: false },
+        { id: 'q2', header: null, question: 'Pick many', options: ['X', 'Y'], is_multi_select: true }
+      ];
+      const scope = 'h1::a1';
+      let sel: string[] = [];
+      const custom: Map<string, string> = new Map<string, string>();
+      expect(areAllQuestionsAnswered(scope, 'req1', qs, sel, custom)).assertFalse();
+
+      // Single-select inside multi-question form enforces radio replacement
+      sel = updateQuestionOptionSelection(sel, scope, 'req1', 'q1', 'A', false);
+      sel = updateQuestionOptionSelection(sel, scope, 'req1', 'q1', 'B', false);
+      expect(sel.length).assertEqual(1);
+      expect(sel[0]).assertEqual('h1::a1::req1::q1::B');
+      expect(areAllQuestionsAnswered(scope, 'req1', qs, sel, custom)).assertFalse();
+
+      // Multi-select toggles independently
+      sel = updateQuestionOptionSelection(sel, scope, 'req1', 'q2', 'X', true);
+      sel = updateQuestionOptionSelection(sel, scope, 'req1', 'q2', 'Y', true);
+      expect(sel.length).assertEqual(3);
+      expect(areAllQuestionsAnswered(scope, 'req1', qs, sel, custom)).assertTrue();
+    });
+
+    it('diagramCacheLruAndDiskReconcile', 0, () => {
+      expect(computeSha1Hex('')).assertEqual('da39a3ee5e6b4b0d3255bfef95601890afd80709');
+      expect(computeSha1Hex('abc')).assertEqual('a9993e364706816aba3e25717850c26c9cd0d89d');
+
+      const lru = new DiagramCacheLru(DIAGRAM_SVG_CACHE_MAX_ENTRIES);
+      for (let i = 0; i < DIAGRAM_SVG_CACHE_MAX_ENTRIES; i++) {
+        expect(lru.put(`k${i}`, `/cache/diagrams/k${i}.svg`).length).assertEqual(0);
+      }
+      expect(lru.size()).assertEqual(DIAGRAM_SVG_CACHE_MAX_ENTRIES);
+      expect(lru.get('k0')).assertEqual('/cache/diagrams/k0.svg');
+      const evictedOn49 = lru.put('k48', '/cache/diagrams/k48.svg');
+      expect(evictedOn49.length).assertEqual(1);
+      expect(evictedOn49[0].key).assertEqual('k1');
+
+      // Persistent disk reconciliation across cold restarts (P1-12)
+      const diskFiles: string[] = ['index.json', 'stale.svg.tmp.1'];
+      for (let i = 0; i < 60; i++) {
+        diskFiles.push(`svg_${i.toString().padStart(2, '0')}.svg`);
+      }
+      const plan48 = reconcileDiskSvgFiles(['svg_58', 'svg_59'], diskFiles, 48);
+      expect(plan48.keptKeysOldestFirst.length).assertEqual(48);
+      expect(plan48.keptKeysOldestFirst[47]).assertEqual('svg_59');
+      expect(plan48.evictFilenames.indexOf('stale.svg.tmp.1') >= 0).assertTrue();
+      expect(plan48.evictFilenames.length).assertEqual(13);
+
+      const plan8 = reconcileDiskSvgFiles(plan48.keptKeysOldestFirst, diskFiles, 8);
+      expect(plan8.keptKeysOldestFirst.length).assertEqual(8);
+
+      // In-flight `.tmp` files must NOT be evicted during memory pressure (P1-12)
+      const inFlight: Set<string> = new Set<string>(['active.svg.tmp.9']);
+      const diskWithInFlight: string[] = [
+        'index.json',
+        'stale.svg.tmp.1',
+        'active.svg.tmp.9',
+        'svg_00.svg',
+        'svg_01.svg'
+      ];
+      const planInFlight = reconcileDiskSvgFiles(['svg_00', 'svg_01'], diskWithInFlight, 8, inFlight);
+      expect(planInFlight.evictFilenames.indexOf('stale.svg.tmp.1') >= 0).assertTrue();
+      expect(planInFlight.evictFilenames.indexOf('active.svg.tmp.9')).assertEqual(-1);
+    });
+
+    it('round2ParityRegressions', 0, () => {
+      // P1-2: Legacy AgentMessage fields stay intact while display_source_* powers navigation/UI
+      const agentItem = new OrbitTimelineItemModel({
+        item_type: 'agent_message',
+        seq: 11,
+        message_id: 'am-env',
+        kind: 'direct_message',
+        source_agent_id: null,
+        source_host_id: null,
+        source_title: null,
+        event: null,
+        display_source_agent_id: 'child',
+        display_source_host_id: 'A',
+        display_source_title: 'Worker',
+        display_event: 'sent',
+        text: '<orbit-system version="1" kind="agent-message">Hello</orbit-system>',
+        clean_text: 'Hello',
+        visibility: 'direct_prompt_bubble'
+      });
+      expect(agentItem.sourceAgentId).assertEqual('');
+      expect(agentItem.displaySourceAgentId).assertEqual('child');
+      expect(agentItem.displaySourceHostId).assertEqual('A');
+      expect(agentItem.displaySourceTitle).assertEqual('Worker');
+      expect(agentItem.displayEvent).assertEqual('sent');
+
+      // P1-6: Voice dispatch on active agent routes through queue in running/awaiting/idle states,
+      // while new session draft still uses send_idle.
+      expect(resolvePromptDispatchMode({
+        hasActiveAgent: true,
+        isRunning: false,
+        statusState: 'idle',
+        isAwaitingPermission: false,
+        hasPendingPermissions: false,
+        hasPendingQuestions: false,
+        supportsServerQueue: true,
+        wantsSteer: false,
+        isVoice: true
+      })).assertEqual('enqueue_server');
+      expect(resolvePromptDispatchMode({
+        hasActiveAgent: true,
+        isRunning: false,
+        statusState: 'idle',
+        isAwaitingPermission: false,
+        hasPendingPermissions: false,
+        hasPendingQuestions: false,
+        supportsServerQueue: false,
+        wantsSteer: false,
+        isVoice: true
+      })).assertEqual('enqueue_local');
+      expect(resolvePromptDispatchMode({
+        hasActiveAgent: false,
+        isRunning: false,
+        statusState: 'idle',
+        isAwaitingPermission: false,
+        hasPendingPermissions: false,
+        hasPendingQuestions: false,
+        supportsServerQueue: true,
+        wantsSteer: false,
+        isVoice: true
+      })).assertEqual('send_idle');
+
+      // P1-9: Same-index table cell mutation updates OrbitTableRowModel cells and bumps version
+      const tblBlock = new OrbitRichBlockModel('table#0', {
+        kind: 'table',
+        headers: ['Metric', 'Value'],
+        rows: [['Latency', '12ms']],
+        alignments: ['left', 'right']
+      });
+      expect(tblBlock.tableRowModels.length).assertEqual(1);
+      const v0 = tblBlock.tableRowModels[0].version;
+      const cv0 = tblBlock.tableContentVersion;
+      tblBlock.patchFromDto({
+        kind: 'table',
+        headers: ['Metric', 'Value'],
+        rows: [['Latency', '8ms']],
+        alignments: ['left', 'right']
+      });
+      expect(tblBlock.tableRowModels[0].cells[1]).assertEqual('8ms');
+      expect(tblBlock.tableRowModels[0].version > v0).assertTrue();
+      expect(tblBlock.tableContentVersion > cv0).assertTrue();
+
+      // P1-10: Quoting a complex math capsule (`' 公式 '`) resolves back to original LaTeX TeX
+      const mathPara = new OrbitRichBlockModel('paragraph#0', {
+        kind: 'paragraph',
+        spans: [
+          { text: 'Matrix ', bold: false, italic: false, strikethrough: false, inline_code: false, link_url: null },
+          {
+            text: '\\begin{matrix}1&0\\\\0&1\\end{matrix}',
+            bold: false,
+            italic: false,
+            strikethrough: false,
+            inline_code: false,
+            link_url: null,
+            math_complex: true,
+            math_ml: '<math><mtable></mtable></math>'
+          },
+          { text: ' holds.', bold: false, italic: false, strikethrough: false, inline_code: false, link_url: null }
+        ]
+      });
+      expect(mathPara.renderedPlainText).assertEqual('Matrix  公式  holds.');
+      expect(mathPara.renderedQuoteMappings.length).assertEqual(1);
+      const quotedAll = extractQuotedSourceText(
+        mathPara.renderedPlainText,
+        mathPara.renderedQuoteMappings,
+        0,
+        mathPara.renderedPlainText.length
+      );
+      expect(quotedAll).assertEqual('Matrix $\\begin{matrix}1&0\\\\0&1\\end{matrix}$ holds.');
+      const capsuleStart = mathPara.renderedPlainText.indexOf(' 公式 ');
+      const quotedOnlyFormula = extractQuotedSourceText(
+        mathPara.renderedPlainText,
+        mathPara.renderedQuoteMappings,
+        capsuleStart,
+        capsuleStart + 4
+      );
+      expect(quotedOnlyFormula).assertEqual('$\\begin{matrix}1&0\\\\0&1\\end{matrix}$');
+
+      // P1-11: Without `display_segments`, displaySegments reuses exact liveSegments instances
+      const liveOnlyTurn: StageTurnDto = {
+        key: 'turn-reuse',
+        turn_index: 0,
+        anchor_seq: 1,
+        user_prompt: null,
+        is_compaction_command: false,
+        folded_steps: [],
+        work_counts: emptyWorkCounts(),
+        work_summary_label: '',
+        work_summary_live_label: '',
+        work_summary_includes_failure: false,
+        thought_duration_ms: null,
+        turn_duration_ms: null,
+        terminal_reply: null,
+        notices: [],
+        compactions: [],
+        live_segments: [
+          {
+            kind: 'assistant_message',
+            key: 'seg-a1',
+            item: { item_type: 'assistant_message', seq: 2, item_id: 'a1', text: 'Streaming…', streaming: true }
+          }
+        ],
+        turn_diffs: [],
+        has_error: false,
+        has_unrecovered_error: false,
+        has_active_item: true,
+        started_at_ms: 1000,
+        completed_at_ms: null
+      };
+      const turnModel = new OrbitStageTurnModel(liveOnlyTurn);
+      expect(turnModel.displaySegments.length).assertEqual(1);
+      expect(turnModel.displaySegments[0] === turnModel.liveSegments[0]).assertTrue();
+
+      // P1-18: Leading duplicated slash directive stripped cleanly in prompt bubble logic
+      expect(stripDuplicatedLeadingDirective('/plan Show the result.', '/plan')).assertEqual('Show the result.');
+      expect(stripDuplicatedLeadingDirective('/PLAN   Check diff', '/plan')).assertEqual('Check diff');
+      expect(stripDuplicatedLeadingDirective('Show the result.', '/plan')).assertEqual('Show the result.');
+      expect(stripDuplicatedLeadingDirective('/plan', '/plan')).assertEqual('');
+
+      // N4: Caret reconciliation handles BOTH selection-before-change and change-before-selection
+      let caret = createInitialComposerCaretState();
+      // Start with "abcd" (len 4), caret at 2
+      caret = reconcileComposerCaretOnSelection(caret, 2, 2, 4);
+      expect(caret.caretOffset).assertEqual(2);
+      // Selection-first mid-insert: platform reports (3, 3) BEFORE onChange("abXcd") (len 5)
+      caret = reconcileComposerCaretOnSelection(caret, 3, 3, 4);
+      caret = reconcileComposerCaretOnChange(caret, 4, 5);
+      expect(caret.caretOffset).assertEqual(3);
+
+      // Selection-first append at end: "abXcd" (len 5), caret at 5 -> selection (6, 6) BEFORE onChange (len 6)
+      caret = reconcileComposerCaretOnSelection(caret, 5, 5, 5);
+      caret = reconcileComposerCaretOnSelection(caret, 6, 6, 5);
+      caret = reconcileComposerCaretOnChange(caret, 5, 6);
+      expect(caret.caretOffset).assertEqual(6);
+
+      // Change-first after cursor tap: tap to 2 (from 6), then onChange inserts 1 char (6 -> 7)
+      caret = reconcileComposerCaretOnSelection(caret, 2, 2, 6);
+      caret = reconcileComposerCaretOnChange(caret, 6, 7);
+      expect(caret.caretOffset).assertEqual(3);
+    });
+
+    it('round3ParityRegressions', 0, async () => {
+      // R3-05: Bidirectional Goal list-read vs edit race protection
+      const hostId = 'h1';
+      const oldGoal = makeGoal('g1', 'running', 1000, 1000, null);
+      oldGoal.objective = 'old';
+      const editedGoal = makeGoal('g1', 'running', 1000, 2000, null);
+      editedGoal.objective = 'edited';
+
+      // Case 1: list started at v0, edit completed first (v1 -> edited), stale list returns old -> keep edited
+      const curVers1: Map<string, number> = new Map<string, number>();
+      curVers1.set('h1::g1', 1);
+      const curCommit1: Map<string, number> = new Map<string, number>();
+      curCommit1.set('h1::g1', 1);
+      const readStart1: GoalReadStartSnapshot = {
+        writeVersions: new Map<string, number>([['h1::g1', 0]]),
+        committedVersions: new Map<string, number>([['h1::g1', 0]])
+      };
+      const inFlight1: Map<string, number> = new Map<string, number>();
+      const merged1 = mergeGoalRunsPreservingNewerWrites(
+        hostId,
+        [editedGoal],
+        [oldGoal],
+        curVers1,
+        curCommit1,
+        readStart1,
+        inFlight1
+      );
+      expect(merged1.length).assertEqual(1);
+      expect(merged1[0].objective).assertEqual('edited');
+      expect(curVers1.get('h1::g1')).assertEqual(1);
+
+      // Case 2: list started at v0, edit is in-flight (v1, inFlight=1), list returns first ->
+      // local kept and curVers2 NOT bumped so edit still matches v1 when it returns!
+      const curVers2: Map<string, number> = new Map<string, number>();
+      curVers2.set('h1::g1', 1);
+      const curCommit2: Map<string, number> = new Map<string, number>();
+      const readStart2: GoalReadStartSnapshot = {
+        writeVersions: new Map<string, number>([['h1::g1', 0]]),
+        committedVersions: new Map<string, number>([['h1::g1', 0]])
+      };
+      const inFlight2: Map<string, number> = new Map<string, number>();
+      inFlight2.set('h1::g1', 1);
+      const merged2 = mergeGoalRunsPreservingNewerWrites(
+        hostId,
+        [oldGoal],
+        [oldGoal],
+        curVers2,
+        curCommit2,
+        readStart2,
+        inFlight2
+      );
+      expect(merged2.length).assertEqual(1);
+      expect(curVers2.get('h1::g1')).assertEqual(1);
+
+      // R3-06: Failed queue reorder rollback preserves concurrently added item C
+      const rolledBack = rollbackQueueOrderPreservingNewItems(
+        ['B', 'A', 'C'],
+        ['A', 'B'],
+        (x: string): string => x
+      );
+      expect(rolledBack.length).assertEqual(3);
+      expect(rolledBack[0]).assertEqual('A');
+      expect(rolledBack[1]).assertEqual('B');
+      expect(rolledBack[2]).assertEqual('C');
+
+      // R3-08: Preserve `stepsExpanded` & `earlierStepsRevealed` across first `live_segments -> display_segments` transition
+      const stepTool: TimelineItemDto = {
+        item_type: 'tool_call',
+        seq: 2,
+        call_id: 'tool-read-1',
+        status: 'completed',
+        detail: { kind: 'file_read', path: 'src/lib.rs' }
+      };
+      const baseTurn: StageTurnDto = {
+        key: 'turn-r3-08',
+        turn_index: 0,
+        anchor_seq: 1,
+        user_prompt: null,
+        is_compaction_command: false,
+        folded_steps: [],
+        work_counts: emptyWorkCounts(),
+        work_summary_label: '',
+        work_summary_live_label: 'Working',
+        work_summary_includes_failure: false,
+        thought_duration_ms: null,
+        turn_duration_ms: null,
+        terminal_reply: null,
+        notices: [],
+        compactions: [],
+        live_segments: [
+          {
+            kind: 'step_group',
+            key: 'steps-tool-read-1',
+            items: [stepTool],
+            has_running_step: true,
+            has_following_content: false
+          }
+        ],
+        turn_diffs: [],
+        has_error: false,
+        has_unrecovered_error: false,
+        has_active_item: true,
+        started_at_ms: 1000,
+        completed_at_ms: null
+      };
+      const r3TurnModel = new OrbitStageTurnModel(baseTurn);
+      expect(r3TurnModel.displaySegments.length).assertEqual(1);
+      r3TurnModel.displaySegments[0].stepsExpanded = true;
+      r3TurnModel.displaySegments[0].earlierStepsRevealed = true;
+      r3TurnModel.displaySegments[0].earlierStepsAnchorSeq = 1;
+
+      const withHiddenNotif: StageTurnDto = {
+        key: 'turn-r3-08',
+        turn_index: 0,
+        anchor_seq: 1,
+        user_prompt: null,
+        is_compaction_command: false,
+        folded_steps: [],
+        work_counts: emptyWorkCounts(),
+        work_summary_label: '',
+        work_summary_live_label: 'Working',
+        work_summary_includes_failure: false,
+        thought_duration_ms: null,
+        turn_duration_ms: null,
+        terminal_reply: null,
+        notices: [],
+        compactions: [],
+        live_segments: [
+          {
+            kind: 'step_group',
+            key: 'steps-tool-read-1',
+            items: [stepTool],
+            has_running_step: true,
+            has_following_content: false
+          }
+        ],
+        display_segments: [
+          {
+            kind: 'step_group',
+            key: 'steps-tool-read-1',
+            items: [stepTool],
+            has_running_step: true,
+            has_following_content: false
+          }
+        ],
+        turn_diffs: [],
+        has_error: false,
+        has_unrecovered_error: false,
+        has_active_item: true,
+        started_at_ms: 1000,
+        completed_at_ms: null
+      };
+      r3TurnModel.patchFromDto(withHiddenNotif);
+      expect(r3TurnModel.displaySegments.length).assertEqual(1);
+      expect(r3TurnModel.displaySegments[0].segKey).assertEqual('steps-tool-read-1');
+      expect(r3TurnModel.displaySegments[0].stepsExpanded).assertTrue();
+      expect(r3TurnModel.displaySegments[0].earlierStepsRevealed).assertTrue();
+
+      // Reverse transition back to `display_segments: undefined` also retains user fold flags
+      r3TurnModel.patchFromDto(baseTurn);
+      expect(r3TurnModel.displaySegments[0].stepsExpanded).assertTrue();
+      expect(r3TurnModel.displaySegments[0].earlierStepsRevealed).assertTrue();
+
+      // R3-10 / Nit 1: Real production QuestionDraftCoordinator preserves drafts on failure/rejection and clears only on confirm
+      const coord = new QuestionDraftCoordinator();
+      const qSingle: QuestionItemDto = {
+        id: 'q1',
+        header: 'Confirm',
+        question: 'Confirm?',
+        options: ['Yes', 'No'],
+        is_multi_select: false
+      };
+      const d1 = coord.getOrCreateCustomDraft('h1::a1', 'req1', 'q1');
+      d1.text = 'My custom retry text';
+      coord.selectOption('h1::a1', 'req1', qSingle, 'Yes');
+      coord.selectOption('h1::a1', 'req2', qSingle, 'Yes');
+
+      const failedOutcome = await coord.submitAnswer(
+        'h1::a1',
+        'req1',
+        [['Yes']],
+        async (): Promise<boolean> => false
+      );
+      expect(failedOutcome).assertFalse();
+      expect(coord.getOrCreateCustomDraft('h1::a1', 'req1', 'q1').text).assertEqual('My custom retry text');
+      expect(coord.selectedOptions.length).assertEqual(2);
+
+      const rejectedOutcome = await coord.submitAnswer(
+        'h1::a1',
+        'req1',
+        [['My custom retry text']],
+        async (): Promise<boolean> => {
+          throw new Error('daemon rejected');
+        }
+      );
+      expect(rejectedOutcome).assertFalse();
+      expect(coord.getOrCreateCustomDraft('h1::a1', 'req1', 'q1').text).assertEqual('My custom retry text');
+      expect(coord.selectedOptions.length).assertEqual(2);
+
+      const okOutcome = await coord.submitAnswer(
+        'h1::a1',
+        'req1',
+        [['My custom retry text']],
+        async (): Promise<boolean> => true
+      );
+      expect(okOutcome).assertTrue();
+      expect(coord.getOrCreateCustomDraft('h1::a1', 'req1', 'q1').text).assertEqual('');
+      expect(coord.selectedOptions.length).assertEqual(1);
+      expect(coord.isOptionSelected('h1::a1', 'req2', 'q1', 'Yes')).assertTrue();
+
+      // N4: Duplicate identical selection offset notifications before onChange must not double-shift
+      let dupCaret = createInitialComposerCaretState();
+      dupCaret = reconcileComposerCaretOnSelection(dupCaret, 2, 2, 4);
+      dupCaret = reconcileComposerCaretOnSelection(dupCaret, 3, 3, 4);
+      dupCaret = reconcileComposerCaretOnSelection(dupCaret, 3, 3, 4);
+      dupCaret = reconcileComposerCaretOnChange(dupCaret, 4, 5);
+      expect(dupCaret.caretOffset).assertEqual(3);
+    });
+
+    it('round4ParityRegressions', 0, async () => {
+      // R4-05: Edit-first, list-read-second must NOT overwrite confirmed edited Goal
+      const hostId = 'h1';
+      const oldGoal = makeGoal('g1', 'running', 1000, 1000, null);
+      oldGoal.objective = 'old';
+      const editedGoal = makeGoal('g1', 'running', 1000, 2000, null);
+      editedGoal.objective = 'edited';
+      const writeVers: Map<string, number> = new Map<string, number>([['h1::g1', 1]]);
+      const readStartWhileEditInFlight: GoalReadStartSnapshot = {
+        writeVersions: new Map<string, number>([['h1::g1', 1]]),
+        committedVersions: new Map<string, number>([['h1::g1', 0]])
+      };
+      // Edit confirms first: committedVersion advances 0 -> 1, inFlight drops to 0.
+      const committedAfterEdit: Map<string, number> = new Map<string, number>([['h1::g1', 1]]);
+      const emptyInFlight: Map<string, number> = new Map<string, number>();
+      const preservedEdit = mergeGoalRunsPreservingNewerWrites(
+        hostId,
+        [editedGoal],
+        [oldGoal],
+        writeVers,
+        committedAfterEdit,
+        readStartWhileEditInFlight,
+        emptyInFlight
+      );
+      expect(preservedEdit.length).assertEqual(1);
+      expect(preservedEdit[0].objective).assertEqual('edited');
+
+      // Conversely, if the edit FAILED (committedVersion stayed 0, inFlight=0), fresh list read is accepted.
+      const uncommittedAfterFail: Map<string, number> = new Map<string, number>([['h1::g1', 0]]);
+      const serverTruth = makeGoal('g1', 'running', 1000, 3000, null);
+      serverTruth.objective = 'server_latest';
+      const acceptedAfterFail = mergeGoalRunsPreservingNewerWrites(
+        hostId,
+        [oldGoal],
+        [serverTruth],
+        writeVers,
+        uncommittedAfterFail,
+        readStartWhileEditInFlight,
+        emptyInFlight
+      );
+      expect(acceptedAfterFail.length).assertEqual(1);
+      expect(acceptedAfterFail[0].objective).assertEqual('server_latest');
+
+      // R4-06 / R7-04: Failed-retryable and pending-confirm queue items are NEVER deleted on empty
+      // server snapshots, and settle to `consumed_cleanup` when authoritative timeline confirms the
+      // stable message ID (`seq > 0`) with no active in-flight op!
+      expect(reconcileServerQueueMirrorItem(false, false, 'failed_retryable', false)).assertEqual('keep_unchanged');
+      expect(reconcileServerQueueMirrorItem(false, false, 'failed_retryable', true)).assertEqual('consumed_cleanup');
+      expect(reconcileServerQueueMirrorItem(false, false, 'pending_server_confirm', false)).assertEqual('keep_unchanged');
+      expect(reconcileServerQueueMirrorItem(false, false, 'pending_server_confirm', true)).assertEqual('consumed_cleanup');
+      expect(reconcileServerQueueMirrorItem(true, false, 'pending_server_confirm', false)).assertEqual('keep_confirmed');
+      expect(reconcileServerQueueMirrorItem(false, false, 'confirmed_queued', false)).assertEqual('consumed_cleanup');
+      expect(reconcileServerQueueMirrorItem(false, true, 'confirmed_queued', false)).assertEqual('keep_unchanged');
+      expect(shouldShowLocalQueueMirrorItem(false, false, 'failed_retryable')).assertTrue();
+      expect(shouldShowLocalQueueMirrorItem(false, false, 'pending_server_confirm')).assertTrue();
+      expect(shouldShowLocalQueueMirrorItem(false, false, 'confirmed_queued')).assertFalse();
+
+      // R4-07 / R4-09: Composer text handoff (append on edit, prepend on failed idle send)
+      expect(mergeComposerTextParts('newly typed', 'failed original', true)).assertEqual('failed original\nnewly typed');
+      expect(mergeComposerTextParts('', 'failed original', true)).assertEqual('failed original');
+      expect(mergeComposerTextParts('existing draft', 'edited queued', false)).assertEqual('existing draft\nedited queued');
+
+      // R4-10 / Nit 1: Real production QuestionDraftCoordinator preserves scope A drafts across A -> B -> A switch
+      const crossCoord = new QuestionDraftCoordinator();
+      const qMulti: QuestionItemDto = {
+        id: 'q1',
+        header: 'Options',
+        question: 'Pick options',
+        options: ['Alpha', 'Beta'],
+        is_multi_select: true
+      };
+      const scopeA = QuestionDraftCoordinator.scopePrefix('h1', 'agentA');
+      const scopeB = QuestionDraftCoordinator.scopePrefix('h1', 'agentB');
+      crossCoord.getOrCreateCustomDraft(scopeA, 'reqA', 'q1').text = 'Draft answer for A';
+      crossCoord.selectOption(scopeA, 'reqA', qMulti, 'Alpha');
+
+      let resolveSubmitA: (ok: boolean) => void = (_v: boolean): void => {};
+      const inFlightPromise = crossCoord.submitAnswer(
+        scopeA,
+        'reqA',
+        [['Alpha', 'Draft answer for A']],
+        (): Promise<boolean> => new Promise<boolean>((resolve: (v: boolean) => void): void => {
+          resolveSubmitA = resolve;
+        })
+      );
+      // Duplicate tap while in-flight is rejected without invoking a second RPC
+      const dupTap = await crossCoord.submitAnswer(
+        scopeA,
+        'reqA',
+        [['Alpha', 'Draft answer for A']],
+        async (): Promise<boolean> => true
+      );
+      expect(dupTap).assertFalse();
+      expect(crossCoord.isSubmitting(scopeA, 'reqA')).assertTrue();
+
+      // Switch to B and prune B's empty pending set -> MUST NOT touch A's drafts or selections!
+      crossCoord.pruneResolvedInScope(scopeB, new Set<string>());
+      // Deliver rejection for A while viewing B
+      resolveSubmitA(false);
+      const settledA = await inFlightPromise;
+      expect(settledA).assertFalse();
+
+      // Switch back to A where reqA is still pending -> draft text and Alpha selection survive!
+      crossCoord.pruneResolvedInScope(scopeA, new Set<string>(['reqA']));
+      expect(crossCoord.getOrCreateCustomDraft(scopeA, 'reqA', 'q1').text).assertEqual('Draft answer for A');
+      expect(crossCoord.isOptionSelected(scopeA, 'reqA', 'q1', 'Alpha')).assertTrue();
+
+      // Retry succeeds -> clears reqA cleanly
+      const retryOk = await crossCoord.submitAnswer(
+        scopeA,
+        'reqA',
+        [['Alpha', 'Draft answer for A']],
+        async (): Promise<boolean> => true
+      );
+      expect(retryOk).assertTrue();
+      expect(crossCoord.getOrCreateCustomDraft(scopeA, 'reqA', 'q1').text).assertEqual('');
+      expect(crossCoord.isOptionSelected(scopeA, 'reqA', 'q1', 'Alpha')).assertFalse();
+    });
+
+    it('round5ParityRegressions', 0, () => {
+      // R5-04: Both Goal edit-failure orderings MUST preserve & surface `server latest`
+      const hostId = 'h1';
+      const origGoal = makeGoal('g1', 'running', 1000, 1000, null);
+      origGoal.objective = 'original';
+      const serverLatest = makeGoal('g1', 'running', 1000, 2000, null);
+      serverLatest.objective = 'server latest';
+
+      // Order A: Edit in-flight (writeVer=1, inFlight=1) -> list returns `server latest` (stashed)
+      // -> edit fails (inFlight=0, committed=0) -> replay stashed `server latest` immediately!
+      const writeVersA: Map<string, number> = new Map<string, number>([['h1::g1', 1]]);
+      const committedA: Map<string, number> = new Map<string, number>([['h1::g1', 0]]);
+      const inFlightA: Map<string, number> = new Map<string, number>([['h1::g1', 1]]);
+      const stashedA: Map<string, PendingServerGoalCandidate> =
+        new Map<string, PendingServerGoalCandidate>();
+      const readStartA: GoalReadStartSnapshot = {
+        writeVersions: new Map<string, number>([['h1::g1', 1]]),
+        committedVersions: new Map<string, number>([['h1::g1', 0]])
+      };
+      const whileInFlight = mergeGoalRunsPreservingNewerWrites(
+        hostId,
+        [origGoal],
+        [serverLatest],
+        writeVersA,
+        committedA,
+        readStartA,
+        inFlightA,
+        stashedA
+      );
+      expect(whileInFlight[0].objective).assertEqual('original');
+      expect(stashedA.has('h1::g1')).assertTrue();
+      inFlightA.delete('h1::g1');
+      const afterFailA = applyPendingServerGoalOnWriteFailure(
+        hostId,
+        'g1',
+        whileInFlight,
+        committedA,
+        inFlightA,
+        stashedA
+      );
+      expect(afterFailA[0].objective).assertEqual('server latest');
+      expect(stashedA.has('h1::g1')).assertFalse();
+
+      // Order B: List starts at writeVer=0/committed=0 -> edit starts (writeVer=1) and FAILS
+      // (committed still 0, inFlight=0) -> list returns `server latest` -> accepted immediately!
+      const readStartB: GoalReadStartSnapshot = {
+        writeVersions: new Map<string, number>([['h1::g1', 0]]),
+        committedVersions: new Map<string, number>([['h1::g1', 0]])
+      };
+      const writeVersB: Map<string, number> = new Map<string, number>([['h1::g1', 1]]);
+      const committedB: Map<string, number> = new Map<string, number>([['h1::g1', 0]]);
+      const inFlightB: Map<string, number> = new Map<string, number>();
+      const afterFailB = mergeGoalRunsPreservingNewerWrites(
+        hostId,
+        [origGoal],
+        [serverLatest],
+        writeVersB,
+        committedB,
+        readStartB,
+        inFlightB
+      );
+      expect(afterFailB[0].objective).assertEqual('server latest');
+
+      // R5-05: Client-local optimistic projection NEVER promotes to `confirmed_queued`;
+      // explicit server rejection transitions to `mark_failed_retryable` preserving item & PNG!
+      expect(
+        reconcileServerQueueMirrorItem(false, false, 'pending_server_confirm', false, true, false)
+      ).assertEqual('keep_unchanged');
+      expect(
+        reconcileServerQueueMirrorItem(false, false, 'pending_server_confirm', false, false, true)
+      ).assertEqual('mark_failed_retryable');
+      expect(
+        reconcileServerQueueMirrorItem(true, false, 'pending_server_confirm', false, false, false)
+      ).assertEqual('keep_confirmed');
+      // R5-06: Idle direct dispatch confirmed by authoritative `u_q_<queue_id>` timeline cleans up
+      expect(
+        reconcileServerQueueMirrorItem(false, false, 'pending_server_confirm', true, false, false)
+      ).assertEqual('consumed_cleanup');
+
+      // R5-08: Cross-device collision-free queue IDs even at identical timestamp + seq
+      const nonceA = generateRandomHexNonce(8);
+      const nonceB = generateRandomHexNonce(8);
+      const qA = buildCrossDeviceUniqueQueueId(1234567890123, nonceA, 1);
+      const qB = buildCrossDeviceUniqueQueueId(1234567890123, nonceB, 1);
+      expect(qA === qB).assertFalse();
+      expect(qA.startsWith('q_1234567890123_')).assertTrue();
+      expect(qB.startsWith('q_1234567890123_')).assertTrue();
+      const qA2 = buildCrossDeviceUniqueQueueId(1234567890123, nonceA, 1);
+      expect(qA === qA2).assertFalse();
+    });
+
+    it('round6ParityRegressions', 0, () => {
+      const hostId = 'h1';
+      const origGoal = makeGoal('g1', 'running', 1000, 1000, null);
+      origGoal.objective = 'original';
+      const oldServerGoal = makeGoal('g1', 'running', 1000, 1500, null);
+      oldServerGoal.objective = 'old server snapshot';
+
+      // R6-05 Case 1: Edit in-flight -> receive `[oldServerGoal]` (readSeq=1), then receive `[]`
+      // (readSeq=2), then edit fails -> absence overrides older present candidate and removes `g1`!
+      const writeVers1: Map<string, number> = new Map<string, number>([['h1::g1', 1]]);
+      const committed1: Map<string, number> = new Map<string, number>([['h1::g1', 0]]);
+      const inFlight1: Map<string, number> = new Map<string, number>([['h1::g1', 1]]);
+      const stashed1: Map<string, PendingServerGoalCandidate> =
+        new Map<string, PendingServerGoalCandidate>();
+      const afterOldList = mergeGoalRunsPreservingNewerWrites(
+        hostId,
+        [origGoal],
+        [oldServerGoal],
+        writeVers1,
+        committed1,
+        {
+          writeVersions: new Map<string, number>([['h1::g1', 1]]),
+          committedVersions: new Map<string, number>([['h1::g1', 0]]),
+          readSeq: 1
+        },
+        inFlight1,
+        stashed1
+      );
+      expect(afterOldList.length).assertEqual(1);
+      expect(stashed1.get('h1::g1')?.present).assertTrue();
+      const afterEmptyList = mergeGoalRunsPreservingNewerWrites(
+        hostId,
+        afterOldList,
+        [],
+        writeVers1,
+        committed1,
+        {
+          writeVersions: new Map<string, number>([['h1::g1', 1]]),
+          committedVersions: new Map<string, number>([['h1::g1', 0]]),
+          readSeq: 2
+        },
+        inFlight1,
+        stashed1
+      );
+      expect(afterEmptyList.length).assertEqual(1);
+      expect(stashed1.get('h1::g1')?.present).assertFalse();
+      inFlight1.delete('h1::g1');
+      const final1 = applyPendingServerGoalOnWriteFailure(
+        hostId,
+        'g1',
+        afterEmptyList,
+        committed1,
+        inFlight1,
+        stashed1
+      );
+      expect(final1.length).assertEqual(0);
+      expect(stashed1.has('h1::g1')).assertFalse();
+
+      // R6-05 Case 2: Edit in-flight -> ONLY receive `[]` -> edit fails -> `original` removed!
+      const writeVers2: Map<string, number> = new Map<string, number>([['h1::g1', 1]]);
+      const committed2: Map<string, number> = new Map<string, number>([['h1::g1', 0]]);
+      const inFlight2: Map<string, number> = new Map<string, number>([['h1::g1', 1]]);
+      const stashed2: Map<string, PendingServerGoalCandidate> =
+        new Map<string, PendingServerGoalCandidate>();
+      const afterOnlyEmpty = mergeGoalRunsPreservingNewerWrites(
+        hostId,
+        [origGoal],
+        [],
+        writeVers2,
+        committed2,
+        {
+          writeVersions: new Map<string, number>([['h1::g1', 1]]),
+          committedVersions: new Map<string, number>([['h1::g1', 0]]),
+          readSeq: 10
+        },
+        inFlight2,
+        stashed2
+      );
+      expect(afterOnlyEmpty.length).assertEqual(1);
+      expect(stashed2.get('h1::g1')?.present).assertFalse();
+      inFlight2.delete('h1::g1');
+      const final2 = applyPendingServerGoalOnWriteFailure(
+        hostId,
+        'g1',
+        afterOnlyEmpty,
+        committed2,
+        inFlight2,
+        stashed2
+      );
+      expect(final2.length).assertEqual(0);
+
+      // R6-05 Case 3: Out-of-order list delivery (newer `[]` readSeq=20 arrives BEFORE stale
+      // `[oldServerGoal]` readSeq=19) -> edit fails -> stale list must NOT resurrect `g1`!
+      const inFlight3: Map<string, number> = new Map<string, number>([['h1::g1', 1]]);
+      const stashed3: Map<string, PendingServerGoalCandidate> =
+        new Map<string, PendingServerGoalCandidate>();
+      const step3a = mergeGoalRunsPreservingNewerWrites(
+        hostId,
+        [origGoal],
+        [],
+        writeVers2,
+        committed2,
+        {
+          writeVersions: new Map<string, number>([['h1::g1', 1]]),
+          committedVersions: new Map<string, number>([['h1::g1', 0]]),
+          readSeq: 20
+        },
+        inFlight3,
+        stashed3
+      );
+      const step3b = mergeGoalRunsPreservingNewerWrites(
+        hostId,
+        step3a,
+        [oldServerGoal],
+        writeVers2,
+        committed2,
+        {
+          writeVersions: new Map<string, number>([['h1::g1', 1]]),
+          committedVersions: new Map<string, number>([['h1::g1', 0]]),
+          readSeq: 19
+        },
+        inFlight3,
+        stashed3
+      );
+      expect(stashed3.get('h1::g1')?.present).assertFalse();
+      inFlight3.delete('h1::g1');
+      const final3 = applyPendingServerGoalOnWriteFailure(
+        hostId,
+        'g1',
+        step3b,
+        committed2,
+        inFlight3,
+        stashed3
+      );
+      expect(final3.length).assertEqual(0);
+
+      // R6-05 Case 4: Confirmed edit (committed=1) MUST NOT be rolled back by an older empty list!
+      const committed4: Map<string, number> = new Map<string, number>([['h1::g1', 1]]);
+      const inFlight4: Map<string, number> = new Map<string, number>();
+      const confirmedGoal = makeGoal('g1', 'running', 1000, 2500, null);
+      confirmedGoal.objective = 'confirmed edit';
+      const afterStaleEmpty = mergeGoalRunsPreservingNewerWrites(
+        hostId,
+        [confirmedGoal],
+        [],
+        writeVers2,
+        committed4,
+        {
+          writeVersions: new Map<string, number>([['h1::g1', 0]]),
+          committedVersions: new Map<string, number>([['h1::g1', 0]]),
+          readSeq: 21
+        },
+        inFlight4
+      );
+      expect(afterStaleEmpty.length).assertEqual(1);
+      expect(afterStaleEmpty[0].objective).assertEqual('confirmed edit');
+
+      // R6-03: 3-snapshot disconnect sequence never promotes optimistic row to confirmed
+      // Snapshot 1 (pre-disconnect optimistic) -> keep_unchanged
+      expect(
+        reconcileServerQueueMirrorItem(false, false, 'pending_server_confirm', false, true, false)
+      ).assertEqual('keep_unchanged');
+      // Snapshot 2 (post-disconnect still optimistic) -> keep_unchanged
+      expect(
+        reconcileServerQueueMirrorItem(false, false, 'pending_server_confirm', false, true, false)
+      ).assertEqual('keep_unchanged');
+      // Snapshot 3 (reconnect authoritative empty + rejected) -> mark_failed_retryable (0 cleanup)
+      expect(
+        reconcileServerQueueMirrorItem(false, false, 'pending_server_confirm', false, false, true)
+      ).assertEqual('mark_failed_retryable');
+    });
+
+    it('round7ParityRegressions', 0, () => {
+      // R7-04: Once authoritative timeline confirms `user_prompt:u_q_<id>` (`seq > 0`), a
+      // non-in-flight `failed_retryable` mirror MUST settle to `consumed_cleanup` even if a
+      // subsequent HostDetail still carries a stale `rejected_queue_ids` marker; active in-flight
+      // ops still defer cleanup until completion.
+      expect(
+        reconcileServerQueueMirrorItem(false, false, 'failed_retryable', true, false, false)
+      ).assertEqual('consumed_cleanup');
+      expect(
+        reconcileServerQueueMirrorItem(false, false, 'failed_retryable', true, false, true)
+      ).assertEqual('consumed_cleanup');
+      expect(
+        reconcileServerQueueMirrorItem(false, true, 'failed_retryable', true, false, false)
+      ).assertEqual('keep_unchanged');
+      expect(
+        reconcileServerQueueMirrorItem(false, false, 'failed_retryable', false, false, false)
+      ).assertEqual('keep_unchanged');
+
+      // R7-06: Shared per-host monotonic `lastAppliedReadSeqByHost` across `automations` and
+      // `HostDetail` reads prevents an older `[superseded]` response from resurrecting a Goal
+      // already removed by a newer `[]` response after write failure!
+      const hostId = 'h_r7_06';
+      const origGoal = makeGoal('g_r7', 'running', 1000, 1500, null);
+      origGoal.objective = 'original';
+      const supersededGoal = makeGoal('g_r7', 'running', 1000, 1600, null);
+      supersededGoal.objective = 'superseded';
+      const writeVers: Map<string, number> = new Map<string, number>([[`${hostId}::g_r7`, 1]]);
+      const committed: Map<string, number> = new Map<string, number>([[`${hostId}::g_r7`, 0]]);
+      const inFlight: Map<string, number> = new Map<string, number>([[`${hostId}::g_r7`, 1]]);
+      const stashed: Map<string, PendingServerGoalCandidate> =
+        new Map<string, PendingServerGoalCandidate>();
+      const lastAppliedByHost: Map<string, number> = new Map<string, number>();
+
+      // Automations read started first (readSeq = 1), HostDetail read started second (readSeq = 2).
+      const automationsReadStart: GoalReadStartSnapshot = {
+        writeVersions: new Map<string, number>([[`${hostId}::g_r7`, 1]]),
+        committedVersions: new Map<string, number>([[`${hostId}::g_r7`, 0]]),
+        readSeq: 1
+      };
+      const hostDetailReadStart: GoalReadStartSnapshot = {
+        writeVersions: new Map<string, number>([[`${hostId}::g_r7`, 1]]),
+        committedVersions: new Map<string, number>([[`${hostId}::g_r7`, 0]]),
+        readSeq: 2
+      };
+
+      // Newer HostDetail (readSeq=2) arrives FIRST with `[]` while edit is in flight.
+      const afterHostDetail = mergeGoalRunsPreservingNewerWrites(
+        hostId,
+        [origGoal],
+        [],
+        writeVers,
+        committed,
+        hostDetailReadStart,
+        inFlight,
+        stashed,
+        lastAppliedByHost
+      );
+      expect(afterHostDetail.length).assertEqual(1);
+      expect(stashed.get(`${hostId}::g_r7`)?.present).assertFalse();
+      expect(lastAppliedByHost.get(hostId)).assertEqual(2);
+
+      // Edit fails -> Goal removed cleanly; watermark stays at 2.
+      inFlight.delete(`${hostId}::g_r7`);
+      const afterEditReject = applyPendingServerGoalOnWriteFailure(
+        hostId,
+        'g_r7',
+        afterHostDetail,
+        committed,
+        inFlight,
+        stashed,
+        lastAppliedByHost
+      );
+      expect(afterEditReject.length).assertEqual(0);
+      expect(lastAppliedByHost.get(hostId)).assertEqual(2);
+
+      // Older automations response (readSeq=1) arrives LAST with `[superseded]` -> MUST be ignored!
+      const afterLateAutomations = mergeGoalRunsPreservingNewerWrites(
+        hostId,
+        afterEditReject,
+        [supersededGoal],
+        writeVers,
+        committed,
+        automationsReadStart,
+        inFlight,
+        stashed,
+        lastAppliedByHost
+      );
+      expect(afterLateAutomations.length).assertEqual(0);
+      expect(lastAppliedByHost.get(hostId)).assertEqual(2);
+
+      // A genuinely NEWER complete read (readSeq=3) with a recreated Goal IS accepted cleanly.
+      const brandNewGoal = makeGoal('g_r7_new', 'running', 3000, 3100, null);
+      brandNewGoal.objective = 'fresh';
+      const afterNewerRead = mergeGoalRunsPreservingNewerWrites(
+        hostId,
+        afterLateAutomations,
+        [brandNewGoal],
+        writeVers,
+        committed,
+        {
+          writeVersions: new Map<string, number>(),
+          committedVersions: new Map<string, number>(),
+          readSeq: 3
+        },
+        inFlight,
+        stashed,
+        lastAppliedByHost
+      );
+      expect(afterNewerRead.length).assertEqual(1);
+      expect(afterNewerRead[0].goal_id).assertEqual('g_r7_new');
+      expect(lastAppliedByHost.get(hostId)).assertEqual(3);
+    });
+
+    it('parsesControlOperationStatusDtoVariants', 0, (): void => {
+      const firstItem: ControlOperationItemDto = {
+        item_index: 0,
+        method: 'session/set_mode',
+        field: 'mode',
+        target_value: '"plan"',
+        rpc_id: '101',
+        rpc_id_num: 101,
+        status: 'applied',
+        resolved_at_shim_seq: 42
+      };
+      const secondItem: ControlOperationItemDto = {
+        item_index: 1,
+        method: 'session/set_model',
+        field: 'model',
+        target_value: 'bad-model',
+        rpc_id: '102',
+        rpc_id_num: 102,
+        status: 'rejected',
+        error: 'session/set_model rejected (-32602): model unavailable',
+        resolved_at_shim_seq: 43
+      };
+      const partialDto: ControlOperationStatusDto = {
+        found: true,
+        op_id: 'ctrl_r38_05',
+        agent_id: 'ag_1',
+        aggregate_status: 'partially_applied',
+        error: 'session/set_model rejected (-32602): model unavailable',
+        items: [firstItem, secondItem]
+      };
+      const partialJson = JSON.stringify(partialDto);
+      const parsed = JSON.parse(partialJson) as ControlOperationStatusDto;
+      expect(parsed.found).assertTrue();
+      expect(parsed.op_id).assertEqual('ctrl_r38_05');
+      expect(parsed.agent_id).assertEqual('ag_1');
+      expect(parsed.aggregate_status).assertEqual('partially_applied');
+      expect(parsed.items.length).assertEqual(2);
+      const first: ControlOperationItemDto = parsed.items[0];
+      const second: ControlOperationItemDto = parsed.items[1];
+      expect(first.status).assertEqual('applied');
+      expect(first.rpc_id_num).assertEqual(101);
+      expect(second.status).assertEqual('rejected');
+      expect(second.error ?? '').assertContain('model unavailable');
+
+      const notFoundDto: ControlOperationStatusDto = {
+        found: false,
+        op_id: 'ctrl_missing',
+        aggregate_status: 'not_found',
+        items: []
+      };
+      const notFound = JSON.parse(JSON.stringify(notFoundDto)) as ControlOperationStatusDto;
+      expect(notFound.found).assertFalse();
+      expect(notFound.aggregate_status).assertEqual('not_found');
+      expect(notFound.items.length).assertEqual(0);
+    });
+  });
+}

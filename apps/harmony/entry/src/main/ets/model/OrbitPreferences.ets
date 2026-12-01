@@ -11,6 +11,9 @@ const KEY_MIGRATED_THREAD_PREFS_V1: string = 'orbit.harmony.v2.migrated_thread_p
 const KEY_DRAFT_PREFS: string = 'orbit.harmony.v2.draft_prefs';
 const KEY_DEVICE_ID: string = 'orbit.harmony.v2.device_id';
 const KEY_PRIMARY_ROUTER_HOST: string = 'orbit.harmony.v2.primary_router_host_id';
+const KEY_ACTIVE_TURN_SEND_BEHAVIOR: string = 'orbit.harmony.v2.active_turn_send_behavior';
+const KEY_DISMISSED_GOAL_IDS: string = 'orbit.dismissedGoalIds.v1';
+const MAX_PERSISTED_DISMISSED_GOALS: number = 64;
 
 export interface OrbitDraftPrefs {
   provider: string;
@@ -137,6 +140,67 @@ export class OrbitPreferencesStore {
       });
     } catch (err) {
       orbitLogWarn('OrbitPrefs', 'Failed to save theme mode', err as Object);
+    }
+  }
+
+  public getActiveTurnSendBehavior(): 'queue' | 'steer' | 'interrupt' {
+    if (this.prefs === null) {
+      return 'queue';
+    }
+    try {
+      const raw = this.prefs.getSync(KEY_ACTIVE_TURN_SEND_BEHAVIOR, 'queue');
+      if (raw === 'steer' || raw === 'interrupt' || raw === 'queue') {
+        return raw;
+      }
+    } catch (err) {
+      orbitLogWarn('OrbitPrefs', 'Failed to read active turn send behavior', err as Object);
+    }
+    return 'queue';
+  }
+
+  public setActiveTurnSendBehavior(behavior: 'queue' | 'steer' | 'interrupt'): void {
+    if (this.prefs === null) {
+      return;
+    }
+    try {
+      this.prefs.putSync(KEY_ACTIVE_TURN_SEND_BEHAVIOR, behavior);
+      this.prefs.flush().catch((err: Object) => {
+        orbitLogWarn('OrbitPrefs', 'Failed to flush active turn send behavior', err);
+      });
+    } catch (err) {
+      orbitLogWarn('OrbitPrefs', 'Failed to save active turn send behavior', err as Object);
+    }
+  }
+
+  public loadDismissedGoalIds(): string[] {
+    if (this.prefs === null) {
+      return [];
+    }
+    try {
+      const stored = this.prefs.getSync(KEY_DISMISSED_GOAL_IDS, '');
+      if (typeof stored === 'string' && stored.length > 0) {
+        return this.parseStringArray(stored).slice(-MAX_PERSISTED_DISMISSED_GOALS);
+      }
+    } catch (err) {
+      orbitLogWarn('OrbitPrefs', 'Failed to read dismissed goal IDs', err as Object);
+    }
+    return [];
+  }
+
+  public saveDismissedGoalIds(ids: string[]): void {
+    if (this.prefs === null) {
+      return;
+    }
+    try {
+      const bounded = ids.length > MAX_PERSISTED_DISMISSED_GOALS
+        ? ids.slice(ids.length - MAX_PERSISTED_DISMISSED_GOALS)
+        : ids;
+      this.prefs.putSync(KEY_DISMISSED_GOAL_IDS, JSON.stringify(bounded));
+      this.prefs.flush().catch((err: Object) => {
+        orbitLogWarn('OrbitPrefs', 'Failed to flush dismissed goal IDs', err);
+      });
+    } catch (err) {
+      orbitLogWarn('OrbitPrefs', 'Failed to save dismissed goal IDs', err as Object);
     }
   }
 

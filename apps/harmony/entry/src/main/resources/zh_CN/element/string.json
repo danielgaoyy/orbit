@@ -178,6 +178,10 @@
     { "name": "sidebar_needs_attention", "value": "待处理" },
     { "name": "sidebar_pinned", "value": "已置顶" },
     { "name": "sidebar_projects", "value": "项目" },
-    { "name": "settings_upgrade_daemon", "value": "远程热升级守护进程" }
+    { "name": "settings_upgrade_daemon", "value": "远程热升级守护进程" },
+    { "name": "stage_stalled_hint", "value": "超过 2 分钟无可见进展" },
+    { "name": "stage_thinking_active", "value": "思考中…" },
+    { "name": "stage_thinking_prefix", "value": "思考中" },
+    { "name": "stage_thought_settled", "value": "思考" }
   ]
 }

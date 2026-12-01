@@ -7,25 +7,120 @@
       "agent_message": null,
       "anchor_seq": 1,
       "compactions": [],
-      "completed_at_ms": 50,
-      "folded_steps": [],
-      "has_active_item": false,
-      "has_error": false,
-      "has_unrecovered_error": false,
-      "is_compaction_command": false,
-      "key": "turn-prompt-1",
-      "last_assistant_reply": {
-        "blocks": [],
-        "item_id": "reply-0",
-        "item_type": "assistant_message",
-        "seq": 2,
-        "streaming": false,
-        "text": "Finished.",
-        "timestamp_ms": 50
-      },
-      "latest_activity_ms": 50,
-      "latest_visible_progress_ms": 50,
-      "live_segments": [
+      "completed_at_ms": 150,
+      "display_segments": [
+        {
+          "first_seq": 2,
+          "fold_hint": {
+            "hidden_count": 0,
+            "is_worked_only_foldable": false,
+            "recent_visible": 8,
+            "threshold": 12,
+            "trailing_failure_start": 1
+          },
+          "has_following_content": true,
+          "has_running_step": false,
+          "items": [
+            {
+              "call_id": "read-1",
+              "detail": {
+                "end_line": 10,
+                "kind": "file_read",
+                "path": "README.md",
+                "start_line": 1
+              },
+              "diff_files": [],
+              "item_type": "tool_call",
+              "seq": 2,
+              "status": "completed",
+              "step_descriptor": {
+                "additions": 0,
+                "deletions": 0,
+                "exit_code": null,
+                "has_expandable_detail": false,
+                "is_denied": false,
+                "is_failed": false,
+                "is_running": false,
+                "kind": "file_read",
+                "open_path": "README.md",
+                "secondary_meta": "L1–10",
+                "target": "README.md",
+                "verb": "Read"
+              },
+              "summary_title": "Read README.md",
+              "timestamp_ms": 50,
+              "turn_id": "turn-rich"
+            },
+            {
+              "call_id": "cmd-fail",
+              "detail": {
+                "command": "cargo test",
+                "cwd": "/repo",
+                "exit_code": 1,
+                "kind": "shell",
+                "output_preview": "1 failed"
+              },
+              "diff_files": [],
+              "item_type": "tool_call",
+              "seq": 4,
+              "status": "failed",
+              "step_descriptor": {
+                "additions": 0,
+                "deletions": 0,
+                "exit_code": 1,
+                "has_expandable_detail": true,
+                "is_denied": false,
+                "is_failed": true,
+                "is_running": false,
+                "kind": "shell",
+                "open_path": null,
+                "secondary_meta": null,
+                "target": "cargo test",
+                "verb": "Command failed"
+              },
+              "summary_title": "$ cargo test",
+              "timestamp_ms": 100,
+              "turn_id": "turn-rich"
+            }
+          ],
+          "key": "steps-tool-read-1",
+          "kind": "step_group",
+          "latest_activity_ms": 100,
+          "started_at_ms": 50,
+          "summary": {
+            "counts": {
+              "action_steps": 2,
+              "additions": 0,
+              "command_count": 1,
+              "created_file_count": 0,
+              "deletions": 0,
+              "denied_count": 0,
+              "edited_file_count": 0,
+              "failed_count": 1,
+              "mcp_server_count": 0,
+              "narration_count": 0,
+              "other_tool_count": 0,
+              "read_file_count": 1,
+              "search_count": 0,
+              "subagent_count": 0,
+              "thought_count": 0,
+              "total_steps": 2,
+              "unrecovered_failure_count": 1
+            },
+            "label": "Read a file, ran a command",
+            "label_includes_failure": false,
+            "live_detail": null,
+            "live_label": "Running cargo test…"
+          },
+          "thought_duration_ms": null,
+          "work_duration_ms": null,
+          "work_ordinal": 0
+        },
+        {
+          "key": "wakeup-5",
+          "kind": "wakeup",
+          "label": "Resumed from background timer"
+        },
         {
           "item": {
             "blocks": [
@@ -37,6 +132,7 @@
                     "inline_code": false,
                     "italic": false,
                     "link_url": null,
+                    "math_complex": false,
                     "strikethrough": false,
                     "text": "Finished."
                   }
@@ -45,16 +141,339 @@
             ],
             "item_id": "reply-0",
             "item_type": "assistant_message",
-            "seq": 2,
+            "seq": 6,
             "streaming": false,
             "text": "Finished.",
-            "timestamp_ms": 50
+            "timestamp_ms": 150,
+            "turn_id": "turn-rich"
           },
           "key": "msg-reply-0",
           "kind": "assistant_message"
         }
       ],
-      "notices": [],
+      "fold_hint": {
+        "hidden_count": 0,
+        "is_worked_only_foldable": false,
+        "recent_visible": 8,
+        "threshold": 12,
+        "trailing_failure_start": 1
+      },
+      "folded_steps": [
+        {
+          "call_id": "read-1",
+          "detail": {
+            "end_line": 10,
+            "kind": "file_read",
+            "path": "README.md",
+            "start_line": 1
+          },
+          "diff_files": [],
+          "item_type": "tool_call",
+          "seq": 2,
+          "status": "completed",
+          "step_descriptor": {
+            "additions": 0,
+            "deletions": 0,
+            "exit_code": null,
+            "has_expandable_detail": false,
+            "is_denied": false,
+            "is_failed": false,
+            "is_running": false,
+            "kind": "file_read",
+            "open_path": "README.md",
+            "secondary_meta": "L1–10",
+            "target": "README.md",
+            "verb": "Read"
+          },
+          "summary_title": "Read README.md",
+          "timestamp_ms": 50,
+          "turn_id": "turn-rich"
+        },
+        {
+          "call_id": "cmd-fail",
+          "detail": {
+            "command": "cargo test",
+            "cwd": "/repo",
+            "exit_code": 1,
+            "kind": "shell",
+            "output_preview": "1 failed"
+          },
+          "diff_files": [],
+          "item_type": "tool_call",
+          "seq": 4,
+          "status": "failed",
+          "step_descriptor": {
+            "additions": 0,
+            "deletions": 0,
+            "exit_code": 1,
+            "has_expandable_detail": true,
+            "is_denied": false,
+            "is_failed": true,
+            "is_running": false,
+            "kind": "shell",
+            "open_path": null,
+            "secondary_meta": null,
+            "target": "cargo test",
+            "verb": "Command failed"
+          },
+          "summary_title": "$ cargo test",
+          "timestamp_ms": 100,
+          "turn_id": "turn-rich"
+        }
+      ],
+      "has_active_item": false,
+      "has_error": true,
+      "has_unrecovered_error": true,
+      "is_compaction_command": false,
+      "key": "turn-prompt-1",
+      "last_assistant_reply": {
+        "blocks": [],
+        "item_id": "reply-0",
+        "item_type": "assistant_message",
+        "seq": 6,
+        "streaming": false,
+        "text": "Finished.",
+        "timestamp_ms": 150
+      },
+      "latest_activity_ms": 150,
+      "latest_visible_progress_ms": 150,
+      "live_segments": [
+        {
+          "first_seq": 2,
+          "fold_hint": {
+            "hidden_count": 0,
+            "is_worked_only_foldable": false,
+            "recent_visible": 8,
+            "threshold": 12
+          },
+          "has_following_content": true,
+          "has_running_step": false,
+          "items": [
+            {
+              "call_id": "read-1",
+              "detail": {
+                "end_line": 10,
+                "kind": "file_read",
+                "path": "README.md",
+                "start_line": 1
+              },
+              "diff_files": [],
+              "item_type": "tool_call",
+              "seq": 2,
+              "status": "completed",
+              "step_descriptor": {
+                "additions": 0,
+                "deletions": 0,
+                "exit_code": null,
+                "has_expandable_detail": false,
+                "is_denied": false,
+                "is_failed": false,
+                "is_running": false,
+                "kind": "file_read",
+                "open_path": "README.md",
+                "secondary_meta": "L1–10",
+                "target": "README.md",
+                "verb": "Read"
+              },
+              "summary_title": "Read README.md",
+              "timestamp_ms": 50,
+              "turn_id": "turn-rich"
+            }
+          ],
+          "key": "steps-tool-read-1",
+          "kind": "step_group",
+          "latest_activity_ms": 50,
+          "started_at_ms": 50,
+          "summary": {
+            "counts": {
+              "action_steps": 1,
+              "additions": 0,
+              "command_count": 0,
+              "created_file_count": 0,
+              "deletions": 0,
+              "denied_count": 0,
+              "edited_file_count": 0,
+              "failed_count": 0,
+              "mcp_server_count": 0,
+              "narration_count": 0,
+              "other_tool_count": 0,
+              "read_file_count": 1,
+              "search_count": 0,
+              "subagent_count": 0,
+              "thought_count": 0,
+              "total_steps": 1,
+              "unrecovered_failure_count": 0
+            },
+            "label": "Read README.md",
+            "label_includes_failure": false,
+            "live_detail": null,
+            "live_label": "Reading README.md…"
+          },
+          "thought_duration_ms": null,
+          "work_duration_ms": null,
+          "work_ordinal": 0
+        },
+        {
+          "item": {
+            "blocks": [
+              {
+                "kind": "paragraph",
+                "spans": [
+                  {
+                    "bold": false,
+                    "inline_code": false,
+                    "italic": false,
+                    "link_url": null,
+                    "math_complex": false,
+                    "strikethrough": false,
+                    "text": "Agent peer finished."
+                  }
+                ]
+              }
+            ],
+            "delivery_status": "settled",
+            "display_event": "finished",
+            "display_source_agent_id": "peer",
+            "display_source_host_id": "replay-host",
+            "display_source_title": "Peer",
+            "event": "finished",
+            "item_type": "agent_message",
+            "kind": "finish_notification",
+            "message_id": "hidden-finish-3",
+            "seq": 3,
+            "source_agent_id": "peer",
+            "source_host_id": "replay-host",
+            "source_title": "Peer",
+            "text": "Agent peer finished.",
+            "timestamp_ms": 75,
+            "turn_id": "turn-rich",
+            "visibility": "hidden"
+          },
+          "key": "am-hidden-finish-3",
+          "kind": "agent_message"
+        },
+        {
+          "first_seq": 4,
+          "fold_hint": {
+            "hidden_count": 0,
+            "is_worked_only_foldable": false,
+            "recent_visible": 8,
+            "threshold": 12,
+            "trailing_failure_start": 0
+          },
+          "has_following_content": true,
+          "has_running_step": false,
+          "items": [
+            {
+              "call_id": "cmd-fail",
+              "detail": {
+                "command": "cargo test",
+                "cwd": "/repo",
+                "exit_code": 1,
+                "kind": "shell",
+                "output_preview": "1 failed"
+              },
+              "diff_files": [],
+              "item_type": "tool_call",
+              "seq": 4,
+              "status": "failed",
+              "step_descriptor": {
+                "additions": 0,
+                "deletions": 0,
+                "exit_code": 1,
+                "has_expandable_detail": true,
+                "is_denied": false,
+                "is_failed": true,
+                "is_running": false,
+                "kind": "shell",
+                "open_path": null,
+                "secondary_meta": null,
+                "target": "cargo test",
+                "verb": "Command failed"
+              },
+              "summary_title": "$ cargo test",
+              "timestamp_ms": 100,
+              "turn_id": "turn-rich"
+            }
+          ],
+          "key": "steps-tool-cmd-fail",
+          "kind": "step_group",
+          "latest_activity_ms": 100,
+          "started_at_ms": 100,
+          "summary": {
+            "counts": {
+              "action_steps": 1,
+              "additions": 0,
+              "command_count": 1,
+              "created_file_count": 0,
+              "deletions": 0,
+              "denied_count": 0,
+              "edited_file_count": 0,
+              "failed_count": 1,
+              "mcp_server_count": 0,
+              "narration_count": 0,
+              "other_tool_count": 0,
+              "read_file_count": 0,
+              "search_count": 0,
+              "subagent_count": 0,
+              "thought_count": 0,
+              "total_steps": 1,
+              "unrecovered_failure_count": 1
+            },
+            "label": "Command failed",
+            "label_includes_failure": true,
+            "live_detail": null,
+            "live_label": "Running cargo test…"
+          },
+          "thought_duration_ms": null,
+          "work_duration_ms": null,
+          "work_ordinal": 1
+        },
+        {
+          "key": "wakeup-5",
+          "kind": "wakeup",
+          "label": "Resumed from background timer"
+        },
+        {
+          "item": {
+            "blocks": [
+              {
+                "kind": "paragraph",
+                "spans": [
+                  {
+                    "bold": false,
+                    "inline_code": false,
+                    "italic": false,
+                    "link_url": null,
+                    "math_complex": false,
+                    "strikethrough": false,
+                    "text": "Finished."
+                  }
+                ]
+              }
+            ],
+            "item_id": "reply-0",
+            "item_type": "assistant_message",
+            "seq": 6,
+            "streaming": false,
+            "text": "Finished.",
+            "timestamp_ms": 150,
+            "turn_id": "turn-rich"
+          },
+          "key": "msg-reply-0",
+          "kind": "assistant_message"
+        }
+      ],
+      "notices": [
+        {
+          "item_type": "notice",
+          "level": "wakeup",
+          "message": "Resumed from background timer",
+          "seq": 5,
+          "timestamp_ms": 125,
+          "turn_id": "turn-rich"
+        }
+      ],
       "started_at_ms": 25,
       "terminal_reply": {
         "blocks": [
@@ -66,6 +485,7 @@
                 "inline_code": false,
                 "italic": false,
                 "link_url": null,
+                "math_complex": false,
                 "strikethrough": false,
                 "text": "Finished."
               }
@@ -74,17 +494,23 @@
         ],
         "item_id": "reply-0",
         "item_type": "assistant_message",
-        "seq": 2,
+        "seq": 6,
         "streaming": false,
         "text": "Finished.",
-        "timestamp_ms": 50
+        "timestamp_ms": 150,
+        "turn_id": "turn-rich"
       },
       "thought_duration_ms": null,
       "turn_diffs": [],
-      "turn_duration_ms": 25,
+      "turn_duration_ms": 125,
       "turn_index": 0,
       "user_prompt": {
-        "badges": [],
+        "badges": [
+          {
+            "kind": "slash",
+            "label": "/plan"
+          }
+        ],
         "blocks": [
           {
             "kind": "paragraph",
@@ -94,42 +520,47 @@
                 "inline_code": false,
                 "italic": false,
                 "link_url": null,
+                "math_complex": false,
                 "strikethrough": false,
-                "text": "Show the result."
+                "text": "/plan Show the result."
               }
             ]
           }
         ],
+        "display_text": "Show the result.",
+        "inferred_badges": [],
         "item_type": "user_prompt",
         "message_id": "prompt-1",
         "seq": 1,
-        "text": "Show the result.",
-        "timestamp_ms": 25
+        "slash_directive": "/plan",
+        "text": "/plan Show the result.",
+        "timestamp_ms": 25,
+        "turn_id": "turn-rich"
       },
       "work_counts": {
-        "action_steps": 0,
+        "action_steps": 2,
         "additions": 0,
-        "command_count": 0,
+        "command_count": 1,
         "created_file_count": 0,
         "deletions": 0,
         "denied_count": 0,
         "edited_file_count": 0,
-        "failed_count": 0,
+        "failed_count": 1,
         "mcp_server_count": 0,
         "narration_count": 0,
         "other_tool_count": 0,
-        "read_file_count": 0,
+        "read_file_count": 1,
         "search_count": 0,
         "subagent_count": 0,
         "thought_count": 0,
-        "total_steps": 0,
-        "unrecovered_failure_count": 0
+        "total_steps": 2,
+        "unrecovered_failure_count": 1
       },
       "work_duration_ms": null,
       "work_summary_includes_failure": false,
-      "work_summary_label": "Completed steps",
+      "work_summary_label": "Read a file, ran a command",
       "work_summary_live_detail": null,
-      "work_summary_live_label": "Working…"
+      "work_summary_live_label": "Running cargo test…"
     }
   ],
   "has_older_history": false,
@@ -141,20 +572,20 @@
     "subagents": [],
     "touched_files": []
   },
-  "latest_seq": 2,
+  "latest_seq": 6,
   "oldest_loaded_seq": 1,
   "pending_permissions": [],
   "pending_plan_approval": {
     "plan_markdown": "Read file",
     "request_id": "approval",
-    "seq": 2,
+    "seq": 6,
     "timestamp_ms": 50,
     "title": "Review"
   },
   "pending_questions": [],
   "replace_from_turn_index": 0,
   "reset": true,
-  "revision": 2,
+  "revision": 6,
   "session_turn_diffs": [],
   "total_turn_count": 1,
   "window_start_turn_index": 0

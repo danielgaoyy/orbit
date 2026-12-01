@@ -168,6 +168,24 @@ impl HostSessionHandle {
             .map_err(|_| ClientCoreError::ChannelClosed)
     }
 
+    pub(crate) async fn reserve_wire_permit(
+        &self,
+    ) -> Result<mpsc::OwnedPermit<OutboundPayload>, ClientCoreError> {
+        self.out_tx
+            .clone()
+            .reserve_owned()
+            .await
+            .map_err(|_| ClientCoreError::ChannelClosed)
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.out_tx.is_closed()
+    }
+
+    pub(crate) fn same_channel(&self, other: &Self) -> bool {
+        self.out_tx.same_channel(&other.out_tx)
+    }
+
     pub(crate) async fn send_wire_confirmed(
         &self,
         msg: WireMessage,

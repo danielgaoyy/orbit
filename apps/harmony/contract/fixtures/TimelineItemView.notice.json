@@ -3,5 +3,6 @@
   "level": "info",
   "message": "Ready",
   "seq": 7,
-  "timestamp_ms": 175
+  "timestamp_ms": 175,
+  "turn_id": "turn-0"
 }

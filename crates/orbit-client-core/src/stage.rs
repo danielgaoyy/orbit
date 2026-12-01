@@ -113,6 +113,12 @@ pub enum TurnLiveSegmentView {
         has_following_content: bool,
         /// True if any tool call inside this group is currently `running`.
         has_running_step: bool,
+        /// Zero-based ordinal of this step group within the turn's displayed segments.
+        #[serde(default)]
+        work_ordinal: u32,
+        /// Per-group deterministic folding and trailing-failure hint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fold_hint: Option<TurnFoldHintView>,
     },
     AssistantMessage {
         key: String,
@@ -134,6 +140,40 @@ pub enum TurnLiveSegmentView {
         key: String,
         label: String,
     },
+}
+
+pub const LONG_STEP_LIST_THRESHOLD: u32 = 12;
+pub const RECENT_VISIBLE_STEP_COUNT: u32 = 8;
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMessageVisibility {
+    Hidden,
+    DirectPromptBubble,
+    #[default]
+    InlineCard,
+}
+
+fn default_fold_threshold() -> u32 {
+    LONG_STEP_LIST_THRESHOLD
+}
+
+fn default_fold_recent_visible() -> u32 {
+    RECENT_VISIBLE_STEP_COUNT
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnFoldHintView {
+    #[serde(default = "default_fold_threshold")]
+    pub threshold: u32,
+    #[serde(default = "default_fold_recent_visible")]
+    pub recent_visible: u32,
+    #[serde(default)]
+    pub hidden_count: u32,
+    #[serde(default)]
+    pub is_worked_only_foldable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_failure_start: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +236,14 @@ pub struct StageTurnView {
     /// falling back to the turn opener timestamp (`started_at_ms`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_visible_progress_ms: Option<i64>,
+    /// Deterministic folding and trailing-failure hints aligned with Desktop `stage-step-group.tsx`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fold_hint: Option<TurnFoldHintView>,
+    /// Chronological display segments with `AgentMessageVisibility::Hidden` suppressed and
+    /// newly-adjacent `StepGroup`s coalesced (each carrying its own `work_ordinal` & `fold_hint`).
+    /// Omitted (`None`) when identical to `live_segments` to keep zero extra payload on normal turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_segments: Option<Vec<TurnLiveSegmentView>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1645,31 +1693,15 @@ pub fn process_timeline_turns_slice(
     start_turn_index: u32,
     cwd: Option<&str>,
 ) -> SlicedStageTurns {
-    let mut turns: Vec<StageTurnView> = Vec::new();
-    let mut turn_item_starts: Vec<usize> = Vec::new();
+    struct TurnBuilder {
+        prompt: Option<TimelineItemView>,
+        body: Vec<TimelineItemView>,
+        item_start: usize,
+    }
 
-    let mut current_prompt: Option<TimelineItemView> = None;
-    let mut current_body: Vec<TimelineItemView> = Vec::new();
-    let mut current_turn_start: Option<usize> = None;
-    let mut has_open_turn = false;
-
-    let flush_turn = |turns: &mut Vec<StageTurnView>,
-                      turn_item_starts: &mut Vec<usize>,
-                      current_prompt: &mut Option<TimelineItemView>,
-                      current_body: &mut Vec<TimelineItemView>,
-                      current_turn_start: &mut Option<usize>,
-                      has_open_turn: &mut bool| {
-        if !*has_open_turn {
-            return;
-        }
-        let idx = start_turn_index + turns.len() as u32;
-        let prompt = current_prompt.take();
-        let body = std::mem::take(current_body);
-        let item_start = current_turn_start.take().unwrap_or(start_item_idx);
-        *has_open_turn = false;
-        turns.push(finalize_turn(idx, prompt, body, cwd));
-        turn_item_starts.push(item_start);
-    };
+    let mut builders: Vec<TurnBuilder> = Vec::new();
+    let mut turn_idx_by_id: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
 
     for (abs_idx, raw_item) in items.iter().enumerate().skip(start_item_idx) {
         let item = enrich_item_descriptor(raw_item, cwd);
@@ -1690,47 +1722,64 @@ pub fn process_timeline_turns_slice(
             continue;
         }
 
-        let current_turn_has_settled_assistant = current_body.iter().any(|it| {
-            matches!(
-                it,
-                TimelineItemView::AssistantMessage {
-                    streaming: false,
-                    ..
-                }
-            )
+        let has_open_turn = !builders.is_empty();
+        let current_turn_has_settled_assistant = builders.last().is_some_and(|b| {
+            b.body.iter().any(|it| {
+                matches!(
+                    it,
+                    TimelineItemView::AssistantMessage {
+                        streaming: false,
+                        ..
+                    }
+                )
+            })
         });
         if starts_stage_turn(&item, has_open_turn, current_turn_has_settled_assistant) {
-            flush_turn(
-                &mut turns,
-                &mut turn_item_starts,
-                &mut current_prompt,
-                &mut current_body,
-                &mut current_turn_start,
-                &mut has_open_turn,
-            );
-            current_prompt = Some(item);
-            current_body.clear();
-            current_turn_start = Some(abs_idx);
-            has_open_turn = true;
+            let b_idx = builders.len();
+            if let Some(tid) = item.turn_id() {
+                turn_idx_by_id.insert(tid.to_string(), b_idx);
+            }
+            builders.push(TurnBuilder {
+                prompt: Some(item),
+                body: Vec::new(),
+                item_start: abs_idx,
+            });
             continue;
         }
 
-        if !has_open_turn {
-            has_open_turn = true;
-            current_prompt = None;
-            current_turn_start = Some(abs_idx);
+        // Route non-prompt turn items by authoritative `turn_id` whenever an earlier turn with
+        // that `turn_id` already exists (e.g. a live reply for Turn B arriving after delayed
+        // recovery committed Turn A at a higher seq — R8-02). Fall back to the latest open turn
+        // when `turn_id` is absent or unmatched.
+        if let Some(tid) = item.turn_id()
+            && let Some(&target_idx) = turn_idx_by_id.get(tid)
+        {
+            builders[target_idx].body.push(item);
+            continue;
         }
-        current_body.push(item);
+
+        if builders.is_empty() {
+            if let Some(tid) = item.turn_id() {
+                turn_idx_by_id.insert(tid.to_string(), 0);
+            }
+            builders.push(TurnBuilder {
+                prompt: None,
+                body: Vec::new(),
+                item_start: abs_idx,
+            });
+        }
+        if let Some(last) = builders.last_mut() {
+            last.body.push(item);
+        }
     }
 
-    flush_turn(
-        &mut turns,
-        &mut turn_item_starts,
-        &mut current_prompt,
-        &mut current_body,
-        &mut current_turn_start,
-        &mut has_open_turn,
-    );
+    let mut turns: Vec<StageTurnView> = Vec::with_capacity(builders.len());
+    let mut turn_item_starts: Vec<usize> = Vec::with_capacity(builders.len());
+    for (offset, b) in builders.into_iter().enumerate() {
+        let idx = start_turn_index + offset as u32;
+        turns.push(finalize_turn(idx, b.prompt, b.body, cwd));
+        turn_item_starts.push(b.item_start);
+    }
 
     SlicedStageTurns {
         turns,
@@ -2159,6 +2208,7 @@ fn finalize_turn(
                 ..
             } => TimelineItemView::AssistantMessage {
                 seq: *seq,
+                turn_id: None,
                 item_id: item_id.clone(),
                 text: text.clone(),
                 streaming: *streaming,
@@ -2172,6 +2222,11 @@ fn finalize_turn(
         .into_iter()
         .filter_map(|p| diff_by_path.remove(&p))
         .collect();
+
+    let live_segments = build_live_segments(&body_items, started_at_ms, is_compaction_command);
+    let display_segments = build_coalesced_display_segments(&live_segments);
+    let effective_segments = display_segments.as_deref().unwrap_or(&live_segments);
+    let fold_hint = Some(compute_turn_fold_hint(effective_segments, has_active_item));
 
     StageTurnView {
         key,
@@ -2193,7 +2248,7 @@ fn finalize_turn(
         last_assistant_reply,
         notices,
         compactions,
-        live_segments: build_live_segments(&body_items, started_at_ms, is_compaction_command),
+        live_segments,
         turn_diffs,
         has_error,
         has_unrecovered_error: full_turn_tool_summary.counts.unrecovered_failure_count > 0,
@@ -2202,7 +2257,1203 @@ fn finalize_turn(
         completed_at_ms,
         latest_activity_ms,
         latest_visible_progress_ms,
+        fold_hint,
+        display_segments,
     }
+}
+
+/// Returns the first index of the trailing unrecovered failure streak in `items`, or `None`
+/// when every failed/denied tool call was recovered by a later completed call (or none failed).
+/// Mirrors `findTrailingUnrecoveredFailureStartIndex` in `stage-step-group.tsx:136-153`.
+pub fn find_trailing_unrecovered_failure_start(items: &[TimelineItemView]) -> Option<u32> {
+    let mut trailing_start: Option<u32> = None;
+    for (idx, item) in items.iter().enumerate() {
+        if let TimelineItemView::ToolCall { status, .. } = item {
+            match status {
+                ToolCallStatus::Failed | ToolCallStatus::Denied => {
+                    if trailing_start.is_none() {
+                        trailing_start = u32::try_from(idx).ok();
+                    }
+                }
+                ToolCallStatus::Completed => {
+                    trailing_start = None;
+                }
+                ToolCallStatus::Running => {}
+            }
+        }
+    }
+    trailing_start
+}
+
+fn find_trailing_unrecovered_failure_start_refs(items: &[&TimelineItemView]) -> Option<u32> {
+    let mut trailing_start: Option<u32> = None;
+    for (idx, item) in items.iter().enumerate() {
+        if let TimelineItemView::ToolCall { status, .. } = item {
+            match status {
+                ToolCallStatus::Failed | ToolCallStatus::Denied => {
+                    if trailing_start.is_none() {
+                        trailing_start = u32::try_from(idx).ok();
+                    }
+                }
+                ToolCallStatus::Completed => {
+                    trailing_start = None;
+                }
+                ToolCallStatus::Running => {}
+            }
+        }
+    }
+    trailing_start
+}
+
+fn compute_step_group_fold_hint(items: &[TimelineItemView]) -> TurnFoldHintView {
+    let item_count = u32::try_from(items.len()).unwrap_or(u32::MAX);
+    let hidden_count = if item_count > LONG_STEP_LIST_THRESHOLD {
+        item_count.saturating_sub(RECENT_VISIBLE_STEP_COUNT)
+    } else {
+        0
+    };
+    TurnFoldHintView {
+        threshold: LONG_STEP_LIST_THRESHOLD,
+        recent_visible: RECENT_VISIBLE_STEP_COUNT,
+        hidden_count,
+        is_worked_only_foldable: false,
+        trailing_failure_start: find_trailing_unrecovered_failure_start(items),
+    }
+}
+
+fn build_coalesced_display_segments(
+    live_segments: &[TurnLiveSegmentView],
+) -> Option<Vec<TurnLiveSegmentView>> {
+    let has_hidden_agent = live_segments.iter().any(|seg| {
+        matches!(
+            seg,
+            TurnLiveSegmentView::AgentMessage {
+                item: TimelineItemView::AgentMessage {
+                    visibility: AgentMessageVisibility::Hidden,
+                    ..
+                },
+                ..
+            }
+        )
+    });
+    if !has_hidden_agent {
+        return None;
+    }
+
+    let mut coalesced: Vec<TurnLiveSegmentView> = Vec::with_capacity(live_segments.len());
+    let mut next_work_ordinal: u32 = 0;
+
+    for seg in live_segments {
+        if matches!(
+            seg,
+            TurnLiveSegmentView::AgentMessage {
+                item: TimelineItemView::AgentMessage {
+                    visibility: AgentMessageVisibility::Hidden,
+                    ..
+                },
+                ..
+            }
+        ) {
+            continue;
+        }
+        match seg {
+            TurnLiveSegmentView::StepGroup {
+                items,
+                thought_duration_ms,
+                work_duration_ms,
+                latest_activity_ms,
+                has_following_content,
+                has_running_step,
+                ..
+            } => {
+                if let Some(TurnLiveSegmentView::StepGroup {
+                    items: prev_items,
+                    summary: prev_summary,
+                    thought_duration_ms: prev_thought_ms,
+                    work_duration_ms: prev_work_ms,
+                    latest_activity_ms: prev_latest_activity,
+                    has_following_content: prev_has_following,
+                    has_running_step: prev_has_running,
+                    fold_hint: prev_fold_hint,
+                    ..
+                }) = coalesced.last_mut()
+                {
+                    prev_items.extend(items.iter().cloned());
+                    let merged_thought = match (*prev_thought_ms, *thought_duration_ms) {
+                        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    *prev_thought_ms = merged_thought;
+                    *prev_work_ms = match (*prev_work_ms, *work_duration_ms) {
+                        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    if let Some(ts) = *latest_activity_ms {
+                        *prev_latest_activity = Some(ts);
+                    }
+                    *prev_has_running = *prev_has_running || *has_running_step;
+                    *prev_has_following = *has_following_content;
+                    *prev_summary = summarize_work_items(prev_items, merged_thought);
+                    *prev_fold_hint = Some(compute_step_group_fold_hint(prev_items));
+                } else {
+                    let mut cloned = seg.clone();
+                    if let TurnLiveSegmentView::StepGroup {
+                        work_ordinal,
+                        fold_hint,
+                        items: cloned_items,
+                        ..
+                    } = &mut cloned
+                    {
+                        *work_ordinal = next_work_ordinal;
+                        next_work_ordinal = next_work_ordinal.saturating_add(1);
+                        *fold_hint = Some(compute_step_group_fold_hint(cloned_items));
+                    }
+                    coalesced.push(cloned);
+                }
+            }
+            other => coalesced.push(other.clone()),
+        }
+    }
+
+    Some(coalesced)
+}
+
+/// Classifies promoted session-level state-change milestone tool calls (`timer` create or
+/// `handoff_worktree`), mirroring `classifyStateChangeMilestoneTool` in `turn-delegation-split.ts`.
+pub fn is_promoted_state_change_milestone(item: &TimelineItemView) -> bool {
+    let TimelineItemView::ToolCall { detail, .. } = item else {
+        return false;
+    };
+    let ToolCallDetail::Generic {
+        tool_name,
+        arguments_json,
+    } = detail
+    else {
+        return false;
+    };
+    let lower = tool_name.trim().to_ascii_lowercase();
+    let without_run = if let Some(rest) = lower.strip_prefix("run") {
+        if rest.starts_with(char::is_whitespace) {
+            rest.trim_start()
+        } else {
+            lower.as_str()
+        }
+    } else {
+        lower.as_str()
+    };
+    let last_part = without_run
+        .split("__")
+        .last()
+        .unwrap_or(without_run)
+        .rsplit([':', '/', '.'])
+        .next()
+        .unwrap_or(without_run)
+        .trim();
+    let mut leaf = String::with_capacity(last_part.len());
+    let mut prev_ws = false;
+    for ch in last_part.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                leaf.push('_');
+                prev_ws = true;
+            }
+        } else {
+            leaf.push(ch);
+            prev_ws = false;
+        }
+    }
+
+    if leaf == "handoff_worktree" || leaf == "mcp_orbit_handoff_worktree" {
+        return true;
+    }
+    if leaf != "schedule" && leaf != "orbit_timer" && leaf != "mcp_orbit_orbit_timer" {
+        return false;
+    }
+    let Ok(serde_json::Value::Object(map)) =
+        serde_json::from_str::<serde_json::Value>(arguments_json)
+    else {
+        return false;
+    };
+    if let Some(action) = map
+        .get("action")
+        .or_else(|| map.get("Action"))
+        .filter(|v| !v.is_null())
+    {
+        return action
+            .as_str()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("create"));
+    }
+    let timed = map
+        .get("duration_seconds")
+        .or_else(|| map.get("DurationSeconds"))
+        .and_then(serde_json::Value::as_f64)
+        .is_some_and(|v| v > 0.0);
+    let scheduled = map
+        .get("cron_expression")
+        .or_else(|| map.get("CronExpression"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let conditional = map
+        .get("timer_condition")
+        .or_else(|| map.get("TimerCondition"))
+        .or_else(|| map.get("condition"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("never"));
+    timed || scheduled || conditional
+}
+
+/// Computes deterministic folding and trailing-failure hints for a stage turn.
+pub fn compute_turn_fold_hint(
+    live_segments: &[TurnLiveSegmentView],
+    has_active_item: bool,
+) -> TurnFoldHintView {
+    // Coalesce visible segments by suppressing `AgentMessageVisibility::Hidden` items
+    // and joining adjacent `StepGroup`s (matching Desktop `coalescePeerFinishes`).
+    enum CoalescedSeg<'a> {
+        Steps {
+            items: Vec<&'a TimelineItemView>,
+            action_steps: u32,
+        },
+        Assistant {
+            text: &'a str,
+            streaming: bool,
+        },
+        Other,
+    }
+
+    let mut visible: Vec<CoalescedSeg<'_>> = Vec::with_capacity(live_segments.len());
+    for seg in live_segments {
+        match seg {
+            TurnLiveSegmentView::AgentMessage {
+                item: TimelineItemView::AgentMessage { visibility, .. },
+                ..
+            } if *visibility == AgentMessageVisibility::Hidden => {
+                continue;
+            }
+            TurnLiveSegmentView::StepGroup { items, summary, .. } => {
+                if let Some(CoalescedSeg::Steps {
+                    items: prev_items,
+                    action_steps,
+                }) = visible.last_mut()
+                {
+                    prev_items.extend(items.iter());
+                    *action_steps = action_steps.saturating_add(summary.counts.action_steps);
+                } else {
+                    visible.push(CoalescedSeg::Steps {
+                        items: items.iter().collect(),
+                        action_steps: summary.counts.action_steps,
+                    });
+                }
+            }
+            TurnLiveSegmentView::AssistantMessage {
+                item:
+                    TimelineItemView::AssistantMessage {
+                        text, streaming, ..
+                    },
+                ..
+            } => {
+                visible.push(CoalescedSeg::Assistant {
+                    text: text.as_str(),
+                    streaming: *streaming,
+                });
+            }
+            _ => {
+                visible.push(CoalescedSeg::Other);
+            }
+        }
+    }
+
+    let has_settled_final_assistant = !has_active_item
+        && visible.len() >= 2
+        && matches!(
+            visible.last(),
+            Some(CoalescedSeg::Assistant {
+                text,
+                streaming: false,
+            }) if !text.trim().is_empty()
+        );
+
+    let mut is_worked_only_foldable = false;
+    let mut worked_refs: Vec<&TimelineItemView> = Vec::new();
+    if has_settled_final_assistant {
+        let pre_final = &visible[..visible.len() - 1];
+        let mut all_pure_steps = true;
+        let mut total_action_steps: u32 = 0;
+        for seg in pre_final {
+            match seg {
+                CoalescedSeg::Steps {
+                    items,
+                    action_steps,
+                } => {
+                    if items
+                        .iter()
+                        .any(|it| is_promoted_state_change_milestone(it))
+                    {
+                        all_pure_steps = false;
+                        break;
+                    }
+                    total_action_steps = total_action_steps.saturating_add(*action_steps);
+                    worked_refs.extend(items.iter().copied());
+                }
+                _ => {
+                    all_pure_steps = false;
+                    break;
+                }
+            }
+        }
+        if all_pure_steps && !worked_refs.is_empty() && total_action_steps > 0 {
+            is_worked_only_foldable = true;
+        } else {
+            worked_refs.clear();
+        }
+    }
+
+    let hint_refs: &[&TimelineItemView] = if is_worked_only_foldable {
+        &worked_refs
+    } else {
+        visible
+            .iter()
+            .rev()
+            .find_map(|seg| match seg {
+                CoalescedSeg::Steps { items, .. } if !items.is_empty() => Some(items.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[])
+    };
+
+    let item_count = u32::try_from(hint_refs.len()).unwrap_or(u32::MAX);
+    let hidden_count = if item_count > LONG_STEP_LIST_THRESHOLD {
+        item_count.saturating_sub(RECENT_VISIBLE_STEP_COUNT)
+    } else {
+        0
+    };
+    let trailing_failure_start = find_trailing_unrecovered_failure_start_refs(hint_refs);
+
+    TurnFoldHintView {
+        threshold: LONG_STEP_LIST_THRESHOLD,
+        recent_visible: RECENT_VISIBLE_STEP_COUNT,
+        hidden_count,
+        is_worked_only_foldable,
+        trailing_failure_start,
+    }
+}
+
+fn unescape_basic_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    input
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn strip_leading_protocol_envelopes(raw: &str) -> (String, Option<String>, bool) {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut rest = normalized.trim();
+    let mut workflow_cmd: Option<String> = None;
+    let mut stripped = false;
+    const TAGS: &[(&str, &str)] = &[
+        ("orbit-context", "</orbit-context>"),
+        ("orbit-workspace", "</orbit-workspace>"),
+        ("orbit-workspace-delta", "</orbit-workspace-delta>"),
+        ("orbit-fleet-state", "</orbit-fleet-state>"),
+        ("orbit-fleet-delta", "</orbit-fleet-delta>"),
+        ("WORKSPACE_RULES", "</WORKSPACE_RULES>"),
+        ("WORKFLOW_INSTRUCTION", "</WORKFLOW_INSTRUCTION>"),
+        ("ATTACHED_CONTEXT", "</ATTACHED_CONTEXT>"),
+    ];
+
+    while rest.starts_with('<') {
+        let mut matched = false;
+        for &(tag_name, close_tag) in TAGS {
+            let Some(after_lt) = rest.strip_prefix('<') else {
+                break;
+            };
+            let Some(after_name) = after_lt.strip_prefix(tag_name) else {
+                continue;
+            };
+            if !after_name.starts_with(['>', ' ', '\n', '\t']) {
+                continue;
+            }
+            if let Some(close_idx) = rest.find(close_tag) {
+                let block = &rest[..close_idx];
+                if tag_name == "WORKFLOW_INSTRUCTION"
+                    && let Some((opening, _)) = block.split_once('>')
+                    && let Some((_, after_cmd)) = opening.split_once("command=\"")
+                    && let Some((cmd_val, _)) = after_cmd.split_once('"')
+                {
+                    let trimmed_cmd = cmd_val.trim();
+                    if !trimmed_cmd.is_empty() {
+                        workflow_cmd = Some(trimmed_cmd.to_string());
+                    }
+                }
+                rest = rest[close_idx + close_tag.len()..].trim_start();
+            } else {
+                // Unclosed trailing pure-protocol block
+                rest = "";
+            }
+            stripped = true;
+            matched = true;
+            break;
+        }
+        if !matched {
+            break;
+        }
+    }
+
+    if let Some(after_open) = rest.strip_prefix("<USER_REQUEST>")
+        && let Some(inner) = after_open.strip_suffix("</USER_REQUEST>")
+    {
+        rest = inner.trim();
+        stripped = true;
+    }
+
+    (rest.trim().to_string(), workflow_cmd, stripped)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrbitSystemEnvelopeMeta {
+    pub kind: Option<String>,
+    pub source_agent_id: Option<String>,
+    pub source_host_id: Option<String>,
+    pub source_title: Option<String>,
+    pub event: Option<String>,
+}
+
+/// Extracts metadata attributes from a leading `<orbit-system ...>` envelope (matching Desktop
+/// `parseOrbitSystemEnvelope` in `agent-message-clean.ts:220-257`, including spaces around `=`).
+pub fn parse_orbit_system_envelope_meta(raw: &str) -> Option<OrbitSystemEnvelopeMeta> {
+    let (after_leading, _, _) = strip_leading_protocol_envelopes(raw);
+    if !after_leading
+        .get(..13)
+        .is_some_and(|p| p.eq_ignore_ascii_case("<orbit-system"))
+    {
+        return None;
+    }
+    if !after_leading
+        .as_bytes()
+        .get(13)
+        .is_some_and(|b| matches!(b, b'>' | b' ' | b'\n' | b'\t' | b'\r'))
+    {
+        return None;
+    }
+    let gt = after_leading.find('>')?;
+    let opening = &after_leading[13..gt];
+    Some(OrbitSystemEnvelopeMeta {
+        kind: parse_orbit_system_attr(opening, "kind"),
+        source_agent_id: parse_orbit_system_attr(opening, "source-agent-id"),
+        source_host_id: parse_orbit_system_attr(opening, "source-host-id"),
+        source_title: parse_orbit_system_attr(opening, "source-agent-title"),
+        event: parse_orbit_system_attr(opening, "event"),
+    })
+}
+
+fn parse_orbit_system_attr(opening: &str, key: &str) -> Option<String> {
+    let bytes = opening.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+        {
+            i += 1;
+        }
+        let name = &opening[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            if i == name_start {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            continue;
+        }
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != b'"' {
+            i += 1;
+        }
+        let val = &opening[val_start..i];
+        if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+        }
+        if name == key {
+            let unescaped = unescape_basic_xml_entities(val);
+            let trimmed = unescaped.trim();
+            return if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+    }
+    None
+}
+
+fn strip_permission_request_xml(input: &str) -> (String, bool) {
+    let mut current = input.to_string();
+    let mut changed = false;
+    loop {
+        let lower = current.to_ascii_lowercase();
+        let mut search_from = 0usize;
+        let mut found_start: Option<usize> = None;
+        while let Some(rel) = lower[search_from..].find("<permission-request") {
+            let abs = search_from + rel;
+            let after_idx = abs + "<permission-request".len();
+            // Enforce `\b` word boundary so `<permission-requested>` is NEVER truncated.
+            let is_word_boundary = lower
+                .as_bytes()
+                .get(after_idx)
+                .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_'));
+            if is_word_boundary {
+                found_start = Some(abs);
+                break;
+            }
+            search_from = after_idx;
+        }
+        let Some(start) = found_start else {
+            break;
+        };
+        changed = true;
+        if let Some(rel_end) = lower[start..].find("</permission-request>") {
+            let end = start + rel_end + "</permission-request>".len();
+            let mut next = String::with_capacity(current.len());
+            next.push_str(&current[..start]);
+            next.push_str(&current[end..]);
+            current = next;
+        } else {
+            current.truncate(start);
+            break;
+        }
+    }
+    (current.trim().to_string(), changed)
+}
+
+fn strip_agent_header_prefix_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let rest = trimmed
+        .strip_prefix("Agent ")
+        .or_else(|| trimmed.strip_prefix("agent "))?;
+    let mut idx = 0usize;
+    let bytes = rest.as_bytes();
+    while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    if idx == 0 {
+        return None;
+    }
+    let mut tail = rest[idx..].trim_start();
+    if tail.starts_with('(') {
+        let close_paren = tail.find(')')?;
+        tail = tail[close_paren + 1..].trim_start();
+    }
+    let lower = tail.to_ascii_lowercase();
+    for verb in [
+        "finished",
+        "completed",
+        "failed",
+        "canceled",
+        "cancelled",
+        "stopped",
+        "errored",
+        "exited",
+        "needs permission",
+    ] {
+        if let Some(after_verb) = lower.strip_prefix(verb) {
+            let after_orig = &tail[verb.len()..];
+            if after_verb.is_empty() || after_verb == "." {
+                return Some("");
+            }
+            if let Some(after_dot) = after_orig.strip_prefix('.') {
+                return Some(after_dot.trim_start());
+            }
+        }
+    }
+    None
+}
+
+fn is_agent_failed_header_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("agent ") else {
+        return false;
+    };
+    let mut idx = 0usize;
+    let bytes = rest.as_bytes();
+    while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    if idx == 0 {
+        return false;
+    }
+    let mut tail = rest[idx..].trim_start();
+    if tail.starts_with('(') {
+        let Some(close_paren) = tail.rfind(')') else {
+            return false;
+        };
+        tail = tail[close_paren + 1..].trim_start();
+    }
+    tail.starts_with("failed.") || tail.starts_with("errored.")
+}
+
+/// Strips Orbit internal envelope / notification boilerplate (`<orbit-system>`,
+/// `Agent ... finished.`, `Host: ...`, `<agent-response>`, `<permission-request>`,
+/// and internal truncation footers), matching `extractCleanAgentMessageBody` in
+/// `apps/desktop/src/lib/agent-message-clean.ts`.
+pub fn extract_clean_agent_message_body(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let mut text = raw.replace("\r\n", "\n").replace('\r', "\n");
+    text = text.trim().to_string();
+
+    // 1. Unwrap `<orbit-system ...>...</orbit-system>` envelope if present.
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("<orbit-system")
+        && let Some(open_end) = text.find('>')
+    {
+        let inner = &text[open_end + 1..];
+        let inner_trimmed = inner.trim_end();
+        let inner_lower = inner_trimmed.to_ascii_lowercase();
+        let stripped = if inner_lower.ends_with("</orbit-system>") {
+            &inner_trimmed[..inner_trimmed.len() - "</orbit-system>".len()]
+        } else {
+            inner_trimmed
+        };
+        text = unescape_basic_xml_entities(stripped).trim().to_string();
+    } else if lower.contains("<orbit-system") || lower.contains("</orbit-system>") {
+        let mut cleaned = String::with_capacity(text.len());
+        let mut cur = text.as_str();
+        while let Some(pos) = cur.to_ascii_lowercase().find("<orbit-system") {
+            cleaned.push_str(&cur[..pos]);
+            if let Some(gt) = cur[pos..].find('>') {
+                cur = &cur[pos + gt + 1..];
+            } else {
+                cur = "";
+                break;
+            }
+        }
+        cleaned.push_str(cur);
+        text = cleaned
+            .replace("</orbit-system>", "")
+            .replace("</ORBIT-SYSTEM>", "")
+            .trim()
+            .to_string();
+    }
+
+    // 2. Remove `<permission-request>...</permission-request>` blocks.
+    let (without_perm, _) = strip_permission_request_xml(&text);
+    text = without_perm;
+
+    // 3. Extract `<agent-response>` payload while keeping preceding `Error: ...` lines.
+    let lower_after_perm = text.to_ascii_lowercase();
+    if let Some(open_pos) = lower_after_perm.find("<agent-response")
+        && let Some(rel_gt) = text[open_pos..].find('>')
+    {
+        let before = &text[..open_pos];
+        let after_open = &text[open_pos + rel_gt + 1..];
+        let close_pos = after_open.to_ascii_lowercase().find("</agent-response>");
+        let response_inner = match close_pos {
+            Some(idx) => after_open[..idx].trim(),
+            None => after_open.trim(),
+        };
+        let error_lines: Vec<&str> = before
+            .lines()
+            .map(str::trim)
+            .filter(|line| {
+                line.len() > 6
+                    && line
+                        .get(..6)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("error:"))
+                    && !line[6..].trim().is_empty()
+            })
+            .collect();
+        let mut parts: Vec<String> = Vec::new();
+        if !error_lines.is_empty() {
+            parts.push(error_lines.join("\n"));
+        }
+        if !response_inner.is_empty() {
+            parts.push(response_inner.to_string());
+        }
+        text = parts.join("\n\n").trim().to_string();
+    } else {
+        // Strip orphaned `</agent-response>` tags and leading boilerplate headers.
+        text = text
+            .replace("</agent-response>", "")
+            .replace("</AGENT-RESPONSE>", "")
+            .trim()
+            .to_string();
+        let lines: Vec<&str> = text.lines().collect();
+        let mut cursor = 0usize;
+        let mut stripped_header = false;
+        while cursor < lines.len() {
+            let trimmed = lines[cursor].trim();
+            if trimmed.is_empty() {
+                cursor += 1;
+                continue;
+            }
+            if !stripped_header
+                && strip_agent_header_prefix_line(trimmed).is_some_and(|rest| rest.is_empty())
+            {
+                stripped_header = true;
+                cursor += 1;
+                continue;
+            }
+            if stripped_header
+                && trimmed
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("host:"))
+                && !trimmed[5..].trim().is_empty()
+                && !trimmed[5..].trim().contains(char::is_whitespace)
+            {
+                cursor += 1;
+                continue;
+            }
+            if stripped_header {
+                let low = trimmed.to_ascii_lowercase();
+                if low.starts_with("respond with `respond_to_permission`")
+                    || low.starts_with("respond with respond_to_permission")
+                {
+                    cursor += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        text = lines[cursor..].join("\n").trim().to_string();
+        if !stripped_header
+            && let Some(inline_rest) = strip_agent_header_prefix_line(&text)
+            && !inline_rest.is_empty()
+        {
+            text = inline_rest.trim().to_string();
+        }
+    }
+
+    // 4. Strip trailing `[truncated N chars; use get_agent_activity ...]` hint.
+    let lower_trunc = text.to_ascii_lowercase();
+    if let Some(bracket_pos) = lower_trunc.rfind("[truncated ")
+        && lower_trunc[bracket_pos..].contains("use get_agent_activity")
+        && lower_trunc[bracket_pos..].trim_end().ends_with(']')
+    {
+        let without = text[..bracket_pos].trim_end();
+        text = if !without.is_empty() && !without.ends_with("...") && !without.ends_with('…') {
+            format!("{without}…")
+        } else {
+            without.to_string()
+        };
+    }
+
+    while text.contains("\n\n\n") {
+        text = text.replace("\n\n\n", "\n\n");
+    }
+    text.trim().to_string()
+}
+
+/// Classifies an incoming `AgentMessage` into its 3 visibility states and cleaned display text,
+/// mirroring `isDirectAgentPromptBubble` / `isTimelineAgentMessageHidden` in
+/// `apps/desktop/src/lib/turn-delegation-split.ts:71-103`.
+pub fn classify_agent_message(
+    kind: AgentMessageKind,
+    raw_text: &str,
+    event: Option<&str>,
+    has_permission_context: bool,
+) -> (AgentMessageVisibility, Option<String>) {
+    let clean_body = extract_clean_agent_message_body(raw_text);
+    let clean_body_opt = (!clean_body.is_empty()).then_some(clean_body.clone());
+
+    if kind == AgentMessageKind::Heartbeat || has_permission_context {
+        return (AgentMessageVisibility::InlineCard, clean_body_opt);
+    }
+
+    if kind == AgentMessageKind::FinishNotification {
+        let norm_event = event.unwrap_or("").trim().to_ascii_lowercase();
+        let failed = matches!(norm_event.as_str(), "failed" | "error" | "errored")
+            || raw_text.lines().any(is_agent_failed_header_line)
+            || clean_body.lines().any(|line| {
+                let t = line.trim_start();
+                t.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("error:"))
+                    || t.get(..7)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("failed:"))
+            });
+        let vis = if failed {
+            AgentMessageVisibility::InlineCard
+        } else {
+            AgentMessageVisibility::Hidden
+        };
+        return (vis, clean_body_opt);
+    }
+
+    if kind == AgentMessageKind::DirectMessage {
+        let (clean_direct, is_noise) = extract_direct_agent_message_clean_text(raw_text, event);
+        if !is_noise && !clean_direct.is_empty() {
+            return (
+                AgentMessageVisibility::DirectPromptBubble,
+                Some(clean_direct),
+            );
+        }
+        return (AgentMessageVisibility::Hidden, None);
+    }
+
+    (AgentMessageVisibility::Hidden, None)
+}
+
+fn extract_direct_agent_message_clean_text(raw: &str, meta_event: Option<&str>) -> (String, bool) {
+    if raw.trim().is_empty() {
+        return (String::new(), true);
+    }
+    let (after_leading, _, _) = strip_leading_protocol_envelopes(raw);
+    let mut env_kind: Option<String> = None;
+    let mut env_event: Option<String> = None;
+    let mut clean_text = if after_leading
+        .get(..13)
+        .is_some_and(|p| p.eq_ignore_ascii_case("<orbit-system"))
+        && after_leading
+            .as_bytes()
+            .get(13)
+            .is_some_and(|b| matches!(b, b'>' | b' ' | b'\n' | b'\t' | b'\r'))
+        && let Some(gt) = after_leading.find('>')
+    {
+        let opening = &after_leading[13..gt];
+        env_kind = parse_orbit_system_attr(opening, "kind");
+        env_event = parse_orbit_system_attr(opening, "event");
+        let inner = after_leading[gt + 1..].trim_end();
+        let inner_stripped = if inner.to_ascii_lowercase().ends_with("</orbit-system>") {
+            &inner[..inner.len() - "</orbit-system>".len()]
+        } else {
+            inner
+        };
+        let unescaped = unescape_basic_xml_entities(inner_stripped);
+        let (body, _, _) = strip_leading_protocol_envelopes(&unescaped);
+        body
+    } else {
+        after_leading
+    };
+
+    let effective_event = meta_event
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| env_event.map(|e| e.to_ascii_lowercase()))
+        .unwrap_or_default();
+
+    if matches!(
+        env_kind.as_deref(),
+        Some("agent-notification" | "heartbeat")
+    ) || matches!(
+        effective_event.as_str(),
+        "finished"
+            | "completed"
+            | "canceled"
+            | "cancelled"
+            | "stopped"
+            | "heartbeat"
+            | "finish_notification"
+    ) {
+        return (String::new(), true);
+    }
+
+    if clean_text
+        .to_ascii_lowercase()
+        .contains("<permission-request")
+    {
+        let (stripped, _) = strip_permission_request_xml(&clean_text);
+        clean_text = stripped;
+    }
+
+    let trimmed = clean_text.trim();
+    if trimmed.is_empty() {
+        (String::new(), true)
+    } else {
+        (trimmed.to_string(), false)
+    }
+}
+
+/// Cleans a `UserPrompt` into `(display_text, slash_directive)`, stripping Orbit protocol
+/// envelopes and legacy attachment/diff wrappers while extracting leading slash directives.
+pub fn clean_user_prompt_presentation(
+    raw: &str,
+    badges: &[orbit_protocol::PromptBadge],
+) -> (String, Option<String>) {
+    let (display_text, directive, _) = clean_user_prompt_presentation_with_badges(raw, badges);
+    (display_text, directive)
+}
+
+/// Cleans a `UserPrompt` into `(display_text, slash_directive, inferred_badges)`.
+/// Existing `badges` are never mutated; when `badges` is empty and exact legacy attachment/diff
+/// wrapper lines are stripped, `inferred_badges` preserves their visible metadata.
+pub fn clean_user_prompt_presentation_with_badges(
+    raw: &str,
+    badges: &[orbit_protocol::PromptBadge],
+) -> (String, Option<String>, Vec<orbit_protocol::PromptBadge>) {
+    const LEGACY_PLAN_PREFIX: &str = "Analyze the relevant codebase and propose a concise step-by-step plan before making edits:";
+    const LEGACY_REVIEW_PROMPT: &str = "Review the uncommitted working tree changes for bugs, edge cases, and architectural consistency.";
+
+    let badge_slash = badges
+        .iter()
+        .find(|b| b.kind == "slash" && !b.label.trim().is_empty())
+        .map(|b| normalize_slash_directive(&b.label));
+
+    let (mut working, mut directive, _) = strip_leading_protocol_envelopes(raw);
+    if working
+        .get(..13)
+        .is_some_and(|p| p.eq_ignore_ascii_case("<orbit-system"))
+    {
+        let (direct_text, is_noise) = extract_direct_agent_message_clean_text(&working, None);
+        if is_noise {
+            return (String::new(), badge_slash.or(directive), Vec::new());
+        }
+        working = direct_text;
+    }
+
+    let mut inferred_badges: Vec<orbit_protocol::PromptBadge> = Vec::new();
+    if badges.is_empty() {
+        let (stripped, legacy_badges) = strip_legacy_user_prompt_wrappers_with_badges(&working);
+        working = stripped;
+        inferred_badges = legacy_badges;
+        if let Some(after) = working.strip_prefix(LEGACY_PLAN_PREFIX) {
+            working = after.trim().to_string();
+            if directive.is_none() {
+                directive = Some("/plan".to_string());
+            }
+        } else if working == LEGACY_REVIEW_PROMPT {
+            working.clear();
+            if directive.is_none() {
+                directive = Some("/review".to_string());
+            }
+        }
+    }
+
+    let mut final_directive =
+        badge_slash.or_else(|| directive.map(|d| normalize_slash_directive(&d)));
+
+    // Escaped leading slash (`\/goal ...`) stays verbatim as plain text (not a directive).
+    if let Some(after_escape) = working.strip_prefix("\\/") {
+        return (format!("/{after_escape}"), final_directive, inferred_badges);
+    }
+
+    if let Some((cmd, rest)) = extract_leading_slash_command(&working) {
+        match final_directive.as_deref() {
+            None => {
+                final_directive = Some(cmd);
+                working = rest;
+            }
+            Some(existing) if existing.eq_ignore_ascii_case(&cmd) => {
+                working = rest;
+            }
+            Some(_) => {}
+        }
+    }
+
+    (working.trim().to_string(), final_directive, inferred_badges)
+}
+
+fn normalize_slash_directive(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn extract_leading_slash_command(text: &str) -> Option<(String, String)> {
+    let trimmed = text.trim_start();
+    let after_slash = trimmed.strip_prefix('/')?;
+    let mut end = 0usize;
+    for (idx, ch) in after_slash.char_indices() {
+        if ch.is_whitespace() {
+            break;
+        }
+        if idx == 0 && !ch.is_ascii_alphabetic() {
+            return None;
+        }
+        if !(ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
+            return None;
+        }
+        end = idx + ch.len_utf8();
+    }
+    if end == 0 {
+        return None;
+    }
+    let cmd = format!("/{}", &after_slash[..end]);
+    let rest = after_slash[end..].trim().to_string();
+    Some((cmd, rest))
+}
+
+fn parse_single_backtick_path(after_colon: &str) -> Option<&str> {
+    let trimmed = after_colon.trim();
+    let inner = trimmed.strip_prefix('`')?.strip_suffix('`')?;
+    if inner.is_empty() || inner.contains('`') {
+        return None;
+    }
+    Some(inner)
+}
+
+fn parse_referenced_workspace_files_list(after_colon: &str) -> Option<Vec<&str>> {
+    let trimmed = after_colon.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut paths: Vec<&str> = Vec::new();
+    for segment in trimmed.split(',') {
+        let token = segment.trim();
+        let inner = token.strip_prefix('`')?.strip_suffix('`')?;
+        if inner.is_empty() || inner.contains('`') {
+            return None;
+        }
+        let cleaned = inner.strip_prefix('@').unwrap_or(inner);
+        if cleaned.is_empty() {
+            return None;
+        }
+        paths.push(cleaned);
+    }
+    if paths.is_empty() { None } else { Some(paths) }
+}
+
+fn path_basename(raw_path: &str) -> String {
+    raw_path
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(raw_path)
+        .to_string()
+}
+
+fn strip_legacy_user_prompt_wrappers_with_badges(
+    input: &str,
+) -> (String, Vec<orbit_protocol::PromptBadge>) {
+    let lines: Vec<&str> = input.lines().collect();
+    let mut kept: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut inferred_badges: Vec<orbit_protocol::PromptBadge> = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        let single_attach: Option<(&str, &str)> = trimmed
+            .strip_prefix("Attached image file:")
+            .map(|r| ("image", r))
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("Attached PDF file:")
+                    .map(|r| ("pdf", r))
+            })
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("Attached audio file:")
+                    .map(|r| ("audio", r))
+            })
+            .or_else(|| {
+                trimmed
+                    .strip_prefix("Attached video file:")
+                    .map(|r| ("video", r))
+            })
+            .or_else(|| trimmed.strip_prefix("Attached file:").map(|r| ("file", r)));
+        if let Some((kind, after_colon)) = single_attach
+            && let Some(raw_path) = parse_single_backtick_path(after_colon)
+        {
+            inferred_badges.push(orbit_protocol::PromptBadge {
+                kind: kind.to_string(),
+                label: path_basename(raw_path),
+                path: Some(raw_path.to_string()),
+            });
+            i += 1;
+            continue;
+        }
+        if let Some(after_colon) = trimmed.strip_prefix("Referenced workspace files:")
+            && let Some(paths) = parse_referenced_workspace_files_list(after_colon)
+        {
+            for raw_path in paths {
+                inferred_badges.push(orbit_protocol::PromptBadge {
+                    kind: "file".to_string(),
+                    label: path_basename(raw_path),
+                    path: Some(raw_path.to_string()),
+                });
+            }
+            i += 1;
+            continue;
+        }
+        if trimmed.starts_with('>') {
+            let after_gt = trimmed.trim_start_matches('>').trim_start();
+            let lower_after = after_gt.to_ascii_lowercase();
+            if lower_after == "context: inspect staged git changes."
+                || lower_after == "context: inspect working tree git changes."
+            {
+                inferred_badges.push(orbit_protocol::PromptBadge {
+                    kind: "git_diff".to_string(),
+                    label: if lower_after.contains("staged") {
+                        "Staged Diff".to_string()
+                    } else {
+                        "Working Tree Diff".to_string()
+                    },
+                    path: None,
+                });
+                i += 1;
+                continue;
+            }
+            let fence_line = lines.get(i + 1).map(|l| l.trim()).unwrap_or("");
+            let matches_diff_fence = (after_gt == "Working Tree Diff:"
+                || after_gt == "Staged Diff:")
+                && fence_line == "```diff";
+            let matches_terminal_fence = after_gt.ends_with("lines:")
+                && !after_gt[..after_gt.len() - 1].contains(':')
+                && fence_line == "```text";
+            let matches_ref_fence = after_gt.starts_with("Reference `")
+                && after_gt.ends_with("`:")
+                && fence_line.starts_with("```");
+            if matches_diff_fence || matches_terminal_fence || matches_ref_fence {
+                if matches_diff_fence {
+                    inferred_badges.push(orbit_protocol::PromptBadge {
+                        kind: "git_diff".to_string(),
+                        label: after_gt.trim_end_matches(':').to_string(),
+                        path: None,
+                    });
+                } else if matches_terminal_fence {
+                    inferred_badges.push(orbit_protocol::PromptBadge {
+                        kind: "terminal".to_string(),
+                        label: after_gt.trim_end_matches(':').trim().to_string(),
+                        path: None,
+                    });
+                } else if matches_ref_fence
+                    && let Some(loc) = after_gt
+                        .strip_prefix("Reference `")
+                        .and_then(|s| s.strip_suffix("`:"))
+                {
+                    inferred_badges.push(orbit_protocol::PromptBadge {
+                        kind: "quote".to_string(),
+                        label: path_basename(loc),
+                        path: Some(loc.to_string()),
+                    });
+                }
+                i += 2;
+                while i < lines.len() && !lines[i].trim().starts_with("```") {
+                    i += 1;
+                }
+                if i < lines.len() {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        kept.push(line);
+        i += 1;
+    }
+    (kept.join("\n").trim().to_string(), inferred_badges)
 }
 
 fn build_live_segments(
@@ -2212,11 +3463,12 @@ fn build_live_segments(
 ) -> Vec<TurnLiveSegmentView> {
     let mut raw_segments: Vec<TurnLiveSegmentView> = Vec::new();
     let mut step_buf: Vec<TimelineItemView> = Vec::new();
+    let mut work_ordinal_counter: u32 = 0;
 
-    let flush_steps = |raw_segments: &mut Vec<TurnLiveSegmentView>,
-                       step_buf: &mut Vec<TimelineItemView>,
-                       has_following_content: bool,
-                       following_item: Option<&TimelineItemView>| {
+    let mut flush_steps = |raw_segments: &mut Vec<TurnLiveSegmentView>,
+                           step_buf: &mut Vec<TimelineItemView>,
+                           has_following_content: bool,
+                           following_item: Option<&TimelineItemView>| {
         if step_buf.is_empty() {
             return;
         }
@@ -2251,6 +3503,9 @@ fn build_live_segments(
         let items = std::mem::take(step_buf);
         let group_key = format!("steps-{}", stable_timeline_item_key(&items[0]));
         let summary = summarize_work_items(&items, thought_ms);
+        let fold_hint = Some(compute_step_group_fold_hint(&items));
+        let work_ordinal = work_ordinal_counter;
+        work_ordinal_counter = work_ordinal_counter.saturating_add(1);
         raw_segments.push(TurnLiveSegmentView::StepGroup {
             key: group_key,
             first_seq,
@@ -2262,6 +3517,8 @@ fn build_live_segments(
             latest_activity_ms,
             has_following_content,
             has_running_step,
+            work_ordinal,
+            fold_hint,
         });
     };
 
@@ -4968,6 +6225,7 @@ mod tests {
         ts: i64,
     ) -> TimelineItemView {
         TimelineItemView::ToolCall {
+            turn_id: None,
             seq,
             call_id: format!("tc_{seq}"),
             status,
@@ -5030,6 +6288,7 @@ mod tests {
 
     fn plan_notice(seq: u64, message: &str) -> TimelineItemView {
         TimelineItemView::Notice {
+            turn_id: None,
             seq,
             level: "info".into(),
             message: message.to_owned(),
@@ -5039,10 +6298,14 @@ mod tests {
 
     fn plan_prompt(seq: u64) -> TimelineItemView {
         TimelineItemView::UserPrompt {
+            turn_id: None,
             seq,
             message_id: format!("prompt-{seq}"),
             text: String::new(),
+            display_text: String::new(),
+            slash_directive: None,
             badges: Vec::new(),
+            inferred_badges: Vec::new(),
             blocks: Vec::new(),
             timestamp_ms: None,
         }
@@ -5438,14 +6701,19 @@ mod tests {
         let items = vec![
             TimelineItemView::UserPrompt {
                 seq: 1,
+                turn_id: None,
                 message_id: "m1".into(),
                 text: "Implement stage module".into(),
+                display_text: "Implement stage module".into(),
+                slash_directive: None,
                 badges: Vec::new(),
+                inferred_badges: Vec::new(),
                 blocks: Vec::new(),
                 timestamp_ms: Some(10_000),
             },
             TimelineItemView::AssistantThinking {
                 seq: 2,
+                turn_id: None,
                 item_id: "th1".into(),
                 text: "### Planning\nLet's design [stage.rs](file:///src/stage.rs) carefully."
                     .into(),
@@ -5453,6 +6721,7 @@ mod tests {
             },
             TimelineItemView::AssistantMessage {
                 seq: 3,
+                turn_id: None,
                 item_id: "a1".into(),
                 text: "Done!".into(),
                 streaming: false,
@@ -5462,9 +6731,13 @@ mod tests {
             // Turn 2: running tool call + unresolved permission & question
             TimelineItemView::UserPrompt {
                 seq: 4,
+                turn_id: None,
                 message_id: "m2".into(),
                 text: "Edit lib.rs".into(),
+                display_text: "Edit lib.rs".into(),
+                slash_directive: None,
                 badges: Vec::new(),
+                inferred_badges: Vec::new(),
                 blocks: Vec::new(),
                 timestamp_ms: Some(20_000),
             },
@@ -5481,6 +6754,7 @@ mod tests {
             ),
             TimelineItemView::PermissionRequest {
                 seq: 6,
+                turn_id: None,
                 request_id: "perm_1".into(),
                 title: "Allow command".into(),
                 detail: ToolCallDetail::Shell {
@@ -5497,6 +6771,7 @@ mod tests {
             },
             TimelineItemView::QuestionRequest {
                 seq: 7,
+                turn_id: None,
                 request_id: "q_1".into(),
                 questions: vec![QuestionItem {
                     id: "q1".into(),
@@ -5543,20 +6818,26 @@ mod tests {
         let items = vec![
             TimelineItemView::UserPrompt {
                 seq: 1,
+                turn_id: None,
                 message_id: "m1".into(),
                 text: "Start task".into(),
+                display_text: "Start task".into(),
+                slash_directive: None,
                 badges: Vec::new(),
+                inferred_badges: Vec::new(),
                 blocks: Vec::new(),
                 timestamp_ms: Some(1_000),
             },
             TimelineItemView::AssistantThinking {
                 seq: 2,
+                turn_id: None,
                 item_id: "th1".into(),
                 text: "## Inspecting codebase\nChecking modules".into(),
                 timestamp_ms: Some(2_000),
             },
             TimelineItemView::AssistantMessage {
                 seq: 3,
+                turn_id: None,
                 item_id: "a1".into(),
                 text: "Interim reply at http://0.0.0.0:5173/app!".into(),
                 streaming: false,
@@ -5565,12 +6846,14 @@ mod tests {
             },
             TimelineItemView::Notice {
                 seq: 4,
+                turn_id: None,
                 level: "wakeup".into(),
                 message: "Resumed from background timer".into(),
                 timestamp_ms: Some(6_000),
             },
             TimelineItemView::Notice {
                 seq: 5,
+                turn_id: None,
                 level: "info".into(),
                 message: "Compacted conversation history".into(),
                 timestamp_ms: Some(7_000),
@@ -5656,6 +6939,7 @@ mod tests {
             read_seq: 0,
             is_unread: false,
             queued_prompts: Vec::new(),
+            rejected_queue_ids: Vec::new(),
             handle: None,
             cluster_suggestion: None,
             worktree_branch: None,
@@ -5691,12 +6975,14 @@ mod tests {
         let initial = vec![
             TimelineItemView::AssistantThinking {
                 seq: 1,
+                turn_id: None,
                 item_id: "think_1".into(),
                 text: "Scanning modules".into(),
                 timestamp_ms: Some(1_000),
             },
             TimelineItemView::AssistantMessage {
                 seq: 2,
+                turn_id: None,
                 item_id: "msg_1".into(),
                 text: "| A | B |\n| - | - |\n| 1 | 2".into(),
                 streaming: true,
@@ -5707,11 +6993,13 @@ mod tests {
         let updated = vec![
             TimelineItemView::AssistantThinking {
                 seq: 10,
+                turn_id: None,
                 item_id: "think_1".into(),
                 text: "Scanning modules deeply".into(),
                 timestamp_ms: Some(1_000),
             },
             TimelineItemView::AssistantMessage {
+                turn_id: None,
                 seq: 11,
                 item_id: "msg_1".into(),
                 text: "| A | B |\n| - | - |\n| 1 | 2 |\n\nMore trailing text...".into(),
@@ -5831,6 +7119,7 @@ Log: file:///tmp/spoofed.log\n";
             read_seq: 0,
             is_unread: false,
             queued_prompts: Vec::new(),
+            rejected_queue_ids: Vec::new(),
             handle: None,
             cluster_suggestion: None,
             worktree_branch: None,
@@ -5860,6 +7149,7 @@ Log: file:///tmp/spoofed.log\n";
 
         // 1 genuine running background shell command (structured metadata)
         items.push(TimelineItemView::ToolCall {
+            turn_id: None,
             seq: 20,
             call_id: "bg_shell_1".into(),
             status: ToolCallStatus::Running,
@@ -5882,6 +7172,7 @@ Log: file:///tmp/spoofed.log\n";
 
         // Duplicate update for same task_id must deduplicate
         items.push(TimelineItemView::ToolCall {
+            turn_id: None,
             seq: 21,
             call_id: "wake_tool_21".into(),
             status: ToolCallStatus::Running,
@@ -5905,6 +7196,7 @@ Log: file:///tmp/spoofed.log\n";
         // 1 genuine running non-shell background tool (e.g., long-running video generation tool)
         items.push(TimelineItemView::ToolCall {
             seq: 22,
+            turn_id: None,
             call_id: "bg_gen_1".into(),
             status: ToolCallStatus::Running,
             summary_title: "generate_video".into(),
@@ -5925,6 +7217,7 @@ Log: file:///tmp/spoofed.log\n";
         // Completed background task must NOT remain in active background_tasks
         items.push(TimelineItemView::ToolCall {
             seq: 23,
+            turn_id: None,
             call_id: "bg_done".into(),
             status: ToolCallStatus::Completed,
             summary_title: "Run shell".into(),
@@ -6079,6 +7372,7 @@ Log: file:///tmp/spoofed.log\n";
             read_seq: 0,
             is_unread: false,
             queued_prompts: Vec::new(),
+            rejected_queue_ids: Vec::new(),
             handle: None,
             cluster_suggestion: None,
             worktree_branch: None,
@@ -6105,6 +7399,7 @@ Log: file:///tmp/spoofed.log\n";
             // Legacy misclassified `manage_subagents` entry (empty prompt, generic "subagent" role)
             TimelineItemView::ToolCall {
                 seq: 1,
+                turn_id: None,
                 call_id: "call_manage".into(),
                 status: ToolCallStatus::Completed,
                 summary_title: "Run manage_subagents".into(),
@@ -6122,6 +7417,7 @@ Log: file:///tmp/spoofed.log\n";
             // actual subagent runs asynchronously with a provider UUID.
             TimelineItemView::ToolCall {
                 seq: 2,
+                turn_id: None,
                 call_id: "call_invoke_1".into(),
                 status: ToolCallStatus::Completed,
                 summary_title: "Run invoke_subagent".into(),
@@ -6138,6 +7434,7 @@ Log: file:///tmp/spoofed.log\n";
             // Legacy `invoke_subagent` entry without extracted conversationId (matches by title)
             TimelineItemView::ToolCall {
                 seq: 3,
+                turn_id: None,
                 call_id: "call_invoke_2".into(),
                 status: ToolCallStatus::Completed,
                 summary_title: "Run invoke_subagent".into(),
@@ -6154,6 +7451,7 @@ Log: file:///tmp/spoofed.log\n";
             // Background timer started on call_a and completed on call_b with same task_id
             TimelineItemView::ToolCall {
                 seq: 4,
+                turn_id: None,
                 call_id: "call_timer_start".into(),
                 status: ToolCallStatus::Running,
                 summary_title: "Run schedule".into(),
@@ -6172,6 +7470,7 @@ Log: file:///tmp/spoofed.log\n";
             },
             TimelineItemView::ToolCall {
                 seq: 5,
+                turn_id: None,
                 call_id: "call_timer_end".into(),
                 status: ToolCallStatus::Completed,
                 summary_title: "Run schedule".into(),
@@ -6327,6 +7626,7 @@ Log: file:///tmp/spoofed.log\n";
             read_seq: 10,
             is_unread: true,
             queued_prompts: Vec::new(),
+            rejected_queue_ids: Vec::new(),
             handle: None,
             cluster_suggestion: None,
             worktree_branch: None,
@@ -6338,6 +7638,7 @@ Log: file:///tmp/spoofed.log\n";
 
         let items = vec![TimelineItemView::ToolCall {
             seq: 11,
+            turn_id: None,
             call_id: "call_tauri_dev".into(),
             status: ToolCallStatus::Running,
             summary_title: "Run shell".into(),
@@ -6400,14 +7701,19 @@ Log: file:///tmp/spoofed.log\n";
         let items = vec![
             TimelineItemView::UserPrompt {
                 seq: 1,
+                turn_id: None,
                 message_id: "u_1".into(),
                 text: "Run parallel tracks and merge".into(),
+                display_text: "Run parallel tracks and merge".into(),
+                slash_directive: None,
                 badges: Vec::new(),
+                inferred_badges: Vec::new(),
                 blocks: Vec::new(),
                 timestamp_ms: Some(1_000),
             },
             TimelineItemView::AssistantMessage {
                 seq: 2,
+                turn_id: None,
                 item_id: "a_1".into(),
                 text: "Launching reviewer subagent now.".into(),
                 streaming: false,
@@ -6427,6 +7733,7 @@ Log: file:///tmp/spoofed.log\n";
                 2_500,
             ),
             TimelineItemView::AgentMessage {
+                turn_id: None,
                 seq: 4,
                 message_id: "am_fin_1".into(),
                 kind: AgentMessageKind::FinishNotification,
@@ -6434,6 +7741,10 @@ Log: file:///tmp/spoofed.log\n";
                 source_host_id: None,
                 source_title: Some("Reviewer".into()),
                 event: Some("finished".into()),
+                display_source_agent_id: None,
+                display_source_host_id: None,
+                display_source_title: None,
+                display_event: None,
                 text: "Subagent finished with 0 blockers.".into(),
                 permission_context: None,
                 delivery_status: None,
@@ -6442,10 +7753,13 @@ Log: file:///tmp/spoofed.log\n";
                 queued_at_ms: None,
                 dispatched_at_ms: None,
                 settled_at_ms: None,
+                visibility: AgentMessageVisibility::Hidden,
+                clean_text: Some("Subagent finished with 0 blockers.".into()),
                 blocks: Vec::new(),
                 timestamp_ms: Some(5_000),
             },
             TimelineItemView::AgentMessage {
+                turn_id: None,
                 seq: 5,
                 message_id: "am_hb_1".into(),
                 kind: AgentMessageKind::Heartbeat,
@@ -6453,6 +7767,10 @@ Log: file:///tmp/spoofed.log\n";
                 source_host_id: None,
                 source_title: Some("Heartbeat".into()),
                 event: Some("heartbeat".into()),
+                display_source_agent_id: None,
+                display_source_host_id: None,
+                display_source_title: None,
+                display_event: None,
                 text: "Still verifying CI".into(),
                 permission_context: None,
                 delivery_status: None,
@@ -6461,11 +7779,14 @@ Log: file:///tmp/spoofed.log\n";
                 queued_at_ms: None,
                 dispatched_at_ms: None,
                 settled_at_ms: None,
+                visibility: AgentMessageVisibility::InlineCard,
+                clean_text: Some("Still verifying CI".into()),
                 blocks: Vec::new(),
                 timestamp_ms: Some(6_000),
             },
             TimelineItemView::AssistantMessage {
                 seq: 6,
+                turn_id: None,
                 item_id: "a_2".into(),
                 text: "All tracks merged cleanly!".into(),
                 streaming: false,
@@ -6474,6 +7795,7 @@ Log: file:///tmp/spoofed.log\n";
             },
             // Standalone DirectMessage from a peer still starts a new turn
             TimelineItemView::AgentMessage {
+                turn_id: None,
                 seq: 7,
                 message_id: "am_dm_1".into(),
                 kind: AgentMessageKind::DirectMessage,
@@ -6481,6 +7803,10 @@ Log: file:///tmp/spoofed.log\n";
                 source_host_id: None,
                 source_title: Some("backend".into()),
                 event: None,
+                display_source_agent_id: None,
+                display_source_host_id: None,
+                display_source_title: None,
+                display_event: None,
                 text: "API contract updated".into(),
                 permission_context: None,
                 delivery_status: None,
@@ -6489,11 +7815,14 @@ Log: file:///tmp/spoofed.log\n";
                 queued_at_ms: None,
                 dispatched_at_ms: None,
                 settled_at_ms: None,
+                visibility: AgentMessageVisibility::DirectPromptBubble,
+                clean_text: Some("API contract updated".into()),
                 blocks: Vec::new(),
                 timestamp_ms: Some(9_000),
             },
             TimelineItemView::AssistantMessage {
                 seq: 8,
+                turn_id: None,
                 item_id: "a_3".into(),
                 text: "Acknowledged peer update.".into(),
                 streaming: false,
@@ -6577,11 +7906,13 @@ Log: file:///tmp/spoofed.log\n";
             items[0].clone(),
             TimelineItemView::AssistantThinking {
                 seq: 2,
+                turn_id: None,
                 item_id: "th_mid".into(),
                 text: "still thinking".into(),
                 timestamp_ms: Some(2_500),
             },
             TimelineItemView::AgentMessage {
+                turn_id: None,
                 seq: 3,
                 message_id: "am_dm_queued".into(),
                 kind: AgentMessageKind::DirectMessage,
@@ -6589,6 +7920,10 @@ Log: file:///tmp/spoofed.log\n";
                 source_host_id: None,
                 source_title: Some("backend".into()),
                 event: None,
+                display_source_agent_id: None,
+                display_source_host_id: None,
+                display_source_title: None,
+                display_event: None,
                 text: "Queued mid-turn ping".into(),
                 permission_context: None,
                 delivery_status: Some(orbit_protocol::AgentMessageDeliveryStatus::Queued),
@@ -6597,6 +7932,8 @@ Log: file:///tmp/spoofed.log\n";
                 queued_at_ms: Some(3_000),
                 dispatched_at_ms: None,
                 settled_at_ms: None,
+                visibility: AgentMessageVisibility::DirectPromptBubble,
+                clean_text: Some("Queued mid-turn ping".into()),
                 blocks: Vec::new(),
                 timestamp_ms: Some(3_000),
             },
@@ -6828,14 +8165,19 @@ Log: file:///tmp/spoofed.log\n";
         let items = vec![
             TimelineItemView::UserPrompt {
                 seq: 1,
+                turn_id: None,
                 message_id: "u1".into(),
                 text: "Please check https://github.com/danielgaoyy/orbit/pull/43/files and https://docs.rs/tokio/latest/tokio/".into(),
+                display_text: "Please check https://github.com/danielgaoyy/orbit/pull/43/files and https://docs.rs/tokio/latest/tokio/".into(),
+                slash_directive: None,
                 badges: Vec::new(),
+                inferred_badges: Vec::new(),
                 blocks: Vec::new(),
                 timestamp_ms: Some(1_000),
             },
             TimelineItemView::AssistantMessage {
                 seq: 2,
+                turn_id: None,
                 item_id: "a1".into(),
                 text: "Merged [Fix Sidebar Status](https://github.com/danielgaoyy/orbit/pull/43), dev server is at http://localhost:5173/, also see [GitLab MR](https://gitlab.com/acme/platform/core/-/merge_requests/18) and [Rust Book](https://doc.rust-lang.org/book/). Ignored: https://example.com/foo, https://cdn.site.dev/img.png, `https://inline-code.dev/secret` and:\n```ts\nconst api = \"https://code-fence.dev/ignored\";\n```".into(),
                 blocks: Vec::new(),
@@ -6901,9 +8243,13 @@ Log: file:///tmp/spoofed.log\n";
     fn turn_progress_timestamps_distinguish_thinking_stall_from_visible_progress_and_silence() {
         let opener = TimelineItemView::UserPrompt {
             seq: 1,
+            turn_id: None,
             message_id: "u1".into(),
             text: "Do the thing".into(),
+            display_text: "Do the thing".into(),
+            slash_directive: None,
             badges: Vec::new(),
+            inferred_badges: Vec::new(),
             blocks: Vec::new(),
             timestamp_ms: Some(1_000),
         };
@@ -6915,6 +8261,7 @@ Log: file:///tmp/spoofed.log\n";
 
         // 2. Thinking-only updates advance latest_activity_ms, NOT latest_visible_progress_ms
         let thinking = TimelineItemView::AssistantThinking {
+            turn_id: None,
             seq: 2,
             item_id: "th_1".into(),
             text: "Analyzing options continuously...".into(),
@@ -6953,6 +8300,7 @@ Log: file:///tmp/spoofed.log\n";
     fn collects_pending_plan_approval_strictly_from_typed_payload() {
         let typed_exit = TimelineItemView::PermissionRequest {
             seq: 10,
+            turn_id: None,
             request_id: "clp_plan_typed".into(),
             title: "Migration Plan".into(),
             detail: ToolCallDetail::Generic {
@@ -6990,6 +8338,7 @@ Log: file:///tmp/spoofed.log\n";
         // Untyped raw permission without `plan_approval` must NOT be synthesized heuristically
         let untyped = TimelineItemView::PermissionRequest {
             seq: 11,
+            turn_id: None,
             request_id: "clp_untyped".into(),
             title: "Claude wants to use ExitPlanMode".into(),
             detail: ToolCallDetail::Generic {
@@ -7009,6 +8358,7 @@ Log: file:///tmp/spoofed.log\n";
         // Once resolved, pending_plan_approval clears cleanly
         let resolved_exit = TimelineItemView::PermissionRequest {
             seq: 10,
+            turn_id: None,
             request_id: "clp_plan_typed".into(),
             title: "Migration Plan".into(),
             detail: ToolCallDetail::Generic {
@@ -7031,26 +8381,33 @@ Log: file:///tmp/spoofed.log\n";
     fn live_compaction_notice_projects_as_live_then_yields_to_completed_boundary() {
         let prompt = TimelineItemView::UserPrompt {
             seq: 1,
+            turn_id: None,
             message_id: "m1".into(),
             text: "Continue refactoring".into(),
+            display_text: "Continue refactoring".into(),
+            slash_directive: None,
             badges: Vec::new(),
+            inferred_badges: Vec::new(),
             blocks: Vec::new(),
             timestamp_ms: Some(1_000),
         };
         let live_notice = TimelineItemView::Notice {
             seq: 2,
+            turn_id: None,
             level: "compaction_live".into(),
             message: "Compacting context…".into(),
             timestamp_ms: Some(2_000),
         };
         let completed_notice = TimelineItemView::Notice {
             seq: 3,
+            turn_id: None,
             level: "compaction".into(),
             message: "Context compacted automatically (from 142k tokens)".into(),
             timestamp_ms: Some(5_000),
         };
         let dup_completed = TimelineItemView::Notice {
             seq: 4,
+            turn_id: None,
             level: "compaction".into(),
             message: "Context compacted automatically (from 142k tokens)".into(),
             timestamp_ms: Some(5_050),
@@ -7089,14 +8446,19 @@ Log: file:///tmp/spoofed.log\n";
     fn manual_compact_turn_normalizes_auto_compaction_label_and_preserves_tokens() {
         let manual_prompt = TimelineItemView::UserPrompt {
             seq: 10,
+            turn_id: None,
             message_id: "m10".into(),
             text: "/compact".into(),
+            display_text: String::new(),
+            slash_directive: Some("/compact".into()),
             badges: Vec::new(),
+            inferred_badges: Vec::new(),
             blocks: Vec::new(),
             timestamp_ms: Some(10_000),
         };
         let legacy_auto_notice = TimelineItemView::Notice {
             seq: 11,
+            turn_id: None,
             level: "info".into(),
             message: "Context compacted automatically (from 367k tokens)".into(),
             timestamp_ms: Some(12_000),
@@ -7121,14 +8483,19 @@ Log: file:///tmp/spoofed.log\n";
     fn finalize_turn_skips_trailing_empty_finalized_assistant_message() {
         let prompt = TimelineItemView::UserPrompt {
             seq: 1,
+            turn_id: None,
             message_id: "u1".into(),
             text: "Investigate folding".into(),
+            display_text: "Investigate folding".into(),
+            slash_directive: None,
             badges: Vec::new(),
+            inferred_badges: Vec::new(),
             blocks: Vec::new(),
             timestamp_ms: Some(1_000),
         };
         let tool = TimelineItemView::ToolCall {
             seq: 2,
+            turn_id: None,
             call_id: "c1".into(),
             summary_title: "Read stage.rs".into(),
             status: ToolCallStatus::Completed,
@@ -7144,6 +8511,7 @@ Log: file:///tmp/spoofed.log\n";
         };
         let real_reply = TimelineItemView::AssistantMessage {
             seq: 3,
+            turn_id: None,
             item_id: "m1".into(),
             text: "Here are the root causes.".into(),
             blocks: Vec::new(),
@@ -7152,6 +8520,7 @@ Log: file:///tmp/spoofed.log\n";
         };
         let empty_trailing = TimelineItemView::AssistantMessage {
             seq: 4,
+            turn_id: None,
             item_id: "m2".into(),
             text: "   \n\t  ".into(),
             blocks: Vec::new(),
@@ -7188,14 +8557,19 @@ Log: file:///tmp/spoofed.log\n";
         let items = vec![
             TimelineItemView::UserPrompt {
                 seq: 1,
+                turn_id: None,
                 message_id: "u1".into(),
                 text: "First task".into(),
+                display_text: "First task".into(),
+                slash_directive: None,
                 badges: Vec::new(),
+                inferred_badges: Vec::new(),
                 blocks: Vec::new(),
                 timestamp_ms: Some(1_000),
             },
             TimelineItemView::AssistantMessage {
                 seq: 2,
+                turn_id: None,
                 item_id: "a1".into(),
                 text: "First task complete.".into(),
                 blocks: Vec::new(),
@@ -7203,6 +8577,7 @@ Log: file:///tmp/spoofed.log\n";
                 timestamp_ms: Some(2_000),
             },
             TimelineItemView::AgentMessage {
+                turn_id: None,
                 seq: 3,
                 message_id: "am_follow".into(),
                 kind: AgentMessageKind::DirectMessage,
@@ -7210,6 +8585,10 @@ Log: file:///tmp/spoofed.log\n";
                 source_host_id: Some("host_a".into()),
                 source_title: Some("Personal Router".into()),
                 event: None,
+                display_source_agent_id: None,
+                display_source_host_id: None,
+                display_source_title: None,
+                display_event: None,
                 text: "<orbit-system version=\"1\" kind=\"agent-message\" source-agent-id=\"ag_router\">\nRun phase 2 verification\n</orbit-system>".into(),
                 permission_context: None,
                 delivery_status: Some(orbit_protocol::AgentMessageDeliveryStatus::Queued),
@@ -7218,10 +8597,13 @@ Log: file:///tmp/spoofed.log\n";
                 queued_at_ms: Some(3_000),
                 dispatched_at_ms: None,
                 settled_at_ms: None,
+                visibility: AgentMessageVisibility::DirectPromptBubble,
+                clean_text: Some("Run phase 2 verification".into()),
                 blocks: Vec::new(),
                 timestamp_ms: Some(3_000),
             },
             TimelineItemView::AgentMessage {
+                turn_id: None,
                 seq: 4,
                 message_id: "am_noise".into(),
                 kind: AgentMessageKind::DirectMessage,
@@ -7229,6 +8611,10 @@ Log: file:///tmp/spoofed.log\n";
                 source_host_id: Some("host_a".into()),
                 source_title: Some("Personal Router".into()),
                 event: None,
+                display_source_agent_id: None,
+                display_source_host_id: None,
+                display_source_title: None,
+                display_event: None,
                 text: "<orbit-fleet-delta rev=\"2\">\n- w1 idle\n</orbit-fleet-delta>".into(),
                 permission_context: None,
                 delivery_status: Some(orbit_protocol::AgentMessageDeliveryStatus::Settled),
@@ -7237,6 +8623,8 @@ Log: file:///tmp/spoofed.log\n";
                 queued_at_ms: None,
                 dispatched_at_ms: None,
                 settled_at_ms: None,
+                visibility: AgentMessageVisibility::Hidden,
+                clean_text: None,
                 blocks: Vec::new(),
                 timestamp_ms: Some(4_000),
             },
@@ -7257,5 +8645,800 @@ Log: file:///tmp/spoofed.log\n";
             insights.outline_prompts[1].preview,
             "Run phase 2 verification"
         );
+    }
+
+    fn make_simple_prompt(seq: u64, text: &str) -> TimelineItemView {
+        let (display_text, slash_directive) = clean_user_prompt_presentation(text, &[]);
+        TimelineItemView::UserPrompt {
+            turn_id: None,
+            seq,
+            message_id: format!("u_{seq}"),
+            text: text.into(),
+            display_text,
+            slash_directive,
+            badges: Vec::new(),
+            inferred_badges: Vec::new(),
+            blocks: Vec::new(),
+            timestamp_ms: Some(seq as i64 * 1_000),
+        }
+    }
+
+    fn make_simple_reply(seq: u64, text: &str, streaming: bool) -> TimelineItemView {
+        TimelineItemView::AssistantMessage {
+            turn_id: None,
+            seq,
+            item_id: format!("a_{seq}"),
+            text: text.into(),
+            streaming,
+            blocks: Vec::new(),
+            timestamp_ms: Some(seq as i64 * 1_000),
+        }
+    }
+
+    fn make_read_tool_step(seq: u64) -> TimelineItemView {
+        make_tool(
+            seq,
+            ToolCallStatus::Completed,
+            &format!("Read file_{seq}.rs"),
+            ToolCallDetail::FileRead {
+                path: format!("/repo/file_{seq}.rs"),
+                start_line: None,
+                end_line: None,
+            },
+            Vec::new(),
+            seq as i64 * 1_000,
+        )
+    }
+
+    fn make_shell_tool_step(seq: u64, status: ToolCallStatus) -> TimelineItemView {
+        make_tool(
+            seq,
+            status,
+            &format!("cmd_{seq}"),
+            ToolCallDetail::Shell {
+                command: format!("cmd_{seq}"),
+                cwd: None,
+                exit_code: Some(if status == ToolCallStatus::Completed {
+                    0
+                } else {
+                    1
+                }),
+                output_preview: None,
+            },
+            Vec::new(),
+            seq as i64 * 1_000,
+        )
+    }
+
+    fn make_agent_msg(
+        seq: u64,
+        kind: AgentMessageKind,
+        text: &str,
+        event: Option<&str>,
+        with_perm: bool,
+    ) -> TimelineItemView {
+        let (visibility, clean_text) = classify_agent_message(kind, text, event, with_perm);
+        TimelineItemView::AgentMessage {
+            turn_id: None,
+            seq,
+            message_id: format!("am_{seq}"),
+            kind,
+            source_agent_id: Some("ag_src".into()),
+            source_host_id: Some("host_a".into()),
+            source_title: Some("Worker".into()),
+            event: event.map(str::to_string),
+            display_source_agent_id: None,
+            display_source_host_id: None,
+            display_source_title: None,
+            display_event: None,
+            text: text.into(),
+            permission_context: with_perm.then(|| orbit_protocol::PermissionCheckpointRef {
+                agent_id: "ag_src".into(),
+                host_id: Some("host_a".into()),
+                request_id: "req_1".into(),
+                title: "Approve".into(),
+                detail: ToolCallDetail::FileRead {
+                    path: "a.rs".into(),
+                    start_line: None,
+                    end_line: None,
+                },
+                allowed_decisions: vec!["allow_once".into()],
+            }),
+            delivery_status: None,
+            delivery_turn_id: None,
+            blocking_turn_id: None,
+            queued_at_ms: None,
+            dispatched_at_ms: None,
+            settled_at_ms: None,
+            visibility,
+            clean_text,
+            blocks: Vec::new(),
+            timestamp_ms: Some(seq as i64 * 1_000),
+        }
+    }
+
+    #[test]
+    fn fold_hint_respects_threshold_12_and_recent_visible_8_boundaries() {
+        for (step_count, expected_hidden) in [(11usize, 0u32), (12, 0), (13, 5), (25, 17)] {
+            let mut items = vec![make_simple_prompt(1, "Work")];
+            for i in 0..step_count {
+                items.push(make_read_tool_step((i + 2) as u64));
+            }
+            items.push(make_simple_reply((step_count + 2) as u64, "Done.", false));
+
+            let (turns, _, _, _) = process_timeline_for_stage(&items, Some("/repo"));
+            assert_eq!(turns.len(), 1);
+            let hint = turns[0]
+                .fold_hint
+                .as_ref()
+                .expect("fold_hint should be populated");
+            assert_eq!(hint.threshold, 12);
+            assert_eq!(hint.recent_visible, 8);
+            assert_eq!(
+                hint.hidden_count, expected_hidden,
+                "step_count={step_count}"
+            );
+            assert!(hint.is_worked_only_foldable);
+            assert_eq!(hint.trailing_failure_start, None);
+        }
+    }
+
+    #[test]
+    fn fold_hint_worked_only_foldable_truth_table() {
+        // 1. Pure tool steps + final settled reply -> true
+        let pure_tools = vec![
+            make_simple_prompt(1, "Do work"),
+            make_read_tool_step(2),
+            make_shell_tool_step(3, ToolCallStatus::Completed),
+            make_simple_reply(4, "All done.", false),
+        ];
+        let (turns, _, _, _) = process_timeline_for_stage(&pure_tools, Some("/repo"));
+        assert!(
+            turns[0]
+                .fold_hint
+                .as_ref()
+                .expect("hint")
+                .is_worked_only_foldable
+        );
+
+        // 2. Pure thinking-only (no action steps) -> false
+        let thinking_only = vec![
+            make_simple_prompt(1, "Think"),
+            TimelineItemView::AssistantThinking {
+                turn_id: None,
+                seq: 2,
+                item_id: "th1".into(),
+                text: "Reasoning...".into(),
+                timestamp_ms: Some(2_000),
+            },
+            make_simple_reply(3, "Answer.", false),
+        ];
+        let (turns, _, _, _) = process_timeline_for_stage(&thinking_only, Some("/repo"));
+        assert!(
+            !turns[0]
+                .fold_hint
+                .as_ref()
+                .expect("hint")
+                .is_worked_only_foldable
+        );
+
+        // 3. With earlier assistant prose -> false
+        let with_prose = vec![
+            make_simple_prompt(1, "Multi-message"),
+            make_read_tool_step(2),
+            make_simple_reply(3, "Interim analysis.", false),
+            make_read_tool_step(4),
+            make_simple_reply(5, "Final conclusion.", false),
+        ];
+        let (turns, _, _, _) = process_timeline_for_stage(&with_prose, Some("/repo"));
+        assert!(
+            !turns[0]
+                .fold_hint
+                .as_ref()
+                .expect("hint")
+                .is_worked_only_foldable
+        );
+
+        // 4. With notice -> false
+        let with_notice = vec![
+            make_simple_prompt(1, "With notice"),
+            make_read_tool_step(2),
+            TimelineItemView::Notice {
+                seq: 3,
+                turn_id: None,
+                level: "warning".into(),
+                message: "API retry".into(),
+                timestamp_ms: Some(3_000),
+            },
+            make_simple_reply(4, "Final.", false),
+        ];
+        let (turns, _, _, _) = process_timeline_for_stage(&with_notice, Some("/repo"));
+        assert!(
+            !turns[0]
+                .fold_hint
+                .as_ref()
+                .expect("hint")
+                .is_worked_only_foldable
+        );
+
+        // 5. With compaction -> false
+        let with_compaction = vec![
+            make_simple_prompt(1, "With compaction"),
+            make_read_tool_step(2),
+            TimelineItemView::Notice {
+                seq: 3,
+                turn_id: None,
+                level: "compaction".into(),
+                message: "Context compacted".into(),
+                timestamp_ms: Some(3_000),
+            },
+            make_simple_reply(4, "Final.", false),
+        ];
+        let (turns, _, _, _) = process_timeline_for_stage(&with_compaction, Some("/repo"));
+        assert!(
+            !turns[0]
+                .fold_hint
+                .as_ref()
+                .expect("hint")
+                .is_worked_only_foldable
+        );
+
+        // 6. With visible agent_message (failed finish notification) -> false
+        let with_visible_am = vec![
+            make_simple_prompt(1, "With failed worker"),
+            make_read_tool_step(2),
+            make_agent_msg(
+                3,
+                AgentMessageKind::FinishNotification,
+                "Worker crashed",
+                Some("failed"),
+                false,
+            ),
+            make_simple_reply(4, "Final.", false),
+        ];
+        let (turns, _, _, _) = process_timeline_for_stage(&with_visible_am, Some("/repo"));
+        assert!(
+            !turns[0]
+                .fold_hint
+                .as_ref()
+                .expect("hint")
+                .is_worked_only_foldable
+        );
+
+        // 6b. With hidden agent_message (routine finished notification) -> rejoins -> true
+        let with_hidden_am = vec![
+            make_simple_prompt(1, "With routine worker"),
+            make_read_tool_step(2),
+            make_agent_msg(
+                3,
+                AgentMessageKind::FinishNotification,
+                "Worker done",
+                Some("finished"),
+                false,
+            ),
+            make_read_tool_step(4),
+            make_simple_reply(5, "Final.", false),
+        ];
+        let (turns, _, _, _) = process_timeline_for_stage(&with_hidden_am, Some("/repo"));
+        assert!(
+            turns[0]
+                .fold_hint
+                .as_ref()
+                .expect("hint")
+                .is_worked_only_foldable
+        );
+
+        // 7. With promoted milestone (timer create & handoff_worktree) -> false
+        let with_timer = vec![
+            make_simple_prompt(1, "Arm timer"),
+            make_read_tool_step(2),
+            make_tool(
+                3,
+                ToolCallStatus::Completed,
+                "Schedule timer",
+                ToolCallDetail::Generic {
+                    tool_name: "mcp_orbit_orbit_timer".into(),
+                    arguments_json: r#"{"action":"create","duration_seconds":60}"#.into(),
+                },
+                Vec::new(),
+                3_000,
+            ),
+            make_simple_reply(4, "Armed.", false),
+        ];
+        let (turns, _, _, _) = process_timeline_for_stage(&with_timer, Some("/repo"));
+        assert!(
+            !turns[0]
+                .fold_hint
+                .as_ref()
+                .expect("hint")
+                .is_worked_only_foldable
+        );
+
+        let with_handoff = vec![
+            make_simple_prompt(1, "Handoff"),
+            make_tool(
+                2,
+                ToolCallStatus::Completed,
+                "Handoff worktree",
+                ToolCallDetail::Generic {
+                    tool_name: "mcp_orbit_handoff_worktree".into(),
+                    arguments_json: r#"{"direction":"worktree_to_local"}"#.into(),
+                },
+                Vec::new(),
+                2_000,
+            ),
+            make_simple_reply(3, "Done.", false),
+        ];
+        let (turns, _, _, _) = process_timeline_for_stage(&with_handoff, Some("/repo"));
+        assert!(
+            !turns[0]
+                .fold_hint
+                .as_ref()
+                .expect("hint")
+                .is_worked_only_foldable
+        );
+    }
+
+    #[test]
+    fn fold_hint_trailing_failure_start_matches_desktop_semantics() {
+        // 1. All failed/denied -> Some(0)
+        let all_failed = vec![
+            make_shell_tool_step(1, ToolCallStatus::Failed),
+            make_shell_tool_step(2, ToolCallStatus::Denied),
+        ];
+        assert_eq!(
+            find_trailing_unrecovered_failure_start(&all_failed),
+            Some(0)
+        );
+
+        // 2. All recovered by later completed tool -> None
+        let all_recovered = vec![
+            make_read_tool_step(1),
+            make_shell_tool_step(2, ToolCallStatus::Failed),
+            make_read_tool_step(3),
+        ];
+        assert_eq!(
+            find_trailing_unrecovered_failure_start(&all_recovered),
+            None
+        );
+
+        // 3. Mid-recovery followed by trailing failure + trailing thinking -> Some(2)
+        let mid_recovered = vec![
+            make_shell_tool_step(1, ToolCallStatus::Failed),
+            make_read_tool_step(2),
+            make_shell_tool_step(3, ToolCallStatus::Failed),
+            TimelineItemView::AssistantThinking {
+                seq: 4,
+                turn_id: None,
+                item_id: "th4".into(),
+                text: "analyzing failure".into(),
+                timestamp_ms: Some(4_000),
+            },
+        ];
+        assert_eq!(
+            find_trailing_unrecovered_failure_start(&mid_recovered),
+            Some(2)
+        );
+
+        // 4. No tool calls at all -> None
+        let no_tools = vec![TimelineItemView::AssistantThinking {
+            seq: 1,
+            turn_id: None,
+            item_id: "th1".into(),
+            text: "just thinking".into(),
+            timestamp_ms: Some(1_000),
+        }];
+        assert_eq!(find_trailing_unrecovered_failure_start(&no_tools), None);
+
+        // 5. Verified through StageTurnView::fold_hint end-to-end
+        let mut turn_items = vec![make_simple_prompt(1, "Run checks")];
+        turn_items.extend(mid_recovered);
+        let (turns, _, _, _) = process_timeline_for_stage(&turn_items, Some("/repo"));
+        assert_eq!(
+            turns[0]
+                .fold_hint
+                .as_ref()
+                .expect("hint")
+                .trailing_failure_start,
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn agent_message_visibility_three_states_match_desktop_rules() {
+        type VisibilityCase<'a> = (
+            AgentMessageKind,
+            &'a str,
+            Option<&'a str>,
+            bool,
+            AgentMessageVisibility,
+            Option<&'a str>,
+        );
+        let cases: &[VisibilityCase<'_>] = &[
+            // Direct messages -> DirectPromptBubble
+            (
+                AgentMessageKind::DirectMessage,
+                "Please inspect stage.rs",
+                None,
+                false,
+                AgentMessageVisibility::DirectPromptBubble,
+                Some("Please inspect stage.rs"),
+            ),
+            (
+                AgentMessageKind::DirectMessage,
+                "<orbit-system version=\"1\" kind=\"agent-message\" source-agent-id=\"ag_be\">\nSchema &amp; tests updated\n</orbit-system>",
+                None,
+                false,
+                AgentMessageVisibility::DirectPromptBubble,
+                Some("Schema & tests updated"),
+            ),
+            (
+                AgentMessageKind::DirectMessage,
+                "<orbit-fleet-delta rev=\"4\">\n- @w1 running\n</orbit-fleet-delta>\n\nCheck `<orbit-fleet-delta>` handling.",
+                None,
+                false,
+                AgentMessageVisibility::DirectPromptBubble,
+                Some("Check `<orbit-fleet-delta>` handling."),
+            ),
+            // Direct messages that are pure protocol/system noise -> Hidden
+            (
+                AgentMessageKind::DirectMessage,
+                "",
+                None,
+                false,
+                AgentMessageVisibility::Hidden,
+                None,
+            ),
+            (
+                AgentMessageKind::DirectMessage,
+                "<orbit-fleet-state rev=\"1\">\n- a\n</orbit-fleet-state>",
+                None,
+                false,
+                AgentMessageVisibility::Hidden,
+                None,
+            ),
+            (
+                AgentMessageKind::DirectMessage,
+                "<orbit-fleet-delta rev=\"2\">\n- a\n</orbit-fleet-delta>",
+                None,
+                false,
+                AgentMessageVisibility::Hidden,
+                None,
+            ),
+            (
+                AgentMessageKind::DirectMessage,
+                "<orbit-system version=\"1\" kind=\"agent-notification\" event=\"finished\">\nDone\n</orbit-system>",
+                None,
+                false,
+                AgentMessageVisibility::Hidden,
+                None,
+            ),
+            (
+                AgentMessageKind::DirectMessage,
+                "<orbit-system version=\"1\" kind=\"heartbeat\">\nCheck timers\n</orbit-system>",
+                None,
+                false,
+                AgentMessageVisibility::Hidden,
+                None,
+            ),
+            // Heartbeat & permission_context -> InlineCard
+            (
+                AgentMessageKind::Heartbeat,
+                "Checking background build",
+                Some("heartbeat"),
+                false,
+                AgentMessageVisibility::InlineCard,
+                Some("Checking background build"),
+            ),
+            (
+                AgentMessageKind::DirectMessage,
+                "Approve command",
+                None,
+                true,
+                AgentMessageVisibility::InlineCard,
+                Some("Approve command"),
+            ),
+            (
+                AgentMessageKind::FinishNotification,
+                "Needs permission",
+                Some("finished"),
+                true,
+                AgentMessageVisibility::InlineCard,
+                Some("Needs permission"),
+            ),
+            // Routine / canceled finish_notification -> Hidden
+            (
+                AgentMessageKind::FinishNotification,
+                "Agent ag_w1 finished.\n\n<agent-response>All green</agent-response>",
+                Some("finished"),
+                false,
+                AgentMessageVisibility::Hidden,
+                Some("All green"),
+            ),
+            (
+                AgentMessageKind::FinishNotification,
+                "Stopped by user",
+                Some("canceled"),
+                false,
+                AgentMessageVisibility::Hidden,
+                Some("Stopped by user"),
+            ),
+            // Failed finish_notification (by event, header, or Error: line) -> InlineCard
+            (
+                AgentMessageKind::FinishNotification,
+                "Worker crashed",
+                Some("failed"),
+                false,
+                AgentMessageVisibility::InlineCard,
+                Some("Worker crashed"),
+            ),
+            (
+                AgentMessageKind::FinishNotification,
+                "Agent ag_reporter (Reviewer) failed.\n\n<agent-response>Details</agent-response>",
+                None,
+                false,
+                AgentMessageVisibility::InlineCard,
+                Some("Details"),
+            ),
+            (
+                AgentMessageKind::FinishNotification,
+                "Agent ag_reporter (Reviewer) finished.\n\nError: disconnected\n<agent-response>Details</agent-response>",
+                Some("finished"),
+                false,
+                AgentMessageVisibility::InlineCard,
+                Some("Error: disconnected\n\nDetails"),
+            ),
+        ];
+        assert!(cases.len() >= 12);
+
+        for (idx, (kind, text, event, with_perm, expected_vis, expected_clean)) in
+            cases.iter().enumerate()
+        {
+            let (vis, clean) = classify_agent_message(*kind, text, *event, *with_perm);
+            assert_eq!(vis, *expected_vis, "case #{idx} visibility mismatch");
+            assert_eq!(
+                clean.as_deref(),
+                *expected_clean,
+                "case #{idx} clean_text mismatch"
+            );
+        }
+
+        // UserPrompt display_text & slash_directive extraction
+        let (disp, dir) = clean_user_prompt_presentation(
+            "<WORKFLOW_INSTRUCTION command=\"/plan\">steps</WORKFLOW_INSTRUCTION>\n<USER_REQUEST>Build PR-3</USER_REQUEST>",
+            &[],
+        );
+        assert_eq!(disp, "Build PR-3");
+        assert_eq!(dir.as_deref(), Some("/plan"));
+
+        let (disp_raw, dir_raw) = clean_user_prompt_presentation("/review check diff", &[]);
+        assert_eq!(disp_raw, "check diff");
+        assert_eq!(dir_raw.as_deref(), Some("/review"));
+
+        let (disp_esc, dir_esc) = clean_user_prompt_presentation("\\/goal literal text", &[]);
+        assert_eq!(disp_esc, "/goal literal text");
+        assert_eq!(dir_esc, None);
+
+        let (disp_path, dir_path) = clean_user_prompt_presentation("/usr/local/bin/orbit", &[]);
+        assert_eq!(disp_path, "/usr/local/bin/orbit");
+        assert_eq!(dir_path, None);
+
+        // P1-18: ordinary markdown blockquote + fenced code block must never be swallowed
+        let user_md = "> Guidelines:\n```ts\nconst x = 1;\n```";
+        let (disp_md, dir_md) = clean_user_prompt_presentation(user_md, &[]);
+        assert_eq!(disp_md, user_md);
+        assert_eq!(dir_md, None);
+    }
+
+    #[test]
+    fn turn_fold_hint_deserializes_partial_json_with_canonical_defaults() {
+        let empty: TurnFoldHintView = serde_json::from_str("{}").expect("empty object");
+        assert_eq!(empty.threshold, LONG_STEP_LIST_THRESHOLD);
+        assert_eq!(empty.recent_visible, RECENT_VISIBLE_STEP_COUNT);
+        assert_eq!(empty.hidden_count, 0);
+        assert!(!empty.is_worked_only_foldable);
+        assert_eq!(empty.trailing_failure_start, None);
+
+        let partial: TurnFoldHintView =
+            serde_json::from_str(r#"{"hidden_count": 3}"#).expect("partial object");
+        assert_eq!(partial.threshold, 12);
+        assert_eq!(partial.recent_visible, 8);
+        assert_eq!(partial.hidden_count, 3);
+        assert!(!partial.is_worked_only_foldable);
+    }
+
+    #[test]
+    fn display_segments_merges_hidden_separators_and_assigns_per_group_fold_hints() {
+        // Case 1: two StepGroups (7 + 6 = 13) separated only by a hidden routine finish notification
+        let mut items_merged = vec![make_simple_prompt(1, "Run all checks")];
+        let mut seq = 2u64;
+        for _ in 0..7 {
+            items_merged.push(make_read_tool_step(seq));
+            seq += 1;
+        }
+        items_merged.push(TimelineItemView::AgentMessage {
+            turn_id: None,
+            seq,
+            message_id: "hidden-fin".into(),
+            kind: AgentMessageKind::FinishNotification,
+            source_agent_id: Some("ag_w1".into()),
+            source_host_id: Some("h1".into()),
+            source_title: Some("Worker".into()),
+            event: Some("finished".into()),
+            display_source_agent_id: None,
+            display_source_host_id: None,
+            display_source_title: None,
+            display_event: None,
+            text: "Agent ag_w1 finished.\n\n<agent-response>ok</agent-response>".into(),
+            permission_context: None,
+            delivery_status: None,
+            delivery_turn_id: None,
+            blocking_turn_id: None,
+            queued_at_ms: None,
+            dispatched_at_ms: None,
+            settled_at_ms: None,
+            visibility: AgentMessageVisibility::Hidden,
+            clean_text: Some("ok".into()),
+            blocks: Vec::new(),
+            timestamp_ms: Some(seq as i64 * 1_000),
+        });
+        seq += 1;
+        for _ in 0..6 {
+            items_merged.push(make_read_tool_step(seq));
+            seq += 1;
+        }
+        items_merged.push(make_simple_reply(seq, "All green.", false));
+
+        let (turns, _, _, _) = process_timeline_for_stage(&items_merged, Some("/repo"));
+        assert_eq!(turns.len(), 1);
+        let merged_turn = &turns[0];
+        let disp = merged_turn
+            .display_segments
+            .as_ref()
+            .expect("display_segments populated when hidden AgentMessage splits groups");
+        assert_eq!(disp.len(), 2);
+        match &disp[0] {
+            TurnLiveSegmentView::StepGroup {
+                items,
+                work_ordinal,
+                fold_hint,
+                ..
+            } => {
+                assert_eq!(items.len(), 13);
+                assert_eq!(*work_ordinal, 0);
+                let fh = fold_hint.as_ref().expect("segment fold hint");
+                assert_eq!(fh.hidden_count, 5);
+                assert!(!fh.is_worked_only_foldable);
+            }
+            other => panic!("expected merged StepGroup, got {other:?}"),
+        }
+        assert!(
+            merged_turn
+                .fold_hint
+                .as_ref()
+                .expect("turn fold hint")
+                .is_worked_only_foldable
+        );
+
+        // Case 2: two 13-step StepGroups separated by a visible InlineCard -> independent work_ordinal 0 and 1
+        let mut items_split = vec![make_simple_prompt(1, "Two stages")];
+        let mut s2 = 2u64;
+        for _ in 0..13 {
+            items_split.push(make_read_tool_step(s2));
+            s2 += 1;
+        }
+        items_split.push(TimelineItemView::AgentMessage {
+            turn_id: None,
+            seq: s2,
+            message_id: "visible-err".into(),
+            kind: AgentMessageKind::FinishNotification,
+            source_agent_id: Some("ag_w2".into()),
+            source_host_id: Some("h1".into()),
+            source_title: Some("Worker 2".into()),
+            event: Some("failed".into()),
+            display_source_agent_id: None,
+            display_source_host_id: None,
+            display_source_title: None,
+            display_event: None,
+            text: "Worker failed".into(),
+            permission_context: None,
+            delivery_status: None,
+            delivery_turn_id: None,
+            blocking_turn_id: None,
+            queued_at_ms: None,
+            dispatched_at_ms: None,
+            settled_at_ms: None,
+            visibility: AgentMessageVisibility::InlineCard,
+            clean_text: Some("Worker failed".into()),
+            blocks: Vec::new(),
+            timestamp_ms: Some(s2 as i64 * 1_000),
+        });
+        s2 += 1;
+        for _ in 0..12 {
+            items_split.push(make_read_tool_step(s2));
+            s2 += 1;
+        }
+        items_split.push(make_shell_tool_step(s2, ToolCallStatus::Failed));
+        s2 += 1;
+        items_split.push(make_simple_reply(s2, "Done with error.", false));
+
+        let (split_turns, _, _, _) = process_timeline_for_stage(&items_split, Some("/repo"));
+        let st = &split_turns[0];
+        assert!(st.display_segments.is_none());
+        assert!(
+            !st.fold_hint
+                .as_ref()
+                .expect("turn fold hint")
+                .is_worked_only_foldable
+        );
+        let step_groups: Vec<_> = st
+            .live_segments
+            .iter()
+            .filter_map(|seg| match seg {
+                TurnLiveSegmentView::StepGroup {
+                    work_ordinal,
+                    fold_hint,
+                    items,
+                    ..
+                } => Some((*work_ordinal, fold_hint.as_ref(), items.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(step_groups.len(), 2);
+        assert_eq!(step_groups[0].0, 0);
+        assert_eq!(step_groups[0].2, 13);
+        assert_eq!(step_groups[0].1.expect("fh0").hidden_count, 5);
+        assert_eq!(step_groups[0].1.expect("fh0").trailing_failure_start, None);
+        assert_eq!(step_groups[1].0, 1);
+        assert_eq!(step_groups[1].2, 13);
+        assert_eq!(step_groups[1].1.expect("fh1").hidden_count, 5);
+        assert_eq!(
+            step_groups[1].1.expect("fh1").trailing_failure_start,
+            Some(12)
+        );
+    }
+
+    #[test]
+    fn p1_2_agent_message_clean_envelope_meta_and_timer_milestone_parity() {
+        // 1. Whitespace around `=` in kind = "agent-notification" must still classify as Hidden
+        let (vis, clean) = classify_agent_message(
+            AgentMessageKind::DirectMessage,
+            "<orbit-system version = \"1\" kind = \"agent-notification\" event = \"finished\">\nAll done\n</orbit-system>",
+            None,
+            false,
+        );
+        assert_eq!(vis, AgentMessageVisibility::Hidden);
+        assert_eq!(clean, None);
+
+        // 2. Literal `<permission-requested>` must NOT be truncated
+        let literal = "Please keep <permission-requested> in this example.";
+        let (vis_lit, clean_lit) =
+            classify_agent_message(AgentMessageKind::DirectMessage, literal, None, false);
+        assert_eq!(vis_lit, AgentMessageVisibility::DirectPromptBubble);
+        assert_eq!(clean_lit.as_deref(), Some(literal));
+
+        // 3. Envelope source metadata extraction for cross-host navigation
+        let meta = parse_orbit_system_envelope_meta(
+            "<orbit-system version=\"1\" kind=\"agent-message\" source-agent-id=\"ag_remote\" source-host-id=\"host_eu\" source-agent-title=\"Reviewer\" event=\"review\">\nLGTM\n</orbit-system>",
+        )
+        .expect("envelope meta");
+        assert_eq!(meta.source_agent_id.as_deref(), Some("ag_remote"));
+        assert_eq!(meta.source_host_id.as_deref(), Some("host_eu"));
+        assert_eq!(meta.source_title.as_deref(), Some("Reviewer"));
+        assert_eq!(meta.event.as_deref(), Some("review"));
+
+        // 4. Timer milestone with `"action": null, "duration_seconds": 5`
+        let timer_tool = make_tool(
+            2,
+            ToolCallStatus::Completed,
+            "Orbit timer",
+            ToolCallDetail::Generic {
+                tool_name: "mcp_orbit_orbit_timer".into(),
+                arguments_json: r#"{"action":null,"duration_seconds":5}"#.into(),
+            },
+            Vec::new(),
+            2_000,
+        );
+        assert!(is_promoted_state_change_milestone(&timer_tool));
     }
 }

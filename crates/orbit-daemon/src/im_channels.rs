@@ -5084,6 +5084,9 @@ mod tests {
                 created_at: Utc::now(),
             })
             .await;
+        let _mock_cmd_rx = orchestrator
+            .attach_mock_live_agent_for_test("ag_live_1")
+            .await;
         assert!(orchestrator.has_pending_permissions("ag_live_1").await);
 
         // 1. Unallowlisted user trying `/approve` is rejected (default-deny)
@@ -5279,6 +5282,9 @@ mod tests {
         assert_eq!(resp_tampered.status(), StatusCode::UNAUTHORIZED);
 
         // 5. Signed type=3 button approval resolves pending permission
+        let _mock_cmd_rx = orchestrator
+            .attach_mock_live_agent_for_test("ag_dc_1")
+            .await;
         orchestrator
             .insert_pending_permission_for_test(PendingPermissionSummary {
                 agent_id: "ag_dc_1".into(),
@@ -5561,6 +5567,9 @@ mod tests {
             })
             .expect("save dc binding");
 
+        let _mock_cmd_rx = orchestrator
+            .attach_mock_live_agent_for_test("ag_dc_auth")
+            .await;
         orchestrator
             .insert_pending_permission_for_test(PendingPermissionSummary {
                 agent_id: "ag_dc_auth".into(),

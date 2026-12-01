@@ -402,4 +402,45 @@ impl OrbitHarmonyCore {
     pub fn summarize_agent(&self, host_id: String, agent_id: String) {
         self.facade.summarize_agent(host_id, agent_id)
     }
+
+    #[napi]
+    pub fn compact_agent_context_json(
+        &self,
+        host_id: String,
+        agent_id: String,
+    ) -> AsyncTask<MobileRpcTask<()>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.compact_agent_context_json(&host_id, &agent_id)
+        })
+    }
+
+    #[napi]
+    pub fn get_context_occupancy_json(
+        &self,
+        host_id: String,
+        agent_id: String,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.get_context_occupancy_json(&host_id, &agent_id)
+        })
+    }
+
+    #[napi]
+    pub fn preview_rewind_agent_json(
+        &self,
+        host_id: String,
+        agent_id: String,
+        to_seq: i64,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.preview_rewind_agent_json(&host_id, &agent_id, to_seq.max(0) as u64)
+        })
+    }
+
+    #[napi]
+    pub fn update_agent_json(&self, req_json: String) -> Result<()> {
+        self.facade
+            .update_agent_json(&req_json)
+            .map_err(Error::from_reason)
+    }
 }

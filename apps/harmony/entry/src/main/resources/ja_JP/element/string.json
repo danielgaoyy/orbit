@@ -178,6 +178,10 @@
     { "name": "sidebar_needs_attention", "value": "要確認" },
     { "name": "sidebar_pinned", "value": "ピン留め" },
     { "name": "sidebar_projects", "value": "プロジェクト" },
-    { "name": "settings_upgrade_daemon", "value": "デーモンをリモート更新" }
+    { "name": "settings_upgrade_daemon", "value": "デーモンをリモート更新" },
+    { "name": "stage_stalled_hint", "value": "2分以上進捗がありません" },
+    { "name": "stage_thinking_active", "value": "思考中…" },
+    { "name": "stage_thinking_prefix", "value": "思考中" },
+    { "name": "stage_thought_settled", "value": "思考" }
   ]
 }

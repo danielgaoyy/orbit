@@ -3,7 +3,7 @@
 //! Uses `ohos-rs` (`napi-ohos` + `ThreadsafeFunction`) on HarmonyOS targets to drive ArkTS `@ObservedV2`
 //! state models, while remaining 100% buildable and testable on macOS/Linux host toolchains.
 
-mod dto;
+pub mod dto;
 mod events;
 mod facade;
 #[cfg(target_env = "ohos")]
@@ -373,6 +373,72 @@ mod tests {
         assert!(
             facade
                 .cancel_workflow_run_json(r#"{"host_id":"host_parity","run_id":"wf1"}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn pr3_facade_send_behavior_update_agent_and_rpc_error_paths() {
+        let facade = OhosCoreFacade::open_in_memory().expect("open");
+        // Valid send_prompt_with_behavior_json payloads (steer / queue / interrupt) pass
+        // payload/behavior validation and return Ack-awaited host error on an offline/unknown
+        // host instead of silently succeeding before daemon confirmation (R6-04).
+        for behavior in ["steer", "queue", "interrupt"] {
+            let req = serde_json::json!({
+                "host_id": "host_pr3",
+                "agent_id": "ag_pr3",
+                "prompt": "Check build",
+                "display_prompt": "Check build",
+                "badges_json": "[]",
+                "behavior": behavior
+            })
+            .to_string();
+            let err = facade
+                .send_prompt_with_behavior_json(&req)
+                .expect_err("Ack-awaited send_prompt_with_behavior_json must reject unknown host");
+            assert!(
+                err.contains("not found") || err.contains("disconnected"),
+                "expected host connectivity error after valid behavior parse, got: {err}"
+            );
+        }
+        // Invalid behavior string returns a clean validation error before dispatch
+        let invalid_err = facade
+            .send_prompt_with_behavior_json(
+                r#"{"host_id":"host_pr3","agent_id":"ag_pr3","prompt":"x","behavior":"invalid"}"#,
+            )
+            .expect_err("invalid behavior must fail");
+        assert!(invalid_err.contains("unsupported active turn behavior"));
+        // update_agent_json parses all optional fields cleanly
+        facade
+            .update_agent_json(
+                r#"{"host_id":"host_pr3","agent_id":"ag_pr3","title":"Renamed","model":"claude-opus-4-7","effort":"high","fast_mode":false,"mode":"auto"}"#,
+            )
+            .expect("update_agent_json");
+        // Optimistic agent returns empty occupancy breakdown without error
+        let opt_occ = facade
+            .get_context_occupancy_json("host_pr3", "opt_123")
+            .expect("opt occupancy");
+        assert!(opt_occ.contains("\"occupancy_percent\":0.0"));
+        // Offline host RPCs return clean Err (never panic)
+        assert!(
+            facade
+                .compact_agent_context_json("host_missing", "ag_1")
+                .is_err()
+        );
+        assert!(
+            facade
+                .preview_rewind_agent_json("host_missing", "ag_1", 10)
+                .is_err()
+        );
+        // R38-05: control operation status query returns not_found for blank op_id and clean Err for offline host
+        let empty_ctrl = facade
+            .get_control_operation_status_json("host_missing", "   ")
+            .expect("blank op_id returns not_found view");
+        assert!(empty_ctrl.contains("\"found\":false"));
+        assert!(empty_ctrl.contains("\"aggregate_status\":\"not_found\""));
+        assert!(
+            facade
+                .get_control_operation_status_json("host_missing", "ctrl_r38_05")
                 .is_err()
         );
     }

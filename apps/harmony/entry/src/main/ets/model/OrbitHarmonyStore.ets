@@ -169,7 +169,7 @@ import { OrbitDiagramSvgCache } from '../components/stage/DiagramSvgCache';
 import {
   buildDiagramLightboxHtml,
   buildMathLightboxHtml
-} from '../components/stage/OrbitWebviewHost';
+} from '../components/stage/OrbitLightboxHtml';
 import {
   ActiveTurnSendBehavior,
   ServerQueueItemSyncState,
@@ -872,14 +872,9 @@ export class OrbitHarmonyStore {
   private draftPrefsFilePath: string = '';
   private appCacheDir: string = '';
 
-  // PR-3 Stage & Composer State (Clock, Lightbox, Occupancy, Goal Shelf)
+  // PR-3 Stage & Composer State (Clock, Occupancy, Goal Shelf)
   @Trace public liveClockSec: number = Math.floor(Date.now() / 1000);
   @Trace public dismissedGoalIds: string[] = [];
-  @Trace public webviewLightboxVisible: boolean = false;
-  @Trace public webviewLightboxTitle: string = '';
-  @Trace public webviewLightboxKind: 'diagram' | 'math' = 'diagram';
-  @Trace public webviewLightboxHtml: string = '';
-  @Trace public webviewLightboxSource: string = '';
   @Trace public contextOccupancy: ContextOccupancyBreakdownDto | null = null;
   @Trace public contextOccupancyHostId: string = '';
   @Trace public contextOccupancyAgentId: string = '';
@@ -2843,16 +2838,42 @@ export class OrbitHarmonyStore {
     source: string,
     svg: string,
     title: string = ''
-  ): void {
-    this.shellStore.openModal({
+  ): number {
+    const html = svg.trim().length > 0
+      ? buildDiagramLightboxHtml(svg, this.palette.isDark)
+      : '';
+    const presentationId = this.shellStore.openModal({
       kind: 'diagram_viewer',
       title: title,
       diagramKind: kind,
       diagramLanguage: language,
       diagramSource: source,
-      diagramSvg: svg
+      diagramSvg: svg,
+      lightboxContentKind: 'diagram',
+      lightboxHtml: html
     });
     this.triggerHapticPreset('selection');
+    return presentationId;
+  }
+
+  public handlePageBackPress(): boolean {
+    if (this.shellStore.isModalSheetPresented) {
+      this.shellStore.closeModal();
+      return true;
+    }
+    if (this.showModelPickerSheet) {
+      this.showModelPickerSheet = false;
+      return true;
+    }
+    if (this.shellStore.breakpoint === 'sm' && this.sidePanelStore.isOpen) {
+      this.sidePanelStore.dismissPanel();
+      return true;
+    }
+    if (this.shellStore.breakpoint === 'sm' && this.shellStore.sidebarOpen) {
+      this.shellStore.sidebarOpen = false;
+      return true;
+    }
+    return false;
   }
 
   public scanQrAndPair(context: common.Context | undefined): void {
@@ -15476,32 +15497,44 @@ export class OrbitHarmonyStore {
     svg: string,
     source: string,
     isDark: boolean
-  ): void {
+  ): number {
     if (svg.trim().length === 0) {
-      return;
+      return 0;
     }
-    this.webviewLightboxKind = 'diagram';
-    this.webviewLightboxTitle = title;
-    this.webviewLightboxSource = source;
-    this.webviewLightboxHtml = buildDiagramLightboxHtml(svg, isDark);
-    this.webviewLightboxVisible = true;
+    const presentationId = this.shellStore.openModal({
+      kind: 'diagram_viewer',
+      title: title,
+      diagramSource: source,
+      diagramSvg: svg,
+      lightboxContentKind: 'diagram',
+      lightboxHtml: buildDiagramLightboxHtml(svg, isDark)
+    });
     this.triggerHapticPreset('selection');
+    return presentationId;
   }
 
-  public openMathLightbox(tex: string, mathMl: string, isDark: boolean): void {
-    this.webviewLightboxKind = 'math';
-    this.webviewLightboxTitle = 'Formula';
-    this.webviewLightboxSource = tex;
-    this.webviewLightboxHtml = buildMathLightboxHtml(tex, mathMl, isDark);
-    this.webviewLightboxVisible = true;
+  public openMathLightbox(tex: string, mathMl: string, isDark: boolean): number {
+    const presentationId = this.shellStore.openModal({
+      kind: 'diagram_viewer',
+      title: 'Formula',
+      diagramSource: tex,
+      diagramSvg: '',
+      lightboxContentKind: 'math',
+      lightboxHtml: buildMathLightboxHtml(tex, mathMl, isDark)
+    });
     this.triggerHapticPreset('selection');
+    return presentationId;
   }
 
-  public closeWebviewLightbox(): void {
-    if (this.webviewLightboxVisible) {
-      this.webviewLightboxVisible = false;
+  public closeWebviewLightbox(presentationId?: number): boolean {
+    if (presentationId !== undefined && presentationId > 0) {
+      return this.shellStore.closeModalByPresentationId(presentationId);
     }
-    this.webviewLightboxHtml = '';
+    if (this.shellStore.isLightboxPresented) {
+      this.shellStore.closeModal();
+      return true;
+    }
+    return false;
   }
 
   public isActiveAgentAwaitingPermission(): boolean {

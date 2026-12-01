@@ -167,12 +167,12 @@ export struct DiagramBlockView {
     if (svg.length === 0) {
       return;
     }
-    this.store.triggerHapticPreset('action');
-    this.store.openDiagramLightbox(
-      this.headerLabel,
-      svg,
+    this.store.openDiagramViewerModal(
+      this.diagramKind,
+      this.diagramLanguage,
       this.diagramSource,
-      this.store.palette.isDark
+      svg,
+      this.headerLabel
     );
   }
 

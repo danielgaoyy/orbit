@@ -1,43 +1,62 @@
 import { webview } from '@kit.ArkWeb';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitTokens, orbitTextMeta, orbitTextMono } from '../../theme/OrbitTokens';
 import { OrbitCopyIconButton } from '../common/OrbitCommonControls';
 import { buildDiagramLightboxHtml, buildMathLightboxHtml } from './OrbitLightboxHtml';
 
 export { buildDiagramLightboxHtml, buildMathLightboxHtml };
 
+/**
+ * Sole lazy WebView Lightbox content component in the HarmonyOS app.
+ * Mounted ONLY inside `OrbitModalContentRouter`'s unified `diagram_viewer` full-screen Lightbox
+ * route (coordinated by `OrbitShellStore` with immutable `presentationId`) so scrolling lists
+ * retain zero `<Web>` instances and there is never a parallel secondary `bindSheet`.
+ */
 @ComponentV2
-struct OrbitWebviewLightboxContent {
+export struct OrbitWebviewHost {
   @Param title: string = '';
   @Param kind: 'diagram' | 'math' = 'diagram';
   @Param htmlContent: string = '';
+  @Param diagramSvg: string = '';
   @Param sourceText: string = '';
-  @Param onClose: () => void = () => {};
+  @Event onClose: () => void = () => {};
 
-  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  @Local private store: OrbitHarmonyStore = orbitRuntime();
   private webCtrl: webview.WebviewController = new webview.WebviewController();
   private attached: boolean = false;
   private lastLoadedHtml: string = '';
 
-  @Monitor('htmlContent')
-  onHtmlChanged(_mon: IMonitor): void {
+  @Monitor('htmlContent', 'diagramSvg', 'kind', 'store.palette')
+  onContentChanged(_mon: IMonitor): void {
     this.loadLatestHtml();
   }
 
+  private resolveEffectiveHtml(): string {
+    if (this.htmlContent.length > 0) {
+      return this.htmlContent;
+    }
+    if (this.diagramSvg.length > 0) {
+      return buildDiagramLightboxHtml(this.diagramSvg, this.store.palette.isDark);
+    }
+    return '';
+  }
+
   private loadLatestHtml(): void {
-    if (!this.attached || this.htmlContent.length === 0 || this.htmlContent === this.lastLoadedHtml) {
+    const html = this.resolveEffectiveHtml();
+    if (!this.attached || html.length === 0 || html === this.lastLoadedHtml) {
       return;
     }
-    this.lastLoadedHtml = this.htmlContent;
+    this.lastLoadedHtml = html;
     try {
-      this.webCtrl.loadData(this.htmlContent, 'text/html', 'UTF-8');
+      this.webCtrl.loadData(html, 'text/html', 'UTF-8');
     } catch (_err) {
-      // Ignore lifecycle races when closing sheet
+      // Ignore transient lifecycle errors while dismissing the Lightbox
     }
   }
 
   build() {
-    Column() {
+    Column({ space: 0 }) {
       Row({ space: OrbitTokens.SPACE_SM }) {
         Column({ space: 2 }) {
           Text(this.title.length > 0 ? this.title : (this.kind === 'math' ? 'Formula' : 'Diagram'))
@@ -53,8 +72,9 @@ struct OrbitWebviewLightboxContent {
         if (this.sourceText.length > 0) {
           OrbitCopyIconButton({
             content: this.sourceText,
-            toastLabel: this.kind === 'math' ? 'Copied LaTeX' : 'Copied diagram source',
-            accessibilityLabel: $r('app.string.action_copy'),
+            accessibilityLabel: this.kind === 'math'
+              ? $r('app.string.action_copy')
+              : $r('app.string.diagram_copy_source_a11y'),
             buttonSize: OrbitTokens.HIT_COMPACT
           })
         }
@@ -66,17 +86,18 @@ struct OrbitWebviewLightboxContent {
         }
         .width(OrbitTokens.HIT_COMPACT)
         .height(OrbitTokens.HIT_COMPACT)
+        .padding(0)
         .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText('Close Lightbox')
+        .accessibilityText($r('app.string.action_close'))
         .onClick(() => {
           this.onClose();
         })
       }
       .width('100%')
       .padding({
-        left: OrbitTokens.SPACE_LG,
-        right: OrbitTokens.SPACE_MD,
-        top: OrbitTokens.SPACE_SM,
+        left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+        right: OrbitTokens.SPACE_MD + this.store.safeRightVp,
+        top: OrbitTokens.SPACE_SM + this.store.safeTopVp,
         bottom: OrbitTokens.SPACE_SM
       })
       .border({
@@ -84,60 +105,36 @@ struct OrbitWebviewLightboxContent {
         color: this.store.palette.hairline
       })
 
-      Web({ src: '', controller: this.webCtrl })
-        .javaScriptAccess(false)
-        .zoomAccess(true)
-        .backgroundColor(Color.Transparent)
-        .layoutWeight(1)
+      if (this.resolveEffectiveHtml().length > 0) {
+        Web({ src: '', controller: this.webCtrl })
+          .javaScriptAccess(false)
+          .zoomAccess(true)
+          .backgroundColor(Color.Transparent)
+          .layoutWeight(1)
+          .width('100%')
+          .onControllerAttached(() => {
+            this.attached = true;
+            this.lastLoadedHtml = '';
+            this.loadLatestHtml();
+          })
+      } else {
+        Scroll() {
+          Text(this.sourceText)
+            .attributeModifier(orbitTextMono(this.store.palette.fgPrimary))
+            .copyOption(CopyOptions.LocalDevice)
+            .width('100%')
+            .padding(OrbitTokens.SPACE_LG)
+        }
         .width('100%')
-        .onControllerAttached(() => {
-          this.attached = true;
-          this.lastLoadedHtml = '';
-          this.loadLatestHtml();
-        })
+        .layoutWeight(1)
+      }
     }
     .width('100%')
     .height('100%')
     .backgroundColor(this.store.palette.canvas)
-  }
-}
-
-/**
- * Globally unique lazy WebView Lightbox host mounted once at the workspace root.
- * Instantiates `<Web>` ONLY while the Lightbox sheet is open and tears it down
- * immediately upon dismissal so scrolling lists keep zero `<Web>` instances.
- */
-@ComponentV2
-export struct OrbitWebviewHost {
-  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
-
-  @Builder
-  private buildLightboxSheet() {
-    if (this.store.webviewLightboxVisible) {
-      OrbitWebviewLightboxContent({
-        title: this.store.webviewLightboxTitle,
-        kind: this.store.webviewLightboxKind,
-        htmlContent: this.store.webviewLightboxHtml,
-        sourceText: this.store.webviewLightboxSource,
-        onClose: () => {
-          this.store.closeWebviewLightbox();
-        }
-      })
-    }
-  }
-
-  build() {
-    Column()
-      .width('100%')
-      .height('100%')
-      .hitTestBehavior(HitTestMode.None)
-      .bindSheet($$this.store.webviewLightboxVisible, this.buildLightboxSheet(), {
-        detents: [SheetSize.LARGE],
-        dragBar: true,
-        backgroundColor: this.store.palette.canvas,
-        onDisappear: () => {
-          this.store.closeWebviewLightbox();
-        }
-      })
+    .expandSafeArea(
+      [SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
+      [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END]
+    )
   }
 }

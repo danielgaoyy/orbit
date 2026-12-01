@@ -31,6 +31,8 @@ export interface OrbitModalRoute {
   diagramLanguage?: string;
   diagramSource?: string;
   diagramSvg?: string;
+  lightboxContentKind?: 'diagram' | 'math';
+  lightboxHtml?: string;
 }
 
 export type OrbitShortcutAction =
@@ -66,6 +68,24 @@ export const ORBIT_KEYCODE_META_RIGHT: number = 2077;
 
 export function isLightboxModalKind(kind: OrbitModalRouteKind | undefined): boolean {
   return kind === 'image_viewer' || kind === 'diagram_viewer';
+}
+
+export function syncCompactSidePanelSheetHost(
+  host: OrbitSerializedSheetHost,
+  useCompactSheetHost: boolean,
+  isSidePanelOpen: boolean,
+  isModalSheetPresented: boolean
+): boolean {
+  const wantSmSheet =
+    useCompactSheetHost &&
+    isSidePanelOpen &&
+    !isModalSheetPresented;
+  if (wantSmSheet) {
+    host.requestOpen();
+  } else {
+    host.requestClose();
+  }
+  return host.boundOpen;
 }
 
 export type OrbitSheetLifecycleState = 'idle' | 'presenting' | 'dismissing';

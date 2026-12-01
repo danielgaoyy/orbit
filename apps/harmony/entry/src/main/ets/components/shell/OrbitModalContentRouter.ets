@@ -1,14 +1,11 @@
-import { webview } from '@kit.ArkWeb';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitModalRoute } from '../../model/stores/OrbitShellStore';
 import {
   OrbitTokens,
   orbitTextMeta,
-  orbitTextMono,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
-import { OrbitCopyIconButton } from '../common/OrbitCommonControls';
 import { ContextPickerSheet } from '../composer/ContextPickerSheet';
 import { ArchivedSessionsSheet } from '../sheets/ArchivedSessionsSheet';
 import { DirectoryBrowserSheet } from '../sheets/DirectoryBrowserSheet';
@@ -20,21 +17,7 @@ import { WorkspaceScriptsSheet } from '../sheets/WorkspaceScriptsSheet';
 import { CreateWorkspaceV2Sheet } from '../sheets/CreateWorkspaceV2Sheet';
 import { RenameWorkspaceSheet } from '../sheets/RenameWorkspaceSheet';
 import { PersonalAgentBriefingPanel } from '../personal-agent/PersonalAgentBriefingPanel';
-
-function buildDiagramViewerHtml(svg: string, isDark: boolean): string {
-  const fgHex = isDark ? '#F1F2F7' : '#14161D';
-  return [
-    '<!doctype html>',
-    '<html><head><meta charset="utf-8">',
-    '<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">',
-    '<style>',
-    `html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: transparent; color: ${fgHex}; overflow: auto; font-family: sans-serif; }`,
-    '.wrap { width: 100%; min-height: 100%; display: flex; align-items: center; justify-content: center; box-sizing: border-box; padding: 16px; }',
-    'svg { display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; }',
-    '</style></head>',
-    `<body><div class="wrap">${svg}</div></body></html>`
-  ].join('\n');
-}
+import { OrbitWebviewHost } from '../stage/OrbitWebviewHost';
 
 @ComponentV2
 struct OrbitImageViewerContent {
@@ -116,114 +99,9 @@ struct OrbitImageViewerContent {
   }
 }
 
-@ComponentV2
-struct OrbitDiagramViewerContent {
-  @Param title: string = 'Diagram';
-  @Param diagramSource: string = '';
-  @Param diagramSvg: string = '';
-  @Event onClose: () => void = () => {};
-
-  private webCtrl: webview.WebviewController = new webview.WebviewController();
-  private attached: boolean = false;
-  private lastHtml: string = '';
-  private readonly store: OrbitHarmonyStore = orbitRuntime();
-
-  private syncWebHtml(): void {
-    if (!this.attached || this.diagramSvg.length === 0) {
-      return;
-    }
-    const html = buildDiagramViewerHtml(this.diagramSvg, this.store.palette.isDark);
-    if (html === this.lastHtml) {
-      return;
-    }
-    this.lastHtml = html;
-    try {
-      this.webCtrl.loadData(html, 'text/html', 'UTF-8');
-    } catch (_err) {
-      // Ignore transient lifecycle errors
-    }
-  }
-
-  build() {
-    Column({ space: 0 }) {
-      Row({ space: OrbitTokens.SPACE_SM }) {
-        Text(this.title.length > 0 ? this.title : 'Diagram')
-          .attributeModifier(orbitTextMono(this.store.palette.fgPrimary, FontWeight.Medium))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
-
-        if (this.diagramSource.length > 0) {
-          OrbitCopyIconButton({
-            content: this.diagramSource,
-            accessibilityLabel: $r('app.string.diagram_copy_source_a11y'),
-            buttonSize: OrbitTokens.HIT_COMPACT
-          })
-        }
-
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(16)
-            .fontColor([this.store.palette.iconPrimary])
-        }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
-        .padding(0)
-        .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText($r('app.string.action_close'))
-        .onClick(() => {
-          this.onClose();
-        })
-      }
-      .width('100%')
-      .padding({
-        left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
-        right: OrbitTokens.SPACE_MD + this.store.safeRightVp,
-        top: OrbitTokens.SPACE_SM + this.store.safeTopVp,
-        bottom: OrbitTokens.SPACE_SM
-      })
-      .border({
-        width: { bottom: OrbitTokens.HAIRLINE },
-        color: this.store.palette.hairline
-      })
-
-      if (this.diagramSvg.length > 0) {
-        Web({ src: '', controller: this.webCtrl })
-          .javaScriptAccess(false)
-          .zoomAccess(true)
-          .backgroundColor(Color.Transparent)
-          .layoutWeight(1)
-          .width('100%')
-          .onControllerAttached(() => {
-            this.attached = true;
-            this.lastHtml = '';
-            this.syncWebHtml();
-          })
-      } else {
-        Scroll() {
-          Text(this.diagramSource)
-            .attributeModifier(orbitTextMono(this.store.palette.fgPrimary))
-            .copyOption(CopyOptions.LocalDevice)
-            .width('100%')
-            .padding(OrbitTokens.SPACE_LG)
-        }
-        .width('100%')
-        .layoutWeight(1)
-      }
-    }
-    .width('100%')
-    .height('100%')
-    .backgroundColor(this.store.palette.canvas)
-    .expandSafeArea(
-      [SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
-      [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END]
-    )
-  }
-}
-
 /**
- * Single Modal Content Router rendered inside AdaptiveWorkspace's sole `bindSheet`.
- * Handles all 8 `OrbitModalRouteKind` destinations without stacked sheet anchors.
+ * Single Modal Content Router rendered inside AdaptiveWorkspace's sole `bindSheet`
+ * and full-screen Lightbox host (`image_viewer` / `diagram_viewer` for diagrams & formulas).
  */
 @ComponentV2
 export struct OrbitModalContentRouter {
@@ -339,10 +217,12 @@ export struct OrbitModalContentRouter {
           }
         })
       } else {
-        OrbitDiagramViewerContent({
-          title: this.route.title ?? 'Diagram',
-          diagramSource: this.route.diagramSource ?? '',
+        OrbitWebviewHost({
+          title: this.route.title ?? (this.route.lightboxContentKind === 'math' ? 'Formula' : 'Diagram'),
+          kind: this.route.lightboxContentKind ?? 'diagram',
+          htmlContent: this.route.lightboxHtml ?? '',
           diagramSvg: this.route.diagramSvg ?? '',
+          sourceText: this.route.diagramSource ?? '',
           onClose: () => {
             const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
             this.onClose(id);

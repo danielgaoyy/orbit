@@ -74,6 +74,12 @@ import {
   rollbackQueueOrderPreservingNewItems,
   shouldShowLocalQueueMirrorItem
 } from '../../../main/ets/components/composer/ComposerDispatchLogic';
+import { OrbitHarmonyStore } from '../../../main/ets/model/OrbitHarmonyStore';
+import {
+  OrbitSerializedSheetHost,
+  syncCompactSidePanelSheetHost
+} from '../../../main/ets/model/stores/OrbitShellStore';
+import { OrbitSidePanelTab } from '../../../main/ets/model/stores/OrbitSidePanelStore';
 
 function emptyWorkCounts(): TurnWorkCountsDto {
   return {
@@ -1658,6 +1664,186 @@ export default function orbitPr3Test(): void {
       expect(notFound.found).assertFalse();
       expect(notFound.aggregate_status).assertEqual('not_found');
       expect(notFound.items.length).assertEqual(0);
+    });
+
+    it('routesDiagramAndMathLightboxThroughSingleModalAndYieldsCompactSidePanelOnBack', 0, (): void => {
+      // PM-01 regression: on a 390 vp compact phone window with an open side panel
+      // (subagent or Markdown file preview), expanding a diagram or formula MUST route through
+      // OrbitShellStore's unified `diagram_viewer` Lightbox modal so:
+      // 1) the compact side-panel sheet immediately yields (`boundOpen === false`, zero dual-sheet),
+      // 2) production `Index.onBackPress()` (`handlePageBackPress`) closes the Lightbox and
+      //    preserves side-panel open intent so the panel restores cleanly,
+      // 3) stale `presentationId` close/disappear callbacks NEVER dismiss a newer Lightbox or Sheet.
+      const store = new OrbitHarmonyStore();
+      store.updateWindowSize(390, 844);
+      expect(store.shellStore.breakpoint).assertEqual('sm');
+
+      const mdTab: OrbitSidePanelTab = {
+        tabId: 'file::h1::/repo::README.md',
+        kind: 'file',
+        hostId: 'h1',
+        agentId: 'ag_1',
+        cwd: '/repo',
+        path: 'README.md',
+        parentHostId: null,
+        title: 'README.md',
+        closable: true
+      };
+      store.sidePanelStore.openTab(mdTab, { source: 'user', activate: true });
+      const smHost = new OrbitSerializedSheetHost();
+
+      // Initial state: compact side panel open, no modal route active.
+      expect(
+        syncCompactSidePanelSheetHost(
+          smHost,
+          true,
+          store.sidePanelStore.isOpen,
+          store.shellStore.isModalSheetPresented
+        )
+      ).assertTrue();
+      const panelPresId1 = smHost.activePresentationId;
+      expect(panelPresId1 > 0).assertTrue();
+      expect(smHost.onAppear(panelPresId1)).assertTrue();
+      expect(store.shellStore.modalRoute === null).assertTrue();
+      expect(store.shellStore.isModalSheetPresented).assertFalse();
+      expect(store.isSidePanelActuallyVisible()).assertTrue();
+
+      // 1. Diagram expand path (same store entry called by DiagramBlockView.openLightbox).
+      const diagramSvg = '<svg viewBox="0 0 100 40"><rect width="100" height="40"/></svg>';
+      const diagId = store.openDiagramViewerModal(
+        'mermaid',
+        'mermaid',
+        'graph TD; A-->B',
+        diagramSvg,
+        'Mermaid'
+      );
+      expect(diagId > 0).assertTrue();
+      expect(store.shellStore.modalRoute?.kind ?? '').assertEqual('diagram_viewer');
+      expect(store.shellStore.modalRoute?.lightboxContentKind ?? '').assertEqual('diagram');
+      expect(store.shellStore.modalRoute?.diagramSvg ?? '').assertEqual(diagramSvg);
+      expect(store.shellStore.modalRoute?.lightboxHtml ?? '').assertContain(diagramSvg);
+      expect(store.shellStore.isLightboxPresented).assertTrue();
+      expect(store.shellStore.isSheetModalPresented).assertFalse();
+      expect(store.shellStore.isModalSheetPresented).assertTrue();
+      expect(store.shellStore.activeLightboxPresentationId).assertEqual(diagId);
+      expect(store.isSidePanelActuallyVisible()).assertFalse();
+
+      // Compact side panel immediately yields (no dual-sheet parallel binding) while retaining open intent.
+      expect(
+        syncCompactSidePanelSheetHost(
+          smHost,
+          true,
+          store.sidePanelStore.isOpen,
+          store.shellStore.isModalSheetPresented
+        )
+      ).assertFalse();
+      expect(smHost.boundOpen).assertFalse();
+      expect(store.sidePanelStore.isOpen).assertTrue();
+
+      // Production Index.onBackPress() closes Lightbox and preserves side-panel open intent.
+      expect(store.handlePageBackPress()).assertTrue();
+      expect(store.shellStore.isLightboxPresented).assertFalse();
+      expect(store.shellStore.isModalSheetPresented).assertFalse();
+      expect(store.shellStore.modalRoute === null).assertTrue();
+      expect(store.shellStore.activeLightboxPresentationId).assertEqual(0);
+      expect(store.sidePanelStore.isOpen).assertTrue();
+      expect(store.isSidePanelActuallyVisible()).assertTrue();
+
+      // Once the yielded panel sheet completes native disappear, compact panel restores cleanly.
+      expect(smHost.onDisappear(panelPresId1)).assertFalse();
+      expect(
+        syncCompactSidePanelSheetHost(
+          smHost,
+          true,
+          store.sidePanelStore.isOpen,
+          store.shellStore.isModalSheetPresented
+        )
+      ).assertTrue();
+      const panelPresId2 = smHost.activePresentationId;
+      expect(panelPresId2 > panelPresId1).assertTrue();
+      expect(smHost.onAppear(panelPresId2)).assertTrue();
+
+      // 2. Formula (Math) expand path (same store entry called by RichMarkdownView).
+      const mathMl = '<math><mfrac><mn>1</mn><mn>2</mn></mfrac></math>';
+      const mathId = store.openMathLightbox('\\frac{1}{2}', mathMl, true);
+      expect(mathId > diagId).assertTrue();
+      expect(store.shellStore.modalRoute?.kind ?? '').assertEqual('diagram_viewer');
+      expect(store.shellStore.modalRoute?.lightboxContentKind ?? '').assertEqual('math');
+      expect(store.shellStore.modalRoute?.diagramSource ?? '').assertEqual('\\frac{1}{2}');
+      expect(store.shellStore.modalRoute?.lightboxHtml ?? '').assertContain(mathMl);
+      expect(store.shellStore.isLightboxPresented).assertTrue();
+      expect(store.shellStore.isSheetModalPresented).assertFalse();
+      expect(store.shellStore.isModalSheetPresented).assertTrue();
+      expect(store.shellStore.activeLightboxPresentationId).assertEqual(mathId);
+      expect(store.isSidePanelActuallyVisible()).assertFalse();
+
+      // Compact side panel yields immediately on formula expand as well.
+      expect(
+        syncCompactSidePanelSheetHost(
+          smHost,
+          true,
+          store.sidePanelStore.isOpen,
+          store.shellStore.isModalSheetPresented
+        )
+      ).assertFalse();
+      expect(smHost.boundOpen).assertFalse();
+      expect(store.sidePanelStore.isOpen).assertTrue();
+
+      // Back closes formula Lightbox while keeping side-panel open intent intact.
+      expect(store.handlePageBackPress()).assertTrue();
+      expect(store.shellStore.isLightboxPresented).assertFalse();
+      expect(store.shellStore.isModalSheetPresented).assertFalse();
+      expect(store.shellStore.modalRoute === null).assertTrue();
+      expect(store.sidePanelStore.isOpen).assertTrue();
+      expect(smHost.onDisappear(panelPresId2)).assertFalse();
+      expect(
+        syncCompactSidePanelSheetHost(
+          smHost,
+          true,
+          store.sidePanelStore.isOpen,
+          store.shellStore.isModalSheetPresented
+        )
+      ).assertTrue();
+
+      // 3. Stale presentationId disappear/close callbacks MUST NOT dismiss a newer Lightbox or Sheet.
+      const swapDiagId = store.openDiagramLightbox(
+        'Arch',
+        '<svg><circle r="5"/></svg>',
+        'graph LR; X-->Y',
+        false
+      );
+      expect(swapDiagId > mathId).assertTrue();
+      const swapMathId = store.openMathLightbox('E=mc^2', '<math>E=mc^2</math>', false);
+      expect(swapMathId > swapDiagId).assertTrue();
+      expect(store.shellStore.activeLightboxPresentationId).assertEqual(swapMathId);
+
+      // Late disappear/close from the superseded diagram Lightbox is ignored.
+      expect(store.closeWebviewLightbox(swapDiagId)).assertFalse();
+      expect(store.shellStore.closeModalByPresentationId(swapDiagId)).assertFalse();
+      expect(store.shellStore.isLightboxPresented).assertTrue();
+      expect(store.shellStore.activeLightboxPresentationId).assertEqual(swapMathId);
+      expect(store.shellStore.modalRoute?.lightboxContentKind ?? '').assertEqual('math');
+
+      // Matching presentationId closes the active formula Lightbox cleanly.
+      expect(store.closeWebviewLightbox(swapMathId)).assertTrue();
+      expect(store.shellStore.isLightboxPresented).assertFalse();
+      expect(store.shellStore.modalRoute === null).assertTrue();
+
+      // Late Lightbox disappear after opening a standard Sheet MUST NOT dismiss the newer Sheet.
+      const searchSheetId = store.shellStore.openModal({ kind: 'global_search', hostId: 'h1' });
+      expect(store.shellStore.onModalSheetAppear(searchSheetId)).assertTrue();
+      expect(store.closeWebviewLightbox(swapMathId)).assertFalse();
+      expect(store.shellStore.closeModalByPresentationId(swapMathId)).assertFalse();
+      expect(store.shellStore.isSheetModalPresented).assertTrue();
+      expect(store.shellStore.modalRoute?.kind ?? '').assertEqual('global_search');
+
+      // Back closes the standard Sheet first, then a second Back dismisses the 390 vp side panel.
+      expect(store.handlePageBackPress()).assertTrue();
+      expect(store.shellStore.isSheetModalPresented).assertFalse();
+      expect(store.shellStore.onModalSheetDisappear(searchSheetId)).assertFalse();
+      expect(store.sidePanelStore.isOpen).assertTrue();
+      expect(store.handlePageBackPress()).assertTrue();
+      expect(store.sidePanelStore.isOpen).assertFalse();
     });
   });
 }

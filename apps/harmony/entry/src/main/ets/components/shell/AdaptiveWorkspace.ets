@@ -57,7 +57,6 @@ import { PersonalAgentSetupCard } from '../personal-agent/PersonalAgentSetupCard
 import { StreamStage } from '../stage/StreamStage';
 import { PlanReviewCard } from '../stage/PlanReviewCard';
 import { StickyDecisionDock } from '../stage/StickyDecisionDock';
-import { OrbitWebviewHost } from '../stage/OrbitWebviewHost';
 import { OmniComposer } from '../composer/OmniComposer';
 
 const BRIEFING_RAIL_WIDTH_VP: number = 304;
@@ -1325,8 +1324,8 @@ export struct AdaptiveWorkspace {
           backgroundColor: this.modalSheetBgColor()
         })
 
-      // True Full-Screen Edge-to-Edge Lightbox Host for `image_viewer` & `diagram_viewer` (P1-9 + R3-P1-8).
-      // Keyed by `activeLightboxPresentationId` via `ForEach` so consecutive image->diagram swaps
+      // True Full-Screen Edge-to-Edge Lightbox Host for `image_viewer` & `diagram_viewer` (diagrams + math) (P1-9 + R3-P1-8 + PM-01).
+      // Keyed by `activeLightboxPresentationId` via `ForEach` so consecutive image->diagram->math swaps
       // mount a fresh `OrbitModalContentRouter` capturing the new immutable `presentationId`.
       if (this.store.shellStore.isLightboxPresented && this.store.shellStore.modalRoute !== null) {
         Column() {
@@ -1337,6 +1336,9 @@ export struct AdaptiveWorkspace {
                 route: this.store.shellStore.modalRoute,
                 presentationId: lbId,
                 onClose: (id: number) => {
+                  this.shellStore.closeModalByPresentationId(id);
+                },
+                onNativeDisappear: (id: number) => {
                   this.shellStore.closeModalByPresentationId(id);
                 }
               })
@@ -1357,9 +1359,6 @@ export struct AdaptiveWorkspace {
           [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END]
         )
       }
-
-      // Globally unique lazy WebView Lightbox host for Diagrams & Complex MathML
-      OrbitWebviewHost()
     }
     .width('100%')
     .height('100%')

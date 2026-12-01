@@ -2459,6 +2459,8 @@ pub struct AgentOrchestrator {
     pub(crate) memory: crate::memory::MemoryEngine,
     home_dir: PathBuf,
     orbit_exe: PathBuf,
+    #[cfg(test)]
+    orbit_exe_override: std::sync::RwLock<Option<PathBuf>>,
     host_id: String,
     mcp_token: String,
     listen_port: Arc<RwLock<u16>>,
@@ -2664,6 +2666,8 @@ impl AgentOrchestrator {
             memory,
             home_dir,
             orbit_exe,
+            #[cfg(test)]
+            orbit_exe_override: std::sync::RwLock::new(None),
             host_id,
             mcp_token,
             listen_port,
@@ -2790,6 +2794,16 @@ impl AgentOrchestrator {
         for ag in agents {
             guard.remove(&ag.agent_id);
         }
+    }
+
+    fn effective_orbit_exe(&self) -> PathBuf {
+        #[cfg(test)]
+        if let Ok(guard) = self.orbit_exe_override.read()
+            && let Some(ref path) = *guard
+        {
+            return path.clone();
+        }
+        self.orbit_exe.clone()
     }
 
     pub fn are_all_workspace_peers_settled(&self, agent_id: &str) -> bool {
@@ -8054,7 +8068,7 @@ impl AgentOrchestrator {
                             agent_id: summary.agent_id.clone(),
                             provider: summary.provider,
                             executable: PathBuf::from("true"),
-                            orbit_exe: self.orbit_exe.clone(),
+                            orbit_exe: self.effective_orbit_exe(),
                             shim_socket: dummy_sock,
                             runtime_dir: self.claude_runtime_dir(),
                             cwd: PathBuf::from(&summary.cwd),
@@ -18780,7 +18794,7 @@ impl AgentOrchestrator {
                     summary.agent_id
                 ),
                 bearer_token: self.mcp_token.clone(),
-                stdio_command: self.orbit_exe.clone(),
+                stdio_command: self.effective_orbit_exe(),
                 stdio_args: vec![
                     "--home".into(),
                     self.home_dir.to_string_lossy().to_string(),
@@ -18908,7 +18922,7 @@ impl AgentOrchestrator {
             agent_id: summary.agent_id.clone(),
             provider: summary.provider,
             executable,
-            orbit_exe: self.orbit_exe.clone(),
+            orbit_exe: self.effective_orbit_exe(),
             shim_socket,
             runtime_dir: self.claude_runtime_dir(),
             cwd: PathBuf::from(&summary.cwd),
@@ -23954,7 +23968,7 @@ impl AgentOrchestrator {
             cleanup_paths: Vec::new(),
         };
 
-        let shim = spawn_detached_shim(&self.orbit_exe, &sock_path, &spec).await?;
+        let shim = spawn_detached_shim(&self.effective_orbit_exe(), &sock_path, &spec).await?;
         let summary = TerminalSummary {
             terminal_id: term_id,
             cwd: resolved_cwd_str,
@@ -35014,6 +35028,179 @@ mod fast_mode_orchestrator_tests {
         let _ = std::fs::remove_dir_all(&home_dir);
     }
 
+    /// Lightweight zero-dependency Python pipe shim used by `orbit-daemon` unit tests when
+    /// `target/debug/orbit` is not prebuilt (e.g. `cargo test --workspace --lib --bins` on Linux CI).
+    #[cfg(unix)]
+    fn write_test_acp_pipe_shim(home_dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let shim_path = home_dir.join("test_acp_pipe_shim.py");
+        std::fs::write(
+            &shim_path,
+            r#"#!/usr/bin/env python3
+import json, os, socket, subprocess, sys, threading
+
+args = sys.argv[1:]
+sock_path = None
+for i, a in enumerate(args):
+    if a == "--socket" and i + 1 < len(args):
+        sock_path = args[i + 1]
+if not sock_path:
+    sys.exit(2)
+
+spec = json.loads(sys.stdin.read())
+child_env = os.environ.copy()
+for k, v in (spec.get("env") or {}).items():
+    child_env[str(k)] = str(v)
+
+cmd = [spec["program"], *(spec.get("args") or [])]
+proc = subprocess.Popen(
+    cmd,
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.DEVNULL,
+    cwd=spec.get("cwd") or None,
+    env=child_env,
+    text=True,
+    bufsize=1,
+)
+
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+os.chmod(sock_path, 0o600)
+srv.listen(4)
+
+conn = None
+try:
+    conn, _ = srv.accept()
+    rf = conn.makefile("r", encoding="utf-8", buffering=1)
+    wf = conn.makefile("w", encoding="utf-8", buffering=1)
+    write_lock = threading.Lock()
+    seq = [0]
+    attached = threading.Event()
+    stop_evt = threading.Event()
+
+    def send_frame(obj):
+        with write_lock:
+            if stop_evt.is_set():
+                return
+            try:
+                wf.write(json.dumps(obj) + "\n")
+                wf.flush()
+            except Exception:
+                stop_evt.set()
+
+    def pump_stdout():
+        attached.wait()
+        try:
+            assert proc.stdout is not None
+            for raw in proc.stdout:
+                if stop_evt.is_set():
+                    break
+                seq[0] += 1
+                send_frame({
+                    "type": "stdout_line",
+                    "seq": seq[0],
+                    "line": raw.rstrip("\r\n"),
+                })
+        except Exception:
+            pass
+        code = proc.poll()
+        if code is None:
+            try:
+                code = proc.wait(timeout=0.5)
+            except Exception:
+                code = None
+        send_frame({"type": "exited", "code": code})
+
+    t = threading.Thread(target=pump_stdout, daemon=True)
+    t.start()
+
+    for line in rf:
+        line = line.strip()
+        if not line:
+            continue
+        frame = json.loads(line)
+        kind = frame.get("type")
+        if kind == "attach":
+            send_frame({
+                "type": "attach_ack",
+                "latest_seq": seq[0],
+                "earliest_buffered_seq": 0,
+                "dispatched_prompts": [],
+                "prompt_tracking": False,
+                "tracking_truncated": False,
+                "write_stdin_ack_supported": True,
+                "write_idempotency_supported": False,
+                "shim_instance_id": f"test_pipe_shim_{os.getpid()}",
+                "control_tracking": False,
+            })
+            attached.set()
+        elif kind == "write_stdin":
+            ack_id = frame.get("write_ack_id")
+            ok = False
+            err_msg = None
+            try:
+                assert proc.stdin is not None
+                proc.stdin.write(frame["line"] + "\n")
+                proc.stdin.flush()
+                ok = True
+            except Exception as e:
+                err_msg = str(e)
+            if ack_id:
+                ack = {
+                    "type": "write_stdin_ack",
+                    "write_ack_id": ack_id,
+                    "ok": ok,
+                    "confirmed_failed": not ok,
+                }
+                if err_msg is not None:
+                    ack["error"] = err_msg
+                send_frame(ack)
+        elif kind == "kill":
+            send_frame({"type": "exited", "code": 0})
+            break
+    stop_evt.set()
+finally:
+    try:
+        if proc.stdin is not None:
+            proc.stdin.close()
+    except Exception:
+        pass
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+            except Exception:
+                proc.kill()
+                proc.wait(timeout=1.0)
+    except Exception:
+        pass
+    try:
+        if conn is not None:
+            conn.close()
+    except Exception:
+        pass
+    try:
+        srv.close()
+    except Exception:
+        pass
+    try:
+        if os.path.exists(sock_path):
+            os.unlink(sock_path)
+    except Exception:
+        pass
+"#,
+        )
+        .expect("write test_acp_pipe_shim.py");
+        std::fs::set_permissions(&shim_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod test_acp_pipe_shim.py");
+        shim_path
+    }
+
     /// Regression test for R13-01 (natural exit + immediate `get_or_resume_driver` MUST wait for
     /// the old `ingest_task` to drain already-queued `evt_rx` replies into SQLite before bumping
     /// generation and launching a fresh driver) and R13-02 (consumer-owned `persisted_shim_seq`
@@ -35099,6 +35286,8 @@ mod fast_mode_orchestrator_tests {
             crate::hooks::HooksEngine::new(home_dir.clone()),
         )
         .await;
+        *orch.orbit_exe_override.write().expect("orbit_exe_override") =
+            Some(write_test_acp_pipe_shim(&home_dir));
 
         let mk_acp_agent = |id: &str| AgentSummary {
             agent_id: id.into(),
@@ -36274,6 +36463,8 @@ mod fast_mode_orchestrator_tests {
             crate::hooks::HooksEngine::new(home_dir.clone()),
         )
         .await;
+        *orch.orbit_exe_override.write().expect("orbit_exe_override") =
+            Some(write_test_acp_pipe_shim(&home_dir));
 
         let aid = "ag_r14_01";
         let summary = AgentSummary {

@@ -38791,16 +38791,26 @@ finally:
                     .expect("drop 03");
             }
             let (o2, s2) = new_orch(&db_path, "h2_r15_03").await;
+            // Suppress server-side auto-drain on B's replayed Idle transition so this test
+            // deterministically exercises manual `flush_queued_user_prompt_now_with_policy`
+            // for A without racing a spawned background auto-drain task over A's spill manifest.
+            o2.suppress_auto_drain.write().await.insert(aid.to_string());
             o2.reattach_or_recover_agents().await;
             for _ in 0..100 {
                 if matches!(
                     s2.get_agent(aid).ok().flatten().map(|a| a.status),
                     Some(AgentStatus::Idle)
-                ) {
+                ) && s2.get_agent_shim_cursor(aid) == Some(6)
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
+            assert_eq!(
+                s2.get_agent_shim_cursor(aid),
+                Some(6),
+                "R15-03: B's replayed reply & end_turn (frames 5 & 6) must settle before flushing A"
+            );
 
             // Now settle A's queued flush -> commits UserPrompt(A), replays A's spill JSONL once!
             o2.flush_queued_user_prompt_now_with_policy(aid, qid_a, true)
@@ -68915,7 +68925,23 @@ for raw in sys.stdin:
                 .expect("send E");
             let dl_e = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
             while tokio::time::Instant::now() < dl_e {
+                let e_replied = store2
+                    .fetch_timeline_since(aid, 0, 200)
+                    .expect("tl")
+                    .0
+                    .iter()
+                    .any(|e| {
+                        matches!(
+                            &e.payload,
+                            TimelinePayload::AssistantMessage {
+                                text,
+                                streaming: false,
+                                ..
+                            } if text == "EEE-reply"
+                        )
+                    });
                 if ctrl.join("e_count").exists()
+                    && e_replied
                     && store2
                         .get_agent(aid)
                         .expect("get2")

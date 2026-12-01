@@ -51905,6 +51905,10 @@ mod tests {
         }
         assert!(saw_revoke_on_h2, "opting out must emit RevokeMeshToken");
 
+        // Drain any second guarded SyncMeshMembers frame emitted by the async reconcile
+        // triggered inside `set_host_mesh_participate` before lifting the initial pull guard.
+        while out1.try_recv().is_ok() {}
+
         // Once initial cloud pull finishes, reconcile sends the opt-out tombstone
         core.cloud_initial_pull_done.store(true, Ordering::SeqCst);
         let _ = core
@@ -51912,6 +51916,7 @@ mod tests {
             .block_on(core.reconcile_fleet_mesh_async(Some(&h1_id)));
         let sync_after_pull = core.runtime.block_on(async {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut last_removed = None;
             while tokio::time::Instant::now() < deadline {
                 if let Ok(Some(payload)) =
                     tokio::time::timeout(Duration::from_millis(80), out1.recv()).await
@@ -51922,11 +51927,14 @@ mod tests {
                         crate::OutboundPayload::Terminal(_) => continue,
                     };
                     if let WireMessage::SyncMeshMembers { removed_hosts, .. } = wire {
-                        return Some(removed_hosts);
+                        if removed_hosts.contains_key(&h2_id) {
+                            return Some(removed_hosts);
+                        }
+                        last_removed = Some(removed_hosts);
                     }
                 }
             }
-            None
+            last_removed
         });
         let removed_after_pull = sync_after_pull.expect("sync after pull");
         assert!(removed_after_pull.contains_key(&h2_id));

@@ -12,10 +12,10 @@ use orbit_client_core::export::{
 };
 use orbit_client_core::{ClientInboundEvent, HostSessionHandle};
 use orbit_protocol::{
-    ActiveTurnBehavior, AgentProfile, AgentStatus, ForkTarget, McpToolPolicy, ProviderKind,
-    ReasoningEffort, ScheduleKind, ScheduleNewAgentConfig, ScheduleTarget, SessionMode,
-    TimelinePayload, WireMessage, WorkspaceIsolation, WorktreeCreateMode, WorktreeHandoffDirection,
-    WorktreeHandoffMode,
+    ActiveTurnBehavior, AgentProfile, AgentStatus, ForkTarget, McpToolPolicy, MeshScope,
+    ProviderKind, ReasoningEffort, ScheduleKind, ScheduleNewAgentConfig, ScheduleTarget,
+    SessionMode, TimelinePayload, WireMessage, WorkspaceIsolation, WorktreeCreateMode,
+    WorktreeHandoffDirection, WorktreeHandoffMode,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -277,6 +277,8 @@ pub enum ScheduleAction {
         no_archive_on_finish: bool,
         #[arg(long)]
         max_runs: Option<u32>,
+        #[arg(long)]
+        mesh_id: Option<String>,
     },
     /// Inspect a schedule and its recent runs.
     Inspect { schedule_id: String },
@@ -369,12 +371,17 @@ pub enum ProfileAction {
 #[derive(Subcommand)]
 pub enum HostAction {
     /// List Daemon-to-Daemon Connected Hosts registered on this daemon.
-    Ls,
+    Ls {
+        #[arg(long)]
+        mesh_id: Option<String>,
+    },
     /// Register a remote Orbit Daemon via its `orbit://pair/...` URI for cross-host orchestration.
     Add {
         pairing_uri: String,
         #[arg(long)]
         label: Option<String>,
+        #[arg(long)]
+        mesh_id: Option<String>,
     },
     /// Enable a connected host registration.
     Enable { registration_id: String },
@@ -382,6 +389,20 @@ pub enum HostAction {
     Disable { registration_id: String },
     /// Remove a connected host registration.
     Remove { registration_id: String },
+    /// List active/revoked Scoped Mesh Tokens issued by this daemon.
+    Tokens {
+        #[arg(long)]
+        mesh_id: Option<String>,
+    },
+    /// Revoke Scoped Mesh Token(s) immediately by token ID, mesh ID, or peer host ID.
+    RevokeToken {
+        #[arg(long)]
+        token_id: Option<String>,
+        #[arg(long)]
+        mesh_id: Option<String>,
+        #[arg(long)]
+        peer_host_id: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -469,6 +490,8 @@ fn matches_rpc_response(w: &WireMessage, req_id: Uuid) -> bool {
         | WireMessage::ScheduleRunsSnapshot { request_id, .. }
         | WireMessage::ConnectedHostsSnapshot { request_id, .. }
         | WireMessage::ConnectedHostAdded { request_id, .. }
+        | WireMessage::MeshTokenIssued { request_id, .. }
+        | WireMessage::MeshTokensSnapshot { request_id, .. }
         | WireMessage::OrchestrationConfigSnapshot { request_id, .. }
         | WireMessage::OrchestrationSkillsSnapshot { request_id, .. }
         | WireMessage::PluginsList { request_id, .. }
@@ -1385,6 +1408,7 @@ pub async fn cmd_schedule(
             worktree,
             no_archive_on_finish,
             max_runs,
+            mesh_id,
         } => {
             let req_id = Uuid::new_v4();
             let target = ScheduleTarget::NewAgent(ScheduleNewAgentConfig {
@@ -1415,6 +1439,9 @@ pub async fn cmd_schedule(
                     max_runs,
                     expires_at: None,
                     created_by_agent: std::env::var("ORBIT_AGENT_ID").ok(),
+                    mesh_scope: mesh_id
+                        .as_deref()
+                        .and_then(|m| MeshScope::new(m, Vec::<String>::new())),
                 },
                 15,
             )
@@ -1678,6 +1705,7 @@ pub async fn cmd_heartbeat(
                     max_runs,
                     expires_at: None,
                     created_by_agent: std::env::var("ORBIT_AGENT_ID").ok(),
+                    mesh_scope: None,
                 },
                 15,
             )
@@ -1840,12 +1868,15 @@ pub async fn cmd_host(
 ) -> anyhow::Result<()> {
     let client = connect_cli_server(home_dir, server, via_relay).await?;
     match action {
-        HostAction::Ls => {
+        HostAction::Ls { mesh_id } => {
             let req_id = Uuid::new_v4();
             let resp = send_rpc(
                 &client,
                 req_id,
-                WireMessage::ListConnectedHosts { request_id: req_id },
+                WireMessage::ListConnectedHosts {
+                    request_id: req_id,
+                    mesh_id,
+                },
                 15,
             )
             .await?;
@@ -1868,7 +1899,11 @@ pub async fn cmd_host(
                 }
             }
         }
-        HostAction::Add { pairing_uri, label } => {
+        HostAction::Add {
+            pairing_uri,
+            label,
+            mesh_id,
+        } => {
             let req_id = Uuid::new_v4();
             let resp = send_rpc(
                 &client,
@@ -1879,6 +1914,8 @@ pub async fn cmd_host(
                     pairing_uri,
                     ssh_alias: None,
                     remote_daemon_port: None,
+                    mesh_id,
+                    token_id: None,
                 },
                 15,
             )
@@ -1950,6 +1987,67 @@ pub async fn cmd_host(
                 json_mode,
                 &json!({ "ok": true, "registration_id": registration_id }),
                 &format!("[✓] Removed connected host `{registration_id}`"),
+            );
+        }
+        HostAction::Tokens { mesh_id } => {
+            let req_id = Uuid::new_v4();
+            let resp = send_rpc(
+                &client,
+                req_id,
+                WireMessage::ListMeshTokens {
+                    request_id: req_id,
+                    mesh_id,
+                },
+                15,
+            )
+            .await?;
+            if let WireMessage::MeshTokensSnapshot { tokens, .. } = resp {
+                if json_mode {
+                    println!("{}", serde_json::to_string_pretty(&tokens)?);
+                } else if tokens.is_empty() {
+                    println!("No scoped mesh tokens found.");
+                } else {
+                    for t in tokens {
+                        let state = if t.revoked_at.is_some() {
+                            "revoked"
+                        } else {
+                            "active"
+                        };
+                        println!(
+                            "{:<22} | mesh:{:<16} | peer:{:<16} | {} | {}",
+                            t.token_id, t.mesh_id, t.peer_host_id, t.label, state
+                        );
+                    }
+                }
+            }
+        }
+        HostAction::RevokeToken {
+            token_id,
+            mesh_id,
+            peer_host_id,
+        } => {
+            let req_id = Uuid::new_v4();
+            send_rpc(
+                &client,
+                req_id,
+                WireMessage::RevokeMeshToken {
+                    request_id: req_id,
+                    token_id: token_id.clone(),
+                    mesh_id: mesh_id.clone(),
+                    peer_host_id: peer_host_id.clone(),
+                },
+                15,
+            )
+            .await?;
+            print_out(
+                json_mode,
+                &json!({
+                    "ok": true,
+                    "token_id": token_id,
+                    "mesh_id": mesh_id,
+                    "peer_host_id": peer_host_id,
+                }),
+                "[✓] Revoked matching scoped mesh token(s)",
             );
         }
     }

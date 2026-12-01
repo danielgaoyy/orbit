@@ -2263,7 +2263,8 @@ public final class OrbitIosStore: ObservableObject {
             agentCount: 1,
             pendingApprovalCount: 0,
             supportsServerQueue: true,
-            isLocal: false
+            isLocal: false,
+            meshParticipate: true
         )
         let demoCard = FfiAgentCard(
             agentId: demoAgentId,

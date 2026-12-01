@@ -897,6 +897,8 @@ export interface HostCardView {
   agent_count: number;
   pending_approval_count: number;
   supports_server_queue?: boolean;
+  board_cas_supported?: boolean;
+  mesh_participate?: boolean;
 }
 
 export interface FleetOverviewView {
@@ -5409,6 +5411,14 @@ export const orbitIpc = {
   syncFleetConnectedHosts: async (targetHostId: string): Promise<number> => {
     if (!transport()) return 0;
     return invoke<number>("sync_fleet_connected_hosts", { targetHostId });
+  },
+
+  setHostMeshParticipate: async (
+    hostId: string,
+    participate: boolean,
+  ): Promise<HostCardView | null> => {
+    if (!transport()) return null;
+    return invoke<HostCardView>("set_host_mesh_participate", { hostId, participate });
   },
 
   updateOrchestrationConfig: async (

@@ -136,7 +136,10 @@ pub enum DaemonBroadcast {
     WorkspaceScriptUpdated(WorkspaceScriptInfo),
     ScheduleUpdated(ScheduleSpec),
     ScheduleDeleted(String),
-    ConnectedHostRemoved(String),
+    ConnectedHostRemoved {
+        mesh_id: String,
+        registration_id: String,
+    },
     ProviderSubagentUpdated(ProviderSubagentDescriptor),
     ProviderSubagentTimelineLive(ProviderSubagentEvent),
     AgentRewound {
@@ -234,6 +237,26 @@ pub struct CreateAgentSpec {
     pub handle: Option<String>,
     pub auto_cluster: Option<bool>,
     pub acp_agent_id: Option<String>,
+    pub mesh_scope: Option<orbit_protocol::MeshScope>,
+}
+
+/// Monotonically combine two optional [`orbit_protocol::MeshScope`]s, rejecting cross-mesh switches
+/// or empty host-allowlist intersections.
+pub(crate) fn attenuate_mesh_scope(
+    base: Option<&orbit_protocol::MeshScope>,
+    requested: Option<&orbit_protocol::MeshScope>,
+) -> anyhow::Result<Option<orbit_protocol::MeshScope>> {
+    match (base, requested) {
+        (None, None) => Ok(None),
+        (None, Some(req)) => Ok(orbit_protocol::MeshScope::new(
+            req.mesh_id.clone(),
+            req.allowed_host_ids.clone(),
+        )),
+        (Some(b), req) => b
+            .attenuate(req)
+            .map(Some)
+            .map_err(|e| anyhow::anyhow!("{e}")),
+    }
 }
 
 /// RAII guard tracking an in-flight `DriverEvent::PermissionRequest` while `PreToolUse` hooks
@@ -2261,6 +2284,7 @@ impl AgentOrchestrator {
 
         // Inherit workspace & background visibility when invoked by a parent agent
         let mut routed_by_local_router: Option<String> = None;
+        let mut parent_mesh_scope: Option<orbit_protocol::MeshScope> = None;
         let parent_agent = match spec.parent_agent_id.clone() {
             Some(pid) if spec.parent_host_id.is_none() => {
                 let p = self
@@ -2268,6 +2292,7 @@ impl AgentOrchestrator {
                     .await
                     .ok()
                     .flatten();
+                parent_mesh_scope = p.as_ref().and_then(AgentSummary::mesh_scope);
                 if let Some(ref ag) = p
                     && ag.is_personal_router()
                 {
@@ -2282,6 +2307,11 @@ impl AgentOrchestrator {
             }
             _ => None,
         };
+        let labels_scope = orbit_protocol::MeshScope::from_labels(&initial_labels);
+        let scope_after_labels =
+            attenuate_mesh_scope(parent_mesh_scope.as_ref(), labels_scope.as_ref())?;
+        let effective_mesh_scope =
+            attenuate_mesh_scope(scope_after_labels.as_ref(), spec.mesh_scope.as_ref())?;
         let effective_background =
             spec.background || parent_agent.as_ref().is_some_and(|p| p.background);
 
@@ -2305,6 +2335,9 @@ impl AgentOrchestrator {
 
         let mut agent_cwd_override: Option<String> = None;
         let mut agent_labels: HashMap<String, String> = initial_labels;
+        if let Some(ref sc) = effective_mesh_scope {
+            sc.write_labels(&mut agent_labels);
+        }
         if let Some(router_id) = routed_by_local_router {
             agent_labels.insert(orbit_protocol::LABEL_ROUTED_BY_AGENT.into(), router_id);
         }
@@ -2925,16 +2958,17 @@ impl AgentOrchestrator {
     ) -> anyhow::Result<ForkAgentOutcome> {
         let norm_parent_host =
             caller_parent_host_id.filter(|h| !h.trim().is_empty() && h != &self.host_id);
+        let mut caller_mesh_scope: Option<orbit_protocol::MeshScope> = None;
         let (effective_parent_agent, local_routed_by) = if norm_parent_host.is_none()
             && let Some(ref pid) = caller_parent_agent_id
-            && self
-                .store
-                .get_agent(pid)
-                .ok()
-                .flatten()
-                .is_some_and(|p| p.is_personal_router())
+            && let Some(parent_ag) = self.store.get_agent(pid).ok().flatten()
         {
-            (None, Some(pid.clone()))
+            caller_mesh_scope = parent_ag.mesh_scope();
+            if parent_ag.is_personal_router() {
+                (None, Some(pid.clone()))
+            } else {
+                (caller_parent_agent_id, None)
+            }
         } else {
             (caller_parent_agent_id, None)
         };
@@ -2954,6 +2988,8 @@ impl AgentOrchestrator {
                 Ok((source, source_ws))
             })
             .await?;
+        let inherited_fork_mesh_scope =
+            attenuate_mesh_scope(caller_mesh_scope.as_ref(), source.mesh_scope().as_ref())?;
 
         let initial_prompt_text = spec
             .initial_prompt
@@ -3164,6 +3200,9 @@ impl AgentOrchestrator {
         );
 
         let mut labels = HashMap::new();
+        if let Some(ref sc) = inherited_fork_mesh_scope {
+            sc.write_labels(&mut labels);
+        }
         if explicit_title.is_some() {
             labels.insert("orbit.title_locked".into(), "1".into());
         }
@@ -4978,6 +5017,12 @@ impl AgentOrchestrator {
 
         let clean_handle = handle.map(|h| sanitize_handle(&h));
         let mut effective_labels = labels;
+        if let Some(ref mut map) = effective_labels {
+            // `orbit.mesh_id` and `orbit.mesh_hosts` define security isolation and are immutable
+            // after agent creation.
+            map.remove(orbit_protocol::LABEL_MESH_ID);
+            map.remove(orbit_protocol::LABEL_MESH_HOSTS);
+        }
         // Explicit user/API title edits automatically lock the title against future AI auto-naming
         // unless the caller explicitly sets `orbit.title_locked` (e.g. `""` to unlock).
         if title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
@@ -12645,6 +12690,7 @@ mod fast_mode_orchestrator_tests {
             handle: None,
             auto_cluster: Some(false),
             acp_agent_id: None,
+            mesh_scope: None,
         }
     }
 
@@ -18214,6 +18260,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
             handle: None,
             auto_cluster: Some(false),
             acp_agent_id: None,
+            mesh_scope: None,
         };
         let ag = orch
             .create_and_start_agent(sourced_spec)

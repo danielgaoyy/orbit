@@ -1844,6 +1844,11 @@ export const ja: MessageDictionary = {
   // Personal Agent & Zero-Config Fleet Network
   "settings.agentMesh": "接続済みホストのメッシュ",
   "settings.meshSync": "フリートを同期",
+  "settings.meshParticipate": "自分のフリートと自動同期",
+  "settings.meshParticipateDesc": "ペアリング済みの端末間で自動的に連携します。共有サーバー上でも他ユーザーのネットワークやコンテキストとは分離されます。",
+  "settings.meshAdvancedManual": "詳細設定：ピアを手動で追加",
+  "settings.meshEmptyAuto": "同じフリート内の他のホストがオンラインになると、ここに自動で表示されます。",
+  "settings.meshPausedNotice": "このホストの自動メッシュ参加は一時停止中です。単独での利用は継続でき、他のピアには接続されません。",
   "settings.meshLabel": "名前（任意）",
   "settings.meshUri": "ピアのペアリング URI",
   "settings.meshAdd": "ピアを追加",

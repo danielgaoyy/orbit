@@ -161,6 +161,11 @@ impl HostSessionHandle {
         (handle, out_rx)
     }
 
+    #[cfg(test)]
+    pub(crate) fn inject_test_wire(&self, msg: WireMessage) {
+        let _ = self.events_tx.send(ClientInboundEvent::Wire(msg));
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<ClientInboundEvent> {
         self.events_tx.subscribe()
     }
@@ -473,12 +478,13 @@ async fn connect_direct_with_host_id(
     replica: Option<Arc<OrbitStore>>,
     ssh_tunnel: Option<Arc<SshTunnelGuard>>,
 ) -> Result<HostSessionHandle, ClientCoreError> {
-    connect_direct_with_host_id_and_timeouts(
+    connect_direct_with_mesh_and_timeouts(
         host_id,
         ws_url,
         pairing_secret,
         replica,
         ssh_tunnel,
+        None,
         DIRECT_WS_CONNECT_TIMEOUT,
         SESSION_PING_INTERVAL,
         SESSION_LIVENESS_TIMEOUT,
@@ -486,6 +492,29 @@ async fn connect_direct_with_host_id(
     .await
 }
 
+async fn connect_direct_with_mesh_and_id(
+    host_id: &str,
+    ws_url: &str,
+    pairing_secret: &str,
+    replica: Option<Arc<OrbitStore>>,
+    ssh_tunnel: Option<Arc<SshTunnelGuard>>,
+    mesh_id: Option<&str>,
+) -> Result<HostSessionHandle, ClientCoreError> {
+    connect_direct_with_mesh_and_timeouts(
+        host_id,
+        ws_url,
+        pairing_secret,
+        replica,
+        ssh_tunnel,
+        mesh_id,
+        DIRECT_WS_CONNECT_TIMEOUT,
+        SESSION_PING_INTERVAL,
+        SESSION_LIVENESS_TIMEOUT,
+    )
+    .await
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 async fn connect_direct_with_host_id_and_timeouts(
     host_id: &str,
@@ -493,6 +522,32 @@ async fn connect_direct_with_host_id_and_timeouts(
     pairing_secret: &str,
     replica: Option<Arc<OrbitStore>>,
     ssh_tunnel: Option<Arc<SshTunnelGuard>>,
+    connect_timeout: Duration,
+    ping_interval: Duration,
+    liveness_timeout: Duration,
+) -> Result<HostSessionHandle, ClientCoreError> {
+    connect_direct_with_mesh_and_timeouts(
+        host_id,
+        ws_url,
+        pairing_secret,
+        replica,
+        ssh_tunnel,
+        None,
+        connect_timeout,
+        ping_interval,
+        liveness_timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_direct_with_mesh_and_timeouts(
+    host_id: &str,
+    ws_url: &str,
+    pairing_secret: &str,
+    replica: Option<Arc<OrbitStore>>,
+    ssh_tunnel: Option<Arc<SshTunnelGuard>>,
+    mesh_id: Option<&str>,
     connect_timeout: Duration,
     ping_interval: Duration,
     liveness_timeout: Duration,
@@ -514,6 +569,11 @@ async fn connect_direct_with_host_id_and_timeouts(
         client_name: "orbit-client".into(),
         protocol_version: PROTOCOL_VERSION,
         supports_zstd: true,
+        mesh_id: mesh_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        mesh_hosts: None,
     };
     let hello_json = serde_json::to_string(&hello).map_err(orbit_protocol::ProtocolError::from)?;
     tokio::time::timeout(
@@ -757,18 +817,43 @@ async fn connect_via_relay_with_host_id(
         daemon_pubkey_b64,
         pairing_secret,
         replica,
+        None,
         SESSION_PING_INTERVAL,
         SESSION_LIVENESS_TIMEOUT,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn connect_via_relay_with_mesh(
+    host_id: &str,
+    relay_base_url: &str,
+    daemon_pubkey_b64: &str,
+    pairing_secret: &str,
+    replica: Option<Arc<OrbitStore>>,
+    mesh_id: Option<&str>,
+) -> Result<HostSessionHandle, ClientCoreError> {
+    connect_via_relay_with_timeouts(
+        host_id,
+        relay_base_url,
+        daemon_pubkey_b64,
+        pairing_secret,
+        replica,
+        mesh_id,
+        SESSION_PING_INTERVAL,
+        SESSION_LIVENESS_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn connect_via_relay_with_timeouts(
     host_id: &str,
     relay_base_url: &str,
     daemon_pubkey_b64: &str,
     pairing_secret: &str,
     replica: Option<Arc<OrbitStore>>,
+    mesh_id: Option<&str>,
     ping_interval: Duration,
     liveness_timeout: Duration,
 ) -> Result<HostSessionHandle, ClientCoreError> {
@@ -913,6 +998,7 @@ async fn connect_via_relay_with_timeouts(
         ct_in_rx,
         replica,
         None,
+        mesh_id.map(str::to_string),
         shutdown_tx,
         shutdown_rx,
         ping_interval,
@@ -932,6 +1018,25 @@ pub async fn connect_via_peer_bridge(
     target_pubkey_b64: &str,
     target_pairing_secret: &str,
     replica: Option<Arc<OrbitStore>>,
+) -> Result<HostSessionHandle, ClientCoreError> {
+    connect_via_peer_bridge_with_mesh(
+        bridge_session,
+        target_host_id,
+        target_pubkey_b64,
+        target_pairing_secret,
+        replica,
+        None,
+    )
+    .await
+}
+
+pub async fn connect_via_peer_bridge_with_mesh(
+    bridge_session: &HostSessionHandle,
+    target_host_id: &str,
+    target_pubkey_b64: &str,
+    target_pairing_secret: &str,
+    replica: Option<Arc<OrbitStore>>,
+    mesh_id: Option<&str>,
 ) -> Result<HostSessionHandle, ClientCoreError> {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
@@ -1129,6 +1234,7 @@ pub async fn connect_via_peer_bridge(
         ct_in_rx,
         replica,
         Some(bridge_session.clone()),
+        mesh_id.map(str::to_string),
         shutdown_tx,
         shutdown_rx,
         SESSION_PING_INTERVAL,
@@ -1145,6 +1251,7 @@ async fn complete_e2ee_session_tasks(
     mut ct_in_rx: mpsc::Receiver<Vec<u8>>,
     replica: Option<Arc<OrbitStore>>,
     hold_bridge_session: Option<HostSessionHandle>,
+    mesh_id: Option<String>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ping_interval: Duration,
@@ -1158,6 +1265,12 @@ async fn complete_e2ee_session_tasks(
             client_name: "orbit-e2ee".into(),
             protocol_version: PROTOCOL_VERSION,
             supports_zstd: true,
+            mesh_id: mesh_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            mesh_hosts: None,
         };
         let plain = hello.encode_e2ee(true)?;
         let ct = shared_chan.lock().await.seal_record(&plain)?;
@@ -1325,6 +1438,7 @@ async fn complete_e2ee_session_tasks(
 async fn try_connect_ssh_tunnel(
     profile: &SavedHostProfile,
     replica: Option<Arc<OrbitStore>>,
+    mesh_id: Option<&str>,
 ) -> Result<HostSessionHandle, ClientCoreError> {
     if !cfg!(any(target_os = "macos", target_os = "linux")) {
         return Err(ClientCoreError::Unreachable);
@@ -1354,12 +1468,13 @@ async fn try_connect_ssh_tunnel(
         }
         match tokio::time::timeout(
             Duration::from_millis(3000),
-            connect_direct_with_host_id(
+            connect_direct_with_mesh_and_id(
                 &profile.host_id,
                 &shared_guard.ws_url,
                 &profile.pairing_secret,
                 replica.clone(),
                 Some(shared_guard.clone()),
+                mesh_id,
             ),
         )
         .await
@@ -1392,6 +1507,7 @@ fn has_custom_direct_endpoint(profile: &SavedHostProfile) -> bool {
 async fn try_connect_direct_endpoints(
     profile: &SavedHostProfile,
     replica: Option<Arc<OrbitStore>>,
+    mesh_id: Option<&str>,
 ) -> Result<HostSessionHandle, ClientCoreError> {
     let has_custom = has_custom_direct_endpoint(profile);
     // Only dial explicitly paired/configured direct endpoints for this host — never speculatively
@@ -1430,6 +1546,7 @@ async fn try_connect_direct_endpoints(
         let host_id = profile.host_id.clone();
         let pairing_secret = profile.pairing_secret.clone();
         let rep = replica.clone();
+        let mesh = mesh_id.map(str::to_string);
         let stagger_ms = (idx as u64) * 60;
         set.spawn(async move {
             if stagger_ms > 0 {
@@ -1437,7 +1554,14 @@ async fn try_connect_direct_endpoints(
             }
             tokio::time::timeout(
                 Duration::from_millis(1500),
-                connect_direct_with_host_id(&host_id, &ep, &pairing_secret, rep, None),
+                connect_direct_with_mesh_and_id(
+                    &host_id,
+                    &ep,
+                    &pairing_secret,
+                    rep,
+                    None,
+                    mesh.as_deref(),
+                ),
             )
             .await
         });
@@ -1512,6 +1636,7 @@ async fn try_connect_relay_candidates(
     profile: &SavedHostProfile,
     fallback_relays: &[String],
     replica: Option<Arc<OrbitStore>>,
+    mesh_id: Option<&str>,
 ) -> Result<HostSessionHandle, ClientCoreError> {
     let candidates = build_relay_candidates(profile.relay_url.as_deref(), fallback_relays);
     if candidates.is_empty() {
@@ -1519,12 +1644,13 @@ async fn try_connect_relay_candidates(
     }
     let mut first_err = None;
     for relay_url in candidates {
-        match connect_via_relay_with_host_id(
+        match connect_via_relay_with_mesh(
             &profile.host_id,
             &relay_url,
             &profile.daemon_pubkey_b64,
             &profile.pairing_secret,
             replica.clone(),
+            mesh_id,
         )
         .await
         {
@@ -1549,6 +1675,7 @@ async fn connect_auto<F>(
     profile: &SavedHostProfile,
     fallback_relays: &[String],
     replica: Option<Arc<OrbitStore>>,
+    mesh_id: Option<&str>,
     has_ssh: bool,
     on_phase: &F,
 ) -> Result<HostSessionHandle, ClientCoreError>
@@ -1567,7 +1694,7 @@ where
         on_phase(HostConnectionState::ConnectingDirect);
     }
     if has_ssh && !has_custom_direct_endpoint(profile) {
-        match try_connect_ssh_tunnel(profile, replica.clone()).await {
+        match try_connect_ssh_tunnel(profile, replica.clone(), mesh_id).await {
             Ok(h) => return Ok(h),
             Err(e @ ClientCoreError::HostIdentityMismatch { .. }) => {
                 mismatch_err = Some(e);
@@ -1575,7 +1702,7 @@ where
             Err(e) if e.is_auth_error() => auth_err = Some(e),
             Err(e) => last_ssh_err = Some(e),
         }
-        match try_connect_direct_endpoints(profile, replica.clone()).await {
+        match try_connect_direct_endpoints(profile, replica.clone(), mesh_id).await {
             Ok(h) => return Ok(h),
             Err(e @ ClientCoreError::HostIdentityMismatch { .. }) => {
                 mismatch_err = Some(e);
@@ -1585,7 +1712,7 @@ where
         }
     } else {
         if has_usable_direct {
-            match try_connect_direct_endpoints(profile, replica.clone()).await {
+            match try_connect_direct_endpoints(profile, replica.clone(), mesh_id).await {
                 Ok(h) => return Ok(h),
                 Err(e @ ClientCoreError::HostIdentityMismatch { .. }) => {
                     mismatch_err = Some(e);
@@ -1595,7 +1722,7 @@ where
             }
         }
         if has_ssh {
-            match try_connect_ssh_tunnel(profile, replica.clone()).await {
+            match try_connect_ssh_tunnel(profile, replica.clone(), mesh_id).await {
                 Ok(h) => return Ok(h),
                 Err(e @ ClientCoreError::HostIdentityMismatch { .. }) => {
                     mismatch_err = Some(e);
@@ -1608,7 +1735,7 @@ where
 
     if !build_relay_candidates(profile.relay_url.as_deref(), fallback_relays).is_empty() {
         on_phase(HostConnectionState::ConnectingRelay);
-        match try_connect_relay_candidates(profile, fallback_relays, replica).await {
+        match try_connect_relay_candidates(profile, fallback_relays, replica, mesh_id).await {
             Ok(h) => return Ok(h),
             Err(e) if e.is_auth_error() => return Err(e),
             Err(e) => return Err(mismatch_err.or(auth_err).unwrap_or(e)),
@@ -1622,11 +1749,12 @@ where
 }
 
 /// Smart connector supporting `HostRouteMode` (`Auto`, `SshTunnel`, `DirectOnly`, `RelayOnly`)
-/// with live phase notifications as connection fallback progresses from Direct/SSH to Relay.
-pub async fn connect_smart_with_fallback_relays_and_progress<F>(
+/// with live phase notifications and an explicit logical `mesh_id` stamped into `Hello`.
+pub async fn connect_smart_with_mesh_and_progress<F>(
     profile: &SavedHostProfile,
     fallback_relays: &[String],
     replica: Option<Arc<OrbitStore>>,
+    mesh_id: Option<&str>,
     on_phase: F,
 ) -> Result<HostSessionHandle, ClientCoreError>
 where
@@ -1644,14 +1772,14 @@ where
         HostRouteMode::SshTunnel => {
             if desktop_ssh_supported {
                 on_phase(HostConnectionState::ConnectingDirect);
-                try_connect_ssh_tunnel(profile, replica).await
+                try_connect_ssh_tunnel(profile, replica, mesh_id).await
             } else {
-                connect_auto(profile, fallback_relays, replica, false, &on_phase).await
+                connect_auto(profile, fallback_relays, replica, mesh_id, false, &on_phase).await
             }
         }
         HostRouteMode::DirectOnly => {
             on_phase(HostConnectionState::ConnectingDirect);
-            try_connect_direct_endpoints(profile, replica).await
+            try_connect_direct_endpoints(profile, replica, mesh_id).await
         }
         HostRouteMode::RelayOnly => {
             if build_relay_candidates(profile.relay_url.as_deref(), fallback_relays).is_empty() {
@@ -1660,13 +1788,35 @@ where
                 ))
             } else {
                 on_phase(HostConnectionState::ConnectingRelay);
-                try_connect_relay_candidates(profile, fallback_relays, replica).await
+                try_connect_relay_candidates(profile, fallback_relays, replica, mesh_id).await
             }
         }
         HostRouteMode::Auto => {
-            connect_auto(profile, fallback_relays, replica, has_ssh, &on_phase).await
+            connect_auto(
+                profile,
+                fallback_relays,
+                replica,
+                mesh_id,
+                has_ssh,
+                &on_phase,
+            )
+            .await
         }
     }
+}
+
+/// Smart connector supporting `HostRouteMode` (`Auto`, `SshTunnel`, `DirectOnly`, `RelayOnly`)
+/// with live phase notifications as connection fallback progresses from Direct/SSH to Relay.
+pub async fn connect_smart_with_fallback_relays_and_progress<F>(
+    profile: &SavedHostProfile,
+    fallback_relays: &[String],
+    replica: Option<Arc<OrbitStore>>,
+    on_phase: F,
+) -> Result<HostSessionHandle, ClientCoreError>
+where
+    F: Fn(HostConnectionState) + Send + Sync,
+{
+    connect_smart_with_mesh_and_progress(profile, fallback_relays, replica, None, on_phase).await
 }
 
 /// Smart connector supporting `HostRouteMode` (`Auto`, `SshTunnel`, `DirectOnly`, `RelayOnly`),
@@ -1886,6 +2036,7 @@ impl MultiHostFleet {
             relay_url: offer.relay_url,
             pairing_secret: offer.pairing_secret,
             pairing_secret_updated_at_ms: unix_ms_now() as i64,
+            mesh_participate: true,
             state: HostConnectionState::Disconnected,
         };
         self.hosts
@@ -2078,6 +2229,7 @@ mod direct_auth_tests {
             relay_url: None,
             pairing_secret: "super-secret-bearer-token-must-never-leak".into(),
             pairing_secret_updated_at_ms: 1,
+            mesh_participate: true,
             state: HostConnectionState::Disconnected,
         };
 
@@ -2140,6 +2292,7 @@ mod direct_auth_tests {
             relay_url: None,
             pairing_secret: "wrong-secret".into(),
             pairing_secret_updated_at_ms: 1,
+            mesh_participate: true,
             state: HostConnectionState::Disconnected,
         };
 
@@ -2362,6 +2515,7 @@ mod direct_auth_tests {
             ct_in_rx,
             None,
             None,
+            None,
             shutdown_tx,
             shutdown_rx,
             Duration::from_millis(60),
@@ -2435,6 +2589,7 @@ mod direct_auth_tests {
             relay_url: Some(format!("ws://{closed_relay_addr}")),
             pairing_secret: "secret-phase-test-123456".into(),
             pairing_secret_updated_at_ms: 1,
+            mesh_participate: true,
             state: HostConnectionState::Disconnected,
         };
         let phases = Arc::new(std::sync::Mutex::new(Vec::new()));

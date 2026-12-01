@@ -254,6 +254,7 @@ export class OrbitHarmonyCore {
   listPluginsJson(hostId: string): Promise<string>;
   setPluginEnabledJson(hostId: string, pluginId: string, enabled: boolean): Promise<void>;
   getSandboxConfigJson(hostId: string): Promise<string>;
+  setHostMeshParticipateJson(hostId: string, participate: boolean): string;
   personalAgentBriefingJson(primaryRouterHostId?: string | null): string;
   agentStageTurnsSliceJson(hostId: string, agentId: string, startTurnIndex: number, count: number): string;
   listPersonalAgentActivityJson(hostId: string, limit: number, sinceMs?: number | null): Promise<string>;

@@ -3826,7 +3826,19 @@ async fn pitfall_09_antigravity_interrupt_steer_bg_isolation_subagent_order_and_
             let c = Arc::clone(&core);
             let hid = host_id.clone();
             let aid = agent_id.clone();
-            async move { stage_settled_with_text(&c, &hid, &aid, "REPLY=AFTER_STEER_2") }
+            async move {
+                if !stage_settled_with_text(&c, &hid, &aid, "REPLY=AFTER_STEER_2") {
+                    return false;
+                }
+                let st = c.agent_stage(&hid, &aid);
+                st.turns
+                    .iter()
+                    .any(|t| turn_user_prompt_text(t).contains("BG_TAG=s2"))
+                    && st
+                        .turns
+                        .iter()
+                        .any(|t| turn_user_prompt_text(t).contains("ECHO=AFTER_STEER_2"))
+            }
         })
         .await,
         "Human steer must cancel Turn 2 and complete Turn 3 REPLY=AFTER_STEER_2"
@@ -5830,4 +5842,235 @@ async fn pitfall_16_daemon_restart_clears_wedged_awaiting_permission_shim_and_pr
 
     drop_core(core2).await;
     drop(rt2);
+}
+
+/// Pitfall 17: Shared Devbox multi-user mesh isolation & Scoped Mesh Token revocation disconnect.
+/// Prevents user A on a shared server from seeing user B's colliding host labels or agents,
+/// blocks host-wide RPCs on mesh-token sessions, blocks cross-mesh token revocation, and
+/// closes live mesh-token connections immediately upon revocation.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pitfall_17_shared_devbox_mesh_isolation_and_token_revocation() {
+    use orbit_client_core::{
+        ClientInboundEvent, HostRouteMode, SavedHostProfile, connect_smart_with_mesh_and_progress,
+    };
+    use orbit_protocol::{MeshMemberSpec, MeshScope, WireMessage};
+
+    init_orbit_exe_override();
+    install_mock_script(
+        &MOCK_CLAUDE_PATH,
+        ProviderKind::ClaudeCode,
+        "mock_claude_p17.py",
+        MOCK_CLAUDE_SCRIPT,
+    );
+
+    let home_dev = new_temp_dir("p17_dev");
+    let home_a = new_temp_dir("p17_a");
+    let home_b = new_temp_dir("p17_b");
+    let repo = new_temp_dir("p17_repo");
+    init_git_repo(&repo);
+
+    let (dev_addr, rt_dev) = spawn_embedded_daemon(home_dev.to_path_buf(), None)
+        .await
+        .expect("spawn dev");
+    let (a_addr, rt_a) = spawn_embedded_daemon(home_a.to_path_buf(), None)
+        .await
+        .expect("spawn a");
+    let (b_addr, rt_b) = spawn_embedded_daemon(home_b.to_path_buf(), None)
+        .await
+        .expect("spawn b");
+
+    let mk_peer = |rt: &Arc<DaemonRuntime>, addr: std::net::SocketAddr| MeshMemberSpec {
+        host_id: rt.host_info.host_id.clone(),
+        label: "MacBook Pro".into(),
+        daemon_pubkey_b64: rt.keypair.public_key_b64.clone(),
+        direct_endpoints: vec![format!("ws://{addr}/ws")],
+        relay_url: None,
+        auth_secret: rt.active_pairing_secret().expect("sec"),
+        token_id: None,
+        ssh_alias: None,
+        remote_daemon_port: None,
+        hostname: Some(rt.host_info.hostname.clone()),
+        available_providers: vec![ProviderKind::ClaudeCode],
+        updated_at_ms: 1_000,
+    };
+
+    rt_dev
+        .connected_hosts
+        .sync_mesh_members("mesh_a", vec![mk_peer(&rt_a, a_addr)], HashMap::new())
+        .await
+        .expect("sync a");
+    rt_dev
+        .connected_hosts
+        .sync_mesh_members("mesh_b", vec![mk_peer(&rt_b, b_addr)], HashMap::new())
+        .await
+        .expect("sync b");
+
+    let dev_sec = rt_dev.active_pairing_secret().expect("dev sec");
+    let mk_prof = |secret: &str| SavedHostProfile {
+        host_id: rt_dev.host_info.host_id.clone(),
+        hostname: rt_dev.host_info.hostname.clone(),
+        custom_name: None,
+        ssh_alias: None,
+        route_mode: HostRouteMode::DirectOnly,
+        remote_daemon_port: 6868,
+        custom_direct_endpoint: None,
+        daemon_pubkey_b64: rt_dev.keypair.public_key_b64.clone(),
+        direct_endpoints: vec![format!("ws://{dev_addr}/ws")],
+        relay_url: None,
+        pairing_secret: secret.to_string(),
+        pairing_secret_updated_at_ms: 0,
+        mesh_participate: true,
+        state: HostConnectionState::Disconnected,
+    };
+
+    let master_a =
+        connect_smart_with_mesh_and_progress(&mk_prof(&dev_sec), &[], None, Some("mesh_a"), |_| {})
+            .await
+            .expect("master_a");
+    let master_b =
+        connect_smart_with_mesh_and_progress(&mk_prof(&dev_sec), &[], None, Some("mesh_b"), |_| {})
+            .await
+            .expect("master_b");
+
+    // Issue mesh tokens for mesh_a and mesh_b
+    let req_ta = Uuid::new_v4();
+    let (tok_a, tok_a_sec) = match master_a
+        .request(
+            WireMessage::IssueMeshToken {
+                request_id: req_ta,
+                mesh_id: "mesh_a".into(),
+                peer_host_id: rt_a.host_info.host_id.clone(),
+                label: Some("A".into()),
+                allowed_host_ids: Vec::new(),
+                ttl_secs: Some(600),
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::MeshTokenIssued { request_id, .. } if *request_id == req_ta),
+        )
+        .await
+        .expect("issue tok_a")
+    {
+        WireMessage::MeshTokenIssued { token, secret, .. } => (token, secret),
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let req_tb = Uuid::new_v4();
+    let (tok_b, _tok_b_sec) = match master_b
+        .request(
+            WireMessage::IssueMeshToken {
+                request_id: req_tb,
+                mesh_id: "mesh_b".into(),
+                peer_host_id: rt_b.host_info.host_id.clone(),
+                label: Some("B".into()),
+                allowed_host_ids: Vec::new(),
+                ttl_secs: Some(600),
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::MeshTokenIssued { request_id, .. } if *request_id == req_tb),
+        )
+        .await
+        .expect("issue tok_b")
+    {
+        WireMessage::MeshTokenIssued { token, secret, .. } => (token, secret),
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let sess_a = connect_smart_with_mesh_and_progress(
+        &mk_prof(&tok_a_sec),
+        &[],
+        None,
+        Some("mesh_a"),
+        |_| {},
+    )
+    .await
+    .expect("connect with mesh token A");
+    let mut rx_a = sess_a.subscribe();
+
+    // Host-wide RPCs blocked on tok_a
+    let lreq = Uuid::new_v4();
+    let lres = sess_a
+        .request(
+            WireMessage::ListConnectedHosts {
+                request_id: lreq,
+                mesh_id: None,
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::RpcError { request_id: Some(r), .. } if *r == lreq),
+        )
+        .await
+        .expect("ListConnectedHosts on mesh token");
+    assert!(matches!(
+        lres,
+        WireMessage::RpcError { code, .. } if code == "mesh_token_forbidden"
+    ));
+
+    // Agent inside mesh_a sees only rt_a via discover_fleet_router_hosts_for_scope
+    let hosts_a = rt_dev
+        .personal_router
+        .discover_fleet_router_hosts_for_scope(
+            MeshScope::new("mesh_a", Vec::<String>::new()).as_ref(),
+        )
+        .await;
+    assert!(hosts_a.iter().any(|h| h.host_id == rt_a.host_info.host_id));
+    assert!(!hosts_a.iter().any(|h| h.host_id == rt_b.host_info.host_id));
+
+    // Cross-mesh revoke by master_a (mesh_id omitted) MUST NOT revoke tok_b
+    let xrev = Uuid::new_v4();
+    let _ = master_a
+        .request(
+            WireMessage::RevokeMeshToken {
+                request_id: xrev,
+                token_id: Some(tok_b.token_id.clone()),
+                mesh_id: None,
+                peer_host_id: None,
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::Ack { request_id } if *request_id == xrev),
+        )
+        .await
+        .expect("xrev ack");
+    assert!(
+        rt_dev
+            .store
+            .list_active_mesh_tokens(chrono::Utc::now())
+            .expect("active tokens")
+            .iter()
+            .any(|t| t.token_id == tok_b.token_id)
+    );
+
+    // Revoking tok_a disconnects sess_a immediately
+    let rrev = Uuid::new_v4();
+    let _ = master_a
+        .request(
+            WireMessage::RevokeMeshToken {
+                request_id: rrev,
+                token_id: Some(tok_a.token_id),
+                mesh_id: Some("mesh_a".into()),
+                peer_host_id: None,
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::Ack { request_id } if *request_id == rrev),
+        )
+        .await
+        .expect("revoke tok_a");
+
+    let mut closed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(250), rx_a.recv()).await {
+            Ok(Ok(ClientInboundEvent::Disconnected))
+            | Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                closed = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        closed,
+        "revoking mesh token A must immediately close session"
+    );
+
+    drop((sess_a, master_a, master_b));
 }

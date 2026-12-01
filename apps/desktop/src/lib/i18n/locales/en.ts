@@ -1844,6 +1844,11 @@ export const en = {
   // Personal Agent & Zero-Config Fleet Network
   "settings.agentMesh": "Connected hosts mesh",
   "settings.meshSync": "Sync fleet",
+  "settings.meshParticipate": "Auto-sync with your fleet",
+  "settings.meshParticipateDesc": "Automatically connect agents across your paired machines. On shared servers, your peers stay isolated to your account.",
+  "settings.meshAdvancedManual": "Advanced: add peer manually",
+  "settings.meshEmptyAuto": "Peers in your fleet appear here automatically once online.",
+  "settings.meshPausedNotice": "Fleet mesh sharing is paused for this host. Agents here still work standalone without sharing remote peer access.",
   "settings.meshLabel": "Label (optional)",
   "settings.meshUri": "Peer pairing URI",
   "settings.meshAdd": "Add peer",

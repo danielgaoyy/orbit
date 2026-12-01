@@ -76,6 +76,17 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
+    pub fn set_host_mesh_participate_json(
+        &self,
+        host_id: String,
+        participate: bool,
+    ) -> Result<String> {
+        self.facade
+            .set_host_mesh_participate_json(&host_id, participate)
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
     pub fn refresh_provider_models(&self, host_id: String, force_refresh: bool) {
         self.facade.refresh_provider_models(&host_id, force_refresh);
     }

@@ -809,6 +809,7 @@ impl TriggerDispatcher for OrchestratorTriggerDispatcher {
                         handle: None,
                         auto_cluster: Some(false),
                         acp_agent_id: None,
+                        mesh_scope: None,
                     };
                     let agent = self
                         .orchestrator

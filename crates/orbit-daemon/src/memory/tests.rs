@@ -281,9 +281,15 @@ async fn composite_mcp_lifecycle_and_budgeted_context() -> Result<()> {
 
 async fn rpc(rt: &Arc<crate::DaemonRuntime>, request: WireMessage) -> Result<Value> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let auth = crate::SessionAuth::Master {
+        secret: rt.pairing_secret.clone(),
+    };
+    let mut scope = None;
     crate::handle_wire_rpc(
         rt,
         Uuid::new_v4(),
+        &auth,
+        &mut scope,
         request,
         &mut false,
         &Default::default(),

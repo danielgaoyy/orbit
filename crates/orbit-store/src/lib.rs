@@ -99,6 +99,10 @@ pub struct StoredHostMeta {
     pub bridge_host_ids: Vec<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Persisted remote/local host profile stored in the client's local SQLite replica.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredHostProfile {
@@ -109,6 +113,8 @@ pub struct StoredHostProfile {
     pub relay_url: Option<String>,
     #[serde(default)]
     pub pairing_secret: String,
+    #[serde(default = "default_true")]
+    pub mesh_participate: bool,
     #[serde(default)]
     pub meta: StoredHostMeta,
 }
@@ -501,6 +507,7 @@ impl OrbitStore {
                 direct_endpoints_json TEXT NOT NULL,
                 relay_url             TEXT,
                 pairing_secret        TEXT NOT NULL DEFAULT '',
+                mesh_participate      INTEGER NOT NULL DEFAULT 1,
                 meta_json             TEXT,
                 updated_at            TEXT NOT NULL
             );
@@ -713,6 +720,11 @@ impl OrbitStore {
             ("agent_profiles", "fast_mode", "INTEGER NOT NULL DEFAULT 0"),
             ("agent_profiles", "acp_agent_id", "TEXT"),
             ("client_hosts", "pairing_secret", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "client_hosts",
+                "mesh_participate",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
         ] {
             ensure_table_column(&conn, table, col, col_type)?;
         }
@@ -3521,14 +3533,15 @@ impl OrbitStore {
         let meta_json = serde_json::to_string(&host.meta)?;
         conn.execute(
             "INSERT INTO client_hosts (
-                host_id, display_name, daemon_pubkey_b64, direct_endpoints_json, relay_url, pairing_secret, meta_json, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                host_id, display_name, daemon_pubkey_b64, direct_endpoints_json, relay_url, pairing_secret, mesh_participate, meta_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(host_id) DO UPDATE SET
                 display_name = excluded.display_name,
                 daemon_pubkey_b64 = excluded.daemon_pubkey_b64,
                 direct_endpoints_json = excluded.direct_endpoints_json,
                 relay_url = excluded.relay_url,
                 pairing_secret = excluded.pairing_secret,
+                mesh_participate = excluded.mesh_participate,
                 meta_json = excluded.meta_json,
                 updated_at = excluded.updated_at",
             params![
@@ -3538,6 +3551,7 @@ impl OrbitStore {
                 endpoints_json,
                 host.relay_url,
                 self.secrets.seal(&format!("pairing_secret/{}", host.host_id), &host.pairing_secret)?,
+                i32::from(host.mesh_participate),
                 meta_json,
                 Utc::now().to_rfc3339(),
             ],
@@ -3548,7 +3562,7 @@ impl OrbitStore {
     pub fn list_client_hosts(&self) -> Result<Vec<StoredHostProfile>, StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let mut stmt = conn.prepare(
-            "SELECT host_id, display_name, daemon_pubkey_b64, direct_endpoints_json, relay_url, meta_json, pairing_secret
+            "SELECT host_id, display_name, daemon_pubkey_b64, direct_endpoints_json, relay_url, meta_json, pairing_secret, mesh_participate
              FROM client_hosts ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -3560,6 +3574,7 @@ impl OrbitStore {
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default();
+            let mesh_participate = row.get::<_, i32>(7).unwrap_or(1) != 0;
             Ok(StoredHostProfile {
                 host_id: row.get(0)?,
                 display_name: row.get(1)?,
@@ -3567,6 +3582,7 @@ impl OrbitStore {
                 direct_endpoints,
                 relay_url: row.get(4)?,
                 pairing_secret: row.get(6)?,
+                mesh_participate,
                 meta,
             })
         })?;
@@ -7466,15 +7482,18 @@ mod tests {
         assert_eq!(legacy_clients.len(), 1);
         assert_eq!(legacy_clients[0].host_id, "host_legacy");
         assert_eq!(legacy_clients[0].pairing_secret, "");
+        assert!(legacy_clients[0].mesh_participate);
 
         let legacy_connected = store.list_connected_hosts().expect("list legacy connected");
         assert_eq!(legacy_connected.len(), 1);
         assert_eq!(legacy_connected[0].registration_id, "ch_legacy");
+        assert_eq!(legacy_connected[0].mesh_id, DEFAULT_MESH_ID);
         assert_eq!(legacy_connected[0].pairing_secret, "");
 
         // Upserting with a real secret persists and updates it directly
         let mut updated = legacy_clients[0].clone();
         updated.pairing_secret = "persisted-secret-value-0123456789abcdef0123".into();
+        updated.mesh_participate = false;
         updated.meta.pairing_secret_updated_at_ms = 12345;
         store.upsert_client_host(&updated).expect("upsert secret");
         let loaded = &store.list_client_hosts().expect("list")[0];
@@ -7482,6 +7501,7 @@ mod tests {
             loaded.pairing_secret,
             "persisted-secret-value-0123456789abcdef0123"
         );
+        assert!(!loaded.mesh_participate);
         assert_eq!(loaded.meta.pairing_secret_updated_at_ms, 12345);
         updated.pairing_secret = "rotated-secret-value-9876543210fedcba98765".into();
         store.upsert_client_host(&updated).expect("rotate secret");

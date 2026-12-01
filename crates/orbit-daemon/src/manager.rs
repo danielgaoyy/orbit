@@ -64,6 +64,19 @@ use crate::worktree_handoff::{
 };
 use crate::worktree_pool::WorktreePool;
 
+/// Atomically records the minimum non-zero sequence number into `slot` using
+/// `compare_exchange_weak` (avoids Rust 1.100 deprecation of `AtomicU64::fetch_update`
+/// while remaining compatible with older toolchains lacking `try_update`).
+fn record_min_nonzero_atomic_u64(slot: &AtomicU64, target: u64) {
+    let mut cur = slot.load(Ordering::Acquire);
+    while cur == 0 || target < cur {
+        match slot.compare_exchange_weak(cur, target, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RewindAgentOutcome {
     pub agent: AgentSummary,
@@ -19235,18 +19248,10 @@ impl AgentOrchestrator {
                                             {
                                                 let target_fence =
                                                     if frame_seq > 0 { frame_seq } else { 1 };
-                                                let _ = control_settlement_fence_seq_bg
-                                                    .fetch_update(
-                                                        Ordering::AcqRel,
-                                                        Ordering::Acquire,
-                                                        |cur| {
-                                                            if cur == 0 || target_fence < cur {
-                                                                Some(target_fence)
-                                                            } else {
-                                                                None
-                                                            }
-                                                        },
-                                                    );
+                                                record_min_nonzero_atomic_u64(
+                                                    &control_settlement_fence_seq_bg,
+                                                    target_fence,
+                                                );
                                             }
                                             let prev_cleared_fence = match *prev {
                                                 DriverEvent::ControlSettlementCleared {
@@ -19341,16 +19346,9 @@ impl AgentOrchestrator {
                                         {
                                             let target_fence =
                                                 if frame_seq > 0 { frame_seq } else { 1 };
-                                            let _ = control_settlement_fence_seq_bg.fetch_update(
-                                                Ordering::AcqRel,
-                                                Ordering::Acquire,
-                                                |cur| {
-                                                    if cur == 0 || target_fence < cur {
-                                                        Some(target_fence)
-                                                    } else {
-                                                        None
-                                                    }
-                                                },
+                                            record_min_nonzero_atomic_u64(
+                                                &control_settlement_fence_seq_bg,
+                                                target_fence,
                                             );
                                         }
                                         let current_cleared_fence = match *current {

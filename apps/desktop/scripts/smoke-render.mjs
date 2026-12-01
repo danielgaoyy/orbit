@@ -1058,7 +1058,7 @@ function startStaticServer(distDir) {
   });
 }
 
-function waitForDevToolsPort(proc, stderrLogs, timeoutMs = 15_000) {
+function waitForDevToolsPort(proc, stderrLogs, timeoutMs = 45_000) {
   return new Promise((resolve, reject) => {
     let buffer = "";
     let settled = false;

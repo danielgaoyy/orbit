@@ -54,10 +54,12 @@ import {
   resolveAgentAncestorLineage,
 } from "@/lib/subagents";
 import { useI18n } from "@/lib/i18n";
-import type {
-  PendingPermissionTimelineItem,
-  PendingQuestionTimelineItem,
-  UnifiedPendingSubagentPermission,
+import {
+  type PendingPermissionTimelineItem,
+  type PendingQuestionTimelineItem,
+  type UnifiedPendingSubagentPermission,
+  selectActiveGoalForAgent,
+  selectArmedTimerCountForAgent,
 } from "@/state/selectors/session-selectors";
 import { upsertLruRecord } from "@/state/store-helpers";
 import { type SidePanelTab, orbitActions, useOrbitSelector } from "@/state/orbit-store";
@@ -167,6 +169,16 @@ export const SubagentTab = memo(function SubagentTab({ tab }: { tab: SidePanelTa
       ? (s.stages[`${hostId}::${tab.childAgentId}`] ?? null)
       : null,
   );
+  const childArmedTimersCount = useOrbitSelector((s) =>
+    isManaged && hostId && tab.childAgentId
+      ? selectArmedTimerCountForAgent(s.hostDetails[hostId], tab.childAgentId)
+      : 0,
+  );
+  const childHasActiveGoal = useOrbitSelector((s) => {
+    if (!isManaged || !hostId || !tab.childAgentId) return false;
+    const goal = selectActiveGoalForAgent(s.hostDetails[hostId], tab.childAgentId);
+    return Boolean(goal && goal.status !== "paused");
+  });
   const hostPendingPermissions = useOrbitSelector((s) =>
     hostId ? (s.hostDetails[hostId]?.pending_permissions ?? EMPTY_HOST_PERMS) : EMPTY_HOST_PERMS,
   );
@@ -837,8 +849,8 @@ export const SubagentTab = memo(function SubagentTab({ tab }: { tab: SidePanelTa
                 runningSubagentsCount={nestedSubagentActivity.runningCount}
                 awaitingSubagentsCount={nestedSubagentActivity.awaitingCount}
                 runningBackgroundTasks={runningBackgroundTasks}
-                armedTimersCount={0}
-                hasActiveGoal={false}
+                armedTimersCount={childArmedTimersCount}
+                hasActiveGoal={childHasActiveGoal}
                 isForegroundRunning={isLatestTurnActive}
                 onClick={handleNestedWaveClick}
                 className="mt-3 mb-1"

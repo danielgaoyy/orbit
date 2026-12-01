@@ -450,4 +450,29 @@ it("resolves all four plan activity modes and only marks paused when genuinely s
   assert.equal(stoppedPlan?.rows[1]?.title, "Step b");
   assert.equal(stoppedPlan?.headline?.state, "paused");
   assert.equal(stoppedPlan?.canDismiss, true);
+
+  // 5. Once ALL steps are settled (completed/skipped), an armed timer or background wait
+  //    (background_active) or awaiting_decision must allow dismissal & normal auto-dismiss.
+  const settledSteps = [step("a", "completed", 2), step("b", "completed", 2), step("c", "skipped", 2)];
+  const settledDuringTimer = describePlan(settledSteps, "background_active", 1);
+  assert.equal(settledDuringTimer?.allSettled, true);
+  assert.equal(settledDuringTimer?.canDismiss, true);
+  assert.equal(settledDuringTimer?.shouldAutoDismiss, true);
+
+  const settledDuringDecision = describePlan(settledSteps, "awaiting_decision", 1);
+  assert.equal(settledDuringDecision?.canDismiss, true);
+  assert.equal(settledDuringDecision?.shouldAutoDismiss, true);
+
+  // Foreground streaming still holds a just-settled plan until the foreground turn ends.
+  const settledDuringForeground = describePlan(settledSteps, "foreground", 1);
+  assert.equal(settledDuringForeground?.canDismiss, false);
+  assert.equal(settledDuringForeground?.shouldAutoDismiss, false);
+
+  // Live transition: active -> all completed + foreground ends with armed timer remaining
+  // collapses cleanly and arms settledLive auto-dismiss.
+  const liveActive = reconcilePlanShelf(null, describePlan(steps, "foreground", 1), 1);
+  const liveSettledTimer = reconcilePlanShelf(liveActive, settledDuringTimer, 1);
+  assert.equal(liveSettledTimer?.open, false);
+  assert.equal(liveSettledTimer?.settledLive, true);
+  assert.equal(liveSettledTimer?.dismissed, false);
 });

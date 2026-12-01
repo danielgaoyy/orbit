@@ -88,13 +88,10 @@ function formatConciseTaskHint(task: StageActivityBackgroundTaskSummary | undefi
   return `${raw.slice(0, MAX_SECONDARY_HINT_CHARS - 1).trimEnd()}…`;
 }
 
-function isTimerBackgroundTask(task: StageActivityBackgroundTaskSummary): boolean {
-  if (task.kind === "timer") return true;
-  if (task.kind === "wakeup") {
-    const title = task.title?.trim() ?? "";
-    if (/\btimers?\b/i.test(title)) return true;
-  }
-  return false;
+function isSyntheticTimerWakeupTask(task: StageActivityBackgroundTaskSummary): boolean {
+  if (task.kind !== "wakeup") return false;
+  const title = task.title?.trim() ?? "";
+  return /\btimers?\b/i.test(title);
 }
 
 /**
@@ -106,9 +103,10 @@ function isTimerBackgroundTask(task: StageActivityBackgroundTaskSummary): boolea
  * standalone goals) so the stream never stacks a second animated status row beneath the live
  * step disclosure; blocking `awaiting_permission` subagents always surface immediately.
  *
- * Native `schedule` background tasks (`kind === "timer"`) and synthetic timer wakeup rows
- * are merged & deduplicated with `armedTimersCount` (`conditional_timers`) so timers are
- * never double-counted or duplicated as both "background task running" and "timer waiting".
+ * Concrete provider-native timers (`kind === "timer"`, deduplicated by task `id`) and
+ * Orbit `conditional_timers` (`armedTimersCount`) come from distinct sources and are summed
+ * accurately, while synthetic `wakeup` timer fallbacks only apply when no concrete timer
+ * exists from either source.
  */
 export function summarizeStageLiveActivity(
   input: StageLiveActivityInput,
@@ -120,11 +118,26 @@ export function summarizeStageLiveActivity(
     ? 0
     : Math.max(0, Math.floor(input.runningSubagentsCount));
   const bgTasks = isForegroundRunning ? [] : input.runningBackgroundTasks;
-  const timerBgTasks = bgTasks.filter(isTimerBackgroundTask);
-  const nonTimerBgTasks = bgTasks.filter((task) => !isTimerBackgroundTask(task));
+  const seenConcreteTimerIds = new Set<string>();
+  const concreteTimerTasks: StageActivityBackgroundTaskSummary[] = [];
+  const wakeupTimerTasks: StageActivityBackgroundTaskSummary[] = [];
+  const nonTimerBgTasks: StageActivityBackgroundTaskSummary[] = [];
+  for (const task of bgTasks) {
+    if (task.kind === "timer") {
+      if (!seenConcreteTimerIds.has(task.id)) {
+        seenConcreteTimerIds.add(task.id);
+        concreteTimerTasks.push(task);
+      }
+    } else if (isSyntheticTimerWakeupTask(task)) {
+      wakeupTimerTasks.push(task);
+    } else {
+      nonTimerBgTasks.push(task);
+    }
+  }
   const bgCount = nonTimerBgTasks.length;
   const conditionalTimers = isForegroundRunning ? 0 : Math.max(0, Math.floor(input.armedTimersCount));
-  const armedTimers = Math.max(conditionalTimers, timerBgTasks.length);
+  const concreteTimerCount = conditionalTimers + concreteTimerTasks.length;
+  const armedTimers = concreteTimerCount > 0 ? concreteTimerCount : wakeupTimerTasks.length;
   const showGoal =
     !isForegroundRunning &&
     input.hasActiveGoal &&
@@ -194,9 +207,8 @@ export function summarizeStageLiveActivity(
     runningSubagents === 0 &&
     awaitingSubagents === 0 &&
     armedTimers === 1 &&
-    timerBgTasks.length === 1 &&
-    timerBgTasks[0]?.kind === "timer"
-      ? timerBgTasks[0]
+    concreteTimerTasks.length === 1
+      ? concreteTimerTasks[0]
       : undefined;
   const secondaryHint =
     bgCount === 1 && runningSubagents === 0 && awaitingSubagents === 0 && armedTimers === 0
@@ -212,7 +224,7 @@ export function summarizeStageLiveActivity(
         ? "tasks"
         : conditionalTimers > 0
           ? "goals"
-          : timerBgTasks.length > 0
+          : concreteTimerTasks.length > 0 || wakeupTimerTasks.length > 0
             ? "tasks"
             : "goals";
 

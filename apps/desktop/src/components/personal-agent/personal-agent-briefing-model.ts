@@ -396,9 +396,11 @@ export function filterActivityForPersonalAgent(
   entries: readonly PersonalAgentActivityEntry[],
   briefing: PersonalAgentBriefingView | null,
   pa: PersonalAgentIdentity | null,
+  sourceHostId?: string | null,
 ): PersonalAgentActivityEntry[] {
   if (entries.length === 0) return [];
   if (!pa) return [];
+  if (sourceHostId && sourceHostId !== pa.hostId) return [];
 
   const paScopedKeys = new Set<string>([`${pa.hostId}::${pa.agentId}`]);
   const paAgentIds = new Set<string>([pa.agentId]);
@@ -687,6 +689,143 @@ export function createActivityFetchBackoffController(
     },
     reset(): void {
       byHost.clear();
+    },
+  };
+}
+
+export interface HostIsolatedActivityState {
+  readonly activityByHost: Readonly<Record<string, readonly PersonalAgentActivityEntry[]>>;
+  readonly loadingByHost: Readonly<Record<string, boolean>>;
+}
+
+const EMPTY_HOST_ACTIVITY: readonly PersonalAgentActivityEntry[] = [];
+
+/**
+ * Per-host coordinator for Personal Agent activity fetches:
+ * - Isolates cached activity arrays and loading flags strictly by `hostId` so switching to a
+ *   backed-off or unsupported host never renders another host's cached entries.
+ * - Deduplicates concurrent in-flight fetches per `hostId`.
+ * - Records failures into per-host exponential backoff unconditionally unless a strictly newer
+ *   request for the SAME `hostId` has already succeeded, preventing overlapping requests from
+ *   bypassing backoff.
+ */
+export function createPersonalAgentActivityCoordinator(options?: {
+  scheduleMs?: readonly number[];
+  now?: () => number;
+  onChange?: (state: HostIsolatedActivityState) => void;
+}) {
+  const backoff = createActivityFetchBackoffController(options?.scheduleMs);
+  const now = options?.now ?? (() => Date.now());
+  const onChange = options?.onChange;
+
+  let activityByHost: Record<string, readonly PersonalAgentActivityEntry[]> = {};
+  let loadingByHost: Record<string, boolean> = {};
+  const inFlightByHost = new Map<string, Promise<void>>();
+  const reqGenByHost = new Map<string, number>();
+  const lastSuccessGenByHost = new Map<string, number>();
+
+  const emit = () => {
+    onChange?.({ activityByHost, loadingByHost });
+  };
+
+  const setHostLoading = (hostId: string, loading: boolean) => {
+    if (Boolean(loadingByHost[hostId]) === loading) return;
+    loadingByHost = { ...loadingByHost, [hostId]: loading };
+    emit();
+  };
+
+  const setHostResult = (hostId: string, entries: readonly PersonalAgentActivityEntry[]) => {
+    activityByHost = { ...activityByHost, [hostId]: entries };
+    loadingByHost = { ...loadingByHost, [hostId]: false };
+    emit();
+  };
+
+  return {
+    backoff,
+    getState(): HostIsolatedActivityState {
+      return { activityByHost, loadingByHost };
+    },
+    getActivity(hostId: string | null | undefined): readonly PersonalAgentActivityEntry[] {
+      if (!hostId) return EMPTY_HOST_ACTIVITY;
+      return activityByHost[hostId] ?? EMPTY_HOST_ACTIVITY;
+    },
+    isLoading(hostId: string | null | undefined): boolean {
+      if (!hostId) return false;
+      return Boolean(loadingByHost[hostId]);
+    },
+    reconcileHostEpoch(hostId: string, hostEpoch: string): boolean {
+      return backoff.reconcileHostEpoch(hostId, hostEpoch);
+    },
+    getDelayMs(hostId: string): number | null {
+      return backoff.getDelayMs(hostId, now());
+    },
+    fetchHost(
+      hostId: string,
+      hostEpoch: string,
+      fetcher: (targetHostId: string) => Promise<PersonalAgentActivityEntry[] | null | undefined>,
+      fetchOpts?: { force?: boolean },
+    ): Promise<void> {
+      backoff.reconcileHostEpoch(hostId, hostEpoch);
+      const currentNow = now();
+      if (!backoff.canFetch(hostId, currentNow, fetchOpts)) {
+        setHostLoading(hostId, false);
+        return Promise.resolve();
+      }
+
+      if (!fetchOpts?.force) {
+        const existingInFlight = inFlightByHost.get(hostId);
+        if (existingInFlight) {
+          return existingInFlight;
+        }
+      }
+
+      const reqGen = (reqGenByHost.get(hostId) ?? 0) + 1;
+      reqGenByHost.set(hostId, reqGen);
+
+      const hasCached = (activityByHost[hostId]?.length ?? 0) > 0;
+      if (!hasCached && !loadingByHost[hostId]) {
+        setHostLoading(hostId, true);
+      }
+
+      const promise = (async () => {
+        try {
+          const entries = await fetcher(hostId);
+          const prevSuccess = lastSuccessGenByHost.get(hostId) ?? 0;
+          if (reqGen >= prevSuccess) {
+            lastSuccessGenByHost.set(hostId, reqGen);
+            backoff.recordSuccess(hostId);
+          }
+          if (reqGen === reqGenByHost.get(hostId)) {
+            setHostResult(hostId, entries ?? EMPTY_HOST_ACTIVITY);
+          }
+        } catch (err) {
+          // Always account failures toward per-host backoff unless a strictly newer request
+          // for this same host has already succeeded.
+          const latestSuccess = lastSuccessGenByHost.get(hostId) ?? 0;
+          if (reqGen > latestSuccess) {
+            backoff.recordFailure(hostId, err, now(), hostEpoch);
+          }
+          if (reqGen === reqGenByHost.get(hostId)) {
+            setHostLoading(hostId, false);
+          }
+        } finally {
+          if (reqGen === reqGenByHost.get(hostId)) {
+            inFlightByHost.delete(hostId);
+          }
+        }
+      })();
+
+      inFlightByHost.set(hostId, promise);
+      return promise;
+    },
+    reset(): void {
+      activityByHost = {};
+      loadingByHost = {};
+      inFlightByHost.clear();
+      reqGenByHost.clear();
+      lastSuccessGenByHost.clear();
+      backoff.reset();
+      emit();
     },
   };
 }

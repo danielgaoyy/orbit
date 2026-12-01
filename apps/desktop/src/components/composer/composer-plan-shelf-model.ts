@@ -149,7 +149,6 @@ export function describePlan(
   const isFromPreviousTurn =
     latestTurnAnchorSeq !== null &&
     (latestTurnAnchorSeq === 0 ? latestSeq > 0 : latestSeq < latestTurnAnchorSeq);
-  const effectiveActive = mode !== "stopped" && !isFromPreviousTurn;
   const rows = steps.map((step) => presentPlanStep(step, mode, isFromPreviousTurn));
   const skipped = rows.filter((row) => row.state === "skipped").length;
   const done = skipped + rows.filter((row) => row.state === "completed").length;
@@ -163,6 +162,11 @@ export function describePlan(
     (inProgressCarryIdx >= 0 ? rows[inProgressCarryIdx] : undefined) ??
     rows.find((row) => row.state === "pending");
   const allSettled = done === rows.length;
+  // Once every step is completed/skipped, only active foreground streaming holds the finished
+  // plan open briefly until the turn ends; background timers/subagents or pending approvals
+  // must NOT trap an already-settled todo list above the composer.
+  const blocksDismiss =
+    !isFromPreviousTurn && (allSettled ? mode === "foreground" : mode !== "stopped");
   return {
     rows,
     skipped,
@@ -171,8 +175,8 @@ export function describePlan(
     headline,
     hasFailure: !!failed,
     isFromPreviousTurn,
-    canDismiss: !effectiveActive,
-    shouldAutoDismiss: allSettled && !effectiveActive,
+    canDismiss: !blocksDismiss,
+    shouldAutoDismiss: allSettled && !blocksDismiss,
     signature: JSON.stringify(steps.map(({ id, title }) => [id, title])),
     version: JSON.stringify(
       steps.map(({ id, title, status, active_form }) => [id, title, status, active_form]),

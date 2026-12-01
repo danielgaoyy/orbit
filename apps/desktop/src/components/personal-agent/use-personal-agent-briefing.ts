@@ -10,7 +10,7 @@ import {
   type SinceLastVisitSummary,
   computeActivityTriggerSignature,
   computeSinceLastVisitSummary,
-  createActivityFetchBackoffController,
+  createPersonalAgentActivityCoordinator,
   filterActivityForPersonalAgent,
   getHostActivityEpoch,
 } from "./personal-agent-briefing-model";
@@ -24,18 +24,18 @@ const LAST_VISIT_STORAGE_KEY = "orbit.desktop.pa.last_visit_ms.v1";
 
 interface BriefingStoreSnapshot {
   briefing: PersonalAgentBriefingView | null;
-  activity: PersonalAgentActivityEntry[];
+  activityByHost: Readonly<Record<string, readonly PersonalAgentActivityEntry[]>>;
+  activityLoadingByHost: Readonly<Record<string, boolean>>;
   loading: boolean;
-  activityLoading: boolean;
 }
 
 const EMPTY_ACTIVITY: PersonalAgentActivityEntry[] = [];
 
 let currentSnapshot: BriefingStoreSnapshot = {
   briefing: null,
-  activity: EMPTY_ACTIVITY,
+  activityByHost: {},
+  activityLoadingByHost: {},
   loading: false,
-  activityLoading: false,
 };
 
 const listeners = new Set<() => void>();
@@ -45,10 +45,8 @@ let activityConsumerCount = 0;
 let briefingTimerId: number | null = null;
 let briefingReqSeq = 0;
 let activityTimerId: number | null = null;
-let activityReqSeq = 0;
 let lastActivitySignature = "";
 let lastActivityHostId: string | null = null;
-const activityBackoff = createActivityFetchBackoffController();
 
 function emitChange(): void {
   for (const listener of listeners) {
@@ -60,6 +58,15 @@ function updateSnapshot(patch: Partial<BriefingStoreSnapshot>): void {
   currentSnapshot = { ...currentSnapshot, ...patch };
   emitChange();
 }
+
+const activityCoordinator = createPersonalAgentActivityCoordinator({
+  onChange: ({ activityByHost, loadingByHost }) => {
+    updateSnapshot({
+      activityByHost,
+      activityLoadingByHost: loadingByHost,
+    });
+  },
+});
 
 function resolveActivityHostId(
   explicitHostId?: string | null,
@@ -98,37 +105,18 @@ async function fetchActivityNow(
   const snap = orbitActions.getSnapshot();
   const hostId = resolveActivityHostId(explicitHostId);
   if (!hostId) {
-    if (currentSnapshot.activity.length > 0 || currentSnapshot.activityLoading) {
-      updateSnapshot({ activity: EMPTY_ACTIVITY, activityLoading: false });
-    }
+    lastActivityHostId = null;
     return;
   }
 
-  const hostEpoch = getHostActivityEpoch(snap.hostDetails[hostId]);
-  activityBackoff.reconcileHostEpoch(hostId, hostEpoch);
-  const nowMs = Date.now();
-  if (!activityBackoff.canFetch(hostId, nowMs, options)) {
-    if (currentSnapshot.activityLoading) {
-      updateSnapshot({ activityLoading: false });
-    }
-    return;
-  }
-
-  const reqId = ++activityReqSeq;
   lastActivityHostId = hostId;
-  if (currentSnapshot.activity.length === 0 && !currentSnapshot.activityLoading) {
-    updateSnapshot({ activityLoading: true });
-  }
-  try {
-    const entries = await orbitIpc.listPersonalAgentActivity(hostId, ACTIVITY_FETCH_LIMIT);
-    if (reqId !== activityReqSeq) return;
-    activityBackoff.recordSuccess(hostId);
-    updateSnapshot({ activity: entries ?? EMPTY_ACTIVITY, activityLoading: false });
-  } catch (err) {
-    if (reqId !== activityReqSeq) return;
-    activityBackoff.recordFailure(hostId, err, Date.now(), hostEpoch);
-    updateSnapshot({ activityLoading: false });
-  }
+  const hostEpoch = getHostActivityEpoch(snap.hostDetails[hostId]);
+  await activityCoordinator.fetchHost(
+    hostId,
+    hostEpoch,
+    (targetHostId) => orbitIpc.listPersonalAgentActivity(targetHostId, ACTIVITY_FETCH_LIMIT),
+    options,
+  );
 }
 
 function scheduleBriefingRefresh(immediate = false): void {
@@ -157,8 +145,8 @@ function scheduleActivityRefresh(immediate = false, options?: { force?: boolean 
   let delayMs = immediate ? 0 : ACTIVITY_THROTTLE_MS;
   if (hostId && !options?.force) {
     const snap = orbitActions.getSnapshot();
-    activityBackoff.reconcileHostEpoch(hostId, getHostActivityEpoch(snap.hostDetails[hostId]));
-    const backoffDelay = activityBackoff.getDelayMs(hostId, Date.now());
+    activityCoordinator.reconcileHostEpoch(hostId, getHostActivityEpoch(snap.hostDetails[hostId]));
+    const backoffDelay = activityCoordinator.getDelayMs(hostId);
     if (backoffDelay === null) {
       // RPC is unsupported by this daemon version; stay paused until host reconnects/upgrades.
       return;
@@ -195,7 +183,7 @@ function onFleetStoreChanged(): void {
     const pa = selectPersonalAgentRef(snap);
     const activeHostId = pa?.hostId ?? currentSnapshot.briefing?.personal_agent?.host_id ?? null;
     const epochReset = activeHostId
-      ? activityBackoff.reconcileHostEpoch(
+      ? activityCoordinator.reconcileHostEpoch(
           activeHostId,
           getHostActivityEpoch(snap.hostDetails[activeHostId]),
         )
@@ -301,16 +289,25 @@ export function usePersonalAgentBriefing(opts?: {
     };
   }, [includeActivity, paHostId, paAgentId]);
 
+  const activeActivityHostId = paHostId ?? snap.briefing?.personal_agent?.host_id ?? null;
+  const hostActivity = activeActivityHostId
+    ? (snap.activityByHost[activeActivityHostId] ?? EMPTY_ACTIVITY)
+    : EMPTY_ACTIVITY;
+  const hostActivityLoading = activeActivityHostId
+    ? Boolean(snap.activityLoadingByHost[activeActivityHostId])
+    : false;
+
   const filteredActivity = useMemo(
     () =>
       includeActivity
         ? filterActivityForPersonalAgent(
-            snap.activity,
+            hostActivity,
             snap.briefing,
             paHostId && paAgentId ? { hostId: paHostId, agentId: paAgentId } : null,
+            activeActivityHostId,
           )
         : EMPTY_ACTIVITY,
-    [includeActivity, snap.activity, snap.briefing, paHostId, paAgentId],
+    [includeActivity, hostActivity, snap.briefing, paHostId, paAgentId, activeActivityHostId],
   );
 
   const refresh = useCallback((refreshOpts?: { includeActivity?: boolean }) => {
@@ -323,7 +320,7 @@ export function usePersonalAgentBriefing(opts?: {
     briefing: enabled ? snap.briefing : null,
     activity: filteredActivity,
     loading: enabled ? snap.loading : false,
-    activityLoading: includeActivity ? snap.activityLoading : false,
+    activityLoading: includeActivity ? hostActivityLoading : false,
     refresh,
   };
 }

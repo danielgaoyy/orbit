@@ -325,9 +325,9 @@ describe("summarizeStageLiveActivity", () => {
     assert.equal(nativeOnlyZh?.text, "1 个定时器等待中");
     assert.equal(nativeOnlyZh?.secondaryHint, "Timer · 5m");
 
-    // 2. Native timer + conditional_timer (orbit_timer) or synthetic wakeup timer never double-count
-    //    or stack "1 background task running · 1 timer waiting".
-    const dedupBoth = summarizeStageLiveActivity({
+    // 2. 1 provider-native schedule timer + 1 independent Orbit conditional_timer sum accurately to 2,
+    //    while duplicate native IDs or synthetic wakeup timer fallbacks never double-count.
+    const combinedIndependent = summarizeStageLiveActivity({
       runningSubagentsCount: 0,
       awaitingSubagentsCount: 0,
       runningBackgroundTasks: [{ id: "bg:task-1", kind: "timer", title: "Timer · 5m" }],
@@ -335,9 +335,24 @@ describe("summarizeStageLiveActivity", () => {
       hasActiveGoal: false,
       isForegroundRunning: false,
     });
-    assert.equal(dedupBoth?.text, "1 timer waiting");
-    assert.deepEqual(dedupBoth?.parts.map((p) => p.kind), ["timers"]);
-    assert.equal(dedupBoth?.primarySection, "goals");
+    assert.equal(combinedIndependent?.text, "2 timers waiting");
+    assert.equal(combinedIndependent?.secondaryHint, null);
+    assert.deepEqual(combinedIndependent?.parts.map((p) => p.kind), ["timers"]);
+    assert.equal(combinedIndependent?.primarySection, "goals");
+
+    const duplicateNativeId = summarizeStageLiveActivity({
+      runningSubagentsCount: 0,
+      awaitingSubagentsCount: 0,
+      runningBackgroundTasks: [
+        { id: "bg:task-1", kind: "timer", title: "Timer · 5m" },
+        { id: "bg:task-1", kind: "timer", title: "Timer · 5m" },
+      ],
+      armedTimersCount: 0,
+      hasActiveGoal: false,
+      isForegroundRunning: false,
+    });
+    assert.equal(duplicateNativeId?.text, "1 timer waiting");
+    assert.equal(duplicateNativeId?.secondaryHint, "Timer · 5m");
 
     const dedupWakeupFallback = summarizeStageLiveActivity({
       runningSubagentsCount: 0,

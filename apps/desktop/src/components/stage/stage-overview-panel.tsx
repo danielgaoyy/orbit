@@ -702,12 +702,6 @@ const StageOverviewBody = memo(function StageOverviewBody({
                     task={task}
                     isExpanded={Boolean(expandedTasks[task.id])}
                     onToggleExpand={handleToggleTaskExpand}
-                    onStop={
-                      canStopBackground && task.kind === "timer" && task.status === "running"
-                        ? handleStopBackgroundTasks
-                        : undefined
-                    }
-                    stopping={stoppingBg}
                   />
                 ))}
               </div>

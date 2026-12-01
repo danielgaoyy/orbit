@@ -210,10 +210,12 @@ jobs:
             fi
             echo "mode=developer-id" >> "$GITHUB_OUTPUT"
             if [ -n "$API_KEY_ID" ] && [ -n "$API_ISSUER_ID" ] && [ -n "$API_PRIVATE_KEY" ]; then
-              umask 077
               KEY_PATH="$RUNNER_TEMP/AuthKey_${API_KEY_ID}.p8"
-              printf '%s\n' "$API_PRIVATE_KEY" > "$KEY_PATH"
-              chmod 600 "$KEY_PATH"
+              (
+                umask 077
+                printf '%s\n' "$API_PRIVATE_KEY" > "$KEY_PATH"
+                chmod 600 "$KEY_PATH"
+              )
               echo "notarize=api-key" >> "$GITHUB_OUTPUT"
               echo "notarized=true" >> "$GITHUB_OUTPUT"
               echo "api_key_path=$KEY_PATH" >> "$GITHUB_OUTPUT"
@@ -274,53 +276,25 @@ jobs:
             TAURI_EXTRA_ARGS=(--config '{"bundle":{"externalBin":["binaries/orbit"],"macOS":{"hardenedRuntime":false}}}')
           fi
 
-          mv src-tauri/binaries/_internal-orbit-cli-macos-arm64 orbit-cli-macos-arm64
-          chmod +x orbit-cli-macos-arm64
-          if [ "$SIGNING_MODE" = "developer-id" ]; then
-            CLI_KEYCHAIN="$RUNNER_TEMP/orbit-cli-sign.keychain-db"
-            CLI_KEYCHAIN_PASS="$(uuidgen)"
-            P12_PATH="$RUNNER_TEMP/orbit-cli-cert.p12"
-            umask 077
-            printf '%s' "$CERT_B64" | base64 -d > "$P12_PATH"
-            security create-keychain -p "$CLI_KEYCHAIN_PASS" "$CLI_KEYCHAIN"
-            security set-keychain-settings -lut 21600 "$CLI_KEYCHAIN"
-            security unlock-keychain -p "$CLI_KEYCHAIN_PASS" "$CLI_KEYCHAIN"
-            security import "$P12_PATH" -k "$CLI_KEYCHAIN" -P "$CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
-            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$CLI_KEYCHAIN_PASS" "$CLI_KEYCHAIN"
-            if [ -n "$SIGNING_IDENTITY_OVERRIDE" ]; then
-              CLI_IDENTITY="$SIGNING_IDENTITY_OVERRIDE"
-            else
-              CLI_IDENTITY="$(security find-identity -v -p codesigning "$CLI_KEYCHAIN" | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
-              if [ -z "$CLI_IDENTITY" ]; then
-                CLI_IDENTITY="$(security find-identity -v -p codesigning "$CLI_KEYCHAIN" | awk -F'"' 'NF >= 2 {print $2; exit}')"
-              fi
-            fi
-            if [ -z "$CLI_IDENTITY" ]; then
-              echo "::error::Failed to resolve codesigning identity from APPLE_CERTIFICATE for orbit-cli-macos-arm64."
-              exit 1
-            fi
-            codesign --force --options runtime --timestamp \
-              --keychain "$CLI_KEYCHAIN" \
-              --identifier "dev.orbit.cli" \
-              --sign "$CLI_IDENTITY" \
-              orbit-cli-macos-arm64
-          else
-            codesign --force \
-              --identifier "dev.orbit.cli" \
-              --sign - \
-              orbit-cli-macos-arm64
-          fi
-          codesign --verify --strict --verbose=2 orbit-cli-macos-arm64
-          codesign -dv --verbose=4 orbit-cli-macos-arm64
-
-          cp orbit-cli-macos-arm64 src-tauri/binaries/orbit-aarch64-apple-darwin
-          chmod +x src-tauri/binaries/orbit-aarch64-apple-darwin
+          mv src-tauri/binaries/_internal-orbit-cli-macos-arm64 src-tauri/binaries/orbit-aarch64-apple-darwin
+          chmod 755 src-tauri/binaries/orbit-aarch64-apple-darwin
           mv src-tauri/target/aarch64-apple-darwin/release/_internal-orbit-desktop-macos-arm64 src-tauri/target/aarch64-apple-darwin/release/orbit-desktop
-          chmod +x src-tauri/target/aarch64-apple-darwin/release/orbit-desktop
+          chmod 755 src-tauri/target/aarch64-apple-darwin/release/orbit-desktop
 
           mkdir -p dist
           npm ci
           npx tauri bundle --target aarch64-apple-darwin --bundles app,dmg "${TAURI_EXTRA_ARGS[@]}"
+
+          APP_PATH="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Orbit.app"
+          # Reuse the Tauri-signed sidecar binary directly from Orbit.app so release assets
+          # inherit Developer ID + Hardened Runtime + timestamp signing (and Apple notarization)
+          # without invoking `security import` with secret passwords in process argv.
+          cp "$APP_PATH/Contents/MacOS/orbit" orbit-cli-macos-arm64
+          chmod 755 orbit-cli-macos-arm64
+          if [ "$SIGNING_MODE" != "developer-id" ]; then
+            codesign --force --identifier "dev.orbit.cli" --sign - orbit-cli-macos-arm64
+          fi
+
           cp src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg Orbit-macOS-AppleSilicon.dmg
       - name: Verify Signature & Notarize macOS DMG
         working-directory: apps/desktop
@@ -338,21 +312,35 @@ jobs:
           DMG_PATH="Orbit-macOS-AppleSilicon.dmg"
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
           codesign -dv --verbose=4 "$APP_PATH"
+          codesign --verify --strict --verbose=2 orbit-cli-macos-arm64
+          codesign -dv --verbose=4 orbit-cli-macos-arm64
+
+          for dir_path in "$APP_PATH" "$APP_PATH/Contents" "$APP_PATH/Contents/MacOS"; do
+            mode="$(stat -f '%Lp' "$dir_path")"
+            if [ "$mode" != "755" ]; then
+              echo "::error::Expected mode 755 for $dir_path, got $mode"
+              exit 1
+            fi
+          done
+          plist_mode="$(stat -f '%Lp' "$APP_PATH/Contents/Info.plist")"
+          if [ "$plist_mode" != "644" ]; then
+            echo "::error::Expected mode 644 for $APP_PATH/Contents/Info.plist, got $plist_mode"
+            exit 1
+          fi
+          for bin_path in "$APP_PATH/Contents/MacOS/orbit" "orbit-cli-macos-arm64"; do
+            mode="$(stat -f '%Lp' "$bin_path")"
+            if [ "$mode" != "755" ]; then
+              echo "::error::Expected mode 755 for $bin_path, got $mode"
+              exit 1
+            fi
+          done
 
           if [ "$SIGNING_MODE" = "developer-id" ] && [ "$NOTARIZE_MODE" != "none" ]; then
             spctl --assess --type execute --verbose=4 "$APP_PATH"
             xcrun stapler validate -v "$APP_PATH"
 
-            CLI_NOTARY_ZIP="$RUNNER_TEMP/orbit-cli-macos-arm64.zip"
-            ditto -c -k --keepParent orbit-cli-macos-arm64 "$CLI_NOTARY_ZIP"
-
             if [ "$NOTARIZE_MODE" = "api-key" ]; then
               xcrun notarytool submit "$DMG_PATH" \
-                --key "$API_KEY_PATH" \
-                --key-id "$API_KEY_ID" \
-                --issuer "$API_ISSUER_ID" \
-                --wait
-              xcrun notarytool submit "$CLI_NOTARY_ZIP" \
                 --key "$API_KEY_PATH" \
                 --key-id "$API_KEY_ID" \
                 --issuer "$API_ISSUER_ID" \
@@ -363,22 +351,14 @@ jobs:
                 --password "$NOTARY_APPLE_PASSWORD" \
                 --team-id "$NOTARY_APPLE_TEAM_ID" \
                 --wait
-              xcrun notarytool submit "$CLI_NOTARY_ZIP" \
-                --apple-id "$NOTARY_APPLE_ID" \
-                --password "$NOTARY_APPLE_PASSWORD" \
-                --team-id "$NOTARY_APPLE_TEAM_ID" \
-                --wait
             fi
 
-            rm -f "$CLI_NOTARY_ZIP"
             xcrun stapler staple -v "$DMG_PATH"
             xcrun stapler validate -v "$DMG_PATH"
           fi
       - name: Cleanup Temporary Signing Key
         if: always()
-        run: |
-          security delete-keychain "$RUNNER_TEMP/orbit-cli-sign.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP"/AuthKey_*.p8 "$RUNNER_TEMP"/orbit-cli-cert.p12 "$RUNNER_TEMP/orbit-cli-macos-arm64.zip"
+        run: rm -f "$RUNNER_TEMP"/AuthKey_*.p8
       - uses: actions/upload-artifact@v4
         with:
           name: orbit-cli-macos-arm64

@@ -350,16 +350,12 @@ export const OverviewBackgroundTaskRow = memo(function OverviewBackgroundTaskRow
   task,
   isExpanded,
   onToggleExpand,
-  onStop,
-  stopping = false,
 }: {
   hostId: string;
   cwd: string;
   task: SessionBackgroundTaskView;
   isExpanded: boolean;
   onToggleExpand: (taskId: string) => void;
-  onStop?: () => void;
-  stopping?: boolean;
 }) {
   const { t } = useI18n();
   const isTimer = task.kind === "timer";
@@ -374,8 +370,6 @@ export const OverviewBackgroundTaskRow = memo(function OverviewBackgroundTaskRow
       : null;
   const hasDetails = Boolean(task.command || cleanPreview || task.log_path || timerSubtitle);
   const hasLogAction = Boolean(task.log_path);
-  const hasStopAction = Boolean(onStop && task.status === "running");
-  const hasHoverActions = hasLogAction || hasStopAction;
 
   return (
     <div
@@ -415,7 +409,7 @@ export const OverviewBackgroundTaskRow = memo(function OverviewBackgroundTaskRow
           <div
             className={cn(
               "shrink-0 pr-2 transition-opacity duration-150",
-              hasHoverActions &&
+              hasLogAction &&
                 (isExpanded
                   ? "opacity-0"
                   : "group-focus-within/bgtask:opacity-0 group-hover/bgtask:opacity-0"),
@@ -428,42 +422,29 @@ export const OverviewBackgroundTaskRow = memo(function OverviewBackgroundTaskRow
           </div>
         )}
 
-        {hasHoverActions && (
+        {hasLogAction && (
           <div
             className={cn(
-              "bg-[var(--overview-surface,var(--surface-raised))] border-border-subtle absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center gap-0.5 rounded-[7px] border p-0.5 shadow-xs transition-opacity duration-150 motion-reduce:transition-none",
+              "bg-[var(--overview-surface,var(--surface-raised))] border-border-subtle absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center rounded-[7px] border p-0.5 shadow-xs transition-opacity duration-150 motion-reduce:transition-none",
               isExpanded
                 ? "pointer-events-auto opacity-100"
                 : "pointer-events-none opacity-0 group-focus-within/bgtask:pointer-events-auto group-focus-within/bgtask:opacity-100 group-hover/bgtask:pointer-events-auto group-hover/bgtask:opacity-100",
             )}
           >
-            {hasLogAction && (
-              <IconButton
-                size="xs"
-                tooltip={t("overview.openLog")}
-                onClick={() => {
-                  if (task.log_path) {
-                    orbitActions.openFileInSidePanel(task.log_path, {
-                      hostId,
-                      cwd,
-                    });
-                  }
-                }}
-              >
-                <ArrowUpRight className="size-3" />
-              </IconButton>
-            )}
-            {hasStopAction && (
-              <IconButton
-                size="xs"
-                tone="danger"
-                tooltip={t("overview.stopBackgroundTasksTooltip")}
-                disabled={stopping}
-                onClick={onStop}
-              >
-                <Square className="size-[9px] fill-current" />
-              </IconButton>
-            )}
+            <IconButton
+              size="xs"
+              tooltip={t("overview.openLog")}
+              onClick={() => {
+                if (task.log_path) {
+                  orbitActions.openFileInSidePanel(task.log_path, {
+                    hostId,
+                    cwd,
+                  });
+                }
+              }}
+            >
+              <ArrowUpRight className="size-3" />
+            </IconButton>
           </div>
         )}
       </div>

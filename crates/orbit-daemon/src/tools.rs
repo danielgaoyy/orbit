@@ -16,7 +16,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use orbit_protocol::{
     ActiveTurnBehavior, AgentMessageKind, ArtifactKind, BestOfNCandidateSpec, BrowserActionRequest,
-    DagStepSpec, ForkTarget, McpToolPack, McpToolPolicy, MonitorKind, ProviderKind,
+    DagStepSpec, ForkTarget, McpToolPack, McpToolPolicy, MeshScope, MonitorKind, ProviderKind,
     ReasoningEffort, ScheduleNewAgentConfig, ScheduleStatus, ScheduleTarget, SessionMode,
     TimelinePayload, ToolCallDetail, WireMessage, WorkspaceIsolation, WorktreeCreateMode,
     WorktreeHandoffDirection, WorktreeHandoffMode,
@@ -531,6 +531,7 @@ impl std::error::Error for BoardCasConflictError {}
 /// inheriting `ProviderKind::Acp` without an `acp_agent_id`.
 async fn pick_router_fallback_coding_provider(
     rt: &Arc<DaemonRuntime>,
+    target_mesh_id: Option<&str>,
     target_host: Option<&str>,
 ) -> ProviderKind {
     const PREFERRED: [ProviderKind; 4] = [
@@ -540,7 +541,11 @@ async fn pick_router_fallback_coding_provider(
         ProviderKind::Pi,
     ];
     if let Some(remote_host_id) = target_host {
-        let summaries = rt.connected_hosts.list_summaries().await;
+        let summaries = if let Some(mid) = target_mesh_id {
+            rt.connected_hosts.list_summaries_for_mesh(mid).await
+        } else {
+            rt.connected_hosts.list_summaries().await
+        };
         if let Some(remote) = summaries
             .iter()
             .find(|h| h.host_id.as_deref() == Some(remote_host_id))
@@ -867,15 +872,23 @@ async fn execute_tool_inner(
     args: &Value,
 ) -> anyhow::Result<Value> {
     let caller = caller_agent_id.and_then(|id| rt.store.get_agent(id).ok().flatten());
-    let target_host = if name == "list_projects"
+    let caller_scope = caller.as_ref().and_then(|c| c.mesh_scope());
+    let resolved_target = if name == "list_projects"
         && matches!(
             args.get("host_id").and_then(|v| v.as_str()),
             Some("all") | Some("*")
         ) {
         None
     } else {
-        resolve_target_host_id(rt, args.get("host_id").and_then(|v| v.as_str())).await?
+        resolve_target_host_id(
+            rt,
+            caller_scope.as_ref(),
+            args.get("host_id").and_then(|v| v.as_str()),
+        )
+        .await?
     };
+    let target_mesh_id: Option<String> = resolved_target.as_ref().map(|(m, _)| m.clone());
+    let target_host: Option<String> = resolved_target.as_ref().map(|(_, h)| h.clone());
 
     match name {
         "orbit_tool_search" => {
@@ -996,8 +1009,12 @@ async fn execute_tool_inner(
                     .as_ref()
                     .is_some_and(|c| c.provider == ProviderKind::Acp)
             {
-                let fallback_provider =
-                    pick_router_fallback_coding_provider(rt, target_host.as_deref()).await;
+                let fallback_provider = pick_router_fallback_coding_provider(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    target_host.as_deref(),
+                )
+                .await;
                 (fallback_provider, None)
             } else if let Some(ref c) = caller {
                 (c.provider, None)
@@ -1107,6 +1124,9 @@ async fn execute_tool_inner(
                     );
                 }
                 let mut remote_init_labels = HashMap::new();
+                if let Some(ref sc) = caller_scope {
+                    sc.write_labels(&mut remote_init_labels);
+                }
                 if caller_is_router && let Some(cid) = caller_agent_id {
                     remote_init_labels.insert(
                         orbit_protocol::LABEL_ROUTED_BY_AGENT.to_string(),
@@ -1122,50 +1142,51 @@ async fn execute_tool_inner(
                     );
                 }
                 let req_id = Uuid::new_v4();
-                let resp = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::CreateAgent {
-                            request_id: req_id,
-                            cwd,
-                            extra_dirs: Vec::new(),
-                            title,
-                            provider,
-                            model,
-                            effort,
-                            fast_mode,
-                            mode,
-                            initial_prompt,
-                            initial_display_prompt: None,
-                            initial_badges: Vec::new(),
-                            worktree: args
-                                .get("worktree")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false),
-                            workspace_id,
-                            parent_agent_id: effective_parent_id,
-                            parent_host_id: effective_parent_host,
-                            parent_title: caller_source_title.clone(),
-                            profile_id,
-                            background,
-                            auto_archive,
-                            notify_on_finish: Some(false),
-                            idempotency_key: idempotency_key.clone(),
-                            base_ref: opt_str(args, "base_ref"),
-                            worktree_mode: parse_worktree_mode(
-                                opt_str(args, "worktree_mode").as_deref(),
-                            ),
-                            branch: opt_str(args, "branch"),
-                            handle: opt_str(args, "handle"),
-                            auto_cluster: effective_auto_cluster,
-                            acp_agent_id: resolved_acp_agent_id.clone(),
-                            labels: remote_init_labels.clone(),
-                        },
-                        Duration::from_secs(30),
-                    )
-                    .await;
+                let resp = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::CreateAgent {
+                        request_id: req_id,
+                        cwd,
+                        extra_dirs: Vec::new(),
+                        title,
+                        provider,
+                        model,
+                        effort,
+                        fast_mode,
+                        mode,
+                        initial_prompt,
+                        initial_display_prompt: None,
+                        initial_badges: Vec::new(),
+                        worktree: args
+                            .get("worktree")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
+                        workspace_id,
+                        parent_agent_id: effective_parent_id,
+                        parent_host_id: effective_parent_host,
+                        parent_title: caller_source_title.clone(),
+                        profile_id,
+                        background,
+                        auto_archive,
+                        notify_on_finish: Some(false),
+                        idempotency_key: idempotency_key.clone(),
+                        base_ref: opt_str(args, "base_ref"),
+                        worktree_mode: parse_worktree_mode(
+                            opt_str(args, "worktree_mode").as_deref(),
+                        ),
+                        branch: opt_str(args, "branch"),
+                        handle: opt_str(args, "handle"),
+                        auto_cluster: effective_auto_cluster,
+                        acp_agent_id: resolved_acp_agent_id.clone(),
+                        labels: remote_init_labels.clone(),
+                        mesh_scope: caller_scope.clone(),
+                    },
+                    Duration::from_secs(30),
+                )
+                .await;
                 let mut remote_agent = match resp {
                     Ok(WireMessage::AgentCreated { agent, .. }) => agent,
                     Ok(WireMessage::RpcError { message, .. }) => {
@@ -1193,10 +1214,10 @@ async fn execute_tool_inner(
                     let mut routed_labels = remote_agent.labels.clone();
                     routed_labels.extend(remote_init_labels);
                     let upd_req_id = Uuid::new_v4();
-                    let _ = rt
-                        .connected_hosts
-                        .send_rpc(
-                            remote_host_id,
+                    let _ = send_scoped_peer_rpc(
+                        rt,
+                        target_mesh_id.as_deref(),
+                        remote_host_id,
                             upd_req_id,
                             WireMessage::UpdateAgent {
                                 request_id: upd_req_id,
@@ -1282,6 +1303,7 @@ async fn execute_tool_inner(
                             handle: opt_str(args, "handle"),
                             auto_cluster: effective_auto_cluster,
                             acp_agent_id: resolved_acp_agent_id,
+                            mesh_scope: caller_scope.clone(),
                         },
                         init_labels,
                     ),
@@ -1357,10 +1379,10 @@ async fn execute_tool_inner(
 
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let resp = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let resp = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::SendPrompt {
                             request_id: req_id,
@@ -1440,10 +1462,10 @@ async fn execute_tool_inner(
             let agent_id = str_arg(args, "agent_id")?;
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let resp = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let resp = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::ListAgents {
                             request_id: req_id,
@@ -1491,10 +1513,10 @@ async fn execute_tool_inner(
                 .clamp(1, 200) as usize;
             let events = if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let resp = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let resp = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::SubscribeTimeline {
                             request_id: req_id,
@@ -1543,10 +1565,10 @@ async fn execute_tool_inner(
 
             let mut agents = if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let resp = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let resp = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::ListAgents {
                             request_id: req_id,
@@ -1574,6 +1596,9 @@ async fn execute_tool_inner(
             if let Some(ref c) = cwd_filter {
                 agents.retain(|a| a.cwd == *c);
             }
+            if let Some(ref sc) = caller_scope {
+                agents.retain(|a| a.mesh_scope().is_some_and(|m| m.mesh_id == sc.mesh_id));
+            }
             Ok(json!({
                 "host_id": target_host.unwrap_or_else(|| rt.host_info.host_id.clone()),
                 "agents": agents,
@@ -1584,10 +1609,10 @@ async fn execute_tool_inner(
             let agent_id = str_arg(args, "agent_id")?;
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let _ = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let _ = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::InterruptTurn {
                             request_id: req_id,
@@ -1607,10 +1632,10 @@ async fn execute_tool_inner(
             let agent_id = str_arg(args, "agent_id")?;
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let _ = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let _ = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::ArchiveAgent {
                             request_id: req_id,
@@ -1635,10 +1660,10 @@ async fn execute_tool_inner(
                 .unwrap_or(false);
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let resp = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let resp = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::HarvestConversation {
                             request_id: req_id,
@@ -1690,10 +1715,10 @@ async fn execute_tool_inner(
             let agent_id = str_arg(args, "agent_id")?;
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let _ = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let _ = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::DeleteAgent {
                             request_id: req_id,
@@ -1720,10 +1745,10 @@ async fn execute_tool_inner(
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let _ = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let _ = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::UpdateAgent {
                             request_id: req_id,
@@ -1764,10 +1789,10 @@ async fn execute_tool_inner(
             let mode = parse_session_mode(&str_arg(args, "mode")?);
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let _ = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let _ = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::SetSessionMode {
                             request_id: req_id,
@@ -1825,10 +1850,10 @@ async fn execute_tool_inner(
 
             let ws = if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let resp = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let resp = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::CreateWorkspace {
                             request_id: req_id,
@@ -1892,10 +1917,10 @@ async fn execute_tool_inner(
                 .unwrap_or(false);
             let workspaces = if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let resp = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let resp = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::ListWorkspaces {
                             request_id: req_id,
@@ -1951,10 +1976,10 @@ async fn execute_tool_inner(
             }
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let resp = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let resp = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::UpdateWorkspaceGoal {
                             request_id: req_id,
@@ -2006,10 +2031,10 @@ async fn execute_tool_inner(
                 .unwrap_or_else(|| "router".into());
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let resp = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let resp = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::ResetWorkspaceBoard {
                             request_id: req_id,
@@ -2049,10 +2074,10 @@ async fn execute_tool_inner(
             let workspace_id = str_arg(args, "workspace_id")?;
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let _ = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let _ = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::ArchiveWorkspace {
                             request_id: req_id,
@@ -2166,10 +2191,10 @@ async fn execute_tool_inner(
             if dry_run {
                 let preview = if let Some(ref remote_host_id) = target_host {
                     let req_id = Uuid::new_v4();
-                    match rt
-                        .connected_hosts
-                        .send_rpc(
-                            remote_host_id,
+                    match send_scoped_peer_rpc(
+                        rt,
+                        target_mesh_id.as_deref(),
+                        remote_host_id,
                             req_id,
                             WireMessage::PreviewWorktreeHandoff {
                                 request_id: req_id,
@@ -2209,10 +2234,10 @@ async fn execute_tool_inner(
 
             let outcome = if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                match rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                match send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::ExecuteWorktreeHandoff {
                             request_id: req_id,
@@ -2399,7 +2424,7 @@ async fn execute_tool_inner(
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
             });
-            let sched = rt.scheduler.create_schedule(
+            let sched = rt.scheduler.create_schedule_scoped(
                 name,
                 &cron,
                 opt_str(args, "timezone"),
@@ -2408,6 +2433,7 @@ async fn execute_tool_inner(
                 max_runs,
                 expires_at,
                 caller_agent_id.map(ToOwned::to_owned),
+                caller_scope.clone(),
             )?;
             Ok(json!({ "schedule": sched }))
         }
@@ -2417,22 +2443,23 @@ async fn execute_tool_inner(
                 .get("include_completed")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let all = rt.store.list_schedules(include_completed)?;
+            let mut all = rt.store.list_schedules(include_completed)?;
+            if let Some(ref sc) = caller_scope {
+                all.retain(|s| s.mesh_scope.as_ref().is_some_and(|m| m.mesh_id == sc.mesh_id));
+            }
             Ok(json!({ "schedules": all }))
         }
 
         "inspect_schedule" => {
             let sid = str_arg(args, "schedule_id")?;
-            let sched = rt
-                .store
-                .get_schedule(&sid)?
-                .ok_or_else(|| anyhow::anyhow!("schedule `{sid}` not found"))?;
+            let sched = ensure_schedule_visible_to_caller(rt, caller_scope.as_ref(), &sid)?;
             let runs = rt.store.list_schedule_runs(&sid, 20)?;
             Ok(json!({ "schedule": sched, "recent_runs": runs }))
         }
 
         "pause_schedule" => {
             let sid = str_arg(args, "schedule_id")?;
+            ensure_schedule_visible_to_caller(rt, caller_scope.as_ref(), &sid)?;
             let s = rt
                 .scheduler
                 .set_schedule_status(&sid, ScheduleStatus::Paused)?;
@@ -2441,6 +2468,7 @@ async fn execute_tool_inner(
 
         "resume_schedule" => {
             let sid = str_arg(args, "schedule_id")?;
+            ensure_schedule_visible_to_caller(rt, caller_scope.as_ref(), &sid)?;
             let s = rt
                 .scheduler
                 .set_schedule_status(&sid, ScheduleStatus::Active)?;
@@ -2449,6 +2477,7 @@ async fn execute_tool_inner(
 
         "update_schedule" => {
             let sid = str_arg(args, "schedule_id")?;
+            ensure_schedule_visible_to_caller(rt, caller_scope.as_ref(), &sid)?;
             let expires_at = opt_str(args, "expires_at")
                 .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
                 .map(|dt| dt.with_timezone(&Utc));
@@ -2474,6 +2503,7 @@ async fn execute_tool_inner(
 
         "schedule_logs" => {
             let sid = str_arg(args, "schedule_id")?;
+            ensure_schedule_visible_to_caller(rt, caller_scope.as_ref(), &sid)?;
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
             let runs = rt.store.list_schedule_runs(&sid, limit)?;
             Ok(json!({ "schedule_id": sid, "runs": runs }))
@@ -2481,12 +2511,14 @@ async fn execute_tool_inner(
 
         "run_schedule_once" => {
             let sid = str_arg(args, "schedule_id")?;
+            ensure_schedule_visible_to_caller(rt, caller_scope.as_ref(), &sid)?;
             let run = rt.scheduler.run_once(&sid).await?;
             Ok(json!({ "run": run }))
         }
 
         "delete_schedule" => {
             let sid = str_arg(args, "schedule_id")?;
+            ensure_schedule_visible_to_caller(rt, caller_scope.as_ref(), &sid)?;
             rt.scheduler.delete_schedule(&sid)?;
             Ok(json!({ "ok": true, "schedule_id": sid }))
         }
@@ -2509,7 +2541,7 @@ async fn execute_tool_inner(
             let expires_at = opt_str(args, "expires_at")
                 .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
                 .map(|dt| dt.with_timezone(&Utc));
-            let hb = rt.scheduler.create_schedule(
+            let hb = rt.scheduler.create_schedule_scoped(
                 name,
                 &cron,
                 opt_str(args, "timezone"),
@@ -2520,6 +2552,7 @@ async fn execute_tool_inner(
                 max_runs,
                 expires_at,
                 caller_agent_id.map(ToOwned::to_owned),
+                caller_scope.clone(),
             )?;
             Ok(json!({ "heartbeat": hb }))
         }
@@ -2528,6 +2561,7 @@ async fn execute_tool_inner(
             let hid = opt_str(args, "heartbeat_id")
                 .or_else(|| opt_str(args, "schedule_id"))
                 .ok_or_else(|| anyhow::anyhow!("`heartbeat_id` is required"))?;
+            ensure_schedule_visible_to_caller(rt, caller_scope.as_ref(), &hid)?;
             rt.scheduler.delete_schedule(&hid)?;
             Ok(json!({ "ok": true, "heartbeat_id": hid }))
         }
@@ -2552,10 +2586,10 @@ async fn execute_tool_inner(
                     )
                 })?;
                 let req_id = Uuid::new_v4();
-                let resp = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let resp = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::CreateConditionalTimer {
                             request_id: req_id,
@@ -2594,10 +2628,10 @@ async fn execute_tool_inner(
                 .unwrap_or(false);
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let resp = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let resp = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::ListConditionalTimers {
                             request_id: req_id,
@@ -2627,10 +2661,10 @@ async fn execute_tool_inner(
             let timer_id = str_arg(args, "timer_id")?;
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let resp = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let resp = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::CancelConditionalTimer {
                             request_id: req_id,
@@ -2655,10 +2689,10 @@ async fn execute_tool_inner(
         "list_profiles" => {
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let resp = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let resp = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::ListProfiles { request_id: req_id },
                         Duration::from_secs(15),
@@ -2697,10 +2731,10 @@ async fn execute_tool_inner(
                 .and_then(|s| parse_provider_and_model(&s).ok().map(|(p, _)| p));
             let catalogs = if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let resp = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
+                let resp = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
                         req_id,
                         WireMessage::ListProviderModels {
                             request_id: req_id,
@@ -2731,6 +2765,8 @@ async fn execute_tool_inner(
                 rt,
                 caller_agent_id,
                 caller,
+                caller_scope,
+                target_mesh_id,
                 target_host,
                 other,
                 args,
@@ -2740,10 +2776,13 @@ async fn execute_tool_inner(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_tool_inner_collab(
     rt: &Arc<DaemonRuntime>,
     caller_agent_id: Option<&str>,
     caller: Option<orbit_protocol::AgentSummary>,
+    caller_scope: Option<MeshScope>,
+    target_mesh_id: Option<String>,
     target_host: Option<String>,
     name: &str,
     args: &Value,
@@ -2753,26 +2792,49 @@ async fn execute_tool_inner_collab(
             let agent_filter = opt_str(args, "agent_id");
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let resp = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::ListPendingPermissions {
-                            request_id: req_id,
-                            agent_id: agent_filter.clone(),
-                        },
-                        Duration::from_secs(15),
-                    )
-                    .await?;
-                if let WireMessage::PendingPermissionsSnapshot { permissions, .. } = resp {
+                let resp = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::ListPendingPermissions {
+                        request_id: req_id,
+                        agent_id: agent_filter.clone(),
+                    },
+                    Duration::from_secs(15),
+                )
+                .await?;
+                if let WireMessage::PendingPermissionsSnapshot {
+                    mut permissions, ..
+                } = resp
+                {
+                    if let Some(ref sc) = caller_scope {
+                        permissions.retain(|p| {
+                            rt.store
+                                .get_agent(&p.agent_id)
+                                .ok()
+                                .flatten()
+                                .is_none_or(|ag| {
+                                    ag.mesh_scope().is_none_or(|m| m.mesh_id == sc.mesh_id)
+                                })
+                        });
+                    }
                     return Ok(json!({ "host_id": remote_host_id, "permissions": permissions }));
                 }
             }
-            let perms = rt
+            let mut perms = rt
                 .orchestrator
                 .list_pending_permissions(agent_filter.as_deref())
                 .await;
+            if let Some(ref sc) = caller_scope {
+                perms.retain(|p| {
+                    rt.store
+                        .get_agent(&p.agent_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|ag| ag.mesh_scope().is_some_and(|m| m.mesh_id == sc.mesh_id))
+                });
+            }
             Ok(json!({ "host_id": rt.host_info.host_id, "permissions": perms }))
         }
 
@@ -2811,21 +2873,21 @@ async fn execute_tool_inner_collab(
                 // (PersonalRouter OR regular parent agent) before resolving or validating.
                 if let Some(cid) = caller_agent_id {
                     let agents_req_id = Uuid::new_v4();
-                    let agents_resp = rt
-                        .connected_hosts
-                        .send_rpc(
-                            remote_host_id,
-                            agents_req_id,
-                            WireMessage::ListAgents {
-                                request_id: agents_req_id,
-                                workspace_id: None,
-                                parent_agent_id: None,
-                                include_background: true,
-                                include_archived: false,
-                            },
-                            Duration::from_secs(15),
-                        )
-                        .await?;
+                    let agents_resp = send_scoped_peer_rpc(
+                        rt,
+                        target_mesh_id.as_deref(),
+                        remote_host_id,
+                        agents_req_id,
+                        WireMessage::ListAgents {
+                            request_id: agents_req_id,
+                            workspace_id: None,
+                            parent_agent_id: None,
+                            include_background: true,
+                            include_archived: false,
+                        },
+                        Duration::from_secs(15),
+                    )
+                    .await?;
                     let owns_remote = match agents_resp {
                         WireMessage::AgentsSnapshot { agents, .. } => {
                             is_remote_worker_spawned_by_caller(
@@ -2848,18 +2910,18 @@ async fn execute_tool_inner_collab(
                 // Tier-2 remote `allow` decisions receive the real Guardian risk assessment and
                 // agents/routers can never resolve human-only / plan approval gates.
                 let list_req_id = Uuid::new_v4();
-                let list_resp = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        list_req_id,
-                        WireMessage::ListPendingPermissions {
-                            request_id: list_req_id,
-                            agent_id: Some(agent_id.clone()),
-                        },
-                        Duration::from_secs(15),
-                    )
-                    .await?;
+                let list_resp = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    list_req_id,
+                    WireMessage::ListPendingPermissions {
+                        request_id: list_req_id,
+                        agent_id: Some(agent_id.clone()),
+                    },
+                    Duration::from_secs(15),
+                )
+                .await?;
                 match list_resp {
                     WireMessage::PendingPermissionsSnapshot { permissions, .. } => {
                         if let Some(matched_perm) =
@@ -2913,21 +2975,21 @@ async fn execute_tool_inner_collab(
             }
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let resp = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::ResolvePermission {
-                            request_id: req_id,
-                            agent_id: agent_id.clone(),
-                            permission_request_id: request_id.clone(),
-                            decision: decision.clone(),
-                            agent_originated: true,
-                        },
-                        Duration::from_secs(15),
-                    )
-                    .await?;
+                let resp = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::ResolvePermission {
+                        request_id: req_id,
+                        agent_id: agent_id.clone(),
+                        permission_request_id: request_id.clone(),
+                        decision: decision.clone(),
+                        agent_originated: true,
+                    },
+                    Duration::from_secs(15),
+                )
+                .await?;
                 if let WireMessage::RpcError { message, .. } = resp {
                     anyhow::bail!("{message}");
                 }
@@ -3037,21 +3099,21 @@ async fn execute_tool_inner_collab(
                         );
                     }
                     let list_req_id = Uuid::new_v4();
-                    let list_resp = rt
-                        .connected_hosts
-                        .send_rpc(
-                            remote_host_id,
-                            list_req_id,
-                            WireMessage::ListAgents {
-                                request_id: list_req_id,
-                                workspace_id: None,
-                                include_archived: false,
-                                include_background: true,
-                                parent_agent_id: None,
-                            },
-                            Duration::from_secs(15),
-                        )
-                        .await?;
+                    let list_resp = send_scoped_peer_rpc(
+                        rt,
+                        target_mesh_id.as_deref(),
+                        remote_host_id,
+                        list_req_id,
+                        WireMessage::ListAgents {
+                            request_id: list_req_id,
+                            workspace_id: None,
+                            include_archived: false,
+                            include_background: true,
+                            parent_agent_id: None,
+                        },
+                        Duration::from_secs(15),
+                    )
+                    .await?;
                     match list_resp {
                         WireMessage::AgentsSnapshot { agents, .. } => {
                             if !is_remote_worker_spawned_by_caller(
@@ -3096,21 +3158,21 @@ async fn execute_tool_inner_collab(
 
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let resp = rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::RecommendPermission {
-                            request_id: req_id,
-                            agent_id: agent_id.clone(),
-                            permission_request_id: request_id.clone(),
-                            decision: decision.clone(),
-                            reason: reason.trim().to_string(),
-                        },
-                        Duration::from_secs(15),
-                    )
-                    .await?;
+                let resp = send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::RecommendPermission {
+                        request_id: req_id,
+                        agent_id: agent_id.clone(),
+                        permission_request_id: request_id.clone(),
+                        decision: decision.clone(),
+                        reason: reason.trim().to_string(),
+                    },
+                    Duration::from_secs(15),
+                )
+                .await?;
                 if let WireMessage::RpcError { message, .. } = resp {
                     anyhow::bail!("{message}");
                 }
@@ -3129,7 +3191,10 @@ async fn execute_tool_inner_collab(
         }
 
         "list_hosts" => {
-            let peers = rt.connected_hosts.list_summaries().await;
+            let peers = rt
+                .connected_hosts
+                .try_list_summaries_for_scope(caller_scope.as_ref())
+                .await?;
             Ok(json!({
                 "self": rt.effective_host_info().await,
                 "connected_hosts": peers,
@@ -3144,7 +3209,7 @@ async fn execute_tool_inner_collab(
             };
             let projects = rt
                 .personal_router
-                .list_fleet_projects(resolved_host.as_deref())
+                .list_fleet_projects_for_scope(caller_scope.as_ref(), resolved_host.as_deref())
                 .await;
             Ok(json!({
                 "projects": projects,
@@ -3155,7 +3220,11 @@ async fn execute_tool_inner_collab(
             let cwd = str_arg(args, "cwd")?;
             let packet = rt
                 .personal_router
-                .inspect_project_context(target_host.as_deref(), &cwd)
+                .inspect_project_context_for_scope(
+                    caller_scope.as_ref(),
+                    target_host.as_deref(),
+                    &cwd,
+                )
                 .await?;
             Ok(serde_json::to_value(packet)?)
         }
@@ -3473,7 +3542,10 @@ async fn execute_tool_inner_collab(
                     .as_ref()
                     .is_some_and(|c| c.provider == ProviderKind::Acp)
             {
-                (pick_router_fallback_coding_provider(rt, None).await, None)
+                (
+                    pick_router_fallback_coding_provider(rt, target_mesh_id.as_deref(), None).await,
+                    None,
+                )
             } else if let Some(ref c) = caller {
                 (c.provider, None)
             } else {
@@ -3593,6 +3665,7 @@ async fn execute_tool_inner_collab(
                     handle,
                     auto_cluster: Some(false),
                     acp_agent_id: resolved_acp_agent_id,
+                    mesh_scope: caller_scope.clone(),
                 },
                 peer_labels,
             ))
@@ -3645,32 +3718,32 @@ async fn execute_tool_inner_collab(
 
             let (agent, workspace) = if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let (mut ag, ws) = match rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::ForkAgent {
-                            request_id: req_id,
-                            source_agent_id,
-                            up_to_seq,
-                            target,
-                            title,
-                            initial_prompt,
-                            parent_agent_id: if fork_as_subagent {
-                                caller_agent_id.map(ToOwned::to_owned)
-                            } else {
-                                None
-                            },
-                            parent_host_id: if fork_as_subagent {
-                                Some(rt.host_info.host_id.clone())
-                            } else {
-                                None
-                            },
+                let (mut ag, ws) = match send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::ForkAgent {
+                        request_id: req_id,
+                        source_agent_id,
+                        up_to_seq,
+                        target,
+                        title,
+                        initial_prompt,
+                        parent_agent_id: if fork_as_subagent {
+                            caller_agent_id.map(ToOwned::to_owned)
+                        } else {
+                            None
                         },
-                        Duration::from_secs(30),
-                    )
-                    .await?
+                        parent_host_id: if fork_as_subagent {
+                            Some(rt.host_info.host_id.clone())
+                        } else {
+                            None
+                        },
+                    },
+                    Duration::from_secs(30),
+                )
+                .await?
                 {
                     WireMessage::AgentForked {
                         agent, workspace, ..
@@ -3688,26 +3761,26 @@ async fn execute_tool_inner_collab(
                     );
                     sub_labels.insert("orbit.workspace_helper".to_string(), "1".to_string());
                     let upd_req_id = Uuid::new_v4();
-                    let _ = rt
-                        .connected_hosts
-                        .send_rpc(
-                            remote_host_id,
-                            upd_req_id,
-                            WireMessage::UpdateAgent {
-                                request_id: upd_req_id,
-                                agent_id: ag.agent_id.clone(),
-                                title: None,
-                                model: None,
-                                effort: None,
-                                fast_mode: None,
-                                mode: None,
-                                labels: Some(sub_labels.clone()),
-                                handle: None,
-                                task_summary: None,
-                            },
-                            Duration::from_secs(10),
-                        )
-                        .await;
+                    let _ = send_scoped_peer_rpc(
+                        rt,
+                        target_mesh_id.as_deref(),
+                        remote_host_id,
+                        upd_req_id,
+                        WireMessage::UpdateAgent {
+                            request_id: upd_req_id,
+                            agent_id: ag.agent_id.clone(),
+                            title: None,
+                            model: None,
+                            effort: None,
+                            fast_mode: None,
+                            mode: None,
+                            labels: Some(sub_labels.clone()),
+                            handle: None,
+                            task_summary: None,
+                        },
+                        Duration::from_secs(10),
+                    )
+                    .await;
                     ag.labels = sub_labels;
                 }
                 (ag, ws)
@@ -3806,29 +3879,29 @@ async fn execute_tool_inner_collab(
                     )
                 })?;
                 let req_id = Uuid::new_v4();
-                match rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::UpsertArtifact {
-                            request_id: req_id,
-                            artifact_id,
-                            workspace_id,
-                            agent_id,
-                            title,
-                            kind,
-                            language,
-                            mime_type,
-                            resource_uri,
-                            // SECURITY: never allow agent tool calls to spoof MCP server ownership.
-                            mcp_server_name: None,
-                            content,
-                            summary_note,
-                        },
-                        Duration::from_secs(20),
-                    )
-                    .await?
+                match send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::UpsertArtifact {
+                        request_id: req_id,
+                        artifact_id,
+                        workspace_id,
+                        agent_id,
+                        title,
+                        kind,
+                        language,
+                        mime_type,
+                        resource_uri,
+                        // SECURITY: never allow agent tool calls to spoof MCP server ownership.
+                        mcp_server_name: None,
+                        content,
+                        summary_note,
+                    },
+                    Duration::from_secs(20),
+                )
+                .await?
                 {
                     WireMessage::ArtifactUpdated { artifact, .. } => artifact,
                     WireMessage::RpcError { message, .. } => {
@@ -3876,19 +3949,19 @@ async fn execute_tool_inner_collab(
             let agent_id = opt_str(args, "agent_id");
             let artifacts = if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                match rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::ListArtifacts {
-                            request_id: req_id,
-                            workspace_id,
-                            agent_id,
-                        },
-                        Duration::from_secs(15),
-                    )
-                    .await?
+                match send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::ListArtifacts {
+                        request_id: req_id,
+                        workspace_id,
+                        agent_id,
+                    },
+                    Duration::from_secs(15),
+                )
+                .await?
                 {
                     WireMessage::ArtifactsSnapshot { artifacts, .. } => artifacts,
                     WireMessage::RpcError { message, .. } => {
@@ -3928,19 +4001,19 @@ async fn execute_tool_inner_collab(
             };
             let artifact = if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                match rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::GetArtifact {
-                            request_id: req_id,
-                            artifact_id: artifact_id.clone(),
-                            version,
-                        },
-                        Duration::from_secs(15),
-                    )
-                    .await?
+                match send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::GetArtifact {
+                        request_id: req_id,
+                        artifact_id: artifact_id.clone(),
+                        version,
+                    },
+                    Duration::from_secs(15),
+                )
+                .await?
                 {
                     WireMessage::ArtifactContent { artifact, .. } => artifact,
                     WireMessage::RpcError { message, .. } => {
@@ -3966,18 +4039,18 @@ async fn execute_tool_inner_collab(
             let artifact_id = str_arg(args, "artifact_id")?;
             let deleted = if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                match rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::DeleteArtifact {
-                            request_id: req_id,
-                            artifact_id: artifact_id.clone(),
-                        },
-                        Duration::from_secs(15),
-                    )
-                    .await?
+                match send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::DeleteArtifact {
+                        request_id: req_id,
+                        artifact_id: artifact_id.clone(),
+                    },
+                    Duration::from_secs(15),
+                )
+                .await?
                 {
                     WireMessage::ArtifactDeleted { .. } => true,
                     WireMessage::RpcError { message, .. } => {
@@ -4016,19 +4089,19 @@ async fn execute_tool_inner_collab(
 
             let diagnostics = if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                match rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::LspGetDiagnostics {
-                            request_id: req_id,
-                            cwd: cwd.clone(),
-                            path: path.clone(),
-                        },
-                        Duration::from_secs(20),
-                    )
-                    .await?
+                match send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::LspGetDiagnostics {
+                        request_id: req_id,
+                        cwd: cwd.clone(),
+                        path: path.clone(),
+                    },
+                    Duration::from_secs(20),
+                )
+                .await?
                 {
                     WireMessage::LspDiagnosticsResponse { diagnostics, .. } => diagnostics,
                     WireMessage::RpcError { message, .. } => {
@@ -4080,21 +4153,21 @@ async fn execute_tool_inner_collab(
 
             let symbols = if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                match rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::LspQuerySymbols {
-                            request_id: req_id,
-                            cwd: cwd.clone(),
-                            query: query.clone(),
-                            path: path.clone(),
-                            limit,
-                        },
-                        Duration::from_secs(20),
-                    )
-                    .await?
+                match send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::LspQuerySymbols {
+                        request_id: req_id,
+                        cwd: cwd.clone(),
+                        query: query.clone(),
+                        path: path.clone(),
+                        limit,
+                    },
+                    Duration::from_secs(20),
+                )
+                .await?
                 {
                     WireMessage::LspSymbolsResponse { symbols, .. } => symbols,
                     WireMessage::RpcError { message, .. } => {
@@ -4152,21 +4225,21 @@ async fn execute_tool_inner_collab(
 
             let locations = if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                match rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::LspGotoDefinition {
-                            request_id: req_id,
-                            cwd: cwd.clone(),
-                            path: path.clone(),
-                            line,
-                            col,
-                        },
-                        Duration::from_secs(20),
-                    )
-                    .await?
+                match send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::LspGotoDefinition {
+                        request_id: req_id,
+                        cwd: cwd.clone(),
+                        path: path.clone(),
+                        line,
+                        col,
+                    },
+                    Duration::from_secs(20),
+                )
+                .await?
                 {
                     WireMessage::LspLocationsResponse { locations, .. } => locations,
                     WireMessage::RpcError { message, .. } => {
@@ -4200,6 +4273,7 @@ async fn execute_tool_inner_collab(
             Box::pin(execute_tool_inner_ops(
                 rt,
                 caller_agent_id,
+                target_mesh_id,
                 target_host,
                 other,
                 args,
@@ -4212,6 +4286,7 @@ async fn execute_tool_inner_collab(
 async fn execute_tool_inner_ops(
     rt: &Arc<DaemonRuntime>,
     caller_agent_id: Option<&str>,
+    target_mesh_id: Option<String>,
     target_host: Option<String>,
     name: &str,
     args: &Value,
@@ -4256,28 +4331,28 @@ async fn execute_tool_inner_ops(
                 authorize_remote_agent_control(rt, remote_host_id, caller_agent_id, &agent_id)
                     .await?;
                 let req_id = Uuid::new_v4();
-                match rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::StartGoalRun {
-                            request_id: req_id,
-                            agent_id,
-                            objective,
-                            criteria,
-                            verify_command,
-                            max_iterations,
-                            max_duration_secs,
-                            replace_existing: args
-                                .get("replace_existing")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                            dispatch_initial_prompt: None,
-                        },
-                        Duration::from_secs(20),
-                    )
-                    .await?
+                match send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::StartGoalRun {
+                        request_id: req_id,
+                        agent_id,
+                        objective,
+                        criteria,
+                        verify_command,
+                        max_iterations,
+                        max_duration_secs,
+                        replace_existing: args
+                            .get("replace_existing")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        dispatch_initial_prompt: None,
+                    },
+                    Duration::from_secs(20),
+                )
+                .await?
                 {
                     WireMessage::GoalRunUpdated { goal, .. } => goal,
                     WireMessage::RpcError { message, .. } => {
@@ -4518,21 +4593,21 @@ async fn execute_tool_inner_ops(
                 authorize_remote_agent_control(rt, remote_host_id, caller_agent_id, &agent_id)
                     .await?;
                 let req_id = Uuid::new_v4();
-                match rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::StartMonitorWatch {
-                            request_id: req_id,
-                            agent_id,
-                            name,
-                            kind,
-                            expires_in_secs,
-                        },
-                        Duration::from_secs(20),
-                    )
-                    .await?
+                match send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::StartMonitorWatch {
+                        request_id: req_id,
+                        agent_id,
+                        name,
+                        kind,
+                        expires_in_secs,
+                    },
+                    Duration::from_secs(20),
+                )
+                .await?
                 {
                     WireMessage::MonitorWatchUpdated { monitor, .. } => monitor,
                     WireMessage::RpcError { message, .. } => {
@@ -4565,18 +4640,18 @@ async fn execute_tool_inner_ops(
             let monitor = if let Some(ref remote_host_id) = target_host {
                 if caller_agent_id.is_some() {
                     let list_req = Uuid::new_v4();
-                    let owner_agent_id = match rt
-                        .connected_hosts
-                        .send_rpc(
-                            remote_host_id,
-                            list_req,
-                            WireMessage::ListMonitorWatches {
-                                request_id: list_req,
-                                agent_id: None,
-                            },
-                            Duration::from_secs(15),
-                        )
-                        .await?
+                    let owner_agent_id = match send_scoped_peer_rpc(
+                        rt,
+                        target_mesh_id.as_deref(),
+                        remote_host_id,
+                        list_req,
+                        WireMessage::ListMonitorWatches {
+                            request_id: list_req,
+                            agent_id: None,
+                        },
+                        Duration::from_secs(15),
+                    )
+                    .await?
                     {
                         WireMessage::MonitorWatchesSnapshot { monitors, .. } => monitors
                             .into_iter()
@@ -4601,18 +4676,18 @@ async fn execute_tool_inner_ops(
                     .await?;
                 }
                 let req_id = Uuid::new_v4();
-                match rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::StopMonitorWatch {
-                            request_id: req_id,
-                            monitor_id,
-                        },
-                        Duration::from_secs(20),
-                    )
-                    .await?
+                match send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::StopMonitorWatch {
+                        request_id: req_id,
+                        monitor_id,
+                    },
+                    Duration::from_secs(20),
+                )
+                .await?
                 {
                     WireMessage::MonitorWatchUpdated { monitor, .. } => monitor,
                     WireMessage::RpcError { message, .. } => {
@@ -4691,23 +4766,23 @@ async fn execute_tool_inner_ops(
 
             let mut session = if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                match rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::CreateBrowserSession {
-                            request_id: req_id,
-                            agent_id: owner_agent_id,
-                            initial_url: url,
-                            headless,
-                            viewport_width,
-                            viewport_height,
-                            workspace_root,
-                        },
-                        Duration::from_secs(30),
-                    )
-                    .await?
+                match send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::CreateBrowserSession {
+                        request_id: req_id,
+                        agent_id: owner_agent_id,
+                        initial_url: url,
+                        headless,
+                        viewport_width,
+                        viewport_height,
+                        workspace_root,
+                    },
+                    Duration::from_secs(30),
+                )
+                .await?
                 {
                     WireMessage::BrowserSessionUpdated { session, .. } => session,
                     WireMessage::RpcError { message, .. } => {
@@ -5078,18 +5153,18 @@ async fn execute_tool_inner_ops(
             .await?;
             let remaining = if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                match rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::CloseBrowserSession {
-                            request_id: req_id,
-                            session_id: session_id.clone(),
-                        },
-                        Duration::from_secs(20),
-                    )
-                    .await?
+                match send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::CloseBrowserSession {
+                        request_id: req_id,
+                        session_id: session_id.clone(),
+                    },
+                    Duration::from_secs(20),
+                )
+                .await?
                 {
                     WireMessage::BrowserSessionsSnapshot { sessions, .. } => sessions.len(),
                     WireMessage::RpcError { message, .. } => {
@@ -5154,26 +5229,26 @@ async fn execute_tool_inner_ops(
             let run = if let Some(ref remote_host_id) = target_host {
                 let cwd = str_arg(args, "cwd")?;
                 let req_id = Uuid::new_v4();
-                match rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::StartBatchFanout {
-                            request_id: req_id,
-                            name,
-                            cwd,
-                            csv_content,
-                            prompt_template,
-                            provider,
-                            model,
-                            mode,
-                            max_concurrency,
-                            isolated_worktree,
-                        },
-                        Duration::from_secs(30),
-                    )
-                    .await?
+                match send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::StartBatchFanout {
+                        request_id: req_id,
+                        name,
+                        cwd,
+                        csv_content,
+                        prompt_template,
+                        provider,
+                        model,
+                        mode,
+                        max_concurrency,
+                        isolated_worktree,
+                    },
+                    Duration::from_secs(30),
+                )
+                .await?
                 {
                     WireMessage::WorkflowRunUpdated { run, .. } => run,
                     WireMessage::RpcError { message, .. } => {
@@ -5248,23 +5323,23 @@ async fn execute_tool_inner_ops(
             let run = if let Some(ref remote_host_id) = target_host {
                 let cwd = str_arg(args, "cwd")?;
                 let req_id = Uuid::new_v4();
-                match rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::StartDagWorkflow {
-                            request_id: req_id,
-                            name,
-                            cwd,
-                            steps,
-                            default_provider,
-                            default_mode,
-                            max_concurrency,
-                        },
-                        Duration::from_secs(30),
-                    )
-                    .await?
+                match send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::StartDagWorkflow {
+                        request_id: req_id,
+                        name,
+                        cwd,
+                        steps,
+                        default_provider,
+                        default_mode,
+                        max_concurrency,
+                    },
+                    Duration::from_secs(30),
+                )
+                .await?
                 {
                     WireMessage::WorkflowRunUpdated { run, .. } => run,
                     WireMessage::RpcError { message, .. } => {
@@ -5330,23 +5405,23 @@ async fn execute_tool_inner_ops(
             let run = if let Some(ref remote_host_id) = target_host {
                 let cwd = str_arg(args, "cwd")?;
                 let req_id = Uuid::new_v4();
-                match rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::StartBestOfN {
-                            request_id: req_id,
-                            name,
-                            cwd,
-                            prompt,
-                            candidates,
-                            mode,
-                            verify_command,
-                        },
-                        Duration::from_secs(30),
-                    )
-                    .await?
+                match send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::StartBestOfN {
+                        request_id: req_id,
+                        name,
+                        cwd,
+                        prompt,
+                        candidates,
+                        mode,
+                        verify_command,
+                    },
+                    Duration::from_secs(30),
+                )
+                .await?
                 {
                     WireMessage::WorkflowRunUpdated { run, .. } => run,
                     WireMessage::RpcError { message, .. } => {
@@ -5387,18 +5462,18 @@ async fn execute_tool_inner_ops(
 
             if let Some(ref remote_host_id) = target_host {
                 let req_id = Uuid::new_v4();
-                let runs = match rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::ListWorkflowRuns {
-                            request_id: req_id,
-                            include_completed: true,
-                        },
-                        Duration::from_secs(20),
-                    )
-                    .await?
+                let runs = match send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::ListWorkflowRuns {
+                        request_id: req_id,
+                        include_completed: true,
+                    },
+                    Duration::from_secs(20),
+                )
+                .await?
                 {
                     WireMessage::WorkflowRunsSnapshot { runs, .. } => runs,
                     WireMessage::RpcError { message, .. } => {
@@ -5454,18 +5529,18 @@ async fn execute_tool_inner_ops(
                 if caller_agent_id.is_some() {
                     // Enforce caller ownership before forwarding cancel to remote host.
                     let list_req = Uuid::new_v4();
-                    let remote_runs = match rt
-                        .connected_hosts
-                        .send_rpc(
-                            remote_host_id,
-                            list_req,
-                            WireMessage::ListWorkflowRuns {
-                                request_id: list_req,
-                                include_completed: true,
-                            },
-                            Duration::from_secs(20),
-                        )
-                        .await?
+                    let remote_runs = match send_scoped_peer_rpc(
+                        rt,
+                        target_mesh_id.as_deref(),
+                        remote_host_id,
+                        list_req,
+                        WireMessage::ListWorkflowRuns {
+                            request_id: list_req,
+                            include_completed: true,
+                        },
+                        Duration::from_secs(20),
+                    )
+                    .await?
                     {
                         WireMessage::WorkflowRunsSnapshot { runs, .. } => runs,
                         WireMessage::RpcError { message, .. } => {
@@ -5485,18 +5560,18 @@ async fn execute_tool_inner_ops(
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
                 }
                 let req_id = Uuid::new_v4();
-                match rt
-                    .connected_hosts
-                    .send_rpc(
-                        remote_host_id,
-                        req_id,
-                        WireMessage::CancelWorkflowRun {
-                            request_id: req_id,
-                            run_id,
-                        },
-                        Duration::from_secs(20),
-                    )
-                    .await?
+                match send_scoped_peer_rpc(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    req_id,
+                    WireMessage::CancelWorkflowRun {
+                        request_id: req_id,
+                        run_id,
+                    },
+                    Duration::from_secs(20),
+                )
+                .await?
                 {
                     WireMessage::WorkflowRunUpdated { run, .. } => run,
                     WireMessage::RpcError { message, .. } => {
@@ -5538,18 +5613,18 @@ async fn authorize_browser_session_access(
     };
     if let Some(remote_id) = remote_host_id {
         let req_id = Uuid::new_v4();
-        let owner = match rt
-            .connected_hosts
-            .send_rpc(
-                remote_id,
-                req_id,
-                WireMessage::ListBrowserSessions {
-                    request_id: req_id,
-                    include_screenshots: false,
-                },
-                Duration::from_secs(15),
-            )
-            .await?
+        let owner = match send_agent_scoped_rpc(
+            rt,
+            caller_agent_id,
+            remote_id,
+            req_id,
+            WireMessage::ListBrowserSessions {
+                request_id: req_id,
+                include_screenshots: false,
+            },
+            Duration::from_secs(15),
+        )
+        .await?
         {
             WireMessage::BrowserSessionsSnapshot { sessions, .. } => {
                 sessions
@@ -5611,19 +5686,19 @@ async fn execute_browser_action_tool(
 ) -> anyhow::Result<BrowserToolActionOutput> {
     if let Some(remote_id) = remote_host_id {
         let req_id = Uuid::new_v4();
-        match rt
-            .connected_hosts
-            .send_rpc(
-                remote_id,
-                req_id,
-                WireMessage::ExecuteBrowserAction {
-                    request_id: req_id,
-                    session_id: session_id.to_string(),
-                    action,
-                },
-                Duration::from_secs(30),
-            )
-            .await?
+        match send_agent_scoped_rpc(
+            rt,
+            caller_agent_id,
+            remote_id,
+            req_id,
+            WireMessage::ExecuteBrowserAction {
+                request_id: req_id,
+                session_id: session_id.to_string(),
+                action,
+            },
+            Duration::from_secs(30),
+        )
+        .await?
         {
             WireMessage::BrowserActionResponse {
                 session,
@@ -5689,6 +5764,77 @@ async fn execute_browser_action_tool(
     }
 }
 
+fn send_scoped_peer_rpc<'a>(
+    rt: &'a DaemonRuntime,
+    target_mesh_id: Option<&'a str>,
+    target_host_id: &'a str,
+    request_id: Uuid,
+    msg: WireMessage,
+    timeout: Duration,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<WireMessage>> + Send + 'a>> {
+    Box::pin(async move {
+        let mesh_id = rt
+            .connected_hosts
+            .resolve_effective_mesh_id(target_mesh_id)?;
+        rt.connected_hosts
+            .send_rpc_in_mesh(&mesh_id, target_host_id, request_id, msg, timeout)
+            .await
+    })
+}
+
+fn send_agent_scoped_rpc<'a>(
+    rt: &'a DaemonRuntime,
+    caller_agent_id: Option<&'a str>,
+    target_host_id: &'a str,
+    request_id: Uuid,
+    msg: WireMessage,
+    timeout: Duration,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<WireMessage>> + Send + 'a>> {
+    Box::pin(async move {
+        let caller_scope = caller_agent_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|id| rt.store.get_agent(id).ok().flatten())
+            .and_then(|ag| ag.mesh_scope());
+        if let Some(ref sc) = caller_scope {
+            anyhow::ensure!(
+                sc.allows_host(target_host_id),
+                "mesh_scope violation: host `{target_host_id}` is not permitted in mesh `{}`",
+                sc.mesh_id
+            );
+        }
+        let mesh_id = rt
+            .connected_hosts
+            .resolve_effective_mesh_id(caller_scope.as_ref().map(|s| s.mesh_id.as_str()))?;
+        rt.connected_hosts
+            .send_rpc_in_mesh(&mesh_id, target_host_id, request_id, msg, timeout)
+            .await
+    })
+}
+
+fn ensure_schedule_visible_to_caller(
+    rt: &DaemonRuntime,
+    caller_scope: Option<&MeshScope>,
+    schedule_id: &str,
+) -> anyhow::Result<orbit_protocol::ScheduleSpec> {
+    let sched = rt
+        .store
+        .get_schedule(schedule_id)?
+        .ok_or_else(|| anyhow::anyhow!("schedule `{schedule_id}` not found"))?;
+    if let Some(sc) = caller_scope
+        && sched
+            .mesh_scope
+            .as_ref()
+            .is_none_or(|m| m.mesh_id != sc.mesh_id)
+    {
+        anyhow::bail!(
+            "mesh_scope violation: schedule `{schedule_id}` is outside mesh `{}`",
+            sc.mesh_id
+        );
+    }
+    Ok(sched)
+}
+
 async fn authorize_remote_agent_control(
     rt: &DaemonRuntime,
     remote_host_id: &str,
@@ -5698,22 +5844,28 @@ async fn authorize_remote_agent_control(
     let Some(caller_id) = caller_agent_id.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(());
     };
+    let caller_scope = rt
+        .store
+        .get_agent(caller_id)
+        .ok()
+        .flatten()
+        .and_then(|a| a.mesh_scope());
     let req_id = Uuid::new_v4();
-    let resp = rt
-        .connected_hosts
-        .send_rpc(
-            remote_host_id,
-            req_id,
-            WireMessage::ListAgents {
-                request_id: req_id,
-                workspace_id: None,
-                include_archived: true,
-                include_background: true,
-                parent_agent_id: None,
-            },
-            Duration::from_secs(15),
-        )
-        .await?;
+    let resp = send_agent_scoped_rpc(
+        rt,
+        Some(caller_id),
+        remote_host_id,
+        req_id,
+        WireMessage::ListAgents {
+            request_id: req_id,
+            workspace_id: None,
+            include_archived: true,
+            include_background: true,
+            parent_agent_id: None,
+        },
+        Duration::from_secs(15),
+    )
+    .await?;
     let agents = match resp {
         WireMessage::AgentsSnapshot { agents, .. } => agents,
         WireMessage::RpcError { message, .. } => {
@@ -5727,6 +5879,16 @@ async fn authorize_remote_agent_control(
         .ok_or_else(|| {
             anyhow::anyhow!("target agent `{target_agent_id}` not found on host `{remote_host_id}`")
         })?;
+    if let Some(ref sc) = caller_scope
+        && target
+            .mesh_scope()
+            .is_none_or(|tm| tm.mesh_id != sc.mesh_id)
+    {
+        anyhow::bail!(
+            "mesh_scope violation: target agent `{target_agent_id}` on host `{remote_host_id}` is outside mesh `{}`",
+            sc.mesh_id
+        );
+    }
     if target.parent_agent_id.as_deref() == Some(caller_id)
         && target.parent_host_id.as_deref() == Some(rt.host_info.host_id.as_str())
     {
@@ -5746,8 +5908,9 @@ async fn authorize_remote_agent_control(
 
 async fn resolve_target_host_id(
     rt: &DaemonRuntime,
+    caller_scope: Option<&MeshScope>,
     requested: Option<&str>,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<(String, String)>> {
     let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -5757,11 +5920,18 @@ async fn resolve_target_host_id(
     {
         return Ok(None);
     }
-    if let Some(resolved) = rt.connected_hosts.resolve_host_id(raw).await {
-        return Ok(Some(resolved));
+    let mesh_id = rt
+        .connected_hosts
+        .resolve_effective_mesh_id(caller_scope.map(|s| s.mesh_id.as_str()))?;
+    if let Some(resolved) = rt
+        .connected_hosts
+        .resolve_host_id_for_scope(caller_scope, raw)
+        .await?
+    {
+        return Ok(Some((mesh_id, resolved)));
     }
     anyhow::bail!(
-        "connected host `{raw}` not found or disabled (call `list_hosts` to inspect available hosts)"
+        "connected host `{raw}` not found or disabled in mesh `{mesh_id}` (call `list_hosts` to inspect available hosts)"
     )
 }
 

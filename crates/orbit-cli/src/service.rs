@@ -1035,6 +1035,7 @@ pub async fn self_upgrade_cli(
     home_dir: &Path,
     force: bool,
     upgrade_all_hosts: bool,
+    mesh_id: Option<&str>,
 ) -> anyhow::Result<()> {
     let current_ver = env!("CARGO_PKG_VERSION");
     let tag = resolve_latest_release_tag(current_ver).await?;
@@ -1045,14 +1046,28 @@ pub async fn self_upgrade_cli(
         let store = rt.store.clone();
         drop(rt);
         println!("Checking connected remote hosts for Orbit {tag}...");
-        match orbit_daemon::connected_hosts::upgrade_all_saved_connected_hosts(
-            &store,
-            &self_host_id,
-            latest_ver,
-            force,
-        )
-        .await
-        {
+        let res = match mesh_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(mid) => {
+                orbit_daemon::connected_hosts::upgrade_all_saved_connected_hosts_for_mesh(
+                    &store,
+                    &self_host_id,
+                    mid,
+                    latest_ver,
+                    force,
+                )
+                .await
+            }
+            None => {
+                orbit_daemon::connected_hosts::upgrade_all_saved_connected_hosts(
+                    &store,
+                    &self_host_id,
+                    latest_ver,
+                    force,
+                )
+                .await
+            }
+        };
+        match res {
             Ok(reports) if reports.is_empty() => {
                 println!("  (no connected remote hosts registered in this daemon's mesh)");
             }

@@ -10,11 +10,11 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use orbit_protocol::{
-    AgentProfile, AgentStatus, AgentSummary, AttentionState, McpToolPolicy,
-    ProviderSubagentDescriptor, ProviderSubagentEvent, ProviderSubagentStatus, ReasoningEffort,
-    ScheduleKind, ScheduleRunRecord, ScheduleRunStatus, ScheduleSpec, ScheduleStatus,
-    ScheduleTarget, SessionMode, TimelinePayload, ToolCallDetail, ToolCallStatus,
-    WorkspaceSetupStatus, WorkspaceSummary,
+    AgentProfile, AgentStatus, AgentSummary, AttentionState, McpToolPolicy, MeshScope,
+    MeshTokenSummary, ProviderKind, ProviderSubagentDescriptor, ProviderSubagentEvent,
+    ProviderSubagentStatus, ReasoningEffort, ScheduleKind, ScheduleRunRecord, ScheduleRunStatus,
+    ScheduleSpec, ScheduleStatus, ScheduleTarget, SessionMode, TimelinePayload, ToolCallDetail,
+    ToolCallStatus, WorkspaceSetupStatus, WorkspaceSummary,
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -33,10 +33,19 @@ pub struct StoredFinishSubscription {
     pub created_at: DateTime<Utc>,
 }
 
-/// Persisted outbound Connected Host entry owned by a Daemon.
+/// Default logical Mesh identifier for legacy / single-mesh registrations.
+pub const DEFAULT_MESH_ID: &str = "default";
+
+fn default_mesh_id() -> String {
+    DEFAULT_MESH_ID.to_string()
+}
+
+/// Persisted outbound Connected Host entry owned by a Daemon, scoped to `mesh_id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredConnectedHost {
     pub registration_id: String,
+    #[serde(default = "default_mesh_id")]
+    pub mesh_id: String,
     pub host_id: Option<String>,
     pub label: String,
     pub daemon_pubkey_b64: String,
@@ -45,12 +54,61 @@ pub struct StoredConnectedHost {
     #[serde(default)]
     pub pairing_secret: String,
     #[serde(default)]
+    pub token_id: Option<String>,
+    #[serde(default)]
     pub ssh_alias: Option<String>,
     #[serde(default)]
     pub remote_daemon_port: Option<u16>,
+    #[serde(default)]
+    pub cached_hostname: Option<String>,
+    #[serde(default)]
+    pub cached_providers: Vec<ProviderKind>,
+    #[serde(default)]
+    pub updated_at_ms: i64,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Persisted revocable, least-privilege Scoped Mesh Token issued by this Daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredMeshToken {
+    pub token_id: String,
+    pub mesh_id: String,
+    pub peer_host_id: String,
+    pub label: String,
+    pub secret: String,
+    #[serde(default)]
+    pub allowed_host_ids: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+impl StoredMeshToken {
+    pub fn to_summary(&self) -> MeshTokenSummary {
+        MeshTokenSummary {
+            token_id: self.token_id.clone(),
+            mesh_id: self.mesh_id.clone(),
+            peer_host_id: self.peer_host_id.clone(),
+            label: self.label.clone(),
+            allowed_host_ids: self.allowed_host_ids.clone(),
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            revoked_at: self.revoked_at,
+            last_used_at: self.last_used_at,
+        }
+    }
+
+    pub fn is_active_at(&self, now: DateTime<Utc>) -> bool {
+        self.revoked_at.is_none()
+            && self.expires_at.is_none_or(|exp| exp > now)
+            && !self.secret.trim().is_empty()
+    }
 }
 
 /// Result of checking or reserving an idempotency key in `request_receipts`.
@@ -153,15 +211,40 @@ pub(crate) fn migrate_orchestration_schema(conn: &rusqlite::Connection) -> Resul
 
         CREATE TABLE IF NOT EXISTS connected_hosts (
             registration_id       TEXT PRIMARY KEY,
+            mesh_id               TEXT NOT NULL DEFAULT 'default',
             host_id               TEXT,
             label                 TEXT NOT NULL,
             daemon_pubkey_b64     TEXT NOT NULL,
             direct_endpoints_json TEXT NOT NULL DEFAULT '[]',
             relay_url             TEXT,
             pairing_secret        TEXT NOT NULL DEFAULT '',
+            token_id              TEXT,
+            cached_hostname       TEXT,
+            cached_providers_json TEXT NOT NULL DEFAULT '[]',
+            updated_at_ms         INTEGER NOT NULL DEFAULT 0,
             enabled               INTEGER NOT NULL DEFAULT 1,
             created_at            TEXT NOT NULL,
             updated_at            TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS mesh_tombstones (
+            mesh_id       TEXT NOT NULL,
+            host_id       TEXT NOT NULL,
+            deleted_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (mesh_id, host_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS mesh_tokens (
+            token_id              TEXT PRIMARY KEY,
+            mesh_id               TEXT NOT NULL,
+            peer_host_id          TEXT NOT NULL,
+            label                 TEXT NOT NULL DEFAULT '',
+            secret                TEXT NOT NULL,
+            allowed_host_ids_json TEXT NOT NULL DEFAULT '[]',
+            created_at            TEXT NOT NULL,
+            expires_at            TEXT,
+            revoked_at            TEXT,
+            last_used_at          TEXT
         );
 
         CREATE TABLE IF NOT EXISTS request_receipts (
@@ -212,6 +295,27 @@ pub(crate) fn migrate_orchestration_schema(conn: &rusqlite::Connection) -> Resul
     )?;
     crate::ensure_table_column(conn, "connected_hosts", "ssh_alias", "TEXT")?;
     crate::ensure_table_column(conn, "connected_hosts", "remote_daemon_port", "INTEGER")?;
+    crate::ensure_table_column(
+        conn,
+        "connected_hosts",
+        "mesh_id",
+        "TEXT NOT NULL DEFAULT 'default'",
+    )?;
+    crate::ensure_table_column(conn, "connected_hosts", "token_id", "TEXT")?;
+    crate::ensure_table_column(conn, "connected_hosts", "cached_hostname", "TEXT")?;
+    crate::ensure_table_column(
+        conn,
+        "connected_hosts",
+        "cached_providers_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    crate::ensure_table_column(
+        conn,
+        "connected_hosts",
+        "updated_at_ms",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    crate::ensure_table_column(conn, "schedules", "mesh_scope_json", "TEXT")?;
     conn.execute_batch(
         "
         CREATE UNIQUE INDEX IF NOT EXISTS idx_psub_events_dedupe_uniq
@@ -219,6 +323,10 @@ pub(crate) fn migrate_orchestration_schema(conn: &rusqlite::Connection) -> Resul
             WHERE dedupe_key IS NOT NULL;
         CREATE INDEX IF NOT EXISTS idx_psub_events_updated
             ON provider_subagent_events(parent_agent_id, subagent_id, updated_seq);
+        CREATE INDEX IF NOT EXISTS idx_connected_hosts_mesh_host
+            ON connected_hosts(mesh_id, host_id);
+        CREATE INDEX IF NOT EXISTS idx_mesh_tokens_mesh_peer
+            ON mesh_tokens(mesh_id, peer_host_id);
         ",
     )?;
     let cur_ver: i64 = conn
@@ -973,12 +1081,17 @@ impl OrbitStore {
             ScheduleStatus::Completed => "completed",
         };
         let target_json = serde_json::to_string(&sched.target)?;
+        let mesh_scope_json = sched
+            .mesh_scope
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         conn.execute(
             "INSERT INTO schedules (
                 schedule_id, kind, name, cron_expr, timezone, prompt, status, target_json,
                 max_runs, run_count, expires_at, last_run_at, next_run_at,
-                created_by_agent, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                created_by_agent, created_at, updated_at, mesh_scope_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(schedule_id) DO UPDATE SET
                 name = excluded.name,
                 cron_expr = excluded.cron_expr,
@@ -991,7 +1104,8 @@ impl OrbitStore {
                 expires_at = excluded.expires_at,
                 last_run_at = excluded.last_run_at,
                 next_run_at = excluded.next_run_at,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at,
+                mesh_scope_json = COALESCE(excluded.mesh_scope_json, schedules.mesh_scope_json)",
             params![
                 sched.schedule_id,
                 kind_str,
@@ -1009,6 +1123,7 @@ impl OrbitStore {
                 sched.created_by_agent,
                 sched.created_at.to_rfc3339(),
                 sched.updated_at.to_rfc3339(),
+                mesh_scope_json,
             ],
         )?;
         Ok(())
@@ -1019,7 +1134,7 @@ impl OrbitStore {
         conn.query_row(
             "SELECT schedule_id, kind, name, cron_expr, timezone, prompt, status, target_json,
                     max_runs, run_count, expires_at, last_run_at, next_run_at,
-                    created_by_agent, created_at, updated_at
+                    created_by_agent, created_at, updated_at, mesh_scope_json
              FROM schedules WHERE schedule_id = ?1",
             params![schedule_id],
             map_schedule_row,
@@ -1033,12 +1148,12 @@ impl OrbitStore {
         let sql = if include_completed {
             "SELECT schedule_id, kind, name, cron_expr, timezone, prompt, status, target_json,
                     max_runs, run_count, expires_at, last_run_at, next_run_at,
-                    created_by_agent, created_at, updated_at
+                    created_by_agent, created_at, updated_at, mesh_scope_json
              FROM schedules ORDER BY created_at DESC"
         } else {
             "SELECT schedule_id, kind, name, cron_expr, timezone, prompt, status, target_json,
                     max_runs, run_count, expires_at, last_run_at, next_run_at,
-                    created_by_agent, created_at, updated_at
+                    created_by_agent, created_at, updated_at, mesh_scope_json
              FROM schedules WHERE status != 'completed' ORDER BY created_at DESC"
         };
         let mut stmt = conn.prepare(sql)?;
@@ -1167,38 +1282,58 @@ impl OrbitStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    // --- Daemon-to-Daemon Connected Hosts ---
+    // --- Daemon-to-Daemon Connected Hosts (Scoped by mesh_id) ---
 
     pub fn upsert_connected_host(&self, host: &StoredConnectedHost) -> Result<(), StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let endpoints_json = serde_json::to_string(&host.direct_endpoints)?;
+        let providers_json = serde_json::to_string(&host.cached_providers)?;
+        let mesh_id = if host.mesh_id.trim().is_empty() {
+            DEFAULT_MESH_ID
+        } else {
+            host.mesh_id.trim()
+        };
         conn.execute(
             "INSERT INTO connected_hosts (
-                registration_id, host_id, label, daemon_pubkey_b64,
-                direct_endpoints_json, relay_url, pairing_secret, ssh_alias, remote_daemon_port,
-                enabled, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                registration_id, mesh_id, host_id, label, daemon_pubkey_b64,
+                direct_endpoints_json, relay_url, pairing_secret, token_id,
+                ssh_alias, remote_daemon_port, cached_hostname, cached_providers_json,
+                updated_at_ms, enabled, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT(registration_id) DO UPDATE SET
+                mesh_id = excluded.mesh_id,
                 host_id = COALESCE(excluded.host_id, connected_hosts.host_id),
                 label = excluded.label,
                 daemon_pubkey_b64 = excluded.daemon_pubkey_b64,
                 direct_endpoints_json = excluded.direct_endpoints_json,
                 relay_url = excluded.relay_url,
                 pairing_secret = excluded.pairing_secret,
+                token_id = excluded.token_id,
                 ssh_alias = COALESCE(excluded.ssh_alias, connected_hosts.ssh_alias),
                 remote_daemon_port = COALESCE(excluded.remote_daemon_port, connected_hosts.remote_daemon_port),
+                cached_hostname = COALESCE(excluded.cached_hostname, connected_hosts.cached_hostname),
+                cached_providers_json = CASE
+                    WHEN excluded.cached_providers_json != '[]' THEN excluded.cached_providers_json
+                    ELSE connected_hosts.cached_providers_json
+                END,
+                updated_at_ms = excluded.updated_at_ms,
                 enabled = excluded.enabled,
                 updated_at = excluded.updated_at",
             params![
                 host.registration_id,
+                mesh_id,
                 host.host_id,
                 host.label,
                 host.daemon_pubkey_b64,
                 endpoints_json,
                 host.relay_url,
                 host.pairing_secret,
+                host.token_id,
                 host.ssh_alias,
                 host.remote_daemon_port.map(i64::from),
+                host.cached_hostname,
+                providers_json,
+                host.updated_at_ms,
                 i32::from(host.enabled),
                 host.created_at.to_rfc3339(),
                 host.updated_at.to_rfc3339(),
@@ -1212,10 +1347,35 @@ impl OrbitStore {
         let mut stmt = conn.prepare(
             "SELECT registration_id, host_id, label, daemon_pubkey_b64,
                     direct_endpoints_json, relay_url, enabled, created_at, updated_at, pairing_secret,
-                    ssh_alias, remote_daemon_port
+                    ssh_alias, remote_daemon_port, mesh_id, token_id, cached_hostname,
+                    cached_providers_json, updated_at_ms
              FROM connected_hosts ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], map_connected_host_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn list_connected_hosts_for_mesh(
+        &self,
+        mesh_id: &str,
+    ) -> Result<Vec<StoredConnectedHost>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT registration_id, host_id, label, daemon_pubkey_b64,
+                    direct_endpoints_json, relay_url, enabled, created_at, updated_at, pairing_secret,
+                    ssh_alias, remote_daemon_port, mesh_id, token_id, cached_hostname,
+                    cached_providers_json, updated_at_ms
+             FROM connected_hosts WHERE mesh_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![mesh_id], map_connected_host_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn list_distinct_connected_host_meshes(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt =
+            conn.prepare("SELECT DISTINCT mesh_id FROM connected_hosts ORDER BY mesh_id ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
@@ -1227,7 +1387,8 @@ impl OrbitStore {
         conn.query_row(
             "SELECT registration_id, host_id, label, daemon_pubkey_b64,
                     direct_endpoints_json, relay_url, enabled, created_at, updated_at, pairing_secret,
-                    ssh_alias, remote_daemon_port
+                    ssh_alias, remote_daemon_port, mesh_id, token_id, cached_hostname,
+                    cached_providers_json, updated_at_ms
              FROM connected_hosts WHERE registration_id = ?1",
             params![registration_id],
             map_connected_host_row,
@@ -1244,9 +1405,29 @@ impl OrbitStore {
         conn.query_row(
             "SELECT registration_id, host_id, label, daemon_pubkey_b64,
                     direct_endpoints_json, relay_url, enabled, created_at, updated_at, pairing_secret,
-                    ssh_alias, remote_daemon_port
+                    ssh_alias, remote_daemon_port, mesh_id, token_id, cached_hostname,
+                    cached_providers_json, updated_at_ms
              FROM connected_hosts WHERE host_id = ?1 LIMIT 1",
             params![host_id],
+            map_connected_host_row,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn get_connected_host_in_mesh(
+        &self,
+        mesh_id: &str,
+        host_id: &str,
+    ) -> Result<Option<StoredConnectedHost>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.query_row(
+            "SELECT registration_id, host_id, label, daemon_pubkey_b64,
+                    direct_endpoints_json, relay_url, enabled, created_at, updated_at, pairing_secret,
+                    ssh_alias, remote_daemon_port, mesh_id, token_id, cached_hostname,
+                    cached_providers_json, updated_at_ms
+             FROM connected_hosts WHERE mesh_id = ?1 AND host_id = ?2 LIMIT 1",
+            params![mesh_id, host_id],
             map_connected_host_row,
         )
         .optional()
@@ -1273,6 +1454,270 @@ impl OrbitStore {
             params![registration_id],
         )?;
         Ok(())
+    }
+
+    // --- Mesh LWW Tombstones ---
+
+    pub fn upsert_mesh_tombstone(
+        &self,
+        mesh_id: &str,
+        host_id: &str,
+        deleted_at_ms: i64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO mesh_tombstones (mesh_id, host_id, deleted_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(mesh_id, host_id) DO UPDATE SET
+                deleted_at_ms = MAX(mesh_tombstones.deleted_at_ms, excluded.deleted_at_ms)",
+            params![mesh_id, host_id, deleted_at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_mesh_tombstone(
+        &self,
+        mesh_id: &str,
+        host_id: &str,
+    ) -> Result<Option<i64>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.query_row(
+            "SELECT deleted_at_ms FROM mesh_tombstones WHERE mesh_id = ?1 AND host_id = ?2",
+            params![mesh_id, host_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn clear_mesh_tombstone(&self, mesh_id: &str, host_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            "DELETE FROM mesh_tombstones WHERE mesh_id = ?1 AND host_id = ?2",
+            params![mesh_id, host_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_mesh_tombstones(&self, mesh_id: &str) -> Result<HashMap<String, i64>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt =
+            conn.prepare("SELECT host_id, deleted_at_ms FROM mesh_tombstones WHERE mesh_id = ?1")?;
+        let rows = stmt.query_map(params![mesh_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        rows.collect::<Result<HashMap<_, _>, _>>()
+            .map_err(Into::into)
+    }
+
+    // --- Revocable Scoped Mesh Tokens ---
+
+    pub fn upsert_mesh_token(&self, token: &StoredMeshToken) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let allowed_json = serde_json::to_string(&token.allowed_host_ids)?;
+        conn.execute(
+            "INSERT INTO mesh_tokens (
+                token_id, mesh_id, peer_host_id, label, secret, allowed_host_ids_json,
+                created_at, expires_at, revoked_at, last_used_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(token_id) DO UPDATE SET
+                mesh_id = excluded.mesh_id,
+                peer_host_id = excluded.peer_host_id,
+                label = excluded.label,
+                secret = excluded.secret,
+                allowed_host_ids_json = excluded.allowed_host_ids_json,
+                expires_at = excluded.expires_at,
+                revoked_at = excluded.revoked_at,
+                last_used_at = COALESCE(excluded.last_used_at, mesh_tokens.last_used_at)",
+            params![
+                token.token_id,
+                token.mesh_id,
+                token.peer_host_id,
+                token.label,
+                token.secret,
+                allowed_json,
+                token.created_at.to_rfc3339(),
+                token.expires_at.map(|t| t.to_rfc3339()),
+                token.revoked_at.map(|t| t.to_rfc3339()),
+                token.last_used_at.map(|t| t.to_rfc3339()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_mesh_tokens(
+        &self,
+        mesh_id: Option<&str>,
+    ) -> Result<Vec<StoredMeshToken>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        if let Some(mid) = mesh_id {
+            let mut stmt = conn.prepare(
+                "SELECT token_id, mesh_id, peer_host_id, label, secret, allowed_host_ids_json,
+                        created_at, expires_at, revoked_at, last_used_at
+                 FROM mesh_tokens WHERE mesh_id = ?1 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map(params![mid], map_mesh_token_row)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT token_id, mesh_id, peer_host_id, label, secret, allowed_host_ids_json,
+                        created_at, expires_at, revoked_at, last_used_at
+                 FROM mesh_tokens ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map([], map_mesh_token_row)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        }
+    }
+
+    pub fn list_active_mesh_tokens(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<StoredMeshToken>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT token_id, mesh_id, peer_host_id, label, secret, allowed_host_ids_json,
+                    created_at, expires_at, revoked_at, last_used_at
+             FROM mesh_tokens WHERE revoked_at IS NULL ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], map_mesh_token_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let tok = row?;
+            if tok.is_active_at(now) {
+                out.push(tok);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn find_active_mesh_token_by_secret(
+        &self,
+        secret: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<StoredMeshToken>, StoreError> {
+        let provided = secret.trim();
+        if provided.is_empty() {
+            return Ok(None);
+        }
+        let active = self.list_active_mesh_tokens(now)?;
+        let mut matched: Option<StoredMeshToken> = None;
+        for tok in active {
+            if orbit_crypto::constant_time_eq(tok.secret.as_bytes(), provided.as_bytes())
+                && matched.is_none()
+            {
+                matched = Some(tok);
+            }
+        }
+        Ok(matched)
+    }
+
+    pub fn is_mesh_token_active(
+        &self,
+        token_id: &str,
+        secret: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let row: Option<StoredMeshToken> = conn
+            .query_row(
+                "SELECT token_id, mesh_id, peer_host_id, label, secret, allowed_host_ids_json,
+                        created_at, expires_at, revoked_at, last_used_at
+                 FROM mesh_tokens WHERE token_id = ?1",
+                params![token_id],
+                map_mesh_token_row,
+            )
+            .optional()?;
+        Ok(row.is_some_and(|tok| {
+            tok.is_active_at(now)
+                && orbit_crypto::constant_time_eq(tok.secret.as_bytes(), secret.as_bytes())
+        }))
+    }
+
+    pub fn touch_mesh_token_last_used(
+        &self,
+        token_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute(
+            "UPDATE mesh_tokens SET last_used_at = ?1 WHERE token_id = ?2",
+            params![now.to_rfc3339(), token_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn revoke_mesh_tokens(
+        &self,
+        token_id: Option<&str>,
+        mesh_id: Option<&str>,
+        peer_host_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<usize, StoreError> {
+        let clean_tid = token_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_mid = mesh_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_peer = peer_host_id.map(str::trim).filter(|s| !s.is_empty());
+        if clean_tid.is_none() && clean_mid.is_none() && clean_peer.is_none() {
+            return Err(StoreError::InvalidArgument(
+                "revoke_mesh_tokens requires at least one of token_id, mesh_id, or peer_host_id"
+                    .into(),
+            ));
+        }
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut clauses: Vec<&'static str> = vec!["revoked_at IS NULL"];
+        let mut values: Vec<String> = vec![now.to_rfc3339()];
+        if let Some(tid) = clean_tid {
+            clauses.push("token_id = ?");
+            values.push(tid.to_string());
+        }
+        if let Some(mid) = clean_mid {
+            clauses.push("mesh_id = ?");
+            values.push(mid.to_string());
+        }
+        if let Some(pid) = clean_peer {
+            clauses.push("peer_host_id = ?");
+            values.push(pid.to_string());
+        }
+        let sql = format!(
+            "UPDATE mesh_tokens SET revoked_at = ? WHERE {}",
+            clauses.join(" AND ")
+        );
+        let affected = conn.execute(&sql, rusqlite::params_from_iter(values.iter()))?;
+        Ok(affected)
+    }
+
+    pub fn revoke_all_mesh_tokens(&self, now: DateTime<Utc>) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let affected = conn.execute(
+            "UPDATE mesh_tokens SET revoked_at = ?1 WHERE revoked_at IS NULL",
+            params![now.to_rfc3339()],
+        )?;
+        Ok(affected)
+    }
+
+    pub fn prune_expired_mesh_tokens(&self, now: DateTime<Utc>) -> Result<usize, StoreError> {
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let expired_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT token_id, expires_at FROM mesh_tokens WHERE expires_at IS NOT NULL",
+            )?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                let (tid, exp_s) = row?;
+                if parse_ts(&exp_s) <= now {
+                    ids.push(tid);
+                }
+            }
+            ids
+        };
+        let mut removed = 0usize;
+        for tid in expired_ids {
+            removed += tx.execute("DELETE FROM mesh_tokens WHERE token_id = ?1", params![tid])?;
+        }
+        tx.commit()?;
+        Ok(removed)
     }
 
     // --- Idempotency Receipts ---
@@ -1800,10 +2245,14 @@ fn map_schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleSpec> {
     let next_run_opt: Option<String> = row.get(12)?;
     let created_s: String = row.get(14)?;
     let updated_s: String = row.get(15)?;
+    let mesh_scope_opt: Option<String> = row.get(16)?;
     let target: ScheduleTarget =
         serde_json::from_str(&target_s).unwrap_or_else(|_| ScheduleTarget::ExistingAgent {
             agent_id: String::new(),
         });
+    let mesh_scope = mesh_scope_opt
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<MeshScope>(s).ok());
     Ok(ScheduleSpec {
         schedule_id: row.get(0)?,
         kind: if kind_s == "heartbeat" {
@@ -1827,6 +2276,7 @@ fn map_schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleSpec> {
         last_run_at: last_run_opt.as_deref().map(parse_ts),
         next_run_at: next_run_opt.as_deref().map(parse_ts),
         created_by_agent: row.get(13)?,
+        mesh_scope,
         created_at: parse_ts(&created_s),
         updated_at: parse_ts(&updated_s),
     })
@@ -1837,19 +2287,50 @@ fn map_connected_host_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredCon
     let created_s: String = row.get(7)?;
     let updated_s: String = row.get(8)?;
     let remote_port_i: Option<i64> = row.get(11)?;
+    let mesh_id: String = row.get(12)?;
+    let providers_s: String = row.get(15)?;
     Ok(StoredConnectedHost {
         registration_id: row.get(0)?,
+        mesh_id: if mesh_id.trim().is_empty() {
+            DEFAULT_MESH_ID.to_string()
+        } else {
+            mesh_id
+        },
         host_id: row.get(1)?,
         label: row.get(2)?,
         daemon_pubkey_b64: row.get(3)?,
         direct_endpoints: serde_json::from_str(&ep_s).unwrap_or_default(),
         relay_url: row.get(5)?,
         pairing_secret: row.get(9)?,
+        token_id: row.get(13)?,
         ssh_alias: row.get(10)?,
         remote_daemon_port: remote_port_i.and_then(|p| u16::try_from(p).ok()),
+        cached_hostname: row.get(14)?,
+        cached_providers: serde_json::from_str(&providers_s).unwrap_or_default(),
+        updated_at_ms: row.get(16)?,
         enabled: row.get::<_, i32>(6)? != 0,
         created_at: parse_ts(&created_s),
         updated_at: parse_ts(&updated_s),
+    })
+}
+
+fn map_mesh_token_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredMeshToken> {
+    let allowed_s: String = row.get(5)?;
+    let created_s: String = row.get(6)?;
+    let expires_opt: Option<String> = row.get(7)?;
+    let revoked_opt: Option<String> = row.get(8)?;
+    let last_used_opt: Option<String> = row.get(9)?;
+    Ok(StoredMeshToken {
+        token_id: row.get(0)?,
+        mesh_id: row.get(1)?,
+        peer_host_id: row.get(2)?,
+        label: row.get(3)?,
+        secret: row.get(4)?,
+        allowed_host_ids: serde_json::from_str(&allowed_s).unwrap_or_default(),
+        created_at: parse_ts(&created_s),
+        expires_at: expires_opt.as_deref().map(parse_ts),
+        revoked_at: revoked_opt.as_deref().map(parse_ts),
+        last_used_at: last_used_opt.as_deref().map(parse_ts),
     })
 }
 
@@ -2103,5 +2584,222 @@ mod tests {
             .reconcile_failed_launch_provider_subagents()
             .expect("reconcile again");
         assert_eq!(healed_again, 0);
+    }
+
+    #[test]
+    fn scoped_connected_hosts_tombstones_and_mesh_tokens_lifecycle() {
+        let store = OrbitStore::open_in_memory().expect("open store");
+        let now = Utc::now();
+
+        let mk_host = |reg: &str, mesh: &str, hid: &str, label: &str| StoredConnectedHost {
+            registration_id: reg.into(),
+            mesh_id: mesh.into(),
+            host_id: Some(hid.into()),
+            label: label.into(),
+            daemon_pubkey_b64: format!("pk_{hid}"),
+            direct_endpoints: vec![],
+            relay_url: Some("wss://relay.example.com".into()),
+            pairing_secret: format!("sec_{reg}"),
+            token_id: Some(format!("tok_{reg}")),
+            ssh_alias: None,
+            remote_daemon_port: Some(6868),
+            cached_hostname: Some(format!("hn_{hid}")),
+            cached_providers: vec![ProviderKind::ClaudeCode],
+            updated_at_ms: 100,
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        };
+
+        store
+            .upsert_connected_host(&mk_host("ch_a", "mesh_alice", "host_mac_a", "MacBook Pro"))
+            .expect("alice host");
+        store
+            .upsert_connected_host(&mk_host("ch_b", "mesh_bob", "host_mac_b", "MacBook Pro"))
+            .expect("bob host");
+
+        assert_eq!(
+            store
+                .list_distinct_connected_host_meshes()
+                .expect("list distinct meshes"),
+            vec!["mesh_alice", "mesh_bob"]
+        );
+        assert_eq!(
+            store
+                .list_connected_hosts_for_mesh("mesh_alice")
+                .expect("list alice mesh")
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .get_connected_host_in_mesh("mesh_bob", "host_mac_a")
+                .expect("query bob mesh"),
+            None
+        );
+        assert_eq!(
+            store
+                .get_connected_host_in_mesh("mesh_bob", "host_mac_b")
+                .expect("query bob host b")
+                .expect("bob host b exists")
+                .cached_hostname
+                .as_deref(),
+            Some("hn_host_mac_b")
+        );
+
+        // LWW Tombstones
+        store
+            .upsert_mesh_tombstone("mesh_alice", "host_old", 500)
+            .expect("tombstone 500");
+        store
+            .upsert_mesh_tombstone("mesh_alice", "host_old", 300)
+            .expect("older tombstone ignored");
+        assert_eq!(
+            store
+                .get_mesh_tombstone("mesh_alice", "host_old")
+                .expect("get tombstone"),
+            Some(500)
+        );
+        assert_eq!(
+            store
+                .list_mesh_tombstones("mesh_alice")
+                .expect("list tombstones")
+                .get("host_old"),
+            Some(&500)
+        );
+        store
+            .clear_mesh_tombstone("mesh_alice", "host_old")
+            .expect("clear");
+        assert_eq!(
+            store
+                .get_mesh_tombstone("mesh_alice", "host_old")
+                .expect("tombstone cleared"),
+            None
+        );
+
+        // Scoped Mesh Tokens
+        let tok_active = StoredMeshToken {
+            token_id: "mt_1".into(),
+            mesh_id: "mesh_alice".into(),
+            peer_host_id: "host_devbox".into(),
+            label: "Devbox".into(),
+            secret: "secret_token_alpha_1234567890".into(),
+            allowed_host_ids: vec!["host_spark".into()],
+            created_at: now,
+            expires_at: Some(now + chrono::Duration::hours(1)),
+            revoked_at: None,
+            last_used_at: None,
+        };
+        let tok_bob = StoredMeshToken {
+            token_id: "mt_bob".into(),
+            mesh_id: "mesh_bob".into(),
+            peer_host_id: "host_devbox".into(),
+            label: "Devbox".into(),
+            secret: "secret_token_bob_1234567890".into(),
+            allowed_host_ids: vec!["host_mac_b".into()],
+            created_at: now,
+            expires_at: None,
+            revoked_at: None,
+            last_used_at: None,
+        };
+        let tok_expired = StoredMeshToken {
+            token_id: "mt_exp".into(),
+            mesh_id: "mesh_alice".into(),
+            peer_host_id: "host_old".into(),
+            label: "Old".into(),
+            secret: "secret_expired_1234567890".into(),
+            allowed_host_ids: vec![],
+            created_at: now - chrono::Duration::hours(2),
+            expires_at: Some(now - chrono::Duration::minutes(5)),
+            revoked_at: None,
+            last_used_at: None,
+        };
+        store.upsert_mesh_token(&tok_active).expect("upsert active");
+        store.upsert_mesh_token(&tok_bob).expect("upsert bob");
+        store
+            .upsert_mesh_token(&tok_expired)
+            .expect("upsert expired");
+
+        assert!(
+            store
+                .find_active_mesh_token_by_secret("secret_token_alpha_1234567890", now)
+                .expect("find active token")
+                .is_some()
+        );
+        assert!(
+            store
+                .find_active_mesh_token_by_secret("secret_expired_1234567890", now)
+                .expect("find expired token")
+                .is_none()
+        );
+        assert!(
+            store
+                .is_mesh_token_active("mt_1", "secret_token_alpha_1234567890", now)
+                .expect("check active token")
+        );
+        assert!(
+            !store
+                .is_mesh_token_active("mt_1", "wrong", now)
+                .expect("wrong token check")
+        );
+
+        assert_eq!(store.prune_expired_mesh_tokens(now).expect("prune"), 1);
+        // Cross-mesh revocation scoped to mesh_alice must NEVER revoke Bob's token by token_id
+        assert_eq!(
+            store
+                .revoke_mesh_tokens(Some("mt_bob"), Some("mesh_alice"), None, now)
+                .expect("cross-mesh revoke"),
+            0
+        );
+        assert!(
+            store
+                .is_mesh_token_active("mt_bob", "secret_token_bob_1234567890", now)
+                .expect("bob token remains active")
+        );
+
+        let revoked = store
+            .revoke_mesh_tokens(Some("mt_1"), Some("mesh_alice"), None, now)
+            .expect("revoke");
+        assert_eq!(revoked, 1);
+        assert!(
+            !store
+                .is_mesh_token_active("mt_1", "secret_token_alpha_1234567890", now)
+                .expect("revoked token inactive")
+        );
+        assert!(
+            store
+                .find_active_mesh_token_by_secret("secret_token_alpha_1234567890", now)
+                .expect("lookup revoked")
+                .is_none()
+        );
+
+        // Schedule mesh_scope persistence
+        let sched = ScheduleSpec {
+            schedule_id: "sch_scoped".into(),
+            kind: ScheduleKind::Schedule,
+            name: "Nightly".into(),
+            cron_expr: "0 2 * * *".into(),
+            timezone: None,
+            prompt: "Run".into(),
+            status: ScheduleStatus::Active,
+            target: ScheduleTarget::ExistingAgent {
+                agent_id: "ag_1".into(),
+            },
+            max_runs: None,
+            run_count: 0,
+            expires_at: None,
+            last_run_at: None,
+            next_run_at: None,
+            created_by_agent: None,
+            mesh_scope: MeshScope::new("mesh_alice", vec!["host_spark".into()]),
+            created_at: now,
+            updated_at: now,
+        };
+        store.upsert_schedule(&sched).expect("upsert sched");
+        let loaded_sched = store
+            .get_schedule("sch_scoped")
+            .expect("get schedule")
+            .expect("schedule present");
+        assert_eq!(loaded_sched.mesh_scope, sched.mesh_scope);
     }
 }

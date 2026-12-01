@@ -3671,6 +3671,7 @@ mod tests {
                 handle: None,
                 auto_cluster: Some(false),
                 acp_agent_id: Some("mock-acp-hook-test".into()),
+                mesh_scope: None,
             })
             .await
             .expect_err("PrePromptSubmit block must reject create_and_start_agent");

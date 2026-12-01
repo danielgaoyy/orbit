@@ -1,6 +1,13 @@
 import { useState } from "react";
 import { Link2, Server, Trash2 } from "lucide-react";
-import { SettingCard, SettingGroup, SettingResourceRow, ToggleSwitch } from "./settings-primitives";
+import {
+  SettingCard,
+  SettingDisclosureCard,
+  SettingGroup,
+  SettingResourceRow,
+  SettingRow,
+  ToggleSwitch,
+} from "./settings-primitives";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
@@ -11,11 +18,14 @@ import { orbitActions, useOrbitSelector } from "@/state/orbit-store";
 
 export function ConnectedHostMesh({ hostId }: { hostId: string }) {
   const { t } = useI18n();
+  const host = useOrbitSelector((s) => s.fleet.hosts.find((h) => h.host_id === hostId));
   const peers = useOrbitSelector((s) => s.hostDetails[hostId]?.connected_hosts);
-  const otherHosts = useOrbitSelector((s) => s.fleet.hosts.some((host) => host.host_id !== hostId));
+  const otherHosts = useOrbitSelector((s) => s.fleet.hosts.some((h) => h.host_id !== hostId));
+  const participates = host?.mesh_participate ?? true;
   const [label, setLabel] = useState("");
   const [uri, setUri] = useState("");
   const [busy, setBusy] = useState(false);
+  const [showManualAdd, setShowManualAdd] = useState(false);
   const [remove, setRemove] = useState<ConnectedHostSummary | null>(null);
 
   async function update(operation: () => Promise<unknown>) {
@@ -34,6 +44,7 @@ export function ConnectedHostMesh({ hostId }: { hostId: string }) {
       title={t("settings.agentMesh")}
       settingId="settings.agentMesh"
       action={
+        participates &&
         otherHosts && (
           <Button
             size="xs"
@@ -49,47 +60,79 @@ export function ConnectedHostMesh({ hostId }: { hostId: string }) {
       }
     >
       <SettingCard>
-        {peers?.map((peer) => (
-          <SettingResourceRow
-            key={peer.registration_id}
-            icon={<Server />}
-            title={peer.label}
-            description={
-              peer.last_error ||
-              [peer.hostname ?? peer.host_id, ...peer.available_providers.map(formatProviderShortLabel)]
-                .filter(Boolean)
-                .join(" · ")
-            }
-            status={
-              <Badge variant={meshStatusVariants[peer.status]}>
-                {t(meshStatusLabels[peer.status])}
-              </Badge>
-            }
-            action={
-              <div className="flex items-center gap-2">
-                <ToggleSwitch
-                  checked={peer.enabled}
-                  disabled={busy}
-                  ariaLabel={peer.label}
-                  onChange={(enabled) =>
-                    void update(() =>
-                      orbitIpc.updateConnectedHost(hostId, peer.registration_id, { enabled }),
-                    )
-                  }
-                />
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={t("settings.meshRemove", { name: peer.label })}
-                  onClick={() => setRemove(peer)}
-                  className="text-ink-muted hover:bg-signal-danger-bg hover:text-signal-danger"
-                >
-                  <Trash2 className="size-[13px]" />
-                </Button>
-              </div>
+        <SettingRow
+          title={t("settings.meshParticipate")}
+          description={t("settings.meshParticipateDesc")}
+        >
+          <ToggleSwitch
+            checked={participates}
+            disabled={busy}
+            ariaLabel={t("settings.meshParticipate")}
+            onChange={(next) =>
+              void update(async () => {
+                await orbitIpc.setHostMeshParticipate(hostId, next);
+                await orbitActions.reloadFleetAndHosts(false);
+              })
             }
           />
-        ))}
+        </SettingRow>
+        {!participates ? (
+          <div className="text-ink-muted px-4 py-3 text-[12px] leading-relaxed">
+            {t("settings.meshPausedNotice")}
+          </div>
+        ) : peers && peers.length > 0 ? (
+          peers.map((peer) => (
+            <SettingResourceRow
+              key={peer.registration_id}
+              icon={<Server />}
+              title={peer.label}
+              description={
+                peer.last_error ||
+                [peer.hostname ?? peer.host_id, ...peer.available_providers.map(formatProviderShortLabel)]
+                  .filter(Boolean)
+                  .join(" · ")
+              }
+              status={
+                <Badge variant={meshStatusVariants[peer.status]}>
+                  {t(meshStatusLabels[peer.status])}
+                </Badge>
+              }
+              action={
+                <div className="flex items-center gap-2">
+                  <ToggleSwitch
+                    checked={peer.enabled}
+                    disabled={busy}
+                    ariaLabel={peer.label}
+                    onChange={(enabled) =>
+                      void update(() =>
+                        orbitIpc.updateConnectedHost(hostId, peer.registration_id, { enabled }),
+                      )
+                    }
+                  />
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label={t("settings.meshRemove", { name: peer.label })}
+                    onClick={() => setRemove(peer)}
+                    className="text-ink-muted hover:bg-signal-danger-bg hover:text-signal-danger"
+                  >
+                    <Trash2 className="size-[13px]" />
+                  </Button>
+                </div>
+              }
+            />
+          ))
+        ) : (
+          <div className="text-ink-muted px-4 py-3 text-[12px] leading-relaxed">
+            {t("settings.meshEmptyAuto")}
+          </div>
+        )}
+      </SettingCard>
+      <SettingDisclosureCard
+        title={t("settings.meshAdvancedManual")}
+        open={showManualAdd}
+        onOpenChange={setShowManualAdd}
+      >
         <form
           className="bg-surface-recessed/35 flex flex-wrap items-center gap-2 px-4 py-3"
           onSubmit={(event) => {
@@ -122,7 +165,7 @@ export function ConnectedHostMesh({ hostId }: { hostId: string }) {
             {t("settings.meshAdd")}
           </Button>
         </form>
-      </SettingCard>
+      </SettingDisclosureCard>
       <ConfirmDialog
         open={!!remove}
         onOpenChange={(open) => {

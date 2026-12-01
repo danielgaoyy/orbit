@@ -446,6 +446,7 @@ async fn create_agent_rpc(
                 auto_cluster: Some(false),
                 acp_agent_id: None,
                 labels: std::collections::HashMap::new(),
+                mesh_scope: None,
             },
             Duration::from_secs(20),
             |w| matches!(w, WireMessage::AgentCreated { request_id, .. } if *request_id == req_id),
@@ -2363,6 +2364,308 @@ async fn scenario_12_session_sovereignty_router_dispatch_reclaim_and_board_reset
         history_md.contains("Phase 1 PKCE flow shipped"),
         "Previous board notes must be preserved in BOARD.history.md: {history_md}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scenario_13_scoped_mesh_cross_host_delegation_on_shared_devbox() {
+    ensure_mock_claude_installed();
+    let home_dev = new_temp_dir("oe_s13_dev");
+    let home_ma = new_temp_dir("oe_s13_ma");
+    let home_mb = new_temp_dir("oe_s13_mb");
+    let repo_dev = new_temp_dir("oe_s13_rdev");
+    let repo_a = new_temp_dir("oe_s13_ra");
+    let repo_b = new_temp_dir("oe_s13_rb");
+    init_temp_git_repo(&repo_dev);
+    init_temp_git_repo(&repo_a);
+    init_temp_git_repo(&repo_b);
+
+    let (dev_addr, rt_dev) = spawn_embedded_daemon(home_dev.to_path_buf(), None)
+        .await
+        .expect("devbox");
+    let (ma_addr, rt_ma) = spawn_embedded_daemon(home_ma.to_path_buf(), None)
+        .await
+        .expect("mac a");
+    let (mb_addr, rt_mb) = spawn_embedded_daemon(home_mb.to_path_buf(), None)
+        .await
+        .expect("mac b");
+
+    let mk_spec = |rt: &std::sync::Arc<orbit_daemon::DaemonRuntime>,
+                   addr: std::net::SocketAddr,
+                   label: &str| orbit_protocol::MeshMemberSpec {
+        host_id: rt.host_info.host_id.clone(),
+        label: label.to_string(),
+        daemon_pubkey_b64: rt.keypair.public_key_b64.clone(),
+        direct_endpoints: vec![format!("ws://{addr}/ws")],
+        relay_url: None,
+        auth_secret: rt.active_pairing_secret().expect("sec"),
+        token_id: None,
+        ssh_alias: None,
+        remote_daemon_port: None,
+        hostname: Some(rt.host_info.hostname.clone()),
+        available_providers: vec![ProviderKind::ClaudeCode],
+        updated_at_ms: 1_000,
+    };
+
+    rt_dev
+        .connected_hosts
+        .sync_mesh_members(
+            "mesh_alice",
+            vec![mk_spec(&rt_ma, ma_addr, "MacBook Pro")],
+            std::collections::HashMap::new(),
+        )
+        .await
+        .expect("sync alice");
+    rt_dev
+        .connected_hosts
+        .sync_mesh_members(
+            "mesh_bob",
+            vec![mk_spec(&rt_mb, mb_addr, "MacBook Pro")],
+            std::collections::HashMap::new(),
+        )
+        .await
+        .expect("sync bob");
+
+    let ready = wait_until(Duration::from_secs(10), || async {
+        rt_dev
+            .connected_hosts
+            .list_summaries_for_mesh("mesh_alice")
+            .await
+            .iter()
+            .any(|h| h.status == ConnectedHostStatus::Online)
+            && rt_dev
+                .connected_hosts
+                .list_summaries_for_mesh("mesh_bob")
+                .await
+                .iter()
+                .any(|h| h.status == ConnectedHostStatus::Online)
+    })
+    .await;
+    assert!(ready, "both user meshes must come online on shared Devbox");
+
+    let master = connect_direct(
+        &format!("ws://{dev_addr}/ws"),
+        &rt_dev.active_pairing_secret().expect("dev sec"),
+        None,
+    )
+    .await
+    .expect("connect dev master");
+
+    let create_scoped = |mesh_id: &str, allowed: Vec<String>, title: &str| {
+        let req_id = Uuid::new_v4();
+        let cwd = repo_dev.to_string_lossy().to_string();
+        let scope = orbit_protocol::MeshScope::new(mesh_id, allowed);
+        WireMessage::CreateAgent {
+            request_id: req_id,
+            cwd,
+            extra_dirs: Vec::new(),
+            title: Some(title.into()),
+            provider: ProviderKind::ClaudeCode,
+            model: None,
+            effort: None,
+            mode: SessionMode::AcceptEdits,
+            initial_prompt: "[MOCK:QUICK] coordinator-ready".into(),
+            initial_display_prompt: None,
+            initial_badges: Vec::new(),
+            worktree: false,
+            workspace_id: None,
+            parent_agent_id: None,
+            parent_host_id: None,
+            parent_title: None,
+            profile_id: None,
+            background: false,
+            auto_archive: false,
+            notify_on_finish: None,
+            idempotency_key: None,
+            base_ref: None,
+            worktree_mode: orbit_protocol::WorktreeCreateMode::BranchOff,
+            branch: None,
+            handle: None,
+            auto_cluster: Some(false),
+            fast_mode: None,
+            acp_agent_id: None,
+            labels: std::collections::HashMap::new(),
+            mesh_scope: scope,
+        }
+    };
+
+    let msg_a = create_scoped(
+        "mesh_alice",
+        vec![rt_ma.host_info.host_id.clone()],
+        "Alice Coordinator",
+    );
+    let req_a = match &msg_a {
+        WireMessage::CreateAgent { request_id, .. } => *request_id,
+        _ => unreachable!(),
+    };
+    let alice_ag = match master
+        .request(
+            msg_a,
+            Duration::from_secs(10),
+            |w| matches!(w, WireMessage::AgentCreated { request_id, .. } if *request_id == req_a),
+        )
+        .await
+        .expect("alice agent")
+    {
+        WireMessage::AgentCreated { agent, .. } => agent,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    let msg_b = create_scoped(
+        "mesh_bob",
+        vec![rt_mb.host_info.host_id.clone()],
+        "Bob Coordinator",
+    );
+    let req_b = match &msg_b {
+        WireMessage::CreateAgent { request_id, .. } => *request_id,
+        _ => unreachable!(),
+    };
+    let bob_ag = match master
+        .request(
+            msg_b,
+            Duration::from_secs(10),
+            |w| matches!(w, WireMessage::AgentCreated { request_id, .. } if *request_id == req_b),
+        )
+        .await
+        .expect("bob agent")
+    {
+        WireMessage::AgentCreated { agent, .. } => agent,
+        other => panic!("unexpected: {other:?}"),
+    };
+
+    // Wait for coordinators to finish initial turn before delegating
+    assert!(
+        wait_until(Duration::from_secs(12), || async {
+            rt_dev
+                .store
+                .get_agent(&alice_ag.agent_id)
+                .ok()
+                .flatten()
+                .is_some_and(|a| !matches!(a.status, AgentStatus::Running { .. }))
+                && rt_dev
+                    .store
+                    .get_agent(&bob_ag.agent_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|a| !matches!(a.status, AgentStatus::Running { .. }))
+        })
+        .await,
+        "coordinators did not settle initial turn"
+    );
+
+    // Alice dispatches by colliding label "MacBook Pro" -> lands strictly on Mac-A with finish wakeup
+    let exec_a = orbit_daemon::tools::execute_tool(
+        &rt_dev,
+        Some(&alice_ag.agent_id),
+        "create_agent",
+        json!({
+            "host_id": "MacBook Pro",
+            "cwd": repo_a.to_string_lossy().to_string(),
+            "provider": "claude_code",
+            "mode": "accept_edits",
+            "title": "Alice Mac Worker",
+            "initial_prompt": "[MOCK:QUICK] alice-worker-done",
+            "notify_on_finish": true
+        }),
+    )
+    .await;
+    assert!(!exec_a.is_error, "Alice dispatch failed: {}", exec_a.text);
+    let alice_remote_id = exec_a
+        .structured
+        .get("agent_id")
+        .and_then(|v| v.as_str())
+        .expect("remote agent id")
+        .to_string();
+    assert!(
+        rt_ma
+            .store
+            .get_agent(&alice_remote_id)
+            .expect("get ma")
+            .is_some(),
+        "Alice worker must land on Mac-A"
+    );
+    assert!(
+        rt_mb
+            .store
+            .get_agent(&alice_remote_id)
+            .expect("get mb")
+            .is_none(),
+        "Alice worker must NOT land on Bob Mac-B"
+    );
+
+    // Bob CANNOT dispatch to Alice's explicit Mac-A host_id, while "MacBook Pro" lands strictly on Mac-B
+    let cross_exec = orbit_daemon::tools::execute_tool(
+        &rt_dev,
+        Some(&bob_ag.agent_id),
+        "create_agent",
+        json!({
+            "host_id": rt_ma.host_info.host_id,
+            "cwd": repo_a.to_string_lossy().to_string(),
+            "provider": "claude_code",
+            "initial_prompt": "[MOCK:QUICK] illegal"
+        }),
+    )
+    .await;
+    assert!(
+        cross_exec.is_error,
+        "Bob must NOT delegate to Alice's Mac-A"
+    );
+
+    let exec_b = orbit_daemon::tools::execute_tool(
+        &rt_dev,
+        Some(&bob_ag.agent_id),
+        "create_agent",
+        json!({
+            "host_id": "MacBook Pro",
+            "cwd": repo_b.to_string_lossy().to_string(),
+            "provider": "claude_code",
+            "mode": "accept_edits",
+            "title": "Bob Mac Worker",
+            "initial_prompt": "[MOCK:QUICK] bob-worker-done"
+        }),
+    )
+    .await;
+    assert!(!exec_b.is_error, "Bob dispatch failed: {}", exec_b.text);
+    let bob_remote_id = exec_b
+        .structured
+        .get("agent_id")
+        .and_then(|v| v.as_str())
+        .expect("bob remote agent id")
+        .to_string();
+    assert!(
+        rt_mb
+            .store
+            .get_agent(&bob_remote_id)
+            .expect("get mb")
+            .is_some(),
+        "Bob worker must land on Mac-B"
+    );
+
+    let alice_woke_up = wait_until(Duration::from_secs(15), || async {
+        rt_dev
+            .store
+            .fetch_timeline_since(&alice_ag.agent_id, 0, 200)
+            .ok()
+            .is_some_and(|(evs, _)| {
+                evs.iter().any(|ev| {
+                    matches!(
+                        &ev.payload,
+                        TimelinePayload::AgentMessage {
+                            kind: AgentMessageKind::FinishNotification,
+                            source_agent_id: Some(src_aid),
+                            source_host_id: Some(src_hid),
+                            ..
+                        } if src_aid == &alice_remote_id && src_hid == &rt_ma.host_info.host_id
+                    )
+                })
+            })
+    })
+    .await;
+    assert!(
+        alice_woke_up,
+        "Alice coordinator must receive scoped remote finish wakeup from Mac-A"
+    );
+
+    drop(master);
 }
 
 #[path = "plugins/lifecycle.rs"]

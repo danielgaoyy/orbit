@@ -67,6 +67,18 @@ impl OhosCoreFacade {
         serde_json::to_string(&card).map_err(|e| e.to_string())
     }
 
+    pub fn set_host_mesh_participate_json(
+        &self,
+        host_id: &str,
+        participate: bool,
+    ) -> Result<String, String> {
+        let card = self
+            .inner
+            .set_host_mesh_participate(host_id, participate)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&card).map_err(|e| e.to_string())
+    }
+
     pub fn refresh_provider_models(&self, host_id: &str, force_refresh: bool) {
         self.inner.refresh_provider_models(host_id, force_refresh);
     }

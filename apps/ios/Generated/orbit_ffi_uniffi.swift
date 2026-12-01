@@ -1177,6 +1177,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func setAgentPinned(hostId: String, agentId: String, pinned: Bool) 
     
+    func setHostMeshParticipate(hostId: String, participate: Bool) throws  -> FfiHostCard
+    
     func setSessionMode(hostId: String, agentId: String, mode: FfiSessionMode) 
     
     func slashCommands(platform: FfiClientPlatform, query: String?)  -> [FfiSlashCommand]
@@ -2960,6 +2962,17 @@ open func setAgentPinned(hostId: String, agentId: String, pinned: Bool)  {try! r
         FfiConverterBool.lower(pinned),uniffiCallStatus
     )
 }
+}
+    
+open func setHostMeshParticipate(hostId: String, participate: Bool)throws  -> FfiHostCard  {
+    return try  FfiConverterTypeFfiHostCard_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_host_mesh_participate(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterBool.lower(participate),uniffiCallStatus
+    )
+})
 }
     
 open func setSessionMode(hostId: String, agentId: String, mode: FfiSessionMode)  {try! rustCall() {
@@ -8519,10 +8532,11 @@ public struct FfiHostCard: Equatable, Hashable {
     public var pendingApprovalCount: UInt32
     public var supportsServerQueue: Bool
     public var isLocal: Bool
+    public var meshParticipate: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(hostId: String, displayName: String, hostname: String, customName: String?, sshAlias: String?, routeMode: FfiHostRouteMode, remoteDaemonPort: UInt16, customDirectEndpoint: String?, viaSshTunnel: Bool, lastPingMs: UInt32?, daemonVersion: String?, daemonProtocolVersion: UInt32?, clientProtocolVersion: UInt32, osArch: String?, daemonPubkeyB64: String, directEndpoints: [String], relayUrl: String?, connectionState: FfiConnectionState, lastError: String?, availableProviders: [FfiProviderKind], workspaceCount: UInt32, agentCount: UInt32, pendingApprovalCount: UInt32, supportsServerQueue: Bool, isLocal: Bool) {
+    public init(hostId: String, displayName: String, hostname: String, customName: String?, sshAlias: String?, routeMode: FfiHostRouteMode, remoteDaemonPort: UInt16, customDirectEndpoint: String?, viaSshTunnel: Bool, lastPingMs: UInt32?, daemonVersion: String?, daemonProtocolVersion: UInt32?, clientProtocolVersion: UInt32, osArch: String?, daemonPubkeyB64: String, directEndpoints: [String], relayUrl: String?, connectionState: FfiConnectionState, lastError: String?, availableProviders: [FfiProviderKind], workspaceCount: UInt32, agentCount: UInt32, pendingApprovalCount: UInt32, supportsServerQueue: Bool, isLocal: Bool, meshParticipate: Bool) {
         self.hostId = hostId
         self.displayName = displayName
         self.hostname = hostname
@@ -8548,6 +8562,7 @@ public struct FfiHostCard: Equatable, Hashable {
         self.pendingApprovalCount = pendingApprovalCount
         self.supportsServerQueue = supportsServerQueue
         self.isLocal = isLocal
+        self.meshParticipate = meshParticipate
     }
 
     
@@ -8590,7 +8605,8 @@ public struct FfiConverterTypeFfiHostCard: FfiConverterRustBuffer {
                 agentCount: FfiConverterUInt32.read(from: &buf), 
                 pendingApprovalCount: FfiConverterUInt32.read(from: &buf), 
                 supportsServerQueue: FfiConverterBool.read(from: &buf), 
-                isLocal: FfiConverterBool.read(from: &buf)
+                isLocal: FfiConverterBool.read(from: &buf), 
+                meshParticipate: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -8620,6 +8636,7 @@ public struct FfiConverterTypeFfiHostCard: FfiConverterRustBuffer {
         FfiConverterUInt32.write(value.pendingApprovalCount, into: &buf)
         FfiConverterBool.write(value.supportsServerQueue, into: &buf)
         FfiConverterBool.write(value.isLocal, into: &buf)
+        FfiConverterBool.write(value.meshParticipate, into: &buf)
     }
 }
 
@@ -27814,6 +27831,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_pinned() != 42859) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_host_mesh_participate() != 4424) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_session_mode() != 39379) {

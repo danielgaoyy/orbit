@@ -105,6 +105,7 @@ class OrbitReducersTest {
                 0u,
                 false,
                 false,
+                true,
             )
         val down = direct.copy(hostId = "x", connectionState = FfiConnectionState.DISCONNECTED)
         val fleet =

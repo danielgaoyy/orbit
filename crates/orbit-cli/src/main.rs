@@ -308,6 +308,9 @@ enum Commands {
         /// Also upgrade all connected remote Orbit hosts in the fleet mesh before upgrading this machine.
         #[arg(long)]
         all: bool,
+        /// Scope remote peer upgrades to a specific mesh_id (required if the daemon hosts multiple meshes).
+        #[arg(long)]
+        mesh_id: Option<String>,
     },
 
     /// Auto-discover `~/.ssh/config` or attach to an E2EE Relay, auto-deploy via SSH if given an SSH alias, and print Pairing Code.
@@ -1045,8 +1048,12 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             }
         }
 
-        Commands::Upgrade { force, all } => {
-            self_upgrade_cli(&home_dir, force, all).await?;
+        Commands::Upgrade {
+            force,
+            all,
+            mesh_id,
+        } => {
+            self_upgrade_cli(&home_dir, force, all, mesh_id.as_deref()).await?;
         }
 
         Commands::Quotas => {
@@ -1901,6 +1908,7 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                         auto_cluster: None,
                         acp_agent_id: acp_agent,
                         labels: std::collections::HashMap::new(),
+                        mesh_scope: None,
                     },
                     Duration::from_secs(45),
                     |w| {
@@ -2669,6 +2677,7 @@ pub(crate) async fn connect_cli_server(
             relay_url: offer.relay_url,
             pairing_secret: offer.pairing_secret,
             pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
             state: HostConnectionState::Disconnected,
         };
         Ok(connect_smart(&profile, None).await?)

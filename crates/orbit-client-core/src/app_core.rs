@@ -28,18 +28,19 @@ use orbit_protocol::{
     InlineEditResult, KeepAwakeStatus, LifecycleHookRule, LspCodeAction, LspCompletionItem,
     LspDiagnostic, LspHoverInfo, LspLocation, LspReferenceLocation, LspServerStatus, LspSymbolInfo,
     LspWorkspaceEdit, LspWorkspaceEditResult, ManagedSkillRecord, McpProbeResult,
-    McpResourceContent, McpToolCallOutcome, ModelOption, MonitorWatchRecord, OrchestrationConfig,
-    OrchestrationSkillInfo, PathScopedRule, PendingPermissionSummary, PermissionRuleRecord,
-    PlanApprovalAction, PrPatrolReport, PromptBadge, ProviderKind, ProviderModelCatalog,
-    ProviderQuotaSnapshot, ProviderSubagentDescriptor, ProviderSubagentEvent, PushDeviceRecord,
-    PushPreferences, QueuedPromptView, ReasoningEffort, RemoteMessageSearchHit,
-    ResolvePermissionsBatchResult, RuleTriggerMode, ScheduleRunRecord, ScheduleSpec,
-    ScheduleTarget, SessionMode, SkillWriteScope, TerminalBinaryFrame, TerminalSummary,
-    TimelineEvent, TimelineOutlinePrompt, TimelinePayload, TimerCondition, ToolCallDetail,
-    ToolCallStatus, UpsertPermissionRuleInput, UsageInsightsSnapshot, WireMessage,
-    WorkflowRunRecord, WorkspaceBoardSnapshot, WorkspaceEventKind, WorkspaceEventRecord,
-    WorkspaceIsolation, WorkspaceOrganizeEvent, WorkspaceScriptInfo, WorkspaceSummary,
-    WorktreeCreateMode, WorktreeHandoffOutcome, WorktreeHandoffPreview,
+    McpResourceContent, McpToolCallOutcome, MeshMemberSpec, MeshScope, ModelOption,
+    MonitorWatchRecord, OrchestrationConfig, OrchestrationSkillInfo, PathScopedRule,
+    PendingPermissionSummary, PermissionRuleRecord, PlanApprovalAction, PrPatrolReport,
+    PromptBadge, ProviderKind, ProviderModelCatalog, ProviderQuotaSnapshot,
+    ProviderSubagentDescriptor, ProviderSubagentEvent, PushDeviceRecord, PushPreferences,
+    QueuedPromptView, ReasoningEffort, RemoteMessageSearchHit, ResolvePermissionsBatchResult,
+    RuleTriggerMode, ScheduleRunRecord, ScheduleSpec, ScheduleTarget, SessionMode, SkillWriteScope,
+    TerminalBinaryFrame, TerminalSummary, TimelineEvent, TimelineOutlinePrompt, TimelinePayload,
+    TimerCondition, ToolCallDetail, ToolCallStatus, UpsertPermissionRuleInput,
+    UsageInsightsSnapshot, WireMessage, WorkflowRunRecord, WorkspaceBoardSnapshot,
+    WorkspaceEventKind, WorkspaceEventRecord, WorkspaceIsolation, WorkspaceOrganizeEvent,
+    WorkspaceScriptInfo, WorkspaceSummary, WorktreeCreateMode, WorktreeHandoffOutcome,
+    WorktreeHandoffPreview,
 };
 use orbit_protocol::{
     AuditChainVerification, InstalledPluginView, MemoryCategory, MemoryStatus, MigrationConflict,
@@ -103,8 +104,8 @@ use crate::render::{
 };
 use crate::stage::{self, SessionInsightsView, StageTurnView};
 use crate::{
-    ClientCoreError, ClientInboundEvent, HostSessionHandle,
-    connect_smart_with_fallback_relays_and_progress, connect_via_peer_bridge,
+    ClientCoreError, ClientInboundEvent, HostSessionHandle, connect_smart_with_mesh_and_progress,
+    connect_via_peer_bridge_with_mesh,
 };
 
 const CLOUD_AUTO_SYNC_URGENT_DEBOUNCE_MS: u64 = 1_500;
@@ -113,6 +114,17 @@ const CLOUD_AUTO_SYNC_THROTTLED_MIN_INTERVAL_MS: u64 = 30_000;
 const CLOUD_SYNC_ETAG_POLL_INTERVAL_SECS: u64 = 30;
 const MAX_PENDING_GIT_DIFF_REQUESTS: usize = 512;
 const MAX_PENDING_GIT_STATUS_REQUESTS: usize = 256;
+const KV_LOCAL_FLEET_ID: &str = "orbit_local_fleet_id_v1";
+const KV_MESH_TOKEN_CACHE: &str = "orbit_mesh_token_cache_v1";
+const KV_MESH_OPT_OUT_TOMBSTONES: &str = "orbit_mesh_opt_out_tombstones_v1";
+const MESH_RECONCILE_DEBOUNCE_MS: u64 = 350;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedMeshToken {
+    token_id: String,
+    secret: String,
+    updated_at_ms: i64,
+}
 
 #[derive(Debug, Clone)]
 struct PendingTerminalSlotBind {
@@ -1996,6 +2008,7 @@ impl HostMemoryState {
             direct_endpoints: self.profile.direct_endpoints.clone(),
             relay_url: self.profile.relay_url.clone(),
             pairing_secret: self.profile.pairing_secret.clone(),
+            mesh_participate: self.profile.mesh_participate,
             meta: StoredHostMeta {
                 custom_name: self.profile.custom_name.clone(),
                 ssh_alias: self.profile.ssh_alias.clone(),
@@ -2054,6 +2067,7 @@ impl HostMemoryState {
             supports_server_queue: self.daemon_protocol_version.is_some_and(|pv| pv >= 4),
             board_cas_supported: self.board_cas_supported,
             is_local: self.is_local,
+            mesh_participate: self.profile.mesh_participate,
         }
     }
 
@@ -2195,6 +2209,9 @@ pub struct OrbitAppCore {
     cloud_sync_mutex: Arc<tokio::sync::Mutex<()>>,
     fleet_relay_fabric_in_flight: Arc<AtomicBool>,
     fleet_relay_auto_attempted: Arc<AtomicBool>,
+    mesh_reconcile_scheduled: Arc<AtomicBool>,
+    mesh_reconcile_mutex: Arc<tokio::sync::Mutex<()>>,
+    cloud_initial_pull_done: Arc<AtomicBool>,
     last_vault_fingerprint: Arc<RwLock<Option<String>>>,
     account_default_mode: Arc<RwLock<Option<(SessionMode, i64)>>>,
 }
@@ -2368,6 +2385,7 @@ impl OrbitAppCore {
                     relay_url: h.relay_url,
                     pairing_secret: h.pairing_secret,
                     pairing_secret_updated_at_ms: h.meta.pairing_secret_updated_at_ms,
+                    mesh_participate: h.mesh_participate,
                     state: HostConnectionState::Disconnected,
                 };
                 let mut mem = HostMemoryState::new(profile);
@@ -2442,6 +2460,7 @@ impl OrbitAppCore {
                     relay_url: offer.relay_url,
                     pairing_secret: offer.pairing_secret,
                     pairing_secret_updated_at_ms: now_unix_ms(),
+                    mesh_participate: true,
                     state: HostConnectionState::Disconnected,
                 });
                 mem.is_local = true;
@@ -2497,6 +2516,9 @@ impl OrbitAppCore {
             cloud_sync_mutex: Arc::new(tokio::sync::Mutex::new(())),
             fleet_relay_fabric_in_flight: Arc::new(AtomicBool::new(false)),
             fleet_relay_auto_attempted: Arc::new(AtomicBool::new(false)),
+            mesh_reconcile_scheduled: Arc::new(AtomicBool::new(false)),
+            mesh_reconcile_mutex: Arc::new(tokio::sync::Mutex::new(())),
+            cloud_initial_pull_done: Arc::new(AtomicBool::new(false)),
             last_vault_fingerprint: Arc::new(RwLock::new(None)),
             account_default_mode: Arc::new(RwLock::new(None)),
         });
@@ -5675,6 +5697,11 @@ impl OrbitAppCore {
                 _ => now_unix_ms(),
             };
 
+            let mesh_participate = prev.map(|h| h.profile.mesh_participate).unwrap_or(true);
+            let pairing_secret_changed = prev.is_some_and(|h| {
+                !h.profile.pairing_secret.is_empty()
+                    && h.profile.pairing_secret != offer.pairing_secret
+            });
             let profile = SavedHostProfile {
                 host_id: offer.host_id.clone(),
                 hostname: offer.hostname,
@@ -5688,8 +5715,12 @@ impl OrbitAppCore {
                 relay_url: offer.relay_url,
                 pairing_secret: offer.pairing_secret,
                 pairing_secret_updated_at_ms,
+                mesh_participate,
                 state: HostConnectionState::Disconnected,
             };
+            if pairing_secret_changed {
+                Self::invalidate_cached_mesh_tokens_issued_by(&self.store, &offer.host_id);
+            }
             let entry = guard
                 .entry(offer.host_id.clone())
                 .or_insert_with(|| HostMemoryState::new(profile.clone()));
@@ -5708,9 +5739,13 @@ impl OrbitAppCore {
         self.store.upsert_client_host(&stored)?;
         let now_ms = now_unix_ms();
         self.record_cloud_meta_mutation(|meta| meta.record_host_mutated(&offer.host_id, now_ms));
+        if card.mesh_participate {
+            Self::clear_mesh_opt_out_tombstone(&self.store, &offer.host_id, now_ms);
+        }
         self.emit(|revision| CoreNotification::FleetChanged { revision });
         self.connect_host_async(offer.host_id);
         self.schedule_cloud_auto_sync(false);
+        self.schedule_fleet_mesh_reconcile();
         Ok(card)
     }
 
@@ -5754,7 +5789,9 @@ impl OrbitAppCore {
         self.store.delete_client_host(host_id)?;
         let now_ms = now_unix_ms();
         self.record_cloud_meta_mutation(|meta| meta.record_host_deleted(host_id, now_ms));
-        {
+        Self::invalidate_cached_mesh_tokens_for_host(&self.store, host_id);
+        let mesh_id = self.active_mesh_id();
+        let peer_sessions: Vec<HostSessionHandle> = {
             let mut guard = self
                 .hosts
                 .write()
@@ -5765,15 +5802,130 @@ impl OrbitAppCore {
                 }
                 fail_pending_host_requests(&mut removed, "Host removed before request completed");
             }
-        }
+            guard
+                .iter()
+                .filter(|(hid, _)| hid.as_str() != host_id)
+                .filter_map(|(_, h)| h.session.clone())
+                .collect()
+        };
         if let Ok(mut projs) = self.projects.write() {
             projs.retain(|_, p| p.host_id != host_id);
         }
         if let Ok(mut prefs) = self.thread_prefs.write() {
             prefs.retain(|(h, _), _| h != host_id);
         }
+        let mut removed_map = HashMap::new();
+        removed_map.insert(host_id.to_string(), now_ms);
+        let suppress_deletes = !self.cloud_initial_pull_done.load(Ordering::SeqCst)
+            && crate::cloud_sync::load_sync_config_from_store(&self.store).is_signed_in();
+        for session in peer_sessions {
+            let mid = mesh_id.clone();
+            let rm_hid = host_id.to_string();
+            let rm_payload = if suppress_deletes {
+                HashMap::new()
+            } else {
+                removed_map.clone()
+            };
+            self.runtime.spawn(async move {
+                let _ = session
+                    .send_wire(WireMessage::RevokeMeshToken {
+                        request_id: Uuid::new_v4(),
+                        token_id: None,
+                        mesh_id: Some(mid.clone()),
+                        peer_host_id: Some(rm_hid),
+                    })
+                    .await;
+                if !rm_payload.is_empty() {
+                    let _ = session
+                        .send_wire(WireMessage::SyncMeshMembers {
+                            request_id: Uuid::new_v4(),
+                            mesh_id: mid,
+                            members: Vec::new(),
+                            removed_hosts: rm_payload,
+                        })
+                        .await;
+                }
+            });
+        }
         self.emit(|revision| CoreNotification::FleetChanged { revision });
         Ok(())
+    }
+
+    /// Toggle whether `host_id` participates in this user's Auto-Scoped Fleet Mesh (`mesh_participate`).
+    ///
+    /// When set to `false`, the host remains paired in this client's Fleet UI, all Scoped Mesh Tokens
+    /// issued for/by this host are revoked immediately on reachable daemons, and an LWW tombstone
+    /// removes it from peers' daemon `connected_hosts` tables.
+    pub fn set_host_mesh_participate(
+        self: &Arc<Self>,
+        host_id: &str,
+        participate: bool,
+    ) -> Result<HostCardView, ClientCoreError> {
+        let now_ms = now_unix_ms();
+        let (card, stored, changed, target_session, online_peer_sessions) = {
+            let mut guard = self
+                .hosts
+                .write()
+                .map_err(|_| ClientCoreError::LockPoisoned)?;
+            let h = guard.get_mut(host_id).ok_or(ClientCoreError::Unreachable)?;
+            let changed = h.profile.mesh_participate != participate;
+            h.profile.mesh_participate = participate;
+            let card = h.to_card();
+            let stored = h.to_stored_host();
+            let target_sess = h.session.clone();
+            let peers: Vec<HostSessionHandle> = guard
+                .iter()
+                .filter(|(hid, _)| hid.as_str() != host_id)
+                .filter_map(|(_, other)| other.session.clone())
+                .collect();
+            (card, stored, changed, target_sess, peers)
+        };
+        if changed {
+            self.store.upsert_client_host(&stored)?;
+            self.record_cloud_meta_mutation(|meta| meta.record_host_mutated(host_id, now_ms));
+            if participate {
+                Self::clear_mesh_opt_out_tombstone(&self.store, host_id, now_ms);
+            } else {
+                Self::record_mesh_opt_out_tombstone(&self.store, host_id, now_ms);
+                Self::invalidate_cached_mesh_tokens_for_host(&self.store, host_id);
+                let mesh_id = self.active_mesh_id();
+                if let Some(sess) = target_session {
+                    let mid = mesh_id.clone();
+                    self.runtime.spawn(async move {
+                        let _ = sess
+                            .send_wire(WireMessage::RevokeMeshToken {
+                                request_id: Uuid::new_v4(),
+                                token_id: None,
+                                mesh_id: Some(mid),
+                                peer_host_id: None,
+                            })
+                            .await;
+                    });
+                }
+                for peer_sess in online_peer_sessions {
+                    let mid = mesh_id.clone();
+                    let hid = host_id.to_string();
+                    self.runtime.spawn(async move {
+                        let _ = peer_sess
+                            .send_wire(WireMessage::RevokeMeshToken {
+                                request_id: Uuid::new_v4(),
+                                token_id: None,
+                                mesh_id: Some(mid),
+                                peer_host_id: Some(hid),
+                            })
+                            .await;
+                    });
+                }
+            }
+            self.emit(|revision| CoreNotification::FleetChanged { revision });
+            self.emit(|revision| CoreNotification::HostChanged {
+                revision,
+                host_id: host_id.to_string(),
+            });
+            self.schedule_cloud_auto_sync(false);
+            self.schedule_fleet_mesh_reconcile();
+        }
+        Ok(card)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5878,6 +6030,7 @@ impl OrbitAppCore {
             self.connect_host_async_with_options(host_id.to_string(), true);
         }
         self.schedule_cloud_auto_sync(false);
+        self.schedule_fleet_mesh_reconcile();
         Ok(card)
     }
 
@@ -5959,7 +6112,7 @@ impl OrbitAppCore {
         let _ = save_fleet_network_to_store(&self.store, &net);
 
         let count = updates.len() as u32;
-        let mut online_hosts_to_mesh = Vec::new();
+        let mut has_online_hosts = false;
         for (host_id, stored, should_reconnect, is_online) in updates {
             self.store.upsert_client_host(&stored)?;
             self.record_cloud_meta_mutation(|meta| meta.record_host_mutated(&host_id, now_ms));
@@ -5971,7 +6124,7 @@ impl OrbitAppCore {
                 },
             );
             if is_online {
-                online_hosts_to_mesh.push(host_id.clone());
+                has_online_hosts = true;
             }
             self.emit(|revision| CoreNotification::HostChanged {
                 revision,
@@ -5981,8 +6134,8 @@ impl OrbitAppCore {
                 self.connect_host_async_with_options(host_id, true);
             }
         }
-        for host_id in online_hosts_to_mesh {
-            self.sync_fleet_connected_hosts(&host_id);
+        if has_online_hosts {
+            self.schedule_fleet_mesh_reconcile();
         }
         self.emit(|revision| CoreNotification::FleetChanged { revision });
         self.schedule_cloud_auto_sync(false);
@@ -6261,15 +6414,17 @@ impl OrbitAppCore {
             }
         };
 
+        let active_mesh = self.active_mesh_id();
         let connect_fut = async {
             if !is_local_host
                 && profile.route_mode != HostRouteMode::DirectOnly
                 && has_online_bridge
             {
-                let smart_fut = connect_smart_with_fallback_relays_and_progress(
+                let smart_fut = connect_smart_with_mesh_and_progress(
                     &profile,
                     &fallback_relays,
                     Some(self.store.clone()),
+                    Some(&active_mesh),
                     &on_phase,
                 );
                 tokio::pin!(smart_fut);
@@ -6322,10 +6477,11 @@ impl OrbitAppCore {
                     }
                 }
             } else {
-                match connect_smart_with_fallback_relays_and_progress(
+                match connect_smart_with_mesh_and_progress(
                     &profile,
                     &fallback_relays,
                     Some(self.store.clone()),
+                    Some(&active_mesh),
                     &on_phase,
                 )
                 .await
@@ -6635,9 +6791,11 @@ impl OrbitAppCore {
                         include_completed: true,
                     })
                     .await;
+                let active_mesh_id = Some(self.active_mesh_id());
                 let _ = handle
                     .send_wire(WireMessage::ListConnectedHosts {
                         request_id: Uuid::new_v4(),
+                        mesh_id: active_mesh_id,
                     })
                     .await;
                 let _ = handle
@@ -12011,10 +12169,12 @@ impl OrbitAppCore {
                 include_completed: true,
             },
         );
+        let active_mesh_id = Some(self.active_mesh_id());
         self.dispatch_wire(
             host_id,
             WireMessage::ListConnectedHosts {
                 request_id: Uuid::new_v4(),
+                mesh_id: active_mesh_id,
             },
         );
         self.dispatch_wire(
@@ -12285,6 +12445,7 @@ impl OrbitAppCore {
             agent_id: opt_id.clone(),
         });
 
+        let mesh_scope = MeshScope::new(self.active_mesh_id(), Vec::<String>::new());
         self.dispatch_wire_queued(
             req.host_id,
             WireMessage::CreateAgent {
@@ -12317,6 +12478,7 @@ impl OrbitAppCore {
                 auto_cluster: req.auto_cluster,
                 acp_agent_id: clean_acp_agent_id,
                 labels: std::collections::HashMap::new(),
+                mesh_scope,
             },
         );
 
@@ -15387,6 +15549,7 @@ impl OrbitAppCore {
         target: ScheduleTarget,
         max_runs: Option<u32>,
     ) {
+        let mesh_scope = MeshScope::new(self.active_mesh_id(), Vec::<String>::new());
         self.dispatch_wire_queued(
             host_id,
             WireMessage::CreateSchedule {
@@ -15399,6 +15562,7 @@ impl OrbitAppCore {
                 max_runs,
                 expires_at: None,
                 created_by_agent: None,
+                mesh_scope,
             },
         );
     }
@@ -15513,6 +15677,100 @@ impl OrbitAppCore {
         self.add_connected_host_with_transport(host_id, label, pairing_uri, None, None);
     }
 
+    pub fn active_mesh_id(&self) -> String {
+        if let Some(net) = load_fleet_network_from_store(&self.store)
+            && let Some(ref fid) = net.fleet_id
+        {
+            let clean = fid.trim();
+            if !clean.is_empty() {
+                return clean.to_string();
+            }
+        }
+        if let Ok(Some(existing)) = self.store.get_client_kv(KV_LOCAL_FLEET_ID) {
+            let clean = existing.trim();
+            if !clean.is_empty() {
+                return clean.to_string();
+            }
+        }
+        let generated = format!("fleet_{}", Uuid::new_v4().simple());
+        let _ = self
+            .store
+            .set_client_kv(KV_LOCAL_FLEET_ID, &generated, now_unix_ms());
+        generated
+    }
+
+    fn load_mesh_token_cache(store: &OrbitStore) -> HashMap<String, CachedMeshToken> {
+        store
+            .get_client_kv(KV_MESH_TOKEN_CACHE)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_mesh_token_cache(store: &OrbitStore, cache: &HashMap<String, CachedMeshToken>) {
+        if let Ok(raw) = serde_json::to_string(cache) {
+            let _ = store.set_client_kv(KV_MESH_TOKEN_CACHE, &raw, now_unix_ms());
+        }
+    }
+
+    fn mesh_token_cache_key(issuer_host_id: &str, mesh_id: &str, peer_host_id: &str) -> String {
+        format!("{issuer_host_id}|{mesh_id}|{peer_host_id}")
+    }
+
+    fn invalidate_cached_mesh_tokens_for_host(store: &OrbitStore, host_id: &str) {
+        let mut cache = Self::load_mesh_token_cache(store);
+        let issuer_prefix = format!("{host_id}|");
+        let peer_suffix = format!("|{host_id}");
+        let before = cache.len();
+        cache.retain(|k, _| !k.starts_with(&issuer_prefix) && !k.ends_with(&peer_suffix));
+        if cache.len() != before {
+            Self::save_mesh_token_cache(store, &cache);
+        }
+    }
+
+    fn invalidate_cached_mesh_tokens_issued_by(store: &OrbitStore, issuer_host_id: &str) {
+        let mut cache = Self::load_mesh_token_cache(store);
+        let issuer_prefix = format!("{issuer_host_id}|");
+        let before = cache.len();
+        cache.retain(|k, _| !k.starts_with(&issuer_prefix));
+        if cache.len() != before {
+            Self::save_mesh_token_cache(store, &cache);
+        }
+    }
+
+    fn load_mesh_opt_out_tombstones(store: &OrbitStore) -> HashMap<String, i64> {
+        store
+            .get_client_kv(KV_MESH_OPT_OUT_TOMBSTONES)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn record_mesh_opt_out_tombstone(store: &OrbitStore, host_id: &str, ts_ms: i64) {
+        let mut map = Self::load_mesh_opt_out_tombstones(store);
+        let slot = map.entry(host_id.to_string()).or_insert(0);
+        if ts_ms > *slot {
+            *slot = ts_ms;
+        }
+        if let Ok(raw) = serde_json::to_string(&map) {
+            let _ = store.set_client_kv(KV_MESH_OPT_OUT_TOMBSTONES, &raw, now_unix_ms());
+        }
+    }
+
+    fn clear_mesh_opt_out_tombstone(store: &OrbitStore, host_id: &str, ts_ms: i64) {
+        let mut map = Self::load_mesh_opt_out_tombstones(store);
+        if let Some(prev) = map.get(host_id).copied()
+            && ts_ms >= prev
+        {
+            map.remove(host_id);
+            if let Ok(raw) = serde_json::to_string(&map) {
+                let _ = store.set_client_kv(KV_MESH_OPT_OUT_TOMBSTONES, &raw, now_unix_ms());
+            }
+        }
+    }
+
     pub fn add_connected_host_with_transport(
         self: &Arc<Self>,
         host_id: &str,
@@ -15521,6 +15779,7 @@ impl OrbitAppCore {
         ssh_alias: Option<String>,
         remote_daemon_port: Option<u16>,
     ) {
+        let mesh_id = Some(self.active_mesh_id());
         self.dispatch_wire_queued(
             host_id,
             WireMessage::AddConnectedHost {
@@ -15529,6 +15788,8 @@ impl OrbitAppCore {
                 pairing_uri: pairing_uri.to_string(),
                 ssh_alias,
                 remote_daemon_port,
+                mesh_id,
+                token_id: None,
             },
         );
     }
@@ -15561,99 +15822,351 @@ impl OrbitAppCore {
         );
     }
 
-    /// 1-click Mesh Sync: generates pairing URIs for all other saved hosts in the user's fleet
-    /// and registers them as Daemon-to-Daemon Connected Hosts on `target_host_id`.
-    /// Also records `target_host_id` as a viable peer bridge for those peers when online.
-    pub fn sync_fleet_connected_hosts(self: &Arc<Self>, target_host_id: &str) -> u32 {
-        struct MeshPeerSpec {
+    pub fn schedule_fleet_mesh_reconcile(self: &Arc<Self>) {
+        if self
+            .mesh_reconcile_scheduled
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let core = Arc::clone(self);
+        self.runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(MESH_RECONCILE_DEBOUNCE_MS)).await;
+            core.mesh_reconcile_scheduled.store(false, Ordering::SeqCst);
+            let _ = core.reconcile_fleet_mesh_async(None).await;
+        });
+    }
+
+    /// Reconcile this user's Auto-Scoped Fleet Mesh across online participating hosts using
+    /// revocable least-privilege Scoped Mesh Tokens and declarative LWW + tombstone convergence.
+    pub async fn reconcile_fleet_mesh_async(
+        self: &Arc<Self>,
+        only_target_host_id: Option<&str>,
+    ) -> u32 {
+        #[derive(Clone)]
+        struct HostSnap {
             host_id: String,
             label: String,
-            uri: String,
+            hostname: String,
+            daemon_pubkey_b64: String,
+            direct_endpoints: Vec<String>,
+            relay_url: Option<String>,
+            pairing_secret: String,
             ssh_alias: Option<String>,
-            remote_daemon_port: Option<u16>,
+            remote_daemon_port: u16,
+            available_providers: Vec<ProviderKind>,
+            mesh_participate: bool,
+            is_local: bool,
+            daemon_protocol_version: Option<u32>,
+            session: Option<HostSessionHandle>,
         }
-        let mut updated_peer_bridges: Vec<(String, StoredHostProfile)> = Vec::new();
-        let peers: Vec<MeshPeerSpec> = {
-            let Ok(mut guard) = self.hosts.write() else {
+
+        let _reconcile_guard = self.mesh_reconcile_mutex.lock().await;
+        let mesh_id = self.active_mesh_id();
+        let meta = load_sync_meta_from_store(&self.store);
+        let opt_outs = Self::load_mesh_opt_out_tombstones(&self.store);
+        let suppress_deletes = !self.cloud_initial_pull_done.load(Ordering::SeqCst)
+            && crate::cloud_sync::load_sync_config_from_store(&self.store).is_signed_in();
+
+        let snaps: Vec<HostSnap> = {
+            let Ok(guard) = self.hosts.read() else {
                 return 0;
             };
-            let target_online = guard
-                .get(target_host_id)
-                .is_some_and(|h| h.session.is_some());
-            let mut list = Vec::new();
-            for h in guard.values() {
-                if h.profile.host_id == target_host_id {
-                    continue;
-                }
-                let mut endpoints = h.profile.direct_endpoints.clone();
-                if let Some(ref custom) = h.profile.custom_direct_endpoint
-                    && !endpoints.contains(custom)
-                {
-                    endpoints.insert(0, custom.clone());
-                }
-                // Strip loopback and TUN benchmark fake-IP endpoints when syncing across
-                // different machines so remote daemons never dial `127.0.0.1` or `198.18.*`.
-                let non_loopback = filter_shareable_endpoints(&endpoints);
-                let pairing_secret = if h.is_local {
-                    crate::desktop_ops::read_local_daemon_pairing_secret()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| h.profile.pairing_secret.clone())
-                } else {
-                    h.profile.pairing_secret.clone()
-                };
-                let offer = PairingOffer {
+            guard
+                .values()
+                .map(|h| HostSnap {
                     host_id: h.profile.host_id.clone(),
+                    label: h.profile.effective_display_name(),
                     hostname: h.profile.hostname.clone(),
                     daemon_pubkey_b64: h.profile.daemon_pubkey_b64.clone(),
-                    direct_endpoints: non_loopback,
+                    direct_endpoints: {
+                        let mut eps = h.profile.direct_endpoints.clone();
+                        if let Some(ref custom) = h.profile.custom_direct_endpoint
+                            && !custom.trim().is_empty()
+                            && !eps.contains(custom)
+                        {
+                            eps.insert(0, custom.clone());
+                        }
+                        filter_shareable_endpoints(&eps)
+                    },
                     relay_url: h.profile.relay_url.clone(),
-                    pairing_secret,
-                };
-                if let Ok(uri) = offer.to_qr_uri() {
-                    list.push(MeshPeerSpec {
-                        host_id: h.profile.host_id.clone(),
-                        label: h.profile.effective_display_name(),
-                        uri,
-                        ssh_alias: h.profile.ssh_alias.clone(),
-                        remote_daemon_port: Some(h.profile.remote_daemon_port),
-                    });
+                    pairing_secret: if h.is_local {
+                        crate::desktop_ops::read_local_daemon_pairing_secret()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| h.profile.pairing_secret.clone())
+                    } else {
+                        h.profile.pairing_secret.clone()
+                    },
+                    ssh_alias: h.profile.ssh_alias.clone(),
+                    remote_daemon_port: h.profile.remote_daemon_port,
+                    available_providers: h.available_providers.clone(),
+                    mesh_participate: h.profile.mesh_participate,
+                    is_local: h.is_local,
+                    daemon_protocol_version: h.daemon_protocol_version,
+                    session: h.session.clone(),
+                })
+                .collect()
+        };
+
+        let mut removed_hosts: HashMap<String, i64> = if suppress_deletes {
+            HashMap::new()
+        } else {
+            let mut rm = meta.host_deleted_at_ms.clone();
+            for (hid, ts) in opt_outs {
+                let slot = rm.entry(hid).or_insert(0);
+                if ts > *slot {
+                    *slot = ts;
                 }
             }
-            if target_online {
+            let now_ms = now_unix_ms();
+            for h in &snaps {
+                if !h.mesh_participate {
+                    let ts = meta
+                        .host_updated_at_ms
+                        .get(&h.host_id)
+                        .copied()
+                        .unwrap_or(now_ms);
+                    let slot = rm.entry(h.host_id.clone()).or_insert(0);
+                    if ts > *slot {
+                        *slot = ts;
+                    }
+                }
+            }
+            rm
+        };
+
+        let participating: Vec<&HostSnap> = snaps.iter().filter(|s| s.mesh_participate).collect();
+        for p in &participating {
+            let update_ts = meta
+                .host_updated_at_ms
+                .get(&p.host_id)
+                .copied()
+                .unwrap_or(0);
+            if removed_hosts
+                .get(&p.host_id)
+                .is_some_and(|rm_ts| update_ts > *rm_ts)
+            {
+                removed_hosts.remove(&p.host_id);
+            }
+        }
+        let allowed_host_ids: Vec<String> =
+            participating.iter().map(|s| s.host_id.clone()).collect();
+
+        let target_hosts: Vec<&HostSnap> = participating
+            .iter()
+            .copied()
+            .filter(|h| {
+                h.session.is_some()
+                    && only_target_host_id.is_none_or(|only| only == h.host_id.as_str())
+            })
+            .collect();
+
+        if target_hosts.is_empty() {
+            return 0;
+        }
+
+        let mut token_cache = Self::load_mesh_token_cache(&self.store);
+        let mut cache_dirty = false;
+        let mut updated_peer_bridges: Vec<(String, StoredHostProfile)> = Vec::new();
+        let now_ms = now_unix_ms();
+
+        // Update local bridge_host_ids hints for online targets (preserving existing bridge logic)
+        if let Ok(mut guard) = self.hosts.write() {
+            for target in &target_hosts {
                 for (hid, h) in guard.iter_mut() {
-                    if hid != target_host_id
-                        && !h.bridge_host_ids.iter().any(|b| b == target_host_id)
+                    if hid != &target.host_id
+                        && h.profile.mesh_participate
+                        && !h.bridge_host_ids.iter().any(|b| b == &target.host_id)
                     {
-                        h.bridge_host_ids.insert(0, target_host_id.to_string());
+                        h.bridge_host_ids.insert(0, target.host_id.clone());
                         h.bridge_host_ids.truncate(16);
                         updated_peer_bridges.push((hid.clone(), h.to_stored_host()));
                     }
                 }
             }
-            list
-        };
-        let now_ms = now_unix_ms();
+        }
         for (peer_hid, stored) in &updated_peer_bridges {
             let _ = self.store.upsert_client_host(stored);
-            self.record_cloud_meta_mutation(|meta| meta.record_host_mutated(peer_hid, now_ms));
+            self.record_cloud_meta_mutation(|m| m.record_host_mutated(peer_hid, now_ms));
         }
-        let count = peers.len() as u32;
-        for peer in peers {
-            self.add_connected_host_with_transport(
-                target_host_id,
-                Some(peer.label),
-                &peer.uri,
-                peer.ssh_alias,
-                peer.remote_daemon_port,
-            );
-            let _ = peer.host_id;
+
+        let mut total_synced = 0u32;
+        for target in target_hosts {
+            let mut members = Vec::new();
+            for peer in &participating {
+                if peer.host_id == target.host_id {
+                    continue;
+                }
+                let cache_key =
+                    Self::mesh_token_cache_key(&peer.host_id, &mesh_id, &target.host_id);
+                let cached = token_cache
+                    .get(&cache_key)
+                    .map(|c| (Some(c.token_id.clone()), c.secret.clone()));
+
+                let resolved_cred: Option<(Option<String>, String)> = if let Some(hit) = cached {
+                    Some(hit)
+                } else if peer.session.is_some() {
+                    let req_id = Uuid::new_v4();
+                    let issue_msg = WireMessage::IssueMeshToken {
+                        request_id: req_id,
+                        mesh_id: mesh_id.clone(),
+                        peer_host_id: target.host_id.clone(),
+                        label: Some(target.label.clone()),
+                        allowed_host_ids: allowed_host_ids.clone(),
+                        ttl_secs: None,
+                    };
+                    match self
+                        .correlated_host_rpc(
+                            &peer.host_id,
+                            req_id,
+                            issue_msg,
+                            Duration::from_secs(5),
+                            move |m| {
+                                matches!(
+                                    m,
+                                    WireMessage::MeshTokenIssued { request_id: rid, .. }
+                                        | WireMessage::RpcError { request_id: Some(rid), .. }
+                                        if *rid == req_id
+                                )
+                            },
+                        )
+                        .await
+                    {
+                        Ok(WireMessage::MeshTokenIssued { token, secret, .. }) => {
+                            token_cache.insert(
+                                cache_key,
+                                CachedMeshToken {
+                                    token_id: token.token_id.clone(),
+                                    secret: secret.clone(),
+                                    updated_at_ms: now_ms,
+                                },
+                            );
+                            cache_dirty = true;
+                            Some((Some(token.token_id), secret))
+                        }
+                        Ok(WireMessage::RpcError { code, .. })
+                            if code == "unknown_request" || code == "unsupported" =>
+                        {
+                            // Older pre-token daemon explicitly indicated unsupported RPC
+                            if peer
+                                .daemon_protocol_version
+                                .is_some_and(|v| v < orbit_protocol::PROTOCOL_VERSION)
+                                && !peer.pairing_secret.trim().is_empty()
+                            {
+                                Some((None, peer.pairing_secret.clone()))
+                            } else {
+                                None
+                            }
+                        }
+                        Ok(_) | Err(_) => {
+                            // Never leak master pairing_secret if token issuance timed out/failed on modern daemon
+                            None
+                        }
+                    }
+                } else {
+                    // Peer is offline with no cached token; wait until it comes online to issue a token.
+                    let _ = peer.is_local;
+                    None
+                };
+
+                let Some((token_id, auth_secret)) = resolved_cred else {
+                    continue;
+                };
+                if auth_secret.trim().is_empty() {
+                    continue;
+                }
+
+                let peer_updated_at = meta
+                    .host_updated_at_ms
+                    .get(&peer.host_id)
+                    .copied()
+                    .unwrap_or(now_ms)
+                    .max(1);
+                members.push(MeshMemberSpec {
+                    host_id: peer.host_id.clone(),
+                    label: peer.label.clone(),
+                    daemon_pubkey_b64: peer.daemon_pubkey_b64.clone(),
+                    direct_endpoints: peer.direct_endpoints.clone(),
+                    relay_url: peer.relay_url.clone(),
+                    auth_secret,
+                    token_id,
+                    ssh_alias: peer.ssh_alias.clone(),
+                    remote_daemon_port: Some(peer.remote_daemon_port),
+                    hostname: Some(peer.hostname.clone()),
+                    available_providers: peer.available_providers.clone(),
+                    updated_at_ms: peer_updated_at,
+                });
+            }
+
+            let req_id = Uuid::new_v4();
+            let member_count = members.len() as u32;
+            let sync_msg = WireMessage::SyncMeshMembers {
+                request_id: req_id,
+                mesh_id: mesh_id.clone(),
+                members,
+                removed_hosts: removed_hosts.clone(),
+            };
+            if let Ok(WireMessage::ConnectedHostsSnapshot { hosts, .. }) = self
+                .correlated_host_rpc(
+                    &target.host_id,
+                    req_id,
+                    sync_msg,
+                    Duration::from_secs(5),
+                    move |m| {
+                        matches!(
+                            m,
+                            WireMessage::ConnectedHostsSnapshot { request_id: rid, .. }
+                                | WireMessage::RpcError { request_id: Some(rid), .. }
+                                if *rid == req_id
+                        )
+                    },
+                )
+                .await
+            {
+                if let Ok(mut guard) = self.hosts.write()
+                    && let Some(h) = guard.get_mut(&target.host_id)
+                {
+                    h.connected_hosts = hosts;
+                }
+                self.emit(|revision| CoreNotification::HostChanged {
+                    revision,
+                    host_id: target.host_id.clone(),
+                });
+                total_synced = total_synced.saturating_add(member_count);
+            }
         }
-        if !updated_peer_bridges.is_empty()
-            && self.cloud_sync_status().state == crate::cloud_sync::CloudSyncState::Ready
-        {
-            self.schedule_cloud_auto_sync(false);
+
+        if cache_dirty {
+            Self::save_mesh_token_cache(&self.store, &token_cache);
         }
-        count
+        total_synced
+    }
+
+    /// 1-click / manual Mesh Sync: reconciles the Auto-Scoped Fleet Mesh onto `target_host_id`.
+    pub fn sync_fleet_connected_hosts(self: &Arc<Self>, target_host_id: &str) -> u32 {
+        let eligible_count = self
+            .hosts
+            .read()
+            .map(|guard| {
+                let target_ok = guard
+                    .get(target_host_id)
+                    .is_some_and(|h| h.profile.mesh_participate);
+                if !target_ok {
+                    return 0;
+                }
+                guard
+                    .values()
+                    .filter(|h| h.profile.host_id != target_host_id && h.profile.mesh_participate)
+                    .count() as u32
+            })
+            .unwrap_or(0);
+        let core = Arc::clone(self);
+        let tid = target_host_id.to_string();
+        self.runtime.spawn(async move {
+            let _ = core.reconcile_fleet_mesh_async(Some(&tid)).await;
+        });
+        eligible_count
     }
 
     async fn try_connect_host_via_peer_bridges(
@@ -15661,6 +16174,7 @@ impl OrbitAppCore {
         target_host_id: &str,
         target_profile: &SavedHostProfile,
     ) -> Option<HostSessionHandle> {
+        let active_mesh = self.active_mesh_id();
         let mut candidates: Vec<(String, HostSessionHandle)> = Vec::new();
         {
             let Ok(guard) = self.hosts.read() else {
@@ -15689,12 +16203,13 @@ impl OrbitAppCore {
         }
 
         for (bridge_host_id, bridge_session) in candidates {
-            match connect_via_peer_bridge(
+            match connect_via_peer_bridge_with_mesh(
                 &bridge_session,
                 target_host_id,
                 &target_profile.daemon_pubkey_b64,
                 &target_profile.pairing_secret,
                 Some(self.store.clone()),
+                Some(&active_mesh),
             )
             .await
             {
@@ -15752,24 +16267,12 @@ impl OrbitAppCore {
     }
 
     fn spawn_on_host_connected_fabric(self: &Arc<Self>, connected_host_id: String) {
+        let _ = connected_host_id;
         let core = Arc::clone(self);
         self.runtime.spawn(async move {
-            // 1. Register existing mesh peers onto the newly connected host, and push the newly
-            //    connected host onto all other online hosts so peer-bridging works symmetrically.
-            core.sync_fleet_connected_hosts(&connected_host_id);
-            let other_online: Vec<String> = core
-                .hosts
-                .read()
-                .map(|g| {
-                    g.iter()
-                        .filter(|(hid, h)| hid.as_str() != connected_host_id && h.session.is_some())
-                        .map(|(hid, _)| hid.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            for other_hid in other_online {
-                core.sync_fleet_connected_hosts(&other_hid);
-            }
+            // 1. Reconcile Auto-Scoped Fleet Mesh across all online participating hosts,
+            //    issuing Scoped Mesh Tokens for the newly connected host and updating peers.
+            core.schedule_fleet_mesh_reconcile();
 
             // 2. Ensure the account has an active primary Relay propagated across all hosts.
             core.ensure_fleet_relay_fabric_async().await;
@@ -27364,7 +27867,17 @@ impl OrbitAppCore {
                 },
             );
         }
-        let local_fleet_network = load_fleet_network_from_store(&self.store);
+        let prev_mesh_id = self.active_mesh_id();
+        let mut local_fleet_network =
+            load_fleet_network_from_store(&self.store).unwrap_or_default();
+        if local_fleet_network
+            .fleet_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            local_fleet_network.fleet_id = Some(prev_mesh_id.clone());
+        }
+        let local_fleet_network = Some(local_fleet_network);
 
         // Authoritatively prefer this machine's persisted `$ORBIT_HOME/pairing-secret` and
         // `$ORBIT_HOME/config.json` relay_url over any cached or remote synced value before merging
@@ -27551,9 +28064,15 @@ impl OrbitAppCore {
                     relay_url: stored.relay_url.clone(),
                     pairing_secret: stored.pairing_secret.clone(),
                     pairing_secret_updated_at_ms: stored.meta.pairing_secret_updated_at_ms,
+                    mesh_participate: stored.mesh_participate,
                     state: HostConnectionState::Disconnected,
                 };
                 if let Some(existing) = guard.get_mut(&stored.host_id) {
+                    if !existing.profile.pairing_secret.is_empty()
+                        && existing.profile.pairing_secret != profile.pairing_secret
+                    {
+                        Self::invalidate_cached_mesh_tokens_issued_by(&self.store, &stored.host_id);
+                    }
                     let prev_state = existing.profile.state;
                     existing.profile = profile;
                     existing.profile.state = prev_state;
@@ -27573,10 +28092,25 @@ impl OrbitAppCore {
                     hosts_to_connect.push(stored.host_id.clone());
                 }
             }
+            if stored.mesh_participate {
+                Self::clear_mesh_opt_out_tombstone(
+                    &self.store,
+                    &stored.host_id,
+                    synced.updated_at_ms,
+                );
+            } else {
+                Self::record_mesh_opt_out_tombstone(
+                    &self.store,
+                    &stored.host_id,
+                    synced.updated_at_ms,
+                );
+                Self::invalidate_cached_mesh_tokens_for_host(&self.store, &stored.host_id);
+            }
         }
 
         for removed_hid in &outcome.hosts_to_remove {
             let _ = self.store.delete_client_host(removed_hid);
+            Self::invalidate_cached_mesh_tokens_for_host(&self.store, removed_hid);
             let del_ts = outcome
                 .merged
                 .hosts
@@ -27695,6 +28229,12 @@ impl OrbitAppCore {
 
         if let Some(ref net) = outcome.fleet_network_changed {
             let _ = save_fleet_network_to_store(&self.store, net);
+            if let Some(ref fid) = net.fleet_id {
+                let clean = fid.trim();
+                if !clean.is_empty() {
+                    let _ = self.store.set_client_kv(KV_LOCAL_FLEET_ID, clean, now_ms);
+                }
+            }
             if let Some(ref primary_relay) = net.primary_relay_url {
                 self.propagate_fleet_relay_to_online_hosts(primary_relay);
             }
@@ -27792,9 +28332,40 @@ impl OrbitAppCore {
                 }
             }
         }
+        self.cloud_initial_pull_done.store(true, Ordering::SeqCst);
+        let next_mesh_id = self.active_mesh_id();
+        if next_mesh_id != prev_mesh_id {
+            let online_sessions: Vec<HostSessionHandle> = self
+                .hosts
+                .read()
+                .map(|g| g.values().filter_map(|h| h.session.clone()).collect())
+                .unwrap_or_default();
+            for sess in online_sessions {
+                let new_mid = next_mesh_id.clone();
+                self.runtime.spawn(async move {
+                    let _ = sess
+                        .send_wire(WireMessage::Hello {
+                            client_id: Uuid::new_v4().to_string(),
+                            client_name: "orbit-client".into(),
+                            protocol_version: orbit_protocol::PROTOCOL_VERSION,
+                            supports_zstd: true,
+                            mesh_id: Some(new_mid.clone()),
+                            mesh_hosts: None,
+                        })
+                        .await;
+                    let _ = sess
+                        .send_wire(WireMessage::ListConnectedHosts {
+                            request_id: Uuid::new_v4(),
+                            mesh_id: Some(new_mid),
+                        })
+                        .await;
+                });
+            }
+        }
         for hid in hosts_to_connect {
             self.connect_host_async(hid);
         }
+        self.schedule_fleet_mesh_reconcile();
         self.emit(|revision| CoreNotification::FleetChanged { revision });
 
         Ok(CloudSyncResultView {
@@ -29977,6 +30548,7 @@ mod tests {
                     direct_endpoints: vec![],
                     relay_url: None,
                     pairing_secret: "paired".into(),
+                    mesh_participate: true,
                     meta: Default::default(),
                 })
                 .expect("host");
@@ -30793,6 +31365,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.agents.insert(
@@ -31445,6 +32018,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.agents.insert(
@@ -31727,6 +32301,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.agents.insert(
@@ -31850,6 +32425,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.workspaces.push(WorkspaceSummary {
@@ -32105,6 +32681,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.slot_terminal_ids.insert(1, "term-a".into());
@@ -32218,6 +32795,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.slot_terminal_ids.insert(1, "term-async".into());
@@ -32283,6 +32861,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.session_gen = 1;
@@ -32363,6 +32942,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.session_gen = 4;
@@ -32473,6 +33053,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.session_gen = 7;
@@ -32843,6 +33424,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.session_gen = 9;
@@ -33244,6 +33826,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             core.hosts
@@ -33378,6 +33961,7 @@ mod tests {
                     daemon_pubkey_b64: String::new(),
                     pairing_secret: String::new(),
                     pairing_secret_updated_at_ms: 0,
+                    mesh_participate: true,
                     state: HostConnectionState::OnlineDirect,
                 }),
             );
@@ -33478,6 +34062,7 @@ mod tests {
             relay_url: None,
             pairing_secret: String::new(),
             pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
             state: HostConnectionState::OnlineDirect,
         });
 
@@ -33735,6 +34320,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.agents.insert(
@@ -33975,6 +34561,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.provider_subagent_timelines.insert(
@@ -34057,6 +34644,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.provider_subagents.insert(
@@ -34149,6 +34737,7 @@ mod tests {
             relay_url: None,
             pairing_secret: String::new(),
             pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
             state: HostConnectionState::OnlineDirect,
         });
 
@@ -34237,6 +34826,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.provider_subagents.insert(
@@ -34342,6 +34932,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.provider_subagents.insert(
@@ -34465,6 +35056,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.agents.insert(
@@ -34608,6 +35200,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.agents.insert("ag_echo".into(), make_ag(5));
@@ -34660,6 +35253,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             for idx in 0..12 {
@@ -35428,6 +36022,7 @@ mod tests {
             relay_url: None,
             pairing_secret: String::new(),
             pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
             state: HostConnectionState::OnlineDirect,
         });
         mem.agents.insert(
@@ -35643,6 +36238,7 @@ mod tests {
             relay_url: None,
             pairing_secret: String::new(),
             pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
             state: HostConnectionState::OnlineDirect,
         });
         mem_a.initial_agents_hydrated = true;
@@ -35698,6 +36294,7 @@ mod tests {
             relay_url: None,
             pairing_secret: String::new(),
             pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
             state: HostConnectionState::OnlineDirect,
         });
         mem_b.initial_agents_hydrated = true;
@@ -36005,6 +36602,7 @@ mod tests {
             relay_url: None,
             pairing_secret: String::new(),
             pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
             state,
         };
 
@@ -36236,6 +36834,7 @@ mod tests {
                     relay_url: None,
                     pairing_secret: String::new(),
                     pairing_secret_updated_at_ms: 0,
+                    mesh_participate: true,
                     state: HostConnectionState::OnlineDirect,
                 }),
             );
@@ -36652,6 +37251,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.agents.insert(
@@ -37000,6 +37600,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             })
         };
@@ -37214,6 +37815,7 @@ mod tests {
             relay_url: None,
             pairing_secret: String::new(),
             pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
             state: HostConnectionState::OnlineDirect,
         });
 
@@ -37487,6 +38089,7 @@ mod tests {
             relay_url: None,
             pairing_secret: String::new(),
             pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
             state: HostConnectionState::OnlineDirect,
         });
         core.hosts
@@ -37650,6 +38253,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.agents.insert(
@@ -37920,6 +38524,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.agents.insert(
@@ -38063,6 +38668,7 @@ mod tests {
                     relay_url: None,
                     pairing_secret: String::new(),
                     pairing_secret_updated_at_ms: 0,
+                    mesh_participate: true,
                     state: HostConnectionState::Disconnected,
                 }),
             );
@@ -38136,6 +38742,7 @@ mod tests {
                         relay_url: relay,
                         pairing_secret: String::new(),
                         pairing_secret_updated_at_ms: 0,
+                        mesh_participate: true,
                         state: HostConnectionState::Disconnected,
                     }),
                 );
@@ -38332,6 +38939,7 @@ mod tests {
                     relay_url: None,
                     pairing_secret: String::new(),
                     pairing_secret_updated_at_ms: 0,
+                    mesh_participate: true,
                     state: HostConnectionState::OnlineDirect,
                 }),
             );
@@ -38820,6 +39428,7 @@ mod tests {
                 relay_url: Some("wss://relay.example".to_string()),
                 pairing_secret: "secret".to_string(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineRelay,
             });
             h.session = Some(session_handle.clone());
@@ -39102,6 +39711,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: "secret".to_string(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             h.session = Some(session_handle.clone());
@@ -39247,6 +39857,7 @@ mod tests {
         }
 
         let stale_net = crate::cloud_sync::SyncedFleetNetwork {
+            fleet_id: None,
             primary_relay_url: Some(legacy_url.into()),
             primary_relay_host_id: Some(h2.clone()),
             relay_urls: vec![legacy_url.into()],
@@ -39391,6 +40002,7 @@ mod tests {
             save_fleet_network_to_store(
                 &core.store,
                 &crate::cloud_sync::SyncedFleetNetwork {
+                    fleet_id: None,
                     primary_relay_url: Some(legacy_url.into()),
                     primary_relay_host_id: Some(h1.clone()),
                     relay_urls: vec![legacy_url.into()],
@@ -39939,6 +40551,7 @@ mod tests {
             relay_url: None,
             pairing_secret: "sec".into(),
             pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
             state: HostConnectionState::OnlineDirect,
         };
         {
@@ -41749,6 +42362,7 @@ mod tests {
             relay_url: None,
             pairing_secret: "secret".into(),
             pairing_secret_updated_at_ms: 0,
+            mesh_participate: true,
             state: HostConnectionState::OnlineDirect,
         });
         mem.session_gen = 1;
@@ -43498,15 +44112,58 @@ mod tests {
         assert!(nested_after.diff_revision > 0);
         assert!(nested_after.raw_diff.contains("+nested-repo"));
 
-        // Subdir in-flight `g/U` was invalidated & re-dispatched with a NEW UUID!
+        // Subdir in-flight `g/U` was invalidated & re-dispatched with a NEW UUID; coalesced
+        // post-mutation `GetGitStatus` frames for `/tmp/wt` / `/tmp/wt/pkg` may be enqueued in
+        // arbitrary HashMap order relative to `GetGitDiff`.
+        let mut re_dispatched_diff = None;
+        while re_dispatched_diff.is_none() {
+            let frame = core.runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("timeout waiting for post-mutation git diff")
+                    .expect("wire closed")
+            });
+            match frame {
+                crate::OutboundPayload::Wire(WireMessage::GetGitDiff {
+                    request_id,
+                    cwd,
+                    path,
+                    staged,
+                }) => {
+                    re_dispatched_diff = Some((request_id, cwd, path, staged));
+                }
+                crate::OutboundPayload::Wire(WireMessage::GetGitStatus { cwd, .. }) => {
+                    assert!(cwd == "/tmp/wt" || cwd == "/tmp/wt/pkg");
+                }
+                other => panic!("unexpected wire after root mutation in round17: {other:?}"),
+            }
+        }
         let (req_sub_g_post, cwd_sub_g, path_sub_g, staged_sub_g) =
-            recv_git_diff_request(&core, &mut rx);
+            re_dispatched_diff.expect("re-dispatched GetGitDiff");
         assert_ne!(req_sub_g_post, req_sub_g_pre);
         assert_eq!(cwd_sub_g, "/tmp/wt/pkg");
         assert_eq!(path_sub_g.as_deref(), Some("g"));
         assert!(!staged_sub_g);
-        // Drain coalesced post-mutation GetGitStatus(es) triggered by `/tmp/wt/pkg`'s in-flight
-        // cold status query overlapping with the root mutation:
+        let recv_round17_git_diff =
+            |rx: &mut tokio::sync::mpsc::Receiver<crate::OutboundPayload>| loop {
+                let frame = core.runtime.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                        .await
+                        .expect("timeout")
+                        .expect("wire")
+                });
+                match frame {
+                    crate::OutboundPayload::Wire(WireMessage::GetGitDiff {
+                        request_id,
+                        cwd,
+                        path,
+                        staged,
+                    }) => return (request_id, cwd, path, staged),
+                    crate::OutboundPayload::Wire(WireMessage::GetGitStatus { cwd, .. })
+                        if cwd == "/tmp/wt" || cwd == "/tmp/wt/pkg" => {}
+                    other => panic!("expected WireMessage::GetGitDiff, got {other:?}"),
+                }
+            };
         while let Ok(frame) = rx.try_recv() {
             match frame {
                 crate::OutboundPayload::Wire(WireMessage::GetGitStatus { cwd, .. }) => {
@@ -43524,7 +44181,7 @@ mod tests {
             Some("bucket/removed.txt"),
             false,
         );
-        let (req_bucket, _, _, _) = recv_git_diff_request(&core, &mut rx);
+        let (req_bucket, _, _, _) = recv_round17_git_diff(&mut rx);
         core.handle_inbound_wire(
             &host_id,
             WireMessage::GitDiffResponse {
@@ -43599,7 +44256,7 @@ mod tests {
         //    conservatively re-dispatches in-flight `g/U` when any unstaged file exists, drops old
         //    UUID, and emits 0 re-dispatches when clean or staged-only!
         core.fetch_git_diff(&host_id, "/tmp/legacy/pkg", Some("g"), false);
-        let (req_leg_pre, _, _, _) = recv_git_diff_request(&core, &mut rx);
+        let (req_leg_pre, _, _, _) = recv_round17_git_diff(&mut rx);
         core.handle_inbound_wire(
             &host_id,
             WireMessage::GitMutationResult {
@@ -43636,7 +44293,7 @@ mod tests {
                 }),
             },
         );
-        let (req_leg_post, cwd_leg, path_leg, staged_leg) = recv_git_diff_request(&core, &mut rx);
+        let (req_leg_post, cwd_leg, path_leg, staged_leg) = recv_round17_git_diff(&mut rx);
         assert_ne!(req_leg_post, req_leg_pre);
         assert_eq!(cwd_leg, "/tmp/legacy/pkg");
         assert_eq!(path_leg.as_deref(), Some("g"));
@@ -43676,7 +44333,7 @@ mod tests {
         // Negative control for legacy daemon (`repo_prefix: None`): staged-only status emits 0
         // re-dispatches for an in-flight unstaged request!
         core.fetch_git_diff(&host_id, "/tmp/legacy_staged/pkg", Some("g"), false);
-        let (_req_leg_s_pre, _, _, _) = recv_git_diff_request(&core, &mut rx);
+        let (_req_leg_s_pre, _, _, _) = recv_round17_git_diff(&mut rx);
         core.handle_inbound_wire(
             &host_id,
             WireMessage::GitMutationResult {
@@ -43705,10 +44362,15 @@ mod tests {
                 }),
             },
         );
-        assert!(
-            rx.try_recv().is_err(),
-            "legacy daemon with staged-only status must emit 0 re-dispatches for unstaged requests"
-        );
+        while let Ok(frame) = rx.try_recv() {
+            match frame {
+                crate::OutboundPayload::Wire(WireMessage::GetGitStatus { cwd, .. })
+                    if cwd == "/tmp/wt" || cwd == "/tmp/wt/pkg" => {}
+                other => panic!(
+                    "legacy daemon with staged-only status must emit 0 re-dispatches for unstaged requests, got {other:?}"
+                ),
+            }
+        }
     }
 
     #[test]
@@ -47451,17 +48113,71 @@ mod tests {
             .expect("pair h2");
 
         let (session_h1, mut out_h1) = HostSessionHandle::new_test_channel();
+        let (session_h2, mut out_h2) = HostSessionHandle::new_test_channel();
+        let session_h2_inject = session_h2.clone();
         {
             let mut guard = core.hosts.write().expect("hosts");
             let state1 = guard.get_mut(&h1_id).expect("h1 state");
+            state1.connect_attempt_gen = state1.connect_attempt_gen.wrapping_add(1);
+            state1.connecting_in_flight = false;
             state1.session = Some(session_h1);
             state1.profile.state = HostConnectionState::OnlineRelay;
+            let state2 = guard.get_mut(&h2_id).expect("h2 state");
+            state2.connect_attempt_gen = state2.connect_attempt_gen.wrapping_add(1);
+            state2.connecting_in_flight = false;
+            state2.session = Some(session_h2);
+            state2.profile.state = HostConnectionState::OnlineRelay;
         }
+        let expected_mesh_id = core.active_mesh_id();
         let synced = core.sync_fleet_connected_hosts(&h1_id);
         assert_eq!(synced, 1);
 
-        let synced_offer = core.runtime.block_on(async {
+        let mesh_clone = expected_mesh_id.clone();
+        let h1_clone = h1_id.clone();
+        let synced_member = core.runtime.block_on(async {
+            let responder = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while tokio::time::Instant::now() < deadline {
+                    if let Ok(Some(payload)) =
+                        tokio::time::timeout(Duration::from_millis(100), out_h2.recv()).await
+                    {
+                        let wire = match payload {
+                            crate::OutboundPayload::Wire(w)
+                            | crate::OutboundPayload::ConfirmedWire(w, _) => w,
+                            crate::OutboundPayload::Terminal(_) => continue,
+                        };
+                        if let WireMessage::IssueMeshToken {
+                            request_id,
+                            mesh_id,
+                            peer_host_id,
+                            ..
+                        } = wire
+                        {
+                            assert_eq!(mesh_id, mesh_clone);
+                            assert_eq!(peer_host_id, h1_clone);
+                            session_h2_inject.inject_test_wire(WireMessage::MeshTokenIssued {
+                                request_id,
+                                token: orbit_protocol::MeshTokenSummary {
+                                    token_id: "mt_test_h2_for_h1".into(),
+                                    mesh_id,
+                                    peer_host_id,
+                                    label: "spark-host".into(),
+                                    allowed_host_ids: vec![],
+                                    created_at: chrono::Utc::now(),
+                                    expires_at: None,
+                                    revoked_at: None,
+                                    last_used_at: None,
+                                },
+                                secret: "scoped_token_secret_never_master".into(),
+                            });
+                            return;
+                        }
+                    }
+                }
+            });
+
             let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut found = None;
             while tokio::time::Instant::now() < deadline {
                 if let Ok(Some(payload)) =
                     tokio::time::timeout(Duration::from_millis(100), out_h1.recv()).await
@@ -47471,22 +48187,150 @@ mod tests {
                         | crate::OutboundPayload::ConfirmedWire(w, _) => w,
                         crate::OutboundPayload::Terminal(_) => continue,
                     };
-                    if let WireMessage::AddConnectedHost { pairing_uri, .. } = wire {
-                        return Some(
-                            orbit_crypto::PairingOffer::from_qr_uri(&pairing_uri)
-                                .expect("decode offer"),
-                        );
+                    if let WireMessage::SyncMeshMembers {
+                        mesh_id, members, ..
+                    } = wire
+                    {
+                        assert_eq!(mesh_id, expected_mesh_id);
+                        found = members.into_iter().next();
+                        break;
+                    }
+                }
+            }
+            let _ = responder.await;
+            found
+        });
+        let synced_member = synced_member.expect("SyncMeshMembers must be emitted");
+        assert_eq!(
+            synced_member.direct_endpoints,
+            vec!["ws://192.168.50.54:6868/ws".to_string()],
+            "mesh sync must strip both loopback and 198.18.* endpoints"
+        );
+        assert_eq!(synced_member.token_id.as_deref(), Some("mt_test_h2_for_h1"));
+        assert_eq!(
+            synced_member.auth_secret,
+            "scoped_token_secret_never_master"
+        );
+        assert_ne!(synced_member.auth_secret, "secret-welcome-reconcile-2");
+    }
+
+    #[test]
+    fn scoped_mesh_opt_out_and_initial_cloud_sync_delete_guard() {
+        let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+        let mesh_a = core.active_mesh_id();
+        assert!(!mesh_a.is_empty());
+        assert_eq!(core.active_mesh_id(), mesh_a);
+
+        let kp1 = orbit_crypto::HostIdentityKeypair::generate().expect("kp1");
+        let kp2 = orbit_crypto::HostIdentityKeypair::generate().expect("kp2");
+        let h1_id = kp1.host_id().expect("h1");
+        let h2_id = kp2.host_id().expect("h2");
+        for (hid, name, pk, sec) in [
+            (&h1_id, "mac-a", &kp1.public_key_b64, "sec_h1"),
+            (&h2_id, "devbox", &kp2.public_key_b64, "sec_h2"),
+        ] {
+            let offer = orbit_crypto::PairingOffer {
+                host_id: hid.clone(),
+                hostname: name.into(),
+                daemon_pubkey_b64: pk.clone(),
+                direct_endpoints: vec!["ws://192.168.1.50:6868/ws".into()],
+                relay_url: None,
+                pairing_secret: sec.into(),
+            };
+            core.pair_host(&offer.to_qr_uri().expect("uri"))
+                .expect("pair");
+        }
+
+        // Simulate Cloud Sync signed in BEFORE first pull completes -> delete guard suppresses tombstones
+        let mut sync_cfg = crate::cloud_sync::load_sync_config_from_store(&core.store);
+        sync_cfg.github_access_token = Some("gho_test_signed_in".into());
+        sync_cfg.github_login = Some("alice".into());
+        crate::cloud_sync::save_sync_config_to_store(&core.store, &sync_cfg)
+            .expect("save sync cfg");
+
+        let (s1, mut out1) = HostSessionHandle::new_test_channel();
+        let (s2, mut out2) = HostSessionHandle::new_test_channel();
+        {
+            let mut guard = core.hosts.write().expect("hosts");
+            guard.get_mut(&h1_id).expect("h1").session = Some(s1);
+            guard.get_mut(&h2_id).expect("h2").session = Some(s2);
+        }
+
+        // Opt out devbox via toggle
+        let toggled = core
+            .set_host_mesh_participate(&h2_id, false)
+            .expect("opt out devbox");
+        assert!(!toggled.mesh_participate);
+
+        // First reconcile before initial cloud pull MUST keep removed_hosts empty (delete guard)
+        let _ = core
+            .runtime
+            .block_on(core.reconcile_fleet_mesh_async(Some(&h1_id)));
+        let sync_while_guarded = core.runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Some(payload)) =
+                    tokio::time::timeout(Duration::from_millis(80), out1.recv()).await
+                {
+                    let wire = match payload {
+                        crate::OutboundPayload::Wire(w)
+                        | crate::OutboundPayload::ConfirmedWire(w, _) => w,
+                        crate::OutboundPayload::Terminal(_) => continue,
+                    };
+                    if let WireMessage::SyncMeshMembers {
+                        members,
+                        removed_hosts,
+                        ..
+                    } = wire
+                    {
+                        return Some((members, removed_hosts));
                     }
                 }
             }
             None
         });
-        let synced_offer = synced_offer.expect("AddConnectedHost must be emitted");
-        assert_eq!(
-            synced_offer.direct_endpoints,
-            vec!["ws://192.168.50.54:6868/ws".to_string()],
-            "mesh sync must strip both loopback and 198.18.* endpoints"
-        );
+        let (members_guarded, removed_guarded) = sync_while_guarded.expect("sync guarded");
+        assert!(members_guarded.is_empty());
+        assert!(removed_guarded.is_empty());
+
+        // Drain initial RevokeMeshToken frames
+        let mut saw_revoke_on_h2 = false;
+        while let Ok(payload) = out2.try_recv() {
+            let wire = match payload {
+                crate::OutboundPayload::Wire(w) | crate::OutboundPayload::ConfirmedWire(w, _) => w,
+                _ => continue,
+            };
+            if matches!(wire, WireMessage::RevokeMeshToken { .. }) {
+                saw_revoke_on_h2 = true;
+            }
+        }
+        assert!(saw_revoke_on_h2, "opting out must emit RevokeMeshToken");
+
+        // Once initial cloud pull finishes, reconcile sends the opt-out tombstone
+        core.cloud_initial_pull_done.store(true, Ordering::SeqCst);
+        let _ = core
+            .runtime
+            .block_on(core.reconcile_fleet_mesh_async(Some(&h1_id)));
+        let sync_after_pull = core.runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Some(payload)) =
+                    tokio::time::timeout(Duration::from_millis(80), out1.recv()).await
+                {
+                    let wire = match payload {
+                        crate::OutboundPayload::Wire(w)
+                        | crate::OutboundPayload::ConfirmedWire(w, _) => w,
+                        crate::OutboundPayload::Terminal(_) => continue,
+                    };
+                    if let WireMessage::SyncMeshMembers { removed_hosts, .. } = wire {
+                        return Some(removed_hosts);
+                    }
+                }
+            }
+            None
+        });
+        let removed_after_pull = sync_after_pull.expect("sync after pull");
+        assert!(removed_after_pull.contains_key(&h2_id));
     }
 
     #[test]
@@ -47607,6 +48451,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: "secret".into(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             mem.agents.insert(
@@ -47722,6 +48567,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: "secret".into(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             })
         };
@@ -47964,6 +48810,7 @@ mod tests {
                 relay_url: None,
                 pairing_secret: String::new(),
                 pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
                 state: HostConnectionState::OnlineDirect,
             });
             guard.insert(host_id.into(), host);

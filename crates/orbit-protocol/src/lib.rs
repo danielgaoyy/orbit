@@ -786,6 +786,13 @@ pub struct AgentSummary {
     pub acp_agent_id: Option<String>,
 }
 
+impl AgentSummary {
+    /// Extract the isolated [`MeshScope`] assigned to this agent via reserved labels.
+    pub fn mesh_scope(&self) -> Option<MeshScope> {
+        MeshScope::from_labels(&self.labels)
+    }
+}
+
 /// Destination workspace strategy when forking/branching an existing conversation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1643,6 +1650,10 @@ pub enum WireMessage {
         protocol_version: u32,
         #[serde(default = "wire_default_true")]
         supports_zstd: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesh_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesh_hosts: Option<Vec<String>>,
     },
     Welcome {
         host: HostInfo,
@@ -2298,6 +2309,9 @@ pub enum WireMessage {
         /// (e.g. `orbit.routed_by_agent` and `orbit.routed_by_host` for remote router dispatch).
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         labels: HashMap<String, String>,
+        /// Optional isolated Mesh execution scope (`mesh_id` + host allowlist).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesh_scope: Option<MeshScope>,
     },
     AgentCreated {
         request_id: Uuid,
@@ -2725,6 +2739,8 @@ pub enum WireMessage {
         expires_at: Option<DateTime<Utc>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         created_by_agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesh_scope: Option<MeshScope>,
     },
     ScheduleCreated {
         request_id: Uuid,
@@ -2785,6 +2801,8 @@ pub enum WireMessage {
     // Daemon-to-Daemon Connected Hosts (Cross-Host Orchestration)
     ListConnectedHosts {
         request_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesh_id: Option<String>,
     },
     ConnectedHostsSnapshot {
         request_id: Uuid,
@@ -2799,6 +2817,10 @@ pub enum WireMessage {
         ssh_alias: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remote_daemon_port: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesh_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_id: Option<String>,
     },
     ConnectedHostAdded {
         request_id: Uuid,
@@ -2821,6 +2843,51 @@ pub enum WireMessage {
     RemoveConnectedHost {
         request_id: Uuid,
         registration_id: String,
+    },
+    /// Declarative LWW synchronization of all peers belonging to a single logical Mesh.
+    SyncMeshMembers {
+        request_id: Uuid,
+        mesh_id: String,
+        #[serde(default)]
+        members: Vec<MeshMemberSpec>,
+        #[serde(default)]
+        removed_hosts: HashMap<String, i64>,
+    },
+    /// Mint a revocable, least-privilege Scoped Mesh Token allowing `peer_host_id` to connect
+    /// as a peer within `mesh_id` without receiving the host's master `pairing_secret`.
+    IssueMeshToken {
+        request_id: Uuid,
+        mesh_id: String,
+        peer_host_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default)]
+        allowed_host_ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_secs: Option<u64>,
+    },
+    MeshTokenIssued {
+        request_id: Uuid,
+        token: MeshTokenSummary,
+        secret: String,
+    },
+    ListMeshTokens {
+        request_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesh_id: Option<String>,
+    },
+    MeshTokensSnapshot {
+        request_id: Uuid,
+        tokens: Vec<MeshTokenSummary>,
+    },
+    RevokeMeshToken {
+        request_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesh_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_host_id: Option<String>,
     },
 
     // Host Orchestration Config & Bundled Skills
@@ -4817,6 +4884,7 @@ mod tests {
             fast_mode: Some(true),
             acp_agent_id: None,
             labels: HashMap::new(),
+            mesh_scope: None,
         };
         let raw_json = serde_json::to_vec(&msg).expect("serialize");
         let compressed = msg.encode_zstd(3).expect("compress");
@@ -7532,5 +7600,100 @@ mod tests {
             }
             other => panic!("expected preserved Shell detail, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn scoped_mesh_wire_messages_legacy_and_roundtrip() {
+        // Legacy Hello without mesh_id/mesh_hosts still deserializes
+        let legacy_hello: WireMessage = serde_json::from_str(
+            r#"{"op":"hello","client_id":"c1","client_name":"client","protocol_version":4}"#,
+        )
+        .expect("legacy hello");
+        match legacy_hello {
+            WireMessage::Hello {
+                mesh_id,
+                mesh_hosts,
+                ..
+            } => {
+                assert!(mesh_id.is_none());
+                assert!(mesh_hosts.is_none());
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // Legacy ListConnectedHosts / AddConnectedHost / CreateSchedule still deserialize
+        let req_id = Uuid::new_v4();
+        let legacy_list: WireMessage = serde_json::from_str(&format!(
+            r#"{{"op":"list_connected_hosts","request_id":"{req_id}"}}"#
+        ))
+        .expect("legacy list_connected_hosts");
+        assert!(matches!(
+            legacy_list,
+            WireMessage::ListConnectedHosts { mesh_id: None, .. }
+        ));
+
+        let legacy_add: WireMessage = serde_json::from_str(&format!(
+            r#"{{"op":"add_connected_host","request_id":"{req_id}","pairing_uri":"orbit://pair/x"}}"#
+        ))
+        .expect("legacy add_connected_host");
+        assert!(matches!(
+            legacy_add,
+            WireMessage::AddConnectedHost {
+                mesh_id: None,
+                token_id: None,
+                ..
+            }
+        ));
+
+        // Roundtrip SyncMeshMembers & IssueMeshToken over zstd
+        let sync_msg = WireMessage::SyncMeshMembers {
+            request_id: req_id,
+            mesh_id: "mesh_alice".into(),
+            members: vec![MeshMemberSpec {
+                host_id: "host_spark".into(),
+                label: "Spark".into(),
+                daemon_pubkey_b64: "pk".into(),
+                direct_endpoints: vec!["ws://10.0.0.2:6868/ws".into()],
+                relay_url: Some("wss://relay.example.com".into()),
+                auth_secret: "tok_secret".into(),
+                token_id: Some("mt_1".into()),
+                ssh_alias: None,
+                remote_daemon_port: Some(6868),
+                hostname: Some("spark".into()),
+                available_providers: vec![ProviderKind::ClaudeCode],
+                updated_at_ms: 1_760_000_000_000,
+            }],
+            removed_hosts: HashMap::from([("host_old".into(), 1_759_000_000_000)]),
+        };
+        let encoded = sync_msg.encode_zstd(3).expect("encode SyncMeshMembers");
+        match WireMessage::decode_zstd(&encoded).expect("decode SyncMeshMembers") {
+            WireMessage::SyncMeshMembers {
+                mesh_id,
+                members,
+                removed_hosts,
+                ..
+            } => {
+                assert_eq!(mesh_id, "mesh_alice");
+                assert_eq!(members.len(), 1);
+                assert_eq!(members[0].token_id.as_deref(), Some("mt_1"));
+                assert_eq!(removed_hosts.get("host_old"), Some(&1_759_000_000_000));
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        let issue_msg = WireMessage::IssueMeshToken {
+            request_id: req_id,
+            mesh_id: "mesh_alice".into(),
+            peer_host_id: "host_devbox".into(),
+            label: Some("Devbox peer".into()),
+            allowed_host_ids: vec!["host_spark".into()],
+            ttl_secs: Some(3600),
+        };
+        let encoded_issue = issue_msg.encode_zstd(3).expect("encode IssueMeshToken");
+        assert!(matches!(
+            WireMessage::decode_zstd(&encoded_issue).expect("decode IssueMeshToken"),
+            WireMessage::IssueMeshToken { mesh_id, peer_host_id, .. }
+            if mesh_id == "mesh_alice" && peer_host_id == "host_devbox"
+        ));
     }
 }

@@ -647,6 +647,7 @@ pub struct FfiHostCard {
     pub pending_approval_count: u32,
     pub supports_server_queue: bool,
     pub is_local: bool,
+    pub mesh_participate: bool,
 }
 
 impl From<HostCardView> for FfiHostCard {
@@ -677,6 +678,7 @@ impl From<HostCardView> for FfiHostCard {
             pending_approval_count: v.pending_approval_count,
             supports_server_queue: v.supports_server_queue,
             is_local: v.is_local,
+            mesh_participate: v.mesh_participate,
         }
     }
 }
@@ -5683,6 +5685,19 @@ impl OrbitMobileCore {
                 relay_url,
                 reconnect,
             )
+            .map(Into::into)
+            .map_err(|e| FfiOrbitError::Core {
+                detail: e.to_string(),
+            })
+    }
+
+    pub fn set_host_mesh_participate(
+        &self,
+        host_id: String,
+        participate: bool,
+    ) -> Result<FfiHostCard, FfiOrbitError> {
+        self.inner
+            .set_host_mesh_participate(&host_id, participate)
             .map(Into::into)
             .map_err(|e| FfiOrbitError::Core {
                 detail: e.to_string(),

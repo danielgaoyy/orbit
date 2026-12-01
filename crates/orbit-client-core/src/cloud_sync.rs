@@ -308,6 +308,8 @@ pub struct CloudSyncResultView {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncedFleetNetwork {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fleet_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_relay_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relay_urls: Vec<String>,
@@ -368,6 +370,8 @@ pub struct SyncedHostEntry {
     pub os_arch: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bridge_host_ids: Vec<String>,
+    #[serde(default = "default_true")]
+    pub mesh_participate: bool,
     pub updated_at_ms: i64,
     #[serde(default)]
     pub deleted_at_ms: Option<i64>,
@@ -692,6 +696,7 @@ pub fn synced_host_from_local(rec: &LocalHostSyncRecord) -> SyncedHostEntry {
             &rec.profile.meta.bridge_host_ids,
             &rec.profile.host_id,
         ),
+        mesh_participate: rec.profile.mesh_participate,
         updated_at_ms: rec.updated_at_ms,
         deleted_at_ms: None,
     }
@@ -720,6 +725,7 @@ pub fn stored_host_from_synced(entry: &SyncedHostEntry) -> StoredHostProfile {
         direct_endpoints: entry.direct_endpoints.clone(),
         relay_url: entry.relay_url.clone(),
         pairing_secret: entry.pairing_secret.clone(),
+        mesh_participate: entry.mesh_participate,
         meta: StoredHostMeta {
             custom_name: entry.custom_name.clone(),
             ssh_alias: entry.ssh_alias.clone(),
@@ -790,6 +796,7 @@ fn hosts_content_equal(a: &SyncedHostEntry, b: &SyncedHostEntry) -> bool {
         && a.remote_daemon_port == b.remote_daemon_port
         && a.custom_direct_endpoint == b.custom_direct_endpoint
         && a.bridge_host_ids == b.bridge_host_ids
+        && a.mesh_participate == b.mesh_participate
         && a.deleted_at_ms == b.deleted_at_ms
 }
 
@@ -959,6 +966,7 @@ pub fn merge_cloud_vault_with_network(
                 custom_direct_endpoint: None,
                 os_arch: None,
                 bridge_host_ids: Vec::new(),
+                mesh_participate: false,
                 updated_at_ms: del_ts,
                 deleted_at_ms: Some(del_ts),
             }),
@@ -980,6 +988,7 @@ pub fn merge_cloud_vault_with_network(
                 custom_direct_endpoint: None,
                 os_arch: None,
                 bridge_host_ids: Vec::new(),
+                mesh_participate: false,
                 updated_at_ms: del_ts,
                 deleted_at_ms: Some(del_ts),
             }),
@@ -1293,7 +1302,12 @@ pub fn merge_cloud_vault_with_network(
         merged.preferences.insert(key, winner);
     }
 
-    // 5. Merge Account Fleet Network Fabric (`primary_relay_url` + union of known relays)
+    // 5. Merge Account Fleet Network Fabric (`fleet_id`, `primary_relay_url` + union of known relays)
+    let clean_fleet = |opt: Option<&str>| -> Option<String> {
+        opt.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
     let r_net = remote.and_then(|r| r.fleet_network.as_ref());
     let l_net = local_fleet_network;
     let mut merged_net = match (r_net, l_net) {
@@ -1308,6 +1322,11 @@ pub fn merge_cloud_vault_with_network(
         (None, Some(ln)) => ln.clone(),
         (None, None) => SyncedFleetNetwork::default(),
     };
+    // Remote vault's non-empty `fleet_id` anchors the shared account mesh so newly joined
+    // devices (whose local bootstrap clock is newer) adopt the account's fleet instead of forking it.
+    merged_net.fleet_id = r_net
+        .and_then(|rn| clean_fleet(rn.fleet_id.as_deref()))
+        .or_else(|| l_net.and_then(|ln| clean_fleet(ln.fleet_id.as_deref())));
     let mut all_relays = Vec::new();
     if let Some(ref primary) = merged_net.primary_relay_url {
         push_unique_relay_url(&mut all_relays, primary);
@@ -1380,7 +1399,8 @@ pub fn merge_cloud_vault_with_network(
     }
     merged_net.relay_urls = all_relays;
 
-    let merged_net_opt = if merged_net.primary_relay_url.is_some()
+    let merged_net_opt = if merged_net.fleet_id.is_some()
+        || merged_net.primary_relay_url.is_some()
         || !merged_net.relay_urls.is_empty()
         || merged_net.primary_relay_host_id.is_some()
     {
@@ -2571,6 +2591,7 @@ mod tests {
                 direct_endpoints: eps.into_iter().map(ToOwned::to_owned).collect(),
                 relay_url: relay.map(ToOwned::to_owned),
                 pairing_secret: format!("sec_{host_id}"),
+                mesh_participate: true,
                 meta: StoredHostMeta::default(),
             },
             os_arch: Some("linux/aarch64".into()),
@@ -2635,6 +2656,7 @@ mod tests {
                 custom_direct_endpoint: None,
                 os_arch: Some("macos/aarch64".into()),
                 bridge_host_ids: Vec::new(),
+                mesh_participate: true,
                 updated_at_ms: 2000,
                 deleted_at_ms: None,
             },
@@ -2656,6 +2678,7 @@ mod tests {
                 custom_direct_endpoint: None,
                 os_arch: None,
                 bridge_host_ids: Vec::new(),
+                mesh_participate: true,
                 updated_at_ms: 1500,
                 deleted_at_ms: None,
             },
@@ -2677,6 +2700,7 @@ mod tests {
                 custom_direct_endpoint: None,
                 os_arch: None,
                 bridge_host_ids: Vec::new(),
+                mesh_participate: false,
                 updated_at_ms: 2500,
                 deleted_at_ms: Some(2500),
             },
@@ -2758,6 +2782,7 @@ mod tests {
                 custom_direct_endpoint: None,
                 os_arch: None,
                 bridge_host_ids: Vec::new(),
+                mesh_participate: true,
                 updated_at_ms: 2000,
                 deleted_at_ms: None,
             },
@@ -2818,6 +2843,7 @@ mod tests {
                 custom_direct_endpoint: None,
                 os_arch: None,
                 bridge_host_ids: Vec::new(),
+                mesh_participate: true,
                 updated_at_ms: 4000,
                 deleted_at_ms: None,
             },
@@ -2947,6 +2973,7 @@ mod tests {
                 custom_direct_endpoint: None,
                 os_arch: None,
                 bridge_host_ids: Vec::new(),
+                mesh_participate: true,
                 updated_at_ms: 9000,
                 deleted_at_ms: None,
             },
@@ -2972,6 +2999,7 @@ mod tests {
                 direct_endpoints: vec![],
                 relay_url: None,
                 pairing_secret: "old-secret-0123456789abcdef0123456789abcdef".into(),
+                mesh_participate: true,
                 meta: StoredHostMeta {
                     pairing_secret_updated_at_ms: 1000,
                     ..Default::default()
@@ -3016,6 +3044,7 @@ mod tests {
             revision: 4,
             updated_at_ms: 2000,
             fleet_network: Some(SyncedFleetNetwork {
+                fleet_id: Some("fleet_existing_canonical".into()),
                 primary_relay_url: Some("wss://relay.example.com?ft=tok_abc".into()),
                 relay_urls: vec!["wss://relay.example.com?ft=tok_abc".into()],
                 primary_relay_host_id: Some("bridge_b".into()),
@@ -3150,6 +3179,7 @@ mod tests {
             revision: 12,
             updated_at_ms: 5000,
             fleet_network: Some(SyncedFleetNetwork {
+                fleet_id: None,
                 primary_relay_url: Some(legacy.into()),
                 relay_urls: vec![legacy.into(), modern.into()],
                 primary_relay_host_id: Some("host_old".into()),
@@ -3206,6 +3236,7 @@ mod tests {
                 custom_direct_endpoint: None,
                 os_arch: None,
                 bridge_host_ids: Vec::new(),
+                mesh_participate: true,
                 updated_at_ms: 4000,
                 deleted_at_ms: None,
             },
@@ -3315,5 +3346,78 @@ mod tests {
             CloudSyncError::GitHubApi { status: 401, .. }
         ));
         assert_eq!(err_401.backoff_hint_secs(), None);
+    }
+
+    #[test]
+    fn merge_with_network_adopts_remote_fleet_id_over_newer_local_bootstrap_and_syncs_mesh_participate()
+     {
+        let mut remote = CloudVaultPayload {
+            schema_version: CLOUD_VAULT_SCHEMA_VERSION,
+            revision: 3,
+            updated_at_ms: 1000,
+            fleet_network: Some(SyncedFleetNetwork {
+                fleet_id: Some("fleet_account_alpha".into()),
+                primary_relay_url: None,
+                relay_urls: vec![],
+                primary_relay_host_id: None,
+                updated_at_ms: 1000,
+            }),
+            ..Default::default()
+        };
+        let mut local_net = SyncedFleetNetwork {
+            fleet_id: Some("fleet_new_device_boot".into()),
+            primary_relay_url: None,
+            relay_urls: vec![],
+            primary_relay_host_id: None,
+            updated_at_ms: 99_999,
+        };
+        let mut local_host = sample_local_host("host_dev", "devbox", vec![], None, 5000);
+        local_host.profile.mesh_participate = false;
+
+        let outcome = merge_cloud_vault_with_network(
+            Some(&remote),
+            &[local_host],
+            &[],
+            &[],
+            &HashMap::new(),
+            &CloudSyncLocalMeta::default(),
+            Some(&local_net),
+            100_000,
+        );
+        let merged_net = outcome.merged.fleet_network.expect("merged network");
+        assert_eq!(merged_net.fleet_id.as_deref(), Some("fleet_account_alpha"));
+        assert!(!outcome.merged.hosts["host_dev"].mesh_participate);
+        assert_eq!(
+            outcome
+                .fleet_network_changed
+                .as_ref()
+                .and_then(|n| n.fleet_id.as_deref()),
+            Some("fleet_account_alpha")
+        );
+
+        // Remote legacy vault without fleet_id adopts local fleet_id and requests push.
+        if let Some(ref mut net) = remote.fleet_network {
+            net.fleet_id = None;
+        }
+        local_net.fleet_id = Some("fleet_upgrade_1".into());
+        let outcome2 = merge_cloud_vault_with_network(
+            Some(&remote),
+            &[],
+            &[],
+            &[],
+            &HashMap::new(),
+            &CloudSyncLocalMeta::default(),
+            Some(&local_net),
+            100_000,
+        );
+        assert!(outcome2.needs_push);
+        assert_eq!(
+            outcome2
+                .merged
+                .fleet_network
+                .as_ref()
+                .and_then(|n| n.fleet_id.as_deref()),
+            Some("fleet_upgrade_1")
+        );
     }
 }

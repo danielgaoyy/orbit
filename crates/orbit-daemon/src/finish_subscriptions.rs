@@ -332,6 +332,39 @@ impl FinishSubscriptionManager {
         let Some(ref target_host_id) = sub.target_host_id.clone() else {
             return;
         };
+        let caller_mesh_scope = self
+            .store
+            .get_agent(&sub.caller_agent_id)
+            .ok()
+            .flatten()
+            .and_then(|a| a.mesh_scope());
+        let mesh_id = match self
+            .connected_hosts
+            .resolve_effective_mesh_id(caller_mesh_scope.as_ref().map(|s| s.mesh_id.as_str()))
+        {
+            Ok(id) => id,
+            Err(_) => {
+                self.deliver_unavailable_and_delete(
+                    &sub,
+                    "ambiguous mesh scope",
+                    Some(target_host_id.as_str()),
+                )
+                .await;
+                return;
+            }
+        };
+        if caller_mesh_scope
+            .as_ref()
+            .is_some_and(|sc| !sc.allows_host(target_host_id))
+        {
+            self.deliver_unavailable_and_delete(
+                &sub,
+                "host outside mesh scope",
+                Some(target_host_id.as_str()),
+            )
+            .await;
+            return;
+        }
         let mut remote_rx = self.connected_hosts.remote_events_tx.subscribe();
         let mut consecutive_failures: u32 = 0;
         let mut saw_running = false;
@@ -343,7 +376,7 @@ impl FinishSubscriptionManager {
             }
             if !self
                 .connected_hosts
-                .is_host_registered(target_host_id)
+                .is_host_registered_in_mesh(&mesh_id, target_host_id)
                 .await
             {
                 self.deliver_unavailable_and_delete(
@@ -359,7 +392,8 @@ impl FinishSubscriptionManager {
             let req_id = Uuid::new_v4();
             let probe_res = self
                 .connected_hosts
-                .send_rpc(
+                .send_rpc_in_mesh(
+                    &mesh_id,
                     target_host_id,
                     req_id,
                     WireMessage::ListAgents {
@@ -376,10 +410,12 @@ impl FinishSubscriptionManager {
             match probe_res {
                 Ok(WireMessage::AgentsSnapshot { agents, .. }) => {
                     consecutive_failures = 0;
-                    if let Some(child) = agents
-                        .into_iter()
-                        .find(|a| a.agent_id == sub.child_agent_id)
-                    {
+                    if let Some(child) = agents.into_iter().find(|a| {
+                        a.agent_id == sub.child_agent_id
+                            && caller_mesh_scope.as_ref().is_none_or(|cs| {
+                                a.mesh_scope().is_none_or(|cm| cm.mesh_id == cs.mesh_id)
+                            })
+                    }) {
                         if !self.caller_should_receive(&sub, Some(&child)).await {
                             let _ = self.store.delete_finish_subscription(&sub.id);
                             return;
@@ -388,6 +424,7 @@ impl FinishSubscriptionManager {
                             self.deliver_remote_terminal(
                                 &sub,
                                 &child,
+                                &mesh_id,
                                 target_host_id,
                                 "was closed",
                             )
@@ -404,6 +441,7 @@ impl FinishSubscriptionManager {
                                 self.maybe_deliver_remote_permission_checkpoint(
                                     &mut sub,
                                     &child,
+                                    &mesh_id,
                                     target_host_id,
                                     request_id,
                                 )
@@ -416,7 +454,8 @@ impl FinishSubscriptionManager {
                                     let tl_req = Uuid::new_v4();
                                     match self
                                         .connected_hosts
-                                        .send_rpc(
+                                        .send_rpc_in_mesh(
+                                            &mesh_id,
                                             target_host_id,
                                             tl_req,
                                             WireMessage::SubscribeTimeline {
@@ -441,6 +480,7 @@ impl FinishSubscriptionManager {
                                     self.deliver_remote_terminal(
                                         &sub,
                                         &child,
+                                        &mesh_id,
                                         target_host_id,
                                         "finished",
                                     )
@@ -452,6 +492,7 @@ impl FinishSubscriptionManager {
                                 self.deliver_remote_terminal(
                                     &sub,
                                     &child,
+                                    &mesh_id,
                                     target_host_id,
                                     "errored",
                                 )
@@ -462,6 +503,7 @@ impl FinishSubscriptionManager {
                                 self.deliver_remote_terminal(
                                     &sub,
                                     &child,
+                                    &mesh_id,
                                     target_host_id,
                                     "was closed",
                                 )
@@ -498,8 +540,13 @@ impl FinishSubscriptionManager {
 
             // Wait for live push event from remote host (or re-poll every 3s)
             match tokio::time::timeout(Duration::from_secs(3), remote_rx.recv()).await {
-                Ok(Ok(RemoteHostEvent::AgentUpdated { host_id, agent }))
-                    if host_id == *target_host_id && agent.agent_id == sub.child_agent_id =>
+                Ok(Ok(RemoteHostEvent::AgentUpdated {
+                    mesh_id: ev_mesh,
+                    host_id,
+                    agent,
+                })) if ev_mesh == mesh_id
+                    && host_id == *target_host_id
+                    && agent.agent_id == sub.child_agent_id =>
                 {
                     if matches!(
                         agent.status,
@@ -511,7 +558,10 @@ impl FinishSubscriptionManager {
                     }
                     // Loop around to process cleanly
                 }
-                Ok(Ok(RemoteHostEvent::HostRemoved { host_id })) if host_id == *target_host_id => {
+                Ok(Ok(RemoteHostEvent::HostRemoved {
+                    mesh_id: ev_mesh,
+                    host_id,
+                })) if ev_mesh == mesh_id && host_id == *target_host_id => {
                     self.deliver_unavailable_and_delete(
                         &sub,
                         "host removed",
@@ -614,6 +664,7 @@ impl FinishSubscriptionManager {
         &self,
         sub: &mut StoredFinishSubscription,
         child: &AgentSummary,
+        mesh_id: &str,
         target_host_id: &str,
         request_id: &str,
     ) {
@@ -627,7 +678,8 @@ impl FinishSubscriptionManager {
             let req_id = Uuid::new_v4();
             let perm_resp = self
                 .connected_hosts
-                .send_rpc(
+                .send_rpc_in_mesh(
+                    mesh_id,
                     target_host_id,
                     req_id,
                     WireMessage::ListPendingPermissions {
@@ -841,6 +893,7 @@ impl FinishSubscriptionManager {
         &self,
         sub: &StoredFinishSubscription,
         child: &AgentSummary,
+        mesh_id: &str,
         target_host_id: &str,
         reason: &str,
     ) {
@@ -848,7 +901,8 @@ impl FinishSubscriptionManager {
         let req_id = Uuid::new_v4();
         let last_msg = match self
             .connected_hosts
-            .send_rpc(
+            .send_rpc_in_mesh(
+                mesh_id,
                 target_host_id,
                 req_id,
                 WireMessage::SubscribeTimeline {

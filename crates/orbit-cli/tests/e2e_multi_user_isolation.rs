@@ -135,6 +135,7 @@ async fn same_machine_multi_user_daemons_auto_isolate_ports_and_block_cross_talk
         relay_url: None,
         pairing_secret: secret_b.clone(),
         pairing_secret_updated_at_ms: 0,
+        mesh_participate: true,
         state: HostConnectionState::Disconnected,
     };
     let auth_err = connect_smart(&misconfigured_b_own_secret, None)
@@ -161,6 +162,7 @@ async fn same_machine_multi_user_daemons_auto_isolate_ports_and_block_cross_talk
         relay_url: None,
         pairing_secret: secret_a.clone(),
         pairing_secret_updated_at_ms: 0,
+        mesh_participate: true,
         state: HostConnectionState::Disconnected,
     };
     let err = connect_smart(&misconfigured_b, None)

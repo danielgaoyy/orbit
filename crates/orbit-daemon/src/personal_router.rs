@@ -21,10 +21,10 @@ use std::time::Duration;
 use orbit_protocol::{
     AGENT_ROLE_PERSONAL_ROUTER, AgentRole, AgentStatus, AgentSummary, ConnectedHostSummary,
     FleetProjectEntry, FleetWorkspaceEntry, GuardianAssessment, GuardianRiskLevel,
-    HermesBridgeBundle, HostInfo, LABEL_AGENT_ROLE, LABEL_SESSION_TIER, PendingPermissionSummary,
-    PersonalRouterConfig, ProjectContextPacket, ProviderKind, RouterHostCapabilities,
-    RouterPreReviewMode, RouterScope, RouterStatusSnapshot, SESSION_TIER_PERSONAL_ROUTER,
-    SessionMode, WireMessage, WorktreeCreateMode,
+    HermesBridgeBundle, HostInfo, LABEL_AGENT_ROLE, LABEL_SESSION_TIER, MeshScope,
+    PendingPermissionSummary, PersonalRouterConfig, ProjectContextPacket, ProviderKind,
+    RouterHostCapabilities, RouterPreReviewMode, RouterScope, RouterStatusSnapshot,
+    SESSION_TIER_PERSONAL_ROUTER, SessionMode, WireMessage, WorktreeCreateMode,
 };
 use orbit_providers::{find_provider_executable, resolve_acp_agent_command};
 use orbit_store::OrbitStore;
@@ -84,6 +84,12 @@ struct FleetContextState {
     workers: BTreeMap<String, WorkerContextDigest>,
 }
 
+fn scope_cache_key(scope: Option<&MeshScope>) -> String {
+    scope
+        .map(|s| s.mesh_id.clone())
+        .unwrap_or_else(|| "__unscoped__".to_string())
+}
+
 /// Host-local manager for the Personal Router role & multi-host Fleet discovery.
 pub struct PersonalRouterManager {
     home_dir: PathBuf,
@@ -94,8 +100,8 @@ pub struct PersonalRouterManager {
     orchestrator: Arc<AgentOrchestrator>,
     connected_hosts: Arc<ConnectedHostsManager>,
     state: RwLock<PersistedRouterFile>,
-    fleet_ctx_state: RwLock<Option<FleetContextState>>,
-    remote_fleet_cache: RwLock<CachedRemoteFleetSnapshot>,
+    fleet_ctx_state: RwLock<HashMap<String, FleetContextState>>,
+    remote_fleet_cache: RwLock<HashMap<String, CachedRemoteFleetSnapshot>>,
 }
 
 impl PersonalRouterManager {
@@ -122,8 +128,8 @@ impl PersonalRouterManager {
             orchestrator,
             connected_hosts,
             state: RwLock::new(persisted),
-            fleet_ctx_state: RwLock::new(None),
-            remote_fleet_cache: RwLock::new(CachedRemoteFleetSnapshot::default()),
+            fleet_ctx_state: RwLock::new(HashMap::new()),
+            remote_fleet_cache: RwLock::new(HashMap::new()),
         })
     }
 
@@ -459,14 +465,28 @@ impl PersonalRouterManager {
     /// Auto-discover Personal Router & Hermes readiness across the local host AND all connected
     /// remote hosts in the Multi-Host Fleet concurrently, sorted by `recommended_score` descending.
     pub async fn discover_fleet_router_hosts(&self) -> Vec<RouterHostCapabilities> {
+        self.discover_fleet_router_hosts_for_scope(None).await
+    }
+
+    pub async fn discover_fleet_router_hosts_for_scope(
+        &self,
+        scope: Option<&MeshScope>,
+    ) -> Vec<RouterHostCapabilities> {
         let local_fut = self.probe_local_capabilities();
-        let remote_hosts = self.connected_hosts.list_summaries().await;
+        let Ok(mesh_id) = self
+            .connected_hosts
+            .resolve_effective_mesh_id(scope.map(|s| s.mesh_id.as_str()))
+        else {
+            return vec![local_fut.await];
+        };
+        let remote_hosts = self.connected_hosts.list_summaries_for_scope(scope).await;
 
         let mut remote_tasks = Vec::with_capacity(remote_hosts.len());
         for host in remote_hosts {
             let connected = Arc::clone(&self.connected_hosts);
+            let mid = mesh_id.clone();
             remote_tasks.push(tokio::spawn(async move {
-                probe_remote_host_capabilities(connected, host).await
+                probe_remote_host_capabilities(connected, mid, host).await
             }));
         }
 
@@ -490,6 +510,15 @@ impl PersonalRouterManager {
     /// in the Multi-Host Fleet (`target_host_id == Some("all")` or `None` when `GlobalFleet`).
     pub async fn list_fleet_projects(
         &self,
+        target_host_id: Option<&str>,
+    ) -> Vec<FleetProjectEntry> {
+        self.list_fleet_projects_for_scope(None, target_host_id)
+            .await
+    }
+
+    pub async fn list_fleet_projects_for_scope(
+        &self,
+        scope: Option<&MeshScope>,
         target_host_id: Option<&str>,
     ) -> Vec<FleetProjectEntry> {
         let include_all =
@@ -519,18 +548,19 @@ impl PersonalRouterManager {
             }
         }
 
-        // Remote projects
+        let Ok(mesh_id) = self
+            .connected_hosts
+            .resolve_effective_mesh_id(scope.map(|s| s.mesh_id.as_str()))
+        else {
+            return out;
+        };
+
+        // Remote projects strictly scoped inside the caller's Mesh
+        let scoped_hosts = self.connected_hosts.list_summaries_for_scope(scope).await;
         let remote_targets: Vec<ConnectedHostSummary> = if include_all {
-            self.connected_hosts
-                .list_summaries()
-                .await
-                .into_iter()
-                .filter(|h| h.enabled)
-                .collect()
+            scoped_hosts.into_iter().filter(|h| h.enabled).collect()
         } else if let Some(rid) = target_host_id {
-            self.connected_hosts
-                .list_summaries()
-                .await
+            scoped_hosts
                 .into_iter()
                 .filter(|h| {
                     h.enabled && (h.host_id.as_deref() == Some(rid) || h.registration_id == rid)
@@ -543,8 +573,9 @@ impl PersonalRouterManager {
         let mut tasks = Vec::with_capacity(remote_targets.len());
         for host in remote_targets {
             let connected = Arc::clone(&self.connected_hosts);
+            let mid = mesh_id.clone();
             tasks.push(tokio::spawn(async move {
-                fetch_remote_host_projects(connected, host).await
+                fetch_remote_host_projects(connected, mid, host).await
             }));
         }
         for t in tasks {
@@ -562,11 +593,31 @@ impl PersonalRouterManager {
         target_host_id: Option<&str>,
         cwd: &str,
     ) -> anyhow::Result<ProjectContextPacket> {
+        self.inspect_project_context_for_scope(None, target_host_id, cwd)
+            .await
+    }
+
+    pub async fn inspect_project_context_for_scope(
+        &self,
+        scope: Option<&MeshScope>,
+        target_host_id: Option<&str>,
+        cwd: &str,
+    ) -> anyhow::Result<ProjectContextPacket> {
         if let Some(remote_id) = target_host_id {
+            let mesh_id = self
+                .connected_hosts
+                .resolve_effective_mesh_id(scope.map(|s| s.mesh_id.as_str()))?;
+            if let Some(sc) = scope {
+                anyhow::ensure!(
+                    sc.allows_host(remote_id),
+                    "mesh_scope violation: host `{remote_id}` is not permitted"
+                );
+            }
             let req_id = Uuid::new_v4();
             match self
                 .connected_hosts
-                .send_rpc(
+                .send_rpc_in_mesh(
+                    &mesh_id,
                     remote_id,
                     req_id,
                     WireMessage::InspectProjectContext {
@@ -725,22 +776,32 @@ impl PersonalRouterManager {
 
     async fn get_cached_remote_fleet_snapshot(
         &self,
+        scope: Option<&MeshScope>,
         connected: &[ConnectedHostSummary],
     ) -> CachedRemoteFleetSnapshot {
+        let key = scope_cache_key(scope);
         {
             let guard = self.remote_fleet_cache.read().await;
-            if let Some(ts) = guard.fetched_at
+            if let Some(cached) = guard.get(&key)
+                && let Some(ts) = cached.fetched_at
                 && ts.elapsed() < REMOTE_FLEET_CACHE_TTL
             {
-                return guard.clone();
+                return cached.clone();
             }
         }
+        let Ok(mesh_id) = self
+            .connected_hosts
+            .resolve_effective_mesh_id(scope.map(|s| s.mesh_id.as_str()))
+        else {
+            return CachedRemoteFleetSnapshot::default();
+        };
         let mut host_tasks = Vec::new();
         for host in connected.iter().filter(|h| h.enabled) {
             let c = Arc::clone(&self.connected_hosts);
             let h = host.clone();
+            let mid = mesh_id.clone();
             host_tasks.push(tokio::spawn(async move {
-                fetch_remote_host_atlas_bundle(c, h).await
+                fetch_remote_host_atlas_bundle(c, mid, h).await
             }));
         }
         let mut snap = CachedRemoteFleetSnapshot {
@@ -759,17 +820,17 @@ impl PersonalRouterManager {
             }
         }
         let mut guard = self.remote_fleet_cache.write().await;
-        *guard = snap.clone();
+        guard.insert(key, snap.clone());
         snap
     }
 
     pub async fn invalidate_remote_fleet_cache(&self) {
-        self.remote_fleet_cache.write().await.fetched_at = None;
+        self.remote_fleet_cache.write().await.clear();
     }
 
     pub async fn reset_fleet_context_state(&self) {
-        *self.fleet_ctx_state.write().await = None;
-        self.remote_fleet_cache.write().await.fetched_at = None;
+        self.fleet_ctx_state.write().await.clear();
+        self.remote_fleet_cache.write().await.clear();
     }
 
     /// Build either a full `<orbit-fleet-state rev="N">` (first turn / after reset) or a compact
@@ -780,8 +841,17 @@ impl PersonalRouterManager {
     /// `Conversation`s (strictly excluding internal `Subagent`s).
     pub async fn build_fleet_context_incremental(&self, router_agent_id: &str) -> Option<String> {
         let cfg = self.state.read().await.config.clone();
+        let router_scope = self
+            .store
+            .get_agent(router_agent_id)
+            .ok()
+            .flatten()
+            .and_then(|a| a.mesh_scope());
+        let scope_key = scope_cache_key(router_scope.as_ref());
         let connected = if cfg.scope == RouterScope::GlobalFleet {
-            self.connected_hosts.list_summaries().await
+            self.connected_hosts
+                .list_summaries_for_scope(router_scope.as_ref())
+                .await
         } else {
             Vec::new()
         };
@@ -789,11 +859,25 @@ impl PersonalRouterManager {
             .store
             .list_workspaces_filtered(false, false)
             .unwrap_or_default();
-        let agents = self
+        let mut agents = self
             .store
             .list_agents_filtered(None, false, false, None)
             .unwrap_or_default();
-        let pending_perms = self.orchestrator.list_pending_permissions(None).await;
+        if let Some(ref sc) = router_scope {
+            agents.retain(|a| {
+                a.agent_id == router_agent_id
+                    || a.mesh_scope().is_some_and(|m| m.mesh_id == sc.mesh_id)
+            });
+        }
+        let visible_agent_ids: std::collections::HashSet<&str> =
+            agents.iter().map(|a| a.agent_id.as_str()).collect();
+        let pending_perms: Vec<PendingPermissionSummary> = self
+            .orchestrator
+            .list_pending_permissions(None)
+            .await
+            .into_iter()
+            .filter(|p| visible_agent_ids.contains(p.agent_id.as_str()))
+            .collect();
         let profiles = self.store.list_profiles().unwrap_or_default();
 
         let mut perm_counts: HashMap<String, usize> = HashMap::new();
@@ -911,7 +995,9 @@ impl PersonalRouterManager {
         let mut remote_perm_lines: Vec<String> = Vec::new();
         let mut total_remote_projects: usize = 0;
         if cfg.scope == RouterScope::GlobalFleet && !connected.is_empty() {
-            let remote_snap = self.get_cached_remote_fleet_snapshot(&connected).await;
+            let remote_snap = self
+                .get_cached_remote_fleet_snapshot(router_scope.as_ref(), &connected)
+                .await;
             for (hid, desc) in remote_snap.host_descriptors {
                 cur_hosts.insert(hid, desc);
             }
@@ -966,9 +1052,10 @@ impl PersonalRouterManager {
         }
 
         let mut guard = self.fleet_ctx_state.write().await;
-        let next_rev = guard.as_ref().map(|s| s.revision + 1).unwrap_or(1);
+        let prev_state = guard.get(&scope_key);
+        let next_rev = prev_state.map(|s| s.revision + 1).unwrap_or(1);
 
-        let xml = match guard.as_ref() {
+        let xml = match prev_state {
             None => {
                 // Full compact snapshot on Turn 1 (or after reset)
                 let mut out = format!(
@@ -1093,13 +1180,16 @@ impl PersonalRouterManager {
             }
         };
 
-        *guard = Some(FleetContextState {
-            revision: next_rev,
-            hosts: cur_hosts,
-            projects: cur_projects,
-            workspaces: cur_workspaces,
-            workers: cur_workers,
-        });
+        guard.insert(
+            scope_key,
+            FleetContextState {
+                revision: next_rev,
+                hosts: cur_hosts,
+                projects: cur_projects,
+                workspaces: cur_workspaces,
+                workers: cur_workers,
+            },
+        );
 
         xml
     }
@@ -1278,6 +1368,7 @@ type RemoteHostAtlasBundle = (
 
 async fn fetch_remote_host_atlas_bundle(
     connected: Arc<ConnectedHostsManager>,
+    mesh_id: String,
     host: ConnectedHostSummary,
 ) -> RemoteHostAtlasBundle {
     let hid = host
@@ -1286,23 +1377,29 @@ async fn fetch_remote_host_atlas_bundle(
         .unwrap_or_else(|| host.registration_id.clone());
     let c_proj = Arc::clone(&connected);
     let h_proj = host.clone();
+    let m_proj = mesh_id.clone();
     let c_ws = Arc::clone(&connected);
     let h_ws = host.clone();
+    let m_ws = mesh_id.clone();
     let c_ag = Arc::clone(&connected);
     let h_ag = host.clone();
+    let m_ag = mesh_id.clone();
     let c_perm = Arc::clone(&connected);
     let hid_perm = hid.clone();
+    let m_perm = mesh_id.clone();
     let c_cap = Arc::clone(&connected);
     let h_cap = host.clone();
+    let m_cap = mesh_id;
 
     let (projs, wss, mut workers, perms_raw, cap) = tokio::join!(
-        fetch_remote_host_projects(c_proj, h_proj),
-        fetch_remote_host_workspaces(c_ws, h_ws),
-        fetch_remote_host_workers(c_ag, h_ag),
+        fetch_remote_host_projects(c_proj, m_proj, h_proj),
+        fetch_remote_host_workspaces(c_ws, m_ws, h_ws),
+        fetch_remote_host_workers(c_ag, m_ag, h_ag),
         async move {
             let req_id = Uuid::new_v4();
             match c_perm
-                .send_rpc(
+                .send_rpc_in_mesh(
+                    &m_perm,
                     &hid_perm,
                     req_id,
                     WireMessage::ListPendingPermissions {
@@ -1317,7 +1414,7 @@ async fn fetch_remote_host_atlas_bundle(
                 _ => Vec::new(),
             }
         },
-        probe_remote_host_capabilities(c_cap, h_cap),
+        probe_remote_host_capabilities(c_cap, m_cap, h_cap),
     );
 
     let mut perm_counts: HashMap<String, usize> = HashMap::new();
@@ -1366,6 +1463,7 @@ async fn fetch_remote_host_atlas_bundle(
 
 async fn fetch_remote_host_workspaces(
     connected: Arc<ConnectedHostsManager>,
+    mesh_id: String,
     host: ConnectedHostSummary,
 ) -> Vec<FleetWorkspaceEntry> {
     let hid = host
@@ -1374,7 +1472,8 @@ async fn fetch_remote_host_workspaces(
         .unwrap_or_else(|| host.registration_id.clone());
     let req_id = Uuid::new_v4();
     match connected
-        .send_rpc(
+        .send_rpc_in_mesh(
+            &mesh_id,
             &hid,
             req_id,
             WireMessage::ListWorkspaces {
@@ -1408,6 +1507,7 @@ async fn fetch_remote_host_workspaces(
 
 async fn fetch_remote_host_projects(
     connected: Arc<ConnectedHostsManager>,
+    mesh_id: String,
     host: ConnectedHostSummary,
 ) -> Vec<FleetProjectEntry> {
     let hid = host
@@ -1416,7 +1516,8 @@ async fn fetch_remote_host_projects(
         .unwrap_or_else(|| host.registration_id.clone());
     let req_id = Uuid::new_v4();
     match connected
-        .send_rpc(
+        .send_rpc_in_mesh(
+            &mesh_id,
             &hid,
             req_id,
             WireMessage::DiscoverProjects { request_id: req_id },
@@ -1442,6 +1543,7 @@ async fn fetch_remote_host_projects(
 
 async fn fetch_remote_host_workers(
     connected: Arc<ConnectedHostsManager>,
+    mesh_id: String,
     host: ConnectedHostSummary,
 ) -> BTreeMap<String, WorkerContextDigest> {
     let hid = host
@@ -1451,7 +1553,8 @@ async fn fetch_remote_host_workers(
     let req_id = Uuid::new_v4();
     let mut out = BTreeMap::new();
     if let Ok(WireMessage::AgentsSnapshot { agents, .. }) = connected
-        .send_rpc(
+        .send_rpc_in_mesh(
+            &mesh_id,
             &hid,
             req_id,
             WireMessage::ListAgents {
@@ -1467,7 +1570,9 @@ async fn fetch_remote_host_workers(
     {
         for ag in agents
             .into_iter()
-            .filter(|a| a.is_primary_conversation())
+            .filter(|a| {
+                a.is_primary_conversation() && a.mesh_scope().is_none_or(|sc| sc.mesh_id == mesh_id)
+            })
             .take(16)
         {
             let handle = ag
@@ -1516,6 +1621,7 @@ fn read_excerpt(path: &Path, max_chars: usize) -> Option<String> {
 
 async fn probe_remote_host_capabilities(
     connected: Arc<ConnectedHostsManager>,
+    mesh_id: String,
     host: ConnectedHostSummary,
 ) -> RouterHostCapabilities {
     let hid = host
@@ -1544,7 +1650,8 @@ async fn probe_remote_host_capabilities(
 
     let req_id = Uuid::new_v4();
     match connected
-        .send_rpc(
+        .send_rpc_in_mesh(
+            &mesh_id,
             &hid,
             req_id,
             WireMessage::ProbeRouterCapabilities { request_id: req_id },
@@ -1802,6 +1909,7 @@ fn build_router_create_spec(
         handle: Some("router".to_string()),
         auto_cluster: Some(false),
         acp_agent_id,
+        mesh_scope: None,
     }
 }
 

@@ -70,6 +70,7 @@ export interface HostCardDto {
   supports_server_queue?: boolean;
   board_cas_supported?: boolean;
   is_local?: boolean;
+  mesh_participate?: boolean;
 }
 
 export interface FleetOverviewDto {

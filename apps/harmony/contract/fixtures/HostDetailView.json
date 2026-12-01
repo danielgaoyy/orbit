@@ -28,6 +28,7 @@
     "is_local": false,
     "last_error": null,
     "last_ping_ms": null,
+    "mesh_participate": true,
     "os_arch": null,
     "pending_approval_count": 0,
     "relay_url": null,

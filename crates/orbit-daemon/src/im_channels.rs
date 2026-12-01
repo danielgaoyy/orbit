@@ -1563,6 +1563,7 @@ impl ImChannelBridge {
                 handle: None,
                 auto_cluster: None,
                 acp_agent_id: None,
+                mesh_scope: None,
             })
             .await?;
 

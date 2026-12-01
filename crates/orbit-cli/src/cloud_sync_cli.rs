@@ -790,7 +790,22 @@ async fn execute_cli_sync(
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
     let mut local_prefs = orbit_client_core::cloud_sync::load_sync_prefs_from_store(&store);
-    let local_fleet_network = orbit_client_core::cloud_sync::load_fleet_network_from_store(&store);
+    let mut local_fleet_network =
+        orbit_client_core::cloud_sync::load_fleet_network_from_store(&store).unwrap_or_default();
+    if local_fleet_network
+        .fleet_id
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        let existing_or_new = store
+            .get_client_kv("orbit_local_fleet_id_v1")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("fleet_{}", Uuid::new_v4().simple()));
+        let _ = store.set_client_kv("orbit_local_fleet_id_v1", &existing_or_new, now_ms);
+        local_fleet_network.fleet_id = Some(existing_or_new);
+    }
 
     let mut outcome = orbit_client_core::cloud_sync::merge_cloud_vault_with_network(
         remote_payload,
@@ -799,7 +814,7 @@ async fn execute_cli_sync(
         &local_project_order,
         &local_prefs,
         &local_meta,
-        local_fleet_network.as_ref(),
+        Some(&local_fleet_network),
         now_ms,
     );
 
@@ -885,6 +900,12 @@ async fn execute_cli_sync(
     }
     if let Some(ref net) = outcome.fleet_network_changed {
         let _ = orbit_client_core::cloud_sync::save_fleet_network_to_store(&store, net);
+        if let Some(ref fid) = net.fleet_id {
+            let clean = fid.trim();
+            if !clean.is_empty() {
+                let _ = store.set_client_kv("orbit_local_fleet_id_v1", clean, now_ms);
+            }
+        }
     }
     let _ = orbit_client_core::cloud_sync::save_sync_meta_to_store(&store, &local_meta);
 
@@ -938,11 +959,17 @@ async fn execute_cli_sync(
             .fleet_network
             .as_ref()
             .and_then(|n| n.primary_relay_url.as_deref());
+        let fleet_mesh_id = outcome
+            .merged
+            .fleet_network
+            .as_ref()
+            .and_then(|n| n.fleet_id.as_deref());
         mesh_registered = register_synced_hosts_into_local_daemon_mesh(
             home_dir,
             registered_host_id.as_deref(),
             &active_hosts,
             fleet_relay,
+            fleet_mesh_id,
         )
         .await;
     }
@@ -1021,6 +1048,7 @@ async fn build_this_machine_sync_record(
             direct_endpoints: endpoints,
             relay_url: persisted.relay_url,
             pairing_secret,
+            mesh_participate: true,
             meta: StoredHostMeta {
                 remote_daemon_port: Some(port),
                 route_mode: Some("auto".to_string()),
@@ -1038,6 +1066,7 @@ async fn register_synced_hosts_into_local_daemon_mesh(
     self_host_id: Option<&str>,
     hosts: &[SyncedHostEntry],
     fleet_primary_relay: Option<&str>,
+    fleet_mesh_id: Option<&str>,
 ) -> usize {
     let owned_local_id = self_host_id
         .map(ToOwned::to_owned)
@@ -1084,8 +1113,12 @@ async fn register_synced_hosts_into_local_daemon_mesh(
             .await;
     }
     let mut registered = 0usize;
+    let mesh_id = fleet_mesh_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     for host in hosts {
-        if host.host_id == local_host_id {
+        if host.host_id == local_host_id || !host.mesh_participate {
             continue;
         }
         let offer = PairingOffer {
@@ -1112,9 +1145,18 @@ async fn register_synced_hosts_into_local_daemon_mesh(
                     pairing_uri: uri,
                     ssh_alias: host.ssh_alias.clone(),
                     remote_daemon_port: host.remote_daemon_port,
+                    mesh_id: mesh_id.clone(),
+                    token_id: None,
                 },
                 Duration::from_secs(5),
-                |w| matches!(w, WireMessage::ConnectedHostsSnapshot { request_id: r, .. } if *r == req_id),
+                |w| {
+                    matches!(
+                        w,
+                        WireMessage::ConnectedHostAdded { request_id: r, .. }
+                            | WireMessage::ConnectedHostsSnapshot { request_id: r, .. }
+                            if *r == req_id
+                    )
+                },
             )
             .await;
         if res.is_ok() {
@@ -1300,6 +1342,7 @@ mod tests {
             custom_direct_endpoint: None,
             os_arch: Some("linux/x86_64".into()),
             bridge_host_ids: Vec::new(),
+            mesh_participate: true,
             updated_at_ms: 99999,
             deleted_at_ms: None,
         };

@@ -18,8 +18,8 @@
 2. **`e2e-regression-matrix`**（4 分片并发执行，共享 `Swatinem/rust-cache@v2` `shared-key: "orbit-rust-e2e"`，固定使用 `TMPDIR=/tmp ... -- --test-threads=4`）：
    - `Pitfall Regressions`：`-p orbit-cli --test e2e_pitfall_regressions`
    - `Relay E2EE & Isolation`：`-p orbit-cli --test e2e_relay_and_pty --test e2e_multi_user_isolation --test e2e_browser_noise`
-   - `Orchestration & Fleet Mesh`：`-p orbit-cli --test e2e_orchestration --test e2e_voice`
-     此分片同时验证插件安装/启停/调用/条件 MCP 目录以及本地离线语音控制面端到端流程。
+   - `Orchestration & Fleet Mesh`：`-p orbit-cli --test e2e_orchestration --test e2e_scoped_mesh --test e2e_voice`
+     此分片同时验证多用户共享宿主的 Mesh 隔离/Scoped Token 安全边界、插件安装/启停/调用/条件 MCP 目录以及本地离线语音控制面端到端流程。
    - `Workspace Sync & Worktree`：`-p orbit-cli --test e2e_workspace_sync_and_worktree`
 3. **跨端构建与烟测任务**：
    - `desktop-frontend-build`（`Desktop Frontend Typecheck & Build`）：Node unit tests + `npm run build` + `npm run test:smoke` + `apps/docs` Astro Starlight 双语文档站构建校验

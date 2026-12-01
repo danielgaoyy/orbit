@@ -63,7 +63,13 @@ pub struct SavedHostProfile {
     pub pairing_secret: String,
     #[serde(default)]
     pub pairing_secret_updated_at_ms: i64,
+    #[serde(default = "default_true")]
+    pub mesh_participate: bool,
     pub state: HostConnectionState,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl SavedHostProfile {
@@ -98,7 +104,7 @@ pub struct DirectoryListingView {
     pub entries: Vec<DirectoryEntry>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostCardView {
     pub host_id: String,
     pub display_name: String,
@@ -131,6 +137,42 @@ pub struct HostCardView {
     pub board_cas_supported: bool,
     #[serde(default)]
     pub is_local: bool,
+    #[serde(default = "default_true")]
+    pub mesh_participate: bool,
+}
+
+impl Default for HostCardView {
+    fn default() -> Self {
+        Self {
+            host_id: String::new(),
+            display_name: String::new(),
+            hostname: String::new(),
+            custom_name: None,
+            ssh_alias: None,
+            route_mode: HostRouteMode::default(),
+            remote_daemon_port: 0,
+            custom_direct_endpoint: None,
+            via_ssh_tunnel: false,
+            last_ping_ms: None,
+            daemon_version: None,
+            daemon_protocol_version: None,
+            client_protocol_version: 0,
+            os_arch: None,
+            daemon_pubkey_b64: String::new(),
+            direct_endpoints: Vec::new(),
+            relay_url: None,
+            connection_state: HostConnectionState::default(),
+            last_error: None,
+            available_providers: Vec::new(),
+            workspace_count: 0,
+            agent_count: 0,
+            pending_approval_count: 0,
+            supports_server_queue: false,
+            board_cas_supported: false,
+            is_local: false,
+            mesh_participate: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

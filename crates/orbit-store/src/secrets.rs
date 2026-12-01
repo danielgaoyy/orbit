@@ -249,6 +249,7 @@ mod tests {
             direct_endpoints: vec![],
             relay_url: None,
             pairing_secret: "pair-private".into(),
+            mesh_participate: true,
             meta: Default::default(),
         };
         let config = serde_json::json!({"github_access_token":"github-private","cached_key_b64":"vault-private","auto_sync_enabled":true});
@@ -360,6 +361,7 @@ mod tests {
                 direct_endpoints: vec![],
                 relay_url: None,
                 pairing_secret: "enc:v1:legacy-literal".into(),
+                mesh_participate: true,
                 meta: Default::default(),
             })?;
             if let Some(rev) = legacy.cloud_dirty_revision()? {

@@ -1820,6 +1820,11 @@ export const zhCN: MessageDictionary = {
   // Personal Agent & Zero-Config Fleet Network
   "settings.agentMesh": "已连接主机网络",
   "settings.meshSync": "同步 Fleet",
+  "settings.meshParticipate": "自动加入设备网络",
+  "settings.meshParticipateDesc": "自动在您已配对的主机之间同步互通。在多人共用的开发机上，您的网络与上下文会自动与其他人隔离。",
+  "settings.meshAdvancedManual": "高级：手动添加节点",
+  "settings.meshEmptyAuto": "同属您设备网络的其它主机上线后，会自动同步显示在这里。",
+  "settings.meshPausedNotice": "已暂停此主机加入自动设备网络。该主机仍可单独使用，不再与其它节点共享协同通道。",
   "settings.meshLabel": "名称（可选）",
   "settings.meshUri": "节点配对 URI",
   "settings.meshAdd": "添加节点",

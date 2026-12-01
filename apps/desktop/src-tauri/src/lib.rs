@@ -714,6 +714,18 @@ fn update_host_config(
 }
 
 #[tauri::command]
+fn set_host_mesh_participate(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    participate: bool,
+) -> Result<HostCardView, String> {
+    state
+        .core
+        .set_host_mesh_participate(&host_id, participate)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn update_host_relay(
     state: State<'_, DesktopAppState>,
     host_id: String,
@@ -5332,6 +5344,7 @@ pub fn run() {
             pair_local_host,
             remove_host,
             update_host_config,
+            set_host_mesh_participate,
             update_host_relay,
             apply_relay_to_all_hosts,
             upgrade_remote_daemon,

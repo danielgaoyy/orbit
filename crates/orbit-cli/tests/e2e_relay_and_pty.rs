@@ -948,6 +948,7 @@ async fn e2e_relay_e2ee_rejects_wrong_and_empty_pairing_secret() {
         relay_url: Some(relay_url.clone()),
         pairing_secret: wrong_secret,
         pairing_secret_updated_at_ms: 0,
+        mesh_participate: true,
         state: HostConnectionState::Disconnected,
     };
     let smart_err = connect_smart(&bad_profile, None)
@@ -1181,6 +1182,8 @@ async fn e2e_relay_e2ee_replayed_msg1_rejected_before_session_start() {
         client_name: "legit".into(),
         protocol_version: orbit_protocol::PROTOCOL_VERSION,
         supports_zstd: true,
+        mesh_id: None,
+        mesh_hosts: None,
     };
     let hello_z = hello.encode_zstd(3).expect("zstd");
     let mut plain = Vec::with_capacity(1 + hello_z.len());
@@ -1349,6 +1352,8 @@ async fn e2e_peer_bridge_connects_lan_isolated_host_with_full_e2ee() {
                 pairing_uri: x_qr_uri,
                 ssh_alias: None,
                 remote_daemon_port: None,
+                mesh_id: Some("e2e-relay-mesh".into()),
+                token_id: None,
             },
             Duration::from_secs(5),
             |w| matches!(w, WireMessage::ConnectedHostAdded { request_id, .. } if *request_id == add_req),
@@ -1533,6 +1538,8 @@ async fn peer_bridge_and_mesh_converge_rapidly_with_blackhole_and_tun_endpoints(
                 pairing_uri: poisoned_uri,
                 ssh_alias: None,
                 remote_daemon_port: None,
+                mesh_id: Some("e2e-relay-mesh".into()),
+                token_id: None,
             },
             Duration::from_secs(5),
             |w| matches!(w, WireMessage::ConnectedHostAdded { request_id, .. } if *request_id == add_req),
@@ -1590,7 +1597,10 @@ async fn peer_bridge_and_mesh_converge_rapidly_with_blackhole_and_tun_endpoints(
         let req_id = Uuid::new_v4();
         if let Ok(WireMessage::ConnectedHostsSnapshot { hosts, .. }) = bridge_session
             .request(
-                WireMessage::ListConnectedHosts { request_id: req_id },
+                WireMessage::ListConnectedHosts {
+                    request_id: req_id,
+                    mesh_id: Some("e2e-relay-mesh".into()),
+                },
                 Duration::from_secs(2),
                 |w| {
                     matches!(

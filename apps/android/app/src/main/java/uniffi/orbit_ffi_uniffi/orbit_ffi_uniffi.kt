@@ -1027,6 +1027,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_pinned(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_host_mesh_participate(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_session_mode(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_slash_commands(
@@ -1515,6 +1517,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_agent_pinned(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`pinned`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_host_mesh_participate(`ptr`: Long,`hostId`: RustBuffer.ByValue,`participate`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_session_mode(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`mode`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_slash_commands(`ptr`: Long,`platform`: RustBuffer.ByValue,`query`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -2264,6 +2268,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_pinned() and 0xFFFF) != 42859) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_host_mesh_participate() and 0xFFFF) != 4424) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_session_mode() and 0xFFFF) != 39379) {
@@ -3677,6 +3684,8 @@ public interface OrbitMobileCoreInterface {
     fun `setAgentFastMode`(`hostId`: kotlin.String, `agentId`: kotlin.String, `fastMode`: kotlin.Boolean)
     
     fun `setAgentPinned`(`hostId`: kotlin.String, `agentId`: kotlin.String, `pinned`: kotlin.Boolean)
+    
+    fun `setHostMeshParticipate`(`hostId`: kotlin.String, `participate`: kotlin.Boolean): FfiHostCard
     
     fun `setSessionMode`(`hostId`: kotlin.String, `agentId`: kotlin.String, `mode`: FfiSessionMode)
     
@@ -6101,6 +6110,22 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
 }
     }
     
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `setHostMeshParticipate`(`hostId`: kotlin.String, `participate`: kotlin.Boolean): FfiHostCard {
+            return FfiConverterTypeFfiHostCard.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_host_mesh_participate(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterBoolean.lower(`participate`),_status)
+}
+    }
+    )
+    }
     
 
     override fun `setSessionMode`(`hostId`: kotlin.String, `agentId`: kotlin.String, `mode`: FfiSessionMode)
@@ -11615,6 +11640,8 @@ data class FfiHostCard (
     var `supportsServerQueue`: kotlin.Boolean
     , 
     var `isLocal`: kotlin.Boolean
+    , 
+    var `meshParticipate`: kotlin.Boolean
     
 ){
     
@@ -11656,6 +11683,7 @@ public object FfiConverterTypeFfiHostCard: FfiConverterRustBuffer<FfiHostCard> {
             FfiConverterUInt.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -11684,7 +11712,8 @@ public object FfiConverterTypeFfiHostCard: FfiConverterRustBuffer<FfiHostCard> {
             FfiConverterUInt.allocationSize(value.`agentCount`) +
             FfiConverterUInt.allocationSize(value.`pendingApprovalCount`) +
             FfiConverterBoolean.allocationSize(value.`supportsServerQueue`) +
-            FfiConverterBoolean.allocationSize(value.`isLocal`)
+            FfiConverterBoolean.allocationSize(value.`isLocal`) +
+            FfiConverterBoolean.allocationSize(value.`meshParticipate`)
     )
 
     override fun write(value: FfiHostCard, buf: ByteBuffer) {
@@ -11713,6 +11742,7 @@ public object FfiConverterTypeFfiHostCard: FfiConverterRustBuffer<FfiHostCard> {
             FfiConverterUInt.write(value.`pendingApprovalCount`, buf)
             FfiConverterBoolean.write(value.`supportsServerQueue`, buf)
             FfiConverterBoolean.write(value.`isLocal`, buf)
+            FfiConverterBoolean.write(value.`meshParticipate`, buf)
     }
 }
 

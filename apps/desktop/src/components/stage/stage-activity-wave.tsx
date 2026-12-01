@@ -197,13 +197,26 @@ export const StreamStageActivityWave = memo(function StreamStageActivityWave({
     s.stageCanDockOverview ? s.overviewDesktopOpenPref : s.overviewPopoverOpen,
   );
   const hasActiveGoal = Boolean(activeGoal && activeGoal.status !== "paused");
-  const hasLiveActivityWave =
-    liveSubagentActivity.awaitingCount > 0 ||
-    (!isForegroundRunning &&
-      (liveSubagentActivity.runningCount > 0 ||
-        runningBackgroundTasks.length > 0 ||
-        armedTimersCount > 0 ||
-        hasActiveGoal));
+  const liveSummary = useMemo(
+    () =>
+      summarizeStageLiveActivity({
+        runningSubagentsCount: liveSubagentActivity.runningCount,
+        awaitingSubagentsCount: liveSubagentActivity.awaitingCount,
+        runningBackgroundTasks,
+        armedTimersCount,
+        hasActiveGoal,
+        isForegroundRunning,
+      }),
+    [
+      liveSubagentActivity.runningCount,
+      liveSubagentActivity.awaitingCount,
+      runningBackgroundTasks,
+      armedTimersCount,
+      hasActiveGoal,
+      isForegroundRunning,
+    ],
+  );
+  const primarySection: OverviewSectionId = liveSummary?.primarySection ?? "goals";
 
   const handleClick = useCallback(() => {
     const state = getOrbitState();
@@ -212,25 +225,16 @@ export const StreamStageActivityWave = memo(function StreamStageActivityWave({
       : state.overviewPopoverOpen;
     if (isOverviewOpen) return;
 
-    const targetSection: OverviewSectionId =
-      liveSubagentActivity.awaitingCount > 0 || liveSubagentActivity.runningCount > 0
-        ? "subagents"
-        : runningBackgroundTasks.length > 0
-          ? "tasks"
-          : "goals";
+    const targetSection: OverviewSectionId = primarySection;
     const isSectionCollapsed = Boolean(state.overviewCollapsedSections[targetSection]);
 
     orbitActions.toggleOverviewPanel(true);
     if (isSectionCollapsed) {
       orbitActions.toggleOverviewSection(targetSection);
     }
-  }, [
-    liveSubagentActivity.awaitingCount,
-    liveSubagentActivity.runningCount,
-    runningBackgroundTasks.length,
-  ]);
+  }, [primarySection]);
 
-  if (!hasLiveActivityWave) {
+  if (!liveSummary) {
     return isForegroundRunning ? <div aria-hidden="true" className="h-[32px] shrink-0" /> : null;
   }
 

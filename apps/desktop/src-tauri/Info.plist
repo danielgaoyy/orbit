@@ -4,5 +4,9 @@
 <dict>
   <key>NSMicrophoneUsageDescription</key>
   <string>Orbit uses your microphone for voice dictation and input device selection.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Orbit discovers and connects to paired Orbit Daemon hosts on your local network.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Orbit uses Apple Events to open Terminal sessions and deliver macOS notifications when requested.</string>
 </dict>
 </plist>

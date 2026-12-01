@@ -9,6 +9,7 @@ import {
   isDelegationMilestoneToolCall,
   isDirectAgentPromptBubble,
   isTimelineAgentMessageHidden,
+  resolveCompletedTurnWorkFold,
   splitStepGroupChronologically,
   summarizeWorkChunk,
 } from "./turn-delegation-split.ts";
@@ -206,7 +207,7 @@ describe("turn-delegation-split", () => {
     assert.equal(computeWorkChunkDurationMs([makeReadTool(1, "/repo/a.ts", 10_000)]), null);
   });
 
-  it("promotes session-level timer and worktree handoff calls into external milestones", () => {
+  it("keeps timers folded inside step groups while promoting worktree handoff milestones", () => {
     const timerCall: TimelineItemView = {
       item_type: "tool_call",
       seq: 50,
@@ -234,13 +235,9 @@ describe("turn-delegation-split", () => {
       diff_files: [],
     };
 
-    assert.equal(isDelegationMilestoneToolCall(timerCall), true);
+    assert.equal(isDelegationMilestoneToolCall(timerCall), false);
+    assert.equal(extractStateChangeMilestoneCall(timerCall), null);
     assert.equal(isDelegationMilestoneToolCall(handoffCall), true);
-
-    const timerInfo = extractStateChangeMilestoneCall(timerCall);
-    assert.equal(timerInfo?.kind, "timer");
-    assert.equal(timerInfo?.label, "Timer (2m)");
-    assert.equal(timerInfo?.preview, "Check build");
 
     const handoffInfo = extractStateChangeMilestoneCall(handoffCall);
     assert.equal(handoffInfo?.kind, "handoff");
@@ -296,17 +293,57 @@ it("keeps timer maintenance and plan bookkeeping in one folded group between ord
   for (const tool of tools) assert.equal(extractStateChangeMilestoneCall(tool), null);
 });
 
-it("keeps scheduled cron, duration and conditional wakeups in their chronological positions", () => {
+it("keeps scheduled cron, duration and conditional wakeups folded inside work without breaking Worked for", () => {
   const cron = genericTool(2, "schedule", { CronExpression: "0 9 * * *", Prompt: "Review" });
   const timer = genericTool(3, "Run mcp orbit orbit timer", { action: "create", duration_seconds: 300 });
   const condition = genericTool(5, "schedule", { TimerCondition: "all_peers" });
   const items = [makeReadTool(1, "a"), cron, timer, genericTool(4, "orbit_timer", { action: "list" }), condition];
   const split = splitStepGroupChronologically(items);
+  assert.equal(split.hasDelegations, false);
   assert.deepEqual(split.chunks.map(chunk => [chunk.kind, chunk.items.map(item => item.seq)]), [
-    ["work", [1]], ["delegation", [2, 3]], ["work", [4]], ["delegation", [5]],
+    ["work", [1, 2, 3, 4, 5]],
   ]);
-  assert.equal(extractStateChangeMilestoneCall(cron)?.preview, "Review");
-  assert.equal(extractStateChangeMilestoneCall(timer)?.label, "Timer (5m)");
+  assert.equal(extractStateChangeMilestoneCall(cron), null);
+  assert.equal(extractStateChangeMilestoneCall(timer), null);
+  assert.equal(summarizeWorkChunk([timer], null, "en").label, "Timer (5m)");
+  assert.equal(summarizeWorkChunk([timer], null, "zh-CN").label, "定时器（5分）");
+  assert.equal(summarizeWorkChunk([cron], null, "en").label, "Scheduled (0 9 * * *)");
+  assert.equal(
+    summarizeWorkChunk([genericTool(4, "orbit_timer", { action: "list" })], null, "zh-CN").label,
+    "查看定时器列表",
+  );
+
+  // Completed turn containing a timer step still folds cleanly behind Worked for Xs.
+  const turnFold = resolveCompletedTurnWorkFold({
+    isTurnActive: false,
+    turnHasUnrecoveredError: false,
+    segments: [
+      {
+        kind: "step_group",
+        key: "steps-1",
+        first_seq: 1,
+        items,
+        summary: summarizeWorkChunk(items),
+        work_duration_ms: 4200,
+        has_following_content: true,
+        has_running_step: false,
+      },
+      {
+        kind: "assistant_message",
+        key: "msg-6",
+        item: {
+          item_type: "assistant_message",
+          seq: 6,
+          item_id: "msg-6",
+          text: "Armed the timer and waiting for the build.",
+          streaming: false,
+          blocks: [],
+        },
+      },
+    ],
+  });
+  assert.equal(turnFold.shouldWrap, true);
+  assert.equal(turnFold.items.length, 5);
 });
 
 type AgentMessage = Extract<TimelineItemView, { item_type: "agent_message" }>;
@@ -567,13 +604,46 @@ it("resolveCompletedTurnWorkFold wraps only pure pre-final tool work and never s
     has_following_content: true,
     has_running_step: false,
   };
+  assert.equal(
+    resolveCompletedTurnWorkFold({
+      segments: [timerGroup, assistant(3, "Timer armed.")],
+      isTurnActive: false,
+      turnHasUnrecoveredError: false,
+    }).shouldWrap,
+    true,
+  );
+
+  const handoffItems: TimelineItemView[] = [
+    {
+      item_type: "tool_call",
+      seq: 1,
+      call_id: "h-1",
+      status: "completed",
+      summary_title: "Handoff",
+      detail: {
+        kind: "generic",
+        tool_name: "mcp_orbit_handoff_worktree",
+        arguments_json: '{"direction":"worktree_to_local"}',
+      },
+      diff_files: [],
+    },
+  ];
+  const handoffGroup: TurnLiveSegmentView = {
+    kind: "step_group",
+    key: "handoff-group",
+    first_seq: 1,
+    items: handoffItems,
+    summary: summarizeWorkChunk(handoffItems),
+    has_following_content: true,
+    has_running_step: false,
+  };
 
   for (const segs of [
     [work(1), noticeSeg, assistant(3, "Final")],
     [work(1), compactionSeg, assistant(3, "Final")],
     [work(1), wakeupSeg, assistant(3, "Final")],
     [work(1), failedAlertSeg, assistant(3, "Final")],
-    [timerGroup, assistant(3, "Timer armed.")],
+    [handoffGroup, assistant(3, "Worktree handed off.")],
   ]) {
     assert.equal(
       resolveCompletedTurnWorkFold({

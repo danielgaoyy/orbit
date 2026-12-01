@@ -208,6 +208,118 @@ function isFileCreateToolCall(
   return false;
 }
 
+export interface ParsedTimerToolCall {
+  action: "create" | "cancel" | "list";
+  durationSeconds: number | null;
+  cronExpression: string | null;
+  condition: string | null;
+  prompt: string | null;
+  timerId: string | null;
+}
+
+function normalizeToolLeaf(toolName: string): string {
+  return (
+    toolName
+      .trim()
+      .toLowerCase()
+      .replace(/^run\s+/, "")
+      .split(/[:/.]|__/)
+      .at(-1)
+      ?.trim()
+      .replace(/\s+/g, "_") ?? ""
+  );
+}
+
+export function isTimerToolName(toolName: string): boolean {
+  const leaf = normalizeToolLeaf(toolName);
+  return (
+    leaf === "schedule" ||
+    leaf === "orbit_timer" ||
+    leaf === "mcp_orbit_orbit_timer" ||
+    leaf === "schedule_wakeup"
+  );
+}
+
+export function parseTimerToolCall(
+  toolName: string,
+  rawArgs = "",
+): ParsedTimerToolCall | null {
+  if (!isTimerToolName(toolName)) return null;
+  let args: Record<string, unknown> | null = null;
+  if (rawArgs.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(rawArgs);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        args = parsed as Record<string, unknown>;
+      }
+    } catch {
+      args = null;
+    }
+  }
+  const rawAction = args?.action ?? args?.Action;
+  const normalizedAction =
+    typeof rawAction === "string" ? rawAction.trim().toLowerCase() : "";
+  const action: ParsedTimerToolCall["action"] =
+    normalizedAction === "cancel" || normalizedAction === "delete"
+      ? "cancel"
+      : normalizedAction === "list"
+        ? "list"
+        : "create";
+
+  const rawSeconds = args?.duration_seconds ?? args?.DurationSeconds;
+  const durationSeconds =
+    typeof rawSeconds === "number" && Number.isFinite(rawSeconds) && rawSeconds > 0
+      ? rawSeconds
+      : null;
+
+  const rawCron = args?.cron_expression ?? args?.CronExpression;
+  const cronExpression =
+    typeof rawCron === "string" && rawCron.trim().length > 0 ? rawCron.trim() : null;
+
+  const rawCondition = args?.timer_condition ?? args?.TimerCondition ?? args?.condition;
+  const condition =
+    typeof rawCondition === "string" &&
+    rawCondition.trim().length > 0 &&
+    rawCondition.trim().toLowerCase() !== "never"
+      ? rawCondition.trim()
+      : null;
+
+  const rawPrompt = args?.prompt ?? args?.Prompt;
+  const prompt =
+    typeof rawPrompt === "string" && rawPrompt.trim().length > 0 ? rawPrompt.trim() : null;
+
+  const rawTimerId = args?.timer_id ?? args?.TimerId;
+  const timerId =
+    typeof rawTimerId === "string" && rawTimerId.trim().length > 0 ? rawTimerId.trim() : null;
+
+  return {
+    action,
+    durationSeconds,
+    cronExpression,
+    condition,
+    prompt,
+    timerId,
+  };
+}
+
+export function formatTimerToolLabel(
+  parsed: ParsedTimerToolCall,
+  locale: OrbitLocale = DEFAULT_LOCALE,
+): string {
+  const t = translate.bind(null, locale);
+  if (parsed.action === "cancel") return t("stage.timerCanceled");
+  if (parsed.action === "list") return t("stage.timerList");
+  if (parsed.cronExpression) {
+    return t("stage.timerScheduled", { cron: parsed.cronExpression });
+  }
+  if (parsed.durationSeconds !== null) {
+    return t("stage.timerDuration", {
+      duration: formatDurationCompact(parsed.durationSeconds * 1000, locale),
+    });
+  }
+  return t("stage.timerArmed");
+}
+
 export interface ToolStepDescriptor {
   kind:
     | "file_read"
@@ -216,6 +328,7 @@ export interface ToolStepDescriptor {
     | "search"
     | "shell"
     | "subagent"
+    | "timer"
     | "generic";
   verb: string;
   target: string;
@@ -398,6 +511,40 @@ export function describeToolStep(
     }
 
     case "generic": {
+      const parsedTimer = parseTimerToolCall(
+        item.detail.tool_name,
+        item.detail.arguments_json,
+      );
+      if (parsedTimer) {
+        const baseLabel = formatTimerToolLabel(parsedTimer, locale);
+        const verb = isDenied
+          ? t("stage.toolDeclined", { tool: baseLabel })
+          : isFailed
+            ? t("stage.toolFailed", { tool: baseLabel })
+            : baseLabel;
+        const hasStructuredDetail = Boolean(
+          parsedTimer.prompt ||
+            parsedTimer.cronExpression ||
+            parsedTimer.durationSeconds !== null ||
+            parsedTimer.condition ||
+            parsedTimer.timerId,
+        );
+        return {
+          kind: "timer",
+          verb,
+          target: "",
+          secondaryMeta: null,
+          openPath: null,
+          additions,
+          deletions,
+          exitCode: null,
+          isRunning,
+          isFailed,
+          isDenied,
+          hasExpandableDetail: parsedTimer.action !== "list" && hasStructuredDetail,
+        };
+      }
+
       const parsed = parseGenericToolName(item.detail.tool_name);
       const rawTitle = item.summary_title.trim();
       const target =

@@ -25,7 +25,6 @@ import {
   findMatchingWebDeviceId,
   listAudioInputDevices,
   mergeAudioInputDevices,
-  normalizeAudioDeviceName,
   parseLabelPrefixedDeviceId,
   requestMicrophoneLabels,
 } from "@/lib/voice-recorder";
@@ -79,7 +78,6 @@ export const HostVoiceSection = memo(function HostVoiceSection({ hostId }: { hos
   const [needsMicPermission, setNeedsMicPermission] = useState(false);
   const [micSupported, setMicSupported] = useState(true);
   const [requestingMic, setRequestingMic] = useState(false);
-  const lastAutoProbedSignatureRef = useRef<string | null>(null);
 
   const reconcileWebSelection = useCallback((devices: readonly AudioInputDeviceInfo[]) => {
     const current = orbitActions.getSnapshot().voiceInputDeviceId;
@@ -91,7 +89,7 @@ export const HostVoiceSection = memo(function HostVoiceSection({ hostId }: { hos
   }, []);
 
   const refreshMicrophones = useCallback(
-    async (options?: { probe?: boolean; autoProbeOnMissing?: boolean; notifyDenied?: boolean }) => {
+    async (options?: { probe?: boolean; notifyDenied?: boolean }) => {
       try {
         const [webRes, sysDevices] = await Promise.all([
           listAudioInputDevices(),
@@ -103,23 +101,9 @@ export const HostVoiceSection = memo(function HostVoiceSection({ hostId }: { hos
         setMicSupported((prev) => (prev === webRes.supported ? prev : webRes.supported));
         setSystemAudioInputs((prev) => (sameSystemDevices(prev, sysDevices) ? prev : sysDevices));
 
-        const initialMerged = mergeAudioInputDevices(webDevices, sysDevices);
-        const osSignature =
-          sysDevices.length > 0
-            ? sysDevices
-                .map((d) => normalizeAudioDeviceName(d.name))
-                .sort()
-                .join("|")
-            : null;
-        const shouldAutoProbe =
-          Boolean(options?.autoProbeOnMissing) &&
-          webRes.supported &&
-          Boolean(osSignature) &&
-          initialMerged.hasMissingSystemDevice &&
-          lastAutoProbedSignatureRef.current !== osSignature;
-
-        if ((options?.probe || shouldAutoProbe) && webRes.supported) {
-          if (osSignature) lastAutoProbedSignatureRef.current = osSignature;
+        // Only trigger `getUserMedia({ audio: true })` when the user explicitly clicks
+        // the microphone permission button — never on mount, focus, or background polling.
+        if (options?.probe && webRes.supported) {
           const probed = await requestMicrophoneLabels();
           if (probed.granted) {
             webDevices = probed.devices;
@@ -141,13 +125,13 @@ export const HostVoiceSection = memo(function HostVoiceSection({ hostId }: { hos
   );
 
   useEffect(() => {
-    void refreshMicrophones({ autoProbeOnMissing: true });
+    void refreshMicrophones();
 
-    const onDeviceChange = () => void refreshMicrophones({ autoProbeOnMissing: true });
-    const onWindowFocus = () => void refreshMicrophones({ autoProbeOnMissing: true });
+    const onDeviceChange = () => void refreshMicrophones();
+    const onWindowFocus = () => void refreshMicrophones();
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
-        void refreshMicrophones({ autoProbeOnMissing: true });
+        void refreshMicrophones();
       }
     };
 
@@ -156,10 +140,10 @@ export const HostVoiceSection = memo(function HostVoiceSection({ hostId }: { hos
     window.addEventListener("focus", onWindowFocus);
     document.addEventListener("visibilitychange", onVisibilityChange);
 
-    // macOS WKWebView often skips `devicechange` for Bluetooth headsets; poll while Voice is open.
+    // macOS WKWebView often skips `devicechange` for Bluetooth headsets; poll silently while Voice is open.
     const pollId = window.setInterval(() => {
       if (document.visibilityState === "visible") {
-        void refreshMicrophones({ autoProbeOnMissing: true });
+        void refreshMicrophones();
       }
     }, MIC_POLL_INTERVAL_MS);
 
@@ -287,7 +271,7 @@ export const HostVoiceSection = memo(function HostVoiceSection({ hostId }: { hos
   const languageValue = cfg?.language ?? "auto";
   const selectedMicValue = voiceInputDeviceId ?? SYSTEM_DEFAULT_MIC;
   const showManualDetectButton =
-    needsMicPermission && micSupported && systemAudioInputs.length === 0;
+    micSupported && (needsMicPermission || mergedMicrophones.hasMissingSystemDevice);
   const voiceSubDisabled = !isOnline || Boolean(cfg && !cfg.enabled);
   const micDisabled =
     (!micSupported && systemAudioInputs.length === 0) || Boolean(cfg && !cfg.enabled);
@@ -320,10 +304,7 @@ export const HostVoiceSection = memo(function HostVoiceSection({ hostId }: { hos
           menuClassName="w-[280px]"
           onOpenChange={(open) => {
             if (open) {
-              void refreshMicrophones({
-                probe: needsMicPermission && systemAudioInputs.length === 0,
-                autoProbeOnMissing: true,
-              });
+              void refreshMicrophones();
             }
           }}
           onChange={(val) =>
@@ -345,8 +326,7 @@ export const HostVoiceSection = memo(function HostVoiceSection({ hostId }: { hos
             size="sm"
             disabled={loading || !isOnline}
             onClick={() => {
-              lastAutoProbedSignatureRef.current = null;
-              void refreshMicrophones({ probe: true });
+              void refreshMicrophones();
               void loadConfig();
             }}
           >

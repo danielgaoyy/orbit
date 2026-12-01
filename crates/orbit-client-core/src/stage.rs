@@ -270,6 +270,7 @@ pub enum SessionBackgroundTaskKind {
     Shell,
     Wakeup,
     Queued,
+    Timer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2605,19 +2606,7 @@ fn build_coalesced_display_segments(
     Some(coalesced)
 }
 
-/// Classifies promoted session-level state-change milestone tool calls (`timer` create or
-/// `handoff_worktree`), mirroring `classifyStateChangeMilestoneTool` in `turn-delegation-split.ts`.
-pub fn is_promoted_state_change_milestone(item: &TimelineItemView) -> bool {
-    let TimelineItemView::ToolCall { detail, .. } = item else {
-        return false;
-    };
-    let ToolCallDetail::Generic {
-        tool_name,
-        arguments_json,
-    } = detail
-    else {
-        return false;
-    };
+fn normalize_tool_leaf(tool_name: &str) -> String {
     let lower = tool_name.trim().to_ascii_lowercase();
     let without_run = if let Some(rest) = lower.strip_prefix("run") {
         if rest.starts_with(char::is_whitespace) {
@@ -2649,44 +2638,27 @@ pub fn is_promoted_state_change_milestone(item: &TimelineItemView) -> bool {
             prev_ws = false;
         }
     }
+    leaf
+}
 
-    if leaf == "handoff_worktree" || leaf == "mcp_orbit_handoff_worktree" {
-        return true;
-    }
-    if leaf != "schedule" && leaf != "orbit_timer" && leaf != "mcp_orbit_orbit_timer" {
-        return false;
-    }
-    let Ok(serde_json::Value::Object(map)) =
-        serde_json::from_str::<serde_json::Value>(arguments_json)
-    else {
+fn is_timer_tool_name(tool_name: &str) -> bool {
+    matches!(
+        normalize_tool_leaf(tool_name).as_str(),
+        "schedule" | "orbit_timer" | "mcp_orbit_orbit_timer" | "schedule_wakeup"
+    )
+}
+
+/// Classifies promoted session-level state-change milestone tool calls (`handoff_worktree`),
+/// mirroring `classifyStateChangeMilestoneTool` in `turn-delegation-split.ts`.
+pub fn is_promoted_state_change_milestone(item: &TimelineItemView) -> bool {
+    let TimelineItemView::ToolCall { detail, .. } = item else {
         return false;
     };
-    if let Some(action) = map
-        .get("action")
-        .or_else(|| map.get("Action"))
-        .filter(|v| !v.is_null())
-    {
-        return action
-            .as_str()
-            .is_some_and(|s| s.trim().eq_ignore_ascii_case("create"));
-    }
-    let timed = map
-        .get("duration_seconds")
-        .or_else(|| map.get("DurationSeconds"))
-        .and_then(serde_json::Value::as_f64)
-        .is_some_and(|v| v > 0.0);
-    let scheduled = map
-        .get("cron_expression")
-        .or_else(|| map.get("CronExpression"))
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    let conditional = map
-        .get("timer_condition")
-        .or_else(|| map.get("TimerCondition"))
-        .or_else(|| map.get("condition"))
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("never"));
-    timed || scheduled || conditional
+    let ToolCallDetail::Generic { tool_name, .. } = detail else {
+        return false;
+    };
+    let leaf = normalize_tool_leaf(tool_name);
+    leaf == "handoff_worktree" || leaf == "mcp_orbit_handoff_worktree"
 }
 
 /// Computes deterministic folding and trailing-failure hints for a stage turn.
@@ -4774,6 +4746,100 @@ fn is_shell_like_text(raw: &str) -> bool {
     )
 }
 
+fn format_timer_duration_short(total_seconds: u64) -> String {
+    let secs = total_seconds.max(1);
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let minutes = secs / 60;
+    let rem_secs = secs % 60;
+    if minutes >= 60 {
+        let hours = minutes / 60;
+        let rem_min = minutes % 60;
+        return if rem_min > 0 {
+            format!("{hours}h {rem_min}m")
+        } else {
+            format!("{hours}h")
+        };
+    }
+    if rem_secs > 0 {
+        format!("{minutes}m {rem_secs}s")
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+fn extract_timer_bg_details(
+    detail: &ToolCallDetail,
+    clean_label: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let mut fallback_title: Option<String> = None;
+    let mut subtitle_parts: Vec<String> = Vec::new();
+    let mut prompt_preview: Option<String> = None;
+
+    if let ToolCallDetail::Generic { arguments_json, .. } = detail
+        && let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(arguments_json)
+    {
+        let duration_secs = map
+            .get("duration_seconds")
+            .or_else(|| map.get("DurationSeconds"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.round() as u64);
+        let cron = map
+            .get("cron_expression")
+            .or_else(|| map.get("CronExpression"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let condition = map
+            .get("timer_condition")
+            .or_else(|| map.get("TimerCondition"))
+            .or_else(|| map.get("condition"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("never"));
+        let prompt = map
+            .get("prompt")
+            .or_else(|| map.get("Prompt"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(c) = cron {
+            fallback_title = Some(truncate_with_ellipsis(&format!("Scheduled · {c}"), 48));
+            subtitle_parts.push(c.to_string());
+        } else if let Some(secs) = duration_secs {
+            let dur = format_timer_duration_short(secs);
+            fallback_title = Some(format!("Timer · {dur}"));
+            subtitle_parts.push(dur);
+        }
+        if let Some(cond) = condition {
+            subtitle_parts.push(cond.to_string());
+        }
+        if let Some(p) = prompt {
+            prompt_preview = Some(p.to_string());
+        }
+    }
+
+    if prompt_preview.is_none()
+        && let Some(lbl) = clean_label
+        && let Some((_, tail)) = lbl.split_once(',')
+        && let Some(p) = tail
+            .trim()
+            .strip_prefix("Prompt:")
+            .or_else(|| tail.trim().strip_prefix("prompt:"))
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+    {
+        prompt_preview = Some(p.to_string());
+    }
+
+    let subtitle = (!subtitle_parts.is_empty()).then(|| subtitle_parts.join(" · "));
+    (fallback_title, subtitle, prompt_preview)
+}
+
 fn format_timer_or_cron_label(label: &str) -> Option<String> {
     let trimmed = label.trim();
     if let Some(rest) = trimmed
@@ -5762,6 +5828,20 @@ pub fn derive_session_insights(
                         let clean_label =
                             bg_label.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
+                        let is_timer_bg = clean_label
+                            .is_some_and(|lbl| format_timer_or_cron_label(lbl).is_some())
+                            || matches!(
+                                detail,
+                                ToolCallDetail::Generic { tool_name, .. }
+                                    if is_timer_tool_name(tool_name)
+                            )
+                            || is_timer_tool_name(summary_title);
+                        let bg_kind = if is_timer_bg {
+                            SessionBackgroundTaskKind::Timer
+                        } else {
+                            SessionBackgroundTaskKind::Shell
+                        };
+
                         let (title, subtitle, command, output_preview) = match detail {
                             ToolCallDetail::Shell {
                                 command,
@@ -5800,21 +5880,49 @@ pub fn derive_session_insights(
                                 (title, subtitle, cmd_opt, output_preview.clone())
                             }
                             _ => {
-                                let title = summarize_background_task_title(
-                                    clean_label,
-                                    None,
-                                    summary_title,
-                                );
-                                let subtitle = if title.eq_ignore_ascii_case("Background task") {
-                                    String::new()
+                                if is_timer_bg {
+                                    let (fallback_title, timer_subtitle, timer_prompt) =
+                                        extract_timer_bg_details(detail, clean_label);
+                                    let title = if clean_label.is_some() {
+                                        summarize_background_task_title(
+                                            clean_label,
+                                            None,
+                                            summary_title,
+                                        )
+                                    } else {
+                                        fallback_title.unwrap_or_else(|| {
+                                            summarize_background_task_title(
+                                                clean_label,
+                                                None,
+                                                summary_title,
+                                            )
+                                        })
+                                    };
+                                    let subtitle = timer_subtitle
+                                        .filter(|s| !s.eq_ignore_ascii_case(&title))
+                                        .unwrap_or_else(|| "Timer".to_string());
+                                    (title, subtitle, None, timer_prompt)
                                 } else {
-                                    "Background task".to_string()
-                                };
-                                (title, subtitle, None, None)
+                                    let title = summarize_background_task_title(
+                                        clean_label,
+                                        None,
+                                        summary_title,
+                                    );
+                                    let subtitle = if title.eq_ignore_ascii_case("Background task")
+                                    {
+                                        String::new()
+                                    } else {
+                                        "Background task".to_string()
+                                    };
+                                    (title, subtitle, None, None)
+                                }
                             }
                         };
 
                         if let Some(existing) = bg_task_map.get_mut(&dedup_key) {
+                            if bg_kind == SessionBackgroundTaskKind::Timer {
+                                existing.kind = SessionBackgroundTaskKind::Timer;
+                            }
                             if !title.is_empty() && title != "Background task" {
                                 existing.title = title;
                             }
@@ -5839,7 +5947,7 @@ pub fn derive_session_insights(
                                 dedup_key.clone(),
                                 SessionBackgroundTaskView {
                                     id: format!("bg:{dedup_key}"),
-                                    kind: SessionBackgroundTaskKind::Shell,
+                                    kind: bg_kind,
                                     title,
                                     subtitle,
                                     status: SessionBackgroundTaskStatus::Running,
@@ -9132,7 +9240,8 @@ Log: file:///tmp/spoofed.log\n";
                 .is_worked_only_foldable
         );
 
-        // 7. With promoted milestone (timer create & handoff_worktree) -> false
+        // 7. Timers stay folded inside step groups -> `is_worked_only_foldable == true`,
+        //    while promoted `handoff_worktree` milestones keep -> false.
         let with_timer = vec![
             make_simple_prompt(1, "Arm timer"),
             make_read_tool_step(2),
@@ -9151,7 +9260,7 @@ Log: file:///tmp/spoofed.log\n";
         ];
         let (turns, _, _, _) = process_timeline_for_stage(&with_timer, Some("/repo"));
         assert!(
-            !turns[0]
+            turns[0]
                 .fold_hint
                 .as_ref()
                 .expect("hint")
@@ -9893,7 +10002,8 @@ Log: file:///tmp/spoofed.log\n";
         assert_eq!(meta.source_title.as_deref(), Some("Reviewer"));
         assert_eq!(meta.event.as_deref(), Some("review"));
 
-        // 4. Timer milestone with `"action": null, "duration_seconds": 5`
+        // 4. Timers stay folded inside step groups (no longer promoted as external milestones),
+        //    while worktree handoff remains a promoted milestone.
         let timer_tool = make_tool(
             2,
             ToolCallStatus::Completed,
@@ -9905,7 +10015,132 @@ Log: file:///tmp/spoofed.log\n";
             Vec::new(),
             2_000,
         );
-        assert!(is_promoted_state_change_milestone(&timer_tool));
+        assert!(!is_promoted_state_change_milestone(&timer_tool));
+
+        let handoff_tool = make_tool(
+            3,
+            ToolCallStatus::Completed,
+            "Handoff worktree",
+            ToolCallDetail::Generic {
+                tool_name: "mcp_orbit_handoff_worktree".into(),
+                arguments_json: r#"{"direction":"worktree_to_local"}"#.into(),
+            },
+            Vec::new(),
+            3_000,
+        );
+        assert!(is_promoted_state_change_milestone(&handoff_tool));
+    }
+
+    #[test]
+    fn derive_session_insights_classifies_schedule_timer_background_task_as_timer_kind() {
+        let make_timer_card = |is_bg_waiting: bool, status_label: &str| AgentCardView {
+            agent_id: "ag_timer".into(),
+            workspace_id: "ws_1".into(),
+            cwd: "/repo".into(),
+            title: "Timer session".into(),
+            provider: orbit_protocol::ProviderKind::Antigravity,
+            provider_label: "Antigravity".into(),
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: orbit_protocol::SessionMode::Default,
+            status: if is_bg_waiting {
+                orbit_protocol::AgentStatus::AutonomousWakeup {
+                    turn_id: "bgwait_timer".into(),
+                    source: "waiting:1 timer".into(),
+                }
+            } else {
+                orbit_protocol::AgentStatus::Idle
+            },
+            status_label: status_label.into(),
+            is_running: false,
+            is_awaiting_permission: false,
+            has_background_tasks: is_bg_waiting,
+            has_armed_timers: is_bg_waiting,
+            has_running_subagents: false,
+            attention: orbit_protocol::AttentionState::None,
+            latest_seq: 11,
+            seen_seq: 11,
+            read_seq: 11,
+            is_unread: false,
+            is_pinned: false,
+            archived_at_rfc3339: None,
+            created_at_rfc3339: None,
+            last_human_prompt_at_rfc3339: None,
+            updated_at_rfc3339: "2026-12-01T00:00:00Z".into(),
+            parent_agent_id: None,
+            parent_host_id: None,
+            profile_id: None,
+            background: false,
+            auto_archive: false,
+            labels: HashMap::new(),
+            queued_prompts: Vec::new(),
+            rejected_queue_ids: Vec::new(),
+            handle: None,
+            cluster_suggestion: None,
+            worktree_branch: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        };
+
+        let cur = make_timer_card(true, "Waiting for 1 timer");
+        let running_timer = vec![TimelineItemView::ToolCall {
+            seq: 10,
+            turn_id: None,
+            call_id: "call_sched_1".into(),
+            status: ToolCallStatus::Running,
+            summary_title: "Run schedule".into(),
+            detail: ToolCallDetail::Generic {
+                tool_name: "Run schedule".into(),
+                arguments_json:
+                    r#"{"DurationSeconds":300,"Prompt":"Check CI pipeline","TimerCondition":"any"}"#
+                        .into(),
+            },
+            background_task: Some(orbit_protocol::BackgroundTaskInfo {
+                task_id: Some("sess/task-5357".into()),
+                label: Some("Timer: 5m, Prompt: Check CI pipeline".into()),
+                log_path: None,
+            }),
+            step_descriptor: None,
+            diff_files: Vec::new(),
+            timestamp_ms: Some(1_000),
+        }];
+
+        let insights = derive_session_insights(&running_timer, Some("/repo"), Some(&cur), &[], &[]);
+        assert_eq!(insights.background_tasks.len(), 1);
+        let task = &insights.background_tasks[0];
+        assert_eq!(task.kind, SessionBackgroundTaskKind::Timer);
+        assert_eq!(task.title, "Timer · 5m · Check CI pipeline");
+        assert_eq!(task.output_preview.as_deref(), Some("Check CI pipeline"));
+        assert_eq!(task.subtitle, "5m · any");
+
+        // When the timer completes, it clears cleanly from active background_tasks.
+        let mut completed_timer = running_timer;
+        completed_timer.push(TimelineItemView::ToolCall {
+            seq: 11,
+            turn_id: None,
+            call_id: "call_sched_1".into(),
+            status: ToolCallStatus::Completed,
+            summary_title: "Run schedule".into(),
+            detail: ToolCallDetail::Generic {
+                tool_name: "schedule".into(),
+                arguments_json: "{}".into(),
+            },
+            background_task: Some(orbit_protocol::BackgroundTaskInfo {
+                task_id: Some("sess/task-5357".into()),
+                label: Some("Timer: 5m".into()),
+                log_path: None,
+            }),
+            step_descriptor: None,
+            diff_files: Vec::new(),
+            timestamp_ms: Some(301_000),
+        });
+        let idle = make_timer_card(false, "Idle");
+        let settled_insights =
+            derive_session_insights(&completed_timer, Some("/repo"), Some(&idle), &[], &[]);
+        assert!(settled_insights.background_tasks.is_empty());
     }
 
     #[test]

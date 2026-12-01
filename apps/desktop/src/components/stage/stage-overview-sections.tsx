@@ -350,17 +350,32 @@ export const OverviewBackgroundTaskRow = memo(function OverviewBackgroundTaskRow
   task,
   isExpanded,
   onToggleExpand,
+  onStop,
+  stopping = false,
 }: {
   hostId: string;
   cwd: string;
   task: SessionBackgroundTaskView;
   isExpanded: boolean;
   onToggleExpand: (taskId: string) => void;
+  onStop?: () => void;
+  stopping?: boolean;
 }) {
   const { t } = useI18n();
+  const isTimer = task.kind === "timer";
   const cleanPreview = cleanBackgroundOutputPreview(task.output_preview);
-  const hasDetails = Boolean(task.command || cleanPreview || task.log_path);
+  const timerSubtitle =
+    isTimer &&
+    task.subtitle &&
+    task.subtitle !== "Timer" &&
+    task.subtitle !== "Background task" &&
+    task.subtitle !== task.title
+      ? task.subtitle
+      : null;
+  const hasDetails = Boolean(task.command || cleanPreview || task.log_path || timerSubtitle);
   const hasLogAction = Boolean(task.log_path);
+  const hasStopAction = Boolean(onStop && task.status === "running");
+  const hasHoverActions = hasLogAction || hasStopAction;
 
   return (
     <div
@@ -383,7 +398,9 @@ export const OverviewBackgroundTaskRow = memo(function OverviewBackgroundTaskRow
           )}
         >
           <span className="flex size-[14px] shrink-0 items-center justify-center">
-            {task.status === "running" ? (
+            {isTimer ? (
+              <Timer className="text-signal-info size-[13px] shrink-0 stroke-[1.8]" />
+            ) : task.status === "running" ? (
               <span className="bg-signal-success size-[6px] rounded-full" />
             ) : (
               <Clock className="text-ink-muted size-[13px] stroke-[1.7]" />
@@ -398,7 +415,7 @@ export const OverviewBackgroundTaskRow = memo(function OverviewBackgroundTaskRow
           <div
             className={cn(
               "shrink-0 pr-2 transition-opacity duration-150",
-              hasLogAction &&
+              hasHoverActions &&
                 (isExpanded
                   ? "opacity-0"
                   : "group-focus-within/bgtask:opacity-0 group-hover/bgtask:opacity-0"),
@@ -411,29 +428,42 @@ export const OverviewBackgroundTaskRow = memo(function OverviewBackgroundTaskRow
           </div>
         )}
 
-        {hasLogAction && (
+        {hasHoverActions && (
           <div
             className={cn(
-              "bg-[var(--overview-surface,var(--surface-raised))] border-border-subtle absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center rounded-[7px] border p-0.5 shadow-xs transition-opacity duration-150 motion-reduce:transition-none",
+              "bg-[var(--overview-surface,var(--surface-raised))] border-border-subtle absolute top-1/2 right-1.5 flex -translate-y-1/2 items-center gap-0.5 rounded-[7px] border p-0.5 shadow-xs transition-opacity duration-150 motion-reduce:transition-none",
               isExpanded
                 ? "pointer-events-auto opacity-100"
                 : "pointer-events-none opacity-0 group-focus-within/bgtask:pointer-events-auto group-focus-within/bgtask:opacity-100 group-hover/bgtask:pointer-events-auto group-hover/bgtask:opacity-100",
             )}
           >
-            <IconButton
-              size="xs"
-              tooltip={t("overview.openLog")}
-              onClick={() => {
-                if (task.log_path) {
-                  orbitActions.openFileInSidePanel(task.log_path, {
-                    hostId,
-                    cwd,
-                  });
-                }
-              }}
-            >
-              <ArrowUpRight className="size-3" />
-            </IconButton>
+            {hasLogAction && (
+              <IconButton
+                size="xs"
+                tooltip={t("overview.openLog")}
+                onClick={() => {
+                  if (task.log_path) {
+                    orbitActions.openFileInSidePanel(task.log_path, {
+                      hostId,
+                      cwd,
+                    });
+                  }
+                }}
+              >
+                <ArrowUpRight className="size-3" />
+              </IconButton>
+            )}
+            {hasStopAction && (
+              <IconButton
+                size="xs"
+                tone="danger"
+                tooltip={t("overview.stopBackgroundTasksTooltip")}
+                disabled={stopping}
+                onClick={onStop}
+              >
+                <Square className="size-[9px] fill-current" />
+              </IconButton>
+            )}
           </div>
         )}
       </div>
@@ -446,18 +476,31 @@ export const OverviewBackgroundTaskRow = memo(function OverviewBackgroundTaskRow
           inert={!isExpanded}
         >
           <div className="orbit-collapse-inner">
-            <div className="selectable-text flex flex-col gap-1.5 px-2.5 pt-0.5 pb-2 font-mono text-[11px] leading-relaxed">
+            <div
+              className={cn(
+                "selectable-text flex flex-col gap-1.5 px-2.5 pt-0.5 pb-2 text-[11px] leading-relaxed",
+                !isTimer && "font-mono",
+              )}
+            >
+              {timerSubtitle && (
+                <div className="text-ink-tertiary font-mono text-[11px]">{timerSubtitle}</div>
+              )}
               {task.command && (
-                <div className="text-ink-secondary break-all whitespace-pre-wrap">
+                <div className="text-ink-secondary font-mono break-all whitespace-pre-wrap">
                   <span className="text-ink-muted select-none">$ </span>
                   {task.command}
                 </div>
               )}
-              {cleanPreview && (
-                <pre className="text-ink-tertiary max-h-[88px] overflow-hidden break-words whitespace-pre-wrap">
-                  {cleanPreview.slice(0, 320)}
-                </pre>
-              )}
+              {cleanPreview &&
+                (isTimer ? (
+                  <p className="text-ink-secondary max-h-[88px] overflow-hidden text-[13px] leading-[1.45] break-words whitespace-pre-wrap">
+                    {cleanPreview.slice(0, 320)}
+                  </p>
+                ) : (
+                  <pre className="text-ink-tertiary max-h-[88px] overflow-hidden break-words whitespace-pre-wrap">
+                    {cleanPreview.slice(0, 320)}
+                  </pre>
+                ))}
             </div>
           </div>
         </div>

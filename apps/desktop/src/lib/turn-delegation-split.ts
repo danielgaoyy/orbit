@@ -1,5 +1,9 @@
 import { DEFAULT_LOCALE, translate, type OrbitLocale } from "./i18n/index.ts";
-import { formatDurationCompact, formatThoughtSummaryLabel } from "./timeline-coalesce.ts";
+import {
+  formatThoughtSummaryLabel,
+  formatTimerToolLabel,
+  parseTimerToolCall,
+} from "./timeline-coalesce.ts";
 import {
   extractCleanAgentMessageBody,
   extractDirectAgentMessagePresentation,
@@ -268,25 +272,11 @@ function milestoneArgs(raw: string): Record<string, unknown> | null {
   }
 }
 
-export function classifyStateChangeMilestoneTool(toolName: string, rawArgs = ""): "timer" | "handoff" | null {
+export function classifyStateChangeMilestoneTool(toolName: string, _rawArgs = ""): "handoff" | null {
   const leaf = toolName.trim().toLowerCase().replace(/^run\s+/, "")
     .split(/[:/.]|__/).at(-1)?.trim().replace(/\s+/g, "_");
   if (leaf === "handoff_worktree" || leaf === "mcp_orbit_handoff_worktree") return "handoff";
-  if (leaf !== "schedule" && leaf !== "orbit_timer" && leaf !== "mcp_orbit_orbit_timer") return null;
-  const args = milestoneArgs(rawArgs);
-  if (!args) return null;
-  const action = args.action ?? args.Action;
-  if (action != null) {
-    return typeof action === "string" && action.trim().toLowerCase() === "create" ? "timer" : null;
-  }
-  // Older provider schedule calls omit the action and carry the schedule itself.
-  const seconds = args.duration_seconds ?? args.DurationSeconds;
-  const cron = args.cron_expression ?? args.CronExpression;
-  const condition = args.timer_condition ?? args.TimerCondition ?? args.condition;
-  const timed = typeof seconds === "number" && seconds > 0;
-  const scheduled = typeof cron === "string" && cron.trim().length > 0;
-  const conditional = typeof condition === "string" && /\S/.test(condition) && condition.trim().toLowerCase() !== "never";
-  return timed || scheduled || conditional ? "timer" : null;
+  return null;
 }
 
 function stableTimelineItemKey(item: TimelineItemView): string {
@@ -334,13 +324,14 @@ export function isSubagentOrMessageToolCall(
 }
 
 /**
- * Returns true when a timeline item is a session-level state-change milestone (`orbit_timer`
- * create, `schedule`, or `handoff_worktree`) promoted out of folded work groups.
+ * Returns true when a timeline item is a session-level state-change milestone (`handoff_worktree`)
+ * promoted out of folded work groups.
  *
  * Outgoing subagent dispatches (`invoke_subagent`, `create_agent`, `spawn_workspace_peer`,
- * `detail.kind === "subagent"`) and outgoing inter-agent messages (`send_message`,
- * `send_agent_prompt`, `message_peer`) stay folded inside regular step groups (aligned with
- * Codex / Antigravity) so work blocks are never fragmented by standalone rows.
+ * `detail.kind === "subagent"`), outgoing inter-agent messages (`send_message`,
+ * `send_agent_prompt`, `message_peer`), and timers (`schedule`, `orbit_timer`) stay folded
+ * inside regular step groups (aligned with Claude / Codex / Antigravity) so work blocks and
+ * completed-turn `Worked for` folds are never fragmented by standalone rows.
  */
 export function isDelegationMilestoneToolCall(
   item: TimelineItemView,
@@ -440,7 +431,7 @@ export function extractFallbackDispatchCall(
 
 /**
  * Extracts concise milestone metadata for session-level state-changing tools
- * (`schedule`, `orbit_timer`, `handoff_worktree`) surfaced outside folded step groups.
+ * (`handoff_worktree`) surfaced outside folded step groups.
  */
 export function extractStateChangeMilestoneCall(
   item: ToolCallTimelineItem,
@@ -451,20 +442,10 @@ export function extractStateChangeMilestoneCall(
   if (!kind) return null;
 
   const t = translate.bind(null, locale);
-  let label = t(kind === "timer" ? "stage.timerArmed" : "stage.handoffWorktree");
+  let label = t("stage.handoffWorktree");
   let preview = "";
   const args = milestoneArgs(item.detail.arguments_json);
-  if (args && kind === "timer") {
-    const seconds = args.duration_seconds ?? args.DurationSeconds;
-    const cron = args.cron_expression ?? args.CronExpression;
-    if (typeof cron === "string" && cron.trim()) {
-      label = t("stage.timerScheduled", { cron: cron.trim() });
-    } else if (typeof seconds === "number" && seconds > 0) {
-      label = t("stage.timerDuration", { duration: formatDurationCompact(seconds * 1000, locale) });
-    }
-    const prompt = args.prompt ?? args.Prompt;
-    preview = typeof prompt === "string" ? prompt.trim() : "";
-  } else if (args) {
+  if (args) {
     const direction = t(args.direction === "local_to_worktree" ? "stage.localToWorktree" : "stage.worktreeToLocal");
     label = t(args.dry_run === true ? "stage.handoffPreview" : "stage.handoff", { direction });
     preview = typeof args.branch === "string" ? args.branch.trim() : "";
@@ -656,6 +637,10 @@ function summarizeSingleToolCall(item: ToolCallTimelineItem, locale: OrbitLocale
     case "subagent":
       return withFailed(t("stage.ranAgent"));
     case "generic": {
+      const parsedTimer = parseTimerToolCall(item.detail.tool_name, item.detail.arguments_json);
+      if (parsedTimer) {
+        return withFailed(formatTimerToolLabel(parsedTimer, locale));
+      }
       const parsed = parseGenericToolName(item.detail.tool_name);
       if (parsed.serverName) {
         return withFailed(t("stage.usedIntegration", { name: parsed.serverName }));
@@ -715,6 +700,10 @@ function buildLiveStepStatus(item: TimelineItemView | undefined, locale: OrbitLo
         ];
       }
       case "generic": {
+        const parsedTimer = parseTimerToolCall(item.detail.tool_name, item.detail.arguments_json);
+        if (parsedTimer) {
+          return [formatTimerToolLabel(parsedTimer, locale), null];
+        }
         const parsed = parseGenericToolName(item.detail.tool_name);
         const name = parsed.serverName || (item.detail.tool_name.trim() && parsed.displayLabel);
         return [name ? t("stage.usingNamedTool", { name }) : t("stage.usingTool"), null];

@@ -546,3 +546,147 @@ export function computeMissionDiffTotals(
   }
   return { additions, deletions };
 }
+
+export const ACTIVITY_BACKOFF_SCHEDULE_MS = [5_000, 15_000, 60_000] as const;
+
+/**
+ * Computes a trigger signature for refreshing `listPersonalAgentActivity`.
+ *
+ * Strictly tracks only signals that can actually change the Personal Agent's activity log:
+ * pending permissions, total agent count, running/awaiting counts, and the Personal Agent's
+ * own `latest_seq`. Excludes unrelated child/sibling agents' `latest_seq` so high-frequency
+ * token streaming elsewhere on the host never triggers an RPC storm.
+ */
+export function computeActivityTriggerSignature(
+  hostDetails: Readonly<Record<string, HostDetailView>>,
+  personalAgent?: PersonalAgentIdentity | null,
+): string {
+  const parts: string[] = [];
+  for (const [hostId, detail] of Object.entries(hostDetails)) {
+    const permIds = (detail.pending_permissions ?? [])
+      .map((p) => `${p.agent_id}:${p.request_id}:${p.router_recommendation?.decision ?? ""}`)
+      .join(",");
+    let paLatestSeq = 0;
+    let runningCount = 0;
+    let awaitingCount = 0;
+    for (const ag of detail.agents) {
+      if (personalAgent && personalAgent.hostId === hostId && ag.agent_id === personalAgent.agentId) {
+        paLatestSeq = ag.latest_seq;
+      }
+      if (ag.is_running) runningCount += 1;
+      if (ag.is_awaiting_permission) awaitingCount += 1;
+    }
+    parts.push(
+      `${hostId}|${permIds}|${detail.agents.length}|${paLatestSeq}|${runningCount}|${awaitingCount}`,
+    );
+  }
+  return parts.sort().join(";");
+}
+
+/**
+ * Captures the host connection/version epoch so protocol-unsupported pauses and failure
+ * backoffs automatically reset when a host reconnects or upgrades its daemon.
+ */
+export function getHostActivityEpoch(detail: HostDetailView | undefined): string {
+  const host = detail?.host;
+  if (!host) return "";
+  return `${host.connection_state}|${host.daemon_version ?? ""}|${host.daemon_protocol_version ?? ""}`;
+}
+
+export function isUnsupportedPersonalAgentActivityError(error: unknown): boolean {
+  const text =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : String(error ?? "");
+  const lower = text.toLowerCase();
+  if (lower.includes("unknown variant")) {
+    return (
+      lower.includes("list_personal_agent_activity") ||
+      lower.includes("wiremessage") ||
+      lower.includes("wire_message")
+    );
+  }
+  return (
+    (lower.includes("unsupported") ||
+      lower.includes("not supported") ||
+      lower.includes("unimplemented")) &&
+    (lower.includes("list_personal_agent_activity") ||
+      lower.includes("personal_agent_activity") ||
+      lower.includes("personal agent activity"))
+  );
+}
+
+export interface HostActivityBackoffEntry {
+  readonly consecutiveFailures: number;
+  readonly nextAllowedAtMs: number;
+  readonly unsupported: boolean;
+  readonly hostEpoch: string;
+}
+
+export function createActivityFetchBackoffController(
+  scheduleMs: readonly number[] = ACTIVITY_BACKOFF_SCHEDULE_MS,
+) {
+  const byHost = new Map<string, HostActivityBackoffEntry>();
+
+  return {
+    reconcileHostEpoch(hostId: string, hostEpoch: string): boolean {
+      const existing = byHost.get(hostId);
+      if (!existing || existing.hostEpoch === hostEpoch) return false;
+      byHost.delete(hostId);
+      return true;
+    },
+    canFetch(hostId: string, nowMs: number, options?: { force?: boolean }): boolean {
+      const existing = byHost.get(hostId);
+      if (!existing) return true;
+      if (options?.force) return true;
+      if (existing.unsupported) return false;
+      return nowMs >= existing.nextAllowedAtMs;
+    },
+    getDelayMs(hostId: string, nowMs: number): number | null {
+      const existing = byHost.get(hostId);
+      if (!existing) return 0;
+      if (existing.unsupported) return null;
+      return Math.max(0, existing.nextAllowedAtMs - nowMs);
+    },
+    recordSuccess(hostId: string): void {
+      byHost.delete(hostId);
+    },
+    recordFailure(
+      hostId: string,
+      error: unknown,
+      nowMs: number,
+      hostEpoch: string,
+    ): HostActivityBackoffEntry {
+      const prev = byHost.get(hostId);
+      const consecutiveFailures = (prev?.consecutiveFailures ?? 0) + 1;
+      if (isUnsupportedPersonalAgentActivityError(error)) {
+        const next: HostActivityBackoffEntry = {
+          consecutiveFailures,
+          nextAllowedAtMs: Number.POSITIVE_INFINITY,
+          unsupported: true,
+          hostEpoch,
+        };
+        byHost.set(hostId, next);
+        return next;
+      }
+      const idx = Math.min(consecutiveFailures - 1, Math.max(0, scheduleMs.length - 1));
+      const delay = scheduleMs[idx] ?? 5_000;
+      const next: HostActivityBackoffEntry = {
+        consecutiveFailures,
+        nextAllowedAtMs: nowMs + delay,
+        unsupported: false,
+        hostEpoch,
+      };
+      byHost.set(hostId, next);
+      return next;
+    },
+    getState(hostId: string): HostActivityBackoffEntry | null {
+      return byHost.get(hostId) ?? null;
+    },
+    reset(): void {
+      byHost.clear();
+    },
+  };
+}

@@ -3,7 +3,7 @@
 //! - Queries GitHub Releases (`<ORBIT_GITHUB_REPO>/releases/latest`, defaulting to [`orbit_protocol::DEFAULT_GITHUB_REPO`])
 //! - Streams release artifact with live MB/MB progress to the UI
 //! - On macOS: mounts `.dmg` silently, replaces `/Applications/Orbit.app` (or current `.app` bundle)
-//!   via `ditto`, runs `xattr -cr` automatically so Gatekeeper never blocks launch, unmounts, and relaunches!
+//!   via `ditto`, runs `xattr -dr com.apple.quarantine` automatically so Gatekeeper never blocks launch, unmounts, and relaunches!
 //! - On Windows: downloads the NSIS `.exe` installer and launches it cleanly!
 //! - On Linux: extracts/installs `.deb` binary in place (or via `sudo -n dpkg -i`) and relaunches!
 
@@ -952,7 +952,7 @@ async fn update_macos_dmg_and_relaunch(
             rm -rf \"$DEST\"
             ditto {sq_src_app} \"$DEST\"
           fi
-          xattr -cr \"$DEST\" 2>/dev/null || true
+          xattr -dr com.apple.quarantine \"$DEST\" 2>/dev/null || true
           if [ -x \"$DEST/Contents/MacOS/orbit\" ] && [ -d \"$HOME/.orbit\" ]; then
             PLIST=\"$HOME/Library/LaunchAgents/dev.orbit.daemon.plist\"
             if [ ! -f \"$PLIST\" ] || ! grep -q '/target/debug/' \"$PLIST\" 2>/dev/null; then

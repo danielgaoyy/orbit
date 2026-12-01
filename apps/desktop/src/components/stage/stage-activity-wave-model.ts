@@ -2,6 +2,7 @@ import { type OrbitLocale, translate } from "../../lib/i18n/index.ts";
 
 export interface StageActivityBackgroundTaskSummary {
   readonly id: string;
+  readonly kind?: "shell" | "wakeup" | "queued" | "timer";
   readonly title?: string | null;
   readonly command?: string | null;
 }
@@ -87,6 +88,15 @@ function formatConciseTaskHint(task: StageActivityBackgroundTaskSummary | undefi
   return `${raw.slice(0, MAX_SECONDARY_HINT_CHARS - 1).trimEnd()}…`;
 }
 
+function isTimerBackgroundTask(task: StageActivityBackgroundTaskSummary): boolean {
+  if (task.kind === "timer") return true;
+  if (task.kind === "wakeup") {
+    const title = task.title?.trim() ?? "";
+    if (/\btimers?\b/i.test(title)) return true;
+  }
+  return false;
+}
+
 /**
  * Summarizes live background dependencies affecting a conversation viewport into a single
  * calm status line aligned with `StageOverviewPanel`.
@@ -95,6 +105,10 @@ function formatConciseTaskHint(task: StageActivityBackgroundTaskSummary | undefi
  * suppresses non-blocking background items (running subagents, background tasks, timers,
  * standalone goals) so the stream never stacks a second animated status row beneath the live
  * step disclosure; blocking `awaiting_permission` subagents always surface immediately.
+ *
+ * Native `schedule` background tasks (`kind === "timer"`) and synthetic timer wakeup rows
+ * are merged & deduplicated with `armedTimersCount` (`conditional_timers`) so timers are
+ * never double-counted or duplicated as both "background task running" and "timer waiting".
  */
 export function summarizeStageLiveActivity(
   input: StageLiveActivityInput,
@@ -106,8 +120,11 @@ export function summarizeStageLiveActivity(
     ? 0
     : Math.max(0, Math.floor(input.runningSubagentsCount));
   const bgTasks = isForegroundRunning ? [] : input.runningBackgroundTasks;
-  const bgCount = bgTasks.length;
-  const armedTimers = isForegroundRunning ? 0 : Math.max(0, Math.floor(input.armedTimersCount));
+  const timerBgTasks = bgTasks.filter(isTimerBackgroundTask);
+  const nonTimerBgTasks = bgTasks.filter((task) => !isTimerBackgroundTask(task));
+  const bgCount = nonTimerBgTasks.length;
+  const conditionalTimers = isForegroundRunning ? 0 : Math.max(0, Math.floor(input.armedTimersCount));
+  const armedTimers = Math.max(conditionalTimers, timerBgTasks.length);
   const showGoal =
     !isForegroundRunning &&
     input.hasActiveGoal &&
@@ -172,17 +189,32 @@ export function summarizeStageLiveActivity(
 
   if (parts.length === 0) return null;
 
+  const soleConcreteTimer =
+    bgCount === 0 &&
+    runningSubagents === 0 &&
+    awaitingSubagents === 0 &&
+    armedTimers === 1 &&
+    timerBgTasks.length === 1 &&
+    timerBgTasks[0]?.kind === "timer"
+      ? timerBgTasks[0]
+      : undefined;
   const secondaryHint =
-    bgCount === 1 && runningSubagents === 0 && awaitingSubagents === 0
-      ? formatConciseTaskHint(bgTasks[0])
-      : null;
+    bgCount === 1 && runningSubagents === 0 && awaitingSubagents === 0 && armedTimers === 0
+      ? formatConciseTaskHint(nonTimerBgTasks[0])
+      : soleConcreteTimer
+        ? formatConciseTaskHint(soleConcreteTimer)
+        : null;
 
   const primarySection: StageLiveActivitySummary["primarySection"] =
     awaitingSubagents > 0 || runningSubagents > 0
       ? "subagents"
       : bgCount > 0
         ? "tasks"
-        : "goals";
+        : conditionalTimers > 0
+          ? "goals"
+          : timerBgTasks.length > 0
+            ? "tasks"
+            : "goals";
 
   return {
     parts,

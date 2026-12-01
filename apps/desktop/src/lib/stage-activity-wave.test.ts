@@ -291,6 +291,81 @@ describe("summarizeStageLiveActivity", () => {
     assert.equal(two.soleActive, null);
     assert.equal(two.firstActive, awaiting);
   });
+
+  it("merges and deduplicates native schedule timer background tasks with conditional_timers", () => {
+    // 1. Native `schedule` timer (kind="timer") alone surfaces as "1 timer waiting" with concise hint
+    //    and routes Overview clicks to "tasks" (where OverviewBackgroundTaskRow renders it), NOT "1 background task running".
+    const nativeOnly = summarizeStageLiveActivity(
+      {
+        runningSubagentsCount: 0,
+        awaitingSubagentsCount: 0,
+        runningBackgroundTasks: [{ id: "bg:task-1", kind: "timer", title: "Timer · 5m" }],
+        armedTimersCount: 0,
+        hasActiveGoal: false,
+        isForegroundRunning: false,
+      },
+      "en",
+    );
+    assert.equal(nativeOnly?.text, "1 timer waiting");
+    assert.equal(nativeOnly?.secondaryHint, "Timer · 5m");
+    assert.equal(nativeOnly?.primarySection, "tasks");
+    assert.deepEqual(nativeOnly?.parts.map((p) => p.kind), ["timers"]);
+
+    const nativeOnlyZh = summarizeStageLiveActivity(
+      {
+        runningSubagentsCount: 0,
+        awaitingSubagentsCount: 0,
+        runningBackgroundTasks: [{ id: "bg:task-1", kind: "timer", title: "Timer · 5m" }],
+        armedTimersCount: 0,
+        hasActiveGoal: false,
+        isForegroundRunning: false,
+      },
+      "zh-CN",
+    );
+    assert.equal(nativeOnlyZh?.text, "1 个定时器等待中");
+    assert.equal(nativeOnlyZh?.secondaryHint, "Timer · 5m");
+
+    // 2. Native timer + conditional_timer (orbit_timer) or synthetic wakeup timer never double-count
+    //    or stack "1 background task running · 1 timer waiting".
+    const dedupBoth = summarizeStageLiveActivity({
+      runningSubagentsCount: 0,
+      awaitingSubagentsCount: 0,
+      runningBackgroundTasks: [{ id: "bg:task-1", kind: "timer", title: "Timer · 5m" }],
+      armedTimersCount: 1,
+      hasActiveGoal: false,
+      isForegroundRunning: false,
+    });
+    assert.equal(dedupBoth?.text, "1 timer waiting");
+    assert.deepEqual(dedupBoth?.parts.map((p) => p.kind), ["timers"]);
+    assert.equal(dedupBoth?.primarySection, "goals");
+
+    const dedupWakeupFallback = summarizeStageLiveActivity({
+      runningSubagentsCount: 0,
+      awaitingSubagentsCount: 0,
+      runningBackgroundTasks: [{ id: "wakeup:ag_1", kind: "wakeup", title: "Waiting for 1 timer" }],
+      armedTimersCount: 1,
+      hasActiveGoal: false,
+      isForegroundRunning: false,
+    });
+    assert.equal(dedupWakeupFallback?.text, "1 timer waiting");
+    assert.equal(dedupWakeupFallback?.secondaryHint, null);
+
+    // 3. A shell background task alongside a native timer shows each cleanly once.
+    const mixed = summarizeStageLiveActivity({
+      runningSubagentsCount: 0,
+      awaitingSubagentsCount: 0,
+      runningBackgroundTasks: [
+        { id: "bg:shell-1", kind: "shell", title: "Run cargo test" },
+        { id: "bg:timer-1", kind: "timer", title: "Timer · 5m" },
+      ],
+      armedTimersCount: 0,
+      hasActiveGoal: false,
+      isForegroundRunning: false,
+    });
+    assert.equal(mixed?.text, "1 background task running · 1 timer waiting");
+    assert.equal(mixed?.secondaryHint, null);
+    assert.equal(mixed?.primarySection, "tasks");
+  });
 });
 
 describe("StageActivityWave SSR rendering and interactions", () => {

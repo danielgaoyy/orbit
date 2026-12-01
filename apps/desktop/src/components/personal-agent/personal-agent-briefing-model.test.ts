@@ -10,13 +10,18 @@ import type {
   RouterHostCapabilities,
 } from "../../lib/orbit-ipc.ts";
 import {
+  ACTIVITY_BACKOFF_SCHEDULE_MS,
   type LiveBriefingAgentCard,
   buildDefaultRouterConfig,
+  computeActivityTriggerSignature,
   computeSinceLastVisitSummary,
+  createActivityFetchBackoffController,
   filterActivityForPersonalAgent,
   findLiveBriefingGoal,
   findLiveBriefingTimer,
   formatBriefingElapsed,
+  getHostActivityEpoch,
+  isUnsupportedPersonalAgentActivityError,
   partitionBriefingWorkers,
   resolveEffectiveBriefingWorkerStatus,
   selectRecommendedRouterHost,
@@ -798,5 +803,137 @@ describe("personal-agent-briefing-model", () => {
     assert.equal(findLiveBriefingGoal(doneGoalItem, hostDetails), null);
     assert.equal(findLiveBriefingTimer(armedTimerItem, hostDetails)?.timer_id, "tm_armed");
     assert.equal(findLiveBriefingTimer(firedTimerItem, hostDetails), null);
+  });
+
+  it("ignores unrelated child latest_seq churn in computeActivityTriggerSignature while tracking relevant changes", () => {
+    const pa = { hostId: "h_mac", agentId: "pa_1" };
+    const makeDetails = (overrides: {
+      paSeq?: number;
+      workerSeq?: number;
+      workerRunning?: boolean;
+      workerAwaiting?: boolean;
+      pendingCount?: number;
+      extraWorker?: boolean;
+    }): Record<string, HostDetailView> => ({
+      h_mac: {
+        host: {
+          host_id: "h_mac",
+          connection_state: "online",
+          daemon_version: "0.11.16",
+          daemon_protocol_version: 2,
+        } as unknown as HostDetailView["host"],
+        agents: [
+          makeLiveAgent({ agent_id: "pa_1", latest_seq: overrides.paSeq ?? 10 }),
+          makeLiveAgent({
+            agent_id: "ag_worker",
+            latest_seq: overrides.workerSeq ?? 100,
+            is_running: overrides.workerRunning ?? true,
+            is_awaiting_permission: overrides.workerAwaiting ?? false,
+          }),
+          ...(overrides.extraWorker
+            ? [makeLiveAgent({ agent_id: "ag_worker_2", latest_seq: 1 })]
+            : []),
+        ],
+        pending_permissions:
+          (overrides.pendingCount ?? 0) > 0
+            ? ([
+                {
+                  agent_id: "ag_worker",
+                  request_id: "perm_1",
+                  router_recommendation: { decision: "allow" },
+                },
+              ] as unknown as HostDetailView["pending_permissions"])
+            : [],
+      } as unknown as HostDetailView,
+    });
+
+    const baseSig = computeActivityTriggerSignature(makeDetails({ workerSeq: 100 }), pa);
+    // Streaming token/tool updates on unrelated subagents MUST NOT change signature.
+    assert.equal(
+      computeActivityTriggerSignature(makeDetails({ workerSeq: 101 }), pa),
+      baseSig,
+    );
+    assert.equal(
+      computeActivityTriggerSignature(makeDetails({ workerSeq: 9999 }), pa),
+      baseSig,
+    );
+
+    // Personal Agent's own latest_seq, running/awaiting counts, agent count, and pending permissions DO trigger refresh.
+    assert.notEqual(
+      computeActivityTriggerSignature(makeDetails({ paSeq: 11 }), pa),
+      baseSig,
+    );
+    assert.notEqual(
+      computeActivityTriggerSignature(makeDetails({ workerRunning: false }), pa),
+      baseSig,
+    );
+    assert.notEqual(
+      computeActivityTriggerSignature(makeDetails({ workerAwaiting: true }), pa),
+      baseSig,
+    );
+    assert.notEqual(
+      computeActivityTriggerSignature(makeDetails({ pendingCount: 1 }), pa),
+      baseSig,
+    );
+    assert.notEqual(
+      computeActivityTriggerSignature(makeDetails({ extraWorker: true }), pa),
+      baseSig,
+    );
+  });
+
+  it("applies per-host exponential backoff on activity RPC failures and pauses unsupported daemons until reconnect/upgrade", () => {
+    const backoff = createActivityFetchBackoffController();
+    const epochV1 = getHostActivityEpoch({
+      host: {
+        connection_state: "online",
+        daemon_version: "0.11.5",
+        daemon_protocol_version: 2,
+      },
+    } as unknown as HostDetailView);
+    const epochV2 = getHostActivityEpoch({
+      host: {
+        connection_state: "online",
+        daemon_version: "0.11.16",
+        daemon_protocol_version: 2,
+      },
+    } as unknown as HostDetailView);
+
+    // 1. Generic transient failures back off 5s -> 15s -> 60s -> 60s
+    assert.equal(backoff.canFetch("h_a", 1_000), true);
+    backoff.recordFailure("h_a", new Error("timeout"), 1_000, epochV2);
+    assert.equal(backoff.canFetch("h_a", 1_750), false); // blocked at 750ms
+    assert.equal(backoff.getDelayMs("h_a", 1_750), ACTIVITY_BACKOFF_SCHEDULE_MS[0] - 750);
+    assert.equal(backoff.canFetch("h_a", 1_000 + ACTIVITY_BACKOFF_SCHEDULE_MS[0]), true);
+
+    backoff.recordFailure("h_a", new Error("timeout"), 6_000, epochV2);
+    assert.equal(backoff.getDelayMs("h_a", 6_000), ACTIVITY_BACKOFF_SCHEDULE_MS[1]);
+
+    backoff.recordFailure("h_a", new Error("timeout"), 21_000, epochV2);
+    assert.equal(backoff.getDelayMs("h_a", 21_000), ACTIVITY_BACKOFF_SCHEDULE_MS[2]);
+
+    // Independent host h_b is unaffected by h_a's backoff
+    assert.equal(backoff.canFetch("h_b", 21_000), true);
+
+    // Success resets backoff immediately
+    backoff.recordSuccess("h_a");
+    assert.equal(backoff.canFetch("h_a", 21_500), true);
+    assert.equal(backoff.getDelayMs("h_a", 21_500), 0);
+
+    // 2. Protocol-unsupported error (`unknown variant list_personal_agent_activity`) pauses automatic polling
+    const unsupportedErr = new Error(
+      "serialization error: unknown variant `list_personal_agent_activity`, expected known WireMessage variant",
+    );
+    assert.equal(isUnsupportedPersonalAgentActivityError(unsupportedErr), true);
+    backoff.recordFailure("h_old", unsupportedErr, 10_000, epochV1);
+    assert.equal(backoff.canFetch("h_old", 10_000 + 3_600_000), false);
+    assert.equal(backoff.getDelayMs("h_old", 10_000), null);
+    // Manual force refresh is still allowed
+    assert.equal(backoff.canFetch("h_old", 10_500, { force: true }), true);
+
+    // Same epoch keeps it paused; version upgrade or reconnect resets the pause
+    assert.equal(backoff.reconcileHostEpoch("h_old", epochV1), false);
+    assert.equal(backoff.canFetch("h_old", 20_000), false);
+    assert.equal(backoff.reconcileHostEpoch("h_old", epochV2), true);
+    assert.equal(backoff.canFetch("h_old", 20_000), true);
   });
 });

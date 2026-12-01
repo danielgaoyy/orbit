@@ -6,10 +6,12 @@ import { createServer } from "vite";
 import type { SessionPlanStepView, TimelineItemView } from "../../lib/orbit-ipc.ts";
 import { summarizeWorkChunk } from "../../lib/turn-delegation-split.ts";
 import {
+  type PlanActivityMode,
   createPlanShelfCache,
   describePlan,
   planSourceTurn,
   reconcilePlanShelf,
+  resolvePlanActivityMode,
   traceStatus,
 } from "./composer-plan-shelf-model.ts";
 
@@ -51,7 +53,7 @@ it("renders no empty wrapper, hides stale settled plans on fresh mount, and rend
     const render = (
       planSteps: SessionPlanStepView[],
       hasPendingDecisions: boolean,
-      isForegroundRunning: boolean,
+      activityMode: PlanActivityMode | boolean,
       agentId = "session",
       latestTurnAnchorSeq: number | null = 1,
     ) =>
@@ -63,7 +65,9 @@ it("renders no empty wrapper, hides stale settled plans on fresh mount, and rend
           latestTurnAnchorSeq,
           planSteps,
           hasPendingDecisions,
-          isForegroundRunning,
+          ...(typeof activityMode === "boolean"
+            ? { isForegroundRunning: activityMode }
+            : { activityMode }),
         }),
       );
     assert.equal(render([], true, false), "");
@@ -110,6 +114,19 @@ it("renders no empty wrapper, hides stale settled plans on fresh mount, and rend
     const staleStopped = render([step("a", "in_progress", 2)], false, false, "stale-prev-stop", 10);
     assert.match(staleStopped, /aria-label="Dismiss finished plan"/);
     assert.match(staleStopped, /paused/i);
+
+    // Background-active work (running subagents / background tasks / timers / active goal)
+    // keeps in_progress steps visibly running without "(paused)" or a premature dismiss button.
+    const backgroundActiveHtml = render(active, false, "background_active", "bg-active", 1);
+    assert.match(backgroundActiveHtml, /Working on a/);
+    assert.doesNotMatch(backgroundActiveHtml, /paused/i);
+    assert.doesNotMatch(backgroundActiveHtml, /aria-label="Dismiss finished plan"/);
+
+    // Pending permission/question/plan approval shows neutral "awaiting input" instead of "(paused)".
+    const awaitingDecisionHtml = render(active, true, "awaiting_decision", "awaiting-dec", 1);
+    assert.match(awaitingDecisionHtml, /awaiting input/i);
+    assert.doesNotMatch(awaitingDecisionHtml, /paused/i);
+    assert.doesNotMatch(awaitingDecisionHtml, /aria-label="Dismiss finished plan"/);
   } finally {
     await server.close();
   }
@@ -359,4 +376,78 @@ it("keeps host and thread preferences separate when revisiting and bounds the se
   assert.strictEqual(cache.get(a), dismissed);
   cache.save(a, null);
   assert.equal(cache.get(a), null);
+});
+
+it("resolves all four plan activity modes and only marks paused when genuinely stopped", () => {
+  assert.equal(
+    resolvePlanActivityMode({ isForegroundRunning: true, hasPendingDecisions: true }),
+    "foreground",
+  );
+  assert.equal(
+    resolvePlanActivityMode({ isForegroundRunning: false, hasPendingDecisions: true }),
+    "awaiting_decision",
+  );
+  assert.equal(
+    resolvePlanActivityMode({ isForegroundRunning: false, isAwaitingPermission: true }),
+    "awaiting_decision",
+  );
+  for (const bgSignal of [
+    { hasBackgroundTasks: true },
+    { hasRunningSubagents: true },
+    { hasArmedTimers: true },
+    { activeSubagentsCount: 1 },
+    { runningBackgroundTasksCount: 2 },
+    { armedTimersCount: 1 },
+    { hasActiveGoal: true },
+  ]) {
+    assert.equal(
+      resolvePlanActivityMode({ isForegroundRunning: false, ...bgSignal }),
+      "background_active",
+    );
+  }
+  assert.equal(
+    resolvePlanActivityMode({
+      isForegroundRunning: false,
+      hasPendingDecisions: false,
+      isAwaitingPermission: false,
+      hasBackgroundTasks: false,
+      hasRunningSubagents: false,
+      hasArmedTimers: false,
+      activeSubagentsCount: 0,
+      runningBackgroundTasksCount: 0,
+      armedTimersCount: 0,
+      hasActiveGoal: false,
+    }),
+    "stopped",
+  );
+
+  const steps = [step("a", "completed", 2), step("b", "in_progress", 2), step("c", "pending", 2)];
+
+  // 1. Background-active (AutonomousWakeup / running subagents / armed timers / active goal)
+  const bgPlan = describePlan(steps, "background_active", 1);
+  assert.equal(bgPlan?.rows[1]?.state, "running");
+  assert.equal(bgPlan?.rows[1]?.title, "Working on b");
+  assert.equal(bgPlan?.headline?.state, "running");
+  assert.equal(bgPlan?.canDismiss, false);
+
+  // 2. Awaiting decision (permission/question/plan approval)
+  const awaitingPlan = describePlan(steps, "awaiting_decision", 1);
+  assert.equal(awaitingPlan?.rows[1]?.state, "waiting");
+  assert.equal(awaitingPlan?.rows[1]?.title, "Step b");
+  assert.equal(awaitingPlan?.headline?.state, "waiting");
+  assert.equal(traceStatus.waiting, "pending");
+  assert.equal(awaitingPlan?.canDismiss, false);
+
+  // 3. Previous turn carried over during background_active stays neutral pending
+  const prevTurnBg = describePlan(steps, "background_active", 10);
+  assert.equal(prevTurnBg?.isFromPreviousTurn, true);
+  assert.equal(prevTurnBg?.rows[1]?.state, "pending");
+  assert.equal(prevTurnBg?.canDismiss, true);
+
+  // 4. Only once truly stopped does an unfinished in_progress step fall back to paused + dismissible
+  const stoppedPlan = describePlan(steps, "stopped", 1);
+  assert.equal(stoppedPlan?.rows[1]?.state, "paused");
+  assert.equal(stoppedPlan?.rows[1]?.title, "Step b");
+  assert.equal(stoppedPlan?.headline?.state, "paused");
+  assert.equal(stoppedPlan?.canDismiss, true);
 });

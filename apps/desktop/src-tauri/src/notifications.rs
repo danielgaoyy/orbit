@@ -314,7 +314,7 @@ async fn dispatch_macos(
             "-message",
             &body,
             "-sender",
-            "com.orbit.desktop",
+            "dev.orbit.desktop",
             "-timeout",
             "120",
         ]);

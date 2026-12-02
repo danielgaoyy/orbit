@@ -93,6 +93,34 @@ fn clean_endpoints(raw: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+fn resolve_mesh_id_from_store(
+    store: &OrbitStore,
+    requested_mesh_id: Option<&str>,
+) -> anyhow::Result<String> {
+    if let Some(clean) = requested_mesh_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(clean.to_string());
+    }
+    let enabled_meshes = store.list_distinct_enabled_connected_host_meshes()?;
+    let meshes = if enabled_meshes.is_empty() {
+        store.list_distinct_connected_host_meshes()?
+    } else {
+        enabled_meshes
+    };
+    if meshes.len() >= 2 {
+        if meshes.iter().any(|m| m == DEFAULT_MESH_ID) {
+            return Ok(DEFAULT_MESH_ID.to_string());
+        }
+        anyhow::bail!(
+            "multiple isolated meshes configured on this daemon ({}); specify explicit mesh_id",
+            meshes.join(", ")
+        );
+    }
+    Ok(meshes
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| DEFAULT_MESH_ID.to_string()))
+}
+
 impl ConnectedHostsManager {
     pub fn new(self_host_id: String, store: Arc<OrbitStore>) -> Arc<Self> {
         let (remote_events_tx, _) = broadcast::channel(512);
@@ -116,26 +144,14 @@ impl ConnectedHostsManager {
         }
     }
 
-    /// Resolve an explicit `mesh_id` or infer the sole configured mesh (failing closed if >=2
-    /// independent meshes are registered on this daemon and the caller is unscoped).
+    /// Resolve an explicit `mesh_id` or infer the sole configured enabled mesh, falling back
+    /// cleanly to legacy `"default"` when `"default"` coexists with scoped `fleet_*` meshes
+    /// and failing closed when >=2 non-default isolated meshes exist for an unscoped caller.
     pub fn resolve_effective_mesh_id(
         &self,
         requested_mesh_id: Option<&str>,
     ) -> anyhow::Result<String> {
-        if let Some(clean) = requested_mesh_id.map(str::trim).filter(|s| !s.is_empty()) {
-            return Ok(clean.to_string());
-        }
-        let meshes = self.store.list_distinct_connected_host_meshes()?;
-        if meshes.len() >= 2 {
-            anyhow::bail!(
-                "multiple isolated meshes configured on this daemon ({}); specify explicit mesh_id",
-                meshes.join(", ")
-            );
-        }
-        Ok(meshes
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| DEFAULT_MESH_ID.to_string()))
+        resolve_mesh_id_from_store(&self.store, requested_mesh_id)
     }
 
     pub async fn list_summaries(&self) -> Vec<ConnectedHostSummary> {
@@ -1814,17 +1830,7 @@ pub async fn upgrade_all_saved_connected_hosts(
     target_version: &str,
     force: bool,
 ) -> anyhow::Result<Vec<RemotePeerUpgradeReport>> {
-    let meshes = store.list_distinct_connected_host_meshes()?;
-    if meshes.len() >= 2 {
-        anyhow::bail!(
-            "multiple meshes configured on this daemon ({}); pass explicit --mesh-id to upgrade",
-            meshes.join(", ")
-        );
-    }
-    let mesh_id = meshes
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| DEFAULT_MESH_ID.to_string());
+    let mesh_id = resolve_mesh_id_from_store(store, None)?;
     upgrade_all_saved_connected_hosts_for_mesh(store, self_host_id, &mesh_id, target_version, force)
         .await
 }
@@ -2398,5 +2404,95 @@ mod tests {
             .expect("readd");
         assert_eq!(after_readd.len(), 1);
         assert_eq!(after_readd[0].label, "Alice Mac Rebuilt");
+    }
+
+    #[tokio::test]
+    async fn resolve_effective_mesh_id_legacy_default_and_enabled_only_rules() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(OrbitStore::open(dir.path().join("orbit.sqlite")).expect("open"));
+        let mgr = ConnectedHostsManager::new("host_devbox".into(), Arc::clone(&store));
+
+        let insert_row =
+            |reg_id: &str, mesh_id: &str, host_id: &str, label: &str, enabled: bool| {
+                let now = chrono::Utc::now();
+                store
+                    .upsert_connected_host(&StoredConnectedHost {
+                        registration_id: reg_id.into(),
+                        mesh_id: mesh_id.into(),
+                        host_id: Some(host_id.into()),
+                        label: label.into(),
+                        daemon_pubkey_b64: format!("pk_{host_id}"),
+                        direct_endpoints: Vec::new(),
+                        relay_url: Some("wss://relay.example.com".into()),
+                        pairing_secret: "sec".into(),
+                        token_id: None,
+                        ssh_alias: None,
+                        remote_daemon_port: None,
+                        cached_hostname: None,
+                        cached_providers: Vec::new(),
+                        updated_at_ms: 100,
+                        enabled,
+                        created_at: now,
+                        updated_at: now,
+                    })
+                    .expect("upsert connected host");
+            };
+
+        // Case 1: ["default", "fleet_a"] -> unscoped falls back to "default"
+        insert_row("reg_def", "default", "host_legacy", "Legacy Peer", true);
+        insert_row("reg_fa", "fleet_a", "host_fa", "Alice Peer", true);
+        assert_eq!(
+            mgr.resolve_effective_mesh_id(None)
+                .expect("resolve default"),
+            "default"
+        );
+        assert_eq!(
+            resolve_mesh_id_from_store(&store, None).expect("store resolve default"),
+            "default"
+        );
+
+        // Case 2: ["default", "fleet_a", "fleet_b"] -> unscoped still resolves "default",
+        // while explicit fleet_a / fleet_b remain strictly isolated
+        insert_row("reg_fb", "fleet_b", "host_fb", "Bob Peer", true);
+        assert_eq!(
+            mgr.resolve_effective_mesh_id(None)
+                .expect("resolve default among 3 meshes"),
+            "default"
+        );
+        let fa_scope = MeshScope::new("fleet_a", Vec::<String>::new()).expect("fa scope");
+        let fb_scope = MeshScope::new("fleet_b", Vec::<String>::new()).expect("fb scope");
+        assert_eq!(
+            mgr.resolve_host_id_for_scope(Some(&fa_scope), "Bob Peer")
+                .await
+                .expect("fa query bob"),
+            None
+        );
+        assert_eq!(
+            mgr.resolve_host_id_for_scope(Some(&fb_scope), "Bob Peer")
+                .await
+                .expect("fb query bob")
+                .as_deref(),
+            Some("host_fb")
+        );
+
+        // Case 3: Disabled "default" + disabled "fleet_b" -> only enabled "fleet_a" active -> resolves "fleet_a"
+        insert_row("reg_def", "default", "host_legacy", "Legacy Peer", false);
+        insert_row("reg_fb", "fleet_b", "host_fb", "Bob Peer", false);
+        assert_eq!(
+            mgr.resolve_effective_mesh_id(None)
+                .expect("resolve sole enabled fleet_a"),
+            "fleet_a"
+        );
+
+        // Case 4: ["mesh_alice", "mesh_bob"] with no "default" -> STILL fails closed for unscoped
+        store.delete_connected_host("reg_def").expect("del def");
+        insert_row("reg_fb", "fleet_b", "host_fb", "Bob Peer", true);
+        let err = mgr
+            .resolve_effective_mesh_id(None)
+            .expect_err("non-default multiple meshes must still fail closed");
+        assert!(
+            err.to_string().contains("multiple isolated meshes"),
+            "unexpected error: {err}"
+        );
     }
 }

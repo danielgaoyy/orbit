@@ -15,6 +15,9 @@
 //!    `mesh_scope` propagation & cross-mesh `ExistingAgent` block.
 //! 6. Concurrent brute-force chaos across 3 meshes on a single shared Devbox asserting zero panics,
 //!    zero deadlocks, zero cross-mesh leaks, and deterministic LWW convergence.
+//! 7. Legacy `"default"` compatibility across multi-mesh daemons, explicit MCP `mesh_id` routing &
+//!    non-escalation, fail-closed pure multi-user isolation without `"default"`, and human prompt
+//!    thread scope adoption.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -2446,4 +2449,411 @@ async fn stress_three_user_shared_devbox_mesh_chaos() {
 
     drop(master);
     relay_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoped_mesh_legacy_default_compat_mcp_mesh_id_and_thread_adoption() {
+    init_test_env();
+
+    let d_dev = new_temp_dir("s7_dev");
+    let d_leg = new_temp_dir("s7_leg");
+    let d_alice = new_temp_dir("s7_alice");
+    let d_bob = new_temp_dir("s7_bob");
+    let repo_root = new_temp_dir("s7_repos");
+    let repo_dev = repo_root.join("s7-dev");
+    let repo_leg = repo_root.join("legacy-default-proj");
+    let repo_alice = repo_root.join("alice-fleet-proj");
+    let repo_bob = repo_root.join("bob-fleet-proj");
+    init_git_repo(&repo_dev, "S7_DEV");
+    init_git_repo(&repo_leg, "S7_LEGACY_DEFAULT");
+    init_git_repo(&repo_alice, "S7_ALICE");
+    init_git_repo(&repo_bob, "S7_BOB");
+
+    let (dev_addr, dev_rt) = spawn_embedded_daemon(d_dev.to_path_buf(), None)
+        .await
+        .expect("spawn dev");
+    let (leg_addr, leg_rt) = spawn_embedded_daemon(d_leg.to_path_buf(), None)
+        .await
+        .expect("spawn leg");
+    let (alice_addr, alice_rt) = spawn_embedded_daemon(d_alice.to_path_buf(), None)
+        .await
+        .expect("spawn alice");
+    let (bob_addr, bob_rt) = spawn_embedded_daemon(d_bob.to_path_buf(), None)
+        .await
+        .expect("spawn bob");
+
+    let leg_id = leg_rt.host_info.host_id.clone();
+    let alice_id = alice_rt.host_info.host_id.clone();
+    let bob_id = bob_rt.host_info.host_id.clone();
+
+    register_host_project(&leg_rt, leg_addr, "legacy-default-proj", &repo_leg).await;
+    register_host_project(&alice_rt, alice_addr, "alice-fleet-proj", &repo_alice).await;
+    register_host_project(&bob_rt, bob_addr, "bob-fleet-proj", &repo_bob).await;
+
+    // Seed one agent on leg_rt so remote orbit_agent(list) returns real remote state too
+    let leg_secret = leg_rt.active_pairing_secret().expect("leg secret");
+    let leg_client = connect_direct_scoped(&leg_rt, leg_addr, &leg_secret, None).await;
+    let leg_remote_ag =
+        create_scoped_agent_via_wire(&leg_client, &repo_leg, "Legacy Remote Agent", None, None)
+            .await
+            .expect("create leg remote agent");
+    drop(leg_client);
+
+    // Seed 3 meshes on dev_rt: legacy `"default"` + isolated `"fleet_alice"` + `"fleet_bob"`
+    dev_rt
+        .connected_hosts
+        .sync_mesh_members(
+            "default",
+            vec![member_spec_direct(&leg_rt, leg_addr, "Legacy-Mac", 1_000)],
+            HashMap::new(),
+        )
+        .await
+        .expect("sync default");
+    dev_rt
+        .connected_hosts
+        .sync_mesh_members(
+            "fleet_alice",
+            vec![member_spec_direct(
+                &alice_rt,
+                alice_addr,
+                "Alice-Mac",
+                1_000,
+            )],
+            HashMap::new(),
+        )
+        .await
+        .expect("sync fleet_alice");
+    dev_rt
+        .connected_hosts
+        .sync_mesh_members(
+            "fleet_bob",
+            vec![member_spec_direct(&bob_rt, bob_addr, "Bob-Mac", 1_000)],
+            HashMap::new(),
+        )
+        .await
+        .expect("sync fleet_bob");
+
+    let all_online = wait_until(Duration::from_secs(12), || async {
+        let d = dev_rt
+            .connected_hosts
+            .list_summaries_for_mesh("default")
+            .await;
+        let a = dev_rt
+            .connected_hosts
+            .list_summaries_for_mesh("fleet_alice")
+            .await;
+        let b = dev_rt
+            .connected_hosts
+            .list_summaries_for_mesh("fleet_bob")
+            .await;
+        d.len() == 1
+            && a.len() == 1
+            && b.len() == 1
+            && d.iter().all(|h| h.status == ConnectedHostStatus::Online)
+            && a.iter().all(|h| h.status == ConnectedHostStatus::Online)
+            && b.iter().all(|h| h.status == ConnectedHostStatus::Online)
+    })
+    .await;
+    assert!(
+        all_online,
+        "default + fleet_alice + fleet_bob must come online"
+    );
+
+    let dev_secret = dev_rt.active_pairing_secret().expect("dev secret");
+    let unscoped_client = connect_direct_scoped(&dev_rt, dev_addr, &dev_secret, None).await;
+
+    // 1. Coexistence: unscoped legacy agent operates seamlessly against `"default"` with zero leakage
+    let legacy_ag =
+        create_scoped_agent_via_wire(&unscoped_client, &repo_dev, "Legacy Unscoped", None, None)
+            .await
+            .expect("create legacy agent");
+    assert!(legacy_ag.mesh_scope().is_none());
+
+    let leg_hosts = orbit_daemon::tools::execute_tool(
+        &dev_rt,
+        Some(&legacy_ag.agent_id),
+        "orbit_control",
+        json!({"action": "list_hosts"}),
+    )
+    .await;
+    assert!(
+        !leg_hosts.is_error,
+        "legacy list_hosts must succeed alongside fleet_* meshes: {}",
+        leg_hosts.text
+    );
+    let leg_hosts_json: serde_json::Value =
+        serde_json::from_str(&leg_hosts.text).expect("parse list_hosts json");
+    assert_eq!(leg_hosts_json["mesh_id"], "default");
+    assert!(leg_hosts.text.contains(&leg_id));
+    assert!(!leg_hosts.text.contains(&alice_id));
+    assert!(!leg_hosts.text.contains(&bob_id));
+
+    let leg_proj_all = orbit_daemon::tools::execute_tool(
+        &dev_rt,
+        Some(&legacy_ag.agent_id),
+        "orbit_control",
+        json!({"action": "list_projects", "host_id": "all"}),
+    )
+    .await;
+    assert!(
+        !leg_proj_all.is_error,
+        "legacy list_projects(all) must succeed: {}",
+        leg_proj_all.text
+    );
+    assert!(leg_proj_all.text.contains("legacy-default-proj"));
+    assert!(!leg_proj_all.text.contains("alice-fleet-proj"));
+    assert!(!leg_proj_all.text.contains("bob-fleet-proj"));
+
+    let leg_proj_explicit = orbit_daemon::tools::execute_tool(
+        &dev_rt,
+        Some(&legacy_ag.agent_id),
+        "orbit_control",
+        json!({"action": "list_projects", "host_id": leg_id}),
+    )
+    .await;
+    assert!(
+        !leg_proj_explicit.is_error,
+        "legacy list_projects(leg_id) must succeed: {}",
+        leg_proj_explicit.text
+    );
+    assert!(leg_proj_explicit.text.contains("legacy-default-proj"));
+
+    let leg_agents = orbit_daemon::tools::execute_tool(
+        &dev_rt,
+        Some(&legacy_ag.agent_id),
+        "orbit_agent",
+        json!({"action": "list", "host_id": leg_id}),
+    )
+    .await;
+    assert!(
+        !leg_agents.is_error,
+        "legacy orbit_agent(list) must succeed: {}",
+        leg_agents.text
+    );
+    assert!(leg_agents.text.contains(&leg_remote_ag.agent_id));
+
+    let leg_workspaces = orbit_daemon::tools::execute_tool(
+        &dev_rt,
+        Some(&legacy_ag.agent_id),
+        "orbit_workspace",
+        json!({"action": "list", "host_id": leg_id}),
+    )
+    .await;
+    assert!(
+        !leg_workspaces.is_error,
+        "legacy orbit_workspace(list) must succeed: {}",
+        leg_workspaces.text
+    );
+    assert!(leg_workspaces.text.contains("legacy-default-proj"));
+
+    // 2. Unscoped caller with explicit MCP `mesh_id: "fleet_alice"` routes & propagates scope
+    let explicit_hosts = orbit_daemon::tools::execute_tool(
+        &dev_rt,
+        Some(&legacy_ag.agent_id),
+        "orbit_control",
+        json!({"action": "list_hosts", "mesh_id": "fleet_alice"}),
+    )
+    .await;
+    assert!(
+        !explicit_hosts.is_error,
+        "explicit mesh_id list_hosts must succeed: {}",
+        explicit_hosts.text
+    );
+    let explicit_hosts_json: serde_json::Value =
+        serde_json::from_str(&explicit_hosts.text).expect("parse explicit list_hosts");
+    assert_eq!(explicit_hosts_json["mesh_id"], "fleet_alice");
+    assert!(explicit_hosts.text.contains(&alice_id));
+    assert!(!explicit_hosts.text.contains(&leg_id));
+    assert!(!explicit_hosts.text.contains(&bob_id));
+
+    let spawned_child_res = orbit_daemon::tools::execute_tool(
+        &dev_rt,
+        Some(&legacy_ag.agent_id),
+        "create_agent",
+        json!({
+            "mesh_id": "fleet_alice",
+            "cwd": repo_dev.to_string_lossy().to_string(),
+            "provider": "claude_code",
+            "initial_prompt": "[MOCK:QUICK]",
+            "notify_on_finish": false
+        }),
+    )
+    .await;
+    assert!(
+        !spawned_child_res.is_error,
+        "create_agent with explicit mesh_id failed: {}",
+        spawned_child_res.text
+    );
+    let spawned_child_json: serde_json::Value =
+        serde_json::from_str(&spawned_child_res.text).expect("parse create_agent json");
+    let spawned_child_id = spawned_child_json["agent_id"]
+        .as_str()
+        .expect("spawned agent_id");
+    let spawned_child = dev_rt
+        .store
+        .get_agent(spawned_child_id)
+        .expect("get spawned child")
+        .expect("spawned child exists");
+    assert_eq!(
+        spawned_child.mesh_scope(),
+        MeshScope::new("fleet_alice", Vec::<String>::new()),
+        "child created from unscoped caller with explicit mesh_id MUST propagate fleet_alice"
+    );
+
+    // 3. Scoped agent cannot escape via explicit MCP `mesh_id`
+    let alice_ag = create_scoped_agent_via_wire(
+        &unscoped_client,
+        &repo_dev,
+        "Alice Scoped",
+        None,
+        MeshScope::new("fleet_alice", Vec::<String>::new()),
+    )
+    .await
+    .expect("create alice agent");
+    for forbidden_mesh in ["fleet_bob", "default"] {
+        let esc_res = orbit_daemon::tools::execute_tool(
+            &dev_rt,
+            Some(&alice_ag.agent_id),
+            "orbit_control",
+            json!({"action": "list_hosts", "mesh_id": forbidden_mesh}),
+        )
+        .await;
+        assert!(
+            esc_res.is_error,
+            "alice_ag must NOT access `{forbidden_mesh}`: {}",
+            esc_res.text
+        );
+        assert!(
+            esc_res.text.contains("mesh_scope_forbidden"),
+            "expected mesh_scope_forbidden for `{forbidden_mesh}`, got: {}",
+            esc_res.text
+        );
+    }
+
+    // 4. Removing `"default"` restores fail-closed multi-mesh rejection when `mesh_id` omitted
+    let default_rows = dev_rt
+        .connected_hosts
+        .list_summaries_for_mesh("default")
+        .await;
+    for row in default_rows {
+        let _ = dev_rt
+            .connected_hosts
+            .remove_registration_scoped(Some("default"), &row.registration_id)
+            .await
+            .expect("remove default connected host");
+    }
+
+    let ambig_res = orbit_daemon::tools::execute_tool(
+        &dev_rt,
+        Some(&legacy_ag.agent_id),
+        "orbit_control",
+        json!({"action": "list_hosts"}),
+    )
+    .await;
+    assert!(
+        ambig_res.is_error,
+        "pure multi-user without default must fail closed when mesh_id is omitted"
+    );
+    assert!(
+        ambig_res.text.contains("multiple isolated meshes"),
+        "expected multiple isolated meshes error, got: {}",
+        ambig_res.text
+    );
+
+    let recover_res = orbit_daemon::tools::execute_tool(
+        &dev_rt,
+        Some(&legacy_ag.agent_id),
+        "orbit_control",
+        json!({"action": "list_hosts", "mesh_id": "fleet_alice"}),
+    )
+    .await;
+    assert!(
+        !recover_res.is_error,
+        "explicit mesh_id recovers multi-mesh routing: {}",
+        recover_res.text
+    );
+    assert!(recover_res.text.contains(&alice_id));
+
+    // 5. Legacy unscoped thread adopts session scope on human SendPrompt ONLY if mesh has >=1 enabled peer
+    let adopt_ag = create_scoped_agent_via_wire(
+        &unscoped_client,
+        &repo_dev,
+        "Adopt Legacy Thread",
+        None,
+        None,
+    )
+    .await
+    .expect("create adopt_ag");
+    assert!(adopt_ag.mesh_scope().is_none());
+
+    let empty_mesh_client =
+        connect_direct_scoped(&dev_rt, dev_addr, &dev_secret, Some("fleet_empty")).await;
+    let req_empty = Uuid::new_v4();
+    let ack_empty = empty_mesh_client
+        .request(
+            WireMessage::SendPrompt {
+                request_id: req_empty,
+                agent_id: adopt_ag.agent_id.clone(),
+                prompt: "[MOCK:QUICK]".into(),
+                display_prompt: None,
+                badges: Vec::new(),
+                active_turn_behavior: orbit_protocol::ActiveTurnBehavior::Queue,
+                message_id: None,
+                caller_agent_id: None,
+                caller_host_id: None,
+                caller_title: None,
+                notify_on_finish: None,
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::Ack { request_id } if *request_id == req_empty),
+        )
+        .await
+        .expect("send prompt from fleet_empty");
+    assert!(matches!(ack_empty, WireMessage::Ack { .. }));
+    let after_empty = dev_rt
+        .store
+        .get_agent(&adopt_ag.agent_id)
+        .expect("get after empty")
+        .expect("exists");
+    assert!(
+        after_empty.mesh_scope().is_none(),
+        "mesh with 0 enabled peers must NOT stamp legacy thread"
+    );
+
+    let alice_client =
+        connect_direct_scoped(&dev_rt, dev_addr, &dev_secret, Some("fleet_alice")).await;
+    let req_alice = Uuid::new_v4();
+    let ack_alice = alice_client
+        .request(
+            WireMessage::SendPrompt {
+                request_id: req_alice,
+                agent_id: adopt_ag.agent_id.clone(),
+                prompt: "[MOCK:QUICK]".into(),
+                display_prompt: None,
+                badges: Vec::new(),
+                active_turn_behavior: orbit_protocol::ActiveTurnBehavior::Queue,
+                message_id: None,
+                caller_agent_id: None,
+                caller_host_id: None,
+                caller_title: None,
+                notify_on_finish: None,
+            },
+            Duration::from_secs(5),
+            |w| matches!(w, WireMessage::Ack { request_id } if *request_id == req_alice),
+        )
+        .await
+        .expect("send prompt from fleet_alice");
+    assert!(matches!(ack_alice, WireMessage::Ack { .. }));
+    let after_alice = dev_rt
+        .store
+        .get_agent(&adopt_ag.agent_id)
+        .expect("get after alice")
+        .expect("exists");
+    assert_eq!(
+        after_alice.mesh_scope(),
+        MeshScope::new("fleet_alice", Vec::<String>::new()),
+        "human SendPrompt from active fleet_alice session must adopt fleet_alice onto legacy thread"
+    );
+
+    drop((unscoped_client, empty_mesh_client, alice_client));
 }

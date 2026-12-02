@@ -461,6 +461,8 @@ enum Commands {
         #[arg(long)]
         workspace: Option<String>,
         #[arg(long)]
+        mesh_id: Option<String>,
+        #[arg(long)]
         title: Option<String>,
         /// Automatically run inside an isolated git worktree branch.
         #[arg(long)]
@@ -1840,6 +1842,7 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             profile,
             cwd,
             workspace,
+            mesh_id,
             title,
             worktree,
             branch,
@@ -1909,7 +1912,9 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                         auto_cluster: None,
                         acp_agent_id: acp_agent,
                         labels: std::collections::HashMap::new(),
-                        mesh_scope: None,
+                        mesh_scope: mesh_id.and_then(|mid| {
+                            orbit_protocol::MeshScope::new(mid, Vec::<String>::new())
+                        }),
                     },
                     Duration::from_secs(45),
                     |w| {

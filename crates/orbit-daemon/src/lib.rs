@@ -3291,6 +3291,54 @@ fn is_schedule_visible_to_session(
     }
 }
 
+/// One-way automatic scope adoption for legacy unscoped threads resumed via human prompt from a
+/// scoped client whose mesh already has at least one active peer registered on this daemon.
+fn maybe_adopt_session_mesh_scope_for_legacy_agent(
+    runtime: &DaemonRuntime,
+    session_scope: Option<&MeshScope>,
+    agent_id: &str,
+) {
+    let Some(sc) = session_scope else {
+        return;
+    };
+    let Ok(Some(agent)) = runtime.store.get_agent(agent_id) else {
+        return;
+    };
+    if agent.mesh_scope().is_some() {
+        return;
+    }
+    let has_active_mesh_peer = runtime
+        .store
+        .list_connected_hosts_for_mesh(&sc.mesh_id)
+        .is_ok_and(|rows| rows.iter().any(|r| r.enabled));
+    if !has_active_mesh_peer {
+        return;
+    }
+    let mut updated_labels = agent.labels.clone();
+    sc.write_labels(&mut updated_labels);
+    if runtime
+        .store
+        .update_agent_fields(
+            agent_id,
+            None,
+            None,
+            None,
+            None,
+            Some(&updated_labels),
+            None,
+            None,
+            None,
+        )
+        .is_ok()
+        && let Ok(Some(updated)) = runtime.store.get_agent(agent_id)
+    {
+        let _ = runtime
+            .orchestrator
+            .broadcast_tx
+            .send(DaemonBroadcast::AgentUpdated(updated));
+    }
+}
+
 async fn run_client_session_loop(
     runtime: Arc<DaemonRuntime>,
     session_id: Uuid,
@@ -6857,6 +6905,11 @@ async fn handle_wire_rpc(
                     Err(e) => Some(rpc_err(request_id, "send_prompt_failed", e)),
                 }
             } else {
+                maybe_adopt_session_mesh_scope_for_legacy_agent(
+                    runtime,
+                    session_scope.as_ref(),
+                    &agent_id,
+                );
                 // Support `@all <message>` human broadcast to all sibling peers in the same Mission Workspace
                 let broadcast_body = prompt
                     .trim_start()
@@ -6931,6 +6984,11 @@ async fn handle_wire_rpc(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(agent_id.clone());
+            maybe_adopt_session_mesh_scope_for_legacy_agent(
+                runtime,
+                session_scope.as_ref(),
+                &agent_id,
+            );
             match runtime
                 .orchestrator
                 .enqueue_user_prompt(&agent_id, prompt, display_prompt, badges, queue_id)

@@ -5,7 +5,7 @@ import {
   orbitButtonSubhead,
   orbitInputSubhead,
   orbitTextMono,
-  orbitTextSubhead
+  orbitTextSheetTitle
 } from '../../theme/OrbitTokens';
 import { dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 
@@ -103,7 +103,7 @@ export struct RenameWorkspaceSheet {
       Row({ space: OrbitTokens.SPACE_SM }) {
         Column({ space: 2 }) {
           Text($r('app.string.workspace_rename_title'))
-            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+            .attributeModifier(orbitTextSheetTitle(this.store.palette.fgPrimary, FontWeight.Bold))
             .maxLines(1)
           Text(this.workspaceId)
             .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
@@ -147,7 +147,7 @@ export struct RenameWorkspaceSheet {
               this.store.palette.recessed
             )
           )
-          .height(42)
+          .height(OrbitTokens.HIT_COMPACT)
           .borderRadius(OrbitTokens.RADIUS_MD)
           .width('100%')
           .enabled(!this.submitting)
@@ -166,8 +166,6 @@ export struct RenameWorkspaceSheet {
       }
       .width('100%')
       .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
-
-      Blank()
 
       Row({ space: OrbitTokens.SPACE_SM }) {
         Button($r('app.string.action_cancel'), { type: ButtonType.Capsule, stateEffect: true })

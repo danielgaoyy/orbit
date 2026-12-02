@@ -13,6 +13,7 @@ import {
 } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
@@ -20,8 +21,8 @@ import {
   orbitInputSubhead,
   orbitTextMeta,
   orbitTextMono,
-  orbitTextSubhead,
-  orbitTextTitle
+  orbitTextSheetTitle,
+  orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
@@ -477,7 +478,8 @@ export struct AutomationsSheet {
     .width('100%')
     .layoutWeight(1)
     .scrollBar(BarState.Auto)
-    .edgeEffect(EdgeEffect.Spring)
+    .edgeEffect(EdgeEffect.None)
+    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     .onScrollStart(() => {
       dismissHarmonyKeyboard(this.getUIContext());
     })
@@ -649,7 +651,8 @@ export struct AutomationsSheet {
     .width('100%')
     .layoutWeight(1)
     .scrollBar(BarState.Auto)
-    .edgeEffect(EdgeEffect.Spring)
+    .edgeEffect(EdgeEffect.None)
+    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
   }
 
   @Builder
@@ -880,7 +883,8 @@ export struct AutomationsSheet {
     .width('100%')
     .layoutWeight(1)
     .scrollBar(BarState.Auto)
-    .edgeEffect(EdgeEffect.Spring)
+    .edgeEffect(EdgeEffect.None)
+    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
   }
 
   @Builder
@@ -1084,7 +1088,8 @@ export struct AutomationsSheet {
     .width('100%')
     .layoutWeight(1)
     .scrollBar(BarState.Auto)
-    .edgeEffect(EdgeEffect.Spring)
+    .edgeEffect(EdgeEffect.None)
+    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
   }
 
   @Builder
@@ -1259,14 +1264,15 @@ export struct AutomationsSheet {
     .width('100%')
     .layoutWeight(1)
     .scrollBar(BarState.Auto)
-    .edgeEffect(EdgeEffect.Spring)
+    .edgeEffect(EdgeEffect.None)
+    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
   }
 
   build() {
     Column({ space: OrbitTokens.SPACE_MD }) {
       Row({ space: OrbitTokens.SPACE_SM }) {
         Text($r('app.string.automations_title'))
-          .attributeModifier(orbitTextTitle(this.store.palette.fgPrimary, FontWeight.Bold))
+          .attributeModifier(orbitTextSheetTitle(this.store.palette.fgPrimary, FontWeight.Bold))
           .layoutWeight(1)
 
         if (this.store.automationsLoading) {

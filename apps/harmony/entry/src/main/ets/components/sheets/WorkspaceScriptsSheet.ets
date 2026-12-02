@@ -6,11 +6,13 @@ import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitTextBody,
   orbitTextMeta,
   orbitTextMono,
+  orbitTextSheetTitle,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
@@ -96,7 +98,7 @@ export struct WorkspaceScriptsSheet {
       Row({ space: OrbitTokens.SPACE_SM }) {
         Column({ space: 2 }) {
           Text($r('app.string.scripts_title'))
-            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+            .attributeModifier(orbitTextSheetTitle(this.store.palette.fgPrimary, FontWeight.Bold))
             .maxLines(1)
           Text(this.title.length > 0 ? this.title : this.workspaceId)
             .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
@@ -237,6 +239,8 @@ export struct WorkspaceScriptsSheet {
           right: OrbitTokens.SPACE_LG,
           bottom: Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
         })
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       }
     }
     .width('100%')

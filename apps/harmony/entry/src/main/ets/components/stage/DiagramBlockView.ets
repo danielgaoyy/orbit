@@ -191,11 +191,11 @@ export struct DiagramBlockView {
           .layoutWeight(1)
 
         if (this.hasRenderableImage) {
-          Row({ space: 2 }) {
+          Row({ space: OrbitTokens.SPACE_MICRO }) {
             Button($r('app.string.diagram_tab_preview'), { type: ButtonType.Normal, stateEffect: true })
-              .constraintSize({ minHeight: 26 })
-              .padding({ left: 8, right: 8 })
-              .fontSize(11)
+              .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
+              .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+              .fontSize(OrbitTokens.FONT_META)
               .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
               .fontColor(
                 this.viewMode === 'diagram'
@@ -213,9 +213,9 @@ export struct DiagramBlockView {
               })
 
             Button($r('app.string.diagram_tab_code'), { type: ButtonType.Normal, stateEffect: true })
-              .constraintSize({ minHeight: 26 })
-              .padding({ left: 8, right: 8 })
-              .fontSize(11)
+              .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
+              .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+              .fontSize(OrbitTokens.FONT_META)
               .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
               .fontColor(
                 this.viewMode === 'code'
@@ -232,7 +232,7 @@ export struct DiagramBlockView {
                 this.viewMode = 'code';
               })
           }
-          .padding(2)
+          .padding(OrbitTokens.SPACE_MICRO)
           .borderRadius(8)
           .backgroundColor(this.store.palette.subtleSurface)
 
@@ -253,8 +253,8 @@ export struct DiagramBlockView {
             .attributeModifier(
               orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft)
             )
-            .constraintSize({ minHeight: 26 })
-            .padding({ left: 10, right: 10 })
+            .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
             .onClick(() => {
               void this.requestRender(true);
               this.store.triggerHapticPreset('selection');
@@ -319,8 +319,8 @@ export struct DiagramBlockView {
                 .attributeModifier(
                   orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
                 )
-                .height(26)
-                .padding({ left: 10, right: 10 })
+                .height(OrbitTokens.CONTROL_PILL_SM)
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
                 .onClick(() => {
                   void this.requestRender(true);
                 })

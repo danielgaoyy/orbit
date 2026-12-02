@@ -84,7 +84,17 @@ export struct PlanReviewCard {
 
   build() {
     if (this.store.stagePendingPlanApproval !== null) {
-      this.renderCard(this.store.stagePendingPlanApproval)
+      Column() {
+        this.renderCard(this.store.stagePendingPlanApproval)
+      }
+      .width('100%')
+      .padding({
+        left: OrbitTokens.SPACE_LG,
+        right: OrbitTokens.SPACE_LG,
+        top: OrbitTokens.SPACE_SM,
+        bottom: OrbitTokens.SPACE_XS
+      })
+      .alignItems(HorizontalAlign.Center)
     }
   }
 
@@ -126,8 +136,8 @@ export struct PlanReviewCard {
           { type: ButtonType.Capsule, stateEffect: true }
         )
           .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
-          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-          .padding({ left: 10, right: 10 })
+          .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
           .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
           .onClick(() => {
             this.getUIContext().animateTo(
@@ -252,10 +262,5 @@ export struct PlanReviewCard {
     .padding(OrbitTokens.SPACE_MD)
     .borderRadius(OrbitTokens.RADIUS_XL)
     .attributeModifier(OrbitTheme.dockedCard(this.store.palette))
-    .margin({
-      left: OrbitTokens.SPACE_MD,
-      right: OrbitTokens.SPACE_MD,
-      bottom: OrbitTokens.SPACE_XS
-    })
   }
 }

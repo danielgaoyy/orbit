@@ -351,7 +351,7 @@ export const ComposerQueueStrip = memo(function ComposerQueueStrip() {
                   <button
                     type="button"
                     aria-label={t("composer.editQueuedAria")}
-                    onClick={() => orbitActions.popQueuedToDraft(idx, qItem.id)}
+                    onClick={() => void orbitActions.popQueuedToDraft(idx, qItem.id)}
                     className="text-ink-muted hover:text-ink-primary hover:bg-accent inline-flex h-[22px] cursor-pointer items-center rounded-[6px] px-2 text-[11px] font-medium transition-colors"
                   >
                     {t("common.edit")}
@@ -361,7 +361,7 @@ export const ComposerQueueStrip = memo(function ComposerQueueStrip() {
                   <button
                     type="button"
                     aria-label={t("composer.removeQueuedAria")}
-                    onClick={() => orbitActions.removeQueuedPrompt(idx, qItem.id)}
+                    onClick={() => void orbitActions.removeQueuedPrompt(idx, qItem.id)}
                     className="text-ink-muted hover:text-ink-primary hover:bg-accent inline-flex size-[22px] cursor-pointer items-center justify-center rounded-[6px] transition-colors"
                   >
                     <X className="size-3.5 stroke-[1.8]" />

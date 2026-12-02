@@ -11,6 +11,7 @@ import {
 } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
@@ -20,8 +21,8 @@ import {
   orbitTextBody,
   orbitTextMeta,
   orbitTextMono,
-  orbitTextSubhead,
-  orbitTextTitle
+  orbitTextSheetTitle,
+  orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import {
   OrbitSectionHeader,
@@ -198,7 +199,8 @@ export struct WorkspaceBoardSheet {
         .backgroundColor(this.store.palette.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
         .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.Spring)
+        .edgeEffect(EdgeEffect.None)
+    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       }
     }
     .width('100%')
@@ -350,7 +352,8 @@ export struct WorkspaceBoardSheet {
     .width('100%')
     .layoutWeight(1)
     .scrollBar(BarState.Auto)
-    .edgeEffect(EdgeEffect.Spring)
+    .edgeEffect(EdgeEffect.None)
+    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     .onScrollStart(() => {
       dismissHarmonyKeyboard(this.getUIContext());
     })
@@ -361,7 +364,7 @@ export struct WorkspaceBoardSheet {
       Row({ space: OrbitTokens.SPACE_SM }) {
         Column({ space: 2 }) {
           Text(this.workspaceTitle)
-            .attributeModifier(orbitTextTitle(this.store.palette.fgPrimary, FontWeight.Bold))
+            .attributeModifier(orbitTextSheetTitle(this.store.palette.fgPrimary, FontWeight.Bold))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
           Text($r('app.string.board_sheet_title'))

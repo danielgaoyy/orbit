@@ -5,12 +5,14 @@ import {
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
   orbitInputMono,
   orbitInputSubhead,
   orbitTextMono,
+  orbitTextSheetTitle,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
@@ -71,7 +73,7 @@ export struct CreateWorkspaceV2Sheet {
       Row({ space: OrbitTokens.SPACE_SM }) {
         Column({ space: 2 }) {
           Text($r('app.string.workspace_new_v2'))
-            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+            .attributeModifier(orbitTextSheetTitle(this.store.palette.fgPrimary, FontWeight.Bold))
             .maxLines(1)
           Text(this.projectTitle.length > 0 ? this.projectTitle : basenameOfPath(this.sourceCwd))
             .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
@@ -251,7 +253,7 @@ export struct CreateWorkspaceV2Sheet {
                       this.store.palette.recessed
                     )
                   )
-                  .height(38)
+                  .height(OrbitTokens.HIT_COMPACT)
                   .borderRadius(OrbitTokens.RADIUS_MD)
                   .width('100%')
                   .onChange((val: string) => {
@@ -270,11 +272,13 @@ export struct CreateWorkspaceV2Sheet {
       }
       .width('100%')
       .layoutWeight(1)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
 
       Row({ space: OrbitTokens.SPACE_SM }) {
         Button($r('app.string.action_cancel'), { type: ButtonType.Capsule, stateEffect: true })
           .attributeModifier(orbitButtonSubhead(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
-          .height(42)
+          .height(OrbitTokens.HIT_MIN)
           .layoutWeight(1)
           .onClick(() => {
             this.onClose();
@@ -282,7 +286,7 @@ export struct CreateWorkspaceV2Sheet {
 
         Button($r('app.string.action_create'), { type: ButtonType.Capsule, stateEffect: true })
           .attributeModifier(orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
-          .height(42)
+          .height(OrbitTokens.HIT_MIN)
           .layoutWeight(2)
           .onClick(() => {
             this.submitCreate();

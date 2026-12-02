@@ -14,7 +14,7 @@ import {
   orbitTextMeta,
   orbitTextMono
 } from '../../theme/OrbitTokens';
-import { OrbitCopyIconButton } from '../common/OrbitCommonControls';
+import { OrbitCopyIconButton, OrbitDisclosureChevron } from '../common/OrbitCommonControls';
 import { formatElapsedDurationSec } from './StageFoldLogic';
 
 function stepDescriptorSymbol(desc: ToolStepDescriptorDto): Resource {
@@ -51,11 +51,82 @@ export struct StageToolRow {
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
   @Computed
+  get hasExpandableDetail(): boolean {
+    const desc = this.item.stepDescriptor;
+    const det = this.item.detail;
+    if (desc !== null) {
+      if (desc.kind === 'read' || desc.kind === 'file_read') {
+        return false;
+      }
+      if (desc.kind === 'search') {
+        return det !== null && (det.output_preview ?? '').trim().length > 0;
+      }
+      if (desc.kind === 'edit' || desc.kind === 'create' || desc.kind === 'file_edit') {
+        return this.item.diffFiles.length > 0 ||
+          (det !== null && (det.unified_diff ?? '').trim().length > 0);
+      }
+      if (desc.kind === 'shell') {
+        return det !== null && (
+          (det.command ?? '').trim().length > 0 ||
+          (det.output_preview ?? '').trim().length > 0
+        );
+      }
+      if (desc.kind === 'subagent') {
+        return det !== null && (
+          (det.prompt_preview ?? '').trim().length > 0 ||
+          (det.output_preview ?? '').trim().length > 0
+        );
+      }
+      const args = (det?.arguments_json ?? '').trim();
+      const hasArgs = args.length > 0 && args !== '{}' && args !== 'null';
+      return this.item.diffFiles.length > 0 ||
+        hasArgs ||
+        (det !== null && (det.output_preview ?? '').trim().length > 0);
+    }
+    return this.fullStepSnippet.trim().length > 0;
+  }
+
+  @Computed
   get effectiveExpanded(): boolean {
+    if (!this.hasExpandableDetail) {
+      return false;
+    }
     if (this.userToggled) {
       return this.item.detailExpanded;
     }
     return this.item.detailExpanded || this.item.isTrailingFailure;
+  }
+
+  private handleRowTap(): void {
+    const desc = this.item.stepDescriptor;
+    if (!this.hasExpandableDetail) {
+      if (desc !== null) {
+        if (
+          (desc.kind === 'read' || desc.kind === 'file_read') &&
+          desc.open_path !== null &&
+          desc.open_path.length > 0
+        ) {
+          this.store.openFileExplorer(desc.open_path);
+          this.store.triggerHapticPreset('selection');
+          return;
+        }
+        if (
+          (desc.kind === 'edit' || desc.kind === 'create' || desc.kind === 'file_edit') &&
+          this.firstDiffFilePath.length > 0
+        ) {
+          this.store.openGitInspector(this.firstDiffFilePath);
+          this.store.triggerHapticPreset('selection');
+          return;
+        }
+        if (desc.kind === 'subagent') {
+          this.store.openSubagentCrewPanel(this.store.selectedHostId, this.store.selectedAgentId);
+          this.store.triggerHapticPreset('selection');
+          return;
+        }
+      }
+      return;
+    }
+    this.toggleExpanded();
   }
 
   private toggleExpanded(): void {
@@ -260,20 +331,30 @@ export struct StageToolRow {
             .attributeModifier(orbitTextMono(this.store.palette.statusDanger, FontWeight.Medium))
         }
 
-        SymbolGlyph(
-          this.effectiveExpanded
-            ? $r('sys.symbol.chevron_down')
-            : $r('sys.symbol.chevron_right')
-        )
-          .fontSize(12)
-          .fontColor([this.store.palette.fgMuted])
+        if (this.hasExpandableDetail) {
+          OrbitDisclosureChevron({
+            expanded: this.effectiveExpanded,
+            iconSize: 12,
+            slotSize: 16,
+            iconColor: this.store.palette.fgMuted
+          })
+        } else if (
+          (desc.kind === 'read' || desc.kind === 'file_read') &&
+          desc.open_path !== null &&
+          desc.open_path.length > 0
+        ) {
+          SymbolGlyph($r('sys.symbol.arrow_up_right'))
+            .fontSize(12)
+            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+            .fontColor([this.store.palette.fgMuted])
+        }
       }
       .width('100%')
-      .constraintSize({ minHeight: 36 })
-      .padding({ top: 3, bottom: 3 })
+      .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+      .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
       .alignItems(VerticalAlign.Center)
       .onClick(() => {
-        this.toggleExpanded();
+        this.handleRowTap();
       })
     } else {
       Row({ space: OrbitTokens.SPACE_SM }) {
@@ -301,20 +382,21 @@ export struct StageToolRow {
           Text(this.liveStepElapsedLabel)
             .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
         }
-        SymbolGlyph(
-          this.effectiveExpanded
-            ? $r('sys.symbol.chevron_down')
-            : $r('sys.symbol.chevron_right')
-        )
-          .fontSize(12)
-          .fontColor([this.store.palette.fgMuted])
+        if (this.hasExpandableDetail) {
+          OrbitDisclosureChevron({
+            expanded: this.effectiveExpanded,
+            iconSize: 12,
+            slotSize: 16,
+            iconColor: this.store.palette.fgMuted
+          })
+        }
       }
       .width('100%')
-      .constraintSize({ minHeight: 36 })
-      .padding({ top: 3, bottom: 3 })
+      .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+      .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
       .alignItems(VerticalAlign.Center)
       .onClick(() => {
-        this.toggleExpanded();
+        this.handleRowTap();
       })
     }
   }
@@ -419,8 +501,8 @@ export struct StageToolRow {
               .attributeModifier(
                 orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface)
               )
-              .height(28)
-              .padding({ left: 10, right: 10 })
+              .height(OrbitTokens.CONTROL_PILL_SM)
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
               .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
               .onClick(() => {
                 if (desc.open_path !== null) {
@@ -448,11 +530,18 @@ export struct StageToolRow {
       }
       .width('100%')
       .padding(OrbitTokens.SPACE_SM)
-      .backgroundColor(this.store.palette.code)
+      .backgroundColor(
+        this.item.isTrailingFailure || this.item.status === 'failed' || this.item.status === 'denied'
+          ? this.store.palette.statusDangerSoft
+          : this.store.palette.code
+      )
       .borderRadius(OrbitTokens.RADIUS_SM)
       .border({
         width: OrbitTokens.HAIRLINE,
-        color: this.item.isTrailingFailure ? this.store.palette.statusDanger : this.store.palette.hairline
+        color:
+          this.item.isTrailingFailure || this.item.status === 'failed' || this.item.status === 'denied'
+            ? this.store.palette.statusDanger
+            : this.store.palette.hairline
       })
     }
   }
@@ -479,19 +568,24 @@ export struct StageToolRow {
             .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
-          Button('Interrupt & Continue', { type: ButtonType.Capsule, stateEffect: true })
+          Button($r('app.string.stage_interrupt_and_continue'), { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(
               orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.listCard)
             )
-            .height(28)
-            .padding({ left: 10, right: 10 })
+            .height(OrbitTokens.CONTROL_PILL_SM)
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
             .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.borderDefault })
             .onClick(() => {
               this.store.interruptAndContinueCurrentAgent();
             })
         }
         .width('100%')
-        .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 6, bottom: 6 })
+        .padding({
+          left: OrbitTokens.SPACE_MD,
+          right: OrbitTokens.SPACE_MD,
+          top: OrbitTokens.SPACE_SM,
+          bottom: OrbitTokens.SPACE_SM
+        })
         .backgroundColor(this.store.palette.statusWarningSoft)
         .borderRadius(OrbitTokens.RADIUS_SM)
         .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })

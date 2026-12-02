@@ -80,9 +80,9 @@ export class OrbitTheme {
   public static dockedCard(palette: OrbitThemePalette): OrbitSurfaceModifier {
     return orbitSurface(
       palette.listCard,
-      palette.borderDefault,
+      palette.hairline,
       OrbitTokens.HAIRLINE,
-      palette.isDark ? undefined : ShadowStyle.OUTER_DEFAULT_SM
+      ShadowStyle.OUTER_FLOATING_SM
     );
   }
 

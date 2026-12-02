@@ -152,6 +152,7 @@ export interface ProviderModelSpecDto {
   is_default: boolean;
   default_effort: string | null;
   thinking_options: ThinkingOptionSpecDto[];
+  supports_fast_mode?: boolean;
 }
 
 export interface ProviderModelCatalogDto {
@@ -1374,6 +1375,41 @@ export interface ResolvedModelSelectionDto {
   selected_effort: string | null;
   selected_effort_label: string | null;
   thinking_options: ThinkingOptionSpecDto[];
+  supports_fast_mode?: boolean;
+}
+
+/**
+ * Desktop-parity Fast Mode capability gate (`apps/desktop/src/lib/model-catalog.ts:63-71`).
+ * Unconditionally disables Fast Mode for providers that do not expose it in Orbit's UI
+ * (`antigravity` / Gemini, `acp`, `gemini_cli`, `pi`, etc.), and requires explicit
+ * `supports_fast_mode === true` on the active model spec for all other providers.
+ */
+export function modelSupportsFastMode(
+  provider: string,
+  spec: ProviderModelSpecDto | null | undefined,
+  resolvedSupportsFastMode?: boolean
+): boolean {
+  const cleanProvider = provider.trim().toLowerCase();
+  if (
+    cleanProvider === 'antigravity' ||
+    cleanProvider === 'acp' ||
+    cleanProvider === 'gemini_cli' ||
+    cleanProvider === 'pi' ||
+    cleanProvider === 'opencode' ||
+    cleanProvider === 'cursor_agent' ||
+    cleanProvider === 'copilot' ||
+    cleanProvider === 'goose' ||
+    cleanProvider === 'kimi' ||
+    cleanProvider === 'cline' ||
+    cleanProvider === 'mistral_vibe' ||
+    cleanProvider === 'augment'
+  ) {
+    return false;
+  }
+  if (spec !== null && spec !== undefined && spec.supports_fast_mode !== undefined) {
+    return spec.supports_fast_mode === true;
+  }
+  return resolvedSupportsFastMode === true;
 }
 
 export interface SlashCommandDto {

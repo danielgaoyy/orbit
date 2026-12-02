@@ -1198,4 +1198,69 @@ describe("Wave 1A P0 UX Safety", () => {
     await orbitActions.archiveWorkspace("local", "ws_stuck", true);
     assert.match(String(getOrbitState().toastNotice), /Failed to update group:.*RPC timed out/);
   });
+
+  it("awaits server queue removal Ack before moving queued item into draft and surfaces failures", async (t) => {
+    const { orbitActions, getOrbitState } = await server.ssrLoadModule(
+      "/src/state/orbit-store.ts",
+    );
+    const { orbitIpc } = await server.ssrLoadModule("/src/lib/orbit-ipc.ts");
+    const { composerScopeKey } = await server.ssrLoadModule(
+      "/src/state/store-helpers.ts",
+    );
+
+    let shouldFail = true;
+    const removeMock = t.mock.method(orbitIpc, "removeQueuedPrompt", async () => {
+      if (shouldFail) {
+        throw new Error("no such table: agent_prompt_queue");
+      }
+    });
+
+    Object.assign(getOrbitState(), {
+      selectedHostId: "local",
+      selectedAgentId: "ag_q_sync",
+      composerDrafts: {},
+      toastNotice: null,
+      hostDetails: {
+        local: {
+          host: { ...makeHostCard("local"), supports_server_queue: true },
+          agents: [
+            makeAgentCard("ag_q_sync", {
+              is_running: true,
+              queued_prompts: [
+                {
+                  queue_id: "q_edit_1",
+                  display_text: "Follow up after build",
+                  badges: [],
+                  created_at: new Date().toISOString(),
+                },
+              ],
+            }),
+          ],
+          acp_agents: [],
+          discovered_projects: [],
+          workspaces: [],
+        },
+      },
+    });
+    const scope = composerScopeKey(getOrbitState());
+
+    // 1. When daemon rejects removal, popQueuedToDraft must NOT duplicate text into draft.
+    await orbitActions.popQueuedToDraft(0, "q_edit_1");
+    assert.equal(removeMock.mock.callCount(), 1);
+    assert.equal(getOrbitState().composerDrafts[scope] ?? "", "");
+    assert.match(String(getOrbitState().toastNotice), /no such table: agent_prompt_queue/);
+
+    // 2. When daemon rejects delete, removeQueuedPrompt surfaces failure toast cleanly.
+    Object.assign(getOrbitState(), { toastNotice: null });
+    await orbitActions.removeQueuedPrompt(0, "q_edit_1");
+    assert.equal(removeMock.mock.callCount(), 2);
+    assert.match(String(getOrbitState().toastNotice), /no such table: agent_prompt_queue/);
+
+    // 3. Once daemon confirms removal, popQueuedToDraft restores text into draft cleanly.
+    shouldFail = false;
+    Object.assign(getOrbitState(), { toastNotice: null });
+    await orbitActions.popQueuedToDraft(0, "q_edit_1");
+    assert.equal(removeMock.mock.callCount(), 3);
+    assert.equal(getOrbitState().composerDrafts[scope], "Follow up after build");
+  });
 });

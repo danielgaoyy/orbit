@@ -1677,6 +1677,10 @@
       "value": "Side Question (/btw)"
     },
     {
+      "name": "nav_subagent_crew",
+      "value": "Subagents"
+    },
+    {
       "name": "nav_terminal",
       "value": "Terminal"
     },
@@ -3341,6 +3345,34 @@
       "value": "Waiting for approval"
     },
     {
+      "name": "stage_activity_awaiting_subagents",
+      "value": "%d subagent waiting for approval"
+    },
+    {
+      "name": "stage_activity_goal",
+      "value": "Autonomous goal running"
+    },
+    {
+      "name": "stage_activity_running_subagents",
+      "value": "%d subagent running"
+    },
+    {
+      "name": "stage_activity_timers",
+      "value": "%d timer armed"
+    },
+    {
+      "name": "stage_context_compacted",
+      "value": "Context compacted"
+    },
+    {
+      "name": "stage_copied_prompt",
+      "value": "Copied message"
+    },
+    {
+      "name": "stage_copied_reply",
+      "value": "Copied reply"
+    },
+    {
       "name": "stage_delivery_dispatched",
       "value": "Dispatched"
     },
@@ -3355,6 +3387,14 @@
     {
       "name": "stage_delivery_settled",
       "value": "Settled"
+    },
+    {
+      "name": "stage_failed_count_suffix",
+      "value": "%d failed"
+    },
+    {
+      "name": "stage_files_changed",
+      "value": "%d files changed"
     },
     {
       "name": "stage_interrupt_and_continue",
@@ -3405,6 +3445,30 @@
       "value": "Reconnecting to host…"
     },
     {
+      "name": "stage_resumed_background",
+      "value": "Resumed from background task"
+    },
+    {
+      "name": "stage_review_changes",
+      "value": "Review"
+    },
+    {
+      "name": "stage_show_earlier_step",
+      "value": "Show 1 earlier step"
+    },
+    {
+      "name": "stage_show_earlier_steps",
+      "value": "Show %d earlier steps"
+    },
+    {
+      "name": "stage_show_less",
+      "value": "Show less"
+    },
+    {
+      "name": "stage_show_more",
+      "value": "Show more"
+    },
+    {
       "name": "stage_stalled_hint",
       "value": "No visible progress for over 2 minutes"
     },
@@ -3417,16 +3481,52 @@
       "value": "Thinking"
     },
     {
+      "name": "stage_thought_about_it",
+      "value": "Thought about it"
+    },
+    {
+      "name": "stage_thought_for",
+      "value": "Thought for %s"
+    },
+    {
       "name": "stage_thought_label",
       "value": "Thought"
+    },
+    {
+      "name": "stage_thought_process",
+      "value": "Thought process"
     },
     {
       "name": "stage_thought_settled",
       "value": "Thought"
     },
     {
+      "name": "stage_time_days_ago",
+      "value": "%dd ago"
+    },
+    {
+      "name": "stage_time_hours_ago",
+      "value": "%dh ago"
+    },
+    {
+      "name": "stage_time_mins_ago",
+      "value": "%dm ago"
+    },
+    {
       "name": "stage_welcome_prompt",
       "value": "What would you like to build?"
+    },
+    {
+      "name": "stage_worked",
+      "value": "Worked"
+    },
+    {
+      "name": "stage_worked_for",
+      "value": "Worked for %s"
+    },
+    {
+      "name": "stage_working",
+      "value": "Working…"
     },
     {
       "name": "sync_device_link_qr",

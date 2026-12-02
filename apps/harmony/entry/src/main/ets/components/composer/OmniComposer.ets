@@ -1,4 +1,3 @@
-import { SymbolGlyphModifier } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { camera, cameraPicker } from '@kit.CameraKit';
 import { picker } from '@kit.CoreFileKit';
@@ -23,7 +22,11 @@ import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   OrbitTokens,
   orbitButtonMeta,
+  orbitCompactMenu,
   orbitComposerArea,
+  orbitMenuHeaderItem,
+  orbitMenuItem,
+  orbitMenuSymbol,
   orbitSurface,
   orbitTextMeta,
   orbitTextMono,
@@ -31,7 +34,7 @@ import {
   orbitTintColorFilter,
   resolveSemanticFileSymbol
 } from '../../theme/OrbitTokens';
-import { dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitMenuSectionHeader, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 import {
   ActiveTurnSendBehavior,
   CaretTriggerMatch,
@@ -360,7 +363,7 @@ export struct OmniComposer {
 
   @Builder
   private renderAttachmentPopover() {
-    Column({ space: 4 }) {
+    Column({ space: 0 }) {
       Button({ type: ButtonType.Normal, stateEffect: true }) {
         Row({ space: OrbitTokens.SPACE_SM }) {
           SymbolGlyph($r('sys.symbol.picture'))
@@ -374,7 +377,7 @@ export struct OmniComposer {
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .height(40)
+      .height(OrbitTokens.MENU_ITEM_HEIGHT)
       .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
       .borderRadius(OrbitTokens.RADIUS_MD)
       .backgroundColor(Color.Transparent)
@@ -386,7 +389,7 @@ export struct OmniComposer {
       Button({ type: ButtonType.Normal, stateEffect: true }) {
         Row({ space: OrbitTokens.SPACE_SM }) {
           SymbolGlyph($r('sys.symbol.camera'))
-            .fontSize(16)
+            .fontSize(15)
             .fontColor([this.store.palette.iconPrimary])
           Text($r('app.string.composer_attach_camera'))
             .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Normal))
@@ -396,7 +399,7 @@ export struct OmniComposer {
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .height(40)
+      .height(OrbitTokens.MENU_ITEM_HEIGHT)
       .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
       .borderRadius(OrbitTokens.RADIUS_MD)
       .backgroundColor(Color.Transparent)
@@ -408,7 +411,7 @@ export struct OmniComposer {
       Button({ type: ButtonType.Normal, stateEffect: true }) {
         Row({ space: OrbitTokens.SPACE_SM }) {
           SymbolGlyph($r('sys.symbol.paperclip'))
-            .fontSize(16)
+            .fontSize(15)
             .fontColor([this.store.palette.iconPrimary])
           Text($r('app.string.composer_attach_files'))
             .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Normal))
@@ -418,7 +421,7 @@ export struct OmniComposer {
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .height(40)
+      .height(OrbitTokens.MENU_ITEM_HEIGHT)
       .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
       .borderRadius(OrbitTokens.RADIUS_MD)
       .backgroundColor(Color.Transparent)
@@ -430,136 +433,178 @@ export struct OmniComposer {
       Divider()
         .color(this.store.palette.hairline)
         .strokeWidth(OrbitTokens.HAIRLINE)
-        .margin({ top: 2, bottom: 2 })
-
-      PasteButton({
-        icon: PasteIconStyle.LINES,
-        text: PasteDescription.PASTE,
-        buttonType: ButtonType.Capsule
-      })
-        .width('100%')
-        .height(38)
-        .backgroundColor(this.store.palette.subtleSurface)
-        .fontColor(this.store.palette.accentPrimary)
-        .iconColor(this.store.palette.accentPrimary)
-        .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
-          if (result === PasteButtonOnClickResult.SUCCESS) {
-            this.pasteAuthorizedClipboardImage();
-          }
+        .margin({
+          top: OrbitTokens.SPACE_XS,
+          bottom: OrbitTokens.SPACE_SM,
+          left: OrbitTokens.SPACE_MD,
+          right: OrbitTokens.SPACE_MD
         })
+
+      Row() {
+        PasteButton({
+          icon: PasteIconStyle.LINES,
+          text: PasteDescription.PASTE,
+          buttonType: ButtonType.Capsule
+        })
+          .width('100%')
+          .height(OrbitTokens.CONTROL_SM)
+          .fontSize(OrbitTokens.FONT_SUBHEAD)
+          .iconSize(15)
+          .backgroundColor(this.store.palette.subtleSurface)
+          .fontColor(this.store.palette.accentPrimary)
+          .iconColor(this.store.palette.accentPrimary)
+          .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+            if (result === PasteButtonOnClickResult.SUCCESS) {
+              this.pasteAuthorizedClipboardImage();
+            }
+          })
+      }
+      .width('100%')
+      .padding({
+        left: OrbitTokens.SPACE_XS,
+        right: OrbitTokens.SPACE_XS,
+        bottom: OrbitTokens.SPACE_XS
+      })
     }
-    .width(204)
-    .padding(OrbitTokens.SPACE_SM)
+    .width(192)
+    .padding(OrbitTokens.SPACE_XS)
     .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  private renderMenuHeader(title: ResourceStr, isFirst: boolean = true): void {
+    OrbitMenuSectionHeader({ title, isFirst })
   }
 
   @Builder
   private renderSendBehaviorMenu() {
     Menu() {
-      MenuItemGroup({
-        header: this.store.isActiveAgentAwaitingPermission()
-          ? 'Waiting for Approval (Queue Only)'
-          : 'Active Turn Delivery'
-      }) {
+      MenuItemGroup() {
+        MenuItem(() => {
+          this.renderMenuHeader(
+            this.store.isActiveAgentAwaitingPermission()
+              ? 'Waiting for Approval (Queue Only)'
+              : 'Active Turn Delivery',
+            true
+          );
+        })
+          .attributeModifier(orbitMenuHeaderItem(true))
+
         if (!this.store.isActiveAgentAwaitingPermission()) {
           MenuItem({
-            symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.arrow_right'))
-              .fontColor([this.store.palette.accentPrimary]),
+            symbolStartIcon: orbitMenuSymbol($r('sys.symbol.arrow_right'), this.store.palette.accentPrimary),
             content: 'Steer',
             labelInfo: 'Guide active turn'
           })
-            .labelFontColor(this.store.palette.fgMuted)
+            .attributeModifier(orbitMenuItem(this.store.palette, undefined, false))
             .onClick(() => {
               this.dispatchWithBehavior('steer');
             })
 
           MenuItem({
-            symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.bolt'))
-              .fontColor([this.store.palette.statusWarning]),
+            symbolStartIcon: orbitMenuSymbol($r('sys.symbol.bolt'), this.store.palette.statusWarning),
             content: 'Interrupt & Send',
             labelInfo: 'Stop current turn first'
           })
-            .labelFontColor(this.store.palette.fgMuted)
+            .attributeModifier(orbitMenuItem(this.store.palette, undefined, false))
             .onClick(() => {
               this.dispatchWithBehavior('interrupt');
             })
         }
 
         MenuItem({
-          symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.arrow_up_to_line'))
-            .fontColor([this.store.palette.iconPrimary]),
+          symbolStartIcon: orbitMenuSymbol($r('sys.symbol.arrow_up_to_line'), this.store.palette.iconPrimary),
           content: 'Queue',
           labelInfo: 'Run after current turn'
         })
-          .labelFontColor(this.store.palette.fgMuted)
+          .attributeModifier(orbitMenuItem(this.store.palette, undefined, false))
           .onClick(() => {
             this.dispatchWithBehavior('queue');
           })
       }
     }
+    .attributeModifier(orbitCompactMenu(this.store.palette, OrbitTokens.MENU_WIDTH_STANDARD))
   }
 
   @Builder
   private renderPermissionModeMenu() {
     Menu() {
-      MenuItemGroup({ header: 'Access Permissions' }) {
+      MenuItemGroup() {
+        MenuItem(() => {
+          this.renderMenuHeader('Access Permissions', true);
+        })
+          .attributeModifier(orbitMenuHeaderItem(true))
+
         MenuItem({
-          symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.security_shield'))
-            .fontColor([this.store.palette.iconPrimary]),
+          symbolStartIcon: orbitMenuSymbol($r('sys.symbol.security_shield'), this.store.palette.iconPrimary),
           content: 'Always Ask',
           labelInfo: 'Ask before edits',
           symbolEndIcon: normalizeModeSlug(this.store.composerMode) === 'default'
-            ? new SymbolGlyphModifier($r('sys.symbol.checkmark')).fontColor([this.store.palette.accentPrimary])
+            ? orbitMenuSymbol(
+              $r('sys.symbol.checkmark'),
+              this.store.palette.accentPrimary,
+              OrbitTokens.MENU_END_ICON_SIZE
+            )
             : undefined
         })
-          .labelFontColor(this.store.palette.fgMuted)
+          .attributeModifier(orbitMenuItem(this.store.palette, undefined, false))
           .onClick(() => {
             this.store.setSessionMode('default');
           })
 
         MenuItem({
-          symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.checkmark_shield'))
-            .fontColor([this.store.palette.accentPrimary]),
+          symbolStartIcon: orbitMenuSymbol($r('sys.symbol.checkmark_shield'), this.store.palette.accentPrimary),
           content: 'Auto',
           labelInfo: 'Guardian policy',
           symbolEndIcon: normalizeModeSlug(this.store.composerMode) === 'auto'
-            ? new SymbolGlyphModifier($r('sys.symbol.checkmark')).fontColor([this.store.palette.accentPrimary])
+            ? orbitMenuSymbol(
+              $r('sys.symbol.checkmark'),
+              this.store.palette.accentPrimary,
+              OrbitTokens.MENU_END_ICON_SIZE
+            )
             : undefined
         })
-          .labelFontColor(this.store.palette.fgMuted)
+          .attributeModifier(orbitMenuItem(this.store.palette, undefined, false))
           .onClick(() => {
             this.store.setSessionMode('auto');
           })
 
         MenuItem({
-          symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.checkmark_shield'))
-            .fontColor([this.store.palette.iconPrimary]),
+          symbolStartIcon: orbitMenuSymbol($r('sys.symbol.checkmark_shield'), this.store.palette.iconPrimary),
           content: 'Accept Edits',
           labelInfo: 'Auto-approve edits',
           symbolEndIcon: normalizeModeSlug(this.store.composerMode) === 'accept_edits'
-            ? new SymbolGlyphModifier($r('sys.symbol.checkmark')).fontColor([this.store.palette.accentPrimary])
+            ? orbitMenuSymbol(
+              $r('sys.symbol.checkmark'),
+              this.store.palette.accentPrimary,
+              OrbitTokens.MENU_END_ICON_SIZE
+            )
             : undefined
         })
-          .labelFontColor(this.store.palette.fgMuted)
+          .attributeModifier(orbitMenuItem(this.store.palette, undefined, false))
           .onClick(() => {
             this.store.setSessionMode('accept_edits');
           })
 
         MenuItem({
-          symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.shield_checkered'))
-            .fontColor([this.store.palette.statusWarning]),
+          symbolStartIcon: orbitMenuSymbol($r('sys.symbol.shield_checkered'), this.store.palette.statusWarning),
           content: 'Full Access',
           labelInfo: 'No prompts',
           symbolEndIcon: normalizeModeSlug(this.store.composerMode) === 'full_access'
-            ? new SymbolGlyphModifier($r('sys.symbol.checkmark')).fontColor([this.store.palette.accentPrimary])
+            ? orbitMenuSymbol(
+              $r('sys.symbol.checkmark'),
+              this.store.palette.accentPrimary,
+              OrbitTokens.MENU_END_ICON_SIZE
+            )
             : undefined
         })
-          .labelFontColor(this.store.palette.fgMuted)
+          .attributeModifier(orbitMenuItem(this.store.palette, undefined, false))
           .onClick(() => {
             this.store.setSessionMode('full_access');
           })
       }
     }
+    .attributeModifier(orbitCompactMenu(this.store.palette, OrbitTokens.MENU_WIDTH_STANDARD))
   }
 
   @Builder
@@ -690,7 +735,7 @@ export struct OmniComposer {
         orbitButtonMeta(this.store.palette.onAccent, this.store.palette.statusDanger)
       )
       .height('100%')
-      .padding({ left: 14, right: 14 })
+      .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
       .enabled(!this.store.isActiveQueueItemBusy(itemId))
       .onClick(() => {
         if (!this.store.isActiveQueueItemBusy(itemId)) {
@@ -783,18 +828,18 @@ export struct OmniComposer {
                     if (this.store.isActiveAgentAwaitingPermission()) {
                       Text($r('app.string.composer_queue_waiting'))
                         .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
-                        .padding({ left: 6, right: 6 })
+                        .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
                     } else if (!this.store.canSafelyFlushActiveQueuedPrompt()) {
                       Text($r('app.string.stage_delivery_queued'))
                         .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
-                        .padding({ left: 6, right: 6 })
+                        .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
                     } else if (this.store.isActiveAgentRunning()) {
                       Button('Steer', { type: ButtonType.Capsule, stateEffect: true })
                         .attributeModifier(
                           orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
                         )
-                        .height(30)
-                        .padding({ left: 10, right: 10 })
+                        .height(OrbitTokens.CONTROL_PILL_MD)
+                        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
                         .enabled(!this.store.isActiveQueueItemBusy(qItem.id))
                         .onClick(() => {
                           if (!this.store.isActiveQueueItemBusy(qItem.id)) {
@@ -806,8 +851,8 @@ export struct OmniComposer {
                         .attributeModifier(
                           orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
                         )
-                        .height(30)
-                        .padding({ left: 10, right: 10 })
+                        .height(OrbitTokens.CONTROL_PILL_MD)
+                        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
                         .enabled(!this.store.isActiveQueueItemBusy(qItem.id))
                         .onClick(() => {
                           if (!this.store.isActiveQueueItemBusy(qItem.id)) {
@@ -822,8 +867,8 @@ export struct OmniComposer {
                         .renderingStrategy(SymbolRenderingStrategy.SINGLE)
                         .fontColor([this.store.palette.iconSecondary])
                     }
-                    .width(30)
-                    .height(30)
+                    .width(OrbitTokens.CONTROL_PILL_MD)
+                    .height(OrbitTokens.CONTROL_PILL_MD)
                     .padding(0)
                     .backgroundColor(Color.Transparent)
                     .enabled(!this.store.isActiveQueueItemBusy(qItem.id))
@@ -837,14 +882,13 @@ export struct OmniComposer {
                 }
                 .width('100%')
                 .padding({
-                  left: OrbitTokens.SPACE_SM,
+                  left: OrbitTokens.SPACE_MD,
                   right: OrbitTokens.SPACE_XS,
-                  top: 4,
-                  bottom: 4
+                  top: OrbitTokens.SPACE_XS,
+                  bottom: OrbitTokens.SPACE_XS
                 })
-                .backgroundColor(this.store.palette.listCard)
+                .backgroundColor(this.store.palette.subtleSurface)
                 .borderRadius(OrbitTokens.RADIUS_MD)
-                .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
                 .alignItems(VerticalAlign.Center)
               }
               .swipeAction({
@@ -864,6 +908,9 @@ export struct OmniComposer {
       }
       .width('100%')
       .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
+      .padding(OrbitTokens.SPACE_SM)
+      .borderRadius(OrbitTokens.RADIUS_XL)
+      .attributeModifier(OrbitTheme.dockedCard(this.store.palette))
     }
   }
 
@@ -949,8 +996,8 @@ export struct OmniComposer {
                     this.store.removeStagedAttachment(att.id);
                   })
                 }
-                .constraintSize({ minHeight: 34 })
-                .padding({ left: 10, right: 4 })
+                .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+                .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_XS })
                 .borderRadius(OrbitTokens.RADIUS_SM)
                 .backgroundColor(this.store.palette.subtleSurface)
                 .alignItems(VerticalAlign.Center)
@@ -962,7 +1009,7 @@ export struct OmniComposer {
           ForEach(
             this.store.composerBadges,
             (badge: PromptBadgeDto) => {
-              Row({ space: 4 }) {
+              Row({ space: OrbitTokens.SPACE_XS }) {
                 SymbolGlyph(this.badgeSymbol(badge.kind, badge.label))
                   .fontSize(14)
                   .fontColor([this.store.palette.iconSecondary])
@@ -975,8 +1022,8 @@ export struct OmniComposer {
                     .renderingStrategy(SymbolRenderingStrategy.SINGLE)
                     .fontColor([this.store.palette.iconSecondary])
                 }
-                .width(28)
-                .height(28)
+                .width(OrbitTokens.CONTROL_PILL_SM)
+                .height(OrbitTokens.CONTROL_PILL_SM)
                 .padding(0)
                 .backgroundColor(Color.Transparent)
                 .accessibilityText(`Remove ${badge.label}`)
@@ -984,8 +1031,8 @@ export struct OmniComposer {
                   this.store.removeComposerBadge(badge.label);
                 })
               }
-              .constraintSize({ minHeight: 34 })
-              .padding({ left: 10, right: 4 })
+              .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+              .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_XS })
               .borderRadius(OrbitTokens.RADIUS_SM)
               .backgroundColor(this.store.palette.subtleSurface)
               .alignItems(VerticalAlign.Center)
@@ -996,7 +1043,7 @@ export struct OmniComposer {
           ForEach(
             this.store.quotedSnippets,
             (snip: QuotedDiffSnippet) => {
-              Row({ space: 4 }) {
+              Row({ space: OrbitTokens.SPACE_XS }) {
                 SymbolGlyph($r('sys.symbol.quote'))
                   .fontSize(13)
                   .fontColor([this.store.palette.iconSecondary])
@@ -1009,8 +1056,8 @@ export struct OmniComposer {
                     .renderingStrategy(SymbolRenderingStrategy.SINGLE)
                     .fontColor([this.store.palette.iconSecondary])
                 }
-                .width(28)
-                .height(28)
+                .width(OrbitTokens.CONTROL_PILL_SM)
+                .height(OrbitTokens.CONTROL_PILL_SM)
                 .padding(0)
                 .backgroundColor(Color.Transparent)
                 .accessibilityText(`Remove ${snip.lineLabel}`)
@@ -1018,8 +1065,8 @@ export struct OmniComposer {
                   this.store.removeQuotedSnippet(snip.id);
                 })
               }
-              .constraintSize({ minHeight: 34 })
-              .padding({ left: 10, right: 4 })
+              .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+              .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_XS })
               .borderRadius(OrbitTokens.RADIUS_SM)
               .backgroundColor(this.store.palette.subtleSurface)
               .alignItems(VerticalAlign.Center)
@@ -1109,7 +1156,7 @@ export struct OmniComposer {
             .fontColor([this.store.palette.fgMuted])
         }
         .width('100%')
-        .constraintSize({ minHeight: 34 })
+        .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
         .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
         .alignItems(VerticalAlign.Center)
         .onClick(() => {
@@ -1122,7 +1169,7 @@ export struct OmniComposer {
         })
 
         if (this.planShelfExpanded) {
-          Column({ space: 6 }) {
+          Column({ space: OrbitTokens.SPACE_SM }) {
             ForEach(
               this.store.stagePlanSteps,
               (step: SessionPlanStepDto) => {
@@ -1242,8 +1289,8 @@ export struct OmniComposer {
                 orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
               )
               .fontFamily(OrbitTokens.FAMILY_MONO)
-              .height(32)
-              .padding({ left: 10, right: 10 })
+              .height(OrbitTokens.CONTROL_PILL_MD)
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
               .margin({ left: OrbitTokens.SPACE_MD })
               .onClick(() => {
                 this.store.clearSlashDirective();
@@ -1258,13 +1305,14 @@ export struct OmniComposer {
               orbitComposerArea(this.store.palette.fgPrimary, this.store.palette.fgMuted)
             )
             .layoutWeight(1)
-            .constraintSize({ minHeight: 38, maxHeight: 132 })
+            .constraintSize({ minHeight: OrbitTokens.CONTROL_SM, maxHeight: 132 })
             .padding({
               left: this.store.activeSlashDirective.length > 0 ? OrbitTokens.SPACE_XS : OrbitTokens.SPACE_LG,
               right: OrbitTokens.SPACE_LG,
-              top: 10,
-              bottom: 2
+              top: OrbitTokens.SPACE_MD,
+              bottom: OrbitTokens.SPACE_XS
             })
+            .enableKeyboardOnFocus(false)
             .onFocus(() => {
               this.store.shellStore.setTextInputFocused(true);
             })
@@ -1313,7 +1361,7 @@ export struct OmniComposer {
         .alignItems(VerticalAlign.Center)
 
         // Bottom Control Bar
-        Row({ space: 2 }) {
+        Row({ space: OrbitTokens.SPACE_MICRO }) {
           Button({ type: ButtonType.Circle, stateEffect: true }) {
             SymbolGlyph($r('sys.symbol.plus'))
               .fontSize(18)
@@ -1333,8 +1381,8 @@ export struct OmniComposer {
             builder: this.renderAttachmentPopover(),
             placement: Placement.TopLeft,
             enableArrow: true,
-            targetSpace: 8,
-            radius: 16,
+            targetSpace: OrbitTokens.SPACE_SM,
+            radius: 12,
             shadow: ShadowStyle.OUTER_DEFAULT_MD,
             popupColor: this.store.palette.listCard,
             autoCancel: true,
@@ -1354,6 +1402,7 @@ export struct OmniComposer {
           Stack({ alignContent: Alignment.Start }) {
             Row()
               .width(148)
+              .constraintSize({ maxWidth: '100%' })
               .height(OrbitTokens.HIT_COMPACT)
               .hitTestBehavior(HitTestMode.None)
               .bindPopup(this.store.showModelPickerSheet, {
@@ -1361,8 +1410,8 @@ export struct OmniComposer {
                 placement: Placement.Top,
                 enableArrow: true,
                 arrowPointPosition: ArrowPointPosition.CENTER,
-                targetSpace: 8,
-                radius: 20,
+                targetSpace: OrbitTokens.SPACE_SM,
+                radius: 12,
                 shadow: ShadowStyle.OUTER_DEFAULT_MD,
                 backgroundBlurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
                 popupColor: this.store.palette.listCard,
@@ -1377,7 +1426,7 @@ export struct OmniComposer {
               })
 
             Button({ type: ButtonType.Normal, stateEffect: true }) {
-              Row({ space: 6 }) {
+              Row({ space: OrbitTokens.SPACE_XS }) {
                 OrbitProviderBrandIcon({ provider: this.store.composerProvider, iconSize: 16 })
                 Text(this.store.currentModelDisplayLabel())
                   .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Normal))
@@ -1386,18 +1435,23 @@ export struct OmniComposer {
                   .flexShrink(1)
                 if (this.store.currentEffortDisplayLabel().length > 0) {
                   Text(this.store.currentEffortDisplayLabel())
-                    .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted, FontWeight.Normal))
+                    .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Normal))
                     .maxLines(1)
-                    .flexShrink(0)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .flexShrink(1)
                 }
                 SymbolGlyph($r('sys.symbol.chevron_down'))
                   .fontSize(11)
                   .fontColor([this.store.palette.fgMuted])
+                  .flexShrink(0)
               }
+              .width('100%')
+              .justifyContent(FlexAlign.Start)
               .alignItems(VerticalAlign.Center)
             }
+            .width('100%')
             .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxWidth: '100%' })
-            .padding({ left: 2, right: 8 })
+            .padding({ left: OrbitTokens.SPACE_XS, right: OrbitTokens.SPACE_SM })
             .borderRadius(OrbitTokens.RADIUS_MD)
             .backgroundColor(Color.Transparent)
             .accessibilityText(`Model: ${this.store.currentModelPillLabel()}`)
@@ -1415,37 +1469,40 @@ export struct OmniComposer {
           }
           .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
           .layoutWeight(1)
+          .clip(true)
 
           // Context Occupancy Pill (thresholds strictly 70 / 90 + /compact on critical)
           ContextOccupancyPill()
 
-          // Fast Mode Toggle Button
-          Button({ type: ButtonType.Circle, stateEffect: true }) {
-            SymbolGlyph($r('sys.symbol.bolt'))
-              .fontSize(16)
-              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-              .fontColor([
-                this.store.composerFastMode
-                  ? this.store.palette.accentPrimary
-                  : this.store.palette.iconSecondary
-              ])
+          // Fast Mode Toggle Button (Desktop parity: hidden for Gemini/Antigravity & unsupported models)
+          if (this.store.currentModelSupportsFastMode() || this.store.composerFastMode) {
+            Button({ type: ButtonType.Circle, stateEffect: true }) {
+              SymbolGlyph($r('sys.symbol.bolt'))
+                .fontSize(16)
+                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                .fontColor([
+                  this.store.composerFastMode
+                    ? this.store.palette.accentPrimary
+                    : this.store.palette.iconSecondary
+                ])
+            }
+            .width(OrbitTokens.HIT_COMPACT)
+            .height(OrbitTokens.HIT_COMPACT)
+            .padding(0)
+            .backgroundColor(
+              this.store.composerFastMode
+                ? this.store.palette.accentPrimarySoft
+                : Color.Transparent
+            )
+            .accessibilityText(
+              this.store.composerFastMode
+                ? $r('app.string.a11y_fast_mode_on')
+                : $r('app.string.a11y_fast_mode_off')
+            )
+            .onClick(() => {
+              this.store.toggleFastMode();
+            })
           }
-          .width(OrbitTokens.HIT_COMPACT)
-          .height(OrbitTokens.HIT_COMPACT)
-          .padding(0)
-          .backgroundColor(
-            this.store.composerFastMode
-              ? this.store.palette.accentPrimarySoft
-              : Color.Transparent
-          )
-          .accessibilityText(
-            this.store.composerFastMode
-              ? $r('app.string.a11y_fast_mode_on')
-              : $r('app.string.a11y_fast_mode_off')
-          )
-          .onClick(() => {
-            this.store.toggleFastMode();
-          })
 
           // Access Permissions Shield Button + Native Menu
           Button({ type: ButtonType.Circle, stateEffect: true }) {
@@ -1525,15 +1582,21 @@ export struct OmniComposer {
                 .backgroundColor(this.store.palette.accentPrimaryFill)
                 .accessibilityText(`${this.defaultBehaviorLabel()} prompt (long press for options)`)
                 .bindMenu(this.showSendBehaviorMenu, this.renderSendBehaviorMenu(), {
+                  aboutToDisappear: () => {
+                    this.showSendBehaviorMenu = false;
+                  },
                   onDisappear: () => {
                     this.showSendBehaviorMenu = false;
                   }
                 })
                 .onClick(() => {
+                  if (this.showSendBehaviorMenu) {
+                    return;
+                  }
                   this.dispatchWithBehavior(this.store.activeTurnSendBehavior);
                 })
                 .gesture(
-                  LongPressGesture({ repeat: false, duration: 350 }).onAction(() => {
+                  LongPressGesture({ repeat: false, duration: OrbitTokens.LONG_PRESS_DURATION_MS }).onAction(() => {
                     this.store.triggerHapticPreset('action');
                     this.showSendBehaviorMenu = true;
                   })
@@ -1590,7 +1653,7 @@ export struct OmniComposer {
           }
         }
         .width('100%')
-        .padding({ left: 6, right: 6, bottom: 6 })
+        .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, bottom: OrbitTokens.SPACE_SM })
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')
@@ -1600,10 +1663,11 @@ export struct OmniComposer {
     }
     .width('100%')
     .alignItems(HorizontalAlign.Center)
+    .backgroundColor(Color.Transparent)
     .padding({
       left: OrbitTokens.SPACE_LG,
       right: OrbitTokens.SPACE_LG,
-      top: OrbitTokens.SPACE_SM,
+      top: OrbitTokens.SPACE_XS,
       bottom: this.store.keyboardHeightVp > 0
         ? OrbitTokens.SPACE_SM
         : Math.max(OrbitTokens.SPACE_SM, this.store.safeBottomVp)

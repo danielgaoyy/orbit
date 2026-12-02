@@ -13,6 +13,7 @@ import {
   resolveDirectoryBrowserParentPath
 } from '../../model/OrbitDiffInspectorModel';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
@@ -528,7 +529,7 @@ export struct DirectoryBrowserSheet {
             .divider({
               strokeWidth: OrbitTokens.HAIRLINE,
               color: this.store.palette.hairline,
-              startMargin: 46,
+              startMargin: 48,
               endMargin: OrbitTokens.SPACE_LG
             })
           }
@@ -542,7 +543,8 @@ export struct DirectoryBrowserSheet {
           bottom: OrbitTokens.SPACE_LG
         })
         .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.Spring)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         .onScrollStart(() => {
           dismissHarmonyKeyboard(this.getUIContext());
         })
@@ -553,7 +555,7 @@ export struct DirectoryBrowserSheet {
           .color(this.store.palette.hairline)
 
         Column({ space: OrbitTokens.SPACE_SM }) {
-          Row({ space: 6 }) {
+          Row({ space: OrbitTokens.SPACE_SM }) {
             SymbolGlyph($r('sys.symbol.folder'))
               .fontSize(13)
               .fontColor([this.store.palette.fgMuted])

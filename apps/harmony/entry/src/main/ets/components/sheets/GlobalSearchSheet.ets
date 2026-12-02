@@ -4,6 +4,7 @@ import {
 } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
@@ -46,6 +47,9 @@ export struct GlobalSearchSheet {
           .backgroundColor(this.store.palette.listCard)
           .placeholderColor(this.store.palette.fgMuted)
           .fontColor(this.store.palette.fgPrimary)
+          .textFont({ size: OrbitTokens.FONT_SUBHEAD })
+          .placeholderFont({ size: OrbitTokens.FONT_SUBHEAD })
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
           .onChange((val: string) => {
             this.queryText = val;
             this.store.runLocalGlobalSearch(val);
@@ -189,7 +193,8 @@ export struct GlobalSearchSheet {
           .width('100%')
           .layoutWeight(1)
           .scrollBar(BarState.Auto)
-          .edgeEffect(EdgeEffect.Spring)
+          .edgeEffect(EdgeEffect.None)
+          .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         }
       }
       .width('100%')

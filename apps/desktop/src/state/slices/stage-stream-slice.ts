@@ -100,6 +100,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
   const inflightAttachmentUploads = new Map<string, Promise<void>>();
   const submittingComposerScopes = new Set<string>();
   const loadingEarlierStageKeys = new Set<string>();
+  const inflightQueueOps = new Set<string>();
   const localQueuedDraftExtras = new Map<
     string,
     Pick<QueuedPromptItem, "slashDirective" | "contexts" | "pastes" | "quotes">
@@ -2595,13 +2596,22 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
     },
 
 
-    removeQueuedPrompt(index: number, queueId?: string): void {
+    async removeQueuedPrompt(index: number, queueId?: string): Promise<void> {
       const hostId = getState().selectedHostId;
       const agentId = getState().selectedAgentId;
       const detail = hostId ? getState().hostDetails[hostId] : undefined;
       if (hostId && agentId && detail?.host.supports_server_queue && queueId) {
-        localQueuedDraftExtras.delete(queueId);
-        void orbitIpc.removeQueuedPrompt(hostId, agentId, queueId);
+        const opKey = `${hostId}::${agentId}::${queueId}`;
+        if (inflightQueueOps.has(opKey)) return;
+        inflightQueueOps.add(opKey);
+        try {
+          await orbitIpc.removeQueuedPrompt(hostId, agentId, queueId);
+          localQueuedDraftExtras.delete(queueId);
+        } catch (err) {
+          notifyToast(formatSubmitErrorToast(err));
+        } finally {
+          inflightQueueOps.delete(opKey);
+        }
         return;
       }
 
@@ -2616,7 +2626,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
     },
 
 
-    popQueuedToDraft(index: number, queueId?: string): void {
+    async popQueuedToDraft(index: number, queueId?: string): Promise<void> {
       const key = composerScopeKey(getState());
       const hostId = getState().selectedHostId;
       const agentId = getState().selectedAgentId;
@@ -2625,7 +2635,18 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         const activeAgent = detail.agents.find((a) => a.agent_id === agentId);
         const serverTarget = activeAgent?.queued_prompts?.find((q) => q.queue_id === queueId);
         if (!serverTarget) return;
+        const opKey = `${hostId}::${agentId}::${queueId}`;
+        if (inflightQueueOps.has(opKey)) return;
         const extras = localQueuedDraftExtras.get(queueId);
+        inflightQueueOps.add(opKey);
+        try {
+          await orbitIpc.removeQueuedPrompt(hostId, agentId, queueId);
+        } catch (err) {
+          notifyToast(formatSubmitErrorToast(err));
+          return;
+        } finally {
+          inflightQueueOps.delete(opKey);
+        }
         localQueuedDraftExtras.delete(queueId);
         const restoredContexts: ContextMentionItem[] =
           extras?.contexts ??
@@ -2663,9 +2684,10 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
             [key]: [...(s.diffQuotes[key] ?? []), ...(extras?.quotes ?? [])],
           },
         }));
-        void orbitIpc.removeQueuedPrompt(hostId, agentId, queueId);
         ctx.actions.refreshSidebarView();
-        ctx.actions.focusComposer();
+        if (composerScopeKey(getState()) === key) {
+          ctx.actions.focusComposer();
+        }
         return;
       }
 

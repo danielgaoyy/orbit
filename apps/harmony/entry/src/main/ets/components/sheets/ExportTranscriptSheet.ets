@@ -1,6 +1,7 @@
 import { ExportedTranscriptDto } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
@@ -182,6 +183,8 @@ export struct ExportTranscriptSheet {
           .borderRadius(OrbitTokens.RADIUS_MD)
           .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
           .scrollBar(BarState.Auto)
+          .edgeEffect(EdgeEffect.None)
+          .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         } else {
           Column() {
             Blank()

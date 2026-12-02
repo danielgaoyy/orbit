@@ -7,6 +7,7 @@ import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { PushPreferencesDto, normalizeModeSlug } from '../../model/OrbitTypes';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonSubhead,
   orbitSegmentSelectedBg,
@@ -400,7 +401,8 @@ export struct OrbitSettingsGeneralPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     }
     .title($r('app.string.settings_item_general'))
     .backgroundColor(this.store.palette.drawer)
@@ -597,7 +599,8 @@ export struct OrbitSettingsAppearancePage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     }
     .title($r('app.string.settings_item_appearance'))
     .backgroundColor(this.store.palette.drawer)
@@ -1078,7 +1081,8 @@ export struct OrbitSettingsNotificationsPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     }
     .title($r('app.string.settings_item_notifications'))
     .backgroundColor(this.store.palette.drawer)

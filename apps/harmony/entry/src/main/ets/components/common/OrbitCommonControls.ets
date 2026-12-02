@@ -1,7 +1,13 @@
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { HostCardDto } from '../../model/OrbitTypes';
 import { orbitLogWarn } from '../../model/OrbitLogger';
-import { OrbitTokens, orbitTextMeta, orbitTextSubhead } from '../../theme/OrbitTokens';
+import {
+  OrbitTokens,
+  orbitTextMeta,
+  orbitTextMono,
+  orbitTextSheetTitle,
+  orbitTextSubhead
+} from '../../theme/OrbitTokens';
 
 export function dismissHarmonyKeyboard(uiContext: UIContext): void {
   try {
@@ -46,22 +52,81 @@ export function resolveSelectedHost(store: OrbitHarmonyStore): HostCardDto | nul
 export struct OrbitSectionHeader {
   @Param @Require title: ResourceStr;
   @Param isFirst: boolean = false;
+  @BuilderParam trailing?: () => void;
 
   private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+
+  build() {
+    Row({ space: OrbitTokens.SPACE_SM }) {
+      Text(this.title)
+        .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+
+      if (this.trailing !== undefined) {
+        Row({ space: OrbitTokens.SPACE_XS }) {
+          this.trailing()
+        }
+        .flexShrink(0)
+        .alignItems(VerticalAlign.Center)
+      }
+    }
+    .width('100%')
+    .padding({
+      left: OrbitTokens.SPACE_XS,
+      right: OrbitTokens.SPACE_XS,
+      top: this.isFirst ? OrbitTokens.SPACE_SM : OrbitTokens.SPACE_SECTION,
+      bottom: OrbitTokens.SPACE_SM
+    })
+    .alignItems(VerticalAlign.Center)
+  }
+}
+
+@ComponentV2
+export struct OrbitDisclosureChevron {
+  @Param expanded: boolean = false;
+  @Param iconSize: number = 12;
+  @Param slotSize: number = 16;
+  @Param @Require iconColor: ResourceColor;
+
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      SymbolGlyph($r('sys.symbol.chevron_right'))
+        .fontSize(this.iconSize)
+        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+        .fontColor([this.iconColor])
+        .rotate({ angle: this.expanded ? 90 : 0 })
+    }
+    .width(this.slotSize)
+    .height(this.slotSize)
+    .flexShrink(0)
+  }
+}
+
+@ComponentV2
+export struct OrbitMenuSectionHeader {
+  @Param @Require title: ResourceStr;
+  @Param isFirst: boolean = true;
+
+  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
   build() {
     Row() {
       Text(this.title)
         .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
         .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .width('100%')
+    .height('100%')
     .padding({
-      left: OrbitTokens.SPACE_XS,
-      right: OrbitTokens.SPACE_XS,
-      top: this.isFirst ? 6 : 20,
-      bottom: 6
+      left: OrbitTokens.SPACE_MD,
+      right: OrbitTokens.SPACE_MD,
+      top: this.isFirst ? OrbitTokens.SPACE_XS : OrbitTokens.SPACE_SM,
+      bottom: 0
     })
+    .alignItems(VerticalAlign.Bottom)
   }
 }
 
@@ -69,6 +134,9 @@ export struct OrbitSectionHeader {
 export struct OrbitSheetHeader {
   @Param @Require title: ResourceStr;
   @Param subtitle: string = '';
+  @Param subtitleMono: boolean = false;
+  @Param showClose: boolean = true;
+  @BuilderParam trailingActions?: () => void;
   @Event onClose: () => void = () => {};
 
   private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
@@ -76,14 +144,18 @@ export struct OrbitSheetHeader {
   build() {
     Column({ space: 0 }) {
       Row({ space: OrbitTokens.SPACE_SM }) {
-        Column({ space: 2 }) {
+        Column({ space: OrbitTokens.SPACE_MICRO }) {
           Text(this.title)
-            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+            .attributeModifier(orbitTextSheetTitle(this.store.palette.fgPrimary, FontWeight.Bold))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
           if (this.subtitle.length > 0) {
             Text(this.subtitle)
-              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+              .attributeModifier(
+                this.subtitleMono
+                  ? orbitTextMono(this.store.palette.fgMuted)
+                  : orbitTextMeta(this.store.palette.fgMuted)
+              )
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
@@ -91,26 +163,36 @@ export struct OrbitSheetHeader {
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
 
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(15)
-            .fontColor([this.store.palette.iconPrimary])
+        if (this.trailingActions !== undefined) {
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            this.trailingActions()
+          }
+          .flexShrink(0)
+          .alignItems(VerticalAlign.Center)
         }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
-        .padding(0)
-        .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText($r('app.string.common_close'))
-        .onClick(() => {
-          this.onClose();
-        })
+
+        if (this.showClose) {
+          Button({ type: ButtonType.Circle, stateEffect: true }) {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(15)
+              .fontColor([this.store.palette.iconPrimary])
+          }
+          .width(OrbitTokens.HIT_COMPACT)
+          .height(OrbitTokens.HIT_COMPACT)
+          .padding(0)
+          .backgroundColor(this.store.palette.subtleSurface)
+          .accessibilityText($r('app.string.common_close'))
+          .onClick(() => {
+            this.onClose();
+          })
+        }
       }
       .width('100%')
       .padding({
         left: OrbitTokens.SPACE_LG,
         right: OrbitTokens.SPACE_LG,
         top: OrbitTokens.SPACE_MD,
-        bottom: OrbitTokens.SPACE_SM
+        bottom: OrbitTokens.SPACE_MD
       })
       .alignItems(VerticalAlign.Center)
 

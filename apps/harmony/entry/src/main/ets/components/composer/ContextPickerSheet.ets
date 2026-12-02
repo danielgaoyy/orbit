@@ -1,6 +1,7 @@
 import { SlashCommandDto, slashCommandSymbol } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonSubhead,
   orbitInputMono,
@@ -306,7 +307,8 @@ export struct ContextPickerSheet {
           : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       .onScrollStart(() => {
         dismissHarmonyKeyboard(this.getUIContext());
       })

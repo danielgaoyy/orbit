@@ -243,12 +243,12 @@ export struct ModelPickerSheet {
             itemSelectedBackgroundColor: orbitSegmentSelectedBg(this.store.palette),
             itemSelectedFontColor: orbitSegmentSelectedFg(this.store.palette),
             itemMaxFontScale: 1.3,
-            itemMinHeight: LengthMetrics.vp(36),
+            itemMinHeight: LengthMetrics.vp(OrbitTokens.CONTROL_PILL_MD),
             itemPadding: {
-              top: LengthMetrics.vp(4),
-              bottom: LengthMetrics.vp(4),
-              start: LengthMetrics.vp(4),
-              end: LengthMetrics.vp(4)
+              top: LengthMetrics.vp(OrbitTokens.SPACE_XS),
+              bottom: LengthMetrics.vp(OrbitTokens.SPACE_XS),
+              start: LengthMetrics.vp(OrbitTokens.SPACE_XS),
+              end: LengthMetrics.vp(OrbitTokens.SPACE_XS)
             }
           })
             .width('100%')
@@ -258,7 +258,7 @@ export struct ModelPickerSheet {
       }
 
       // Provider Header Row + Native Refresh Circle Button
-      Row({ space: 6 }) {
+      Row({ space: OrbitTokens.SPACE_SM }) {
         OrbitProviderBrandIcon({ provider: this.store.composerProvider, iconSize: 15 })
         Text(formatProviderLabel(this.store.composerProvider))
           .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
@@ -270,8 +270,8 @@ export struct ModelPickerSheet {
             .renderingStrategy(SymbolRenderingStrategy.SINGLE)
             .fontColor([this.store.palette.iconSecondary])
         }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
+        .width(OrbitTokens.CONTROL_PILL_MD)
+        .height(OrbitTokens.CONTROL_PILL_MD)
         .padding(0)
         .backgroundColor(Color.Transparent)
         .accessibilityText($r('app.string.model_picker_refresh_a11y'))
@@ -280,19 +280,19 @@ export struct ModelPickerSheet {
         })
       }
       .width('100%')
-      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+      .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
       .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_SM })
       .alignItems(VerticalAlign.Center)
 
       // Native Model List
       Scroll() {
-        Column({ space: 2 }) {
+        Column({ space: OrbitTokens.SPACE_MICRO }) {
           ForEach(
             this.providerModels,
             (spec: ProviderModelSpecDto) => {
               Button({ type: ButtonType.Normal, stateEffect: true }) {
                 Row({ space: OrbitTokens.SPACE_SM }) {
-                  Row({ space: 6 }) {
+                  Row({ space: OrbitTokens.SPACE_XS }) {
                     Text(this.cleanModelLabel(spec))
                       .attributeModifier(
                         orbitTextSubhead(
@@ -325,8 +325,8 @@ export struct ModelPickerSheet {
                 .alignItems(VerticalAlign.Center)
               }
               .width('100%')
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+              .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
+              .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
               .borderRadius(OrbitTokens.RADIUS_MD)
               .backgroundColor(
                 this.isSelectedModel(spec) ? this.store.palette.subtleSurface : Color.Transparent
@@ -352,10 +352,10 @@ export struct ModelPickerSheet {
           )
         }
         .width('100%')
-        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+        .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
       }
       .width('100%')
-      .constraintSize({ maxHeight: 268 })
+      .constraintSize({ maxHeight: 240 })
       .scrollBar(BarState.Auto)
       .edgeEffect(EdgeEffect.Spring)
 
@@ -366,7 +366,7 @@ export struct ModelPickerSheet {
           .color(this.store.palette.hairline)
           .margin({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
 
-        Column({ space: 6 }) {
+        Column({ space: OrbitTokens.SPACE_SM }) {
           Row({ space: OrbitTokens.SPACE_SM }) {
             Text($r('app.string.model_picker_thinking'))
               .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
@@ -396,12 +396,12 @@ export struct ModelPickerSheet {
             itemSelectedBackgroundColor: orbitSegmentSelectedBg(this.store.palette),
             itemSelectedFontColor: orbitSegmentSelectedFg(this.store.palette),
             itemMaxFontScale: 1.25,
-            itemMinHeight: LengthMetrics.vp(36),
+            itemMinHeight: LengthMetrics.vp(OrbitTokens.CONTROL_PILL_MD),
             itemPadding: {
-              top: LengthMetrics.vp(4),
-              bottom: LengthMetrics.vp(4),
-              start: LengthMetrics.vp(2),
-              end: LengthMetrics.vp(2)
+              top: LengthMetrics.vp(OrbitTokens.SPACE_XS),
+              bottom: LengthMetrics.vp(OrbitTokens.SPACE_XS),
+              start: LengthMetrics.vp(OrbitTokens.SPACE_XS),
+              end: LengthMetrics.vp(OrbitTokens.SPACE_XS)
             }
           })
             .width('100%')
@@ -410,7 +410,7 @@ export struct ModelPickerSheet {
         .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
       }
     }
-    .width(304)
-    .padding({ top: OrbitTokens.SPACE_MD, bottom: OrbitTokens.SPACE_MD })
+    .width(Math.min(276, Math.max(244, this.store.windowWidthVp - 32)))
+    .padding({ top: OrbitTokens.SPACE_SM, bottom: OrbitTokens.SPACE_MD })
   }
 }

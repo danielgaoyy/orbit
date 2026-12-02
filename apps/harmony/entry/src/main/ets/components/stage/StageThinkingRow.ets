@@ -2,6 +2,7 @@ import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels'
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
 import { OrbitTokens, orbitSpanMetaFont, orbitTextMeta } from '../../theme/OrbitTokens';
+import { OrbitDisclosureChevron } from '../common/OrbitCommonControls';
 import { formatElapsedDurationSec } from './StageFoldLogic';
 
 @ComponentV2
@@ -78,7 +79,7 @@ export struct StageThinkingRow {
   build() {
     if (this.item.rawText.trim().length > 0 || this.item.isActiveThinking) {
       Column({ space: OrbitTokens.SPACE_XS }) {
-        Row({ space: OrbitTokens.SPACE_XS }) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
           Image($r('app.media.orbit_thinking'))
             .width(14)
             .height(14)
@@ -105,31 +106,25 @@ export struct StageThinkingRow {
             }
           } else {
             if (this.settledDurationLabel.length > 0) {
-              Text() {
-                Span($r('app.string.stage_thought_settled'))
-                  .font(orbitSpanMetaFont(FontWeight.Medium))
-                  .fontColor(this.store.palette.fgSecondary)
-                Span(` ${this.settledDurationLabel}`)
-                  .font(orbitSpanMetaFont(FontWeight.Medium))
-                  .fontColor(this.store.palette.fgSecondary)
-              }
+              Text($r('app.string.stage_thought_for', this.settledDurationLabel))
+                .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
             } else {
-              Text($r('app.string.stage_thought_settled'))
+              Text($r('app.string.stage_thought_about_it'))
                 .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
             }
           }
 
           if (this.item.rawText.trim().length > 0) {
-            SymbolGlyph(
-              this.item.detailExpanded
-                ? $r('sys.symbol.chevron_down')
-                : $r('sys.symbol.chevron_right')
-            )
-              .fontSize(12)
-              .fontColor([this.store.palette.fgMuted])
+            OrbitDisclosureChevron({
+              expanded: this.item.detailExpanded,
+              iconSize: 12,
+              slotSize: 16,
+              iconColor: this.store.palette.fgMuted
+            })
           }
         }
-        .constraintSize({ minHeight: 36 })
+        .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+        .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
         .alignItems(VerticalAlign.Center)
         .onClick(() => {
           if (this.item.rawText.trim().length > 0) {
@@ -142,12 +137,13 @@ export struct StageThinkingRow {
             Text(this.item.rawText.trim())
               .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
               .copyOption(CopyOptions.LocalDevice)
-              .padding({ left: OrbitTokens.SPACE_SM, bottom: OrbitTokens.SPACE_XS })
+              .padding({ left: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
           }
           .width('100%')
+          .margin({ left: 6 })
           .alignItems(HorizontalAlign.Start)
           .border({
-            width: { left: 2 },
+            width: { left: 1 },
             color: this.store.palette.hairline
           })
           .clip(true)

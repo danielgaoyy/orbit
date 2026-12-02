@@ -15,12 +15,14 @@ import {
   PersonalAgentBriefingDto,
   PersonalRouterConfigDto,
   ProviderModelCatalogDto,
+  ProviderModelSpecDto,
   PushPreferencesDto,
   SessionSubagentEntryDto,
   SidebarConversationDto,
   SidebarProjectGroupDto,
   TimelineItemDto,
-  cwdPathsEquivalent
+  cwdPathsEquivalent,
+  modelSupportsFastMode
 } from '../../../main/ets/model/OrbitTypes';
 import {
   parseOrbitOpenDeepLink,
@@ -48,6 +50,21 @@ import {
   OrbitSidebarRow,
   buildOrbitSidebarRows
 } from '../../../main/ets/model/stores/OrbitFleetStore';
+import {
+  ORBIT_SHEET_NESTED_SCROLL,
+  OrbitTokens,
+  orbitSpanBodyFont,
+  orbitSpanHeadingFont,
+  orbitSpanMetaFont,
+  orbitSpanMonoFont,
+  orbitSpanSubheadFont
+} from '../../../main/ets/theme/OrbitTokens';
+import {
+  formatElapsedDurationSec,
+  formatRelativeTimestampParts,
+  resolveEffectiveWorkDurationMs,
+  resolveStepGroupEffectiveExpanded
+} from '../../../main/ets/components/stage/StageFoldLogic';
 import {
   OrbitPersonalAgentStore,
   OrbitPersonalAgentVisitStorage
@@ -2637,6 +2654,182 @@ export default function orbitPr2Test(): void {
       paStore.ensureFreshBriefing();
       expect(paBridge.briefingCalls).assertEqual(5);
       paStore.dispose();
+    });
+
+    it('isolates sidebar project collapse/expand across sibling projects and preserves manual sort', 0, () => {
+      const store = new OrbitFleetStore();
+      store.setSelectedHostId('host-1');
+      const projA = makeProjectGroup('proj-a', 'host-1', 'Alpha', '/Users/jess/Code/alpha', false, [
+        makeSidebarConv('host-1', 'ag-a1', 'Alpha One', '/Users/jess/Code/alpha'),
+        makeSidebarConv('host-1', 'ag-a2', 'Alpha Two', '/Users/jess/Code/alpha')
+      ]);
+      const projB = makeProjectGroup('proj-b', 'host-1', 'Beta', '/Users/jess/Code/beta', false, [
+        makeSidebarConv('host-1', 'ag-b1', 'Beta One', '/Users/jess/Code/beta')
+      ]);
+      const projC = makeProjectGroup('proj-c', 'host-1', 'Gamma', '/Users/jess/Code/gamma', false, []);
+      // Include a duplicate proj-a entry to verify unique Repeat key deduplication.
+      store.applySidebarView({
+        revision: 1,
+        needs_attention: [],
+        pinned_conversations: [],
+        projects: [projA, projB, projC, projA],
+        launchpad_projects: []
+      });
+
+      const initialKeys = store.sidebarRows.map((r: OrbitSidebarRow): string => r.key);
+      expect(initialKeys.indexOf('proj:proj-a') >= 0).assertTrue();
+      expect(initialKeys.indexOf('conv:proj-a:host-1:ag-a1') >= 0).assertTrue();
+      expect(initialKeys.indexOf('conv:proj-a:host-1:ag-a2') >= 0).assertTrue();
+      expect(initialKeys.indexOf('proj:proj-b') >= 0).assertTrue();
+      expect(initialKeys.indexOf('conv:proj-b:host-1:ag-b1') >= 0).assertTrue();
+      expect(initialKeys.indexOf('proj:proj-c') >= 0).assertTrue();
+      // Duplicate proj-a must be skipped
+      expect(initialKeys.filter((k: string): boolean => k === 'proj:proj-a').length).assertEqual(1);
+
+      // Collapsing proj-a hides ONLY proj-a sessions and leaves proj-b + proj-c untouched.
+      store.toggleProjectCollapsed('proj-a');
+      const afterCollapseKeys = store.sidebarRows.map((r: OrbitSidebarRow): string => r.key);
+      const collapsedProjARow = store.sidebarRows.find((r: OrbitSidebarRow): boolean => r.key === 'proj:proj-a');
+      const projBRow = store.sidebarRows.find((r: OrbitSidebarRow): boolean => r.key === 'proj:proj-b');
+      expect(collapsedProjARow?.isProjectCollapsed).assertTrue();
+      expect(projBRow?.isProjectCollapsed).assertFalse();
+      expect(afterCollapseKeys.indexOf('conv:proj-a:host-1:ag-a1')).assertEqual(-1);
+      expect(afterCollapseKeys.indexOf('conv:proj-a:host-1:ag-a2')).assertEqual(-1);
+      expect(afterCollapseKeys.indexOf('proj:proj-b') >= 0).assertTrue();
+      expect(afterCollapseKeys.indexOf('conv:proj-b:host-1:ag-b1') >= 0).assertTrue();
+      expect(afterCollapseKeys.indexOf('proj:proj-c') >= 0).assertTrue();
+
+      // Re-expanding proj-a restores all proj-a sessions while keeping sibling projects intact.
+      store.toggleProjectCollapsed('proj-a');
+      const afterExpandKeys = store.sidebarRows.map((r: OrbitSidebarRow): string => r.key);
+      const expandedProjARow = store.sidebarRows.find((r: OrbitSidebarRow): boolean => r.key === 'proj:proj-a');
+      expect(expandedProjARow?.isProjectCollapsed).assertFalse();
+      expect(afterExpandKeys.indexOf('conv:proj-a:host-1:ag-a1') >= 0).assertTrue();
+      expect(afterExpandKeys.indexOf('conv:proj-a:host-1:ag-a2') >= 0).assertTrue();
+      expect(afterExpandKeys.indexOf('conv:proj-b:host-1:ag-b1') >= 0).assertTrue();
+
+      // Manual sort selection forwards 'manual' cleanly to core sidebar request.
+      store.sidebarProjectSort = 'manual';
+      expect(store.buildSidebarRequest(null, null).sort).assertEqual('manual');
+      store.sidebarProjectSort = 'name';
+      expect(store.buildSidebarRequest(null, null).sort).assertEqual('alphabetical');
+      store.sidebarProjectSort = 'recent';
+      expect(store.buildSidebarRequest(null, null).sort).assertEqual('recent');
+    });
+
+    it('enforces strict 4-size global typography scale and compact popup sizing tokens', 0, () => {
+      const globalSizes = new Set<number>([
+        OrbitTokens.FONT_TITLE,
+        OrbitTokens.FONT_SHEET_TITLE,
+        OrbitTokens.FONT_BODY,
+        OrbitTokens.FONT_SUBHEAD,
+        OrbitTokens.FONT_META,
+        OrbitTokens.FONT_TITLE_RES,
+        OrbitTokens.FONT_SUBTITLE_RES,
+        OrbitTokens.FONT_BODY_RES,
+        OrbitTokens.FONT_SUBHEAD_RES,
+        OrbitTokens.FONT_META_RES,
+        OrbitTokens.FONT_CAPTION_RES,
+        Number(orbitSpanHeadingFont(1).size),
+        Number(orbitSpanHeadingFont(2).size),
+        Number(orbitSpanHeadingFont(3).size),
+        Number(orbitSpanBodyFont().size),
+        Number(orbitSpanSubheadFont().size),
+        Number(orbitSpanMetaFont().size),
+        Number(orbitSpanMonoFont().size)
+      ]);
+      expect(globalSizes.size).assertEqual(4);
+      expect(globalSizes.has(20)).assertTrue();
+      expect(globalSizes.has(16)).assertTrue();
+      expect(globalSizes.has(14)).assertTrue();
+      expect(globalSizes.has(12)).assertTrue();
+
+      // Main workspace (Title/H1 + Body/UI + Meta) uses strictly <= 3 sizes.
+      const workspaceSizes = new Set<number>([
+        OrbitTokens.FONT_TITLE,
+        OrbitTokens.FONT_BODY,
+        OrbitTokens.FONT_SUBHEAD,
+        OrbitTokens.FONT_META
+      ]);
+      expect(workspaceSizes.size <= 3).assertTrue();
+
+      // Modal sheets (Sheet Title + Body/UI + Meta) use strictly <= 3 sizes.
+      const sheetSizes = new Set<number>([
+        OrbitTokens.FONT_SHEET_TITLE,
+        OrbitTokens.FONT_BODY,
+        OrbitTokens.FONT_SUBHEAD,
+        OrbitTokens.FONT_META
+      ]);
+      expect(sheetSizes.size <= 3).assertTrue();
+
+      // Compact menu dimensions remain smaller and proportional to the 280vp sidebar.
+      expect(OrbitTokens.MENU_WIDTH_COMPACT < OrbitTokens.SIDEBAR_FOLD_WIDTH).assertTrue();
+      expect(OrbitTokens.MENU_WIDTH_STANDARD < OrbitTokens.SIDEBAR_FOLD_WIDTH).assertTrue();
+      expect(OrbitTokens.MENU_WIDTH_COMPACT < OrbitTokens.MENU_WIDTH_STANDARD).assertTrue();
+      expect(OrbitTokens.MENU_ITEM_HEIGHT <= 40).assertTrue();
+      expect(OrbitTokens.MENU_HEADER_FIRST_HEIGHT).assertEqual(20);
+      expect(OrbitTokens.MENU_HEADER_HEIGHT).assertEqual(24);
+      expect(ORBIT_SHEET_NESTED_SCROLL.scrollForward).assertEqual(NestedScrollMode.PARENT_FIRST);
+      expect(ORBIT_SHEET_NESTED_SCROLL.scrollBackward).assertEqual(NestedScrollMode.SELF_FIRST);
+    });
+
+    it('matches Desktop Fast Mode provider/model gating and Stage step-folding rules', 0, () => {
+      const geminiSpec: ProviderModelSpecDto = {
+        id: 'gemini-4-neon',
+        label: 'Gemini 4 Neon',
+        description: '',
+        is_default: true,
+        default_effort: 'high',
+        thinking_options: [],
+        supports_fast_mode: true
+      };
+      // Antigravity / Gemini & ACP unconditionally disable Fast Mode in UI (Desktop parity).
+      expect(modelSupportsFastMode('antigravity', geminiSpec, true)).assertFalse();
+      expect(modelSupportsFastMode('acp', geminiSpec, true)).assertFalse();
+      expect(modelSupportsFastMode('gemini_cli', geminiSpec, true)).assertFalse();
+
+      const codexFastSpec: ProviderModelSpecDto = {
+        id: 'gpt-5-codex',
+        label: 'GPT-5 Codex',
+        description: '',
+        is_default: true,
+        default_effort: 'high',
+        thinking_options: [],
+        supports_fast_mode: true
+      };
+      const claudeSonnetSpec: ProviderModelSpecDto = {
+        id: 'claude-sonnet-4-5',
+        label: 'Claude Sonnet 4.5',
+        description: '',
+        is_default: false,
+        default_effort: 'medium',
+        thinking_options: [],
+        supports_fast_mode: false
+      };
+      expect(modelSupportsFastMode('codex', codexFastSpec)).assertTrue();
+      expect(modelSupportsFastMode('claude_code', claudeSonnetSpec)).assertFalse();
+      expect(modelSupportsFastMode('claude_code', null, false)).assertFalse();
+
+      // Desktop step-group disclosure rule: collapsed by default, auto-open on unrecovered error,
+      // and explicit user toggles always take precedence.
+      expect(resolveStepGroupEffectiveExpanded(0, false)).assertFalse();
+      expect(resolveStepGroupEffectiveExpanded(0, true)).assertTrue();
+      expect(resolveStepGroupEffectiveExpanded(1, false)).assertTrue();
+      expect(resolveStepGroupEffectiveExpanded(-1, true)).assertFalse();
+
+      // Duration & relative timestamp formatting.
+      expect(formatElapsedDurationSec(42)).assertEqual('42s');
+      expect(formatElapsedDurationSec(125)).assertEqual('2m 5s');
+      expect(formatElapsedDurationSec(3660)).assertEqual('1h 1m');
+      expect(resolveEffectiveWorkDurationMs(0, 4200, 0, 0)).assertEqual(4200);
+      expect(resolveEffectiveWorkDurationMs(0, 0, 1000, 6500)).assertEqual(5500);
+
+      const nowSec = 1_700_000_000;
+      expect(formatRelativeTimestampParts((nowSec - 20) * 1000, nowSec).kind).assertEqual('just_now');
+      expect(formatRelativeTimestampParts((nowSec - 180) * 1000, nowSec).kind).assertEqual('mins');
+      expect(formatRelativeTimestampParts((nowSec - 180) * 1000, nowSec).value).assertEqual(3);
+      expect(formatRelativeTimestampParts((nowSec - 7200) * 1000, nowSec).kind).assertEqual('hours');
+      expect(formatRelativeTimestampParts((nowSec - 7200) * 1000, nowSec).value).assertEqual(2);
     });
   });
 }

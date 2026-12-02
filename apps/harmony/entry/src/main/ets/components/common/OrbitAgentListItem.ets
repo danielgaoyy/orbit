@@ -51,6 +51,7 @@ export struct OrbitAgentListItem {
   @Param agentLabel: string = '';
   @Param depth: number = 0;
   @Param statusLabel: ResourceStr = '';
+  @Param showStatusText: boolean = true;
   @Param tone: string = 'default'; // 'default' | 'warning' | 'danger'
   @Param secondaryMeta: string = '';
 
@@ -63,6 +64,7 @@ export struct OrbitAgentListItem {
 
   @Param variant: OrbitAgentListItemVariant = 'row';
   @Param indentLevel: number = 0; // 0..5
+  @Param compactHeader: boolean = false;
   @Param isSelected: boolean = false;
   @Param interactive: boolean = true;
 
@@ -185,9 +187,9 @@ export struct OrbitAgentListItem {
             .color(this.store.palette.iconSecondary)
         } else if (this.isUnread) {
           Row()
-            .width(7)
-            .height(7)
-            .borderRadius(3.5)
+            .width(OrbitTokens.DOT_SIZE)
+            .height(OrbitTokens.DOT_SIZE)
+            .borderRadius(3)
             .backgroundColor(this.store.palette.unreadBadge)
         } else if (this.hasArmedTimers) {
           SymbolGlyph($r('sys.symbol.clock'))
@@ -199,7 +201,7 @@ export struct OrbitAgentListItem {
             .fontColor([this.store.palette.fgFaint])
         }
       }
-      .width(18)
+      .width(OrbitTokens.SPACE_LG)
       .justifyContent(FlexAlign.Center)
       .alignItems(VerticalAlign.Center)
       .flexShrink(0)
@@ -215,135 +217,164 @@ export struct OrbitAgentListItem {
   }
 
   @Builder
-  private renderTwoLineContent() {
+  private renderTitleLine() {
+    // Line 1: 14 fp Medium single-line title + optional compact trailing stat/count/elapsed
     Row({ space: OrbitTokens.SPACE_SM }) {
-      this.renderLeadingVisual()
+      if (this.leadingMode === 'signal') {
+        this.renderLeadingVisual()
+      }
 
-      Column({ space: 2 }) {
-        // Line 1: 13 fp Medium single-line title + optional compact trailing stat/count/elapsed
-        Row({ space: 6 }) {
-          Text(this.title)
-            .fontSize(OrbitTokens.FONT_SUBHEAD)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.store.palette.fgPrimary)
-            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
+      Text(this.title)
+        .fontSize(OrbitTokens.FONT_SUBHEAD)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(this.store.palette.fgPrimary)
+        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
 
-          if (this.hasTitleTrailing()) {
-            Row({ space: 4 }) {
-              if (this.diffAdditions > 0) {
-                Text(`+${this.diffAdditions}`)
-                  .fontSize(OrbitTokens.FONT_META)
-                  .fontFamily(OrbitTokens.FAMILY_MONO)
-                  .fontColor(this.store.palette.statusDirect)
-                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                  .maxLines(1)
-              }
-              if (this.diffDeletions > 0) {
-                Text(`-${this.diffDeletions}`)
-                  .fontSize(OrbitTokens.FONT_META)
-                  .fontFamily(OrbitTokens.FAMILY_MONO)
-                  .fontColor(this.store.palette.statusDanger)
-                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                  .maxLines(1)
-              }
-              if (this.hasTrailingLabel()) {
-                Text(this.titleTrailingText)
-                  .fontSize(OrbitTokens.FONT_META)
-                  .fontFamily(OrbitTokens.FAMILY_MONO)
-                  .fontColor(this.store.palette.fgFaint)
-                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                  .maxLines(1)
-              }
-            }
-            .flexShrink(0)
-            .alignItems(VerticalAlign.Center)
+      if (this.hasTitleTrailing()) {
+        Row({ space: OrbitTokens.SPACE_XS }) {
+          if (this.diffAdditions > 0) {
+            Text(`+${this.diffAdditions}`)
+              .fontSize(OrbitTokens.FONT_META)
+              .fontFamily(OrbitTokens.FAMILY_MONO)
+              .fontColor(this.store.palette.statusDirect)
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              .maxLines(1)
+          }
+          if (this.diffDeletions > 0) {
+            Text(`-${this.diffDeletions}`)
+              .fontSize(OrbitTokens.FONT_META)
+              .fontFamily(OrbitTokens.FAMILY_MONO)
+              .fontColor(this.store.palette.statusDanger)
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              .maxLines(1)
+          }
+          if (this.hasTrailingLabel()) {
+            Text(this.titleTrailingText)
+              .fontSize(OrbitTokens.FONT_META)
+              .fontFamily(OrbitTokens.FAMILY_MONO)
+              .fontColor(this.store.palette.fgFaint)
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              .maxLines(1)
           }
         }
-        .width('100%')
+        .flexShrink(0)
         .alignItems(VerticalAlign.Center)
+      }
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
+  }
 
-        // Line 2: 11 fp [ProviderIcon 11vp][Model][Effort] · [Status] (· optional secondaryMeta)
-        Row({ space: 4 }) {
-          if (this.provider.trim().length > 0) {
-            OrbitProviderBrandIcon({
-              provider: this.provider,
-              iconSize: 11
-            })
-              .flexShrink(0)
-          }
+  @Builder
+  private renderMetaLine() {
+    // Line 2: 12 fp [ProviderIcon 11vp][Model][Effort] (optional · [Status]) (optional · [secondaryMeta])
+    Row({ space: OrbitTokens.SPACE_XS }) {
+      if (this.provider.trim().length > 0) {
+        OrbitProviderBrandIcon({
+          provider: this.provider,
+          iconSize: 11
+        })
+          .flexShrink(0)
+      }
 
-          if (this.shouldShowModel()) {
-            Text(this.modelLabel.trim())
-              .fontSize(OrbitTokens.FONT_META)
-              .fontColor(this.store.palette.fgMuted)
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .flexShrink(1)
+      if (this.shouldShowModel()) {
+        Text(this.modelLabel.trim())
+          .fontSize(OrbitTokens.FONT_META)
+          .fontColor(this.store.palette.fgMuted)
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .flexShrink(1)
 
-            if (this.effortLabel.trim().length > 0) {
-              Text(this.effortLabel.trim())
-                .fontSize(OrbitTokens.FONT_META)
-                .fontColor(this.store.palette.fgFaint)
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                .maxLines(1)
-                .flexShrink(0)
-            }
-          } else {
-            Text(this.resolvedAgentFallbackLabel())
-              .fontSize(OrbitTokens.FONT_META)
-              .fontColor(this.store.palette.fgMuted)
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .maxLines(1)
-              .flexShrink(0)
-          }
-
-          Text('·') // i18n-ignore
+        if (this.effortLabel.trim().length > 0) {
+          Text(this.effortLabel.trim())
             .fontSize(OrbitTokens.FONT_META)
             .fontColor(this.store.palette.fgFaint)
             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-            .flexShrink(0)
-
-          Text(this.resolvedStatusResource())
-            .fontSize(OrbitTokens.FONT_META)
-            .fontWeight(this.resolvedTone() === 'warning' ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(this.statusTextColor())
-            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
             .maxLines(1)
             .flexShrink(0)
-
-          if (this.secondaryMeta.trim().length > 0) {
-            Text('·') // i18n-ignore
-              .fontSize(OrbitTokens.FONT_META)
-              .fontColor(this.store.palette.fgFaint)
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .flexShrink(0)
-
-            Text(this.secondaryMeta.trim())
-              .fontSize(OrbitTokens.FONT_META)
-              .fontColor(this.store.palette.fgMuted)
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .flexShrink(1)
-          }
         }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
+      } else {
+        Text(this.resolvedAgentFallbackLabel())
+          .fontSize(OrbitTokens.FONT_META)
+          .fontColor(this.store.palette.fgMuted)
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .maxLines(1)
+          .flexShrink(0)
+      }
+
+      if (this.showStatusText) {
+        Text('·') // i18n-ignore
+          .fontSize(OrbitTokens.FONT_META)
+          .fontColor(this.store.palette.fgFaint)
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .flexShrink(0)
+
+        Text(this.resolvedStatusResource())
+          .fontSize(OrbitTokens.FONT_META)
+          .fontWeight(this.resolvedTone() === 'warning' ? FontWeight.Medium : FontWeight.Normal)
+          .fontColor(this.statusTextColor())
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .maxLines(1)
+          .flexShrink(0)
+      }
+
+      if (this.secondaryMeta.trim().length > 0) {
+        Text('·') // i18n-ignore
+          .fontSize(OrbitTokens.FONT_META)
+          .fontColor(this.store.palette.fgFaint)
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .flexShrink(0)
+
+        Text(this.secondaryMeta.trim())
+          .fontSize(OrbitTokens.FONT_META)
+          .fontColor(this.store.palette.fgMuted)
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .flexShrink(1)
+      }
+    }
+    .width('100%')
+    .padding(
+      this.leadingMode === 'signal'
+        ? { left: OrbitTokens.SPACE_LG + OrbitTokens.SPACE_SM }
+        : { left: 0 }
+    )
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  private renderTwoLineContent() {
+    if (this.leadingMode === 'signal') {
+      Column({ space: OrbitTokens.SPACE_MICRO }) {
+        this.renderTitleLine()
+        this.renderMetaLine()
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
+    } else {
+      Row({ space: OrbitTokens.SPACE_SM }) {
+        this.renderLeadingVisual()
+
+        Column({ space: OrbitTokens.SPACE_MICRO }) {
+          this.renderTitleLine()
+          this.renderMetaLine()
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+      }
+      .layoutWeight(1)
+      .alignItems(VerticalAlign.Center)
     }
-    .layoutWeight(1)
-    .alignItems(VerticalAlign.Center)
   }
 
   build() {
     if (this.variant === 'card') {
-      Row({ space: 6 }) {
+      Row({ space: OrbitTokens.SPACE_SM }) {
         Row() {
           this.renderTwoLineContent()
         }
@@ -356,7 +387,7 @@ export struct OrbitAgentListItem {
         })
 
         if (this.trailingSlot !== undefined) {
-          Row({ space: 4 }) {
+          Row({ space: OrbitTokens.SPACE_XS }) {
             this.trailingSlot()
           }
           .flexShrink(0)
@@ -364,7 +395,12 @@ export struct OrbitAgentListItem {
         }
       }
       .width('100%')
-      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 8, bottom: 8 })
+      .padding({
+        left: OrbitTokens.SPACE_MD,
+        right: OrbitTokens.SPACE_MD,
+        top: OrbitTokens.SPACE_SM,
+        bottom: OrbitTokens.SPACE_SM
+      })
       .borderRadius(OrbitTokens.RADIUS_LG)
       .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
       .border(
@@ -377,7 +413,7 @@ export struct OrbitAgentListItem {
       .alignItems(VerticalAlign.Center)
     } else {
       Row() {
-        Row({ space: 6 }) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
           Row() {
             this.renderTwoLineContent()
           }
@@ -390,7 +426,7 @@ export struct OrbitAgentListItem {
           })
 
           if (this.trailingSlot !== undefined) {
-            Row({ space: 4 }) {
+            Row({ space: OrbitTokens.SPACE_XS }) {
               this.trailingSlot()
             }
             .flexShrink(0)
@@ -398,14 +434,18 @@ export struct OrbitAgentListItem {
           }
         }
         .width('100%')
-        .constraintSize({ minHeight: 42 })
-        .padding({
-          left: this.clampedIndent() > 0 ? 10 : 8,
-          right: 8,
-          top: 6,
-          bottom: 6
-        })
-        .backgroundColor(this.rowBackgroundColor())
+        .constraintSize({ minHeight: this.compactHeader ? OrbitTokens.CONTROL_SM : OrbitTokens.HIT_COMPACT })
+        .padding(
+          this.compactHeader
+            ? { left: 0, right: 0, top: 0, bottom: 0 }
+            : {
+              left: this.clampedIndent() > 0 ? OrbitTokens.SPACE_MD : OrbitTokens.SPACE_SM,
+              right: OrbitTokens.SPACE_SM,
+              top: OrbitTokens.SPACE_XS,
+              bottom: OrbitTokens.SPACE_XS
+            }
+        )
+        .backgroundColor(this.compactHeader ? Color.Transparent : this.rowBackgroundColor())
         .borderRadius(this.clampedIndent() > 0 ? OrbitTokens.RADIUS_XS : OrbitTokens.RADIUS_MD)
         .border(
           this.clampedIndent() > 0
@@ -415,7 +455,7 @@ export struct OrbitAgentListItem {
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .padding({ left: this.clampedIndent() * 12 })
+      .padding({ left: this.clampedIndent() * OrbitTokens.SPACE_MD })
     }
   }
 }

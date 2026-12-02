@@ -81827,4 +81827,112 @@ while True:
             let _ = std::fs::remove_dir_all(&tmp);
         });
     }
+
+    #[tokio::test]
+    async fn remove_queued_user_prompt_deletes_unsent_item_and_broadcasts_update() {
+        let (tmp, store, orch) = test_orchestrator("remove_unsent_q").await;
+        let mut rx = orch.broadcast_tx.subscribe();
+        let now = Utc::now();
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_rm_q".into(),
+                title: "RM Q".into(),
+                cwd: tmp.to_string_lossy().into_owned(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("ws");
+        store
+            .upsert_agent(
+                &AgentSummary {
+                    agent_id: "ag_rm_q".into(),
+                    workspace_id: "ws_rm_q".into(),
+                    cwd: tmp.to_string_lossy().into_owned(),
+                    title: "Remove Queue".into(),
+                    provider: ProviderKind::Codex,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::Default,
+                    status: AgentStatus::Running {
+                        turn_id: "t_cur".into(),
+                    },
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    latest_seq: 0,
+                    timeline_epoch: 0,
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: AttentionState::None,
+                    last_activity_at: Some(now),
+                    last_human_prompt_at: Some(now),
+                    queued_prompts: vec![],
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                },
+                None,
+            )
+            .expect("agent");
+
+        store
+            .enqueue_agent_prompt("ag_rm_q", "q_1", "first follow-up", "first follow-up", &[])
+            .expect("enq 1");
+        store
+            .enqueue_agent_prompt(
+                "ag_rm_q",
+                "q_2",
+                "second follow-up",
+                "second follow-up",
+                &[],
+            )
+            .expect("enq 2");
+
+        orch.remove_queued_user_prompt("ag_rm_q", "q_1")
+            .await
+            .expect("remove unsent queued prompt must succeed");
+
+        let ag = store
+            .get_agent("ag_rm_q")
+            .expect("get")
+            .expect("agent exists");
+        assert_eq!(ag.queued_prompts.len(), 1);
+        assert_eq!(ag.queued_prompts[0].queue_id, "q_2");
+
+        let broadcast = rx.try_recv().expect("AgentUpdated broadcast");
+        match broadcast {
+            DaemonBroadcast::AgentUpdated(updated) => {
+                assert_eq!(updated.agent_id, "ag_rm_q");
+                assert_eq!(updated.queued_prompts.len(), 1);
+                assert_eq!(updated.queued_prompts[0].queue_id, "q_2");
+            }
+            other => panic!("expected AgentUpdated broadcast, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

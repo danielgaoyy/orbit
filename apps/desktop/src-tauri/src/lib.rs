@@ -971,15 +971,16 @@ fn enqueue_prompt(
 }
 
 #[tauri::command]
-fn remove_queued_prompt(
+async fn remove_queued_prompt(
     state: State<'_, DesktopAppState>,
     host_id: String,
     agent_id: String,
     queue_id: String,
-) {
+) -> Result<(), String> {
     state
         .core
-        .remove_queued_prompt(&host_id, &agent_id, &queue_id);
+        .remove_queued_prompt_async(&host_id, &agent_id, &queue_id)
+        .await
 }
 
 #[tauri::command]

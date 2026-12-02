@@ -149,6 +149,7 @@ import {
   hasBoardCasConflict,
   isSubagentSettledStatus,
   isWorkspaceFileEditable,
+  modelSupportsFastMode,
   nonBlankPath,
   normalizeAbsoluteCwd,
   normalizeModeSlug,
@@ -4510,7 +4511,8 @@ export class OrbitHarmonyStore {
       if (this.composerMode !== nextMode) {
         this.composerMode = nextMode;
       }
-      const nextFast = delta.agent.fast_mode === true;
+      const nextFast = delta.agent.fast_mode === true &&
+        this.providerModelSupportsFastMode(this.composerProvider, this.composerModel);
       if (this.composerFastMode !== nextFast) {
         this.composerFastMode = nextFast;
       }
@@ -4931,14 +4933,19 @@ export class OrbitHarmonyStore {
   public filterSlashCommands(query: string): SlashCommandDto[] {
     const source = this.slashCommands;
     const clean = query.trim().toLowerCase();
-    if (clean.length === 0) {
-      return source;
-    }
+    const allowFastCmd = this.currentModelSupportsFastMode() || this.composerFastMode;
     const filtered: SlashCommandDto[] = [];
     for (let i = 0; i < source.length; i++) {
       const cmd = source[i];
       const cmdLower = cmd.command.toLowerCase();
       const idLower = cmd.id.toLowerCase();
+      if (!allowFastCmd && (cmdLower === '/fast' || idLower === 'fast')) {
+        continue;
+      }
+      if (clean.length === 0) {
+        filtered.push(cmd);
+        continue;
+      }
       const descLower = cmd.description.toLowerCase();
       if (
         cmdLower.indexOf(clean) >= 0 ||
@@ -6058,6 +6065,9 @@ export class OrbitHarmonyStore {
     this.composerProvider = provider;
     this.composerModel = resolved.model;
     this.composerEffort = resolved.effort;
+    if (!this.providerModelSupportsFastMode(provider, resolved.model) && this.composerFastMode) {
+      this.composerFastMode = false;
+    }
     if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
       this.hasUserCustomizedDraftModel = true;
       this.draftSelectionByProvider.set(provider, resolved);
@@ -6180,6 +6190,89 @@ export class OrbitHarmonyStore {
       return false;
     }
     return this.currentAgent.labels !== undefined && this.currentAgent.labels['orbit.role'] === 'personal_router';
+  }
+
+  /**
+   * Pure in-memory Desktop-parity Fast Mode support check (ZERO FFI calls in `build()`).
+   * Mirrors `apps/desktop/src/lib/model-catalog.ts:63-71`.
+   */
+  public providerModelSupportsFastMode(provider: string, modelId: string): boolean {
+    const cleanProvider = provider.trim();
+    const models = this.modelsForProvider(cleanProvider);
+    const catalog = this.catalogForProvider(cleanProvider);
+    const cleanModel = modelId.trim();
+    let activeSpec: ProviderModelSpecDto | null = null;
+    if (cleanModel.length > 0) {
+      for (let i = 0; i < models.length; i++) {
+        if (models[i].id === cleanModel) {
+          activeSpec = models[i];
+          break;
+        }
+      }
+    } else {
+      const configuredId = catalog !== null && catalog.configured_default_model !== null
+        ? catalog.configured_default_model.trim()
+        : '';
+      if (configuredId.length > 0) {
+        for (let i = 0; i < models.length; i++) {
+          if (models[i].id === configuredId) {
+            activeSpec = models[i];
+            break;
+          }
+        }
+      }
+      if (activeSpec === null) {
+        for (let i = 0; i < models.length; i++) {
+          if (models[i].is_default) {
+            activeSpec = models[i];
+            break;
+          }
+        }
+      }
+      if (activeSpec === null && models.length > 0) {
+        activeSpec = models[0];
+      }
+    }
+    return modelSupportsFastMode(cleanProvider, activeSpec);
+  }
+
+  public currentModelSupportsFastMode(): boolean {
+    const _rev = this.fleetStore.hostDetailRevision;
+    if (_rev < 0) {
+      return false;
+    }
+    return this.providerModelSupportsFastMode(this.composerProvider, this.composerModel);
+  }
+
+  public isActiveAgentForegroundRunning(): boolean {
+    if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
+      return false;
+    }
+    if (this.currentAgent !== null) {
+      if (
+        this.currentAgent.is_awaiting_permission ||
+        this.currentAgent.status.state === 'awaiting_permission'
+      ) {
+        return false;
+      }
+      if (
+        this.currentAgent.is_running ||
+        this.currentAgent.status.state === 'running' ||
+        this.currentAgent.status.state === 'initializing'
+      ) {
+        return true;
+      }
+    }
+    if (this.stageStore.activeTurnKey.length > 0) {
+      return !this.isActiveAgentAwaitingPermission();
+    }
+    const turns = this.stageTurns;
+    for (let i = 0; i < turns.length; i++) {
+      if (turns[i].hasActiveItem) {
+        return !this.isActiveAgentAwaitingPermission();
+      }
+    }
+    return false;
   }
 
   public isActiveAgentRunning(): boolean {
@@ -7159,7 +7252,7 @@ export class OrbitHarmonyStore {
         acp_agent_id: null,
         model: modelOpt,
         effort: effortOpt,
-        fast_mode: this.composerFastMode,
+        fast_mode: this.currentModelSupportsFastMode() ? this.composerFastMode : false,
         mode: normalizeModeSlug(this.composerMode),
         initial_prompt: composed.wire_prompt,
         initial_display_prompt: composed.display_prompt,
@@ -7322,20 +7415,23 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public archiveSession(agentId: string): void {
-    if (this.bridge === null || this.selectedHostId.length === 0 || agentId.length === 0) {
+  public archiveSession(agentId: string, hostIdOverride?: string): void {
+    const targetHost = (hostIdOverride !== undefined && hostIdOverride.trim().length > 0)
+      ? hostIdOverride.trim()
+      : this.selectedHostId;
+    if (this.bridge === null || targetHost.length === 0 || agentId.length === 0) {
       return;
     }
     try {
-      this.bridge.archiveAgent(this.selectedHostId, agentId);
-      this.disposeDraftExtrasForScope(this.selectedHostId, agentId);
-      const scopeKey = this.sidePanelStore.scopeKeyFor(this.selectedHostId, agentId);
+      this.bridge.archiveAgent(targetHost, agentId);
+      this.disposeDraftExtrasForScope(targetHost, agentId);
+      const scopeKey = this.sidePanelStore.scopeKeyFor(targetHost, agentId);
       this.dropScopeAndRevokeSideQuestion(scopeKey);
-      this.sidePanelStore.removeSubagentTabs(this.selectedHostId, agentId);
-      if (this.selectedAgentId === agentId) {
+      this.sidePanelStore.removeSubagentTabs(targetHost, agentId);
+      if (this.selectedHostId === targetHost && this.selectedAgentId === agentId) {
         this.startNewSessionDraft();
       }
-      this.reloadHost(this.selectedHostId);
+      this.reloadHost(targetHost);
       this.triggerHaptic('warning');
     } catch (err) {
       orbitLogWarn('OrbitStore', 'archiveSession failed', err as Object);
@@ -7985,6 +8081,9 @@ export class OrbitHarmonyStore {
 
   public toggleFastMode(): void {
     const next = !this.composerFastMode;
+    if (next && !this.currentModelSupportsFastMode()) {
+      return;
+    }
     this.composerFastMode = next;
     if (
       this.bridge !== null &&
@@ -8003,6 +8102,10 @@ export class OrbitHarmonyStore {
   }
 
   public async forkCurrentSession(useWorktree: boolean): Promise<void> {
+    await this.forkCurrentSessionAtSeq(null, useWorktree);
+  }
+
+  public async forkCurrentSessionAtSeq(upToSeq: number | null, useWorktree: boolean): Promise<void> {
     if (
       this.bridge === null ||
       this.selectedHostId.length === 0 ||
@@ -8016,7 +8119,7 @@ export class OrbitHarmonyStore {
     const req: ForkAgentRequestDto = {
       host_id: hostId,
       source_agent_id: this.selectedAgentId,
-      up_to_seq: null,
+      up_to_seq: upToSeq !== null && upToSeq > 0 ? upToSeq : null,
       target: useWorktree
         ? { kind: 'new_worktree', branch: null, base_ref: null }
         : { kind: 'same_directory' },

@@ -235,7 +235,7 @@ export struct OrbitSidePanelContainer {
                 : this.store.palette.hairline
             )
         }
-        .width(6)
+        .width(OrbitTokens.SPACE_SM)
         .height('100%')
         .backgroundColor(Color.Transparent)
         .accessibilityText($r('app.string.side_panel_resize_a11y'))

@@ -6,6 +6,7 @@ import {
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitSidePanelTab } from '../../model/stores/OrbitSidePanelStore';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitInputSubhead,
@@ -171,6 +172,8 @@ export struct OrbitScopedSideQuestionTabView {
       .width('100%')
       .layoutWeight(1)
       .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
 
       Row({ space: OrbitTokens.SPACE_XS }) {
         TextInput({ placeholder: $r('app.string.side_question_input_placeholder'), text: this.sideState.draft })

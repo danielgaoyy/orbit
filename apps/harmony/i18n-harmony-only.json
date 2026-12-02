@@ -3898,5 +3898,130 @@
     "en": "Open formula in Lightbox",
     "zh-CN": "在灯箱中打开公式",
     "ja": "ライトボックスで数式を開く"
+  },
+  "stage_worked_for": {
+    "en": "Worked for %s",
+    "zh-CN": "已工作 %s",
+    "ja": "%s 作業"
+  },
+  "stage_worked": {
+    "en": "Worked",
+    "zh-CN": "已完成工作",
+    "ja": "作業完了"
+  },
+  "stage_working": {
+    "en": "Working…",
+    "zh-CN": "处理中…",
+    "ja": "処理中…"
+  },
+  "stage_thought_for": {
+    "en": "Thought for %s",
+    "zh-CN": "思考了 %s",
+    "ja": "%s 思考"
+  },
+  "stage_thought_process": {
+    "en": "Thought process",
+    "zh-CN": "思考过程",
+    "ja": "思考プロセス"
+  },
+  "stage_thought_about_it": {
+    "en": "Thought about it",
+    "zh-CN": "已思考",
+    "ja": "思考済み"
+  },
+  "stage_failed_count_suffix": {
+    "en": "%d failed",
+    "zh-CN": "%d 项失败",
+    "ja": "%d 件失敗"
+  },
+  "stage_show_earlier_steps": {
+    "en": "Show %d earlier steps",
+    "zh-CN": "展开更早的 %d 个步骤",
+    "ja": "前の %d ステップを表示"
+  },
+  "stage_show_earlier_step": {
+    "en": "Show 1 earlier step",
+    "zh-CN": "展开更早的 1 个步骤",
+    "ja": "前の 1 ステップを表示"
+  },
+  "stage_context_compacted": {
+    "en": "Context compacted",
+    "zh-CN": "上下文已压缩",
+    "ja": "コンテキストを圧縮しました"
+  },
+  "stage_resumed_background": {
+    "en": "Resumed from background task",
+    "zh-CN": "已从后台任务恢复",
+    "ja": "バックグラウンドタスクから再開"
+  },
+  "stage_files_changed": {
+    "en": "%d files changed",
+    "zh-CN": "%d 个文件已变更",
+    "ja": "%d ファイル変更"
+  },
+  "stage_review_changes": {
+    "en": "Review",
+    "zh-CN": "查看",
+    "ja": "確認"
+  },
+  "stage_copied_reply": {
+    "en": "Copied reply",
+    "zh-CN": "已复制回复",
+    "ja": "返信をコピーしました"
+  },
+  "stage_copied_prompt": {
+    "en": "Copied message",
+    "zh-CN": "已复制消息",
+    "ja": "メッセージをコピーしました"
+  },
+  "stage_show_more": {
+    "en": "Show more",
+    "zh-CN": "展开全部",
+    "ja": "もっと見る"
+  },
+  "stage_show_less": {
+    "en": "Show less",
+    "zh-CN": "收起",
+    "ja": "折りたたむ"
+  },
+  "stage_time_mins_ago": {
+    "en": "%dm ago",
+    "zh-CN": "%d 分钟前",
+    "ja": "%d分前"
+  },
+  "stage_time_hours_ago": {
+    "en": "%dh ago",
+    "zh-CN": "%d 小时前",
+    "ja": "%d時間前"
+  },
+  "stage_time_days_ago": {
+    "en": "%dd ago",
+    "zh-CN": "%d 天前",
+    "ja": "%d日前"
+  },
+  "nav_subagent_crew": {
+    "en": "Subagents",
+    "zh-CN": "子代理",
+    "ja": "サブエージェント"
+  },
+  "stage_activity_awaiting_subagents": {
+    "en": "%d subagent waiting for approval",
+    "zh-CN": "%d 个子代理等待审批",
+    "ja": "%d 件のサブエージェントが承認待ち"
+  },
+  "stage_activity_running_subagents": {
+    "en": "%d subagent running",
+    "zh-CN": "%d 个子代理运行中",
+    "ja": "%d 件のサブエージェントが実行中"
+  },
+  "stage_activity_timers": {
+    "en": "%d timer armed",
+    "zh-CN": "%d 个定时器等待中",
+    "ja": "%d 件のタイマー待機中"
+  },
+  "stage_activity_goal": {
+    "en": "Autonomous goal running",
+    "zh-CN": "自主目标运行中",
+    "ja": "自律ゴール実行中"
   }
 }

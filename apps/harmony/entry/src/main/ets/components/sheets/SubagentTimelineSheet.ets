@@ -1,6 +1,7 @@
 import { TimelineItemDto } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitTextBody,
   orbitTextMeta,
@@ -117,7 +118,8 @@ export struct SubagentTimelineSheet {
           bottom: OrbitTokens.SPACE_LG + this.store.safeBottomVp
         })
         .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.Spring)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       }
     }
     .width('100%')

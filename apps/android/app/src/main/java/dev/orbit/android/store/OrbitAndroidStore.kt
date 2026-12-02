@@ -877,7 +877,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         return "$cleanHost::$scope"
     }
 
-    private fun currentLiveComposerDraftConfig(composer: AndroidComposerState): FfiComposerDraftConfig =
+    private fun currentLiveComposerDraftConfig(composer: ComposerDraftState): FfiComposerDraftConfig =
         FfiComposerDraftConfig(
             provider = composer.provider,
             acpAgentId = null,
@@ -892,7 +892,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         agentId: String?,
         isNewSession: Boolean,
         text: String,
-        composer: AndroidComposerState,
+        composer: ComposerDraftState,
         immediate: Boolean,
     ) {
         val cleanHost = hostId?.trim().orEmpty()

@@ -122,7 +122,8 @@ export struct OrbitSidePanelContainer {
   @Monitor(
     'sidePanelStore.stateRevision',
     'shellStore.breakpoint',
-    'shellStore.isSheetModalPresented',
+    'shellStore.isStandardSheetPresented',
+    'shellStore.isFullScreenPagePresented',
     'shellStore.isLightboxPresented',
     'shellStore.pendingModalRoute',
     'sidePanelInline'

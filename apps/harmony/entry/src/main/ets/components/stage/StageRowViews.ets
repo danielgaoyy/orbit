@@ -90,21 +90,16 @@ export struct StageStepGroupRow {
 
   private handleToggleExpanded(nextExpanded: boolean): void {
     const nextState = nextExpanded ? 1 : -1;
-    const motion = OrbitTheme.resolveMotion(OrbitTheme.MOTION_UI, this.store.reducedMotion);
     const seg = this.row.segment;
-    const apply = (): void => {
-      if (seg !== null) {
-        seg.userStepsExpandState = nextState;
-        seg.stepsExpanded = nextExpanded;
-      } else {
-        this.row.turn.userStepsExpandState = nextState;
-        this.row.turn.stepsExpanded = nextExpanded;
-      }
-    };
-    if (motion.duration > 0) {
-      this.getUIContext().animateTo(motion, apply);
+    // Apply disclosure state directly without wrapping inside UIContext.animateTo:
+    // animated ListItem height changes inside List.maintainVisibleContentPosition(true)
+    // can cause ArkUI List to jump the scroll viewport backward by multiple screens.
+    if (seg !== null) {
+      seg.userStepsExpandState = nextState;
+      seg.stepsExpanded = nextExpanded;
     } else {
-      apply();
+      this.row.turn.userStepsExpandState = nextState;
+      this.row.turn.stepsExpanded = nextExpanded;
     }
     this.store.triggerHapticPreset('selection');
   }
@@ -847,7 +842,7 @@ export struct StageTurnMetaRow {
                     iconSize: 14,
                     iconColor: ORBIT_COLOR.fgMuted
                   })
-                    .responseRegion({ x: -4, y: -6, width: 32, height: 36 })
+                    .responseRegion({ x: -8, y: -8, width: 40, height: 40 })
                 }
 
                 if (this.row.footerShowFork) {
@@ -861,7 +856,7 @@ export struct StageTurnMetaRow {
                     }
                     .width(24)
                     .height(24)
-                    .responseRegion({ x: -4, y: -6, width: 32, height: 36 })
+                    .responseRegion({ x: -8, y: -8, width: 40, height: 40 })
                     .padding(0)
                     .backgroundColor(Color.Transparent)
                     .accessibilityText($r('app.string.topbar_forkConversation'))
@@ -876,7 +871,7 @@ export struct StageTurnMetaRow {
                     }
                     .width(24)
                     .height(24)
-                    .responseRegion({ x: -4, y: -6, width: 32, height: 36 })
+                    .responseRegion({ x: -8, y: -8, width: 40, height: 40 })
                     .padding(0)
                     .backgroundColor(Color.Transparent)
                     .accessibilityText($r('app.string.topbar_forkConversation'))

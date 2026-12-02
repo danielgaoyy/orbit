@@ -922,6 +922,7 @@ impl DaemonRuntime {
             direct_endpoints: advertised_direct_endpoints_for_listen(advertised_listen),
             supports_safe_queue_flush: true,
             board_cas_supported: true,
+            composer_draft_sync_supported: true,
         };
 
         let (pairing_secret_rotated_tx, _) = broadcast::channel(16);
@@ -3818,6 +3819,32 @@ async fn run_client_session_loop(
                             None
                         }
                     }
+                    DaemonBroadcast::ComposerDraftUpdated {
+                        origin_session_id,
+                        draft,
+                    } => {
+                        let visible = origin_session_id != session_id
+                            && (!auth.is_mesh_token()
+                                || (draft.scope_key
+                                    != orbit_protocol::COMPOSER_DRAFT_NEW_SESSION_SCOPE
+                                    && is_agent_id_visible_to_session(
+                                        &runtime,
+                                        &auth,
+                                        session_scope.as_ref(),
+                                        &draft.scope_key,
+                                    )));
+                        visible.then_some(WireMessage::ComposerDraftUpdated { draft })
+                    }
+                    DaemonBroadcast::OrchestrationConfigUpdated(config) => {
+                        if !auth.is_mesh_token() {
+                            Some(WireMessage::OrchestrationConfigSnapshot {
+                                request_id: Uuid::nil(),
+                                config,
+                            })
+                        } else {
+                            None
+                        }
+                    }
                 };
                 if let Some(msg) = maybe_msg
                     && out_tx
@@ -4829,9 +4856,23 @@ async fn handle_wire_rpc(
                         mesh_id.and_then(|mid| MeshScope::new(mid, mesh_hosts.unwrap_or_default()));
                 }
             }
-            Some(WireMessage::Welcome {
-                host: runtime.effective_host_info().await,
-            })
+            let host_info = runtime.effective_host_info().await;
+            if !auth.is_mesh_token() {
+                let drafts = runtime.orchestrator.snapshot_live_composer_drafts();
+                if !drafts.is_empty() {
+                    let tx = out_tx.clone();
+                    let zstd = *use_zstd;
+                    tokio::spawn(async move {
+                        let _ = tx
+                            .send(SessionFrame::Wire {
+                                msg: WireMessage::ComposerDraftsSnapshot { drafts },
+                                zstd,
+                            })
+                            .await;
+                    });
+                }
+            }
+            Some(WireMessage::Welcome { host: host_info })
         }
         WireMessage::Ping { ts_ms } => Some(WireMessage::Pong { ts_ms }),
         WireMessage::ConfigureHostRelay {
@@ -6755,6 +6796,13 @@ async fn handle_wire_rpc(
                         {
                             let _ = rt.store.commit_receipt("agent_create", k, &raw);
                         }
+                        if !agent.background {
+                            rt.orchestrator.clear_live_composer_draft(
+                                session_id,
+                                orbit_protocol::COMPOSER_DRAFT_NEW_SESSION_SCOPE,
+                                true,
+                            );
+                        }
                         WireMessage::AgentCreated { request_id, agent }
                     }
                     Err(e) => {
@@ -6931,6 +6979,9 @@ async fn handle_wire_rpc(
                     .await
                 {
                     Ok(()) => {
+                        runtime
+                            .orchestrator
+                            .clear_live_composer_draft(session_id, &agent_id, false);
                         runtime.goals.on_user_prompt_sent(&agent_id).await;
                         if let Some(body) = broadcast_body
                             && let Ok(Some(cur_ag)) = runtime.store.get_agent(&agent_id)
@@ -7098,9 +7149,10 @@ async fn handle_wire_rpc(
             agent_id,
             model,
             effort,
+            fast_mode,
         } => match runtime
             .orchestrator
-            .set_agent_config(&agent_id, model, effort)
+            .set_agent_config_with_fast_mode(&agent_id, model, effort, fast_mode)
             .await
         {
             Ok(()) => Some(WireMessage::Ack { request_id }),
@@ -7133,6 +7185,9 @@ async fn handle_wire_rpc(
             request_id,
             agent_id,
         } => {
+            runtime
+                .orchestrator
+                .clear_live_composer_draft(session_id, &agent_id, false);
             subscribed_agents
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -7154,6 +7209,9 @@ async fn handle_wire_rpc(
             request_id,
             agent_id,
         } => {
+            runtime
+                .orchestrator
+                .clear_live_composer_draft(session_id, &agent_id, false);
             subscribed_agents
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -10731,7 +10789,13 @@ async fn handle_wire_rpc(
             match DaemonPersistedConfig::update(&runtime.home_dir, |cfg| {
                 cfg.orchestration = config.clone()
             }) {
-                Ok(()) => Some(WireMessage::OrchestrationConfigSnapshot { request_id, config }),
+                Ok(()) => {
+                    let _ = runtime
+                        .orchestrator
+                        .broadcast_tx
+                        .send(DaemonBroadcast::OrchestrationConfigUpdated(config.clone()));
+                    Some(WireMessage::OrchestrationConfigSnapshot { request_id, config })
+                }
                 Err(e) => Some(rpc_err(request_id, "save_config_failed", e)),
             }
         }
@@ -10744,7 +10808,7 @@ async fn handle_wire_rpc(
             if matches!(mode, orbit_protocol::SessionMode::Plan) {
                 return Some(WireMessage::Ack { request_id });
             }
-            let applied = {
+            let updated_cfg = {
                 let mut cur = runtime.orch_config.write().await;
                 let should_apply = if updated_at_ms > 0 {
                     updated_at_ms >= cur.default_session_mode_updated_at_ms
@@ -10757,23 +10821,73 @@ async fn handle_wire_rpc(
                     if updated_at_ms > 0 {
                         cur.default_session_mode_updated_at_ms = updated_at_ms;
                     }
-                    true
+                    Some(cur.clone())
                 } else {
-                    false
+                    None
                 }
             };
-            if !applied {
+            let Some(broadcast_cfg) = updated_cfg else {
                 return Some(WireMessage::Ack { request_id });
-            }
+            };
             match DaemonPersistedConfig::update(&runtime.home_dir, |cfg| {
                 cfg.orchestration.default_session_mode = Some(mode.clone());
                 if updated_at_ms > 0 {
                     cfg.orchestration.default_session_mode_updated_at_ms = updated_at_ms;
                 }
             }) {
-                Ok(()) => Some(WireMessage::Ack { request_id }),
+                Ok(()) => {
+                    let _ = runtime
+                        .orchestrator
+                        .broadcast_tx
+                        .send(DaemonBroadcast::OrchestrationConfigUpdated(broadcast_cfg));
+                    Some(WireMessage::Ack { request_id })
+                }
                 Err(e) => Some(rpc_err(request_id, "save_config_failed", e)),
             }
+        }
+        WireMessage::SyncComposerDraft {
+            scope_key,
+            text,
+            config,
+            client_id,
+            client_seq,
+            updated_at_ms,
+        } => {
+            let allowed = !auth.is_mesh_token()
+                || (scope_key != orbit_protocol::COMPOSER_DRAFT_NEW_SESSION_SCOPE
+                    && is_agent_id_visible_to_session(
+                        runtime,
+                        auth,
+                        session_scope.as_ref(),
+                        &scope_key,
+                    ));
+            if allowed {
+                runtime.orchestrator.sync_live_composer_draft(
+                    session_id,
+                    &scope_key,
+                    text,
+                    config,
+                    client_id,
+                    client_seq,
+                    updated_at_ms,
+                );
+            }
+            None
+        }
+        WireMessage::ListComposerDrafts => {
+            let mut drafts = runtime.orchestrator.snapshot_live_composer_drafts();
+            if auth.is_mesh_token() {
+                drafts.retain(|d| {
+                    d.scope_key != orbit_protocol::COMPOSER_DRAFT_NEW_SESSION_SCOPE
+                        && is_agent_id_visible_to_session(
+                            runtime,
+                            auth,
+                            session_scope.as_ref(),
+                            &d.scope_key,
+                        )
+                });
+            }
+            Some(WireMessage::ComposerDraftsSnapshot { drafts })
         }
         WireMessage::GetPersonalRouterStatus { request_id } => {
             let status = runtime.personal_router.status_snapshot().await;

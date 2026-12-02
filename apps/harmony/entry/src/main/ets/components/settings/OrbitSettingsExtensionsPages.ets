@@ -876,9 +876,21 @@ export struct OrbitSettingsSkillsPage {
                           .textOverflow({ overflow: TextOverflow.Ellipsis })
                           .layoutWeight(1)
 
-                        Text(skill.source)
+                        Text(
+                          skill.source === 'antigravity_user'
+                            ? 'Antigravity'
+                            : (skill.source === 'codex_user'
+                              ? 'Codex'
+                              : (skill.source === 'claude_user'
+                                ? 'Claude'
+                                : (skill.source === 'project'
+                                  ? $r('app.string.settings_rule_scope_project')
+                                  : skill.source)))
+                        )
                           .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
                           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                          .maxLines(1)
+                          .flexShrink(0)
                           .padding({ left: 6, right: 6, top: 1, bottom: 1 })
                           .backgroundColor(this.store.palette.subtleSurface)
                           .borderRadius(OrbitTokens.RADIUS_SM)
@@ -898,10 +910,14 @@ export struct OrbitSettingsSkillsPage {
                         Text(`/${skill.slug}`)
                           .attributeModifier(orbitTextMono(this.store.palette.accentPrimary))
                           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .layoutWeight(1)
                         Text($r('app.string.settings_skills_tokens', skill.approx_tokens))
                           .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
                           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                        Blank()
+                          .maxLines(1)
+                          .flexShrink(0)
                         Text(
                           skill.enabled
                             ? $r('app.string.settings_state_enabled')
@@ -915,8 +931,11 @@ export struct OrbitSettingsSkillsPage {
                             )
                           )
                           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                          .maxLines(1)
+                          .flexShrink(0)
                       }
                       .width('100%')
+                      .alignItems(VerticalAlign.Center)
                     }
                     .width('100%')
                     .padding(OrbitTokens.SPACE_LG)
@@ -1447,6 +1466,7 @@ export struct OrbitSettingsMemoryPage {
                   )
                 }
               }
+              .align(Alignment.Start)
               .scrollable(ScrollDirection.Horizontal)
               .scrollBar(BarState.Off)
               .width('100%')

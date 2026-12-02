@@ -963,6 +963,17 @@ function subscribeCoreEvents(): Promise<void> {
             })().catch(() => undefined);
           }, 150);
         }
+      } else if (ev.kind === "composer_draft_changed") {
+        const hostId = ev.host_id;
+        const scopeKey = ev.scope_key;
+        void orbitIpc
+          .getSyncedComposerDraft(hostId, scopeKey)
+          .then((draft) => {
+            if (!disposed) {
+              orbitActions.applyRemoteComposerDraft(hostId, scopeKey, draft);
+            }
+          })
+          .catch(() => undefined);
       } else if (ev.kind === "terminal_changed") {
         if (!ev.raw_bytes || ev.raw_bytes.length === 0) return;
         const chKey = `${ev.host_id}::${ev.slot}`;

@@ -2769,8 +2769,11 @@ export default function orbitPr2Test(): void {
       expect(OrbitTokens.MENU_ITEM_HEIGHT <= 40).assertTrue();
       expect(OrbitTokens.MENU_HEADER_FIRST_HEIGHT).assertEqual(20);
       expect(OrbitTokens.MENU_HEADER_HEIGHT).assertEqual(24);
-      expect(ORBIT_SHEET_NESTED_SCROLL.scrollForward).assertEqual(NestedScrollMode.PARENT_FIRST);
-      expect(ORBIT_SHEET_NESTED_SCROLL.scrollBackward).assertEqual(NestedScrollMode.SELF_FIRST);
+      // BUG-012: Inner sheet lists/scrolls must own scroll gestures (SELF_ONLY) so dragging
+      // down inside scrolled sheet content never accidentally dismisses the bottom sheet.
+      expect(ORBIT_SHEET_NESTED_SCROLL.scrollForward).assertEqual(NestedScrollMode.SELF_ONLY);
+      expect(ORBIT_SHEET_NESTED_SCROLL.scrollBackward).assertEqual(NestedScrollMode.SELF_ONLY);
+      expect(OrbitTokens.FAMILY_MONO).assertEqual('monospace');
     });
 
     it('matches Desktop Fast Mode provider/model gating and Stage step-folding rules', 0, () => {

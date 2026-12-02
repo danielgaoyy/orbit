@@ -45,7 +45,21 @@ export struct DirectoryBrowserSheet {
   @Local manualPathInput: string = '';
 
   private navPathStack: NavPathStack = new NavPathStack();
+  private breadcrumbScroller: Scroller = new Scroller();
   private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+
+  aboutToAppear(): void {
+    setTimeout(() => {
+      this.breadcrumbScroller.scrollEdge(Edge.End);
+    }, 60);
+  }
+
+  @Monitor('currentPath')
+  onCurrentPathChanged(_mon: IMonitor): void {
+    setTimeout(() => {
+      this.breadcrumbScroller.scrollEdge(Edge.End);
+    }, 40);
+  }
 
   @Computed
   get activeHostCard(): HostCardDto | null {
@@ -214,7 +228,7 @@ export struct DirectoryBrowserSheet {
                   this.submitManualPath();
                 })
 
-              Button('Go', { type: ButtonType.Capsule, stateEffect: true })
+              Button($r('app.string.dir_go_action'), { type: ButtonType.Capsule, stateEffect: true })
                 .attributeModifier(
                   orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
                 )
@@ -269,49 +283,69 @@ export struct DirectoryBrowserSheet {
                 })
               }
 
-              Scroll() {
-                Row({ space: 4 }) {
-                  ForEach(
-                    this.breadcrumbs,
-                    (seg: WorkspaceBreadcrumbItem, idx: number) => {
-                      Row({ space: 4 }) {
-                        if (idx > 0) {
-                          OrbitIcon({
-                            icon: $r('app.media.ic_lucide_chevron_right'),
-                            iconSize: 11,
-                            iconColor: this.store.palette.fgMuted
-                          })
-                        }
-                        Button(seg.label, { type: ButtonType.Capsule, stateEffect: true })
-                          .attributeModifier(
-                            orbitButtonMeta(
-                              idx === this.breadcrumbs.length - 1
-                                ? this.store.palette.fgPrimary
-                                : this.store.palette.fgSecondary,
-                              idx === this.breadcrumbs.length - 1
-                                ? this.store.palette.listCard
-                                : Color.Transparent
+              Stack({ alignContent: Alignment.End }) {
+                Scroll(this.breadcrumbScroller) {
+                  Row({ space: 4 }) {
+                    ForEach(
+                      this.breadcrumbs,
+                      (seg: WorkspaceBreadcrumbItem, idx: number) => {
+                        Row({ space: 4 }) {
+                          if (idx > 0) {
+                            OrbitIcon({
+                              icon: $r('app.media.ic_lucide_chevron_right'),
+                              iconSize: 11,
+                              iconColor: this.store.palette.fgMuted
+                            })
+                          }
+                          Button(seg.label, { type: ButtonType.Capsule, stateEffect: true })
+                            .attributeModifier(
+                              orbitButtonMeta(
+                                idx === this.breadcrumbs.length - 1
+                                  ? this.store.palette.fgPrimary
+                                  : this.store.palette.fgSecondary,
+                                idx === this.breadcrumbs.length - 1
+                                  ? this.store.palette.listCard
+                                  : Color.Transparent
+                              )
                             )
-                          )
-                          .height(OrbitTokens.HIT_COMPACT)
-                          .padding({ left: 10, right: 10 })
-                          .onClick(() => {
-                            if (idx < this.breadcrumbs.length - 1) {
-                              this.filterQuery = '';
-                              this.store.browseDirectory(seg.targetPath);
-                              this.store.triggerHapticPreset('selection');
-                            }
-                          })
-                      }
-                      .alignItems(VerticalAlign.Center)
-                    },
-                    (seg: WorkspaceBreadcrumbItem) => seg.id
-                  )
+                            .height(OrbitTokens.HIT_COMPACT)
+                            .padding({ left: 10, right: 10 })
+                            .onClick(() => {
+                              if (idx < this.breadcrumbs.length - 1) {
+                                this.filterQuery = '';
+                                this.store.browseDirectory(seg.targetPath);
+                                this.store.triggerHapticPreset('selection');
+                              }
+                            })
+                        }
+                        .alignItems(VerticalAlign.Center)
+                      },
+                      (seg: WorkspaceBreadcrumbItem) => seg.id
+                    )
+                  }
+                  .padding({ right: OrbitTokens.SPACE_SM })
+                  .alignItems(VerticalAlign.Center)
                 }
-                .alignItems(VerticalAlign.Center)
+                .align(Alignment.Start)
+                .scrollable(ScrollDirection.Horizontal)
+                .scrollBar(BarState.Off)
+                .width('100%')
+                .onAreaChange(() => {
+                  this.breadcrumbScroller.scrollEdge(Edge.End);
+                })
+
+                Row()
+                  .width(16)
+                  .height(OrbitTokens.HIT_COMPACT)
+                  .hitTestBehavior(HitTestMode.None)
+                  .linearGradient({
+                    angle: 90,
+                    colors: [
+                      [$r('app.color.orbit_surface_grouped_transparent'), 0.0],
+                      [this.store.palette.groupedCanvas, 1.0]
+                    ]
+                  })
               }
-              .scrollable(ScrollDirection.Horizontal)
-              .scrollBar(BarState.Off)
               .layoutWeight(1)
 
               Button({ type: ButtonType.Circle, stateEffect: true }) {
@@ -361,7 +395,7 @@ export struct DirectoryBrowserSheet {
         // Native Grouped List with Repeat Virtualization
         List({ space: 0 }) {
           ListItem() {
-            OrbitSectionHeader({ title: 'Folders', isFirst: true })
+            OrbitSectionHeader({ title: $r('app.string.dir_folders_section'), isFirst: true })
           }
 
           ListItemGroup() {
@@ -385,8 +419,8 @@ export struct DirectoryBrowserSheet {
                 Row() {
                   Text(
                     this.normalizedFilter.length === 0
-                      ? 'No subfolders in this directory'
-                      : 'No matching folders'
+                      ? $r('app.string.dir_no_subfolders')
+                      : $r('app.string.dir_no_matching_folders')
                   )
                     .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
                 }
@@ -468,7 +502,7 @@ export struct DirectoryBrowserSheet {
 
           if (this.filteredRepos.length > 0) {
             ListItem() {
-              OrbitSectionHeader({ title: 'Repositories' })
+              OrbitSectionHeader({ title: $r('app.string.dir_repos_section') })
             }
 
             ListItemGroup() {
@@ -600,7 +634,7 @@ export struct DirectoryBrowserSheet {
                     ? this.store.palette.accentPrimary
                     : this.store.palette.iconPrimary
                 })
-                Text(this.isCurrentPinned ? 'Pinned' : 'Pin')
+                Text(this.isCurrentPinned ? $r('app.string.dir_pinned') : $r('app.string.dir_pin'))
                   .attributeModifier(
                     orbitTextSubhead(
                       this.isCurrentPinned
@@ -624,7 +658,7 @@ export struct DirectoryBrowserSheet {
               }
             })
 
-            Button(`Open ${this.currentFolderName}`)
+            Button($r('app.string.dir_open_folder', this.currentFolderName))
               .attributeModifier(
                 orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
               )
@@ -655,8 +689,8 @@ export struct DirectoryBrowserSheet {
     }
     .title(
       this.store.hosts.length > 1 && this.activeHostCard !== null
-        ? { main: 'Choose Workspace', sub: this.activeHostCard.display_name }
-        : 'Choose Workspace'
+        ? { main: $r('app.string.dir_choose_workspace'), sub: this.activeHostCard.display_name }
+        : $r('app.string.dir_choose_workspace')
     )
     .titleMode(NavigationTitleMode.Mini)
     .hideBackButton(true)

@@ -1074,6 +1074,7 @@ export default function orbitStatePr1Test(): void {
         oldest_loaded_seq: 20
       };
       expect(store.applyDelta(session, initDelta, session.generation)).assertTrue();
+      const preservedBoundaryRow = session.stageRows[0];
       const preservedTailTurn = session.turns[1];
       preservedTailTurn.stepsExpanded = true;
       const preservedTailRow = session.stageRows[session.stageRows.length - 1];
@@ -1094,6 +1095,9 @@ export default function orbitStatePr1Test(): void {
       expect(session.turns[3] === preservedTailTurn).assertTrue();
       expect(session.turns[3].stepsExpanded).assertTrue();
       expect(session.turns[3].plainTurnIndex).assertEqual(3);
+      // Common-suffix matching keeps the boundary turn's existing OrbitStageRow object intact
+      // (pure head splice, zero deletion of visible boundary rows!).
+      expect(session.stageRows.indexOf(preservedBoundaryRow) > 0).assertTrue();
       expect(session.stageRows[session.stageRows.length - 1] === preservedTailRow).assertTrue();
       expect(session.loadingOlder).assertFalse();
       expect(session.hasOlderHistory).assertFalse();

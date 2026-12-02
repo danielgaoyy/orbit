@@ -2703,6 +2703,8 @@ pub struct TerminalScreenView {
     pub cursor_row: u16,
     pub cursor_col: u16,
     pub rows_data: Vec<TerminalRowView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scrollback_lines: Vec<String>,
 }
 
 /// Incremental dirty-row delta for terminal screens so clients only patch modified rows.
@@ -2716,6 +2718,8 @@ pub struct TerminalScreenDeltaView {
     pub cursor_row: u16,
     pub cursor_col: u16,
     pub changed_rows: Vec<TerminalRowView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrollback_lines: Option<Vec<String>>,
 }
 
 fn hash_terminal_row(row: &TerminalRowView) -> u64 {
@@ -3031,6 +3035,11 @@ impl TerminalGridEmulator {
                 .map(|(_, row)| row)
                 .collect()
         };
+        let scrollback_lines = if reset || prev_revision != self.revision {
+            Some(snap.scrollback_lines)
+        } else {
+            None
+        };
         TerminalScreenDeltaView {
             revision: self.revision,
             slot: normalized_slot,
@@ -3040,6 +3049,7 @@ impl TerminalGridEmulator {
             cursor_row: snap.cursor_row,
             cursor_col: snap.cursor_col,
             changed_rows,
+            scrollback_lines,
         }
     }
 
@@ -3160,12 +3170,20 @@ impl TerminalGridEmulator {
             });
         }
 
+        const MAX_SNAPSHOT_SCROLLBACK_LINES: usize = 600;
+        let sb_start = self
+            .scrollback_lines
+            .len()
+            .saturating_sub(MAX_SNAPSHOT_SCROLLBACK_LINES);
+        let scrollback_lines = self.scrollback_lines[sb_start..].to_vec();
+
         TerminalScreenView {
             cols,
             rows,
             cursor_row,
             cursor_col,
             rows_data,
+            scrollback_lines,
         }
     }
 }

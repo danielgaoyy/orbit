@@ -6,7 +6,6 @@ import {
   orbitButtonMeta,
   orbitInputSubhead,
   orbitTextMeta,
-  orbitTextMono,
   orbitTextSubhead,
   orbitTextTitle
 } from '../../theme/OrbitTokens';
@@ -176,6 +175,30 @@ export struct OrbitSettingsRoot {
     return $r('app.string.settings_sync_connected');
   }
 
+  private resolveRowSubtitle(dest: OrbitSettingsDestinationId, fallback: Resource | string): Resource | string {
+    if (dest === 'general') {
+      return this.languageSummaryResource();
+    }
+    if (dest === 'appearance') {
+      return this.appearanceSummaryResource();
+    }
+    if (dest === 'notifications') {
+      return this.store.pushPrefs.enabled
+        ? $r('app.string.settings_state_enabled')
+        : $r('app.string.settings_state_off');
+    }
+    if (dest === 'hosts') {
+      return $r('app.string.settings_hosts_count_summary', this.store.hosts.length);
+    }
+    if (dest === 'cloud_sync') {
+      return this.cloudSyncSummaryResource();
+    }
+    if (dest === 'personal_agent') {
+      return $r('app.string.settings_pa_row_subtitle', this.store.fleetMeshPeers.length);
+    }
+    return fallback;
+  }
+
   @Builder
   private renderNavRow(
     icon: Resource,
@@ -202,21 +225,11 @@ export struct OrbitSettingsRoot {
               .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-            if (typeof subtitle === 'string') {
-              if (subtitle.length > 0) {
-                Text(subtitle)
-                  .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                  .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                  .maxLines(1)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-              }
-            } else {
-              Text(subtitle)
-                .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-            }
+            Text(this.resolveRowSubtitle(dest, subtitle))
+              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
@@ -271,7 +284,8 @@ export struct OrbitSettingsRoot {
           )
         )
         .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-        .padding(0)
+        .borderRadius(0)
+        .padding({ left: 2, right: 2, top: 0, bottom: 0 })
         .layoutWeight(1)
         .accessibilityText($r('app.string.settings_search_a11y'))
         .onChange((val: string) => {
@@ -353,6 +367,7 @@ export struct OrbitSettingsRoot {
             )
           }
         }
+        .align(Alignment.Start)
         .scrollable(ScrollDirection.Horizontal)
         .scrollBar(BarState.Off)
         .width('100%')
@@ -679,81 +694,6 @@ export struct OrbitSettingsRoot {
           strokeWidth: OrbitTokens.HAIRLINE,
           color: this.store.palette.hairline,
           startMargin: 48,
-          endMargin: OrbitTokens.SPACE_LG
-        })
-
-        // About
-        ListItem() {
-          OrbitSectionHeader({ title: $r('app.string.settings_group_about') })
-        }
-
-        ListItemGroup() {
-          ListItem() {
-            Row() {
-              Text($r('app.string.sync_huks_security'))
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              Blank()
-              Text(
-                this.store.keyProtectionMode === 'huks_hardware'
-                  ? $r('app.string.sync_huks_hardware')
-                  : $r('app.string.sync_huks_fallback')
-              )
-                .attributeModifier(
-                  orbitTextMono(
-                    this.store.keyProtectionMode === 'huks_hardware'
-                      ? this.store.palette.statusDirect
-                      : this.store.palette.fgMuted
-                  )
-                )
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-            }
-            .width('100%')
-            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-            .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
-            .alignItems(VerticalAlign.Center)
-          }
-
-          ListItem() {
-            Row() {
-              Text($r('app.string.settings_about_encryption'))
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              Blank()
-              Text($r('app.string.settings_about_encryption_value'))
-                .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-            }
-            .width('100%')
-            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-            .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
-            .alignItems(VerticalAlign.Center)
-          }
-
-          ListItem() {
-            Row() {
-              Text($r('app.string.settings_about_platform'))
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              Blank()
-              Text($r('app.string.settings_about_platform_value'))
-                .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-            }
-            .width('100%')
-            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-            .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
-            .alignItems(VerticalAlign.Center)
-          }
-        }
-        .backgroundColor(this.store.palette.listCard)
-        .borderRadius(OrbitTokens.RADIUS_LG)
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-        .clip(true)
-        .divider({
-          strokeWidth: OrbitTokens.HAIRLINE,
-          color: this.store.palette.hairline,
-          startMargin: OrbitTokens.SPACE_LG,
           endMargin: OrbitTokens.SPACE_LG
         })
       }

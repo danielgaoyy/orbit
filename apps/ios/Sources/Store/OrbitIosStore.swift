@@ -888,6 +888,7 @@ public final class OrbitIosStore: ObservableObject {
     private var composerDraftFileURL: URL? = nil
     private var pendingDraftPersistWorkItem: DispatchWorkItem?
     private var isRestoringDraft = false
+    private var isApplyingRemoteComposerDraft = false
     private var pendingArchiveUndoDismissTask: Task<Void, Never>?
     private var pendingRestoreAgentId: String? = nil
     private var didConsumeInitialSelection = false
@@ -943,6 +944,9 @@ public final class OrbitIosStore: ObservableObject {
         self.composerState.onDraftMutated = { [weak self] in
             guard let self, !self.isRestoringDraft else { return }
             self.scheduleSaveAndPersistComposerDraft()
+            if !self.isApplyingRemoteComposerDraft {
+                self.publishLiveComposerDraft(immediate: self.composerText.isEmpty)
+            }
         }
         self.draftUseWorktree = UserDefaults.standard.bool(forKey: Self.draftUseWorktreeDefaultsKey)
         if let savedArchived = UserDefaults.standard.stringArray(forKey: Self.archivedSubagentsDefaultsKey) {
@@ -2117,7 +2121,139 @@ public final class OrbitIosStore: ObservableObject {
             if hostId == selectedHostId && activeSheet == .pty {
                 scheduleCoalescedTerminalRefresh(hostId: hostId)
             }
+
+        case let .composerDraftChanged(_, hostId, scopeKey):
+            handleRemoteComposerDraftChanged(hostId: hostId, scopeKey: scopeKey)
         }
+    }
+
+    private func currentLiveComposerDraftConfig() -> FfiComposerDraftConfig {
+        FfiComposerDraftConfig(
+            provider: selectedProvider,
+            acpAgentId: nil,
+            model: selectedModel,
+            effort: selectedEffort,
+            fastMode: fastModeEnabled,
+            mode: selectedMode
+        )
+    }
+
+    private func publishLiveComposerDraft(immediate: Bool) {
+        guard !isApplyingRemoteComposerDraft, let hid = selectedHostId, let core else { return }
+        let isDraft = isDraftNewSession || (selectedAgentId?.isEmpty ?? true)
+        let wireScope = isDraft ? "__draft__" : (selectedAgentId ?? "__draft__")
+        let textSnapshot = composerText
+        let cfg: FfiComposerDraftConfig? = isDraft ? currentLiveComposerDraftConfig() : nil
+        coreWriteQueue.async {
+            core.syncComposerDraft(
+                hostId: hid,
+                scopeKey: wireScope,
+                text: textSnapshot,
+                config: cfg,
+                immediate: immediate
+            )
+        }
+    }
+
+    private func handleRemoteComposerDraftChanged(hostId: String, scopeKey: String) {
+        guard let core else { return }
+        coreReadQueue.async { [weak self] in
+            let drafts: [FfiComposerDraftState]
+            if scopeKey == "*" {
+                drafts = core.listSyncedComposerDrafts(hostId: hostId)
+            } else if let single = core.syncedComposerDraft(hostId: hostId, scopeKey: scopeKey) {
+                drafts = [single]
+            } else {
+                drafts = []
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for draft in drafts {
+                    self.applyRemoteSyncedComposerDraft(hostId: hostId, draft: draft)
+                }
+            }
+        }
+    }
+
+    private func applyRemoteSyncedComposerDraft(hostId: String, draft: FfiComposerDraftState) {
+        let cleanHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wireScope = draft.scopeKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty, !wireScope.isEmpty else { return }
+        let isDraft = wireScope == "__draft__"
+        let activeMatches = selectedHostId == cleanHost && (
+            (isDraft && isDraftNewSession) || (!isDraft && selectedAgentId == wireScope)
+        )
+        let targetLocalKey: String? = isDraft
+            ? (activeMatches ? currentComposerScopeKey() : nil)
+            : "agent::\(cleanHost)::\(wireScope)"
+
+        isApplyingRemoteComposerDraft = true
+        defer { isApplyingRemoteComposerDraft = false }
+
+        if activeMatches {
+            if composerText != draft.text {
+                composerText = draft.text
+            }
+            if isDraft, let cfg = draft.config {
+                if let prov = cfg.provider, selectedProvider != prov {
+                    selectedProvider = prov
+                }
+                if selectedModel != cfg.model {
+                    selectedModel = cfg.model
+                }
+                if selectedEffort != cfg.effort {
+                    selectedEffort = cfg.effort
+                }
+                if let fm = cfg.fastMode, fastModeEnabled != fm {
+                    fastModeEnabled = fm
+                }
+                if let m = cfg.mode, selectedMode != m {
+                    selectedMode = m
+                }
+                scheduleRefreshResolvedModelSelection()
+            }
+        } else if let key = targetLocalKey {
+            if var existing = composerDraftsByScope[key] {
+                if existing.text != draft.text {
+                    existing.text = draft.text
+                    composerDraftsByScope[key] = existing
+                }
+            } else if !draft.text.isEmpty {
+                composerDraftsByScope[key] = OrbitScopeComposerDraft(
+                    text: draft.text,
+                    slashDirective: nil,
+                    attachedContexts: [],
+                    quotedDiffSnippets: [],
+                    registeredInlineMentions: []
+                )
+            }
+        }
+    }
+
+    private func hydrateRemoteSyncedComposerDraft(hostId: String?, agentId: String?) {
+        guard let hid = hostId?.trimmingCharacters(in: .whitespacesAndNewlines), !hid.isEmpty, let core else {
+            return
+        }
+        let wireScope = (agentId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            ? "__draft__"
+            : agentId!.trimmingCharacters(in: .whitespacesAndNewlines)
+        coreReadQueue.async { [weak self] in
+            guard let draft = core.syncedComposerDraft(hostId: hid, scopeKey: wireScope),
+                  draft.updatedAtMs > 0 else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                self?.applyRemoteSyncedComposerDraft(hostId: hid, draft: draft)
+            }
+        }
+    }
+
+    private func applyAuthoritativeAgentConfig(_ card: FfiAgentCard) {
+        if selectedProvider != card.provider { selectedProvider = card.provider }
+        if selectedModel != card.model { selectedModel = card.model }
+        if selectedEffort != card.effort { selectedEffort = card.effort }
+        if fastModeEnabled != card.fastMode { fastModeEnabled = card.fastMode }
+        if selectedMode != card.mode { selectedMode = card.mode }
     }
 
     private func scheduleCoalescedFleetHostReload(
@@ -2758,6 +2894,7 @@ public final class OrbitIosStore: ObservableObject {
         // Advance active thread's seen cursor if currently viewing it
         if let currentAid = selectedAgentId, !isDraftNewSession,
            let ag = detail.agents.first(where: { $0.agentId == currentAid }) {
+            applyAuthoritativeAgentConfig(ag)
             markAgentSeen(
                 hostId: hostId,
                 agentId: currentAid,
@@ -2971,6 +3108,7 @@ public final class OrbitIosStore: ObservableObject {
         }
         if agentChanged {
             restoreComposerDraftForCurrentScope()
+            hydrateRemoteSyncedComposerDraft(hostId: hostId, agentId: agentId)
         }
         refreshSidebar()
         hapticLight()
@@ -3217,10 +3355,7 @@ public final class OrbitIosStore: ObservableObject {
         ])
         #endif
         if let card = stage.agent {
-            if self.selectedProvider != card.provider { self.selectedProvider = card.provider }
-            if let m = card.model, self.selectedModel != m { self.selectedModel = m }
-            if let e = card.effort, self.selectedEffort != e { self.selectedEffort = e }
-            if self.selectedMode != card.mode { self.selectedMode = card.mode }
+            applyAuthoritativeAgentConfig(card)
             if !card.cwd.isEmpty && card.cwd != self.activeCwd {
                 self.updateActiveWorkspaceCwd(card.cwd)
             }
@@ -3308,6 +3443,7 @@ public final class OrbitIosStore: ObservableObject {
             }
         }
         restoreComposerDraftForCurrentScope()
+        hydrateRemoteSyncedComposerDraft(hostId: selectedHostId, agentId: nil)
         refreshSidebar()
         hapticLight()
     }
@@ -3868,6 +4004,7 @@ public final class OrbitIosStore: ObservableObject {
         if isDraftNewSession {
             hasUserCustomizedDraftModel = true
             draftSelectionsByHostProvider[draftModelKey(for: provider)] = (selectedModel, selectedEffort)
+            publishLiveComposerDraft(immediate: true)
         }
 
         if let hid = selectedHostId, let aid = selectedAgentId, let core {
@@ -3905,6 +4042,7 @@ public final class OrbitIosStore: ObservableObject {
             if mode != .plan {
                 setDefaultPermissionMode(mode)
             }
+            publishLiveComposerDraft(immediate: true)
             return
         }
         if let hid = selectedHostId, let aid = selectedAgentId, let core {
@@ -4620,6 +4758,8 @@ public final class OrbitIosStore: ObservableObject {
             coreWriteQueue.async {
                 core.setAgentFastMode(hostId: hid, agentId: aid, fastMode: enabled)
             }
+        } else {
+            publishLiveComposerDraft(immediate: true)
         }
         hapticLight()
         showToast(enabled ? "Fast Mode enabled" : "Fast Mode disabled")

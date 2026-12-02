@@ -50,6 +50,8 @@ import uniffi.orbit_ffi_uniffi.FfiCloudSyncStatus
 import uniffi.orbit_ffi_uniffi.FfiComposePromptRequest
 import uniffi.orbit_ffi_uniffi.FfiComposedPrompt
 import uniffi.orbit_ffi_uniffi.FfiComposerContextInput
+import uniffi.orbit_ffi_uniffi.FfiComposerDraftConfig
+import uniffi.orbit_ffi_uniffi.FfiComposerDraftState
 import uniffi.orbit_ffi_uniffi.FfiComposerPasteInput
 import uniffi.orbit_ffi_uniffi.FfiComposerQuoteInput
 import uniffi.orbit_ffi_uniffi.FfiConnectionState
@@ -711,6 +713,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
+    private val composerDraftsByScope = java.util.concurrent.ConcurrentHashMap<String, String>()
+
     private val listener = object : MobileCoreListener {
         override fun onCoreEvent(event: FfiCoreEvent) {
             viewModelScope.launch(Dispatchers.IO) {
@@ -860,6 +864,104 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     _state.update { it.copy(terminalScreen = scr) }
                 }
             }
+            is FfiCoreEvent.ComposerDraftChanged -> {
+                handleRemoteComposerDraftChanged(event.hostId, event.scopeKey)
+            }
+        }
+    }
+
+    private fun composerScopeKey(hostId: String?, agentId: String?, isNewSession: Boolean): String? {
+        val cleanHost = hostId?.trim().orEmpty()
+        if (cleanHost.isEmpty()) return null
+        val scope = if (isNewSession || agentId.isNullOrBlank()) "__draft__" else agentId.trim()
+        return "$cleanHost::$scope"
+    }
+
+    private fun currentLiveComposerDraftConfig(composer: AndroidComposerState): FfiComposerDraftConfig =
+        FfiComposerDraftConfig(
+            provider = composer.provider,
+            acpAgentId = null,
+            model = composer.model,
+            effort = composer.effort,
+            fastMode = composer.fastMode,
+            mode = OrbitFormatters.normalizeSessionMode(composer.mode),
+        )
+
+    private fun publishLiveComposerDraft(
+        hostId: String?,
+        agentId: String?,
+        isNewSession: Boolean,
+        text: String,
+        composer: AndroidComposerState,
+        immediate: Boolean,
+    ) {
+        val cleanHost = hostId?.trim().orEmpty()
+        if (cleanHost.isEmpty()) return
+        val isDraft = isNewSession || agentId.isNullOrBlank()
+        val wireScope = if (isDraft) "__draft__" else agentId!!.trim()
+        val cfg = if (isDraft) currentLiveComposerDraftConfig(composer) else null
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                core?.syncComposerDraft(cleanHost, wireScope, text, cfg, immediate)
+            }
+        }
+    }
+
+    private fun handleRemoteComposerDraftChanged(hostId: String, scopeKey: String) {
+        val activeCore = core ?: return
+        if (scopeKey == "*") {
+            val drafts = runCatching { activeCore.listSyncedComposerDrafts(hostId) }.getOrNull().orEmpty()
+            drafts.forEach { applyRemoteSyncedComposerDraft(hostId, it) }
+            return
+        }
+        val draft = runCatching { activeCore.syncedComposerDraft(hostId, scopeKey) }.getOrNull() ?: return
+        applyRemoteSyncedComposerDraft(hostId, draft)
+    }
+
+    private fun applyRemoteSyncedComposerDraft(hostId: String, draft: FfiComposerDraftState) {
+        val cleanHost = hostId.trim()
+        val wireScope = draft.scopeKey.trim()
+        if (cleanHost.isEmpty() || wireScope.isEmpty()) return
+        val mapKey = "$cleanHost::$wireScope"
+        if (draft.text.isEmpty()) {
+            composerDraftsByScope.remove(mapKey)
+        } else {
+            composerDraftsByScope[mapKey] = draft.text
+        }
+        _state.update { prev ->
+            if (prev.selectedHostId != cleanHost) return@update prev
+            val isDraft = prev.isNewSessionMode || prev.selectedAgentId.isNullOrBlank()
+            val matchesActive = (wireScope == "__draft__" && isDraft) ||
+                (!isDraft && prev.selectedAgentId == wireScope)
+            if (!matchesActive) return@update prev
+            var nextComposer = if (prev.composer.text != draft.text) {
+                prev.composer.copy(text = draft.text)
+            } else {
+                prev.composer
+            }
+            val cfg = draft.config
+            if (wireScope == "__draft__" && cfg != null) {
+                val nextProvider = cfg.provider ?: nextComposer.provider
+                val nextMode = cfg.mode?.let { OrbitFormatters.normalizeSessionMode(it) } ?: nextComposer.mode
+                nextComposer = nextComposer.copy(
+                    provider = nextProvider,
+                    model = cfg.model,
+                    effort = cfg.effort,
+                    fastMode = cfg.fastMode ?: nextComposer.fastMode,
+                    mode = nextMode,
+                )
+            }
+            if (nextComposer == prev.composer) prev else prev.copy(composer = nextComposer)
+        }
+    }
+
+    private fun hydrateRemoteSyncedComposerDraft(hostId: String?, agentId: String?, isNewSession: Boolean) {
+        val cleanHost = hostId?.trim().orEmpty()
+        if (cleanHost.isEmpty()) return
+        val wireScope = if (isNewSession || agentId.isNullOrBlank()) "__draft__" else agentId.trim()
+        val draft = runCatching { core?.syncedComposerDraft(cleanHost, wireScope) }.getOrNull() ?: return
+        if (draft.updatedAtMs > 0L) {
+            applyRemoteSyncedComposerDraft(cleanHost, draft)
         }
     }
 
@@ -1491,6 +1593,15 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         val merged = StageDeltaReducer.merge(prevStage, hostId, agentId, delta)
         val stage = merged.stage
 
+        val resolvedForStageAgent = stage.agent?.let { ag ->
+            resolvedModelSelection(
+                hostId = hostId,
+                provider = ag.provider,
+                desiredModel = ag.model,
+                desiredEffort = ag.effort,
+            )
+        }
+
         _state.update { prev ->
             if (prev.selectedHostId != hostId || prev.selectedAgentId != agentId || prev.isNewSessionMode) return@update prev
             if (prev.agentStage?.hostId == hostId && prev.agentStage.agent?.agentId == agentId &&
@@ -1499,8 +1610,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             val nextComposer = if (ag != null) {
                 prev.composer.copy(
                     provider = ag.provider,
-                    model = ag.model ?: prev.composer.model,
-                    effort = ag.effort ?: prev.composer.effort,
+                    model = resolvedForStageAgent?.selectedModelId ?: ag.model,
+                    effort = resolvedForStageAgent?.selectedEffort ?: ag.effort,
                     fastMode = ag.fastMode,
                     mode = OrbitFormatters.normalizeSessionMode(ag.mode),
                 )
@@ -1799,9 +1910,17 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         } else {
             saved?.second
         }
+        val prevScope = composerScopeKey(prevSnapshot.selectedHostId, prevSnapshot.selectedAgentId, prevSnapshot.isNewSessionMode)
+        if (prevScope != null) {
+            if (prevSnapshot.composer.text.isEmpty()) composerDraftsByScope.remove(prevScope)
+            else composerDraftsByScope[prevScope] = prevSnapshot.composer.text
+        }
+        val nextDraftScope = composerScopeKey(prevSnapshot.selectedHostId, null, true)
+        val restoredDraftText = nextDraftScope?.let { composerDraftsByScope[it] }.orEmpty()
         val selectionGen = modelSelectionGeneration.incrementAndGet()
         _state.update { prev ->
             val nextComposer = prev.composer.copy(
+                text = restoredDraftText,
                 provider = targetProvider,
                 model = desiredModel,
                 effort = desiredEffort,
@@ -1843,6 +1962,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 }
             }
             if (hostId == null) return@launch
+            hydrateRemoteSyncedComposerDraft(hostId, null, true)
             runCatching { core?.fetchWorkspaceFiles(hostId, nextCwd) }
             runCatching { core?.fetchGitStatus(hostId, nextCwd) }
             runCatching { core?.fetchGitDiff(hostId, nextCwd, null, _state.value.gitStagedMode) }
@@ -1890,12 +2010,21 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
     fun selectAgent(agentId: String) {
         pendingDeepLink = null
-        val hostId = _state.value.selectedHostId ?: return
+        val prevSnapshot = _state.value
+        val hostId = prevSnapshot.selectedHostId ?: return
+        val prevScope = composerScopeKey(prevSnapshot.selectedHostId, prevSnapshot.selectedAgentId, prevSnapshot.isNewSessionMode)
+        if (prevScope != null) {
+            if (prevSnapshot.composer.text.isEmpty()) composerDraftsByScope.remove(prevScope)
+            else composerDraftsByScope[prevScope] = prevSnapshot.composer.text
+        }
+        val nextScope = composerScopeKey(hostId, agentId, false)
+        val restoredText = if (prevScope == nextScope) prevSnapshot.composer.text else nextScope?.let { composerDraftsByScope[it] }.orEmpty()
         _state.update { prev ->
             prev.copy(
                 selectedAgentId = agentId,
                 isNewSessionMode = false,
                 showGlobalOverview = false,
+                composer = prev.composer.copy(text = restoredText),
                 agentStage = prev.agentStage?.takeIf { it.hostId == hostId && it.agent?.agentId == agentId },
                 isLoadingOlderTurns = false,
                 stageHasOlderTurns = false,
@@ -1905,6 +2034,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
+            hydrateRemoteSyncedComposerDraft(hostId, agentId, false)
             val matchedSeq = _state.value.hostDetail?.agents?.firstOrNull { it.agentId == agentId }?.latestSeq ?: 0uL
             runCatching { core?.markAgentSeen(hostId, agentId, matchedSeq) }
             runCatching { core?.openAgentTimeline(hostId, agentId) }
@@ -1989,7 +2119,23 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
     // --- Composer & Agent Config ---
 
     fun updateComposerText(text: String) {
+        val cur = _state.value
+        if (cur.composer.text == text) return
+        val scope = composerScopeKey(cur.selectedHostId, cur.selectedAgentId, cur.isNewSessionMode)
+        if (scope != null) {
+            if (text.isEmpty()) composerDraftsByScope.remove(scope)
+            else composerDraftsByScope[scope] = text
+        }
+        val nextComposer = cur.composer.copy(text = text)
         _state.update { it.copy(composer = it.composer.copy(text = text)) }
+        publishLiveComposerDraft(
+            hostId = cur.selectedHostId,
+            agentId = cur.selectedAgentId,
+            isNewSession = cur.isNewSessionMode,
+            text = text,
+            composer = nextComposer,
+            immediate = text.isEmpty(),
+        )
     }
 
     private fun resolvedModelSelection(
@@ -2104,7 +2250,18 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     )
                 )
             }
-            if (hostId == null || agentId == null || prev.isNewSessionMode) return@launch
+            if (hostId == null || agentId == null || prev.isNewSessionMode) {
+                val updated = _state.value
+                publishLiveComposerDraft(
+                    hostId = updated.selectedHostId,
+                    agentId = updated.selectedAgentId,
+                    isNewSession = updated.isNewSessionMode,
+                    text = updated.composer.text,
+                    composer = updated.composer,
+                    immediate = true,
+                )
+                return@launch
+            }
             if (activeProvider != null && activeProvider != provider) {
                 runCatching { core?.switchAgentProvider(hostId, agentId, provider, resolvedModel, resolvedEffort, null) }
             } else {
@@ -2127,8 +2284,19 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             )
         }
         val hostId = prev.selectedHostId ?: return
-        val agentId = prev.selectedAgentId ?: return
-        if (prev.isNewSessionMode) return
+        val agentId = prev.selectedAgentId
+        if (prev.isNewSessionMode || agentId == null) {
+            val updated = _state.value
+            publishLiveComposerDraft(
+                hostId = hostId,
+                agentId = null,
+                isNewSession = true,
+                text = updated.composer.text,
+                composer = updated.composer,
+                immediate = true,
+            )
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { core?.setAgentFastMode(hostId, agentId, enabled) }
             reloadStageInternal(hostId, agentId)
@@ -2140,9 +2308,18 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         val prev = _state.value
         _state.update { it.copy(composer = it.composer.copy(mode = normalized)) }
         if (prev.isNewSessionMode || prev.selectedAgentId == null) {
+            val updated = _state.value
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching { core?.setAccountDefaultMode(normalized, System.currentTimeMillis()) }
             }
+            publishLiveComposerDraft(
+                hostId = updated.selectedHostId,
+                agentId = null,
+                isNewSession = true,
+                text = updated.composer.text,
+                composer = updated.composer,
+                immediate = true,
+            )
             return
         }
         val hostId = prev.selectedHostId ?: return

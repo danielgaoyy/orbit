@@ -164,14 +164,22 @@ export struct ComposerGoalShelf {
 
   private toggleExpanded(): void {
     const nextExpanded = !this.shelfState.expanded;
-    this.shelfState = {
-      visibleGoal: this.shelfState.visibleGoal,
-      seenLiveActiveGoalId: this.shelfState.seenLiveActiveGoalId,
-      pendingSucceededSinceMs: this.shelfState.pendingSucceededSinceMs,
-      expanded: nextExpanded
-    };
+    OrbitTheme.animateDisclosure(
+      this.getUIContext(),
+      this.store.shellStore.reducedMotion,
+      () => {
+        this.shelfState = {
+          visibleGoal: this.shelfState.visibleGoal,
+          seenLiveActiveGoalId: this.shelfState.seenLiveActiveGoalId,
+          pendingSucceededSinceMs: this.shelfState.pendingSucceededSinceMs,
+          expanded: nextExpanded
+        };
+        if (!nextExpanded) {
+          this.cancelEditing();
+        }
+      }
+    );
     if (!nextExpanded) {
-      this.cancelEditing();
       this.scheduleAutoDismissIfNeeded(Date.now());
     } else {
       this.clearAutoDismissTimer();
@@ -446,6 +454,7 @@ export struct ComposerGoalShelf {
       bottom: OrbitTokens.SPACE_SM
     })
     .alignItems(HorizontalAlign.Start)
+    .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
   }
 
   build() {
@@ -520,6 +529,9 @@ export struct ComposerGoalShelf {
             iconColor: this.store.palette.fgMuted
           })
             .rotate({ angle: this.shelfState.expanded ? 180 : 0 })
+            .animation(
+              OrbitTheme.resolveMotion(OrbitTheme.MOTION_DISCLOSURE, this.store.shellStore.reducedMotion)
+            )
 
           Button({ type: ButtonType.Circle, stateEffect: true }) {
             OrbitIcon({
@@ -552,6 +564,7 @@ export struct ComposerGoalShelf {
       .width('100%')
       .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
       .borderRadius(OrbitTokens.RADIUS_LG)
+      .clip(true)
       .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
     }
   }

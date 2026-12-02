@@ -293,4 +293,29 @@ impl OrbitHarmonyCore {
             })
             .map_err(Error::from_reason)
     }
+
+    #[napi]
+    pub fn sync_composer_draft_json(&self, req_json: String) -> Result<()> {
+        self.facade
+            .sync_composer_draft_json(&req_json)
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub fn synced_composer_draft_json(
+        &self,
+        host_id: String,
+        scope_key: String,
+    ) -> Result<Option<String>> {
+        self.facade
+            .synced_composer_draft_json(&host_id, &scope_key)
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub fn list_synced_composer_drafts_json(&self, host_id: String) -> Result<String> {
+        self.facade
+            .list_synced_composer_drafts_json(&host_id)
+            .map_err(Error::from_reason)
+    }
 }

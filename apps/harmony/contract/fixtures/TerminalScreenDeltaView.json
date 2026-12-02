@@ -20,5 +20,8 @@
   "reset": false,
   "revision": 2,
   "rows": 24,
+  "scrollback_lines": [
+    "line 1"
+  ],
   "slot": 1
 }

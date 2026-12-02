@@ -177,6 +177,20 @@ pub enum DaemonBroadcast {
         vault_fingerprint: String,
         revision: u64,
     },
+    ComposerDraftUpdated {
+        origin_session_id: Uuid,
+        draft: orbit_protocol::ComposerDraftState,
+    },
+    OrchestrationConfigUpdated(OrchestrationConfig),
+}
+
+const MAX_LIVE_COMPOSER_DRAFTS: usize = 512;
+
+#[derive(Debug, Default)]
+struct LiveComposerDraftStore {
+    next_rev: u64,
+    drafts: HashMap<String, orbit_protocol::ComposerDraftState>,
+    last_client_seq: HashMap<(String, String), u64>,
 }
 
 fn default_permission_journal_state() -> String {
@@ -2581,6 +2595,7 @@ pub struct AgentOrchestrator {
     message_delivery: RwLock<Option<Arc<AgentMessageDelivery>>>,
     personal_router: RwLock<Option<Arc<crate::personal_router::PersonalRouterManager>>>,
     workspace_watcher: RwLock<Option<Arc<crate::workspace_watcher::WorkspaceWatcherManager>>>,
+    live_composer_drafts: std::sync::Mutex<LiveComposerDraftStore>,
     pub broadcast_tx: broadcast::Sender<DaemonBroadcast>,
 }
 
@@ -2736,8 +2751,173 @@ impl AgentOrchestrator {
             message_delivery: RwLock::new(None),
             personal_router: RwLock::new(None),
             workspace_watcher: RwLock::new(None),
+            live_composer_drafts: std::sync::Mutex::new(LiveComposerDraftStore::default()),
             broadcast_tx,
         })
+    }
+
+    /// Ephemeral, lock-minimal live composer draft sync (zero SQLite I/O on keystrokes).
+    /// Broadcasts accepted updates to all OTHER connected sessions (`origin_session_id` skipped).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_live_composer_draft(
+        &self,
+        origin_session_id: Uuid,
+        scope_key: &str,
+        text: String,
+        config: Option<orbit_protocol::ComposerDraftConfig>,
+        client_id: String,
+        client_seq: u64,
+        updated_at_ms: i64,
+    ) -> Option<orbit_protocol::ComposerDraftState> {
+        let scope = scope_key.trim();
+        if scope.is_empty() || scope.len() > 256 {
+            return None;
+        }
+        let bounded_text = orbit_protocol::truncate_utf8_bytes(
+            &text,
+            orbit_protocol::MAX_SYNCED_COMPOSER_DRAFT_BYTES,
+        );
+        let clean_client_id = client_id.trim().to_string();
+        let draft = {
+            let mut guard = self
+                .live_composer_drafts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !clean_client_id.is_empty() && client_seq > 0 {
+                let seq_key = (scope.to_string(), clean_client_id.clone());
+                if let Some(&prev_seq) = guard.last_client_seq.get(&seq_key)
+                    && client_seq <= prev_seq
+                {
+                    return None;
+                }
+                let store = &mut *guard;
+                store.last_client_seq.insert(seq_key, client_seq);
+                if store.last_client_seq.len() > MAX_LIVE_COMPOSER_DRAFTS * 4 {
+                    let drafts_ref = &store.drafts;
+                    store
+                        .last_client_seq
+                        .retain(|(s, _), _| s == scope || drafts_ref.contains_key(s));
+                }
+            }
+            if let Some(existing) = guard.drafts.get(scope)
+                && existing.text == bounded_text
+                && existing.config == config
+            {
+                return None;
+            }
+            if bounded_text.is_empty() && config.is_none() && !guard.drafts.contains_key(scope) {
+                return None;
+            }
+            guard.next_rev = guard.next_rev.saturating_add(1);
+            let rev = guard.next_rev;
+            let state = orbit_protocol::ComposerDraftState {
+                scope_key: scope.to_string(),
+                text: bounded_text,
+                config,
+                revision: rev,
+                updated_at_ms,
+                origin_client_id: (!clean_client_id.is_empty()).then_some(clean_client_id),
+            };
+            if state.text.is_empty() && state.config.is_none() {
+                guard.drafts.remove(scope);
+            } else {
+                guard.drafts.insert(scope.to_string(), state.clone());
+                if guard.drafts.len() > MAX_LIVE_COMPOSER_DRAFTS
+                    && let Some(oldest_key) = guard
+                        .drafts
+                        .iter()
+                        .filter(|(k, _)| {
+                            k.as_str() != orbit_protocol::COMPOSER_DRAFT_NEW_SESSION_SCOPE
+                        })
+                        .min_by_key(|(_, v)| v.revision)
+                        .map(|(k, _)| k.clone())
+                {
+                    guard.drafts.remove(&oldest_key);
+                }
+            }
+            state
+        };
+        let _ = self
+            .broadcast_tx
+            .send(DaemonBroadcast::ComposerDraftUpdated {
+                origin_session_id,
+                draft: draft.clone(),
+            });
+        Some(draft)
+    }
+
+    /// Clear live draft text (and optionally config) for a scope when a prompt is sent or an
+    /// agent is archived/deleted, broadcasting the clear to all other connected devices.
+    pub fn clear_live_composer_draft(
+        &self,
+        origin_session_id: Uuid,
+        scope_key: &str,
+        preserve_config: bool,
+    ) {
+        let scope = scope_key.trim();
+        if scope.is_empty() {
+            return;
+        }
+        let maybe_cleared = {
+            let mut guard = self
+                .live_composer_drafts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(existing) = guard.drafts.get(scope).cloned() else {
+                return;
+            };
+            if preserve_config {
+                if existing.text.is_empty() {
+                    return;
+                }
+                guard.next_rev = guard.next_rev.saturating_add(1);
+                let cleared = orbit_protocol::ComposerDraftState {
+                    scope_key: scope.to_string(),
+                    text: String::new(),
+                    config: existing.config,
+                    revision: guard.next_rev,
+                    updated_at_ms: Utc::now().timestamp_millis(),
+                    origin_client_id: None,
+                };
+                if cleared.config.is_none() {
+                    guard.drafts.remove(scope);
+                } else {
+                    guard.drafts.insert(scope.to_string(), cleared.clone());
+                }
+                Some(cleared)
+            } else {
+                guard.drafts.remove(scope);
+                guard.next_rev = guard.next_rev.saturating_add(1);
+                Some(orbit_protocol::ComposerDraftState {
+                    scope_key: scope.to_string(),
+                    text: String::new(),
+                    config: None,
+                    revision: guard.next_rev,
+                    updated_at_ms: Utc::now().timestamp_millis(),
+                    origin_client_id: None,
+                })
+            }
+        };
+        if let Some(draft) = maybe_cleared {
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::ComposerDraftUpdated {
+                    origin_session_id,
+                    draft,
+                });
+        }
+    }
+
+    /// Return all non-empty live composer drafts currently held in daemon memory.
+    pub fn snapshot_live_composer_drafts(&self) -> Vec<orbit_protocol::ComposerDraftState> {
+        let guard = self
+            .live_composer_drafts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut out: Vec<orbit_protocol::ComposerDraftState> =
+            guard.drafts.values().cloned().collect();
+        out.sort_by_key(|d| d.revision);
+        out
     }
 
     pub async fn set_conditional_timers(&self, timers: Arc<crate::timers::ConditionalTimerEngine>) {
@@ -11926,20 +12106,43 @@ impl AgentOrchestrator {
         model: Option<String>,
         effort: Option<ReasoningEffort>,
     ) -> anyhow::Result<()> {
+        self.set_agent_config_with_fast_mode(agent_id, model, effort, None)
+            .await
+    }
+
+    pub async fn set_agent_config_with_fast_mode(
+        &self,
+        agent_id: &str,
+        model: Option<String>,
+        effort: Option<ReasoningEffort>,
+        requested_fast_mode: Option<bool>,
+    ) -> anyhow::Result<()> {
         let aid = agent_id.to_string();
         let existing_opt = self.try_store(move |s| s.get_agent(&aid)).await?;
         let existing_mode = existing_opt.as_ref().map(|a| a.mode.clone());
-        let clear_fast = if let Some(existing) = existing_opt {
+        let effective_fast = if let Some(existing) = existing_opt {
             let supports_fast = self
                 .model_supports_fast_mode(existing.provider, model.as_deref())
                 .await;
-            if existing.fast_mode && !supports_fast {
-                Some(false)
-            } else {
-                None
+            match requested_fast_mode {
+                Some(true) if !supports_fast => {
+                    if existing.fast_mode {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }
+                Some(val) => Some(val),
+                None => {
+                    if existing.fast_mode && !supports_fast {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }
             }
         } else {
-            None
+            requested_fast_mode
         };
         let mut persisted = orbit_providers::driver::ControlPersistedFields::default();
         if let Some((tx, true)) = self.live_agent_tx_with_real_flag(agent_id).await {
@@ -11949,7 +12152,7 @@ impl AgentOrchestrator {
                     DriverCommand::SetConfig {
                         model: model_wire,
                         effort,
-                        fast_mode: clear_fast,
+                        fast_mode: effective_fast,
                         ack: Some(receipt),
                     }
                 })
@@ -11964,7 +12167,7 @@ impl AgentOrchestrator {
         let write_fast = if persisted.fast_mode {
             None
         } else {
-            clear_fast
+            effective_fast
         };
         if write_model.is_some() || write_effort.is_some() || write_fast.is_some() {
             let aid_upd = agent_id.to_string();
@@ -11988,7 +12191,7 @@ impl AgentOrchestrator {
                 .send(DriverCommand::SetConfig {
                     model,
                     effort,
-                    fast_mode: clear_fast,
+                    fast_mode: effective_fast,
                     ack: None,
                 })
                 .await;
@@ -45950,6 +46153,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
             direct_endpoints: Vec::new(),
             supports_safe_queue_flush: true,
             board_cas_supported: true,
+            composer_draft_sync_supported: true,
         };
         let connected = crate::connected_hosts::ConnectedHostsManager::new(
             host_info.host_id.clone(),
@@ -81952,6 +82156,212 @@ while True:
             }
             other => panic!("expected AgentUpdated broadcast, got {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn live_composer_draft_sync_enforces_monotonic_rev_rejects_stale_and_truncates_64kib() {
+        let (tmp, _store, orch) = test_orchestrator("live_draft").await;
+        let mut rx = orch.broadcast_tx.subscribe();
+
+        let session_a = Uuid::new_v4();
+        let cfg = orbit_protocol::ComposerDraftConfig {
+            provider: Some(ProviderKind::Codex),
+            acp_agent_id: None,
+            model: Some("gpt-5.4".into()),
+            effort: Some(ReasoningEffort::High),
+            fast_mode: Some(true),
+            mode: Some(SessionMode::FullAccess),
+        };
+
+        // 1. Initial publish assigns revision 1 and broadcasts with exact origin_session_id
+        let d1 = orch
+            .sync_live_composer_draft(
+                session_a,
+                orbit_protocol::COMPOSER_DRAFT_NEW_SESSION_SCOPE,
+                "hello".into(),
+                Some(cfg.clone()),
+                "client_a".into(),
+                1,
+                1_000,
+            )
+            .expect("first draft must be accepted");
+        assert_eq!(d1.revision, 1);
+        assert_eq!(d1.text, "hello");
+        assert_eq!(d1.config.as_ref(), Some(&cfg));
+        match rx.try_recv().expect("broadcast 1") {
+            DaemonBroadcast::ComposerDraftUpdated {
+                origin_session_id,
+                draft,
+            } => {
+                assert_eq!(origin_session_id, session_a);
+                assert_eq!(draft.revision, 1);
+                assert_eq!(draft.text, "hello");
+            }
+            other => panic!("unexpected broadcast: {other:?}"),
+        }
+
+        // 2. Out-of-order client_seq from same client is rejected with zero broadcast
+        assert!(
+            orch.sync_live_composer_draft(
+                session_a,
+                orbit_protocol::COMPOSER_DRAFT_NEW_SESSION_SCOPE,
+                "stale".into(),
+                Some(cfg.clone()),
+                "client_a".into(),
+                1,
+                1_001,
+            )
+            .is_none()
+        );
+        assert!(rx.try_recv().is_err());
+
+        // 3. >64 KiB text is cleanly truncated on UTF-8 boundary
+        let huge = "中".repeat(orbit_protocol::MAX_SYNCED_COMPOSER_DRAFT_BYTES);
+        let d2 = orch
+            .sync_live_composer_draft(
+                session_a,
+                "ag_draft_1",
+                huge,
+                None,
+                "client_a".into(),
+                2,
+                1_002,
+            )
+            .expect("oversized draft truncated cleanly");
+        assert_eq!(d2.revision, 2);
+        assert!(d2.text.len() <= orbit_protocol::MAX_SYNCED_COMPOSER_DRAFT_BYTES);
+        assert!(d2.text.is_char_boundary(d2.text.len()));
+        let _ = rx.try_recv().expect("broadcast 2");
+
+        // 4. Clearing __draft__ text with preserve_config=true clears text but keeps config intact
+        orch.clear_live_composer_draft(
+            session_a,
+            orbit_protocol::COMPOSER_DRAFT_NEW_SESSION_SCOPE,
+            true,
+        );
+        let snapshot = orch.snapshot_live_composer_drafts();
+        let new_session = snapshot
+            .iter()
+            .find(|d| d.scope_key == orbit_protocol::COMPOSER_DRAFT_NEW_SESSION_SCOPE)
+            .expect("__draft__ preserved with config");
+        assert!(new_session.text.is_empty());
+        assert_eq!(new_session.config.as_ref(), Some(&cfg));
+        assert_eq!(new_session.revision, 3);
+
+        // 5. Clearing an agent draft with preserve_config=false removes it completely
+        orch.clear_live_composer_draft(session_a, "ag_draft_1", false);
+        assert!(
+            !orch
+                .snapshot_live_composer_drafts()
+                .iter()
+                .any(|d| d.scope_key == "ag_draft_1")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn set_agent_config_with_fast_mode_updates_atomically_and_broadcasts_once() {
+        let (tmp, store, orch) = test_orchestrator("atomic_cfg").await;
+        let mut rx = orch.broadcast_tx.subscribe();
+
+        let now = Utc::now();
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_cfg".into(),
+                title: "Atomic Cfg".into(),
+                cwd: tmp.to_string_lossy().into_owned(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("ws");
+        store
+            .upsert_agent(
+                &AgentSummary {
+                    agent_id: "ag_cfg".into(),
+                    workspace_id: "ws_cfg".into(),
+                    cwd: tmp.to_string_lossy().into_owned(),
+                    title: "Cfg Agent".into(),
+                    provider: ProviderKind::Codex,
+                    model: Some("gpt-5.4".into()),
+                    effort: Some(ReasoningEffort::Medium),
+                    fast_mode: true,
+                    mode: SessionMode::Default,
+                    status: AgentStatus::Idle,
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    latest_seq: 0,
+                    timeline_epoch: 0,
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: AttentionState::None,
+                    last_activity_at: Some(now),
+                    last_human_prompt_at: Some(now),
+                    queued_prompts: vec![],
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                },
+                None,
+            )
+            .expect("agent");
+
+        orch.set_agent_config_with_fast_mode(
+            "ag_cfg",
+            Some("o3".into()),
+            Some(ReasoningEffort::High),
+            Some(false),
+        )
+        .await
+        .expect("atomic config update must succeed");
+
+        let ag = store
+            .get_agent("ag_cfg")
+            .expect("get")
+            .expect("agent exists");
+        assert_eq!(ag.model.as_deref(), Some("o3"));
+        assert_eq!(ag.effort, Some(ReasoningEffort::High));
+        assert!(!ag.fast_mode);
+
+        match rx.try_recv().expect("single AgentUpdated broadcast") {
+            DaemonBroadcast::AgentUpdated(updated) => {
+                assert_eq!(updated.agent_id, "ag_cfg");
+                assert_eq!(updated.model.as_deref(), Some("o3"));
+                assert_eq!(updated.effort, Some(ReasoningEffort::High));
+                assert!(!updated.fast_mode);
+            }
+            other => panic!("expected AgentUpdated broadcast, got {other:?}"),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "atomic config update must emit exactly one broadcast"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

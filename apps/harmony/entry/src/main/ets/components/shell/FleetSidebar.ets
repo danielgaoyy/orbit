@@ -2,7 +2,6 @@ import {
   HostCardDto,
   SidebarConversationDto,
   SidebarProjectGroupDto,
-  WorkspaceDto,
   basenameOfPath,
   cwdPathsEquivalent,
   formatProviderLabel,
@@ -11,6 +10,7 @@ import {
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitFleetStore, OrbitSidebarRow } from '../../model/stores/OrbitFleetStore';
+import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   OrbitTokens,
   orbitButtonSubhead,
@@ -50,10 +50,6 @@ import {
 struct OrbitSidebarProjectRow {
   @Param @Require projectGroup: SidebarProjectGroupDto;
   @Param isCollapsed: boolean = false;
-  @Event onArchiveWorkspace: (hostId: string, workspaceId: string, keepUnclassified: boolean) => void =
-    (_hostId: string, _workspaceId: string, _keepUnclassified: boolean) => {};
-  @Event onRestoreWorkspace: (hostId: string, workspaceId: string) => void =
-    (_hostId: string, _workspaceId: string) => {};
 
   private readonly store: OrbitHarmonyStore = orbitRuntime();
   @Local private showProjectContextMenu: boolean = false;
@@ -69,131 +65,81 @@ struct OrbitSidebarProjectRow {
     );
   }
 
-  private resolveActiveProjectWorkspaces(): WorkspaceDto[] {
-    const group = this.projectGroup;
-    const list = this.store.resolveProjectWorkspaces(
-      group.host_id,
-      group.primary_cwd,
-      group.directories,
-      group.id
-    );
-    const out: WorkspaceDto[] = [];
-    for (let i = 0; i < list.length; i++) {
-      const archived = list[i].archived_at !== undefined &&
-        list[i].archived_at !== null &&
-        (list[i].archived_at as string).length > 0;
+  private resolveProjectHost(): HostCardDto | null {
+    return this.store.fleetStore.getHostById(this.projectGroup.host_id);
+  }
+
+  private canShowReconnect(): boolean {
+    const host = this.resolveProjectHost();
+    if (host === null) {
+      return false;
+    }
+    return !host.is_local && host.connection_state === 'disconnected';
+  }
+
+  private canAutoGroup(): boolean {
+    const list = this.projectGroup.conversations;
+    let eligible = 0;
+    for (let i = 0; i < list.length; i += 1) {
+      const ag = list[i].agent;
+      const archived =
+        ag.archived_at_rfc3339 !== undefined &&
+        ag.archived_at_rfc3339 !== null &&
+        ag.archived_at_rfc3339.length > 0;
       if (!archived) {
-        out.push(list[i]);
+        eligible += 1;
+        if (eligible >= 2) {
+          return true;
+        }
       }
     }
-    return out;
+    return false;
   }
 
-  private resolveArchivedProjectWorkspaces(): WorkspaceDto[] {
-    const group = this.projectGroup;
-    const list = this.store.resolveProjectWorkspaces(
-      group.host_id,
-      group.primary_cwd,
-      group.directories,
-      group.id
-    );
-    const out: WorkspaceDto[] = [];
-    for (let i = 0; i < list.length; i++) {
-      const archived = list[i].archived_at !== undefined &&
-        list[i].archived_at !== null &&
-        (list[i].archived_at as string).length > 0;
-      if (archived) {
-        out.push(list[i]);
+  private confirmDeleteProject(): void {
+    const proj = this.projectGroup;
+    let runningCount = 0;
+    for (let i = 0; i < proj.conversations.length; i += 1) {
+      const ag = proj.conversations[i].agent;
+      const archived =
+        ag.archived_at_rfc3339 !== undefined &&
+        ag.archived_at_rfc3339 !== null &&
+        ag.archived_at_rfc3339.length > 0;
+      if (
+        !archived &&
+        (mapAgentCardToListStatus(ag) === 'running' ||
+          ag.is_awaiting_permission ||
+          ag.has_running_subagents === true)
+      ) {
+        runningCount += 1;
       }
     }
-    return out;
-  }
-
-  private formatWorkspaceMenuLabel(ws: WorkspaceDto): string {
-    const cleanTitle = ws.title.trim();
-    const base = cleanTitle.length > 0 ? cleanTitle : basenameOfPath(ws.cwd);
-    const branch = (ws.git_branch ?? '').trim();
-    if (ws.is_worktree && branch.length > 0) {
-      return `${base} (${branch})`;
-    }
-    return base.length > 0 ? base : ws.workspace_id;
-  }
-
-  @Builder
-  private renderActiveWorkspaceMenuItems(
-    targetHostId: string,
-    targetWorkspaceId: string,
-    label: string,
-    rawTitle: string
-  ) {
-    MenuItem(() => {
-      this.renderMenuAction({
-        icon: $r('app.media.ic_lucide_play'),
-        iconColor: this.store.palette.iconPrimary,
-        label: $r('app.string.workspace_menu_scripts_item', label)
-      });
-    })
-      .attributeModifier(orbitMenuCustomItem(false))
-      .onClick(() => {
-        this.showProjectContextMenu = false;
-        this.store.openWorkspaceScriptsSheet(targetHostId, targetWorkspaceId, label);
-      })
-
-    MenuItem(() => {
-      this.renderMenuAction({
-        icon: $r('app.media.ic_lucide_pencil'),
-        iconColor: this.store.palette.iconPrimary,
-        label: $r('app.string.workspace_menu_rename_item', label)
-      });
-    })
-      .attributeModifier(orbitMenuCustomItem(false))
-      .onClick(() => {
-        this.showProjectContextMenu = false;
-        this.store.openRenameWorkspaceSheet(targetHostId, targetWorkspaceId, rawTitle);
-      })
-
-    MenuItem(() => {
-      this.renderMenuAction({
-        icon: $r('app.media.ic_lucide_archive'),
-        iconColor: this.store.palette.statusDanger,
-        label: $r('app.string.workspace_menu_archive_item', label),
-        labelColor: this.store.palette.statusDanger
-      });
-    })
-      .attributeModifier(orbitMenuCustomItem(false))
-      .onClick(() => {
-        this.showProjectContextMenu = false;
-        this.onArchiveWorkspace(targetHostId, targetWorkspaceId, false);
-      })
-
-    MenuItem(() => {
-      this.renderMenuAction({
-        icon: $r('app.media.ic_lucide_inbox'),
-        iconColor: this.store.palette.iconSecondary,
-        label: $r('app.string.workspace_menu_archive_keep_item', label)
-      });
-    })
-      .attributeModifier(orbitMenuCustomItem(false))
-      .onClick(() => {
-        this.showProjectContextMenu = false;
-        this.onArchiveWorkspace(targetHostId, targetWorkspaceId, true);
-      })
-  }
-
-  @Builder
-  private renderArchivedWorkspaceMenuItem(targetHostId: string, targetWorkspaceId: string, label: string) {
-    MenuItem(() => {
-      this.renderMenuAction({
-        icon: $r('app.media.ic_lucide_rotate_ccw'),
-        iconColor: this.store.palette.accentPrimary,
-        label: $r('app.string.workspace_menu_restore_item', label)
-      });
-    })
-      .attributeModifier(orbitMenuCustomItem(false))
-      .onClick(() => {
-        this.showProjectContextMenu = false;
-        this.onRestoreWorkspace(targetHostId, targetWorkspaceId);
-      })
+    const detailMsg: ResourceStr =
+      runningCount === 1
+        ? $r('app.string.sidebar_deleteProjectRunningOne')
+        : runningCount > 1
+          ? $r('app.string.sidebar_deleteProjectRunningMany', runningCount)
+          : $r('app.string.sidebar_filesOnDiskUntouched');
+    this.getUIContext().showAlertDialog({
+      title: $r('app.string.sidebar_deleteProjectTitle'),
+      subtitle: $r('app.string.sidebar_deleteProjectConfirm', proj.name),
+      message: detailMsg,
+      autoCancel: true,
+      primaryButton: {
+        value: $r('app.string.common_cancel'),
+        fontColor: this.store.palette.fgSecondary,
+        action: () => {
+          // User canceled project deletion.
+        }
+      },
+      secondaryButton: {
+        value: $r('app.string.common_delete'),
+        fontColor: this.store.palette.statusDanger,
+        action: () => {
+          this.store.deleteProject(proj);
+        }
+      }
+    });
   }
 
   @Builder
@@ -210,99 +156,21 @@ struct OrbitSidebarProjectRow {
   }
 
   @Builder
-  private renderMenuHeader(title: ResourceStr, isFirst: boolean = false): void {
-    OrbitMenuSectionHeader({ title, isFirst })
-  }
-
-  @Builder
   private renderProjectContextMenu() {
+    // Aligned 1:1 with Desktop `SharedProjectMenu` (`apps/desktop/src/components/sidebar/sidebar-menus.tsx`)
     Menu() {
       MenuItemGroup() {
         MenuItem(() => {
           this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_plus'),
+            icon: $r('app.media.ic_lucide_pencil'),
             iconColor: this.store.palette.iconPrimary,
-            label: $r('app.string.sidebar_newSessionHere')
+            label: $r('app.string.common_rename')
           });
         })
           .attributeModifier(orbitMenuCustomItem())
           .onClick(() => {
             this.showProjectContextMenu = false;
-            this.store.startNewSessionDraft(this.projectGroup.primary_cwd);
-          })
-
-        MenuItem(() => {
-          this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_folder_open'),
-            iconColor: this.store.palette.iconPrimary,
-            label: $r('app.string.sidebar_selectWorkspace')
-          });
-        })
-          .attributeModifier(orbitMenuCustomItem())
-          .onClick(() => {
-            this.showProjectContextMenu = false;
-            this.store.startNewSessionDraft(this.projectGroup.primary_cwd);
-          })
-
-        MenuItem(() => {
-          this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_file'),
-            iconColor: this.store.palette.iconPrimary,
-            label: $r('app.string.nav_file_explorer')
-          });
-        })
-          .attributeModifier(orbitMenuCustomItem())
-          .onClick(() => {
-            this.showProjectContextMenu = false;
-            this.store.openFileExplorer(undefined, this.projectGroup.primary_cwd, this.projectGroup.host_id);
-          })
-
-        MenuItem(() => {
-          this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_file_diff'),
-            iconColor: this.store.palette.iconPrimary,
-            label: $r('app.string.nav_git_review')
-          });
-        })
-          .attributeModifier(orbitMenuCustomItem())
-          .onClick(() => {
-            this.showProjectContextMenu = false;
-            this.store.inspectGitDiffForCwd(this.projectGroup.primary_cwd, this.projectGroup.host_id);
-          })
-
-        MenuItem(() => {
-          this.renderMenuAction({
-            icon: $r('app.media.ic_lucide_square_terminal'),
-            iconColor: this.store.palette.iconPrimary,
-            label: $r('app.string.nav_terminal')
-          });
-        })
-          .attributeModifier(orbitMenuCustomItem())
-          .onClick(() => {
-            this.showProjectContextMenu = false;
-            this.store.openPtyTerminalInCwd(this.projectGroup.primary_cwd, this.projectGroup.host_id);
-          })
-
-        MenuItem(() => {
-          this.renderMenuAction({
-            icon: (this.projectGroup.pinned_project_id ?? '').length > 0
-              ? $r('app.media.ic_lucide_pin_off')
-              : $r('app.media.ic_lucide_pin'),
-            iconColor: this.store.palette.iconPrimary,
-            label: (this.projectGroup.pinned_project_id ?? '').length > 0
-              ? $r('app.string.sidebar_unpinProject')
-              : $r('app.string.sidebar_pinProject')
-          });
-        })
-          .attributeModifier(orbitMenuCustomItem())
-          .onClick(() => {
-            this.showProjectContextMenu = false;
-            const pinnedProjId = this.projectGroup.pinned_project_id ?? '';
-            if (pinnedProjId.length > 0) {
-              this.store.removePinnedProject(pinnedProjId);
-            } else {
-              this.store.pinDirectoryAsProject(this.projectGroup.primary_cwd);
-            }
+            this.store.openRenameProjectSheet(this.projectGroup);
           })
 
         MenuItem(() => {
@@ -316,7 +184,23 @@ struct OrbitSidebarProjectRow {
           .onClick(() => {
             this.showProjectContextMenu = false;
             this.store.copyToClipboard(this.projectGroup.primary_cwd, '');
+            this.store.showToastResource($r('app.string.sidebar_copiedProjectPath'), false);
           })
+
+        if (this.canShowReconnect()) {
+          MenuItem(() => {
+            this.renderMenuAction({
+              icon: $r('app.media.ic_lucide_refresh_cw'),
+              iconColor: this.store.palette.iconPrimary,
+              label: $r('app.string.banner_reconnect')
+            });
+          })
+            .attributeModifier(orbitMenuCustomItem())
+            .onClick(() => {
+              this.showProjectContextMenu = false;
+              this.store.reconnectHost(this.projectGroup.host_id);
+            })
+        }
       }
 
       MenuItemGroup() {
@@ -324,7 +208,7 @@ struct OrbitSidebarProjectRow {
           this.renderMenuAction({
             icon: $r('app.media.ic_lucide_folder_plus'),
             iconColor: this.store.palette.iconPrimary,
-            label: $r('app.string.workspace_new_v2')
+            label: $r('app.string.sidebar_newThreadGroup')
           });
         })
           .attributeModifier(orbitMenuCustomItem())
@@ -336,52 +220,43 @@ struct OrbitSidebarProjectRow {
               this.projectGroup.name
             );
           })
-      }
 
-      if (this.resolveActiveProjectWorkspaces().length > 0) {
-        MenuItemGroup() {
+        if (this.canAutoGroup()) {
           MenuItem(() => {
-            this.renderMenuHeader($r('app.string.workspace_menu_active_group'), false);
+            this.renderMenuAction({
+              icon: $r('app.media.ic_lucide_sparkles'),
+              iconColor: this.store.palette.iconPrimary,
+              label: $r('app.string.sidebar_organizeThreads')
+            });
           })
-            .attributeModifier(orbitMenuHeaderItem(false))
-
-          ForEach(
-            this.resolveActiveProjectWorkspaces(),
-            (ws: WorkspaceDto) => {
-              this.renderActiveWorkspaceMenuItems(
+            .attributeModifier(orbitMenuCustomItem())
+            .onClick(() => {
+              this.showProjectContextMenu = false;
+              this.store.organizeProjectWorkspaces(
                 this.projectGroup.host_id,
-                ws.workspace_id,
-                this.formatWorkspaceMenuLabel(ws),
-                ws.title
+                this.projectGroup.primary_cwd
               );
-            },
-            (ws: WorkspaceDto): string => `proj_ws_act_${this.projectGroup.host_id}_${ws.workspace_id}`
-          )
+            })
         }
       }
 
-      if (this.resolveArchivedProjectWorkspaces().length > 0) {
-        MenuItemGroup() {
-          MenuItem(() => {
-            this.renderMenuHeader($r('app.string.workspace_menu_archived_group'), false);
+      MenuItemGroup() {
+        MenuItem(() => {
+          this.renderMenuAction({
+            icon: $r('app.media.ic_lucide_trash_2'),
+            iconColor: this.store.palette.statusDanger,
+            label: $r('app.string.common_delete'),
+            labelColor: this.store.palette.statusDanger
+          });
+        })
+          .attributeModifier(orbitMenuCustomItem())
+          .onClick(() => {
+            this.showProjectContextMenu = false;
+            this.confirmDeleteProject();
           })
-            .attributeModifier(orbitMenuHeaderItem(false))
-
-          ForEach(
-            this.resolveArchivedProjectWorkspaces(),
-            (ws: WorkspaceDto) => {
-              this.renderArchivedWorkspaceMenuItem(
-                this.projectGroup.host_id,
-                ws.workspace_id,
-                this.formatWorkspaceMenuLabel(ws)
-              );
-            },
-            (ws: WorkspaceDto): string => `proj_ws_arc_${this.projectGroup.host_id}_${ws.workspace_id}`
-          )
-        }
       }
     }
-    .attributeModifier(orbitCompactMenu(this.store.palette, OrbitTokens.MENU_WIDTH_STANDARD))
+    .attributeModifier(orbitCompactMenu(this.store.palette, OrbitTokens.MENU_WIDTH_COMPACT))
   }
 
   private hasCollapsedApproval(): boolean {
@@ -542,7 +417,14 @@ struct OrbitSidebarProjectRow {
         return;
       }
       dismissHarmonyKeyboard(this.getUIContext());
-      this.store.toggleProjectCollapsed(this.projectGroup.id);
+      OrbitTheme.animateDisclosure(
+        this.getUIContext(),
+        this.store.shellStore.reducedMotion,
+        () => {
+          this.store.toggleProjectCollapsed(this.projectGroup.id);
+        }
+      );
+      this.store.triggerHapticPreset('selection');
     })
     .priorityGesture(
       LongPressGesture({ repeat: false, duration: OrbitTokens.LONG_PRESS_DURATION_MS })
@@ -595,7 +477,14 @@ struct OrbitSidebarMoreRow {
           return;
         }
         if (this.projectId.length > 0) {
-          this.store.toggleProjectMoreExpanded(this.projectId);
+          OrbitTheme.animateDisclosure(
+            this.getUIContext(),
+            this.store.shellStore.reducedMotion,
+            () => {
+              this.store.toggleProjectMoreExpanded(this.projectId);
+            }
+          );
+          this.store.triggerHapticPreset('selection');
         }
       })
   }
@@ -836,14 +725,6 @@ export struct FleetSidebar {
     this.disposed = true;
   }
 
-  private isOriginHostStillActive(originHostId: string, originHostEpoch: number): boolean {
-    return (
-      !this.disposed &&
-      this.store.selectedHostId === originHostId &&
-      this.store.hostSelectionEpoch === originHostEpoch
-    );
-  }
-
   @Computed
   get normalizedQuery(): string {
     return this.store.sidebarSearchQuery.trim().toLowerCase();
@@ -877,55 +758,6 @@ export struct FleetSidebar {
   private isAutomationsActive(): boolean {
     const tab = this.store.sidePanelStore.activeTab;
     return this.store.isSidePanelActuallyVisible() && tab !== null && tab.kind === 'automations';
-  }
-
-  private async handleArchiveWorkspaceAction(
-    targetHostId: string,
-    targetWorkspaceId: string,
-    keepAgentsUnclassified: boolean
-  ): Promise<void> {
-    const originActiveHostId = this.store.selectedHostId;
-    const originHostEpoch = this.store.hostSelectionEpoch;
-    const outcome = await this.store.archiveWorkspaceV2(targetHostId, targetWorkspaceId, keepAgentsUnclassified);
-    if (!this.isOriginHostStillActive(originActiveHostId, originHostEpoch)) {
-      return;
-    }
-    if (outcome.ok) {
-      this.store.showToastResource($r('app.string.workspace_archived_toast'), false);
-      this.store.triggerHapticPreset('success');
-    } else {
-      this.store.showToastResource(
-        outcome.errorDetail.length > 0
-          ? $r('app.string.workspace_archive_failed_detail', outcome.errorDetail)
-          : $r('app.string.workspace_archive_failed'),
-        true,
-        outcome.errorDetail
-      );
-    }
-  }
-
-  private async handleRestoreWorkspaceAction(
-    targetHostId: string,
-    targetWorkspaceId: string
-  ): Promise<void> {
-    const originActiveHostId = this.store.selectedHostId;
-    const originHostEpoch = this.store.hostSelectionEpoch;
-    const outcome = await this.store.unarchiveWorkspace(targetHostId, targetWorkspaceId);
-    if (!this.isOriginHostStillActive(originActiveHostId, originHostEpoch)) {
-      return;
-    }
-    if (outcome.ok) {
-      this.store.showToastResource($r('app.string.workspace_restored_toast'), false);
-      this.store.triggerHapticPreset('success');
-    } else {
-      this.store.showToastResource(
-        outcome.errorDetail.length > 0
-          ? $r('app.string.workspace_restore_failed_detail', outcome.errorDetail)
-          : $r('app.string.workspace_restore_failed'),
-        true,
-        outcome.errorDetail
-      );
-    }
   }
 
   @Builder
@@ -1266,7 +1098,12 @@ export struct FleetSidebar {
       })
     }
     .width('100%')
-    .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_SM, top: OrbitTokens.SPACE_XS, bottom: 0 })
+    .padding({
+      left: OrbitTokens.SPACE_LG,
+      right: OrbitTokens.SPACE_SM,
+      top: OrbitTokens.SPACE_XS,
+      bottom: OrbitTokens.SPACE_XS
+    })
     .alignItems(VerticalAlign.Center)
   }
 
@@ -1366,7 +1203,6 @@ export struct FleetSidebar {
           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
           .defaultFocus(false)
           .focusOnTouch(true)
-          .enableKeyboardOnFocus(false)
           .onChange((val: string) => {
             this.store.setSidebarSearchQuery(val);
           })
@@ -1446,11 +1282,9 @@ export struct FleetSidebar {
         this.renderPrimaryNavEntries()
 
         List() {
-          Repeat<OrbitSidebarRow>(this.fleetStore.sidebarRows)
-            .key((row: OrbitSidebarRow): string => row.key)
-            .templateId((row: OrbitSidebarRow): string => row.kind)
-            .template('hdr_attention', (_ri: RepeatItem<OrbitSidebarRow>) => {
-              ListItem() {
+          if (this.fleetStore.sidebarAttentionRows.length > 0) {
+            ListItem() {
+              Column({ space: OrbitTokens.SPACE_MICRO }) {
                 Text($r('app.string.sidebar_needsAttention'))
                   .attributeModifier(orbitTextMeta(this.store.palette.statusWarning, FontWeight.Medium))
                   .padding({
@@ -1459,25 +1293,70 @@ export struct FleetSidebar {
                     top: OrbitTokens.SPACE_SM,
                     bottom: OrbitTokens.SPACE_XS
                   })
+                ForEach(
+                  this.fleetStore.sidebarAttentionRows,
+                  (row: OrbitSidebarRow) => {
+                    if (row.conv !== null) {
+                      Column() {
+                        OrbitSidebarConversationRow({
+                          conv: row.conv,
+                          showWorkspaceHint: row.showWorkspaceHint,
+                          indentLeft: row.indentLeft
+                        })
+                      }
+                      .width('100%')
+                      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+                    }
+                  },
+                  (row: OrbitSidebarRow): string => row.key
+                )
               }
-            })
-            .template('hdr_pinned', (_ri: RepeatItem<OrbitSidebarRow>) => {
-              ListItem() {
+              .width('100%')
+              .alignItems(HorizontalAlign.Start)
+            }
+          }
+
+          if (this.fleetStore.sidebarPinnedRows.length > 0) {
+            ListItem() {
+              Column({ space: OrbitTokens.SPACE_MICRO }) {
                 Text($r('app.string.sidebar_pinned'))
                   .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
                   .padding({
                     left: OrbitTokens.SPACE_LG,
                     right: OrbitTokens.SPACE_LG,
-                    top: OrbitTokens.SPACE_MD,
+                    top: OrbitTokens.SPACE_SM,
                     bottom: OrbitTokens.SPACE_XS
                   })
+                ForEach(
+                  this.fleetStore.sidebarPinnedRows,
+                  (row: OrbitSidebarRow) => {
+                    if (row.conv !== null) {
+                      Column() {
+                        OrbitSidebarConversationRow({
+                          conv: row.conv,
+                          showWorkspaceHint: row.showWorkspaceHint,
+                          indentLeft: row.indentLeft
+                        })
+                      }
+                      .width('100%')
+                      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+                    }
+                  },
+                  (row: OrbitSidebarRow): string => row.key
+                )
               }
-            })
-            .template('hdr_projects', (_ri: RepeatItem<OrbitSidebarRow>) => {
-              ListItem() {
-                this.renderProjectsSectionHeader()
-              }
-            })
+              .width('100%')
+              .alignItems(HorizontalAlign.Start)
+            }
+          }
+
+          ListItem() {
+            this.renderProjectsSectionHeader()
+          }
+
+          Repeat<OrbitSidebarRow>(this.fleetStore.sidebarProjectListRows)
+            .key((row: OrbitSidebarRow): string => row.key)
+            .templateId((row: OrbitSidebarRow): string => row.kind)
             .template('hdr_empty_projects', (_ri: RepeatItem<OrbitSidebarRow>) => {
               ListItem() {
                 this.renderEmptyProjectsRow()
@@ -1488,13 +1367,7 @@ export struct FleetSidebar {
                   if (ri.item.project !== null) {
                     OrbitSidebarProjectRow({
                       projectGroup: ri.item.project,
-                      isCollapsed: ri.item.isProjectCollapsed,
-                      onArchiveWorkspace: (hostId: string, wsId: string, keepUnclassified: boolean) => {
-                        void this.handleArchiveWorkspaceAction(hostId, wsId, keepUnclassified);
-                      },
-                      onRestoreWorkspace: (hostId: string, wsId: string) => {
-                        void this.handleRestoreWorkspaceAction(hostId, wsId);
-                      }
+                      isCollapsed: ri.item.isProjectCollapsed
                     })
                   }
                 }
@@ -1535,11 +1408,12 @@ export struct FleetSidebar {
               .each((_ri: RepeatItem<OrbitSidebarRow>) => {
                 ListItem() {}
               })
-              .virtualScroll({ totalCount: this.fleetStore.sidebarRows.length })
+              .virtualScroll({ totalCount: this.fleetStore.sidebarProjectListRows.length })
         }
         .cachedCount(5)
         .width('100%')
         .layoutWeight(1)
+        .clip(true)
         .scrollBar(BarState.Auto)
         .edgeEffect(EdgeEffect.Spring)
         .padding({ bottom: OrbitTokens.SPACE_SM })

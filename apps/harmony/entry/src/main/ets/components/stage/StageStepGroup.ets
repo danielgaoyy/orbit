@@ -1,7 +1,9 @@
 import { ToolStepDescriptorDto, TurnFoldHintDto, stripWorkspacePrefix } from '../../model/OrbitTypes';
+import { resolveEffectiveOrbitLanguage } from '../../model/OrbitDeviceBridge';
 import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
+import { OrbitTheme } from '../../theme/OrbitTheme';
 import { ORBIT_COLOR, OrbitTokens, orbitTextMeta, orbitTextMono } from '../../theme/OrbitTokens';
 import { OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls';
 import { RichMarkdownView } from './RichMarkdownView';
@@ -28,6 +30,87 @@ import { StageToolRow, resolveToolStepSymbol } from './StageToolRow';
  *   failure); thought-only disclosures show static thinking icon; active groups show the
  *   running tool/thinking icon + smooth shimmer + live elapsed timer.
  */
+function localizeWorkSummaryClauseZh(clause: string): string {
+  const c = clause.trim();
+  const lower = c.toLowerCase();
+  if (lower === 'edited files' || lower === 'edited a file') {
+    return '编辑了文件';
+  }
+  if (lower === 'read files' || lower === 'read a file') {
+    return '读取了文件';
+  }
+  if (lower === 'ran commands' || lower === 'ran a command') {
+    return '执行了命令';
+  }
+  if (lower === 'ran agents' || lower === 'ran an agent' || lower === 'ran subagents' || lower === 'ran a subagent') {
+    return '运行了子代理';
+  }
+  if (lower === 'searched code' || lower === 'searched files') {
+    return '搜索了代码';
+  }
+  if (lower === 'searched web' || lower === 'searched the web') {
+    return '搜索了网页';
+  }
+  if (lower === 'fetched web' || lower === 'fetched a web page' || lower === 'fetched web pages') {
+    return '抓取了网页';
+  }
+  if (lower === 'used tools' || lower === 'used a tool') {
+    return '调用了工具';
+  }
+  if (lower === 'updated plan' || lower === 'updated the plan') {
+    return '更新了计划';
+  }
+  if (lower === 'editing files' || lower === 'editing a file') {
+    return '正在编辑文件';
+  }
+  if (lower === 'reading files' || lower === 'reading a file') {
+    return '正在读取文件';
+  }
+  if (lower === 'running commands' || lower === 'running a command') {
+    return '正在执行命令';
+  }
+  if (lower === 'running agents' || lower === 'running an agent') {
+    return '正在运行子代理';
+  }
+  if (lower === 'searching code' || lower === 'searching files') {
+    return '正在搜索代码';
+  }
+  if (lower === 'searching web' || lower === 'searching the web') {
+    return '正在搜索网页';
+  }
+  if (lower === 'using tools' || lower === 'using a tool') {
+    return '正在调用工具';
+  }
+  if (lower.startsWith('used ') && lower.endsWith(' integration')) {
+    const name = c.slice(5, c.length - ' integration'.length).trim();
+    return `调用了 ${name} 集成`;
+  }
+  if (lower.startsWith('using ') && lower.endsWith(' integration')) {
+    const name = c.slice(6, c.length - ' integration'.length).trim();
+    return `正在调用 ${name} 集成`;
+  }
+  return c;
+}
+
+function localizeWorkSummaryLabel(raw: string, appLanguage: string): string {
+  const clean = raw.trim();
+  if (clean.length === 0) {
+    return '';
+  }
+  if (resolveEffectiveOrbitLanguage(appLanguage) !== 'zh_CN') {
+    return clean;
+  }
+  let body = clean;
+  let failureSuffix = '';
+  const failMatch = body.match(/\s+with\s+(\d+)\s+failures?$/i);
+  if (failMatch !== null && failMatch.index !== undefined) {
+    body = body.slice(0, failMatch.index).trim();
+    failureSuffix = `（${failMatch[1]} 项失败）`;
+  }
+  const parts = body.split(',').map((seg: string): string => localizeWorkSummaryClauseZh(seg));
+  return `${parts.join('、')}${failureSuffix}`;
+}
+
 @ComponentV2
 export struct StageStepGroup {
   @Param items: OrbitTimelineItemModel[] = [];
@@ -209,7 +292,7 @@ export struct StageStepGroup {
   get activeHeaderTitle(): ResourceStr {
     const liveTool = this.activeLiveToolItem;
     if (this.workSummaryLiveLabel.trim().length > 0) {
-      return this.workSummaryLiveLabel.trim();
+      return localizeWorkSummaryLabel(this.workSummaryLiveLabel, this.store.appLanguage);
     }
     if (liveTool !== null && liveTool.stepDescriptor !== null) {
       const desc = liveTool.stepDescriptor;
@@ -232,7 +315,7 @@ export struct StageStepGroup {
         return $r('app.string.stage_worked_for', dur);
       }
       if (this.workSummaryLabel.trim().length > 0) {
-        return this.workSummaryLabel.trim();
+        return localizeWorkSummaryLabel(this.workSummaryLabel, this.store.appLanguage);
       }
       return $r('app.string.stage_worked');
     }
@@ -246,7 +329,7 @@ export struct StageStepGroup {
         : $r('app.string.stage_thought_about_it');
     }
     if (this.workSummaryLabel.trim().length > 0) {
-      return this.workSummaryLabel.trim();
+      return localizeWorkSummaryLabel(this.workSummaryLabel, this.store.appLanguage);
     }
     return $r('app.string.stage_worked');
   }
@@ -446,10 +529,12 @@ export struct StageStepGroup {
           .width('100%')
           .padding(this.showSummaryHeader ? { left: 6 } : { left: 0 })
           .alignItems(HorizontalAlign.Start)
+          .transition(OrbitTheme.disclosureTransition(this.shellStore.reducedMotion))
         }
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
+      .clip(true)
     }
   }
 }

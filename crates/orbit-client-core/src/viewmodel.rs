@@ -138,6 +138,8 @@ pub struct HostCardView {
     #[serde(default)]
     pub board_cas_supported: bool,
     #[serde(default)]
+    pub composer_draft_sync_supported: bool,
+    #[serde(default)]
     pub is_local: bool,
     #[serde(default = "default_true")]
     pub mesh_participate: bool,
@@ -172,6 +174,7 @@ impl Default for HostCardView {
             supports_server_queue: false,
             supports_safe_queue_flush: false,
             board_cas_supported: false,
+            composer_draft_sync_supported: false,
             is_local: false,
             mesh_participate: true,
         }

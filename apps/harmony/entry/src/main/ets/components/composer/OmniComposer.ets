@@ -16,6 +16,7 @@ import {
   slashCommandSymbol
 } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import { OrbitComposerStore } from '../../model/stores/OrbitComposerStore';
 import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import { orbitLogWarn } from '../../model/OrbitLogger';
 import { OrbitTheme } from '../../theme/OrbitTheme';
@@ -80,6 +81,7 @@ export struct OmniComposer {
   @Local draggingQueuePrompt: boolean = false;
 
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  @Local private composerStore: OrbitComposerStore = OrbitHarmonyStore.getInstance().composerStore;
   @Local private fleetStore: OrbitFleetStore = OrbitHarmonyStore.getInstance().fleetStore;
   private mentionDebounceTimerId: number = -1;
   private mentionDebounceSeq: number = 0;
@@ -90,7 +92,61 @@ export struct OmniComposer {
   aboutToDisappear(): void {
     this.clearMentionDebounceTimer();
     this.draggingQueuePrompt = false;
+    this.store.setComposerOverlayState(false, null);
     this.store.flushComposerDraftNow();
+  }
+
+  private isAutocompletePopupShowing(): boolean {
+    const trig = this.activeTrigger;
+    if (trig === null) {
+      return false;
+    }
+    if (trig.kind === 'slash') {
+      return this.slashCandidates.length > 0;
+    }
+    return trig.kind === 'mention' && this.debouncedMentionCandidates.length > 0;
+  }
+
+  private dismissComposerOverlays(): boolean {
+    if (this.showAttachmentPopover) {
+      this.showAttachmentPopover = false;
+      return true;
+    }
+    if (this.showSendBehaviorMenu) {
+      this.showSendBehaviorMenu = false;
+      return true;
+    }
+    const trig = this.activeTrigger;
+    if (trig !== null && this.isAutocompletePopupShowing()) {
+      this.dismissedTriggerToken = trig.rawToken;
+      this.debouncedMentionCandidates = [];
+      return true;
+    }
+    return false;
+  }
+
+  private syncComposerOverlayToStore(): void {
+    const visible =
+      this.showAttachmentPopover ||
+      this.showSendBehaviorMenu ||
+      this.isAutocompletePopupShowing();
+    this.store.setComposerOverlayState(
+      visible,
+      visible ? (): boolean => this.dismissComposerOverlays() : null
+    );
+  }
+
+  @Monitor(
+    'showAttachmentPopover',
+    'showSendBehaviorMenu',
+    'dismissedTriggerToken',
+    'caretOffset',
+    'debouncedMentionCandidates',
+    'composerStore.text',
+    'composerStore.slashDirective'
+  )
+  onComposerOverlayStateChanged(_mon: IMonitor): void {
+    this.syncComposerOverlayToStore();
   }
 
   @Monitor('fleetStore.selectedHostId', 'store.selectedAgentId', 'store.activeCwd')
@@ -103,6 +159,7 @@ export struct OmniComposer {
     this.showAttachmentPopover = false;
     this.showSendBehaviorMenu = false;
     this.draggingQueuePrompt = false;
+    this.store.setComposerOverlayState(false, null);
     const len = this.store.composerText.length;
     this.caretOffset = len;
     this.caretState = {
@@ -365,12 +422,22 @@ export struct OmniComposer {
   }
 
   private async pickPhotos(): Promise<void> {
+    const originHost = this.store.selectedHostId;
+    const originAgent = this.store.selectedAgentId;
+    const originCwd = this.store.activeCwd;
     try {
       const opts = new photoAccessHelper.PhotoSelectOptions();
       opts.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
       opts.maxSelectNumber = 4;
       const photoPicker = new photoAccessHelper.PhotoViewPicker();
       const result = await photoPicker.select(opts);
+      if (
+        this.store.selectedHostId !== originHost ||
+        this.store.selectedAgentId !== originAgent ||
+        this.store.activeCwd !== originCwd
+      ) {
+        return;
+      }
       const uris: string[] = result.photoUris;
       for (let i = 0; i < uris.length; i++) {
         await this.store.attachPhotoUri(uris[i]);
@@ -381,12 +448,22 @@ export struct OmniComposer {
   }
 
   private async launchCamera(): Promise<void> {
+    const originHost = this.store.selectedHostId;
+    const originAgent = this.store.selectedAgentId;
+    const originCwd = this.store.activeCwd;
     try {
       const hostCtx = this.getUIContext().getHostContext() as common.Context;
       const profile: cameraPicker.PickerProfile = {
         cameraPosition: camera.CameraPosition.CAMERA_POSITION_BACK
       };
       const result = await cameraPicker.pick(hostCtx, [cameraPicker.PickerMediaType.PHOTO], profile);
+      if (
+        this.store.selectedHostId !== originHost ||
+        this.store.selectedAgentId !== originAgent ||
+        this.store.activeCwd !== originCwd
+      ) {
+        return;
+      }
       if (result.resultCode === 0 && result.resultUri.length > 0) {
         await this.store.attachPhotoUri(result.resultUri);
       }
@@ -396,12 +473,22 @@ export struct OmniComposer {
   }
 
   private async pickFiles(): Promise<void> {
+    const originHost = this.store.selectedHostId;
+    const originAgent = this.store.selectedAgentId;
+    const originCwd = this.store.activeCwd;
     try {
       const hostCtx = this.getUIContext().getHostContext() as common.Context;
       const docOpts = new picker.DocumentSelectOptions();
       docOpts.maxSelectNumber = 4;
       const docPicker = new picker.DocumentViewPicker(hostCtx);
       const uris: string[] = await docPicker.select(docOpts);
+      if (
+        this.store.selectedHostId !== originHost ||
+        this.store.selectedAgentId !== originAgent ||
+        this.store.activeCwd !== originCwd
+      ) {
+        return;
+      }
       for (let i = 0; i < uris.length; i++) {
         await this.store.attachDocumentUri(uris[i]);
       }
@@ -623,8 +710,8 @@ export struct OmniComposer {
         MenuItem(() => {
           this.renderMenuHeader(
             this.store.isActiveAgentAwaitingPermission()
-              ? 'Waiting for Approval (Queue Only)'
-              : 'Active Turn Delivery',
+              ? $r('app.string.composer_delivery_waiting_queue')
+              : $r('app.string.composer_delivery_header'),
             true
           );
         })
@@ -635,8 +722,8 @@ export struct OmniComposer {
             this.renderMenuAction({
               icon: $r('app.media.ic_lucide_arrow_right'),
               iconColor: this.store.palette.accentPrimary,
-              label: 'Steer',
-              labelInfo: 'Guide active turn'
+              label: $r('app.string.settings_send_steer'),
+              labelInfo: $r('app.string.composer_delivery_steer_hint')
             });
           })
             .attributeModifier(orbitMenuCustomItem(false))
@@ -648,8 +735,8 @@ export struct OmniComposer {
             this.renderMenuAction({
               icon: $r('app.media.ic_lucide_zap'),
               iconColor: this.store.palette.statusWarning,
-              label: 'Interrupt & Send',
-              labelInfo: 'Stop current turn first'
+              label: $r('app.string.settings_send_interrupt'),
+              labelInfo: $r('app.string.composer_delivery_interrupt_hint')
             });
           })
             .attributeModifier(orbitMenuCustomItem(false))
@@ -662,8 +749,8 @@ export struct OmniComposer {
           this.renderMenuAction({
             icon: $r('app.media.ic_lucide_arrow_up_to_line'),
             iconColor: this.store.palette.iconPrimary,
-            label: 'Queue',
-            labelInfo: 'Run after current turn'
+            label: $r('app.string.settings_send_queue'),
+            labelInfo: $r('app.string.composer_delivery_queue_hint')
           });
         })
           .attributeModifier(orbitMenuCustomItem(false))
@@ -680,7 +767,7 @@ export struct OmniComposer {
     Menu() {
       MenuItemGroup() {
         MenuItem(() => {
-          this.renderMenuHeader('Access Permissions', true);
+          this.renderMenuHeader($r('app.string.composer_perm_header'), true);
         })
           .attributeModifier(orbitMenuHeaderItem(true))
 
@@ -688,8 +775,8 @@ export struct OmniComposer {
           this.renderMenuAction({
             icon: $r('app.media.ic_lucide_shield'),
             iconColor: this.store.palette.iconPrimary,
-            label: 'Always Ask',
-            labelInfo: 'Ask before edits',
+            label: $r('app.string.composer_perm_always_ask'),
+            labelInfo: $r('app.string.composer_perm_always_ask_hint'),
             selected: normalizeModeSlug(this.store.composerMode) === 'default'
           });
         })
@@ -702,8 +789,8 @@ export struct OmniComposer {
           this.renderMenuAction({
             icon: $r('app.media.ic_lucide_shield_check'),
             iconColor: this.store.palette.accentPrimary,
-            label: 'Auto',
-            labelInfo: 'Guardian policy',
+            label: $r('app.string.settings_mode_auto'),
+            labelInfo: $r('app.string.composer_perm_auto_hint'),
             selected: normalizeModeSlug(this.store.composerMode) === 'auto'
           });
         })
@@ -716,8 +803,8 @@ export struct OmniComposer {
           this.renderMenuAction({
             icon: $r('app.media.ic_lucide_file_pen_line'),
             iconColor: this.store.palette.iconPrimary,
-            label: 'Accept Edits',
-            labelInfo: 'Auto-approve edits',
+            label: $r('app.string.settings_mode_accept_edits'),
+            labelInfo: $r('app.string.composer_perm_accept_edits_hint'),
             selected: normalizeModeSlug(this.store.composerMode) === 'accept_edits'
           });
         })
@@ -730,8 +817,8 @@ export struct OmniComposer {
           this.renderMenuAction({
             icon: $r('app.media.ic_lucide_shield_off'),
             iconColor: this.store.palette.statusWarning,
-            label: 'Full Access',
-            labelInfo: 'No prompts',
+            label: $r('app.string.settings_mode_full_access'),
+            labelInfo: $r('app.string.composer_perm_full_access_hint'),
             selected: normalizeModeSlug(this.store.composerMode) === 'full_access'
           });
         })
@@ -763,7 +850,7 @@ export struct OmniComposer {
                       })
                       Text(cmd.command)
                         .attributeModifier(orbitTextMono(this.store.palette.fgPrimary, FontWeight.Medium))
-                      Text(cmd.description)
+                      Text(cmd.description.replace(/`/g, ''))
                         .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -885,7 +972,7 @@ export struct OmniComposer {
                       icon: this.store.activeQueuedPrompts.length > 1
                         ? $r('app.media.ic_lucide_grip_vertical')
                         : $r('app.media.ic_lucide_corner_down_right'),
-                      iconSize: 14,
+                      iconSize: 13,
                       iconColor: this.store.activeQueuedPrompts.length > 1
                         ? this.store.palette.fgMuted
                         : this.store.palette.fgFaint
@@ -1001,7 +1088,7 @@ export struct OmniComposer {
 
                     if (qItem.displayPrompt.trim().length > 0) {
                       Text(qItem.displayPrompt.trim())
-                        .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
+                        .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary))
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                         .constraintSize({ minWidth: 48 })
@@ -1015,7 +1102,7 @@ export struct OmniComposer {
                           ? $r('app.string.composer_imageCountOne')
                           : $r('app.string.composer_imageCountMany', this.queuedImageTotalCount(qItem))
                       )
-                        .attributeModifier(orbitTextSubhead(this.store.palette.fgSecondary))
+                        .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                         .constraintSize({ minWidth: 48 })
@@ -1120,12 +1207,12 @@ export struct OmniComposer {
                   )
                 }
                 .width('100%')
-                .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+                .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
                 .padding({
                   left: OrbitTokens.SPACE_SM,
                   right: OrbitTokens.SPACE_XS,
-                  top: OrbitTokens.SPACE_MICRO,
-                  bottom: OrbitTokens.SPACE_MICRO
+                  top: 0,
+                  bottom: 0
                 })
                 .borderRadius(OrbitTokens.RADIUS_SM)
                 .alignItems(VerticalAlign.Center)
@@ -1158,14 +1245,19 @@ export struct OmniComposer {
         .constraintSize({ maxHeight: 156 })
         .scrollBar(BarState.Off)
         .edgeEffect(EdgeEffect.None)
+        .onTouch((ev: TouchEvent) => {
+          if (this.draggingQueuePrompt && (ev.type === TouchType.Cancel || ev.type === TouchType.Up)) {
+            this.draggingQueuePrompt = false;
+          }
+        })
       }
       .width('100%')
       .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
       .padding({
         left: OrbitTokens.SPACE_SM,
         right: OrbitTokens.SPACE_SM,
-        top: 6,
-        bottom: 6
+        top: OrbitTokens.SPACE_XS,
+        bottom: OrbitTokens.SPACE_XS
       })
       .borderRadius(OrbitTokens.RADIUS_LG)
       .clip(true)
@@ -1477,18 +1569,23 @@ export struct OmniComposer {
             iconColor: this.store.palette.fgMuted
           })
             .rotate({ angle: this.planShelfExpanded ? 180 : 0 })
+            .animation(
+              OrbitTheme.resolveMotion(OrbitTheme.MOTION_DISCLOSURE, this.store.shellStore.reducedMotion)
+            )
         }
         .width('100%')
-        .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
+        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
         .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
         .alignItems(VerticalAlign.Center)
         .onClick(() => {
-          this.getUIContext().animateTo(
-            OrbitTheme.resolveMotion(OrbitTheme.MOTION_UI, this.store.shellStore.reducedMotion),
+          OrbitTheme.animateDisclosure(
+            this.getUIContext(),
+            this.store.shellStore.reducedMotion,
             () => {
               this.planShelfExpanded = !this.planShelfExpanded;
             }
           );
+          this.store.triggerHapticPreset('selection');
         })
 
         if (this.planShelfExpanded) {
@@ -1537,11 +1634,13 @@ export struct OmniComposer {
           }
           .width('100%')
           .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, bottom: OrbitTokens.SPACE_SM })
+          .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
         }
       }
       .width('100%')
       .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
       .borderRadius(OrbitTokens.RADIUS_LG)
+      .clip(true)
       .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
     }
   }
@@ -1659,12 +1758,12 @@ export struct OmniComposer {
               orbitComposerArea(this.store.palette.fgPrimary, this.store.palette.fgMuted)
             )
             .layoutWeight(1)
-            .constraintSize({ minHeight: 28, maxHeight: 132 })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT, maxHeight: 132 })
             .padding({
               left: this.store.activeSlashDirective.length > 0 ? OrbitTokens.SPACE_XS : 14,
               right: 14,
-              top: OrbitTokens.SPACE_XS,
-              bottom: OrbitTokens.SPACE_XS
+              top: OrbitTokens.SPACE_SM,
+              bottom: OrbitTokens.SPACE_SM
             })
             .enableKeyboardOnFocus(false)
             .onFocus(() => {
@@ -1728,7 +1827,7 @@ export struct OmniComposer {
           }
           .width(OrbitTokens.CONTROL_PILL_MD)
           .height(OrbitTokens.CONTROL_PILL_MD)
-          .responseRegion({ x: -2, y: -4, width: 36, height: 40 })
+          .responseRegion({ x: -4, y: -4, width: 40, height: 40 })
           .padding(0)
           .backgroundColor(Color.Transparent)
           .accessibilityText($r('app.string.a11y_attach_media_files'))
@@ -1840,7 +1939,7 @@ export struct OmniComposer {
             }
             .width(OrbitTokens.CONTROL_PILL_MD)
             .height(OrbitTokens.CONTROL_PILL_MD)
-            .responseRegion({ x: -2, y: -4, width: 36, height: 40 })
+            .responseRegion({ x: -4, y: -4, width: 40, height: 40 })
             .padding(0)
             .backgroundColor(
               this.store.composerFastMode
@@ -1869,7 +1968,7 @@ export struct OmniComposer {
           }
           .width(OrbitTokens.CONTROL_PILL_MD)
           .height(OrbitTokens.CONTROL_PILL_MD)
-          .responseRegion({ x: -2, y: -4, width: 36, height: 40 })
+          .responseRegion({ x: -4, y: -4, width: 40, height: 40 })
           .padding(0)
           .backgroundColor(Color.Transparent)
           .accessibilityText(
@@ -1891,7 +1990,7 @@ export struct OmniComposer {
             }
             .width(OrbitTokens.CONTROL_PILL_MD)
             .height(OrbitTokens.CONTROL_PILL_MD)
-            .responseRegion({ x: -2, y: -4, width: 36, height: 40 })
+            .responseRegion({ x: -4, y: -4, width: 40, height: 40 })
             .padding(0)
             .backgroundColor(this.store.palette.accentPrimaryFill)
             .accessibilityText($r('app.string.composer_voice_stop'))
@@ -1935,7 +2034,7 @@ export struct OmniComposer {
                 }
                 .width(OrbitTokens.CONTROL_PILL_MD)
                 .height(OrbitTokens.CONTROL_PILL_MD)
-                .responseRegion({ x: -2, y: -4, width: 36, height: 40 })
+                .responseRegion({ x: -4, y: -4, width: 40, height: 40 })
                 .padding(0)
                 .backgroundColor(this.store.palette.accentPrimaryFill)
                 .accessibilityText(`${this.defaultBehaviorLabel()} prompt (long press for options)`)
@@ -1970,7 +2069,7 @@ export struct OmniComposer {
               }
               .width(OrbitTokens.CONTROL_PILL_MD)
               .height(OrbitTokens.CONTROL_PILL_MD)
-              .responseRegion({ x: -2, y: -4, width: 36, height: 40 })
+              .responseRegion({ x: -4, y: -4, width: 40, height: 40 })
               .padding(0)
               .backgroundColor(this.store.palette.subtleSurface)
               .accessibilityText($r('app.string.a11y_stop_agent'))
@@ -1988,7 +2087,7 @@ export struct OmniComposer {
             }
             .width(OrbitTokens.CONTROL_PILL_MD)
             .height(OrbitTokens.CONTROL_PILL_MD)
-            .responseRegion({ x: -2, y: -4, width: 36, height: 40 })
+            .responseRegion({ x: -4, y: -4, width: 40, height: 40 })
             .padding(0)
             .backgroundColor(this.store.palette.accentPrimaryFill)
             .accessibilityText($r('app.string.action_send'))
@@ -2005,7 +2104,7 @@ export struct OmniComposer {
             }
             .width(OrbitTokens.CONTROL_PILL_MD)
             .height(OrbitTokens.CONTROL_PILL_MD)
-            .responseRegion({ x: -2, y: -4, width: 36, height: 40 })
+            .responseRegion({ x: -4, y: -4, width: 40, height: 40 })
             .padding(0)
             .backgroundColor(this.store.palette.subtleSurface)
             .accessibilityText($r('app.string.composer_voice_start'))

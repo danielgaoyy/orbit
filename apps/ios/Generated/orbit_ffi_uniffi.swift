@@ -1057,6 +1057,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func listPushDevices(hostId: String) throws  -> FfiPushDevicesSnapshot
     
+    func listSyncedComposerDrafts(hostId: String)  -> [FfiComposerDraftState]
+    
     func listWorkflowRuns(hostId: String, includeCompleted: Bool) throws  -> [FfiWorkflowRunRecord]
     
     func loadOlderAgentTimeline(hostId: String, agentId: String, limitEvents: UInt32)  -> Bool
@@ -1173,6 +1175,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func setAgentConfig(hostId: String, agentId: String, model: String?, effort: FfiReasoningEffort?) 
     
+    func setAgentConfigWithFastMode(hostId: String, agentId: String, model: String?, effort: FfiReasoningEffort?, fastMode: Bool?) 
+    
     func setAgentFastMode(hostId: String, agentId: String, fastMode: Bool) 
     
     func setAgentPinned(hostId: String, agentId: String, pinned: Bool) 
@@ -1198,6 +1202,10 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     func summarizeAgent(hostId: String, agentId: String) 
     
     func switchAgentProvider(hostId: String, agentId: String, provider: FfiProviderKind, model: String?, effort: FfiReasoningEffort?, acpAgentId: String?) 
+    
+    func syncComposerDraft(hostId: String, scopeKey: String, text: String, config: FfiComposerDraftConfig?, immediate: Bool) 
+    
+    func syncedComposerDraft(hostId: String, scopeKey: String)  -> FfiComposerDraftState?
     
     func terminalScreen(hostId: String)  -> FfiTerminalScreen?
     
@@ -2331,6 +2339,16 @@ open func listPushDevices(hostId: String)throws  -> FfiPushDevicesSnapshot  {
 })
 }
     
+open func listSyncedComposerDrafts(hostId: String) -> [FfiComposerDraftState]  {
+    return try!  FfiConverterSequenceTypeFfiComposerDraftState.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_synced_composer_drafts(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),uniffiCallStatus
+    )
+})
+}
+    
 open func listWorkflowRuns(hostId: String, includeCompleted: Bool)throws  -> [FfiWorkflowRunRecord]  {
     return try  FfiConverterSequenceTypeFfiWorkflowRunRecord.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
         uniffiCallStatus in
@@ -2942,6 +2960,19 @@ open func setAgentConfig(hostId: String, agentId: String, model: String?, effort
 }
 }
     
+open func setAgentConfigWithFastMode(hostId: String, agentId: String, model: String?, effort: FfiReasoningEffort?, fastMode: Bool?)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_agent_config_with_fast_mode(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(agentId),
+        FfiConverterOptionString.lower(model),
+        FfiConverterOptionTypeFfiReasoningEffort.lower(effort),
+        FfiConverterOptionBool.lower(fastMode),uniffiCallStatus
+    )
+}
+}
+    
 open func setAgentFastMode(hostId: String, agentId: String, fastMode: Bool)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_agent_fast_mode(
@@ -3084,6 +3115,30 @@ open func switchAgentProvider(hostId: String, agentId: String, provider: FfiProv
         FfiConverterOptionString.lower(acpAgentId),uniffiCallStatus
     )
 }
+}
+    
+open func syncComposerDraft(hostId: String, scopeKey: String, text: String, config: FfiComposerDraftConfig?, immediate: Bool)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_sync_composer_draft(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(scopeKey),
+        FfiConverterString.lower(text),
+        FfiConverterOptionTypeFfiComposerDraftConfig.lower(config),
+        FfiConverterBool.lower(immediate),uniffiCallStatus
+    )
+}
+}
+    
+open func syncedComposerDraft(hostId: String, scopeKey: String) -> FfiComposerDraftState?  {
+    return try!  FfiConverterOptionTypeFfiComposerDraftState.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_synced_composer_draft(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hostId),
+        FfiConverterString.lower(scopeKey),uniffiCallStatus
+    )
+})
 }
     
 open func terminalScreen(hostId: String) -> FfiTerminalScreen?  {
@@ -6305,6 +6360,146 @@ public func FfiConverterTypeFfiComposedPrompt_lift(_ buf: RustBuffer) throws -> 
 #endif
 public func FfiConverterTypeFfiComposedPrompt_lower(_ value: FfiComposedPrompt) -> RustBuffer {
     return FfiConverterTypeFfiComposedPrompt.lower(value)
+}
+
+
+public struct FfiComposerDraftConfig: Equatable, Hashable {
+    public var provider: FfiProviderKind?
+    public var acpAgentId: String?
+    public var model: String?
+    public var effort: FfiReasoningEffort?
+    public var fastMode: Bool?
+    public var mode: FfiSessionMode?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(provider: FfiProviderKind?, acpAgentId: String?, model: String?, effort: FfiReasoningEffort?, fastMode: Bool?, mode: FfiSessionMode?) {
+        self.provider = provider
+        self.acpAgentId = acpAgentId
+        self.model = model
+        self.effort = effort
+        self.fastMode = fastMode
+        self.mode = mode
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiComposerDraftConfig: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiComposerDraftConfig: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiComposerDraftConfig {
+        return
+            try FfiComposerDraftConfig(
+                provider: FfiConverterOptionTypeFfiProviderKind.read(from: &buf), 
+                acpAgentId: FfiConverterOptionString.read(from: &buf), 
+                model: FfiConverterOptionString.read(from: &buf), 
+                effort: FfiConverterOptionTypeFfiReasoningEffort.read(from: &buf), 
+                fastMode: FfiConverterOptionBool.read(from: &buf), 
+                mode: FfiConverterOptionTypeFfiSessionMode.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiComposerDraftConfig, into buf: inout [UInt8]) {
+        FfiConverterOptionTypeFfiProviderKind.write(value.provider, into: &buf)
+        FfiConverterOptionString.write(value.acpAgentId, into: &buf)
+        FfiConverterOptionString.write(value.model, into: &buf)
+        FfiConverterOptionTypeFfiReasoningEffort.write(value.effort, into: &buf)
+        FfiConverterOptionBool.write(value.fastMode, into: &buf)
+        FfiConverterOptionTypeFfiSessionMode.write(value.mode, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiComposerDraftConfig_lift(_ buf: RustBuffer) throws -> FfiComposerDraftConfig {
+    return try FfiConverterTypeFfiComposerDraftConfig.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiComposerDraftConfig_lower(_ value: FfiComposerDraftConfig) -> RustBuffer {
+    return FfiConverterTypeFfiComposerDraftConfig.lower(value)
+}
+
+
+public struct FfiComposerDraftState: Equatable, Hashable {
+    public var scopeKey: String
+    public var text: String
+    public var config: FfiComposerDraftConfig?
+    public var revision: UInt64
+    public var updatedAtMs: Int64
+    public var originClientId: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(scopeKey: String, text: String, config: FfiComposerDraftConfig?, revision: UInt64, updatedAtMs: Int64, originClientId: String?) {
+        self.scopeKey = scopeKey
+        self.text = text
+        self.config = config
+        self.revision = revision
+        self.updatedAtMs = updatedAtMs
+        self.originClientId = originClientId
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiComposerDraftState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiComposerDraftState: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiComposerDraftState {
+        return
+            try FfiComposerDraftState(
+                scopeKey: FfiConverterString.read(from: &buf), 
+                text: FfiConverterString.read(from: &buf), 
+                config: FfiConverterOptionTypeFfiComposerDraftConfig.read(from: &buf), 
+                revision: FfiConverterUInt64.read(from: &buf), 
+                updatedAtMs: FfiConverterInt64.read(from: &buf), 
+                originClientId: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiComposerDraftState, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.scopeKey, into: &buf)
+        FfiConverterString.write(value.text, into: &buf)
+        FfiConverterOptionTypeFfiComposerDraftConfig.write(value.config, into: &buf)
+        FfiConverterUInt64.write(value.revision, into: &buf)
+        FfiConverterInt64.write(value.updatedAtMs, into: &buf)
+        FfiConverterOptionString.write(value.originClientId, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiComposerDraftState_lift(_ buf: RustBuffer) throws -> FfiComposerDraftState {
+    return try FfiConverterTypeFfiComposerDraftState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiComposerDraftState_lower(_ value: FfiComposerDraftState) -> RustBuffer {
+    return FfiConverterTypeFfiComposerDraftState.lower(value)
 }
 
 
@@ -18385,6 +18580,8 @@ public enum FfiCoreEvent: Equatable, Hashable {
     )
     case terminalChanged(revision: UInt64, hostId: String, slot: UInt8
     )
+    case composerDraftChanged(revision: UInt64, hostId: String, scopeKey: String
+    )
 
 
 
@@ -18419,6 +18616,9 @@ public struct FfiConverterTypeFfiCoreEvent: FfiConverterRustBuffer {
         )
         
         case 5: return .terminalChanged(revision: try FfiConverterUInt64.read(from: &buf), hostId: try FfiConverterString.read(from: &buf), slot: try FfiConverterUInt8.read(from: &buf)
+        )
+        
+        case 6: return .composerDraftChanged(revision: try FfiConverterUInt64.read(from: &buf), hostId: try FfiConverterString.read(from: &buf), scopeKey: try FfiConverterString.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -18459,6 +18659,13 @@ public struct FfiConverterTypeFfiCoreEvent: FfiConverterRustBuffer {
             FfiConverterUInt64.write(revision, into: &buf)
             FfiConverterString.write(hostId, into: &buf)
             FfiConverterUInt8.write(slot, into: &buf)
+            
+        
+        case let .composerDraftChanged(revision,hostId,scopeKey):
+            writeInt(&buf, Int32(6))
+            FfiConverterUInt64.write(revision, into: &buf)
+            FfiConverterString.write(hostId, into: &buf)
+            FfiConverterString.write(scopeKey, into: &buf)
             
         }
     }
@@ -24206,6 +24413,54 @@ fileprivate struct FfiConverterOptionTypeFfiCloudSyncStatus: FfiConverterRustBuf
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiComposerDraftConfig: FfiConverterRustBuffer {
+    typealias SwiftType = FfiComposerDraftConfig?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiComposerDraftConfig.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiComposerDraftConfig.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiComposerDraftState: FfiConverterRustBuffer {
+    typealias SwiftType = FfiComposerDraftState?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiComposerDraftState.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiComposerDraftState.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiDirectoryListing: FfiConverterRustBuffer {
     typealias SwiftType = FfiDirectoryListing?
 
@@ -25120,6 +25375,31 @@ fileprivate struct FfiConverterSequenceTypeFfiClientProject: FfiConverterRustBuf
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiClientProject.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiComposerDraftState: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiComposerDraftState]
+
+    public static func write(_ value: [FfiComposerDraftState], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiComposerDraftState.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiComposerDraftState] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiComposerDraftState]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiComposerDraftState.read(from: &buf))
         }
         return seq
     }
@@ -27653,6 +27933,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_push_devices() != 33011) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_synced_composer_drafts() != 2736) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_workflow_runs() != 14912) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -27827,6 +28110,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_config() != 45534) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_config_with_fast_mode() != 46394) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_fast_mode() != 10221) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -27864,6 +28150,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_switch_agent_provider() != 31107) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_sync_composer_draft() != 26482) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_synced_composer_draft() != 7477) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_terminal_screen() != 21410) {

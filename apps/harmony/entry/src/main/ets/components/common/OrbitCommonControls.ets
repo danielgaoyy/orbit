@@ -2,6 +2,7 @@ import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
 import { HostCardDto } from '../../model/OrbitTypes';
 import { orbitLogWarn } from '../../model/OrbitLogger';
+import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   OrbitTokens,
   orbitTextMeta,
@@ -357,6 +358,8 @@ export struct OrbitDisclosureChevron {
   @Param slotSize: number = 16;
   @Param @Require iconColor: ResourceColor;
 
+  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+
   build() {
     Stack({ alignContent: Alignment.Center }) {
       Image($r('app.media.ic_lucide_chevron_right'))
@@ -365,6 +368,9 @@ export struct OrbitDisclosureChevron {
         .objectFit(ImageFit.Contain)
         .fillColor(this.iconColor)
         .rotate({ angle: this.expanded ? 90 : 0 })
+        .animation(
+          OrbitTheme.resolveMotion(OrbitTheme.MOTION_DISCLOSURE, this.store.shellStore.reducedMotion)
+        )
         .draggable(false)
     }
     .width(this.slotSize)
@@ -402,13 +408,17 @@ export struct OrbitMenuSectionHeader {
 @ComponentV2
 export struct OrbitSheetHeader {
   @Param @Require title: ResourceStr;
-  @Param subtitle: string = '';
+  @Param subtitle: ResourceStr = '';
   @Param subtitleMono: boolean = false;
   @Param showClose: boolean = true;
   @BuilderParam trailingActions?: () => void;
   @Event onClose: () => void = () => {};
 
   private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+
+  private get hasSubtitle(): boolean {
+    return typeof this.subtitle === 'string' ? this.subtitle.length > 0 : true;
+  }
 
   build() {
     Column({ space: 0 }) {
@@ -418,7 +428,7 @@ export struct OrbitSheetHeader {
             .attributeModifier(orbitTextSheetTitle(this.store.palette.fgPrimary, FontWeight.Bold))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          if (this.subtitle.length > 0) {
+          if (this.hasSubtitle) {
             Text(this.subtitle)
               .attributeModifier(
                 this.subtitleMono

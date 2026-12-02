@@ -664,13 +664,19 @@ export async function requestHarmonyNotificationPermission(
   }
 }
 
+let lastAppliedHarmonyBadgeNumber: number = -1;
+
 export async function setHarmonyAppBadgeNumber(count: number): Promise<void> {
   if (!canIUse('SystemCapability.Notification.Notification')) {
     return;
   }
+  const safeCount = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+  if (safeCount === lastAppliedHarmonyBadgeNumber) {
+    return;
+  }
   try {
-    const safeCount = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
     await notificationManager.setBadgeNumber(safeCount);
+    lastAppliedHarmonyBadgeNumber = safeCount;
   } catch (err) {
     orbitLogWarn('OrbitNotify', 'Failed to update app badge number', err as Object);
   }

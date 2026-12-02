@@ -136,6 +136,7 @@ pub(super) fn extra_contracts(host: &str) -> Result<Vec<(String, Value)>, Box<dy
                         inverse: false,
                     }],
                 }],
+                scrollback_lines: Some(vec!["line 1".into()]),
             })?,
         ),
         (

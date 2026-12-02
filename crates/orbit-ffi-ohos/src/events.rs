@@ -32,6 +32,11 @@ pub(crate) enum OhosCoreNotification {
         host_id: String,
         slot: u8,
     },
+    ComposerDraftChanged {
+        revision: u64,
+        host_id: String,
+        scope_key: String,
+    },
 }
 
 impl From<CoreNotification> for OhosCoreNotification {
@@ -68,6 +73,15 @@ impl From<CoreNotification> for OhosCoreNotification {
                 revision,
                 host_id,
                 slot,
+            },
+            CoreNotification::ComposerDraftChanged {
+                revision,
+                host_id,
+                scope_key,
+            } => Self::ComposerDraftChanged {
+                revision,
+                host_id,
+                scope_key,
             },
         }
     }

@@ -230,6 +230,9 @@ export class OrbitHarmonyCore {
   setAccountDefaultMode(mode: string, updatedAtMs?: number | null): void;
   sendPromptWithBehaviorJson(reqJson: string): Promise<void>;
   getControlOperationStatusJson(hostId: string, opId: string): Promise<string>;
+  syncComposerDraftJson(reqJson: string): void;
+  syncedComposerDraftJson(hostId: string, scopeKey: string): string | null;
+  listSyncedComposerDraftsJson(hostId: string): string;
   debugReplayStageDeltasJson(hostId: string, agentId: string, framesJson: string): void;
   markAgentRead(hostId: string, agentId: string): void;
   compactAgentContextJson(hostId: string, agentId: string): Promise<void>;

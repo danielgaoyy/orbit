@@ -27,17 +27,22 @@ export struct OrbitWebviewHost {
   private attached: boolean = false;
   private lastLoadedHtml: string = '';
 
-  @Monitor('htmlContent', 'diagramSvg', 'kind', 'store.palette')
+  @Monitor('htmlContent', 'diagramSvg', 'kind', 'store.palette', 'store.themeMode', 'store.systemIsDark')
   onContentChanged(_mon: IMonitor): void {
     this.loadLatestHtml();
   }
 
   private resolveEffectiveHtml(): string {
+    const isDark = this.store.palette.isDark;
+    if (this.diagramSvg.length > 0) {
+      return buildDiagramLightboxHtml(this.diagramSvg, isDark);
+    }
+    if (this.kind === 'math' && this.sourceText.length > 0 && this.htmlContent.length > 0) {
+      const match = /<div class="math">([\s\S]*?)<\/div>/.exec(this.htmlContent);
+      return buildMathLightboxHtml(this.sourceText, match !== null ? match[1] : '', isDark);
+    }
     if (this.htmlContent.length > 0) {
       return this.htmlContent;
-    }
-    if (this.diagramSvg.length > 0) {
-      return buildDiagramLightboxHtml(this.diagramSvg, this.store.palette.isDark);
     }
     return '';
   }
@@ -127,6 +132,7 @@ export struct OrbitWebviewHost {
             .width('100%')
             .padding(OrbitTokens.SPACE_LG)
         }
+        .align(Alignment.TopStart)
         .width('100%')
         .layoutWeight(1)
       }

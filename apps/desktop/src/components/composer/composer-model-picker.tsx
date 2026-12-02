@@ -270,7 +270,7 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
       ? stripAgyEffortSuffix(rawActiveModel).inferredEffort
       : null;
   const rawDesiredEffort: ReasoningEffort | null = !canSwitchAgentEngine
-    ? (activeAgentEffort ?? inferredAgyEffort ?? draftEffort)
+    ? (activeAgentEffort ?? inferredAgyEffort)
     : draftEffort;
   const effectiveActiveEffort: ReasoningEffort | null =
     activeProvider === "acp"
@@ -304,32 +304,13 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
           ...(effort ? { effort } : {}),
           ...(fastMode !== undefined ? { fastMode } : {}),
         });
+        const fastModeChange =
+          fastMode !== undefined && fastMode !== activeAgentFastMode ? fastMode : undefined;
         void orbitIpc
-          .setAgentConfig(selectedHostId, selectedAgentId, model, effort)
+          .setAgentConfig(selectedHostId, selectedAgentId, model, effort, fastModeChange)
           .catch((err) => {
             orbitActions.showToast(t("composer.modelConfigFailed", { error: String(err) }));
           });
-        if (fastMode === true && !activeAgentFastMode) {
-          void orbitIpc
-            .updateAgent({
-              hostId: selectedHostId,
-              agentId: selectedAgentId,
-              fastMode: true,
-            })
-            .catch((err) => {
-              orbitActions.showToast(t("composer.modelConfigFailed", { error: String(err) }));
-            });
-        } else if (fastMode === false && activeAgentFastMode) {
-          void orbitIpc
-            .updateAgent({
-              hostId: selectedHostId,
-              agentId: selectedAgentId,
-              fastMode: false,
-            })
-            .catch((err) => {
-              orbitActions.showToast(t("composer.modelConfigFailed", { error: String(err) }));
-            });
-        }
       }
     },
     [

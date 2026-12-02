@@ -404,6 +404,55 @@ export class OrbitComposerStore {
     this.markDirtyAndSchedule();
   }
 
+  /**
+   * Apply a remote-synced draft text update for `scopeKey` without triggering outbound echo.
+   * For background scopes, updates only the backing map (zero `@Trace` UI re-render on active Composer).
+   */
+  public applyRemoteTextForScope(scopeKey: string, nextText: string, nowMs: number = Date.now()): void {
+    if (!isValidScopeKey(scopeKey)) {
+      return;
+    }
+    if (scopeKey === this.activeScopeKey) {
+      if (this.text === nextText) {
+        return;
+      }
+      this.text = nextText;
+      this.markDirtyAndSchedule();
+      return;
+    }
+    const existing = this.draftsByScope.get(scopeKey);
+    if (existing !== undefined) {
+      if ((existing.text ?? '') === nextText) {
+        return;
+      }
+      const updated: PersistedScopeDraftDto = {
+        text: nextText.length > 0 ? nextText : undefined,
+        slashDirective: existing.slashDirective,
+        sideQuestionDraft: existing.sideQuestionDraft,
+        pastedAttachments: existing.pastedAttachments,
+        diffQuotes: existing.diffQuotes,
+        contextItems: existing.contextItems,
+        inlineMentions: existing.inlineMentions,
+        updatedAt: nowMs
+      };
+      const clean = sanitizeScopeDraft(updated, nowMs);
+      if (clean !== null) {
+        this.draftsByScope.set(scopeKey, clean);
+      } else {
+        this.draftsByScope.delete(scopeKey);
+      }
+      this.dirty = true;
+      this.scheduleDebouncedFlush();
+    } else if (nextText.length > 0) {
+      const clean = sanitizeScopeDraft({ text: nextText, updatedAt: nowMs }, nowMs);
+      if (clean !== null) {
+        this.draftsByScope.set(scopeKey, clean);
+        this.dirty = true;
+        this.scheduleDebouncedFlush();
+      }
+    }
+  }
+
   public setSlashDirective(nextDirective: string): void {
     const clean = nextDirective.trim();
     if (this.slashDirective === clean) {

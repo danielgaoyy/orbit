@@ -142,6 +142,7 @@ export struct OrbitScopedGitTabView {
     this.lastBoundHostId = this.tab.hostId;
     this.lastBoundCwd = this.tab.cwd;
     this.lastBoundPath = this.tab.path;
+    this.commitMessageInput = this.store.getGitCommitDraft(this.lastTargetKey);
     this.reloadScopedGit(true);
     void this.refreshCollabStatus();
   }
@@ -195,7 +196,7 @@ export struct OrbitScopedGitTabView {
       this.filterQuery = '';
       this.writeBusy = false;
       this.showCommitPanel = false;
-      this.commitMessageInput = '';
+      this.commitMessageInput = this.store.getGitCommitDraft(nextKey);
       this.commitAmend = false;
       this.showPrPanel = false;
       this.prTitleInput = '';
@@ -366,7 +367,7 @@ export struct OrbitScopedGitTabView {
       const autoGen = isAutoCollapsedDiffPath(df.path);
       const collapsed = this.isFileCollapsed(df.path);
       rows.push({
-        key: `hdr_${df.path}_${collapsed ? 'c' : 'e'}_${df.additions}_${df.deletions}`,
+        key: `hdr_${df.path}_${df.additions}_${df.deletions}`,
         rowKind: 'file_header',
         filePath: df.path,
         additions: df.additions,
@@ -414,6 +415,20 @@ export struct OrbitScopedGitTabView {
   }
 
   @Computed
+  get totalWorkingTreeChangeCount(): number {
+    const statusCount = this.reviewData?.status?.files.length ?? 0;
+    return Math.max(this.diffFiles.length, statusCount);
+  }
+
+  @Computed
+  get isInlineSidePanelMode(): boolean {
+    return (
+      this.store.shellStore.breakpoint !== 'sm' &&
+      this.store.shellStore.resolveLayout(this.store.sidePanelStore.isOpen).sidePanelInline
+    );
+  }
+
+  @Computed
   get branchText(): string {
     const st = this.reviewData?.status ?? null;
     if (st !== null && st.branch !== null && st.branch.length > 0) {
@@ -427,7 +442,29 @@ export struct OrbitScopedGitTabView {
       return `${st.branch}${suffix}`;
     }
     const cwd = this.tab.cwd !== null ? this.tab.cwd : '';
-    return cwd.length > 0 ? basenameOfPath(cwd) : 'Working Tree';
+    return cwd.length > 0 ? basenameOfPath(cwd) : '';
+  }
+
+  private requestStashWithConfirm(): void {
+    this.getUIContext().showAlertDialog({
+      title: $r('app.string.git_stash_confirm_title'),
+      message: $r('app.string.git_stash_confirm_body'),
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: {
+        value: $r('app.string.action_cancel'),
+        action: () => {}
+      },
+      secondaryButton: {
+        value: $r('app.string.git_stash_save'),
+        fontColor: this.store.palette.accentPrimary,
+        action: () => {
+          void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
+            this.store.gitSaveScopedStash(h, c, null, true)
+          );
+        }
+      }
+    });
   }
 
   private isFileCollapsed(filePath: string): boolean {
@@ -438,33 +475,37 @@ export struct OrbitScopedGitTabView {
   }
 
   private toggleFileCollapsed(filePath: string): void {
-    if (isAutoCollapsedDiffPath(filePath)) {
-      const idx = this.manuallyExpandedPaths.indexOf(filePath);
-      this.manuallyExpandedPaths = idx < 0
-        ? this.manuallyExpandedPaths.concat([filePath])
-        : this.manuallyExpandedPaths.filter((p: string) => p !== filePath);
-    } else {
-      const idx = this.manuallyCollapsedPaths.indexOf(filePath);
-      this.manuallyCollapsedPaths = idx < 0
-        ? this.manuallyCollapsedPaths.concat([filePath])
-        : this.manuallyCollapsedPaths.filter((p: string) => p !== filePath);
-    }
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
+      if (isAutoCollapsedDiffPath(filePath)) {
+        const idx = this.manuallyExpandedPaths.indexOf(filePath);
+        this.manuallyExpandedPaths = idx < 0
+          ? this.manuallyExpandedPaths.concat([filePath])
+          : this.manuallyExpandedPaths.filter((p: string) => p !== filePath);
+      } else {
+        const idx = this.manuallyCollapsedPaths.indexOf(filePath);
+        this.manuallyCollapsedPaths = idx < 0
+          ? this.manuallyCollapsedPaths.concat([filePath])
+          : this.manuallyCollapsedPaths.filter((p: string) => p !== filePath);
+      }
+    });
     this.store.triggerHapticPreset('selection');
   }
 
   private toggleCollapseExpandAll(): void {
-    if (this.allCodeCollapsed) {
-      this.manuallyCollapsedPaths = [];
-    } else {
-      const collapsed: string[] = [];
-      for (let i = 0; i < this.diffFiles.length; i++) {
-        if (!isAutoCollapsedDiffPath(this.diffFiles[i].path)) {
-          collapsed.push(this.diffFiles[i].path);
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
+      if (this.allCodeCollapsed) {
+        this.manuallyCollapsedPaths = [];
+      } else {
+        const collapsed: string[] = [];
+        for (let i = 0; i < this.diffFiles.length; i++) {
+          if (!isAutoCollapsedDiffPath(this.diffFiles[i].path)) {
+            collapsed.push(this.diffFiles[i].path);
+          }
         }
+        this.manuallyExpandedPaths = [];
+        this.manuallyCollapsedPaths = collapsed;
       }
-      this.manuallyExpandedPaths = [];
-      this.manuallyCollapsedPaths = collapsed;
-    }
+    });
     this.store.triggerHapticPreset('selection');
   }
 
@@ -472,7 +513,9 @@ export struct OrbitScopedGitTabView {
     if (this.uncappedPaths.indexOf(filePath) >= 0) {
       return;
     }
-    this.uncappedPaths = this.uncappedPaths.concat([filePath]);
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
+      this.uncappedPaths = this.uncappedPaths.concat([filePath]);
+    });
     this.store.triggerHapticPreset('selection');
   }
 
@@ -524,7 +567,8 @@ export struct OrbitScopedGitTabView {
         .templateId((r: FlatDiffRowDto): string => r.rowKind)
         .template('file_header', (ri: RepeatItem<FlatDiffRowDto>) => {
           ListItem() {
-            Button({ type: ButtonType.Normal, stateEffect: true }) {
+            Row({ space: OrbitTokens.SPACE_XS }) {
+              // Sibling clickable header area (no nested Button inside Button; BUG-022)
               Row({ space: OrbitTokens.SPACE_XS }) {
                 OrbitDisclosureChevron({
                   expanded: !ri.item.isCollapsed,
@@ -547,71 +591,73 @@ export struct OrbitScopedGitTabView {
                   Text(`-${ri.item.deletions}`)
                     .attributeModifier(orbitTextMeta(this.store.palette.statusDanger, FontWeight.Bold))
                 }
+              }
+              .layoutWeight(1)
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .alignItems(VerticalAlign.Center)
+              .onClick(() => {
+                dismissHarmonyKeyboard(this.getUIContext());
+                this.toggleFileCollapsed(ri.item.filePath);
+              })
 
-                if (!this.stagedMode) {
-                  Button($r('app.string.git_discard'), { type: ButtonType.Capsule, stateEffect: true })
-                    .attributeModifier(
-                      orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft)
-                    )
-                    .height(26)
-                    .padding({ left: 8, right: 8 })
-                    .enabled(!this.writeBusy)
-                    .onClick(() => {
-                      const targetPath = this.resolveRowActionPath(ri.item.filePath);
-                      this.openDiscardConfirmForFile(targetPath);
-                    })
-                }
-
-                Button(
-                  this.stagedMode ? $r('app.string.git_unstage') : $r('app.string.git_stage'),
-                  { type: ButtonType.Capsule, stateEffect: true }
-                )
+              if (!this.stagedMode) {
+                Button($r('app.string.git_discard'), { type: ButtonType.Capsule, stateEffect: true })
                   .attributeModifier(
-                    orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft)
+                    orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft)
                   )
-                  .height(26)
-                  .padding({ left: 8, right: 8 })
+                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                  .padding({ left: 10, right: 10 })
                   .enabled(!this.writeBusy)
                   .onClick(() => {
                     const targetPath = this.resolveRowActionPath(ri.item.filePath);
-                    if (this.stagedMode) {
-                      void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
-                        this.store.gitUnstageScopedPaths(h, c, [targetPath], false)
-                      );
-                    } else {
-                      void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
-                        this.store.gitStageScopedPaths(h, c, [targetPath], false)
-                      );
-                    }
+                    this.openDiscardConfirmForFile(targetPath);
                   })
               }
-              .width('100%')
-              .alignItems(VerticalAlign.Center)
+
+              Button(
+                this.stagedMode ? $r('app.string.git_unstage') : $r('app.string.git_stage'),
+                { type: ButtonType.Capsule, stateEffect: true }
+              )
+                .attributeModifier(
+                  orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft)
+                )
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({ left: 10, right: 10 })
+                .enabled(!this.writeBusy)
+                .onClick(() => {
+                  const targetPath = this.resolveRowActionPath(ri.item.filePath);
+                  if (this.stagedMode) {
+                    void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
+                      this.store.gitUnstageScopedPaths(h, c, [targetPath], false)
+                    );
+                  } else {
+                    void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
+                      this.store.gitStageScopedPaths(h, c, [targetPath], false)
+                    );
+                  }
+                })
             }
             .width('100%')
-            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-            .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+            .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 4, bottom: 4 })
             .margin({ top: OrbitTokens.SPACE_XS })
             .backgroundColor(this.store.palette.listCard)
             .borderRadius(OrbitTokens.RADIUS_MD)
-            .onClick(() => {
-              dismissHarmonyKeyboard(this.getUIContext());
-              this.toggleFileCollapsed(ri.item.filePath);
-            })
+            .alignItems(VerticalAlign.Center)
           }
         })
         .template('show_more', (ri: RepeatItem<FlatDiffRowDto>) => {
           ListItem() {
             Button({ type: ButtonType.Normal, stateEffect: true }) {
               Row({ space: OrbitTokens.SPACE_XS }) {
-                Text(`Show all ${ri.item.totalLineCount} lines`)
+                Text($r('app.string.git_show_all_lines', ri.item.totalLineCount))
                   .attributeModifier(orbitTextMeta(this.store.palette.accentPrimary, FontWeight.Medium))
-                Text(`(+${ri.item.hiddenLineCount} more)`)
+                Text(`(+${ri.item.hiddenLineCount})`)
                   .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
               }
             }
             .width('100%')
-            .constraintSize({ minHeight: 36 })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
             .backgroundColor(this.store.palette.subtleSurface)
             .borderRadius(OrbitTokens.RADIUS_MD)
             .margin({ top: 2, bottom: OrbitTokens.SPACE_XS })
@@ -686,8 +732,86 @@ export struct OrbitScopedGitTabView {
       bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
     })
     .scrollBar(BarState.Auto)
-    .edgeEffect(EdgeEffect.None)
+    .edgeEffect(EdgeEffect.Spring)
     .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+  }
+
+  @Builder
+  private renderGitBodyState() {
+    if (this.diffModeState === 'loading' && this.flatDiffRows.length === 0) {
+      Column({ space: OrbitTokens.SPACE_SM }) {
+        Blank()
+        OrbitSpinner({
+          spinnerSize: 18,
+          tone: 'secondary'
+        })
+        Text(
+          this.stagedMode
+            ? $r('app.string.git_loading_staged_diff')
+            : $r('app.string.git_loading_unstaged_diff')
+        )
+          .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+        Blank()
+      }
+      .width('100%')
+      .height('100%')
+      .alignItems(HorizontalAlign.Center)
+    } else if (this.diffModeState === 'unverified' && this.flatDiffRows.length === 0) {
+      Column({ space: OrbitTokens.SPACE_SM }) {
+        Blank()
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_triangle_alert'),
+          iconSize: 24,
+          iconColor: this.store.palette.statusWarning
+        })
+        Text(
+          this.stagedMode
+            ? $r('app.string.git_staged_unverified')
+            : $r('app.string.git_unstaged_unverified')
+        )
+          .attributeModifier(orbitTextBody(this.store.palette.fgPrimary))
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .textAlign(TextAlign.Center)
+        Text($r('app.string.git_diff_unconfirmed_notice'))
+          .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .textAlign(TextAlign.Center)
+          .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
+        Button($r('app.string.git_refresh_diff'), { type: ButtonType.Capsule, stateEffect: true })
+          .attributeModifier(
+            orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
+          )
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+          .padding({ left: 16, right: 16 })
+          .accessibilityText($r('app.string.git_refresh_diff'))
+          .onClick(() => {
+            this.reloadScopedGit(true, true);
+          })
+        Blank()
+      }
+      .width('100%')
+      .height('100%')
+      .alignItems(HorizontalAlign.Center)
+    } else if (this.flatDiffRows.length === 0) {
+      Column({ space: OrbitTokens.SPACE_SM }) {
+        Blank()
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_circle_check'),
+          iconSize: 26,
+          iconColor: this.store.palette.fgMuted
+        })
+        Text($r('app.string.git_working_tree_clean_scope'))
+          .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+        Blank()
+      }
+      .width('100%')
+      .height('100%')
+      .alignItems(HorizontalAlign.Center)
+    } else {
+      this.renderScopedDiffList()
+    }
   }
 
   build() {
@@ -695,26 +819,33 @@ export struct OrbitScopedGitTabView {
       // Header bar: branch + Unstaged/Staged + Collapse All + Refresh
       Row({ space: OrbitTokens.SPACE_XS }) {
         Column({ space: 2 }) {
-          Text(this.branchText)
+          Text(this.branchText.length > 0 ? this.branchText : $r('app.string.git_working_tree_default'))
             .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(`${this.diffFiles.length} file(s) · ${this.stagedMode ? 'Staged' : 'Unstaged'}`)
+          Text(
+            this.stagedMode
+              ? $r('app.string.git_header_staged_count', this.diffFiles.length)
+              : $r('app.string.git_header_unstaged_count', this.diffFiles.length)
+          )
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
             .maxLines(1)
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
 
-        Button(this.stagedMode ? 'Staged' : 'Unstaged', { type: ButtonType.Capsule, stateEffect: true })
+        Button(
+          this.stagedMode ? $r('app.string.git_mode_staged') : $r('app.string.git_mode_unstaged'),
+          { type: ButtonType.Capsule, stateEffect: true }
+        )
           .attributeModifier(
             orbitButtonMeta(
               this.stagedMode ? this.store.palette.onAccent : this.store.palette.fgPrimary,
               this.stagedMode ? this.store.palette.accentPrimaryFill : this.store.palette.subtleSurface
             )
           )
-          .height(30)
-          .padding({ left: 10, right: 10 })
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
           .onClick(() => {
             this.stagedMode = !this.stagedMode;
             this.store.sidePanelStore.updateTabGitStaged(
@@ -726,10 +857,13 @@ export struct OrbitScopedGitTabView {
           })
 
         if (this.diffFiles.length > 0) {
-          Button(this.allCodeCollapsed ? 'Expand' : 'Collapse', { type: ButtonType.Capsule, stateEffect: true })
+          Button(
+            this.allCodeCollapsed ? $r('app.string.action_expand') : $r('app.string.action_collapse'),
+            { type: ButtonType.Capsule, stateEffect: true }
+          )
             .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
-            .height(30)
-            .padding({ left: 9, right: 9 })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
             .onClick(() => {
               this.toggleCollapseExpandAll();
             })
@@ -738,12 +872,12 @@ export struct OrbitScopedGitTabView {
         Button({ type: ButtonType.Circle, stateEffect: true }) {
           OrbitIcon({
             icon: $r('app.media.ic_lucide_refresh_cw'),
-            iconSize: 15,
+            iconSize: 16,
             iconColor: this.store.palette.iconPrimary
           })
         }
-        .width(32)
-        .height(32)
+        .width(OrbitTokens.HIT_COMPACT)
+        .height(OrbitTokens.HIT_COMPACT)
         .padding(0)
         .backgroundColor(this.store.palette.subtleSurface)
         .accessibilityText($r('app.string.git_refresh_review_aria'))
@@ -756,131 +890,165 @@ export struct OrbitScopedGitTabView {
       .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_SM })
       .alignItems(VerticalAlign.Center)
 
-      // Action strip: Stage/Unstage All, Commit, PR, Stash Save, Stash Pop
-      Scroll() {
-        Row({ space: OrbitTokens.SPACE_XS }) {
-          Button(
-            this.stagedMode ? $r('app.string.git_unstage_all') : $r('app.string.git_stage_all'),
-            { type: ButtonType.Capsule, stateEffect: true }
-          )
-            .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.listCard))
-            .height(30)
-            .padding({ left: 10, right: 10 })
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .enabled(!this.writeBusy && this.tab.hostId.length > 0 && (this.tab.cwd ?? '').length > 0)
-            .onClick(() => {
-              if (this.stagedMode) {
-                void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
-                  this.store.gitUnstageScopedPaths(h, c, [], true)
-                );
-              } else {
-                void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
-                  this.store.gitStageScopedPaths(h, c, [], true)
-                );
-              }
-            })
-
-          Button($r('app.string.git_commit'), { type: ButtonType.Capsule, stateEffect: true })
-            .attributeModifier(
-              orbitButtonMeta(
-                this.showCommitPanel ? this.store.palette.onAccent : this.store.palette.fgPrimary,
-                this.showCommitPanel ? this.store.palette.accentPrimaryFill : this.store.palette.listCard
-              )
-            )
-            .height(30)
-            .padding({ left: 10, right: 10 })
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .onClick(() => {
-              this.showCommitPanel = !this.showCommitPanel;
-              if (this.showCommitPanel) {
-                this.showPrPanel = false;
-                this.showPushPanel = false;
-                this.showStashListPanel = false;
-              }
-            })
-
-          Button($r('app.string.git_push'), { type: ButtonType.Capsule, stateEffect: true })
-            .attributeModifier(
-              orbitButtonMeta(
-                this.showPushPanel ? this.store.palette.onAccent : this.store.palette.fgPrimary,
-                this.showPushPanel ? this.store.palette.accentPrimaryFill : this.store.palette.listCard
-              )
-            )
-            .height(30)
-            .padding({ left: 10, right: 10 })
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .enabled(!this.writeBusy && this.tab.hostId.length > 0 && (this.tab.cwd ?? '').length > 0)
-            .onClick(() => {
-              this.showPushPanel = !this.showPushPanel;
-              if (this.showPushPanel) {
-                this.showCommitPanel = false;
-                this.showPrPanel = false;
-                this.showStashListPanel = false;
-              }
-            })
-
-          Button($r('app.string.git_pr_section'), { type: ButtonType.Capsule, stateEffect: true })
-            .attributeModifier(
-              orbitButtonMeta(
-                this.showPrPanel ? this.store.palette.onAccent : this.store.palette.fgPrimary,
-                this.showPrPanel ? this.store.palette.accentPrimaryFill : this.store.palette.listCard
-              )
-            )
-            .height(30)
-            .padding({ left: 10, right: 10 })
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .onClick(() => {
-              this.showPrPanel = !this.showPrPanel;
-              if (this.showPrPanel) {
-                this.showCommitPanel = false;
-                this.showPushPanel = false;
-                this.showStashListPanel = false;
-                void this.refreshCollabStatus();
-              }
-            })
-
-          Button($r('app.string.git_stash_save'), { type: ButtonType.Capsule, stateEffect: true })
-            .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.listCard))
-            .height(30)
-            .padding({ left: 10, right: 10 })
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .enabled(!this.writeBusy && this.tab.hostId.length > 0 && (this.tab.cwd ?? '').length > 0)
-            .onClick(() => {
-              void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
-                this.store.gitSaveScopedStash(h, c, null, true)
-              );
-            })
-
-          if (this.collabData.stashes.length > 0) {
+      // Action strip: Stage/Unstage All, Commit, Push, PR, Stash Save, Stash Pop (with fade mask; BUG-024)
+      Stack({ alignContent: Alignment.End }) {
+        Scroll() {
+          Row({ space: OrbitTokens.SPACE_XS }) {
             Button(
-              $r('app.string.git_stashes_count', this.collabData.stashes.length),
+              this.stagedMode ? $r('app.string.git_unstage_all') : $r('app.string.git_stage_all'),
               { type: ButtonType.Capsule, stateEffect: true }
             )
               .attributeModifier(
                 orbitButtonMeta(
-                  this.showStashListPanel ? this.store.palette.onAccent : this.store.palette.accentPrimary,
-                  this.showStashListPanel
-                    ? this.store.palette.accentPrimaryFill
-                    : this.store.palette.accentPrimarySoft
+                  this.totalWorkingTreeChangeCount > 0 ? this.store.palette.fgPrimary : this.store.palette.fgMuted,
+                  this.store.palette.listCard
                 )
               )
-              .height(30)
-              .padding({ left: 10, right: 10 })
-              .enabled(!this.writeBusy)
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+              .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+              .enabled(
+                !this.writeBusy &&
+                this.totalWorkingTreeChangeCount > 0 &&
+                this.tab.hostId.length > 0 &&
+                (this.tab.cwd ?? '').length > 0
+              )
               .onClick(() => {
-                this.showStashListPanel = !this.showStashListPanel;
-                if (this.showStashListPanel) {
-                  this.showCommitPanel = false;
-                  this.showPrPanel = false;
-                  this.showPushPanel = false;
+                if (this.stagedMode) {
+                  void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
+                    this.store.gitUnstageScopedPaths(h, c, [], true)
+                  );
+                } else {
+                  void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
+                    this.store.gitStageScopedPaths(h, c, [], true)
+                  );
                 }
               })
+
+            Button($r('app.string.git_commit'), { type: ButtonType.Capsule, stateEffect: true })
+              .attributeModifier(
+                orbitButtonMeta(
+                  this.showCommitPanel ? this.store.palette.onAccent : this.store.palette.fgPrimary,
+                  this.showCommitPanel ? this.store.palette.accentPrimaryFill : this.store.palette.listCard
+                )
+              )
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+              .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+              .onClick(() => {
+                this.showCommitPanel = !this.showCommitPanel;
+                if (this.showCommitPanel) {
+                  this.showPrPanel = false;
+                  this.showPushPanel = false;
+                  this.showStashListPanel = false;
+                }
+              })
+
+            Button($r('app.string.git_push'), { type: ButtonType.Capsule, stateEffect: true })
+              .attributeModifier(
+                orbitButtonMeta(
+                  this.showPushPanel ? this.store.palette.onAccent : this.store.palette.fgPrimary,
+                  this.showPushPanel ? this.store.palette.accentPrimaryFill : this.store.palette.listCard
+                )
+              )
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+              .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+              .enabled(!this.writeBusy && this.tab.hostId.length > 0 && (this.tab.cwd ?? '').length > 0)
+              .onClick(() => {
+                this.showPushPanel = !this.showPushPanel;
+                if (this.showPushPanel) {
+                  this.showCommitPanel = false;
+                  this.showPrPanel = false;
+                  this.showStashListPanel = false;
+                }
+              })
+
+            Button($r('app.string.git_pr_section'), { type: ButtonType.Capsule, stateEffect: true })
+              .attributeModifier(
+                orbitButtonMeta(
+                  this.showPrPanel ? this.store.palette.onAccent : this.store.palette.fgPrimary,
+                  this.showPrPanel ? this.store.palette.accentPrimaryFill : this.store.palette.listCard
+                )
+              )
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+              .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+              .onClick(() => {
+                this.showPrPanel = !this.showPrPanel;
+                if (this.showPrPanel) {
+                  this.showCommitPanel = false;
+                  this.showPushPanel = false;
+                  this.showStashListPanel = false;
+                  void this.refreshCollabStatus();
+                }
+              })
+
+            Button($r('app.string.git_stash_save'), { type: ButtonType.Capsule, stateEffect: true })
+              .attributeModifier(
+                orbitButtonMeta(
+                  this.totalWorkingTreeChangeCount > 0 ? this.store.palette.fgSecondary : this.store.palette.fgMuted,
+                  this.store.palette.listCard
+                )
+              )
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+              .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+              .enabled(
+                !this.writeBusy &&
+                this.totalWorkingTreeChangeCount > 0 &&
+                this.tab.hostId.length > 0 &&
+                (this.tab.cwd ?? '').length > 0
+              )
+              .onClick(() => {
+                this.requestStashWithConfirm();
+              })
+
+            if (this.collabData.stashes.length > 0) {
+              Button(
+                $r('app.string.git_stashes_count', this.collabData.stashes.length),
+                { type: ButtonType.Capsule, stateEffect: true }
+              )
+                .attributeModifier(
+                  orbitButtonMeta(
+                    this.showStashListPanel ? this.store.palette.onAccent : this.store.palette.accentPrimary,
+                    this.showStashListPanel
+                      ? this.store.palette.accentPrimaryFill
+                      : this.store.palette.accentPrimarySoft
+                  )
+                )
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+                .enabled(!this.writeBusy)
+                .onClick(() => {
+                  this.showStashListPanel = !this.showStashListPanel;
+                  if (this.showStashListPanel) {
+                    this.showCommitPanel = false;
+                    this.showPrPanel = false;
+                    this.showPushPanel = false;
+                  }
+                })
+            }
           }
+          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_XL })
         }
-        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+        .align(Alignment.Start)
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
+
+        Row()
+          .width(20)
+          .height(OrbitTokens.HIT_COMPACT)
+          .hitTestBehavior(HitTestMode.None)
+          .linearGradient({
+            direction: GradientDirection.Left,
+            colors: [
+              [this.store.palette.canvas, 0.0],
+              [$r('app.color.orbit_surface_base_transparent'), 1.0]
+            ]
+          })
       }
-      .scrollable(ScrollDirection.Horizontal)
-      .scrollBar(BarState.Off)
       .width('100%')
 
       // Conflicts / Rebase Alert Strip
@@ -1225,6 +1393,7 @@ export struct OrbitScopedGitTabView {
             .onChange((val: string) => {
               this.commitMessageInput = val;
               this.commitDraftVersion += 1;
+              this.store.setGitCommitDraft(this.currentTargetKey(), val);
             })
 
           Row({ space: OrbitTokens.SPACE_XS }) {
@@ -1240,8 +1409,8 @@ export struct OrbitScopedGitTabView {
 
             Button($r('app.string.git_generate_message'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft))
-              .height(30)
-              .padding({ left: 10, right: 10 })
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
               .enabled(!this.writeBusy)
               .onClick(() => {
                 const host = this.tab.hostId.trim();
@@ -1259,6 +1428,7 @@ export struct OrbitScopedGitTabView {
                     if (msg.length > 0 && draftVer === this.commitDraftVersion) {
                       this.commitMessageInput = msg;
                       this.commitDraftVersion += 1;
+                      this.store.setGitCommitDraft(targetKey, msg);
                     }
                   }
                 });
@@ -1266,8 +1436,8 @@ export struct OrbitScopedGitTabView {
 
             Button($r('app.string.git_commit'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
-              .height(30)
-              .padding({ left: 12, right: 12 })
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
               .enabled(!this.writeBusy && this.commitMessageInput.trim().length > 0)
               .onClick(() => {
                 dismissHarmonyKeyboard(this.getUIContext());
@@ -1287,6 +1457,7 @@ export struct OrbitScopedGitTabView {
                     draftVer === this.commitDraftVersion
                   ) {
                     this.commitMessageInput = '';
+                    this.store.setGitCommitDraft(targetKey, '');
                     this.commitAmend = false;
                     this.showCommitPanel = false;
                     this.commitDraftVersion += 1;
@@ -1446,7 +1617,7 @@ export struct OrbitScopedGitTabView {
         Search({ value: this.filterQuery, placeholder: $r('app.string.git_filter_changed_placeholder') })
           .attributeModifier(orbitSearchIcons(this.store.palette))
           .width('100%')
-          .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
           .backgroundColor(this.store.palette.recessed)
           .fontColor(this.store.palette.fgPrimary)
           .placeholderColor(this.store.palette.fgMuted)
@@ -1466,88 +1637,23 @@ export struct OrbitScopedGitTabView {
       .width('100%')
       .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
 
-      Refresh({ refreshing: $$this.isRefreshing }) {
-        if (this.diffModeState === 'loading' && this.flatDiffRows.length === 0) {
-          Column({ space: OrbitTokens.SPACE_SM }) {
-            Blank()
-            OrbitSpinner({
-              spinnerSize: 18,
-              tone: 'secondary'
-            })
-            Text(
-              this.stagedMode
-                ? $r('app.string.git_loading_staged_diff')
-                : $r('app.string.git_loading_unstaged_diff')
-            )
-              .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-            Blank()
-          }
-          .width('100%')
-          .height('100%')
-          .alignItems(HorizontalAlign.Center)
-        } else if (this.diffModeState === 'unverified' && this.flatDiffRows.length === 0) {
-          Column({ space: OrbitTokens.SPACE_SM }) {
-            Blank()
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_triangle_alert'),
-              iconSize: 24,
-              iconColor: this.store.palette.statusWarning
-            })
-            Text(
-              this.stagedMode
-                ? $r('app.string.git_staged_unverified')
-                : $r('app.string.git_unstaged_unverified')
-            )
-              .attributeModifier(orbitTextBody(this.store.palette.fgPrimary))
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .textAlign(TextAlign.Center)
-            Text($r('app.string.git_diff_unconfirmed_notice'))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-              .textAlign(TextAlign.Center)
-              .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
-            Button($r('app.string.git_refresh_diff'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
-              )
-              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-              .padding({ left: 14, right: 14 })
-              .accessibilityText($r('app.string.git_refresh_diff'))
-              .onClick(() => {
-                this.reloadScopedGit(true, true);
-              })
-            Blank()
-          }
-          .width('100%')
-          .height('100%')
-          .alignItems(HorizontalAlign.Center)
-        } else if (this.flatDiffRows.length === 0) {
-          Column({ space: OrbitTokens.SPACE_SM }) {
-            Blank()
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_circle_check'),
-              iconSize: 26,
-              iconColor: this.store.palette.fgMuted
-            })
-            Text($r('app.string.git_working_tree_clean_scope'))
-              .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
-              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-            Blank()
-          }
-          .width('100%')
-          .height('100%')
-          .alignItems(HorizontalAlign.Center)
-        } else {
-          this.renderScopedDiffList()
+      if (this.isInlineSidePanelMode) {
+        Refresh({ refreshing: $$this.isRefreshing }) {
+          this.renderGitBodyState()
         }
+        .width('100%')
+        .layoutWeight(1)
+        .pullToRefresh(true)
+        .onRefreshing(() => {
+          this.handlePullRefresh();
+        })
+      } else {
+        Column() {
+          this.renderGitBodyState()
+        }
+        .width('100%')
+        .layoutWeight(1)
       }
-      .width('100%')
-      .layoutWeight(1)
-      .pullToRefresh(this.store.shellStore.breakpoint !== 'sm')
-      .onRefreshing(() => {
-        this.handlePullRefresh();
-      })
     }
     .width('100%')
     .height('100%')
@@ -1555,10 +1661,145 @@ export struct OrbitScopedGitTabView {
   }
 }
 
+interface OrbitFileTreeEntry {
+  key: string;
+  name: string;
+  fullPath: string;
+  isDir: boolean;
+  childFileCount: number;
+}
+
+const HIDDEN_NOISE_DIRS: string[] = [
+  '.sqlx',
+  '.git',
+  'node_modules',
+  'target',
+  '.next',
+  '.cache',
+  'dist',
+  'build',
+  '__pycache__',
+  '.venv',
+  '.idea',
+  '.hvigor',
+  'oh_modules',
+  '.gradle',
+  '.cargo',
+  '.pytest_cache',
+  '.mypy_cache'
+];
+
+function isHiddenOrNoiseFilePath(relPath: string): boolean {
+  const parts = relPath.split('/');
+  for (let i = 0; i < parts.length; i++) {
+    const seg = parts[i];
+    if (seg.length === 0) {
+      continue;
+    }
+    if (HIDDEN_NOISE_DIRS.indexOf(seg) >= 0) {
+      return true;
+    }
+    // Hide dot-directories (e.g. `.sqlx/...`, `.github/...`) by default, while keeping
+    // root dotfiles like `.gitignore` or `.dockerignore` visible when browsing root.
+    if (i < parts.length - 1 && seg.startsWith('.')) {
+      return true;
+    }
+    if (seg === '.DS_Store') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function middleEllipsizePath(path: string, maxChars: number = 44): string {
+  if (path.length <= maxChars) {
+    return path;
+  }
+  const slashIdx = path.lastIndexOf('/');
+  if (slashIdx > 0) {
+    const tail = path.substring(slashIdx);
+    const parent = path.substring(0, slashIdx);
+    const budget = Math.max(8, maxChars - tail.length - 1);
+    if (parent.length > budget) {
+      const headLen = Math.max(4, Math.floor(budget * 0.45));
+      const parentTailLen = Math.max(4, budget - headLen);
+      return `${parent.substring(0, headLen)}…${parent.substring(parent.length - parentTailLen)}${tail}`;
+    }
+  }
+  const keepHead = Math.max(10, Math.floor((maxChars - 1) * 0.45));
+  const keepTail = Math.max(10, maxChars - 1 - keepHead);
+  return `${path.substring(0, keepHead)}…${path.substring(path.length - keepTail)}`;
+}
+
+function buildDirectoryTreeEntries(
+  allFiles: string[],
+  currentDir: string,
+  showHidden: boolean
+): OrbitFileTreeEntry[] {
+  const prefix = currentDir.length > 0 ? `${currentDir}/` : '';
+  const dirCounts: Map<string, number> = new Map<string, number>();
+  const directFiles: OrbitFileTreeEntry[] = [];
+
+  for (let i = 0; i < allFiles.length; i++) {
+    const raw = allFiles[i];
+    if (!showHidden && isHiddenOrNoiseFilePath(raw)) {
+      continue;
+    }
+    if (prefix.length > 0) {
+      if (!raw.startsWith(prefix)) {
+        continue;
+      }
+    }
+    const rest = prefix.length > 0 ? raw.substring(prefix.length) : raw;
+    if (rest.length === 0) {
+      continue;
+    }
+    const slash = rest.indexOf('/');
+    if (slash >= 0) {
+      const dirName = rest.substring(0, slash);
+      if (dirName.length === 0) {
+        continue;
+      }
+      const prev = dirCounts.get(dirName) ?? 0;
+      dirCounts.set(dirName, prev + 1);
+    } else {
+      directFiles.push({
+        key: `file:${raw}`,
+        name: rest,
+        fullPath: raw,
+        isDir: false,
+        childFileCount: 0
+      });
+    }
+  }
+
+  const dirs: OrbitFileTreeEntry[] = [];
+  dirCounts.forEach((count: number, dirName: string) => {
+    const fullDir = prefix.length > 0 ? `${prefix}${dirName}` : dirName;
+    dirs.push({
+      key: `dir:${fullDir}`,
+      name: dirName,
+      fullPath: fullDir,
+      isDir: true,
+      childFileCount: count
+    });
+  });
+
+  dirs.sort((a: OrbitFileTreeEntry, b: OrbitFileTreeEntry) =>
+    a.name.toLowerCase().localeCompare(b.name.toLowerCase())
+  );
+  directFiles.sort((a: OrbitFileTreeEntry, b: OrbitFileTreeEntry) =>
+    a.name.toLowerCase().localeCompare(b.name.toLowerCase())
+  );
+  return dirs.concat(directFiles);
+}
+
 /**
  * Scoped Workspace Files Explorer tab (`kind === 'files'`).
- * Strictly reads `tab.hostId` and `tab.cwd`.
- * Restores baseline create file/folder entry workflow bound to `(tab.hostId, tab.cwd)`.
+ * - Real hierarchical folder tree with clickable breadcrumbs & folders-first sorting (BUG-006)
+ * - Hides dotfile/build-cache directories (`.sqlx`, `.git`, `node_modules`, `target`) by default with toggle
+ * - In-place file preview stack so opening files never spams top-level tab pills and preserves search (BUG-009)
+ * - Explicit total counts & pagination (no silent 200-file truncation)
  */
 @ComponentV2
 export struct OrbitScopedFilesTabView {
@@ -1567,6 +1808,10 @@ export struct OrbitScopedFilesTabView {
 
   @Local private files: string[] = [];
   @Local private query: string = '';
+  @Local private currentDir: string = '';
+  @Local private showHiddenFiles: boolean = false;
+  @Local private visibleLimit: number = 250;
+  @Local private activePreviewPath: string = '';
   @Local private showCreateForm: boolean = false;
   @Local private createPathInput: string = '';
   @Local private createAsDir: boolean = false;
@@ -1575,6 +1820,7 @@ export struct OrbitScopedFilesTabView {
   private lastTargetKey: string = '';
   private loadSeq: number = 0;
   private disposed: boolean = false;
+  private listScroller: Scroller = new Scroller();
   @Local private store: OrbitHarmonyStore = orbitRuntime();
 
   private effectiveScopeKey(): string {
@@ -1587,15 +1833,38 @@ export struct OrbitScopedFilesTabView {
     return encodeSidePanelKeyTuple(['files', this.scopeKey, this.tab.tabId, this.tab.hostId, cwd]);
   }
 
+  private registerDirBackHandler(): void {
+    if (this.activePreviewPath.length > 0) {
+      // FileViewer child owns the back handler while previewing a file.
+      return;
+    }
+    this.store.registerFileViewerBackHandler((): boolean => {
+      if (this.currentDir.length > 0) {
+        this.navigateUpDirectory();
+        return true;
+      }
+      if (this.query.trim().length > 0) {
+        this.updateQuery('');
+        return true;
+      }
+      return false;
+    });
+  }
+
   aboutToAppear(): void {
     this.disposed = false;
     this.lastTargetKey = this.currentTargetKey();
+    const key = this.lastTargetKey;
+    this.query = this.store.getFilesSearchQuery(key);
+    this.currentDir = this.store.getFilesCurrentDir(key);
     this.reloadFiles(true);
+    this.registerDirBackHandler();
   }
 
   aboutToDisappear(): void {
     this.disposed = true;
     this.loadSeq += 1;
+    this.store.registerFileViewerBackHandler(null);
   }
 
   @Monitor('tab', 'scopeKey', 'store.gitPanelRevision', 'store.panelDataRevision')
@@ -1605,15 +1874,45 @@ export struct OrbitScopedFilesTabView {
       this.lastTargetKey = nextKey;
       this.loadSeq += 1;
       this.files = [];
-      this.query = '';
+      this.query = this.store.getFilesSearchQuery(nextKey);
+      this.currentDir = this.store.getFilesCurrentDir(nextKey);
+      this.activePreviewPath = '';
+      this.visibleLimit = 250;
       this.showCreateForm = false;
       this.createPathInput = '';
       this.createAsDir = false;
       this.busy = false;
       this.reloadFiles(true);
+      this.registerDirBackHandler();
       return;
     }
     this.reloadFiles(false);
+  }
+
+  private updateQuery(val: string): void {
+    this.query = val;
+    this.visibleLimit = 250;
+    this.store.setFilesSearchQuery(this.currentTargetKey(), val);
+  }
+
+  private navigateToDirectory(dir: string): void {
+    this.currentDir = dir;
+    this.visibleLimit = 250;
+    this.store.setFilesCurrentDir(this.currentTargetKey(), dir);
+    this.registerDirBackHandler();
+    try {
+      this.listScroller.scrollEdge(Edge.Top);
+    } catch (_err) {
+      // Ignore if list is unmounted.
+    }
+  }
+
+  private navigateUpDirectory(): void {
+    if (this.currentDir.length === 0) {
+      return;
+    }
+    const idx = this.currentDir.lastIndexOf('/');
+    this.navigateToDirectory(idx >= 0 ? this.currentDir.substring(0, idx) : '');
   }
 
   private reloadFiles(triggerRemote: boolean): void {
@@ -1629,21 +1928,27 @@ export struct OrbitScopedFilesTabView {
   private async handleCreateEntry(): Promise<void> {
     const host = this.tab.hostId.trim();
     const cwd = nonBlankPath(this.tab.cwd);
-    const clean = this.createPathInput.trim();
-    if (host.length === 0 || cwd.length === 0 || clean.length === 0 || this.busy) {
+    // Preserve exact user path (only reject whitespace-only input; Codex #5).
+    const rawPath = this.createPathInput;
+    if (host.length === 0 || cwd.length === 0 || rawPath.trim().length === 0 || this.busy) {
       return;
     }
-    const originScopeKey = this.effectiveScopeKey();
-    const originAgentId = this.tab.agentId;
-    const originParentHostId = this.tab.parentHostId;
-    const originParentAgentId = this.tab.parentAgentId;
-    const originCwd = this.tab.cwd;
+    const resolvedRelPath =
+      this.currentDir.length > 0 && rawPath.indexOf('/') < 0 && !rawPath.startsWith(this.currentDir + '/')
+        ? `${this.currentDir}/${rawPath}`
+        : rawPath;
     const targetKey = this.currentTargetKey();
     const seq = this.loadSeq;
     const isDir = this.createAsDir;
     dismissHarmonyKeyboard(this.getUIContext());
     this.busy = true;
-    const ok = await this.store.createScopedWorkspaceEntry(host, cwd, clean, isDir, isDir ? null : '');
+    const ok = await this.store.createScopedWorkspaceEntry(
+      host,
+      cwd,
+      resolvedRelPath,
+      isDir,
+      isDir ? null : ''
+    );
     if (this.disposed || seq !== this.loadSeq || targetKey !== this.currentTargetKey()) {
       return;
     }
@@ -1654,98 +1959,234 @@ export struct OrbitScopedFilesTabView {
       this.showCreateForm = false;
       this.reloadFiles(true);
       if (!isDir) {
-        const nextTab: OrbitSidePanelTab = {
-          tabId: canonicalFileTabId(host, cwd, clean),
-          kind: 'file',
-          hostId: host,
-          agentId: originAgentId,
-          cwd: originCwd,
-          path: clean,
-          parentHostId: originParentHostId,
-          parentAgentId: originParentAgentId,
-          title: basenameOfPath(clean),
-          closable: true
-        };
-        this.store.sidePanelStore.openTabInScope(originScopeKey, nextTab, { source: 'user', activate: true });
+        this.activePreviewPath = resolvedRelPath;
       }
     }
   }
 
   @Computed
-  get filteredFiles(): string[] {
+  get hiddenFileCount(): number {
+    let hidden = 0;
+    for (let i = 0; i < this.files.length; i++) {
+      if (isHiddenOrNoiseFilePath(this.files[i])) {
+        hidden += 1;
+      }
+    }
+    return hidden;
+  }
+
+  @Computed
+  get isSearching(): boolean {
+    return this.query.trim().length > 0;
+  }
+
+  @Computed
+  get breadcrumbSegments(): string[] {
+    if (this.currentDir.length === 0) {
+      return [];
+    }
+    return this.currentDir.split('/').filter((s: string) => s.length > 0);
+  }
+
+  @Computed
+  get allSearchMatches(): string[] {
     const q = this.query.trim().toLowerCase();
     if (q.length === 0) {
-      return this.files.slice(0, 200);
+      return [];
     }
+    const includeHidden = this.showHiddenFiles || q.startsWith('.');
     const out: string[] = [];
-    for (let i = 0; i < this.files.length && out.length < 200; i++) {
-      if (this.files[i].toLowerCase().indexOf(q) >= 0) {
-        out.push(this.files[i]);
+    for (let i = 0; i < this.files.length; i++) {
+      const p = this.files[i];
+      if (!includeHidden && isHiddenOrNoiseFilePath(p)) {
+        continue;
+      }
+      if (p.toLowerCase().indexOf(q) >= 0) {
+        out.push(p);
       }
     }
     return out;
   }
 
+  @Computed
+  get visibleSearchMatches(): string[] {
+    const all = this.allSearchMatches;
+    return all.length <= this.visibleLimit ? all : all.slice(0, this.visibleLimit);
+  }
+
+  @Computed
+  get allDirectoryEntries(): OrbitFileTreeEntry[] {
+    return buildDirectoryTreeEntries(this.files, this.currentDir, this.showHiddenFiles);
+  }
+
+  @Computed
+  get visibleDirectoryEntries(): OrbitFileTreeEntry[] {
+    const all = this.allDirectoryEntries;
+    return all.length <= this.visibleLimit ? all : all.slice(0, this.visibleLimit);
+  }
+
+  private buildInPlacePreviewTab(): OrbitSidePanelTab {
+    const cwd = this.tab.cwd !== null ? this.tab.cwd : '';
+    return {
+      tabId: canonicalFileTabId(this.tab.hostId, cwd, this.activePreviewPath),
+      kind: 'file',
+      hostId: this.tab.hostId,
+      agentId: this.tab.agentId,
+      cwd: this.tab.cwd,
+      path: this.activePreviewPath,
+      parentHostId: this.tab.parentHostId,
+      parentAgentId: this.tab.parentAgentId,
+      title: basenameOfPath(this.activePreviewPath),
+      closable: true
+    };
+  }
+
+  private breadcrumbPrefixAt(segIndex: number): string {
+    return this.breadcrumbSegments.slice(0, segIndex + 1).join('/');
+  }
+
   build() {
-    Column({ space: OrbitTokens.SPACE_SM }) {
-      Row({ space: OrbitTokens.SPACE_XS }) {
-        Column({ space: 2 }) {
-          Text($r('app.string.files_panel_title'))
-            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
-            .maxLines(1)
-          Text(this.tab.cwd !== null && this.tab.cwd.length > 0 ? basenameOfPath(this.tab.cwd) : 'No directory')
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-            .maxLines(1)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Button($r('app.string.files_new_entry'), { type: ButtonType.Capsule, stateEffect: true })
-          .attributeModifier(
-            orbitButtonMeta(
-              this.showCreateForm ? this.store.palette.fgPrimary : this.store.palette.onAccent,
-              this.showCreateForm ? this.store.palette.subtleSurface : this.store.palette.accentPrimaryFill
-            )
-          )
-          .height(30)
-          .padding({ left: 10, right: 10 })
-          .enabled(this.tab.hostId.length > 0 && (this.tab.cwd ?? '').length > 0)
-          .onClick(() => {
-            this.showCreateForm = !this.showCreateForm;
-          })
-
-        Button({ type: ButtonType.Circle, stateEffect: true }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_refresh_cw'),
-            iconSize: 15,
-            iconColor: this.store.palette.iconPrimary
-          })
-        }
-        .width(32)
-        .height(32)
-        .padding(0)
-        .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText($r('app.string.files_refresh_list_aria'))
-        .onClick(() => {
-          this.reloadFiles(true);
+    if (this.activePreviewPath.length > 0) {
+      Column() {
+        OrbitScopedFileViewerTabView({
+          tab: this.buildInPlacePreviewTab(),
+          scopeKey: this.scopeKey,
+          inPlaceBackMode: true,
+          onBackToFiles: () => {
+            this.activePreviewPath = '';
+            this.registerDirBackHandler();
+          },
+          onFileDeleted: () => {
+            this.activePreviewPath = '';
+            this.reloadFiles(true);
+            this.registerDirBackHandler();
+          },
+          onFileRenamed: (nextPath: string) => {
+            this.activePreviewPath = nextPath;
+            this.reloadFiles(true);
+          }
         })
       }
       .width('100%')
-      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_SM })
-      .alignItems(VerticalAlign.Center)
-
-      if (this.showCreateForm) {
-        Column({ space: OrbitTokens.SPACE_XS }) {
-          TextInput({
-            text: this.createPathInput,
-            placeholder: $r('app.string.files_new_path_placeholder')
-          })
-            .attributeModifier(
-              orbitInputMono(this.store.palette.fgPrimary, this.store.palette.fgMuted, this.store.palette.recessed)
+      .height('100%')
+      .backgroundColor(this.store.palette.canvas)
+    } else {
+      Column({ space: OrbitTokens.SPACE_SM }) {
+        Row({ space: OrbitTokens.SPACE_XS }) {
+          Column({ space: 2 }) {
+            Text($r('app.string.files_panel_title'))
+              .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+              .maxLines(1)
+            Text(
+              this.tab.cwd !== null && this.tab.cwd.length > 0
+                ? $r(
+                  'app.string.files_header_summary',
+                  basenameOfPath(this.tab.cwd),
+                  this.files.length - (this.showHiddenFiles ? 0 : this.hiddenFileCount)
+                )
+                : $r('app.string.files_no_directory')
             )
-            .height(38)
-            .borderRadius(OrbitTokens.RADIUS_MD)
+              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          Button($r('app.string.files_new_entry'), { type: ButtonType.Capsule, stateEffect: true })
+            .attributeModifier(
+              orbitButtonMeta(
+                this.showCreateForm ? this.store.palette.fgPrimary : this.store.palette.onAccent,
+                this.showCreateForm ? this.store.palette.subtleSurface : this.store.palette.accentPrimaryFill
+              )
+            )
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+            .enabled(this.tab.hostId.length > 0 && (this.tab.cwd ?? '').length > 0)
+            .onClick(() => {
+              this.showCreateForm = !this.showCreateForm;
+            })
+
+          Button({ type: ButtonType.Circle, stateEffect: true }) {
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_refresh_cw'),
+              iconSize: 16,
+              iconColor: this.store.palette.iconPrimary
+            })
+          }
+          .width(OrbitTokens.HIT_COMPACT)
+          .height(OrbitTokens.HIT_COMPACT)
+          .padding(0)
+          .backgroundColor(this.store.palette.subtleSurface)
+          .accessibilityText($r('app.string.files_refresh_list_aria'))
+          .onClick(() => {
+            this.reloadFiles(true);
+          })
+        }
+        .width('100%')
+        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_SM })
+        .alignItems(VerticalAlign.Center)
+
+        if (this.showCreateForm) {
+          Column({ space: OrbitTokens.SPACE_XS }) {
+            TextInput({
+              text: this.createPathInput,
+              placeholder: $r('app.string.files_new_path_placeholder')
+            })
+              .attributeModifier(
+                orbitInputMono(this.store.palette.fgPrimary, this.store.palette.fgMuted, this.store.palette.recessed)
+              )
+              .height(OrbitTokens.HIT_COMPACT)
+              .borderRadius(OrbitTokens.RADIUS_MD)
+              .width('100%')
+              .onFocus(() => {
+                this.store.shellStore.setTextInputFocused(true);
+              })
+              .onBlur(() => {
+                this.store.shellStore.setTextInputFocused(false);
+              })
+              .onChange((val: string) => {
+                this.createPathInput = val;
+              })
+
+            Row({ space: OrbitTokens.SPACE_XS }) {
+              Toggle({ type: ToggleType.Switch, isOn: this.createAsDir })
+                .selectedColor(this.store.palette.accentPrimaryFill)
+                .onChange((checked: boolean) => {
+                  this.createAsDir = checked;
+                })
+              Text($r('app.string.files_create_as_dir'))
+                .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
+                .layoutWeight(1)
+              Button($r('app.string.action_create'), { type: ButtonType.Capsule, stateEffect: true })
+                .attributeModifier(orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+                .enabled(!this.busy && this.createPathInput.trim().length > 0)
+                .onClick(() => {
+                  void this.handleCreateEntry();
+                })
+            }
             .width('100%')
+            .alignItems(VerticalAlign.Center)
+          }
+          .padding(OrbitTokens.SPACE_SM)
+          .margin({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+          .borderRadius(OrbitTokens.RADIUS_MD)
+          .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+        }
+
+        Row({ space: OrbitTokens.SPACE_XS }) {
+          Search({ value: this.query, placeholder: $r('app.string.files_filter_placeholder') })
+            .attributeModifier(orbitSearchIcons(this.store.palette))
+            .layoutWeight(1)
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .backgroundColor(this.store.palette.recessed)
+            .fontColor(this.store.palette.fgPrimary)
+            .placeholderColor(this.store.palette.fgMuted)
+            .textFont({ size: OrbitTokens.FONT_SUBHEAD })
+            .placeholderFont({ size: OrbitTokens.FONT_SUBHEAD })
+            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
             .onFocus(() => {
               this.store.shellStore.setTextInputFocused(true);
             })
@@ -1753,165 +2194,380 @@ export struct OrbitScopedFilesTabView {
               this.store.shellStore.setTextInputFocused(false);
             })
             .onChange((val: string) => {
-              this.createPathInput = val;
+              this.updateQuery(val);
             })
 
-          Row({ space: OrbitTokens.SPACE_XS }) {
-            Toggle({ type: ToggleType.Switch, isOn: this.createAsDir })
-              .selectedColor(this.store.palette.accentPrimaryFill)
-              .onChange((checked: boolean) => {
-                this.createAsDir = checked;
-              })
-            Text($r('app.string.files_create_as_dir'))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-              .layoutWeight(1)
-            Button($r('app.string.action_create'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
-              .height(30)
-              .padding({ left: 12, right: 12 })
-              .enabled(!this.busy && this.createPathInput.trim().length > 0)
+          if (this.hiddenFileCount > 0) {
+            Button(
+              this.showHiddenFiles
+                ? $r('app.string.files_hide_dotfiles')
+                : $r('app.string.files_show_dotfiles', this.hiddenFileCount),
+              { type: ButtonType.Capsule, stateEffect: true }
+            )
+              .attributeModifier(
+                orbitButtonMeta(
+                  this.showHiddenFiles ? this.store.palette.accentPrimary : this.store.palette.fgSecondary,
+                  this.showHiddenFiles ? this.store.palette.accentPrimarySoft : this.store.palette.subtleSurface
+                )
+              )
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
               .onClick(() => {
-                void this.handleCreateEntry();
+                this.showHiddenFiles = !this.showHiddenFiles;
               })
           }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-        }
-        .padding(OrbitTokens.SPACE_SM)
-        .margin({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-        .borderRadius(OrbitTokens.RADIUS_MD)
-        .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
-      }
-
-      Row() {
-        Search({ value: this.query, placeholder: $r('app.string.files_filter_placeholder') })
-          .attributeModifier(orbitSearchIcons(this.store.palette))
-          .width('100%')
-          .height(OrbitTokens.CONTROL_SM)
-          .backgroundColor(this.store.palette.recessed)
-          .fontColor(this.store.palette.fgPrimary)
-          .placeholderColor(this.store.palette.fgMuted)
-          .textFont({ size: OrbitTokens.FONT_SUBHEAD })
-          .placeholderFont({ size: OrbitTokens.FONT_SUBHEAD })
-          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-          .onFocus(() => {
-            this.store.shellStore.setTextInputFocused(true);
-          })
-          .onBlur(() => {
-            this.store.shellStore.setTextInputFocused(false);
-          })
-          .onChange((val: string) => {
-            this.query = val;
-          })
-      }
-      .width('100%')
-      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-
-      if (this.filteredFiles.length === 0) {
-        Column({ space: OrbitTokens.SPACE_SM }) {
-          Blank()
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_folder'),
-            iconSize: 26,
-            iconColor: this.store.palette.fgMuted
-          })
-          Text($r('app.string.files_empty_indexed'))
-            .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
-          Blank()
         }
         .width('100%')
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Center)
-      } else {
-        List({ space: OrbitTokens.SPACE_XS }) {
-          Repeat<string>(this.filteredFiles)
-            .each((ri: RepeatItem<string>) => {
+        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+        .alignItems(VerticalAlign.Center)
+
+        // Clickable directory breadcrumb trail in Browse Mode
+        if (!this.isSearching && (this.currentDir.length > 0 || this.files.length > 0)) {
+          Scroll() {
+            Row({ space: OrbitTokens.SPACE_XS }) {
+              Button({ type: ButtonType.Capsule, stateEffect: true }) {
+                Row({ space: 4 }) {
+                  OrbitIcon({
+                    icon: $r('app.media.ic_lucide_folder'),
+                    iconSize: 13,
+                    iconColor: this.currentDir.length === 0
+                      ? this.store.palette.accentPrimary
+                      : this.store.palette.iconSecondary
+                  })
+                  Text(
+                    this.tab.cwd !== null && this.tab.cwd.length > 0
+                      ? basenameOfPath(this.tab.cwd)
+                      : $r('app.string.files_root_dir')
+                  )
+                    .attributeModifier(
+                      orbitTextMeta(
+                        this.currentDir.length === 0
+                          ? this.store.palette.accentPrimary
+                          : this.store.palette.fgSecondary,
+                        this.currentDir.length === 0 ? FontWeight.Medium : FontWeight.Normal
+                      )
+                    )
+                    .maxLines(1)
+                }
+              }
+              .constraintSize({ minHeight: 36 })
+              .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+              .backgroundColor(
+                this.currentDir.length === 0
+                  ? this.store.palette.accentPrimarySoft
+                  : this.store.palette.subtleSurface
+              )
+              .onClick(() => {
+                this.navigateToDirectory('');
+              })
+
+              ForEach(
+                this.breadcrumbSegments,
+                (seg: string, idx: number) => {
+                  Row({ space: OrbitTokens.SPACE_XS }) {
+                    Text('/')
+                      .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                    Button(seg, { type: ButtonType.Capsule, stateEffect: true })
+                      .attributeModifier(
+                        orbitButtonMeta(
+                          idx === this.breadcrumbSegments.length - 1
+                            ? this.store.palette.accentPrimary
+                            : this.store.palette.fgSecondary,
+                          idx === this.breadcrumbSegments.length - 1
+                            ? this.store.palette.accentPrimarySoft
+                            : this.store.palette.subtleSurface
+                        )
+                      )
+                      .constraintSize({ minHeight: 36 })
+                      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+                      .onClick(() => {
+                        this.navigateToDirectory(this.breadcrumbPrefixAt(idx));
+                      })
+                  }
+                  .alignItems(VerticalAlign.Center)
+                },
+                (seg: string, idx: number): string => `crumb_${idx}_${seg}`
+              )
+            }
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+            .alignItems(VerticalAlign.Center)
+          }
+          .align(Alignment.Start)
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .width('100%')
+        }
+
+        if (this.isSearching) {
+          // Search Results Mode across entire workspace
+          Row({ space: OrbitTokens.SPACE_XS }) {
+            Text($r('app.string.files_search_count', this.allSearchMatches.length))
+              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+
+          if (this.visibleSearchMatches.length === 0) {
+            Column({ space: OrbitTokens.SPACE_SM }) {
+              Blank()
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_search'),
+                iconSize: 26,
+                iconColor: this.store.palette.fgMuted
+              })
+              Text($r('app.string.files_no_search_matches'))
+                .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+              Blank()
+            }
+            .width('100%')
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Center)
+          } else {
+            List({ space: OrbitTokens.SPACE_XS, scroller: this.listScroller }) {
+              Repeat<string>(this.visibleSearchMatches)
+                .each((ri: RepeatItem<string>) => {
+                  ListItem() {
+                    Button({ type: ButtonType.Normal, stateEffect: true }) {
+                      Row({ space: OrbitTokens.SPACE_SM }) {
+                        OrbitIcon({
+                          icon: resolveSemanticFileSymbol(basenameOfPath(ri.item)),
+                          iconSize: 15,
+                          iconColor: this.store.palette.iconSecondary
+                        })
+                        Column({ space: 2 }) {
+                          Text(basenameOfPath(ri.item))
+                            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          if (ri.item.indexOf('/') >= 0) {
+                            Text(middleEllipsizePath(ri.item, 44))
+                              .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
+                              .maxLines(1)
+                              .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          }
+                        }
+                        .alignItems(HorizontalAlign.Start)
+                        .layoutWeight(1)
+                      }
+                      .width('100%')
+                      .alignItems(VerticalAlign.Center)
+                    }
+                    .width('100%')
+                    .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+                    .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 8, bottom: 8 })
+                    .borderRadius(OrbitTokens.RADIUS_MD)
+                    .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+                    .onClick(() => {
+                      dismissHarmonyKeyboard(this.getUIContext());
+                      this.activePreviewPath = ri.item;
+                    })
+                  }
+                })
+                .key((p: string): string => `sf_search_${p}`)
+                .virtualScroll()
+
+              if (this.allSearchMatches.length > this.visibleSearchMatches.length) {
+                ListItem() {
+                  Button(
+                    $r(
+                      'app.string.files_show_more',
+                      this.visibleSearchMatches.length,
+                      this.allSearchMatches.length
+                    ),
+                    { type: ButtonType.Capsule, stateEffect: true }
+                  )
+                    .attributeModifier(
+                      orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft)
+                    )
+                    .width('100%')
+                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                    .margin({ top: OrbitTokens.SPACE_XS })
+                    .onClick(() => {
+                      this.visibleLimit += 250;
+                    })
+                }
+              }
+            }
+            .width('100%')
+            .layoutWeight(1)
+            .cachedCount(6)
+            .padding({
+              left: OrbitTokens.SPACE_MD,
+              right: OrbitTokens.SPACE_MD,
+              bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
+            })
+            .scrollBar(BarState.Auto)
+            .edgeEffect(EdgeEffect.Spring)
+            .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+          }
+        } else if (this.visibleDirectoryEntries.length === 0) {
+          Column({ space: OrbitTokens.SPACE_SM }) {
+            Blank()
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_folder'),
+              iconSize: 26,
+              iconColor: this.store.palette.fgMuted
+            })
+            Text($r('app.string.files_empty_indexed'))
+              .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+            if (this.currentDir.length > 0) {
+              Button($r('app.string.files_up_one_level'), { type: ButtonType.Capsule, stateEffect: true })
+                .attributeModifier(orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft))
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+                .onClick(() => {
+                  this.navigateUpDirectory();
+                })
+            }
+            Blank()
+          }
+          .width('100%')
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Center)
+        } else {
+          // Hierarchical Directory Tree Mode (Folders first, alphabetical, clickable drill-down)
+          List({ space: OrbitTokens.SPACE_XS, scroller: this.listScroller }) {
+            if (this.currentDir.length > 0) {
               ListItem() {
                 Button({ type: ButtonType.Normal, stateEffect: true }) {
                   Row({ space: OrbitTokens.SPACE_SM }) {
                     OrbitIcon({
-                      icon: resolveSemanticFileSymbol(basenameOfPath(ri.item)),
-                      iconSize: 14,
-                      iconColor: this.store.palette.iconSecondary
+                      icon: $r('app.media.ic_lucide_chevron_left'),
+                      iconSize: 15,
+                      iconColor: this.store.palette.accentPrimary
                     })
-                    Column({ space: 2 }) {
-                      Text(basenameOfPath(ri.item))
-                        .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      if (ri.item.indexOf('/') >= 0) {
-                        Text(ri.item)
-                          .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-                          .maxLines(1)
-                          .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      }
-                    }
-                    .alignItems(HorizontalAlign.Start)
-                    .layoutWeight(1)
+                    Text($r('app.string.files_up_one_level'))
+                      .attributeModifier(orbitTextSubhead(this.store.palette.accentPrimary, FontWeight.Medium))
+                      .layoutWeight(1)
                   }
                   .width('100%')
                   .alignItems(VerticalAlign.Center)
                 }
                 .width('100%')
                 .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 6, bottom: 6 })
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 8, bottom: 8 })
                 .borderRadius(OrbitTokens.RADIUS_MD)
-                .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+                .backgroundColor(this.store.palette.subtleSurface)
                 .onClick(() => {
-                  const cwd = this.tab.cwd !== null ? this.tab.cwd : '';
-                  const originScopeKey = this.effectiveScopeKey();
-                  const nextTab: OrbitSidePanelTab = {
-                    tabId: canonicalFileTabId(this.tab.hostId, cwd, ri.item),
-                    kind: 'file',
-                    hostId: this.tab.hostId,
-                    agentId: this.tab.agentId,
-                    cwd: this.tab.cwd,
-                    path: ri.item,
-                    parentHostId: this.tab.parentHostId,
-                    parentAgentId: this.tab.parentAgentId,
-                    title: basenameOfPath(ri.item),
-                    closable: true
-                  };
-                  this.store.sidePanelStore.openTabInScope(originScopeKey, nextTab, { source: 'user', activate: true });
+                  this.navigateUpDirectory();
                 })
               }
-            })
-            .key((p: string): string => `sf_${p}`)
-            .virtualScroll()
+            }
+
+            Repeat<OrbitFileTreeEntry>(this.visibleDirectoryEntries)
+              .each((ri: RepeatItem<OrbitFileTreeEntry>) => {
+                ListItem() {
+                  Button({ type: ButtonType.Normal, stateEffect: true }) {
+                    Row({ space: OrbitTokens.SPACE_SM }) {
+                      OrbitIcon({
+                        icon: ri.item.isDir
+                          ? $r('app.media.ic_lucide_folder')
+                          : resolveSemanticFileSymbol(ri.item.name),
+                        iconSize: 16,
+                        iconColor: ri.item.isDir
+                          ? this.store.palette.accentPrimary
+                          : this.store.palette.iconSecondary
+                      })
+                      Text(ri.item.name)
+                        .attributeModifier(
+                          orbitTextSubhead(
+                            this.store.palette.fgPrimary,
+                            ri.item.isDir ? FontWeight.Medium : FontWeight.Normal
+                          )
+                        )
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .layoutWeight(1)
+                      if (ri.item.isDir) {
+                        Text(`${ri.item.childFileCount}`)
+                          .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
+                        OrbitIcon({
+                          icon: $r('app.media.ic_lucide_chevron_right'),
+                          iconSize: 14,
+                          iconColor: this.store.palette.fgMuted
+                        })
+                      }
+                    }
+                    .width('100%')
+                    .alignItems(VerticalAlign.Center)
+                  }
+                  .width('100%')
+                  .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+                  .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 8, bottom: 8 })
+                  .borderRadius(OrbitTokens.RADIUS_MD)
+                  .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+                  .onClick(() => {
+                    dismissHarmonyKeyboard(this.getUIContext());
+                    if (ri.item.isDir) {
+                      this.navigateToDirectory(ri.item.fullPath);
+                    } else {
+                      this.activePreviewPath = ri.item.fullPath;
+                    }
+                  })
+                }
+              })
+              .key((entry: OrbitFileTreeEntry): string => `tree_${this.currentDir}_${entry.key}`)
+              .virtualScroll()
+
+            if (this.allDirectoryEntries.length > this.visibleDirectoryEntries.length) {
+              ListItem() {
+                Button(
+                  $r(
+                    'app.string.files_show_more',
+                    this.visibleDirectoryEntries.length,
+                    this.allDirectoryEntries.length
+                  ),
+                  { type: ButtonType.Capsule, stateEffect: true }
+                )
+                  .attributeModifier(
+                    orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft)
+                  )
+                  .width('100%')
+                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                  .margin({ top: OrbitTokens.SPACE_XS })
+                  .onClick(() => {
+                    this.visibleLimit += 250;
+                  })
+              }
+            }
+          }
+          .width('100%')
+          .layoutWeight(1)
+          .cachedCount(6)
+          .padding({
+            left: OrbitTokens.SPACE_MD,
+            right: OrbitTokens.SPACE_MD,
+            bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
+          })
+          .scrollBar(BarState.Auto)
+          .edgeEffect(EdgeEffect.Spring)
+          .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         }
-        .width('100%')
-        .layoutWeight(1)
-        .cachedCount(5)
-        .padding({
-          left: OrbitTokens.SPACE_MD,
-          right: OrbitTokens.SPACE_MD,
-          bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
-        })
-        .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.None)
-        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       }
+      .width('100%')
+      .height('100%')
+      .backgroundColor(this.store.palette.canvas)
     }
-    .width('100%')
-    .height('100%')
-    .backgroundColor(this.store.palette.canvas)
   }
 }
 
 /**
- * Scoped File Viewer & Concurrency-Safe Editor tab (`kind === 'file'`).
- * - P0-1: Binds read, edit buffer, save request, and response strictly to immutable
- *   `(hostId, cwd, path)` + monotonic `loadSeq`. Switching tabs immediately bumps `loadSeq`
- *   and clears stale `fileView` + edit state BEFORE any early return.
- * - P0-2: Only enables editing for full, writable, non-binary text (`isWorkspaceFileEditable`).
- *   Normal save sends `expected_etag` + `force: false`, surfaces conflict banner while preserving
- *   draft, and only uses `force: true` upon explicit user confirmation.
- * - P1-8: Restores Copy, Rename, Delete, syntax-highlighted lines, and truncated notice.
+ * Scoped File Viewer & Concurrency-Safe Editor tab (`kind === 'file'` or in-place inside `Files`).
+ * - BUG-007: True monospace font, horizontal scroll + wrap toggle, relative path & `< 返回`,
+ *   progressive `加载全文` preserving syntax highlighting, line numbers, and scroll position.
+ * - BUG-008: Accurate MIME/kind badge + real inline `<Image>` preview + tap for full-screen Lightbox.
+ * - BUG-010: Persists unsaved edit drafts per file & confirms before discarding unsaved edits.
+ * - Codex #5/#12: Preserves exact rename paths (no `.trim()`), chunk continuation on Markdown too.
  */
 @ComponentV2
 export struct OrbitScopedFileViewerTabView {
   @Param @Require tab: OrbitSidePanelTab;
   @Param scopeKey: string = '';
+  @Param inPlaceBackMode: boolean = false;
+  @Event onBackToFiles: () => void = () => {};
+  @Event onFileDeleted: () => void = () => {};
+  @Event onFileRenamed: (nextPath: string) => void = (_p: string) => {};
 
   @Local private fileView: WorkspaceFileViewDto | null = null;
   @Local private loadedTarget: OrbitFileTarget | null = null;
@@ -1926,7 +2582,12 @@ export struct OrbitScopedFileViewerTabView {
   @Local private renameInput: string = '';
   @Local private confirmDelete: boolean = false;
   @Local private cappedHighlight: HighlightedCodeDto | null = null;
+  @Local private visibleCodeLines: HighlightedLineDto[] = [];
+  @Local private totalLoadedLineCount: number = 0;
   @Local private showFullFile: boolean = false;
+  @Local private wrapLines: boolean = false;
+  @Local private codeMaxLineChars: number = 80;
+  @Local private codeViewportWidthVp: number = 340;
   @Local private loadingChunk: boolean = false;
   @Local private chunkConflictError: boolean = false;
   @Local private chunkBinaryTailLocked: boolean = false;
@@ -1938,6 +2599,8 @@ export struct OrbitScopedFileViewerTabView {
   private lastTarget: OrbitFileTarget | null = null;
   private loadSeq: number = 0;
   private disposed: boolean = false;
+  private codeScroller: Scroller = new Scroller();
+  private hCodeScroller: Scroller = new Scroller();
   @Local private store: OrbitHarmonyStore = orbitRuntime();
 
   private effectiveScopeKey(): string {
@@ -1956,6 +2619,13 @@ export struct OrbitScopedFileViewerTabView {
     };
   }
 
+  private draftStorageKeyFor(target: OrbitFileTarget | null): string {
+    if (target === null) {
+      return '';
+    }
+    return encodeSidePanelKeyTuple(['file_draft', target.hostId, target.cwd, target.path]);
+  }
+
   private targetsEqual(a: OrbitFileTarget | null, b: OrbitFileTarget | null): boolean {
     if (a === null || b === null) {
       return false;
@@ -1967,8 +2637,36 @@ export struct OrbitScopedFileViewerTabView {
     return this.targetsEqual(target, this.currentTarget());
   }
 
+  private navigateBackToFilesList(): void {
+    dismissHarmonyKeyboard(this.getUIContext());
+    if (this.inPlaceBackMode) {
+      this.onBackToFiles();
+      return;
+    }
+    const scope = this.effectiveScopeKey();
+    const tabs = this.store.sidePanelStore.activeSnapshot.tabs;
+    for (let i = 0; i < tabs.length; i++) {
+      if (tabs[i].kind === 'files') {
+        this.store.sidePanelStore.activate(tabs[i].tabId);
+        return;
+      }
+    }
+    const filesTab: OrbitSidePanelTab = {
+      tabId: `files:${scope}`,
+      kind: 'files',
+      hostId: this.tab.hostId,
+      agentId: this.tab.agentId,
+      cwd: this.tab.cwd,
+      path: null,
+      parentHostId: this.tab.parentHostId,
+      parentAgentId: this.tab.parentAgentId,
+      title: 'Files',
+      closable: true
+    };
+    this.store.sidePanelStore.openTabInScope(scope, filesTab, { source: 'user', activate: true });
+  }
+
   private resetForTargetSwitch(): void {
-    // Always invalidate in-flight reads/saves BEFORE any early return (P0-1 + R2-P0-1).
     this.loadSeq += 1;
     this.fileView = null;
     this.loadedTarget = null;
@@ -1983,7 +2681,10 @@ export struct OrbitScopedFileViewerTabView {
     this.renameInput = '';
     this.confirmDelete = false;
     this.cappedHighlight = null;
+    this.visibleCodeLines = [];
+    this.totalLoadedLineCount = 0;
     this.showFullFile = false;
+    this.codeMaxLineChars = 80;
     this.loadingChunk = false;
     this.chunkConflictError = false;
     this.chunkBinaryTailLocked = false;
@@ -1996,13 +2697,17 @@ export struct OrbitScopedFileViewerTabView {
     this.lastScopeKey = this.scopeKey;
     this.lastTabId = this.tab.tabId;
     this.lastTarget = this.currentTarget();
+    this.store.registerFileViewerBackHandler((): boolean => {
+      this.navigateBackToFilesList();
+      return true;
+    });
     void this.loadFile();
   }
 
   aboutToDisappear(): void {
-    // Invalidate all in-flight file reads/saves/renames/deletes when unmounted (P1-1).
     this.disposed = true;
     this.loadSeq += 1;
+    this.store.registerFileViewerBackHandler(null);
   }
 
   @Monitor('tab', 'scopeKey')
@@ -2037,6 +2742,11 @@ export struct OrbitScopedFileViewerTabView {
     return this.isTargetReady && this.fileView !== null && isWorkspaceFileEditable(this.fileView);
   }
 
+  @Computed
+  get hasDirtyEditDraft(): boolean {
+    return this.editing && this.fileView !== null && this.draftContent !== this.fileView.content;
+  }
+
   private formatBytes(bytes: number): string {
     if (bytes < 1024) {
       return `${bytes} B`;
@@ -2047,17 +2757,173 @@ export struct OrbitScopedFileViewerTabView {
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   }
 
-  private fastCountLines(text: string): number {
-    if (text.length === 0) {
-      return 0;
+  private resolveHeaderMetaBadge(view: WorkspaceFileViewDto): string {
+    const sizeStr = this.formatBytes(view.size_bytes);
+    if (view.content_kind === 'image') {
+      const mime = (view.mime_type ?? '').trim().toLowerCase();
+      let subtype = 'IMAGE';
+      if (mime.indexOf('/') >= 0) {
+        subtype = mime.substring(mime.indexOf('/') + 1).replace('+xml', '').toUpperCase();
+      } else {
+        const dot = view.path.lastIndexOf('.');
+        if (dot >= 0 && dot + 1 < view.path.length) {
+          subtype = view.path.substring(dot + 1).toUpperCase();
+        }
+      }
+      return `${subtype} · ${sizeStr}`;
     }
-    let newlines = 0;
-    for (let i = 0; i < text.length; i++) {
+    if (view.content_kind !== 'text') {
+      const label = (view.mime_type ?? view.content_kind).toUpperCase();
+      return `${label} · ${sizeStr}`;
+    }
+    const linesSuffix = this.totalLoadedLineCount > 0 ? ` · ${this.totalLoadedLineCount} 行` : '';
+    return `${view.language} · ${sizeStr}${linesSuffix}`;
+  }
+
+  private resolveImageDataUri(view: WorkspaceFileViewDto): string {
+    if (view.content_kind !== 'image' || view.truncated || view.content.length === 0) {
+      return '';
+    }
+    const mime = (view.mime_type !== null && view.mime_type.trim().length > 0)
+      ? view.mime_type.trim()
+      : 'image/png';
+    return `data:${mime};base64,${view.content}`;
+  }
+
+  private fastCountLinesAndMaxChars(text: string): [number, number] {
+    if (text.length === 0) {
+      return [0, 40];
+    }
+    let lines = 1;
+    let maxChars = 40;
+    let curChars = 0;
+    const len = text.length;
+    for (let i = 0; i < len; i++) {
       if (text.charCodeAt(i) === 10) {
-        newlines += 1;
+        if (curChars > maxChars) {
+          maxChars = curChars;
+        }
+        curChars = 0;
+        if (i < len - 1) {
+          lines += 1;
+        }
+      } else {
+        curChars += 1;
       }
     }
-    return text.charCodeAt(text.length - 1) === 10 ? newlines : newlines + 1;
+    if (curChars > maxChars) {
+      maxChars = curChars;
+    }
+    return [lines, maxChars];
+  }
+
+  private buildPlainCodeLines(content: string, fromIndex0: number, limitCount: number): HighlightedLineDto[] {
+    if (content.length === 0) {
+      return [];
+    }
+    const rawLines = content.split('\n');
+    if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '' && content.endsWith('\n')) {
+      rawLines.pop();
+    }
+    const end = limitCount > 0 ? Math.min(rawLines.length, fromIndex0 + limitCount) : rawLines.length;
+    const out: HighlightedLineDto[] = [];
+    for (let i = fromIndex0; i < end; i++) {
+      out.push({
+        line_number: i + 1,
+        tokens: [
+          {
+            text: rawLines[i],
+            fg_hex: '',
+            light_fg_hex: '',
+            bold: false,
+            italic: false
+          }
+        ]
+      });
+    }
+    return out;
+  }
+
+  private populateInitialCodeLines(view: WorkspaceFileViewDto): void {
+    const metrics = this.fastCountLinesAndMaxChars(view.content);
+    this.totalLoadedLineCount = metrics[0];
+    this.codeMaxLineChars = metrics[1];
+
+    if (view.content_kind !== 'text' || view.language.toLowerCase() === 'markdown' || view.content.length === 0) {
+      this.cappedHighlight = null;
+      this.visibleCodeLines = [];
+      return;
+    }
+
+    let highlighted: HighlightedLineDto[] = [];
+    let truncatedFlag = false;
+    if (view.highlighted_lines.length > 0) {
+      highlighted = view.highlighted_lines.length > 250
+        ? view.highlighted_lines.slice(0, 250)
+        : view.highlighted_lines;
+      truncatedFlag = view.highlight_truncated === true || this.totalLoadedLineCount > highlighted.length;
+    } else if (view.language.toLowerCase() !== 'text') {
+      const hl = this.store.highlightScopedWorkspaceCode(view.language, view.content, 250);
+      if (hl !== null && hl.lines.length > 0) {
+        highlighted = hl.lines;
+        truncatedFlag = hl.truncated || this.totalLoadedLineCount > highlighted.length;
+      }
+    }
+
+    if (highlighted.length === 0) {
+      // Plain text files (e.g. `.dockerignore`, `.env`, `LICENSE`): show numbered monospace lines.
+      highlighted = this.buildPlainCodeLines(view.content, 0, 400);
+      truncatedFlag = this.totalLoadedLineCount > highlighted.length;
+    }
+
+    this.visibleCodeLines = highlighted;
+    this.cappedHighlight = {
+      language: view.language,
+      lines: highlighted,
+      total_lines: Math.max(this.totalLoadedLineCount, highlighted.length),
+      total_lines_exact: !view.truncated,
+      truncated: truncatedFlag
+    };
+    this.showFullFile = !truncatedFlag;
+  }
+
+  private expandFullCodeLinesInPlace(): void {
+    if (this.fileView === null || this.fileView.content_kind !== 'text') {
+      return;
+    }
+    const view = this.fileView;
+    const metrics = this.fastCountLinesAndMaxChars(view.content);
+    this.totalLoadedLineCount = metrics[0];
+    this.codeMaxLineChars = metrics[1];
+
+    // Preserve syntax highlighting up to 1,500 lines and append remaining lines with line numbers
+    // into the SAME virtualized List so scroll offset and highlighting are NEVER lost (BUG-007).
+    let baseHighlighted: HighlightedLineDto[] = this.visibleCodeLines;
+    if (view.language.toLowerCase() !== 'text') {
+      const expandedHl = this.store.highlightScopedWorkspaceCode(view.language, view.content, 1500);
+      if (expandedHl !== null && expandedHl.lines.length >= baseHighlighted.length) {
+        baseHighlighted = expandedHl.lines;
+      }
+    }
+    let fullLines: HighlightedLineDto[] = baseHighlighted;
+    if (this.totalLoadedLineCount > baseHighlighted.length) {
+      const tail = this.buildPlainCodeLines(view.content, baseHighlighted.length, 0);
+      fullLines = baseHighlighted.concat(tail);
+    }
+    this.visibleCodeLines = fullLines;
+    this.showFullFile = true;
+    this.cappedHighlight = {
+      language: view.language,
+      lines: fullLines,
+      total_lines: Math.max(this.totalLoadedLineCount, fullLines.length),
+      total_lines_exact: !view.truncated,
+      truncated: false
+    };
+  }
+
+  private computedCodeContentWidthVp(): number {
+    const needed = Math.round(this.codeMaxLineChars * 7.6 + 76);
+    return Math.max(this.codeViewportWidthVp, Math.min(2600, needed));
   }
 
   private get canLoadNextChunk(): boolean {
@@ -2097,6 +2963,7 @@ export struct OrbitScopedFileViewerTabView {
 
     this.loading = true;
     this.cappedHighlight = null;
+    this.visibleCodeLines = [];
     this.showFullFile = false;
     const view = await this.store.readScopedWorkspaceFile(target.hostId, target.cwd, target.path);
     if (!this.disposed && seq === this.loadSeq && this.matchesCurrentTarget(target)) {
@@ -2106,29 +2973,20 @@ export struct OrbitScopedFileViewerTabView {
         this.loadedByteOffset = view.next_offset_bytes !== undefined && view.next_offset_bytes > 0
           ? view.next_offset_bytes
           : view.content.length;
-      }
-      if (
-        view !== null &&
-        view.content_kind === 'text' &&
-        view.language.toLowerCase() !== 'markdown' &&
-        view.content.length > 0
-      ) {
-        // P1-2 / R2-P1-3: Reuse bounded pre-highlighted prefix already computed on the async worker
-        // thread, preserving `highlight_truncated` when per-line/total byte budgets clipped a line.
-        if (view.highlighted_lines.length > 0) {
-          const previewLines = view.highlighted_lines.length > 250
-            ? view.highlighted_lines.slice(0, 250)
-            : view.highlighted_lines;
-          const totalLines = this.fastCountLines(view.content);
-          this.cappedHighlight = {
-            language: view.language,
-            lines: previewLines,
-            total_lines: Math.max(totalLines, previewLines.length),
-            total_lines_exact: !view.truncated,
-            truncated: view.highlight_truncated === true || totalLines > previewLines.length
+        this.populateInitialCodeLines(view);
+        // Restore unsaved edit draft automatically if user switched tabs and returned (BUG-010).
+        const savedDraft = this.store.getFileEditDraft(this.draftStorageKeyFor(target));
+        if (savedDraft !== null && isWorkspaceFileEditable(view)) {
+          this.editingTarget = {
+            hostId: target.hostId,
+            cwd: target.cwd,
+            path: target.path
           };
-        } else if (view.language.toLowerCase() !== 'text') {
-          this.cappedHighlight = this.store.highlightScopedWorkspaceCode(view.language, view.content, 250);
+          this.editingEtag = view.etag !== undefined && view.etag !== null && view.etag.length > 0
+            ? view.etag
+            : null;
+          this.draftContent = savedDraft;
+          this.editing = true;
         }
       }
       this.loading = false;
@@ -2160,8 +3018,6 @@ export struct OrbitScopedFileViewerTabView {
       this.store.showToastResource($r('app.string.files_chunk_load_failed'), true, res.errorDetail);
       return;
     }
-    // R2-P0-C: Strictly validate continuation chunk content kind, ETag, offset continuity, and
-    // raw-byte forward progress before merging; any binary tail or mismatch locks read-only.
     const mergeRes = mergeWorkspaceFileChunk(
       this.fileView,
       offset,
@@ -2186,29 +3042,7 @@ export struct OrbitScopedFileViewerTabView {
       }
       return;
     }
-    if (this.cappedHighlight !== null) {
-      const totalLines = this.fastCountLines(mergeRes.mergedView.content);
-      this.cappedHighlight = {
-        language: this.cappedHighlight.language,
-        lines: this.cappedHighlight.lines,
-        total_lines: Math.max(totalLines, this.cappedHighlight.lines.length),
-        total_lines_exact: !mergeRes.mergedView.truncated,
-        truncated: this.cappedHighlight.truncated ||
-          mergeRes.mergedView.highlight_truncated === true ||
-          totalLines > this.cappedHighlight.lines.length
-      };
-    }
-    this.showFullFile = true;
-  }
-
-  private effectiveHighlightedLines(): HighlightedLineDto[] {
-    if (this.showFullFile) {
-      return [];
-    }
-    if (this.cappedHighlight !== null && this.cappedHighlight.lines.length > 0) {
-      return this.cappedHighlight.lines;
-    }
-    return this.fileView !== null ? this.fileView.highlighted_lines : [];
+    this.expandFullCodeLinesInPlace();
   }
 
   private tokenColorForTheme(tok: HighlightedTokenDto): ResourceColor {
@@ -2231,11 +3065,42 @@ export struct OrbitScopedFileViewerTabView {
     this.editingEtag = this.fileView.etag !== undefined && this.fileView.etag !== null && this.fileView.etag.length > 0
       ? this.fileView.etag
       : null;
-    this.draftContent = this.fileView.content;
+    const saved = this.store.getFileEditDraft(this.draftStorageKeyFor(this.loadedTarget));
+    this.draftContent = saved !== null ? saved : this.fileView.content;
     this.conflictNotice = '';
     this.showRenameForm = false;
     this.confirmDelete = false;
     this.editing = true;
+  }
+
+  private requestCancelEdit(): void {
+    const finishCancel = (): void => {
+      this.store.setFileEditDraft(this.draftStorageKeyFor(this.editingTarget ?? this.loadedTarget), null);
+      this.editing = false;
+      this.editingTarget = null;
+      this.conflictNotice = '';
+    };
+    if (!this.hasDirtyEditDraft) {
+      finishCancel();
+      return;
+    }
+    this.getUIContext().showAlertDialog({
+      title: $r('app.string.sidepanel_unsaved_title'),
+      message: $r('app.string.sidepanel_unsaved_message'),
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: {
+        value: $r('app.string.sidepanel_keep_editing'),
+        action: () => {}
+      },
+      secondaryButton: {
+        value: $r('app.string.sidepanel_discard_changes'),
+        fontColor: this.store.palette.statusDanger,
+        action: () => {
+          finishCancel();
+        }
+      }
+    });
   }
 
   private async saveFile(forceOverwrite: boolean): Promise<void> {
@@ -2270,13 +3135,13 @@ export struct OrbitScopedFileViewerTabView {
     }
     this.saving = false;
     if (outcome.conflict) {
-      // Preserve draft & edit mode so user can inspect, reload disk, or explicitly overwrite (P0-2).
       this.conflictNotice = outcome.errorMessage.length > 0
         ? outcome.errorMessage
         : 'File changed on host since it was opened.';
       return;
     }
     if (outcome.ok) {
+      this.store.setFileEditDraft(this.draftStorageKeyFor(target), null);
       this.editing = false;
       this.editingTarget = null;
       this.editingEtag = null;
@@ -2290,8 +3155,9 @@ export struct OrbitScopedFileViewerTabView {
       return;
     }
     const target = this.currentTarget();
-    const nextPath = this.renameInput.trim();
-    if (nextPath.length === 0 || nextPath === target.path) {
+    // Preserve exact rename path (only reject whitespace-only input; Codex #5).
+    const nextPath = this.renameInput;
+    if (nextPath.trim().length === 0 || nextPath === target.path) {
       this.showRenameForm = false;
       return;
     }
@@ -2311,20 +3177,24 @@ export struct OrbitScopedFileViewerTabView {
     this.saving = false;
     if (ok) {
       this.showRenameForm = false;
-      const renamedTab: OrbitSidePanelTab = {
-        tabId: canonicalFileTabId(target.hostId, target.cwd, nextPath),
-        kind: 'file',
-        hostId: target.hostId,
-        agentId: originAgentId,
-        cwd: originCwd,
-        path: nextPath,
-        parentHostId: originParentHostId,
-        parentAgentId: originParentAgentId,
-        title: basenameOfPath(nextPath),
-        closable: true
-      };
-      this.store.sidePanelStore.openTabInScope(originScopeKey, renamedTab, { source: 'user', activate: true });
-      this.store.sidePanelStore.closeTabInScope(originScopeKey, oldTabId);
+      if (this.inPlaceBackMode) {
+        this.onFileRenamed(nextPath);
+      } else {
+        const renamedTab: OrbitSidePanelTab = {
+          tabId: canonicalFileTabId(target.hostId, target.cwd, nextPath),
+          kind: 'file',
+          hostId: target.hostId,
+          agentId: originAgentId,
+          cwd: originCwd,
+          path: nextPath,
+          parentHostId: originParentHostId,
+          parentAgentId: originParentAgentId,
+          title: basenameOfPath(nextPath),
+          closable: true
+        };
+        this.store.sidePanelStore.openTabInScope(originScopeKey, renamedTab, { source: 'user', activate: true });
+        this.store.sidePanelStore.closeTabInScope(originScopeKey, oldTabId);
+      }
     }
   }
 
@@ -2343,15 +3213,128 @@ export struct OrbitScopedFileViewerTabView {
     }
     this.saving = false;
     if (ok) {
+      this.store.setFileEditDraft(this.draftStorageKeyFor(target), null);
       this.confirmDelete = false;
-      this.store.sidePanelStore.closeTabInScope(originScopeKey, oldTabId);
+      if (this.inPlaceBackMode) {
+        this.onFileDeleted();
+      } else {
+        this.store.sidePanelStore.closeTabInScope(originScopeKey, oldTabId);
+      }
+    }
+  }
+
+  @Builder
+  private renderChunkAndTruncatedBanner() {
+    if (this.fileView !== null) {
+      if (this.chunkConflictError) {
+        Row({ space: OrbitTokens.SPACE_XS }) {
+          Text($r('app.string.files_chunk_etag_conflict'))
+            .attributeModifier(orbitTextMeta(this.store.palette.statusDanger))
+            .layoutWeight(1)
+          Button($r('app.string.files_reload_disk'), { type: ButtonType.Capsule, stateEffect: true })
+            .attributeModifier(orbitButtonMeta(this.store.palette.onAccent, this.store.palette.statusDanger))
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+            .onClick(() => {
+              void this.loadFile();
+            })
+        }
+        .width('100%')
+        .padding({
+          left: OrbitTokens.SPACE_MD,
+          right: OrbitTokens.SPACE_MD,
+          top: OrbitTokens.SPACE_XS,
+          bottom: OrbitTokens.SPACE_XS
+        })
+        .backgroundColor(this.store.palette.statusDangerSoft)
+        .alignItems(VerticalAlign.Center)
+      } else if (this.chunkBinaryTailLocked || this.chunkSequenceLocked) {
+        Row({ space: OrbitTokens.SPACE_XS }) {
+          Text(
+            this.chunkBinaryTailLocked
+              ? $r('app.string.files_chunk_binary_tail_locked')
+              : $r('app.string.files_chunk_incomplete_locked')
+          )
+            .attributeModifier(orbitTextMeta(this.store.palette.statusWarning))
+            .layoutWeight(1)
+        }
+        .width('100%')
+        .padding({
+          left: OrbitTokens.SPACE_MD,
+          right: OrbitTokens.SPACE_MD,
+          top: OrbitTokens.SPACE_XS,
+          bottom: OrbitTokens.SPACE_XS
+        })
+        .backgroundColor(this.store.palette.statusWarningSoft)
+        .alignItems(VerticalAlign.Center)
+      } else if (this.fileView.truncated) {
+        Row({ space: OrbitTokens.SPACE_XS }) {
+          Text(
+            this.canLoadNextChunk || this.loadingChunk
+              ? $r(
+                  'app.string.files_source_truncated_banner',
+                  this.formatBytes(this.loadedByteOffset),
+                  this.formatBytes(this.fileView.size_bytes)
+                )
+              : $r(
+                  'app.string.files_chunk_limit_reached',
+                  this.formatBytes(this.loadedByteOffset),
+                  this.formatBytes(this.fileView.size_bytes)
+                )
+          )
+            .attributeModifier(orbitTextMeta(this.store.palette.statusWarning))
+            .layoutWeight(1)
+          if (this.canLoadNextChunk || this.loadingChunk) {
+            Button(
+              this.loadingChunk
+                ? $r('app.string.files_loading_chunk')
+                : $r('app.string.files_load_next_chunk'),
+              { type: ButtonType.Capsule, stateEffect: true }
+            )
+              .attributeModifier(
+                orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft)
+              )
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+              .enabled(!this.loadingChunk)
+              .onClick(() => {
+                void this.loadNextFileChunk();
+              })
+          }
+        }
+        .width('100%')
+        .padding({
+          left: OrbitTokens.SPACE_MD,
+          right: OrbitTokens.SPACE_MD,
+          top: OrbitTokens.SPACE_XS,
+          bottom: OrbitTokens.SPACE_XS
+        })
+        .backgroundColor(this.store.palette.subtleSurface)
+        .alignItems(VerticalAlign.Center)
+      }
     }
   }
 
   build() {
     Column({ space: OrbitTokens.SPACE_XS }) {
-      // Top file header & primary action bar
+      // Top file header with `< 返回`, basename, relative path & primary action bar
       Row({ space: OrbitTokens.SPACE_XS }) {
+        Button({ type: ButtonType.Circle, stateEffect: true }) {
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_chevron_left'),
+            iconSize: 16,
+            iconColor: this.store.palette.iconPrimary
+          })
+        }
+        .width(OrbitTokens.HIT_COMPACT)
+        .height(OrbitTokens.HIT_COMPACT)
+        .padding(0)
+        .backgroundColor(this.store.palette.subtleSurface)
+        .accessibilityText($r('app.string.files_back_to_list'))
+        .onClick(() => {
+          this.navigateBackToFilesList();
+        })
+
         Column({ space: 2 }) {
           Text(this.tab.path !== null && this.tab.path.length > 0 ? basenameOfPath(this.tab.path) : this.tab.title)
             .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
@@ -2359,8 +3342,8 @@ export struct OrbitScopedFileViewerTabView {
             .textOverflow({ overflow: TextOverflow.Ellipsis })
           Text(
             this.isTargetReady && this.fileView !== null
-              ? `${this.fileView.language} · ${this.formatBytes(this.fileView.size_bytes)}`
-              : (this.tab.path !== null ? this.tab.path : '')
+              ? this.resolveHeaderMetaBadge(this.fileView)
+              : (this.tab.path !== null ? middleEllipsizePath(this.tab.path, 38) : '')
           )
             .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
             .maxLines(1)
@@ -2373,18 +3356,19 @@ export struct OrbitScopedFileViewerTabView {
           if (this.editing) {
             Button($r('app.string.action_cancel'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
-              .height(30)
-              .padding({ left: 10, right: 10 })
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
               .enabled(!this.saving)
               .onClick(() => {
-                this.editing = false;
-                this.editingTarget = null;
-                this.conflictNotice = '';
+                this.requestCancelEdit();
               })
-            Button(this.saving ? 'Saving…' : 'Save', { type: ButtonType.Capsule, stateEffect: true })
+            Button(
+              this.saving ? $r('app.string.action_saving') : $r('app.string.action_save'),
+              { type: ButtonType.Capsule, stateEffect: true }
+            )
               .attributeModifier(orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
-              .height(30)
-              .padding({ left: 10, right: 10 })
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
               .enabled(!this.saving)
               .onClick(() => {
                 void this.saveFile(false);
@@ -2393,26 +3377,28 @@ export struct OrbitScopedFileViewerTabView {
             if (this.canEditCurrentFile) {
               Button($r('app.string.action_edit'), { type: ButtonType.Capsule, stateEffect: true })
                 .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface))
-                .height(30)
-                .padding({ left: 10, right: 10 })
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
                 .onClick(() => {
                   this.beginEdit();
                 })
             }
-            Button($r('app.string.files_action_quote'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft))
-              .height(30)
-              .padding({ left: 10, right: 10 })
-              .onClick(() => {
-                if (this.isTargetReady && this.fileView !== null && this.loadedTarget !== null) {
-                  this.store.quoteScopedFileIntoComposer(
-                    this.loadedTarget.hostId,
-                    this.loadedTarget.cwd,
-                    this.fileView.path,
-                    this.fileView.content
-                  );
-                }
-              })
+            if (this.fileView.content_kind === 'text') {
+              Button($r('app.string.files_action_quote'), { type: ButtonType.Capsule, stateEffect: true })
+                .attributeModifier(orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft))
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+                .onClick(() => {
+                  if (this.isTargetReady && this.fileView !== null && this.loadedTarget !== null) {
+                    this.store.quoteScopedFileIntoComposer(
+                      this.loadedTarget.hostId,
+                      this.loadedTarget.cwd,
+                      this.fileView.path,
+                      this.fileView.content
+                    );
+                  }
+                })
+            }
           }
         }
       }
@@ -2420,63 +3406,94 @@ export struct OrbitScopedFileViewerTabView {
       .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_SM })
       .alignItems(VerticalAlign.Center)
 
-      // Secondary file actions: Copy, Rename, Delete, Reload
+      // Relative directory path breadcrumb subtitle
+      if (this.tab.path !== null && this.tab.path.indexOf('/') >= 0) {
+        Text(middleEllipsizePath(this.tab.path, 52))
+          .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+      }
+
+      // Secondary file actions: Copy, Wrap toggle, Rename, Delete, Reload
       if (this.isTargetReady && this.fileView !== null && !this.editing) {
-        Row({ space: OrbitTokens.SPACE_XS }) {
-          if (this.fileView.content_kind === 'text') {
-            Button($r('app.string.action_copy'), { type: ButtonType.Capsule, stateEffect: true })
+        Scroll() {
+          Row({ space: OrbitTokens.SPACE_XS }) {
+            if (this.fileView.content_kind === 'text') {
+              Button($r('app.string.action_copy'), { type: ButtonType.Capsule, stateEffect: true })
+                .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+                .onClick(() => {
+                  if (this.isTargetReady && this.fileView !== null) {
+                    this.store.copyToClipboard(this.fileView.content, `Copied ${basenameOfPath(this.fileView.path)}`);
+                  }
+                })
+
+              if (this.fileView.language.toLowerCase() !== 'markdown') {
+                Button(
+                  this.wrapLines ? $r('app.string.files_code_nowrap') : $r('app.string.files_code_wrap'),
+                  { type: ButtonType.Capsule, stateEffect: true }
+                )
+                  .attributeModifier(
+                    orbitButtonMeta(
+                      this.wrapLines ? this.store.palette.accentPrimary : this.store.palette.fgSecondary,
+                      this.wrapLines ? this.store.palette.accentPrimarySoft : this.store.palette.subtleSurface
+                    )
+                  )
+                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                  .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+                  .onClick(() => {
+                    this.wrapLines = !this.wrapLines;
+                  })
+              }
+            }
+
+            Button($r('app.string.action_rename'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
-              .height(28)
-              .padding({ left: 10, right: 10 })
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+              .enabled(!this.saving)
               .onClick(() => {
-                if (this.isTargetReady && this.fileView !== null) {
-                  this.store.copyToClipboard(this.fileView.content, `Copied ${basenameOfPath(this.fileView.path)}`);
-                }
+                this.renameInput = this.tab.path !== null ? this.tab.path : '';
+                this.showRenameForm = !this.showRenameForm;
+                this.confirmDelete = false;
               })
-          }
 
-          Button($r('app.string.action_rename'), { type: ButtonType.Capsule, stateEffect: true })
-            .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
-            .height(28)
-            .padding({ left: 10, right: 10 })
-            .enabled(!this.saving)
+            Button($r('app.string.action_delete'), { type: ButtonType.Capsule, stateEffect: true })
+              .attributeModifier(orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft))
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+              .enabled(!this.saving)
+              .onClick(() => {
+                this.confirmDelete = !this.confirmDelete;
+                this.showRenameForm = false;
+              })
+
+            Button({ type: ButtonType.Circle, stateEffect: true }) {
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_refresh_cw'),
+                iconSize: 15,
+                iconColor: this.store.palette.iconPrimary
+              })
+            }
+            .width(OrbitTokens.HIT_COMPACT)
+            .height(OrbitTokens.HIT_COMPACT)
+            .padding(0)
+            .backgroundColor(this.store.palette.subtleSurface)
+            .accessibilityText($r('app.string.files_reload_file_aria'))
             .onClick(() => {
-              this.renameInput = this.tab.path !== null ? this.tab.path : '';
-              this.showRenameForm = !this.showRenameForm;
-              this.confirmDelete = false;
-            })
-
-          Button($r('app.string.action_delete'), { type: ButtonType.Capsule, stateEffect: true })
-            .attributeModifier(orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft))
-            .height(28)
-            .padding({ left: 10, right: 10 })
-            .enabled(!this.saving)
-            .onClick(() => {
-              this.confirmDelete = !this.confirmDelete;
-              this.showRenameForm = false;
-            })
-
-          Blank()
-
-          Button({ type: ButtonType.Circle, stateEffect: true }) {
-            OrbitIcon({
-              icon: $r('app.media.ic_lucide_refresh_cw'),
-              iconSize: 14,
-              iconColor: this.store.palette.iconPrimary
+              void this.loadFile();
             })
           }
-          .width(28)
-          .height(28)
-          .padding(0)
-          .backgroundColor(this.store.palette.subtleSurface)
-          .accessibilityText($r('app.string.files_reload_file_aria'))
-          .onClick(() => {
-            void this.loadFile();
-          })
+          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+          .alignItems(VerticalAlign.Center)
         }
+        .align(Alignment.Start)
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
         .width('100%')
-        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-        .alignItems(VerticalAlign.Center)
       }
 
       if (this.showRenameForm && this.isTargetReady) {
@@ -2485,7 +3502,7 @@ export struct OrbitScopedFileViewerTabView {
             .attributeModifier(
               orbitInputMono(this.store.palette.fgPrimary, this.store.palette.fgMuted, this.store.palette.recessed)
             )
-            .height(36)
+            .height(OrbitTokens.HIT_COMPACT)
             .borderRadius(OrbitTokens.RADIUS_MD)
             .layoutWeight(1)
             .onFocus(() => {
@@ -2499,8 +3516,8 @@ export struct OrbitScopedFileViewerTabView {
             })
           Button($r('app.string.action_confirm'), { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
-            .height(36)
-            .padding({ left: 12, right: 12 })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
             .enabled(!this.saving)
             .onClick(() => {
               void this.handleRename();
@@ -2512,20 +3529,20 @@ export struct OrbitScopedFileViewerTabView {
 
       if (this.confirmDelete && this.isTargetReady) {
         Row({ space: OrbitTokens.SPACE_XS }) {
-          Text(`Delete ${basenameOfPath(this.tab.path ?? '')}?`)
+          Text($r('app.string.files_confirm_delete', basenameOfPath(this.tab.path ?? '')))
             .attributeModifier(orbitTextMeta(this.store.palette.statusDanger, FontWeight.Medium))
             .layoutWeight(1)
           Button($r('app.string.action_cancel'), { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
-            .height(28)
-            .padding({ left: 10, right: 10 })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
             .onClick(() => {
               this.confirmDelete = false;
             })
           Button($r('app.string.action_delete'), { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(orbitButtonMeta(this.store.palette.onAccent, this.store.palette.statusDanger))
-            .height(28)
-            .padding({ left: 10, right: 10 })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
             .enabled(!this.saving)
             .onClick(() => {
               void this.handleDelete();
@@ -2546,10 +3563,11 @@ export struct OrbitScopedFileViewerTabView {
           Row({ space: OrbitTokens.SPACE_XS }) {
             Button($r('app.string.files_reload_disk'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.listCard))
-              .height(OrbitTokens.CONTROL_PILL_SM)
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
               .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
               .enabled(!this.saving)
               .onClick(() => {
+                this.store.setFileEditDraft(this.draftStorageKeyFor(this.loadedTarget), null);
                 this.editing = false;
                 this.editingTarget = null;
                 this.conflictNotice = '';
@@ -2557,7 +3575,7 @@ export struct OrbitScopedFileViewerTabView {
               })
             Button($r('app.string.files_overwrite_anyway'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonMeta(this.store.palette.onAccent, this.store.palette.statusDanger))
-              .height(OrbitTokens.CONTROL_PILL_SM)
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
               .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
               .enabled(!this.saving)
               .onClick(() => {
@@ -2572,20 +3590,21 @@ export struct OrbitScopedFileViewerTabView {
         .borderRadius(OrbitTokens.RADIUS_MD)
       }
 
-      // Truncated / Non-editable notices (P0-2)
+      // Truncated / Non-editable notices (localized; BUG-008 / BUG-021)
       if (this.isTargetReady && this.fileView !== null) {
-        if (this.fileView.truncated) {
-          Text($r('app.string.files_truncated_notice'))
-            .attributeModifier(orbitTextMeta(this.store.palette.statusWarning))
+        if (this.fileView.content_kind === 'image') {
+          Text($r('app.string.files_image_readonly_preview'))
+            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
             .width('100%')
             .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
         } else if (this.fileView.content_kind !== 'text') {
-          Text(
-            this.fileView.content_kind === 'image'
-              ? 'Image file (read-only preview)'
-              : 'Binary file cannot be edited in text mode'
-          )
+          Text($r('app.string.files_binary_readonly_notice'))
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+            .width('100%')
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+        } else if (this.fileView.truncated) {
+          Text($r('app.string.files_truncated_notice'))
+            .attributeModifier(orbitTextMeta(this.store.palette.statusWarning))
             .width('100%')
             .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
         } else if (this.fileView.writable !== true) {
@@ -2636,7 +3655,59 @@ export struct OrbitScopedFileViewerTabView {
           })
           .onChange((val: string) => {
             this.draftContent = val;
+            const key = this.draftStorageKeyFor(this.editingTarget ?? this.loadedTarget);
+            if (key.length > 0 && this.fileView !== null) {
+              this.store.setFileEditDraft(key, val !== this.fileView.content ? val : null);
+            }
           })
+      } else if (this.fileView.content_kind === 'image') {
+        // Real inline image preview + tap to open pinch-to-zoom Lightbox (BUG-008)
+        Column({ space: OrbitTokens.SPACE_MD }) {
+          if (this.resolveImageDataUri(this.fileView).length > 0) {
+            Column({ space: OrbitTokens.SPACE_SM }) {
+              Image(this.resolveImageDataUri(this.fileView))
+                .objectFit(ImageFit.Contain)
+                .width('100%')
+                .layoutWeight(1)
+                .borderRadius(OrbitTokens.RADIUS_MD)
+                .backgroundColor(this.store.palette.recessed)
+                .onClick(() => {
+                  if (this.fileView !== null) {
+                    const uri = this.resolveImageDataUri(this.fileView);
+                    if (uri.length > 0) {
+                      this.store.openImageViewerModal(uri, basenameOfPath(this.fileView.path));
+                    }
+                  }
+                })
+
+              Text($r('app.string.files_image_tap_lightbox'))
+                .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+            }
+            .width('100%')
+            .layoutWeight(1)
+            .padding(OrbitTokens.SPACE_MD)
+            .alignItems(HorizontalAlign.Center)
+          } else {
+            Column({ space: OrbitTokens.SPACE_SM }) {
+              Blank()
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_file_image'),
+                iconSize: 32,
+                iconColor: this.store.palette.fgMuted
+              })
+              Text(`${basenameOfPath(this.fileView.path)} · ${this.formatBytes(this.fileView.size_bytes)}`)
+                .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+              Text($r('app.string.files_image_too_large'))
+                .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+              Blank()
+            }
+            .width('100%')
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Center)
+          }
+        }
+        .width('100%')
+        .layoutWeight(1)
       } else if (this.fileView.content_kind !== 'text') {
         Column({ space: OrbitTokens.SPACE_SM }) {
           Blank()
@@ -2653,126 +3724,51 @@ export struct OrbitScopedFileViewerTabView {
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Center)
       } else if (this.fileView.markdown_blocks.length > 0 && this.fileView.language.toLowerCase() === 'markdown') {
-        Scroll() {
-          Column() {
-            RichMarkdownView({
-              blocks: this.fileView.markdown_blocks,
-              fallbackText: this.fileView.content
+        Column({ space: 0 }) {
+          this.renderChunkAndTruncatedBanner()
+          Scroll() {
+            Column() {
+              RichMarkdownView({
+                blocks: this.fileView.markdown_blocks,
+                fallbackText: this.fileView.content
+              })
+            }
+            .width('100%')
+            .padding({
+              left: OrbitTokens.SPACE_MD,
+              right: OrbitTokens.SPACE_MD,
+              top: OrbitTokens.SPACE_SM,
+              bottom: Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
             })
+            .alignItems(HorizontalAlign.Start)
           }
+          .align(Alignment.TopStart)
           .width('100%')
-          .padding({
-            left: OrbitTokens.SPACE_MD,
-            right: OrbitTokens.SPACE_MD,
-            bottom: Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
-          })
+          .layoutWeight(1)
+          .scrollBar(BarState.Auto)
+          .edgeEffect(EdgeEffect.Spring)
+          .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         }
         .width('100%')
         .layoutWeight(1)
-        .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.None)
-        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-      } else if (this.effectiveHighlightedLines().length > 0) {
+      } else {
+        // Unified persistent virtualized code viewer: monospace font, horizontal scroll OR wrap,
+        // preserved syntax highlighting, line numbers, and scroll position across `加载全文` (BUG-007).
         Column({ space: 0 }) {
-          if (this.chunkConflictError) {
-            Row({ space: OrbitTokens.SPACE_XS }) {
-              Text($r('app.string.files_chunk_etag_conflict'))
-                .attributeModifier(orbitTextMeta(this.store.palette.statusDanger))
-                .layoutWeight(1)
-              Button($r('app.string.files_reload_disk'), { type: ButtonType.Capsule, stateEffect: true })
-                .attributeModifier(orbitButtonMeta(this.store.palette.onAccent, this.store.palette.statusDanger))
-                .height(26)
-                .padding({ left: 10, right: 10 })
-                .onClick(() => {
-                  void this.loadFile();
-                })
-            }
-            .width('100%')
-            .padding({
-              left: OrbitTokens.SPACE_MD,
-              right: OrbitTokens.SPACE_MD,
-              top: OrbitTokens.SPACE_XS,
-              bottom: OrbitTokens.SPACE_XS
-            })
-            .backgroundColor(this.store.palette.statusDangerSoft)
-            .alignItems(VerticalAlign.Center)
-          } else if (this.chunkBinaryTailLocked || this.chunkSequenceLocked) {
-            Row({ space: OrbitTokens.SPACE_XS }) {
-              Text(
-                this.chunkBinaryTailLocked
-                  ? $r('app.string.files_chunk_binary_tail_locked')
-                  : $r('app.string.files_chunk_incomplete_locked')
-              )
-                .attributeModifier(orbitTextMeta(this.store.palette.statusWarning))
-                .layoutWeight(1)
-            }
-            .width('100%')
-            .padding({
-              left: OrbitTokens.SPACE_MD,
-              right: OrbitTokens.SPACE_MD,
-              top: OrbitTokens.SPACE_XS,
-              bottom: OrbitTokens.SPACE_XS
-            })
-            .backgroundColor(this.store.palette.statusWarningSoft)
-            .alignItems(VerticalAlign.Center)
-          } else if (this.fileView.truncated) {
-            Row({ space: OrbitTokens.SPACE_XS }) {
-              Text(
-                this.canLoadNextChunk || this.loadingChunk
-                  ? $r(
-                      'app.string.files_source_truncated_banner',
-                      this.formatBytes(this.loadedByteOffset),
-                      this.formatBytes(this.fileView.size_bytes)
-                    )
-                  : $r(
-                      'app.string.files_chunk_limit_reached',
-                      this.formatBytes(this.loadedByteOffset),
-                      this.formatBytes(this.fileView.size_bytes)
-                    )
-              )
-                .attributeModifier(orbitTextMeta(this.store.palette.statusWarning))
-                .layoutWeight(1)
-              if (this.canLoadNextChunk || this.loadingChunk) {
-                Button(
-                  this.loadingChunk
-                    ? $r('app.string.files_loading_chunk')
-                    : $r('app.string.files_load_next_chunk'),
-                  { type: ButtonType.Capsule, stateEffect: true }
-                )
-                  .attributeModifier(
-                    orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft)
-                  )
-                  .height(26)
-                  .padding({ left: 10, right: 10 })
-                  .enabled(!this.loadingChunk)
-                  .onClick(() => {
-                    void this.loadNextFileChunk();
-                  })
-              }
-            }
-            .width('100%')
-            .padding({
-              left: OrbitTokens.SPACE_MD,
-              right: OrbitTokens.SPACE_MD,
-              top: OrbitTokens.SPACE_XS,
-              bottom: OrbitTokens.SPACE_XS
-            })
-            .backgroundColor(this.store.palette.subtleSurface)
-            .alignItems(VerticalAlign.Center)
-          }
+          this.renderChunkAndTruncatedBanner()
 
-          if (this.cappedHighlight !== null && this.cappedHighlight.truncated) {
+          if (this.cappedHighlight !== null && this.cappedHighlight.truncated && !this.showFullFile) {
             Row({ space: OrbitTokens.SPACE_XS }) {
               Text(
                 this.cappedHighlight.total_lines_exact === false
                   ? $r(
                     'app.string.files_preview_capped_lower_bound',
-                    this.cappedHighlight.lines.length,
+                    this.visibleCodeLines.length,
                     this.cappedHighlight.total_lines
                   )
                   : $r(
                     'app.string.files_preview_capped',
-                    this.cappedHighlight.lines.length,
+                    this.visibleCodeLines.length,
                     this.cappedHighlight.total_lines
                   )
               )
@@ -2782,10 +3778,10 @@ export struct OrbitScopedFileViewerTabView {
                 .attributeModifier(
                   orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft)
                 )
-                .height(26)
-                .padding({ left: 10, right: 10 })
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
                 .onClick(() => {
-                  this.showFullFile = true;
+                  this.expandFullCodeLinesInPlace();
                 })
             }
             .width('100%')
@@ -2799,163 +3795,108 @@ export struct OrbitScopedFileViewerTabView {
             .alignItems(VerticalAlign.Center)
           }
 
-          List({ space: 2 }) {
-            Repeat<HighlightedLineDto>(this.effectiveHighlightedLines())
-              .each((ri: RepeatItem<HighlightedLineDto>) => {
-                ListItem() {
-                  Row({ space: OrbitTokens.SPACE_SM }) {
-                    Text(ri.item.line_number.toString().padStart(4, ' '))
-                      .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-                      .width(34)
-                      .textAlign(TextAlign.End)
-                    Text() {
-                      ForEach(
-                        ri.item.tokens,
-                        (tok: HighlightedTokenDto) => {
-                          Span(tok.text)
-                            .font(orbitSpanMonoFont(tok.bold ? FontWeight.Bold : FontWeight.Normal))
-                            .fontColor(this.tokenColorForTheme(tok))
-                        },
-                        (tok: HighlightedTokenDto, tIdx: number): string =>
-                          `${ri.item.line_number}_${tIdx}_${tok.text.length}`
-                      )
+          if (this.wrapLines) {
+            List({ space: 2, scroller: this.codeScroller }) {
+              Repeat<HighlightedLineDto>(this.visibleCodeLines)
+                .each((ri: RepeatItem<HighlightedLineDto>) => {
+                  ListItem() {
+                    Row({ space: OrbitTokens.SPACE_SM }) {
+                      Text(ri.item.line_number.toString().padStart(4, ' '))
+                        .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
+                        .width(38)
+                        .textAlign(TextAlign.End)
+                      Text() {
+                        ForEach(
+                          ri.item.tokens,
+                          (tok: HighlightedTokenDto) => {
+                            Span(tok.text)
+                              .font(orbitSpanMonoFont(tok.bold ? FontWeight.Bold : FontWeight.Normal))
+                              .fontColor(this.tokenColorForTheme(tok))
+                          },
+                          (tok: HighlightedTokenDto, tIdx: number): string =>
+                            `${ri.item.line_number}_${tIdx}_${tok.text.length}`
+                        )
+                      }
+                      .fontFamily(OrbitTokens.FAMILY_MONO)
+                      .copyOption(CopyOptions.LocalDevice)
+                      .layoutWeight(1)
                     }
-                    .copyOption(CopyOptions.LocalDevice)
-                    .layoutWeight(1)
+                    .width('100%')
+                    .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+                    .alignItems(VerticalAlign.Top)
                   }
-                  .width('100%')
-                  .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
-                  .alignItems(VerticalAlign.Top)
-                }
-              })
-              .key((ln: HighlightedLineDto): string => `shl_${fileTargetRenderSig(this.loadedTarget)}_${ln.line_number}`)
-              .virtualScroll()
-          }
-          .width('100%')
-          .layoutWeight(1)
-          .cachedCount(8)
-          .contentStartOffset(OrbitTokens.SPACE_SM)
-          .contentEndOffset(Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp))
-          .backgroundColor(this.store.palette.code)
-          .scrollBar(BarState.Auto)
-          .edgeEffect(EdgeEffect.None)
-          .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-        }
-        .width('100%')
-        .layoutWeight(1)
-      } else {
-        Column({ space: 0 }) {
-          if (this.chunkConflictError) {
-            Row({ space: OrbitTokens.SPACE_XS }) {
-              Text($r('app.string.files_chunk_etag_conflict'))
-                .attributeModifier(orbitTextMeta(this.store.palette.statusDanger))
-                .layoutWeight(1)
-              Button($r('app.string.files_reload_disk'), { type: ButtonType.Capsule, stateEffect: true })
-                .attributeModifier(orbitButtonMeta(this.store.palette.onAccent, this.store.palette.statusDanger))
-                .height(26)
-                .padding({ left: 10, right: 10 })
-                .onClick(() => {
-                  void this.loadFile();
                 })
+                .key((ln: HighlightedLineDto): string => `shl_${fileTargetRenderSig(this.loadedTarget)}_${ln.line_number}`)
+                .virtualScroll()
             }
             .width('100%')
-            .padding({
-              left: OrbitTokens.SPACE_MD,
-              right: OrbitTokens.SPACE_MD,
-              top: OrbitTokens.SPACE_XS,
-              bottom: OrbitTokens.SPACE_XS
-            })
-            .backgroundColor(this.store.palette.statusDangerSoft)
-            .alignItems(VerticalAlign.Center)
-          } else if (this.chunkBinaryTailLocked || this.chunkSequenceLocked) {
-            Row({ space: OrbitTokens.SPACE_XS }) {
-              Text(
-                this.chunkBinaryTailLocked
-                  ? $r('app.string.files_chunk_binary_tail_locked')
-                  : $r('app.string.files_chunk_incomplete_locked')
-              )
-                .attributeModifier(orbitTextMeta(this.store.palette.statusWarning))
-                .layoutWeight(1)
-            }
-            .width('100%')
-            .padding({
-              left: OrbitTokens.SPACE_MD,
-              right: OrbitTokens.SPACE_MD,
-              top: OrbitTokens.SPACE_XS,
-              bottom: OrbitTokens.SPACE_XS
-            })
-            .backgroundColor(this.store.palette.statusWarningSoft)
-            .alignItems(VerticalAlign.Center)
-          } else if (this.fileView.truncated) {
-            Row({ space: OrbitTokens.SPACE_XS }) {
-              Text(
-                $r(
-                  'app.string.files_showing_partial',
-                  this.formatBytes(this.loadedByteOffset),
-                  this.formatBytes(this.fileView.size_bytes)
-                )
-              )
-                .attributeModifier(orbitTextMeta(this.store.palette.statusWarning))
-                .layoutWeight(1)
-              if (this.canLoadNextChunk || this.loadingChunk) {
-                Button(
-                  this.loadingChunk
-                    ? $r('app.string.files_loading_chunk')
-                    : $r('app.string.files_load_next_chunk'),
-                  { type: ButtonType.Capsule, stateEffect: true }
-                )
-                  .attributeModifier(
-                    orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft)
-                  )
-                  .height(26)
-                  .padding({ left: 10, right: 10 })
-                  .enabled(!this.loadingChunk)
-                  .onClick(() => {
-                    void this.loadNextFileChunk();
+            .layoutWeight(1)
+            .cachedCount(10)
+            .contentStartOffset(OrbitTokens.SPACE_SM)
+            .contentEndOffset(Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp))
+            .backgroundColor(this.store.palette.code)
+            .scrollBar(BarState.Auto)
+            .edgeEffect(EdgeEffect.Spring)
+            .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+          } else {
+            Scroll(this.hCodeScroller) {
+              List({ space: 2, scroller: this.codeScroller }) {
+                Repeat<HighlightedLineDto>(this.visibleCodeLines)
+                  .each((ri: RepeatItem<HighlightedLineDto>) => {
+                    ListItem() {
+                      Row({ space: OrbitTokens.SPACE_SM }) {
+                        Text(ri.item.line_number.toString().padStart(4, ' '))
+                          .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
+                          .width(38)
+                          .textAlign(TextAlign.End)
+                        Text() {
+                          ForEach(
+                            ri.item.tokens,
+                            (tok: HighlightedTokenDto) => {
+                              Span(tok.text)
+                                .font(orbitSpanMonoFont(tok.bold ? FontWeight.Bold : FontWeight.Normal))
+                                .fontColor(this.tokenColorForTheme(tok))
+                            },
+                            (tok: HighlightedTokenDto, tIdx: number): string =>
+                              `${ri.item.line_number}_${tIdx}_${tok.text.length}`
+                          )
+                        }
+                        .fontFamily(OrbitTokens.FAMILY_MONO)
+                        .maxLines(1)
+                        .copyOption(CopyOptions.LocalDevice)
+                        .layoutWeight(1)
+                      }
+                      .width('100%')
+                      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_MD })
+                      .alignItems(VerticalAlign.Top)
+                    }
                   })
+                  .key((ln: HighlightedLineDto): string => `shl_${fileTargetRenderSig(this.loadedTarget)}_${ln.line_number}`)
+                  .virtualScroll()
               }
+              .width(this.computedCodeContentWidthVp())
+              .height('100%')
+              .cachedCount(10)
+              .contentStartOffset(OrbitTokens.SPACE_SM)
+              .contentEndOffset(Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp))
+              .backgroundColor(this.store.palette.code)
+              .scrollBar(BarState.Auto)
+              .edgeEffect(EdgeEffect.Spring)
+              .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
             }
+            .align(Alignment.TopStart)
+            .scrollable(ScrollDirection.Horizontal)
+            .scrollBar(BarState.Auto)
             .width('100%')
-            .padding({
-              left: OrbitTokens.SPACE_MD,
-              right: OrbitTokens.SPACE_MD,
-              top: OrbitTokens.SPACE_XS,
-              bottom: OrbitTokens.SPACE_XS
+            .layoutWeight(1)
+            .backgroundColor(this.store.palette.code)
+            .onAreaChange((_oldArea: Area, newArea: Area) => {
+              const w = Number(newArea.width);
+              if (w > 120 && Math.abs(w - this.codeViewportWidthVp) >= 4) {
+                this.codeViewportWidthVp = w;
+              }
             })
-            .backgroundColor(this.store.palette.subtleSurface)
-            .alignItems(VerticalAlign.Center)
-          } else if (this.showFullFile && this.cappedHighlight !== null) {
-            Row({ space: OrbitTokens.SPACE_XS }) {
-              Text(
-                this.cappedHighlight.total_lines_exact === false
-                  ? $r('app.string.files_showing_full_lower_bound', this.cappedHighlight.total_lines)
-                  : $r('app.string.files_showing_full', this.cappedHighlight.total_lines)
-              )
-                .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-                .layoutWeight(1)
-            }
-            .width('100%')
-            .padding({
-              left: OrbitTokens.SPACE_MD,
-              right: OrbitTokens.SPACE_MD,
-              top: OrbitTokens.SPACE_XS,
-              bottom: OrbitTokens.SPACE_XS
-            })
-            .backgroundColor(this.store.palette.subtleSurface)
           }
-          Scroll() {
-            Text(this.fileView.content)
-              .attributeModifier(orbitTextMono(this.store.palette.fgPrimary))
-              .copyOption(CopyOptions.LocalDevice)
-              .width('100%')
-              .padding(OrbitTokens.SPACE_MD)
-          }
-          .width('100%')
-          .layoutWeight(1)
-          .backgroundColor(this.store.palette.code)
-          .scrollBar(BarState.Auto)
-          .edgeEffect(EdgeEffect.None)
-          .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         }
         .width('100%')
         .layoutWeight(1)

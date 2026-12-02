@@ -386,69 +386,86 @@ export struct MarkdownTableBox {
 
   build() {
     Column() {
-      Scroll() {
-        Column() {
-          if (this.headers.length > 0) {
-            Row() {
+      Stack({ alignContent: Alignment.End }) {
+        Scroll() {
+          Column() {
+            if (this.headers.length > 0) {
+              Row() {
+                ForEach(
+                  this.colIndices,
+                  (cIdx: number) => {
+                    Row() {
+                      Text(cIdx < this.headers.length ? this.headers[cIdx] : '')
+                        .attributeModifier(
+                          orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Bold)
+                        )
+                        .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+                        .textAlign(alignmentToTextAlign(this.colAlignAt(cIdx)))
+                    }
+                    .width(cIdx < this.colWidths.length ? this.colWidths[cIdx] : 112)
+                    .padding({
+                      left: OrbitTokens.SPACE_MD,
+                      right: OrbitTokens.SPACE_MD,
+                      top: OrbitTokens.SPACE_SM,
+                      bottom: OrbitTokens.SPACE_SM
+                    })
+                    .border({
+                      width: {
+                        right: cIdx < this.colCount - 1 ? OrbitTokens.HAIRLINE : 0
+                      },
+                      color: ORBIT_COLOR.hairline
+                    })
+                    .justifyContent(alignmentToFlexAlign(this.colAlignAt(cIdx)))
+                    .alignItems(VerticalAlign.Center)
+                  },
+                  (cIdx: number): string => `th_${cIdx}`
+                )
+              }
+              .backgroundColor(ORBIT_COLOR.subtleSurface)
+              .border({
+                width: { bottom: this.effectiveRowModels.length > 0 ? 1 : 0 },
+                color: ORBIT_COLOR.borderDefault
+              })
+            }
+
+            Column() {
               ForEach(
-                this.colIndices,
-                (cIdx: number) => {
-                  Row() {
-                    Text(cIdx < this.headers.length ? this.headers[cIdx] : '')
-                      .attributeModifier(
-                        orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Bold)
-                      )
-                      .lineHeight(OrbitTokens.LINE_HEIGHT_META)
-                      .textAlign(alignmentToTextAlign(this.colAlignAt(cIdx)))
-                  }
-                  .width(cIdx < this.colWidths.length ? this.colWidths[cIdx] : 112)
-                  .padding({
-                    left: OrbitTokens.SPACE_MD,
-                    right: OrbitTokens.SPACE_MD,
-                    top: OrbitTokens.SPACE_SM,
-                    bottom: OrbitTokens.SPACE_SM
+                this.effectiveRowModels,
+                (rowModel: OrbitTableRowModel, rIdx: number) => {
+                  MarkdownTableRowView({
+                    rowModel: rowModel,
+                    rowIndex: rIdx,
+                    totalRows: this.effectiveRowModels.length,
+                    colIndices: this.colIndices,
+                    colWidths: this.colWidths,
+                    alignments: this.alignments
                   })
-                  .border({
-                    width: {
-                      right: cIdx < this.colCount - 1 ? OrbitTokens.HAIRLINE : 0
-                    },
-                    color: ORBIT_COLOR.hairline
-                  })
-                  .justifyContent(alignmentToFlexAlign(this.colAlignAt(cIdx)))
-                  .alignItems(VerticalAlign.Center)
                 },
-                (cIdx: number): string => `th_${cIdx}`
+                (rowModel: OrbitTableRowModel, rIdx: number): string => `${rowModel.rowKey}_${rIdx}`
               )
             }
-            .backgroundColor(ORBIT_COLOR.subtleSurface)
-            .border({
-              width: { bottom: this.effectiveRowModels.length > 0 ? 1 : 0 },
-              color: ORBIT_COLOR.borderDefault
-            })
-          }
-
-          Column() {
-            ForEach(
-              this.effectiveRowModels,
-              (rowModel: OrbitTableRowModel, rIdx: number) => {
-                MarkdownTableRowView({
-                  rowModel: rowModel,
-                  rowIndex: rIdx,
-                  totalRows: this.effectiveRowModels.length,
-                  colIndices: this.colIndices,
-                  colWidths: this.colWidths,
-                  alignments: this.alignments
-                })
-              },
-              (rowModel: OrbitTableRowModel, rIdx: number): string => `${rowModel.rowKey}_${rIdx}`
-            )
+            .alignItems(HorizontalAlign.Start)
           }
           .alignItems(HorizontalAlign.Start)
         }
-        .alignItems(HorizontalAlign.Start)
+        .align(Alignment.TopStart)
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Auto)
+        .width('100%')
+
+        // Subtle horizontal-scroll edge hint on wide tables (BUG-024)
+        Row()
+          .width(18)
+          .height('100%')
+          .hitTestBehavior(HitTestMode.None)
+          .linearGradient({
+            direction: GradientDirection.Left,
+            colors: [
+              [ORBIT_COLOR.listCard, 0.0],
+              [$r('app.color.orbit_surface_raised_transparent'), 1.0]
+            ]
+          })
       }
-      .scrollable(ScrollDirection.Horizontal)
-      .scrollBar(BarState.Auto)
       .width('100%')
     }
     .width('100%')
@@ -615,6 +632,7 @@ export struct CodeHighlightBox {
         .alignItems(HorizontalAlign.Start)
         .padding(OrbitTokens.SPACE_MD)
       }
+      .align(Alignment.TopStart)
       .scrollable(ScrollDirection.Horizontal)
       .scrollBar(BarState.Auto)
       .width('100%')
@@ -643,12 +661,12 @@ export struct OrbitMathBlockCard {
     if (this.block.mathUnicode.length > 0) {
       Column({ space: OrbitTokens.SPACE_XS }) {
         Row({ space: OrbitTokens.SPACE_XS }) {
-          Text('公式')
+          Text($r('app.string.math_block_label'))
             .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
           Blank()
           Button({ type: ButtonType.Capsule, stateEffect: true }) {
             Row({ space: 4 }) {
-              Text('展开')
+              Text($r('app.string.action_expand'))
                 .attributeModifier(orbitTextMeta(ORBIT_COLOR.accentPrimary, FontWeight.Medium))
               OrbitIcon({
                 icon: $r('app.media.ic_lucide_maximize_2'),
@@ -658,7 +676,7 @@ export struct OrbitMathBlockCard {
             }
             .alignItems(VerticalAlign.Center)
           }
-          .height(OrbitTokens.CONTROL_PILL_SM)
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
           .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
           .backgroundColor(ORBIT_COLOR.subtleSurface)
           .onClick(() => {
@@ -680,6 +698,7 @@ export struct OrbitMathBlockCard {
             .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, bottom: OrbitTokens.SPACE_MD })
             .copyOption(CopyOptions.LocalDevice)
         }
+        .align(Alignment.TopStart)
         .scrollable(ScrollDirection.Horizontal)
         .scrollBar(BarState.Auto)
         .width('100%')
@@ -693,7 +712,7 @@ export struct OrbitMathBlockCard {
     } else {
       Button({ type: ButtonType.Normal, stateEffect: true }) {
         Row({ space: OrbitTokens.SPACE_SM }) {
-          Text('公式')
+          Text($r('app.string.math_block_label'))
             .attributeModifier(orbitTextMeta(ORBIT_COLOR.accentPrimary, FontWeight.Bold))
             .padding({
               left: OrbitTokens.SPACE_SM,

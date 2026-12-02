@@ -145,7 +145,7 @@ export struct GitDiffSheet {
       const autoGen = isAutoCollapsedDiffPath(df.path);
       const collapsed = this.isFileCollapsed(df.path);
       rows.push({
-        key: `hdr_${df.path}_${collapsed ? 'c' : 'e'}_${df.additions}_${df.deletions}`,
+        key: `hdr_${df.path}_${df.additions}_${df.deletions}`,
         rowKind: 'file_header',
         filePath: df.path,
         additions: df.additions,
@@ -213,19 +213,21 @@ export struct GitDiffSheet {
   }
 
   private toggleCollapseExpandCode(): void {
-    if (this.allCodeCollapsed) {
-      this.manuallyCollapsedPaths = [];
-    } else {
-      const all = this.displayedDiffFiles;
-      const collapsed: string[] = [];
-      for (let i = 0; i < all.length; i++) {
-        if (!isAutoCollapsedDiffPath(all[i].path)) {
-          collapsed.push(all[i].path);
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
+      if (this.allCodeCollapsed) {
+        this.manuallyCollapsedPaths = [];
+      } else {
+        const all = this.displayedDiffFiles;
+        const collapsed: string[] = [];
+        for (let i = 0; i < all.length; i++) {
+          if (!isAutoCollapsedDiffPath(all[i].path)) {
+            collapsed.push(all[i].path);
+          }
         }
+        this.manuallyExpandedPaths = [];
+        this.manuallyCollapsedPaths = collapsed;
       }
-      this.manuallyExpandedPaths = [];
-      this.manuallyCollapsedPaths = collapsed;
-    }
+    });
     this.store.triggerHapticPreset('selection');
   }
 
@@ -237,17 +239,19 @@ export struct GitDiffSheet {
   }
 
   private toggleFileCollapsed(filePath: string): void {
-    if (isAutoCollapsedDiffPath(filePath)) {
-      const idx = this.manuallyExpandedPaths.indexOf(filePath);
-      this.manuallyExpandedPaths = idx < 0
-        ? this.manuallyExpandedPaths.concat([filePath])
-        : this.manuallyExpandedPaths.filter((p: string) => p !== filePath);
-    } else {
-      const idx = this.manuallyCollapsedPaths.indexOf(filePath);
-      this.manuallyCollapsedPaths = idx < 0
-        ? this.manuallyCollapsedPaths.concat([filePath])
-        : this.manuallyCollapsedPaths.filter((p: string) => p !== filePath);
-    }
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
+      if (isAutoCollapsedDiffPath(filePath)) {
+        const idx = this.manuallyExpandedPaths.indexOf(filePath);
+        this.manuallyExpandedPaths = idx < 0
+          ? this.manuallyExpandedPaths.concat([filePath])
+          : this.manuallyExpandedPaths.filter((p: string) => p !== filePath);
+      } else {
+        const idx = this.manuallyCollapsedPaths.indexOf(filePath);
+        this.manuallyCollapsedPaths = idx < 0
+          ? this.manuallyCollapsedPaths.concat([filePath])
+          : this.manuallyCollapsedPaths.filter((p: string) => p !== filePath);
+      }
+    });
     this.store.triggerHapticPreset('selection');
   }
 
@@ -255,7 +259,9 @@ export struct GitDiffSheet {
     if (this.uncappedPaths.indexOf(filePath) >= 0) {
       return;
     }
-    this.uncappedPaths = this.uncappedPaths.concat([filePath]);
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
+      this.uncappedPaths = this.uncappedPaths.concat([filePath]);
+    });
     this.store.triggerHapticPreset('selection');
   }
 

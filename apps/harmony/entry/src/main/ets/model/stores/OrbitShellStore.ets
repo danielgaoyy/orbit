@@ -15,13 +15,16 @@ export type OrbitModalRouteKind =
   | 'worktree_handoff'
   | 'workspace_scripts'
   | 'create_workspace_v2'
-  | 'rename_workspace';
+  | 'rename_workspace'
+  | 'rename_project';
 
 export interface OrbitModalRoute {
   kind: OrbitModalRouteKind;
   hostId?: string;
   agentId?: string;
   workspaceId?: string;
+  projectId?: string;
+  projectDirectories?: string[];
   cwd?: string;
   title?: string;
   initialPath?: string;

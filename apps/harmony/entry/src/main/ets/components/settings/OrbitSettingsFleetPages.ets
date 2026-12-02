@@ -41,6 +41,22 @@ interface HostsRowBinding {
   control: OrbitSettingsControlBinding;
 }
 
+function connectionStateResource(state: string, viaSsh: boolean): Resource {
+  if (state === 'online_direct') {
+    return viaSsh ? $r('app.string.conn_state_ssh_tunnel') : $r('app.string.conn_state_lan_direct');
+  }
+  if (state === 'online_relay') {
+    return $r('app.string.conn_state_e2ee_relay');
+  }
+  if (state === 'connecting_direct') {
+    return $r('app.string.conn_state_connecting');
+  }
+  if (state === 'connecting_relay') {
+    return $r('app.string.conn_state_relaying');
+  }
+  return $r('app.string.conn_state_offline');
+}
+
 @ComponentV2
 export struct OrbitSettingsHostsPage {
   @Event onSelectHostDetail: (hostId: string) => void = (_hostId: string) => {};
@@ -178,11 +194,19 @@ export struct OrbitSettingsHostsPage {
                         }
                         .alignItems(VerticalAlign.Center)
 
-                        Text(this.hostSummarySubtitle(entry.host))
-                          .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                          .maxLines(1)
-                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        Row({ space: 4 }) {
+                          Text(connectionStateResource(entry.host.connection_state, entry.host.via_ssh_tunnel))
+                            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                            .maxLines(1)
+                          if (entry.host.last_ping_ms !== null) {
+                            Text(`· ${entry.host.last_ping_ms} ms`)
+                              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                              .maxLines(1)
+                          }
+                        }
+                        .alignItems(VerticalAlign.Center)
                       }
                       .alignItems(HorizontalAlign.Start)
                       .layoutWeight(1)
@@ -314,7 +338,7 @@ export struct OrbitSettingsHostsPage {
                       )
                       .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                       .borderRadius(OrbitTokens.RADIUS_MD)
-                      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+                      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
                       .width('100%')
                       .accessibilityText($r('app.string.settings_fleet_relay_input_a11y'))
                       .onChange((val: string) => {
@@ -615,7 +639,7 @@ export struct OrbitSettingsHostDetailPage {
                   .borderRadius(4)
                   .backgroundColor(resolveHostStatusColor(this.host, this.store))
 
-                Text(formatConnectionStateLabel(this.host.connection_state, this.host.via_ssh_tunnel))
+                Text(connectionStateResource(this.host.connection_state, this.host.via_ssh_tunnel))
                   .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
                   .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                   .layoutWeight(1)
@@ -994,8 +1018,9 @@ export struct OrbitSettingsHostDetailPage {
                           Color.Transparent
                         )
                       )
-                      .constraintSize({ minHeight: 36 })
-                      .padding(0)
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .borderRadius(0)
+                      .padding({ left: 2, right: 2, top: 0, bottom: 0 })
                       .width('100%')
                       .accessibilityText($r('app.string.settings_host_display_name_a11y'))
                       .onChange((v: string) => {
@@ -1034,8 +1059,9 @@ export struct OrbitSettingsHostDetailPage {
                           Color.Transparent
                         )
                       )
-                      .constraintSize({ minHeight: 36 })
-                      .padding(0)
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .borderRadius(0)
+                      .padding({ left: 2, right: 2, top: 0, bottom: 0 })
                       .width('100%')
                       .accessibilityText($r('app.string.settings_host_direct_endpoint_a11y'))
                       .onChange((v: string) => {
@@ -1072,8 +1098,9 @@ export struct OrbitSettingsHostDetailPage {
                           Color.Transparent
                         )
                       )
-                      .constraintSize({ minHeight: 36 })
-                      .padding(0)
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .borderRadius(0)
+                      .padding({ left: 2, right: 2, top: 0, bottom: 0 })
                       .width('100%')
                       .accessibilityText($r('app.string.settings_host_relay_url_a11y'))
                       .onChange((v: string) => {
@@ -1292,7 +1319,8 @@ export struct OrbitSettingsPairHostPage {
                       )
                     )
                     .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                    .padding(0)
+                    .borderRadius(0)
+                    .padding({ left: 2, right: 2, top: 0, bottom: 0 })
                     .layoutWeight(1)
                     .accessibilityText($r('app.string.settings_pairing_uri_input_a11y'))
                     .onChange((val: string) => {
@@ -1657,7 +1685,7 @@ export struct OrbitSettingsCloudSyncPage {
                         )
                         .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                         .borderRadius(OrbitTokens.RADIUS_MD)
-                        .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+                        .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 0, bottom: 0 })
                         .layoutWeight(1)
                         .accessibilityText($r('app.string.settings_sync_link_uri_input_a11y'))
                         .onChange((val: string) => {
@@ -1808,7 +1836,7 @@ export struct OrbitSettingsCloudSyncPage {
                       )
                       .constraintSize({ minHeight: 42 })
                       .borderRadius(OrbitTokens.RADIUS_MD)
-                      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+                      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
                       .width('100%')
                       .accessibilityText($r('app.string.settings_sync_pat_input_a11y'))
                       .onChange((val: string) => {
@@ -1902,7 +1930,7 @@ export struct OrbitSettingsCloudSyncPage {
                       )
                       .constraintSize({ minHeight: 42 })
                       .borderRadius(OrbitTokens.RADIUS_MD)
-                      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+                      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 0, bottom: 0 })
                       .width('100%')
                       .accessibilityText($r('app.string.settings_sync_passphrase_input_a11y'))
                       .onChange((val: string) => {

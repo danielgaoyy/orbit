@@ -142,8 +142,9 @@ export struct PlanReviewCard {
           .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
           .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
           .onClick(() => {
-            this.getUIContext().animateTo(
-              OrbitTheme.resolveMotion(OrbitTheme.MOTION_UI, this.store.shellStore.reducedMotion),
+            OrbitTheme.animateDisclosure(
+              this.getUIContext(),
+              this.store.shellStore.reducedMotion,
               () => {
                 if (!this.isEditingPlan && this.editedMarkdown.length === 0) {
                   this.editedMarkdown = pending.plan_markdown;
@@ -179,6 +180,7 @@ export struct PlanReviewCard {
           .onChange((val: string) => {
             this.editedMarkdown = val;
           })
+          .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
       } else {
         Scroll() {
           Column() {
@@ -191,13 +193,15 @@ export struct PlanReviewCard {
           .padding(OrbitTokens.SPACE_SM)
           .alignItems(HorizontalAlign.Start)
         }
+        .align(Alignment.TopStart)
         .width('100%')
-        .constraintSize({ maxHeight: 240 })
+        .constraintSize({ maxHeight: 220 })
         .backgroundColor(this.store.palette.recessed)
         .borderRadius(OrbitTokens.RADIUS_MD)
         .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
         .clip(true)
         .scrollBar(BarState.Auto)
+        .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
       }
 
       // Optional revision feedback

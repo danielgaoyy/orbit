@@ -5,6 +5,35 @@ export interface CoreNotificationDto {
   agent_id?: string;
   cwd?: string;
   slot?: number;
+  scope_key?: string;
+}
+
+export const ORBIT_COMPOSER_DRAFT_NEW_SESSION_SCOPE: string = '__draft__';
+
+export interface ComposerDraftConfigDto {
+  provider?: string | null;
+  acp_agent_id?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  fast_mode?: boolean | null;
+  mode?: string | null;
+}
+
+export interface SyncedComposerDraftDto {
+  scope_key: string;
+  text: string;
+  config?: ComposerDraftConfigDto | null;
+  revision: number;
+  updated_at_ms: number;
+  origin_client_id?: string | null;
+}
+
+export interface SyncComposerDraftRequestDto {
+  host_id: string;
+  scope_key: string;
+  text: string;
+  config?: ComposerDraftConfigDto | null;
+  immediate: boolean;
 }
 
 export interface ClientProjectDto {
@@ -70,6 +99,7 @@ export interface HostCardDto {
   supports_server_queue?: boolean;
   supports_safe_queue_flush?: boolean;
   board_cas_supported?: boolean;
+  composer_draft_sync_supported?: boolean;
   is_local?: boolean;
   mesh_participate?: boolean;
 }
@@ -1702,6 +1732,7 @@ export interface TerminalScreenDto {
   cursor_row: number;
   cursor_col: number;
   rows_data: TerminalRowDto[];
+  scrollback_lines?: string[];
 }
 
 export interface TerminalScreenDeltaDto {
@@ -1713,6 +1744,7 @@ export interface TerminalScreenDeltaDto {
   cursor_row: number;
   cursor_col: number;
   changed_rows: TerminalRowDto[];
+  scrollback_lines?: string[];
 }
 
 export interface OrbitTerminalDeltaApplyResult {
@@ -1896,24 +1928,118 @@ export interface FlatDiffRowDto {
 
 export function formatProviderLabel(provider: string): string {
   const clean = provider.trim().toLowerCase();
-  if (clean === 'codex') {
+  if (clean === 'antigravity' || clean === 'agy') {
+    return 'Antigravity';
+  }
+  if (clean === 'codex' || clean === 'openai') {
     return 'Codex';
   }
-  if (clean === 'claude_code' || clean === 'claude') {
+  if (clean === 'claude_code' || clean === 'claude-code' || clean === 'claude') {
     return 'Claude Code';
   }
-  return 'Antigravity';
+  if (clean === 'opencode' || clean === 'open_code' || clean === 'open-code') {
+    return 'OpenCode';
+  }
+  if (clean === 'gemini_cli' || clean === 'gemini-cli' || clean === 'gemini') {
+    return 'Gemini CLI';
+  }
+  if (clean === 'cursor_agent' || clean === 'cursor-agent' || clean === 'cursor') {
+    return 'Cursor Agent';
+  }
+  if (clean === 'copilot' || clean === 'github_copilot' || clean === 'github-copilot' || clean === 'gh-copilot') {
+    return 'GitHub Copilot';
+  }
+  if (clean === 'goose') {
+    return 'Goose';
+  }
+  if (clean === 'pi' || clean === 'pi-coding-agent' || clean === 'pi_coding_agent') {
+    return 'Pi';
+  }
+  if (clean === 'kimi' || clean === 'kimi_cli' || clean === 'kimi-cli') {
+    return 'Kimi CLI';
+  }
+  if (clean === 'cline') {
+    return 'Cline';
+  }
+  if (clean === 'mistral_vibe' || clean === 'mistral-vibe' || clean === 'vibe' || clean === 'vibe_acp' || clean === 'vibe-acp') {
+    return 'Mistral Vibe';
+  }
+  if (clean === 'augment' || clean === 'auggie' || clean === 'augment_code' || clean === 'augment-code') {
+    return 'Augment';
+  }
+  if (clean === 'acp') {
+    return 'ACP Agent';
+  }
+  if (clean.startsWith('acp:')) {
+    const rawName = provider.trim().slice(4).trim();
+    if (rawName.length > 0) {
+      return rawName
+        .split(/[-_]+/)
+        .filter((seg: string): boolean => seg.length > 0)
+        .map((seg: string): string => seg.charAt(0).toUpperCase() + seg.slice(1))
+        .join(' ');
+    }
+    return 'ACP Agent';
+  }
+  if (clean.length === 0) {
+    return 'Antigravity';
+  }
+  return provider
+    .trim()
+    .split(/[-_]+/)
+    .filter((seg: string): boolean => seg.length > 0)
+    .map((seg: string): string => seg.charAt(0).toUpperCase() + seg.slice(1))
+    .join(' ');
 }
 
 export function formatProviderShortLabel(provider: string): string {
   const clean = provider.trim().toLowerCase();
-  if (clean === 'codex') {
+  if (clean === 'antigravity' || clean === 'agy') {
+    return 'AGY';
+  }
+  if (clean === 'codex' || clean === 'openai') {
     return 'Codex';
   }
-  if (clean === 'claude_code' || clean === 'claude') {
+  if (clean === 'claude_code' || clean === 'claude-code' || clean === 'claude') {
     return 'Claude';
   }
-  return 'AGY';
+  if (clean === 'opencode' || clean === 'open_code' || clean === 'open-code') {
+    return 'OpenCode';
+  }
+  if (clean === 'gemini_cli' || clean === 'gemini-cli' || clean === 'gemini') {
+    return 'Gemini';
+  }
+  if (clean === 'cursor_agent' || clean === 'cursor-agent' || clean === 'cursor') {
+    return 'Cursor';
+  }
+  if (clean === 'copilot' || clean === 'github_copilot' || clean === 'github-copilot' || clean === 'gh-copilot') {
+    return 'Copilot';
+  }
+  if (clean === 'goose') {
+    return 'Goose';
+  }
+  if (clean === 'pi' || clean === 'pi-coding-agent' || clean === 'pi_coding_agent') {
+    return 'Pi';
+  }
+  if (clean === 'kimi' || clean === 'kimi_cli' || clean === 'kimi-cli') {
+    return 'Kimi';
+  }
+  if (clean === 'cline') {
+    return 'Cline';
+  }
+  if (clean === 'mistral_vibe' || clean === 'mistral-vibe' || clean === 'vibe' || clean === 'vibe_acp' || clean === 'vibe-acp') {
+    return 'Vibe';
+  }
+  if (clean === 'augment' || clean === 'auggie' || clean === 'augment_code' || clean === 'augment-code') {
+    return 'Augment';
+  }
+  if (clean === 'acp' || clean.startsWith('acp:')) {
+    return 'ACP';
+  }
+  if (clean.length === 0) {
+    return 'AGY';
+  }
+  return formatProviderLabel(provider);
 }
 
 export function formatEffortLabel(effort: string | null | undefined): string {
@@ -3275,7 +3401,8 @@ export function applyTerminalScreenDelta(
         rows: delta.rows,
         cursor_row: delta.cursor_row,
         cursor_col: delta.cursor_col,
-        rows_data: nextRows
+        rows_data: nextRows,
+        scrollback_lines: delta.scrollback_lines !== undefined ? delta.scrollback_lines : []
       },
       revision: delta.revision,
       updatedRowCount: delta.changed_rows.length
@@ -3283,7 +3410,11 @@ export function applyTerminalScreenDelta(
   }
 
   if (delta.revision === prevRevision && delta.changed_rows.length === 0) {
-    if (prev.cursor_row === delta.cursor_row && prev.cursor_col === delta.cursor_col) {
+    if (
+      prev.cursor_row === delta.cursor_row &&
+      prev.cursor_col === delta.cursor_col &&
+      delta.scrollback_lines === undefined
+    ) {
       return {
         screen: prev,
         revision: prevRevision,
@@ -3296,7 +3427,10 @@ export function applyTerminalScreenDelta(
         rows: delta.rows,
         cursor_row: delta.cursor_row,
         cursor_col: delta.cursor_col,
-        rows_data: prev.rows_data
+        rows_data: prev.rows_data,
+        scrollback_lines: delta.scrollback_lines !== undefined
+          ? delta.scrollback_lines
+          : (prev.scrollback_lines ?? [])
       },
       revision: delta.revision,
       updatedRowCount: 0
@@ -3318,7 +3452,10 @@ export function applyTerminalScreenDelta(
       rows: delta.rows,
       cursor_row: delta.cursor_row,
       cursor_col: delta.cursor_col,
-      rows_data: patchedRows
+      rows_data: patchedRows,
+      scrollback_lines: delta.scrollback_lines !== undefined
+        ? delta.scrollback_lines
+        : (prev.scrollback_lines ?? [])
     },
     revision: delta.revision,
     updatedRowCount: updated

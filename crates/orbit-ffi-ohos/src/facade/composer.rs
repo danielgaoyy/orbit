@@ -30,6 +30,48 @@ impl OhosCoreFacade {
         self.inner.delete_composer_draft(draft_key)
     }
 
+    pub fn sync_composer_draft_json(&self, req_json: &str) -> Result<(), String> {
+        #[derive(serde::Deserialize)]
+        struct OhosSyncComposerDraftReq {
+            host_id: String,
+            scope_key: String,
+            #[serde(default)]
+            text: String,
+            #[serde(default)]
+            config: Option<orbit_protocol::ComposerDraftConfig>,
+            #[serde(default)]
+            immediate: bool,
+        }
+        let req: OhosSyncComposerDraftReq =
+            serde_json::from_str(req_json).map_err(|e| e.to_string())?;
+        self.inner.sync_composer_draft(
+            &req.host_id,
+            &req.scope_key,
+            &req.text,
+            req.config,
+            req.immediate,
+        );
+        Ok(())
+    }
+
+    pub fn synced_composer_draft_json(
+        &self,
+        host_id: &str,
+        scope_key: &str,
+    ) -> Result<Option<String>, String> {
+        match self.inner.synced_composer_draft(host_id, scope_key) {
+            Some(draft) => serde_json::to_string(&draft)
+                .map(Some)
+                .map_err(|e| e.to_string()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_synced_composer_drafts_json(&self, host_id: &str) -> Result<String, String> {
+        serde_json::to_string(&self.inner.list_synced_composer_drafts(host_id))
+            .map_err(|e| e.to_string())
+    }
+
     pub fn create_session_json(&self, req_json: &str) -> Result<String, String> {
         let req: CreateSessionRequest =
             serde_json::from_str(req_json).map_err(|e| e.to_string())?;

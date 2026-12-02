@@ -37,6 +37,7 @@ pub struct WasmHost {
     timelines: HashMap<String, Timeline>,
     git_statuses: HashMap<String, orbit_protocol::GitStatusSnapshot>,
     git_diffs: HashMap<(String, Option<String>), String>,
+    synced_composer_drafts: HashMap<String, orbit_protocol::ComposerDraftState>,
 }
 
 #[wasm_bindgen]
@@ -64,7 +65,19 @@ impl WasmHost {
             timelines: HashMap::new(),
             git_statuses: HashMap::new(),
             git_diffs: HashMap::new(),
+            synced_composer_drafts: HashMap::new(),
         })
+    }
+
+    pub fn synced_composer_draft(&self, scope_key: &str) -> Result<JsValue, JsError> {
+        js(&self.synced_composer_drafts.get(scope_key.trim()))
+    }
+
+    pub fn list_synced_composer_drafts(&self) -> Result<JsValue, JsError> {
+        let mut out: Vec<&orbit_protocol::ComposerDraftState> =
+            self.synced_composer_drafts.values().collect();
+        out.sort_by_key(|d| d.revision);
+        js(&out)
     }
 
     pub fn git_review(&self, cwd: String, path: Option<String>) -> Result<JsValue, JsError> {
@@ -113,6 +126,7 @@ impl WasmHost {
                 h.host.supports_server_queue = host.protocol_version >= 4;
                 h.host.supports_safe_queue_flush = host.supports_safe_queue_flush;
                 h.host.board_cas_supported = host.board_cas_supported;
+                h.host.composer_draft_sync_supported = host.composer_draft_sync_supported;
             }
             AgentsSnapshot { agents, .. } => {
                 h.agents = agents
@@ -153,6 +167,30 @@ impl WasmHost {
             ProviderModelsSnapshot { catalogs, .. } => h.provider_catalogs = catalogs,
             QuotaReport { snapshots, .. } => h.quotas = snapshots,
             PendingPermissionsSnapshot { permissions, .. } => h.pending_permissions = permissions,
+            ComposerDraftUpdated { draft } => {
+                let scope = draft.scope_key.clone();
+                let stale = self
+                    .synced_composer_drafts
+                    .get(&scope)
+                    .is_some_and(|prev| draft.revision > 0 && draft.revision <= prev.revision);
+                if !stale {
+                    if draft.text.is_empty() && draft.config.is_none() {
+                        self.synced_composer_drafts.remove(&scope);
+                    } else {
+                        self.synced_composer_drafts.insert(scope.clone(), draft);
+                    }
+                    return Ok(Some(format!("draft:{scope}")));
+                }
+                return Ok(None);
+            }
+            ComposerDraftsSnapshot { drafts } => {
+                self.synced_composer_drafts.clear();
+                for draft in drafts {
+                    self.synced_composer_drafts
+                        .insert(draft.scope_key.clone(), draft);
+                }
+                return Ok(Some("draft:*".to_string()));
+            }
             ConditionalTimersSnapshot { timers, .. } => h.conditional_timers = timers,
             ConditionalTimerCreated { timer, .. } | ConditionalTimerUpdated { timer, .. } => {
                 if let Some(slot) = h

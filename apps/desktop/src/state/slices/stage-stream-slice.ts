@@ -35,7 +35,10 @@ import {
 } from "@/lib/projects";
 import { isPersonalAgentCard } from "../selectors/personal-agent-selectors";
 import {
+  COMPOSER_DRAFT_NEW_SESSION_SCOPE,
   type ComposerContextInput,
+  type ComposerDraftConfig,
+  type ComposerDraftState,
   type PromptBadge,
   type ProviderKind,
   type ReasoningEffort,
@@ -579,19 +582,22 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
     },
 
 
-    setDraftConfig(patch: {
-      provider?: ProviderKind;
-      acpAgentId?: string | null;
-      model?: string | null;
-      effort?: ReasoningEffort;
-      fastMode?: boolean;
-      mode?: SessionMode;
-      profileId?: string | null;
-      useWorktree?: boolean;
-      worktreeBranch?: string;
-      worktreeRepoPath?: string | null;
-      workspaceId?: string | null;
-    }): void {
+    setDraftConfig(
+      patch: {
+        provider?: ProviderKind;
+        acpAgentId?: string | null;
+        model?: string | null;
+        effort?: ReasoningEffort;
+        fastMode?: boolean;
+        mode?: SessionMode;
+        profileId?: string | null;
+        useWorktree?: boolean;
+        worktreeBranch?: string;
+        worktreeRepoPath?: string | null;
+        workspaceId?: string | null;
+      },
+      opts?: { fromRemote?: boolean },
+    ): void {
       setState(
         (s) => {
           const nextProvider = patch.provider ?? s.draftProvider;
@@ -628,6 +634,29 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         },
         true,
       );
+      if (opts?.fromRemote) {
+        return;
+      }
+      const nextSnap = getState();
+      if (nextSnap.selectedHostId) {
+        const draftKey = `draft::${nextSnap.selectedHostId}`;
+        const draftText = nextSnap.composerDrafts[draftKey] ?? "";
+        const draftConfig: ComposerDraftConfig = {
+          provider: nextSnap.draftProvider,
+          acp_agent_id: nextSnap.draftAcpAgentId ?? null,
+          model: nextSnap.draftModels[nextSnap.draftProvider] ?? null,
+          effort: nextSnap.draftEffort,
+          fast_mode: nextSnap.draftFastMode,
+          mode: nextSnap.draftMode,
+        };
+        void orbitIpc.syncComposerDraft(
+          nextSnap.selectedHostId,
+          COMPOSER_DRAFT_NEW_SESSION_SCOPE,
+          draftText,
+          draftConfig,
+          true,
+        );
+      }
       if (patch.mode !== undefined && patch.mode !== "plan") {
         const nowMs = Date.now();
         void orbitIpc.setAccountDefaultMode(patch.mode, nowMs);
@@ -737,10 +766,14 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
     },
 
 
-    setComposerDraft(text: string): void {
-      const key = composerScopeKey(getState());
-      if ((getState().composerDrafts[key] ?? "") === text) return;
-      const prev = getState();
+    setComposerDraft(
+      text: string,
+      opts?: { fromRemote?: boolean; immediate?: boolean },
+    ): void {
+      const snap = getState();
+      const key = composerScopeKey(snap);
+      if ((snap.composerDrafts[key] ?? "") === text) return;
+      const prev = snap;
       // Update draft slice without broadcasting global `emitChange()` across unrelated components
       ctx.replaceStateSilent({
         ...getState(),
@@ -760,6 +793,104 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
         emitDraftPresenceChange();
       }
       emitComposerDraftChange();
+
+      if (!opts?.fromRemote && snap.selectedHostId) {
+        const isNewSessionDraft = snap.isDraftNewSession || !snap.selectedAgentId;
+        const daemonScope = isNewSessionDraft
+          ? COMPOSER_DRAFT_NEW_SESSION_SCOPE
+          : (snap.selectedAgentId as string);
+        const draftConfig: ComposerDraftConfig | null = isNewSessionDraft
+          ? {
+              provider: snap.draftProvider,
+              acp_agent_id: snap.draftAcpAgentId ?? null,
+              model: snap.draftModels[snap.draftProvider] ?? null,
+              effort: snap.draftEffort,
+              fast_mode: snap.draftFastMode,
+              mode: snap.draftMode,
+            }
+          : null;
+        void orbitIpc.syncComposerDraft(
+          snap.selectedHostId,
+          daemonScope,
+          text,
+          draftConfig,
+          opts?.immediate ?? text.length === 0,
+        );
+      }
+    },
+
+    applyRemoteComposerDraft(
+      hostId: string,
+      scopeKey: string,
+      draft: ComposerDraftState | null,
+    ): void {
+      const cleanHost = hostId.trim();
+      const cleanScope = scopeKey.trim();
+      if (!cleanHost || !cleanScope) return;
+      const isNewDraft = cleanScope === COMPOSER_DRAFT_NEW_SESSION_SCOPE;
+      const key = isNewDraft ? `draft::${cleanHost}` : `${cleanHost}::${cleanScope}`;
+      const nextText = draft?.text ?? "";
+      const prev = getState();
+      if ((prev.composerDrafts[key] ?? "") !== nextText) {
+        ctx.replaceStateSilent({
+          ...prev,
+          composerDrafts: {
+            ...prev.composerDrafts,
+            [key]: nextText,
+          },
+        });
+        const hadDraft = hasNonEmptyScopeDraft(prev, key);
+        const hasDraft = hasNonEmptyScopeDraft(getState(), key);
+        if (hasDraft) {
+          draftPersistence.markDirty(key);
+        } else {
+          draftPersistence.removeScopes([key], false);
+        }
+        if (hadDraft !== hasDraft) {
+          emitDraftPresenceChange();
+        }
+        if (composerScopeKey(getState()) === key) {
+          emitComposerDraftChange();
+        }
+      }
+
+      if (isNewDraft && draft?.config && cleanHost === getState().selectedHostId) {
+        const cfg = draft.config;
+        const cur = getState();
+        const patch: {
+          provider?: ProviderKind;
+          acpAgentId?: string | null;
+          model?: string | null;
+          effort?: ReasoningEffort;
+          fastMode?: boolean;
+          mode?: SessionMode;
+        } = {};
+        if (cfg.provider && cfg.provider !== cur.draftProvider) {
+          patch.provider = cfg.provider;
+        }
+        if (cfg.acp_agent_id !== undefined && cfg.acp_agent_id !== cur.draftAcpAgentId) {
+          patch.acpAgentId = cfg.acp_agent_id;
+        }
+        const effectiveProvider = patch.provider ?? cur.draftProvider;
+        if (
+          cfg.model !== undefined &&
+          cfg.model !== (cur.draftModels[effectiveProvider] ?? null)
+        ) {
+          patch.model = cfg.model;
+        }
+        if (cfg.effort && cfg.effort !== cur.draftEffort) {
+          patch.effort = cfg.effort;
+        }
+        if (cfg.fast_mode !== undefined && cfg.fast_mode !== null && cfg.fast_mode !== cur.draftFastMode) {
+          patch.fastMode = cfg.fast_mode;
+        }
+        if (cfg.mode && cfg.mode !== cur.draftMode) {
+          patch.mode = cfg.mode;
+        }
+        if (Object.keys(patch).length > 0) {
+          ctx.actions.setDraftConfig(patch, { fromRemote: true });
+        }
+      }
     },
 
 

@@ -497,7 +497,13 @@ export struct StickyDecisionDock {
           .attributeModifier(orbitTextMeta(this.store.palette.accentPrimary, FontWeight.Medium))
           .padding({ top: OrbitTokens.SPACE_XS })
           .onClick(() => {
-            this.isDiffExpanded = !this.isDiffExpanded;
+            OrbitTheme.animateDisclosure(
+              this.getUIContext(),
+              this.store.shellStore.reducedMotion,
+              () => {
+                this.isDiffExpanded = !this.isDiffExpanded;
+              }
+            );
             this.store.triggerHapticPreset('selection');
           })
       }
@@ -508,6 +514,7 @@ export struct StickyDecisionDock {
     .borderRadius(OrbitTokens.RADIUS_SM)
     .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
     .alignItems(HorizontalAlign.Start)
+    .clip(true)
   }
 
   @Builder
@@ -714,9 +721,17 @@ export struct StickyDecisionDock {
         .padding(OrbitTokens.SPACE_SM)
         .backgroundColor(this.store.palette.code)
         .borderRadius(OrbitTokens.RADIUS_SM)
+        .clip(true)
         .onClick(() => {
           if (this.permissionTargetPreview(perm).length > 100) {
-            this.isPreviewExpanded = !this.isPreviewExpanded;
+            OrbitTheme.animateDisclosure(
+              this.getUIContext(),
+              this.store.shellStore.reducedMotion,
+              () => {
+                this.isPreviewExpanded = !this.isPreviewExpanded;
+              }
+            );
+            this.store.triggerHapticPreset('selection');
           }
         })
       }
@@ -817,6 +832,7 @@ export struct StickyDecisionDock {
               Scroll() {
                 this.renderQuestionOptionsList(qItem.requestId, qItem, q)
               }
+              .align(Alignment.TopStart)
               .constraintSize({ maxHeight: 224 })
               .scrollBar(BarState.Auto)
               .width('100%')

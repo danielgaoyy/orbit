@@ -5,6 +5,7 @@ import {
 } from '../../model/OrbitTypes';
 import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   ORBIT_COLOR,
   OrbitTokens,
@@ -212,15 +213,10 @@ export struct StageToolRow {
 
   private toggleExpanded(): void {
     const nextState = !this.effectiveExpanded;
-    this.userToggled = true;
-    const duration = this.store.reducedMotion ? 0 : 180;
-    if (duration > 0) {
-      this.getUIContext().animateTo({ duration: duration, curve: Curve.EaseInOut }, () => {
-        this.item.detailExpanded = nextState;
-      });
-    } else {
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.reducedMotion, () => {
+      this.userToggled = true;
       this.item.detailExpanded = nextState;
-    }
+    });
     this.store.triggerHapticPreset('selection');
   }
 
@@ -742,7 +738,12 @@ export struct StageToolRow {
       this.renderDescriptorRow()
 
       if (this.effectiveExpanded) {
-        this.renderExpandedToolDetail()
+        Column() {
+          this.renderExpandedToolDetail()
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
       }
 
       if (this.item.showStallBanner) {
@@ -783,5 +784,6 @@ export struct StageToolRow {
     }
     .alignItems(HorizontalAlign.Start)
     .width('100%')
+    .clip(true)
   }
 }

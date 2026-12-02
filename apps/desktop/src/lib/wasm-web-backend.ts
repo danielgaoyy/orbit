@@ -35,6 +35,8 @@ interface HostModel {
   oldest(id: string): number;
   cursor(id: string): number;
   connection(state: string, message?: string): void;
+  synced_composer_draft?(scopeKey: string): unknown;
+  list_synced_composer_drafts?(): unknown[];
   free(): void;
 }
 export interface BrowserBindings {
@@ -119,6 +121,13 @@ export class WasmWebBackend implements OrbitTransportBackend {
   private hosts = new Map<string, Host>();
   private handler?: (ev: CoreNotification) => void;
   private revision = 0;
+  private readonly clientInstanceId = `web_${crypto.randomUUID().replace(/-/g, "")}`;
+  private readonly draftClientSeq = new Map<string, number>();
+  private readonly draftTimers = new Map<string, number>();
+  private readonly pendingDrafts = new Map<
+    string,
+    { hostId: string; scopeKey: string; text: string; config: unknown }
+  >();
 
   private constructor(
     private wasm: BrowserBindings,
@@ -192,6 +201,32 @@ export class WasmWebBackend implements OrbitTransportBackend {
     if (this.hosts.get(h.profile.host_id) !== h) return;
     const revision = ++this.revision;
     const host_id = h.profile.host_id;
+    if (agent && agent.startsWith("draft:")) {
+      const scope = agent.slice("draft:".length);
+      if (scope === "*") {
+        const list = (h.model.list_synced_composer_drafts?.() ?? []) as Array<{
+          scope_key?: string;
+        }>;
+        for (const item of list) {
+          if (item.scope_key) {
+            this.handler?.({
+              kind: "composer_draft_changed",
+              revision: ++this.revision,
+              host_id,
+              scope_key: item.scope_key,
+            });
+          }
+        }
+      } else if (scope.length > 0) {
+        this.handler?.({
+          kind: "composer_draft_changed",
+          revision,
+          host_id,
+          scope_key: scope,
+        });
+      }
+      return;
+    }
     if (agent) {
       this.handler?.({
         kind: "timeline_changed",
@@ -651,6 +686,9 @@ export class WasmWebBackend implements OrbitTransportBackend {
       case "set_agent_pinned":
       case "set_session_mode":
       case "set_agent_config":
+      case "set_agent_model":
+      case "switch_agent_provider":
+      case "update_agent":
       case "resolve_permission":
       case "answer_question":
       case "send_prompt":
@@ -674,6 +712,66 @@ export class WasmWebBackend implements OrbitTransportBackend {
         const reply = await this.rpc(h, wireOp, fields);
         if (cmd === "create_agent") return reply.agent?.agent_id;
         if (cmd === "enqueue_prompt") return fields.queue_id;
+        return;
+      }
+      case "get_synced_composer_draft": {
+        const scopeKey = String(a.scopeKey ?? "").trim();
+        if (!scopeKey) return null;
+        return h.model.synced_composer_draft?.(scopeKey) ?? null;
+      }
+      case "list_synced_composer_drafts": {
+        return h.model.list_synced_composer_drafts?.() ?? [];
+      }
+      case "sync_composer_draft": {
+        const card = h.model.card() as HostCardView & { composer_draft_sync_supported?: boolean };
+        if (!card.composer_draft_sync_supported || !h.noise || h.socket?.readyState !== WebSocket.OPEN) {
+          return;
+        }
+        const scopeKey = String(a.scopeKey ?? "").trim();
+        if (!scopeKey) return;
+        const text = String(a.text ?? "");
+        const config = a.config ?? null;
+        const immediate = Boolean(a.immediate) || text.length === 0 || config !== null;
+        const key = `${h.profile.host_id}::${scopeKey}`;
+        this.pendingDrafts.set(key, {
+          hostId: h.profile.host_id,
+          scopeKey,
+          text,
+          config,
+        });
+        const flush = () => {
+          const timer = this.draftTimers.get(key);
+          if (timer !== undefined) {
+            window.clearTimeout(timer);
+            this.draftTimers.delete(key);
+          }
+          const pending = this.pendingDrafts.get(key);
+          if (!pending) return;
+          this.pendingDrafts.delete(key);
+          const target = this.hosts.get(pending.hostId);
+          if (!target || !target.noise || target.socket?.readyState !== WebSocket.OPEN) return;
+          const seq = (this.draftClientSeq.get(key) ?? 0) + 1;
+          this.draftClientSeq.set(key, seq);
+          try {
+            this.send(target, {
+              op: "sync_composer_draft",
+              scope_key: pending.scopeKey,
+              text: pending.text,
+              ...(pending.config != null ? { config: pending.config } : {}),
+              client_id: this.clientInstanceId,
+              client_seq: seq,
+              updated_at_ms: Date.now(),
+            });
+          } catch {
+            // Fire-and-forget live draft sync never disrupts local editing.
+          }
+        };
+        if (immediate) {
+          flush();
+        } else if (!this.draftTimers.has(key)) {
+          const delayMs = text.length > 4096 ? 250 : 80;
+          this.draftTimers.set(key, window.setTimeout(flush, delayMs));
+        }
         return;
       }
       // --- M3 Security, Audit Chain, Diagnostics, Context Compaction & IDE Migration ---

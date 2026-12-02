@@ -1419,6 +1419,15 @@ impl OrbitStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    pub fn list_distinct_enabled_connected_host_meshes(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT mesh_id FROM connected_hosts WHERE enabled = 1 ORDER BY mesh_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub fn get_connected_host(
         &self,
         registration_id: &str,

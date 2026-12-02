@@ -1399,6 +1399,7 @@ struct HostMemoryState {
     stage_input_epoch: HashMap<String, u64>,
     markdown_caches: Arc<Mutex<StageMarkdownCaches>>,
     quotas: Vec<ProviderQuotaSnapshot>,
+    last_quota_refresh_sent_at: Option<std::time::Instant>,
     provider_catalogs: Vec<ProviderModelCatalog>,
     terminals: Vec<TerminalSummary>,
     active_terminal_id: Option<String>,
@@ -1629,6 +1630,7 @@ impl HostMemoryState {
             stage_input_epoch: HashMap::new(),
             markdown_caches: Arc::new(Mutex::new(StageMarkdownCaches::default())),
             quotas: Vec::new(),
+            last_quota_refresh_sent_at: None,
             provider_catalogs: Vec::new(),
             terminals: Vec::new(),
             active_terminal_id: None,
@@ -2338,6 +2340,23 @@ pub struct OrbitAppCore {
     cloud_initial_pull_done: Arc<AtomicBool>,
     last_vault_fingerprint: Arc<RwLock<Option<String>>>,
     account_default_mode: Arc<RwLock<Option<(SessionMode, i64)>>>,
+}
+
+const CONNECT_QUOTA_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+const EXPLICIT_QUOTA_REFRESH_DEBOUNCE: Duration = Duration::from_secs(5);
+
+fn should_send_quota_refresh(
+    last_sent_at: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+    cooldown: Duration,
+) -> bool {
+    if let Some(prev) = *last_sent_at
+        && now.saturating_duration_since(prev) < cooldown
+    {
+        return false;
+    }
+    *last_sent_at = Some(now);
+    true
 }
 
 impl OrbitAppCore {
@@ -7378,6 +7397,7 @@ impl OrbitAppCore {
                     })
                     .await;
                 let bg_skills_req_id = Uuid::new_v4();
+                let mut send_quota_refresh = true;
                 if let Ok(mut hosts) = self.hosts.write()
                     && let Some(h) = hosts.get_mut(host_id)
                 {
@@ -7385,6 +7405,11 @@ impl OrbitAppCore {
                         h.background_managed_skills_reqs.clear();
                     }
                     h.background_managed_skills_reqs.insert(bg_skills_req_id);
+                    send_quota_refresh = should_send_quota_refresh(
+                        &mut h.last_quota_refresh_sent_at,
+                        std::time::Instant::now(),
+                        CONNECT_QUOTA_REFRESH_COOLDOWN,
+                    );
                 }
                 let _ = handle
                     .send_wire(WireMessage::ListManagedSkills {
@@ -7409,11 +7434,13 @@ impl OrbitAppCore {
                         request_id: Uuid::new_v4(),
                     })
                     .await;
-                let _ = handle
-                    .send_wire(WireMessage::RefreshQuotas {
-                        request_id: Uuid::new_v4(),
-                    })
-                    .await;
+                if send_quota_refresh {
+                    let _ = handle
+                        .send_wire(WireMessage::RefreshQuotas {
+                            request_id: Uuid::new_v4(),
+                        })
+                        .await;
+                }
 
                 for (agent_id, since_seq) in resub_timelines {
                     let _ = handle
@@ -12874,6 +12901,16 @@ impl OrbitAppCore {
     }
 
     pub fn refresh_quotas(self: &Arc<Self>, host_id: &str) {
+        if let Ok(mut hosts) = self.hosts.write()
+            && let Some(h) = hosts.get_mut(host_id)
+            && !should_send_quota_refresh(
+                &mut h.last_quota_refresh_sent_at,
+                std::time::Instant::now(),
+                EXPLICIT_QUOTA_REFRESH_DEBOUNCE,
+            )
+        {
+            return;
+        }
         self.dispatch_wire_queued(
             host_id,
             WireMessage::RefreshQuotas {
@@ -17404,6 +17441,34 @@ impl OrbitAppCore {
         });
     }
 
+    fn parse_semver_triplet(raw: &str) -> Option<(u32, u32, u32)> {
+        let cleaned = raw.trim().trim_start_matches(['v', 'V']);
+        let core = cleaned.split(['-', '+']).next()?.trim();
+        if core.is_empty() {
+            return None;
+        }
+        let mut parts = core.split('.');
+        let maj = parts.next()?.parse::<u32>().ok()?;
+        let min = parts.next()?.parse::<u32>().ok()?;
+        let patch = parts.next()?.parse::<u32>().ok()?;
+        Some((maj, min, patch))
+    }
+
+    fn is_pre_scoped_mesh_daemon(
+        daemon_version: Option<&str>,
+        protocol_version: Option<u32>,
+    ) -> bool {
+        if protocol_version.is_some_and(|v| v < 4) {
+            return true;
+        }
+        if let Some(ver) = daemon_version
+            && let Some(triplet) = Self::parse_semver_triplet(ver)
+        {
+            return triplet < (0, 11, 16);
+        }
+        false
+    }
+
     /// Reconcile this user's Auto-Scoped Fleet Mesh across online participating hosts using
     /// revocable least-privilege Scoped Mesh Tokens and declarative LWW + tombstone convergence.
     pub async fn reconcile_fleet_mesh_async(
@@ -17424,6 +17489,7 @@ impl OrbitAppCore {
             available_providers: Vec<ProviderKind>,
             mesh_participate: bool,
             is_local: bool,
+            daemon_version: Option<String>,
             daemon_protocol_version: Option<u32>,
             session: Option<HostSessionHandle>,
         }
@@ -17469,6 +17535,7 @@ impl OrbitAppCore {
                     available_providers: h.available_providers.clone(),
                     mesh_participate: h.profile.mesh_participate,
                     is_local: h.is_local,
+                    daemon_version: h.daemon_version.clone(),
                     daemon_protocol_version: h.daemon_protocol_version,
                     session: h.session.clone(),
                 })
@@ -17570,71 +17637,80 @@ impl OrbitAppCore {
                     .get(&cache_key)
                     .map(|c| (Some(c.token_id.clone()), c.secret.clone()));
 
-                let resolved_cred: Option<(Option<String>, String)> = if let Some(hit) = cached {
-                    Some(hit)
-                } else if peer.session.is_some() {
-                    let req_id = Uuid::new_v4();
-                    let issue_msg = WireMessage::IssueMeshToken {
-                        request_id: req_id,
-                        mesh_id: mesh_id.clone(),
-                        peer_host_id: target.host_id.clone(),
-                        label: Some(target.label.clone()),
-                        allowed_host_ids: allowed_host_ids.clone(),
-                        ttl_secs: None,
-                    };
-                    match self
-                        .correlated_host_rpc(
-                            &peer.host_id,
-                            req_id,
-                            issue_msg,
-                            Duration::from_secs(5),
-                            move |m| {
-                                matches!(
-                                    m,
-                                    WireMessage::MeshTokenIssued { request_id: rid, .. }
-                                        | WireMessage::RpcError { request_id: Some(rid), .. }
-                                        if *rid == req_id
-                                )
-                            },
-                        )
-                        .await
+                let resolved_cred: Option<(Option<String>, String)> =
+                    if Self::is_pre_scoped_mesh_daemon(
+                        peer.daemon_version.as_deref(),
+                        peer.daemon_protocol_version,
+                    ) && !peer.pairing_secret.trim().is_empty()
                     {
-                        Ok(WireMessage::MeshTokenIssued { token, secret, .. }) => {
-                            token_cache.insert(
-                                cache_key,
-                                CachedMeshToken {
-                                    token_id: token.token_id.clone(),
-                                    secret: secret.clone(),
-                                    updated_at_ms: now_ms,
+                        // Legacy pre-0.11.16 daemons do not recognize `IssueMeshToken`; keep compatibility
+                        // immediately without waiting on a 5-second RPC timeout.
+                        Some((None, peer.pairing_secret.clone()))
+                    } else if let Some(hit) = cached {
+                        Some(hit)
+                    } else if peer.session.is_some() {
+                        let req_id = Uuid::new_v4();
+                        let issue_msg = WireMessage::IssueMeshToken {
+                            request_id: req_id,
+                            mesh_id: mesh_id.clone(),
+                            peer_host_id: target.host_id.clone(),
+                            label: Some(target.label.clone()),
+                            allowed_host_ids: allowed_host_ids.clone(),
+                            ttl_secs: None,
+                        };
+                        match self
+                            .correlated_host_rpc(
+                                &peer.host_id,
+                                req_id,
+                                issue_msg,
+                                Duration::from_secs(5),
+                                move |m| {
+                                    matches!(
+                                        m,
+                                        WireMessage::MeshTokenIssued { request_id: rid, .. }
+                                            | WireMessage::RpcError { request_id: Some(rid), .. }
+                                            if *rid == req_id
+                                    )
                                 },
-                            );
-                            cache_dirty = true;
-                            Some((Some(token.token_id), secret))
-                        }
-                        Ok(WireMessage::RpcError { code, .. })
-                            if code == "unknown_request" || code == "unsupported" =>
+                            )
+                            .await
                         {
-                            // Older pre-token daemon explicitly indicated unsupported RPC
-                            if peer
-                                .daemon_protocol_version
-                                .is_some_and(|v| v < orbit_protocol::PROTOCOL_VERSION)
-                                && !peer.pairing_secret.trim().is_empty()
+                            Ok(WireMessage::MeshTokenIssued { token, secret, .. }) => {
+                                token_cache.insert(
+                                    cache_key,
+                                    CachedMeshToken {
+                                        token_id: token.token_id.clone(),
+                                        secret: secret.clone(),
+                                        updated_at_ms: now_ms,
+                                    },
+                                );
+                                cache_dirty = true;
+                                Some((Some(token.token_id), secret))
+                            }
+                            Ok(WireMessage::RpcError { code, .. })
+                                if code == "unknown_request" || code == "unsupported" =>
                             {
-                                Some((None, peer.pairing_secret.clone()))
-                            } else {
+                                // Older pre-token daemon explicitly indicated unsupported RPC
+                                if peer
+                                    .daemon_protocol_version
+                                    .is_some_and(|v| v < orbit_protocol::PROTOCOL_VERSION)
+                                    && !peer.pairing_secret.trim().is_empty()
+                                {
+                                    Some((None, peer.pairing_secret.clone()))
+                                } else {
+                                    None
+                                }
+                            }
+                            Ok(_) | Err(_) => {
+                                // Never leak master pairing_secret if token issuance timed out/failed on modern daemon
                                 None
                             }
                         }
-                        Ok(_) | Err(_) => {
-                            // Never leak master pairing_secret if token issuance timed out/failed on modern daemon
-                            None
-                        }
-                    }
-                } else {
-                    // Peer is offline with no cached token; wait until it comes online to issue a token.
-                    let _ = peer.is_local;
-                    None
-                };
+                    } else {
+                        // Peer is offline with no cached token; wait until it comes online to issue a token.
+                        let _ = peer.is_local;
+                        None
+                    };
 
                 let Some((token_id, auth_secret)) = resolved_cred else {
                     continue;
@@ -17663,6 +17739,55 @@ impl OrbitAppCore {
                     available_providers: peer.available_providers.clone(),
                     updated_at_ms: peer_updated_at,
                 });
+            }
+
+            if Self::is_pre_scoped_mesh_daemon(
+                target.daemon_version.as_deref(),
+                target.daemon_protocol_version,
+            ) {
+                for m in members {
+                    let offer = orbit_crypto::PairingOffer {
+                        host_id: m.host_id.clone(),
+                        hostname: m.hostname.clone().unwrap_or_default(),
+                        daemon_pubkey_b64: m.daemon_pubkey_b64.clone(),
+                        direct_endpoints: m.direct_endpoints.clone(),
+                        relay_url: m.relay_url.clone(),
+                        pairing_secret: m.auth_secret,
+                    };
+                    let Ok(pairing_uri) = offer.to_qr_uri() else {
+                        continue;
+                    };
+                    let req_id = Uuid::new_v4();
+                    let add_msg = WireMessage::AddConnectedHost {
+                        request_id: req_id,
+                        label: Some(m.label),
+                        pairing_uri,
+                        ssh_alias: m.ssh_alias,
+                        remote_daemon_port: m.remote_daemon_port,
+                        mesh_id: None,
+                        token_id: None,
+                    };
+                    if let Ok(WireMessage::ConnectedHostAdded { .. }) = self
+                        .correlated_host_rpc(
+                            &target.host_id,
+                            req_id,
+                            add_msg,
+                            Duration::from_secs(5),
+                            move |w| {
+                                matches!(
+                                    w,
+                                    WireMessage::ConnectedHostAdded { request_id: rid, .. }
+                                        | WireMessage::RpcError { request_id: Some(rid), .. }
+                                        if *rid == req_id
+                                )
+                            },
+                        )
+                        .await
+                    {
+                        total_synced = total_synced.saturating_add(1);
+                    }
+                }
+                continue;
             }
 
             let req_id = Uuid::new_v4();
@@ -52503,7 +52628,7 @@ mod tests {
                     arch: "x86_64".into(),
                     public_key_b64: kp1.public_key_b64,
                     protocol_version: orbit_protocol::PROTOCOL_VERSION,
-                    daemon_version: "0.11.11".into(),
+                    daemon_version: "0.11.16".into(),
                     available_providers: vec![],
                     relay_url: Some(format!("ws://{closed_relay}")),
                     direct_endpoints: vec![
@@ -52772,6 +52897,371 @@ mod tests {
         });
         let removed_after_pull = sync_after_pull.expect("sync after pull");
         assert!(removed_after_pull.contains_key(&h2_id));
+    }
+
+    #[test]
+    fn is_pre_scoped_mesh_daemon_version_matrix() {
+        assert!(OrbitAppCore::is_pre_scoped_mesh_daemon(
+            Some("0.11.15"),
+            Some(4)
+        ));
+        assert!(OrbitAppCore::is_pre_scoped_mesh_daemon(
+            Some("v0.11.14"),
+            Some(4)
+        ));
+        assert!(OrbitAppCore::is_pre_scoped_mesh_daemon(
+            Some("0.11.15-rc1"),
+            Some(4)
+        ));
+        assert!(OrbitAppCore::is_pre_scoped_mesh_daemon(
+            Some("0.10.99"),
+            Some(4)
+        ));
+        assert!(OrbitAppCore::is_pre_scoped_mesh_daemon(None, Some(3)));
+        assert!(!OrbitAppCore::is_pre_scoped_mesh_daemon(
+            Some("0.11.16"),
+            Some(4)
+        ));
+        assert!(!OrbitAppCore::is_pre_scoped_mesh_daemon(
+            Some("0.11.18"),
+            Some(4)
+        ));
+        assert!(!OrbitAppCore::is_pre_scoped_mesh_daemon(
+            Some("0.12.0"),
+            Some(4)
+        ));
+        assert!(!OrbitAppCore::is_pre_scoped_mesh_daemon(None, Some(4)));
+        assert!(!OrbitAppCore::is_pre_scoped_mesh_daemon(None, None));
+    }
+
+    #[test]
+    fn reconcile_fleet_mesh_mixed_version_preserves_legacy_peers_without_leaking_modern_master() {
+        let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+        let closed_relay = core.runtime.block_on(async {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let a = l.local_addr().expect("addr");
+            drop(l);
+            a
+        });
+
+        let kp_modern = orbit_crypto::HostIdentityKeypair::generate().expect("kp_modern");
+        let kp_legacy = orbit_crypto::HostIdentityKeypair::generate().expect("kp_legacy");
+        let kp_fail = orbit_crypto::HostIdentityKeypair::generate().expect("kp_fail");
+        let h_modern = kp_modern.host_id().expect("h_modern");
+        let h_legacy = kp_legacy.host_id().expect("h_legacy");
+        let h_fail = kp_fail.host_id().expect("h_fail");
+
+        for (hid, name, pk, sec, ep) in [
+            (
+                &h_modern,
+                "modern-node",
+                &kp_modern.public_key_b64,
+                "sec_modern",
+                "ws://192.168.50.10:6868/ws",
+            ),
+            (
+                &h_legacy,
+                "legacy-mac",
+                &kp_legacy.public_key_b64,
+                "sec_legacy",
+                "ws://192.168.50.11:6868/ws",
+            ),
+            (
+                &h_fail,
+                "modern-fail",
+                &kp_fail.public_key_b64,
+                "sec_modern_fail",
+                "ws://192.168.50.12:6868/ws",
+            ),
+        ] {
+            let offer = orbit_crypto::PairingOffer {
+                host_id: hid.clone(),
+                hostname: name.into(),
+                daemon_pubkey_b64: pk.clone(),
+                direct_endpoints: vec![ep.into()],
+                relay_url: Some(format!("ws://{closed_relay}")),
+                pairing_secret: sec.into(),
+            };
+            core.pair_host(&offer.to_qr_uri().expect("uri"))
+                .expect("pair");
+        }
+
+        let (s_modern, mut out_modern) = HostSessionHandle::new_test_channel();
+        let (s_legacy, mut out_legacy) = HostSessionHandle::new_test_channel();
+        let (s_fail, mut out_fail) = HostSessionHandle::new_test_channel();
+        {
+            let mut guard = core.hosts.write().expect("hosts");
+            for (hid, sess, ver) in [
+                (&h_modern, s_modern.clone(), "0.11.16"),
+                (&h_legacy, s_legacy.clone(), "0.11.15"),
+                (&h_fail, s_fail.clone(), "0.11.16"),
+            ] {
+                let st = guard.get_mut(hid).expect("host state");
+                st.connect_attempt_gen = st.connect_attempt_gen.wrapping_add(1);
+                st.connecting_in_flight = false;
+                if let Some(abort) = st.connect_abort.take() {
+                    abort.abort();
+                }
+                st.session = Some(sess);
+                st.daemon_version = Some(ver.into());
+                st.daemon_protocol_version = Some(4);
+                st.profile.state = HostConnectionState::OnlineRelay;
+            }
+        }
+
+        let mesh_id = core.active_mesh_id();
+        let (
+            synced_a,
+            synced_members_a,
+            saw_issue_on_legacy,
+            synced_b,
+            legacy_adds,
+            saw_sync_mesh_on_legacy,
+        ) = core.runtime.block_on(async {
+            let s_fail_inj = s_fail.clone();
+            let fail_task = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while tokio::time::Instant::now() < deadline {
+                    if let Ok(Some(payload)) =
+                        tokio::time::timeout(Duration::from_millis(50), out_fail.recv()).await
+                    {
+                        let wire = match payload {
+                            crate::OutboundPayload::Wire(w)
+                            | crate::OutboundPayload::ConfirmedWire(w, _) => w,
+                            crate::OutboundPayload::Terminal(_) => continue,
+                        };
+                        if let WireMessage::IssueMeshToken { request_id, .. } = wire {
+                            s_fail_inj.inject_test_wire(WireMessage::RpcError {
+                                request_id: Some(request_id),
+                                code: "issue_failed".into(),
+                                message: "denied".into(),
+                            });
+                            return out_fail;
+                        }
+                    }
+                }
+                out_fail
+            });
+
+            let s_mod_inj = s_modern.clone();
+            let mod_task = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                let mut captured = None;
+                while tokio::time::Instant::now() < deadline {
+                    if let Ok(Some(payload)) =
+                        tokio::time::timeout(Duration::from_millis(50), out_modern.recv()).await
+                    {
+                        let wire = match payload {
+                            crate::OutboundPayload::Wire(w)
+                            | crate::OutboundPayload::ConfirmedWire(w, _) => w,
+                            crate::OutboundPayload::Terminal(_) => continue,
+                        };
+                        if let WireMessage::SyncMeshMembers {
+                            request_id,
+                            members,
+                            ..
+                        } = wire
+                        {
+                            captured = Some(members);
+                            s_mod_inj.inject_test_wire(WireMessage::ConnectedHostsSnapshot {
+                                request_id,
+                                hosts: Vec::new(),
+                            });
+                            break;
+                        }
+                    }
+                }
+                (out_modern, captured)
+            });
+
+            let started = std::time::Instant::now();
+            let synced_a = core.reconcile_fleet_mesh_async(Some(&h_modern)).await;
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "0.11.15 peer must bypass 5s IssueMeshToken RPC timeout"
+            );
+
+            let mut out_fail = fail_task.await.expect("fail task");
+            let (mut out_modern, synced_members_a) = mod_task.await.expect("mod task");
+
+            let mut saw_issue_on_legacy = false;
+            while let Ok(payload) = out_legacy.try_recv() {
+                let wire = match payload {
+                    crate::OutboundPayload::Wire(w)
+                    | crate::OutboundPayload::ConfirmedWire(w, _) => w,
+                    crate::OutboundPayload::Terminal(_) => continue,
+                };
+                if matches!(wire, WireMessage::IssueMeshToken { .. }) {
+                    saw_issue_on_legacy = true;
+                }
+            }
+            while out_modern.try_recv().is_ok() {}
+            while out_fail.try_recv().is_ok() {}
+
+            // Subtest B: syncing TO a 0.11.15 target uses legacy AddConnectedHost without mesh_id/token_id
+            let s_mod_inj = s_modern.clone();
+            let mesh_clone = mesh_id.clone();
+            let leg_clone = h_legacy.clone();
+            let mod_task_b = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while tokio::time::Instant::now() < deadline {
+                    if let Ok(Some(payload)) =
+                        tokio::time::timeout(Duration::from_millis(50), out_modern.recv()).await
+                    {
+                        let wire = match payload {
+                            crate::OutboundPayload::Wire(w)
+                            | crate::OutboundPayload::ConfirmedWire(w, _) => w,
+                            crate::OutboundPayload::Terminal(_) => continue,
+                        };
+                        if let WireMessage::IssueMeshToken {
+                            request_id,
+                            mesh_id,
+                            peer_host_id,
+                            ..
+                        } = wire
+                        {
+                            assert_eq!(mesh_id, mesh_clone);
+                            assert_eq!(peer_host_id, leg_clone);
+                            s_mod_inj.inject_test_wire(WireMessage::MeshTokenIssued {
+                                request_id,
+                                token: orbit_protocol::MeshTokenSummary {
+                                    token_id: "mt_mod_to_leg".into(),
+                                    mesh_id,
+                                    peer_host_id,
+                                    label: "legacy-mac".into(),
+                                    allowed_host_ids: vec![],
+                                    created_at: chrono::Utc::now(),
+                                    expires_at: None,
+                                    revoked_at: None,
+                                    last_used_at: None,
+                                },
+                                secret: "scoped_secret_for_legacy".into(),
+                            });
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let s_fail_inj = s_fail.clone();
+            let fail_task_b = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while tokio::time::Instant::now() < deadline {
+                    if let Ok(Some(payload)) =
+                        tokio::time::timeout(Duration::from_millis(50), out_fail.recv()).await
+                    {
+                        let wire = match payload {
+                            crate::OutboundPayload::Wire(w)
+                            | crate::OutboundPayload::ConfirmedWire(w, _) => w,
+                            crate::OutboundPayload::Terminal(_) => continue,
+                        };
+                        if let WireMessage::IssueMeshToken { request_id, .. } = wire {
+                            s_fail_inj.inject_test_wire(WireMessage::RpcError {
+                                request_id: Some(request_id),
+                                code: "issue_failed".into(),
+                                message: "denied".into(),
+                            });
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let s_leg_inj = s_legacy.clone();
+            let leg_task_b = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                let mut adds = Vec::new();
+                let mut saw_sync_mesh = false;
+                while tokio::time::Instant::now() < deadline {
+                    if let Ok(Some(payload)) =
+                        tokio::time::timeout(Duration::from_millis(80), out_legacy.recv()).await
+                    {
+                        let wire = match payload {
+                            crate::OutboundPayload::Wire(w)
+                            | crate::OutboundPayload::ConfirmedWire(w, _) => w,
+                            crate::OutboundPayload::Terminal(_) => continue,
+                        };
+                        match wire {
+                            WireMessage::SyncMeshMembers { .. } => {
+                                saw_sync_mesh = true;
+                            }
+                            WireMessage::AddConnectedHost {
+                                request_id,
+                                pairing_uri,
+                                mesh_id,
+                                token_id,
+                                ..
+                            } => {
+                                adds.push((pairing_uri, mesh_id, token_id));
+                                s_leg_inj.inject_test_wire(WireMessage::ConnectedHostAdded {
+                                    request_id,
+                                    host: orbit_protocol::ConnectedHostSummary {
+                                        registration_id: "reg_modern".into(),
+                                        host_id: None,
+                                        label: "modern-node".into(),
+                                        daemon_pubkey_b64: String::new(),
+                                        direct_endpoints: vec![],
+                                        relay_url: None,
+                                        enabled: true,
+                                        status: orbit_protocol::ConnectedHostStatus::Online,
+                                        last_error: None,
+                                        available_providers: vec![],
+                                        hostname: None,
+                                        daemon_version: None,
+                                        updated_at: chrono::Utc::now(),
+                                    },
+                                });
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                (adds, saw_sync_mesh)
+            });
+
+            let synced_b = core.reconcile_fleet_mesh_async(Some(&h_legacy)).await;
+            let _ = tokio::join!(mod_task_b, fail_task_b);
+            let (legacy_adds, saw_sync_mesh_on_legacy) = leg_task_b.await.expect("leg task");
+            (
+                synced_a,
+                synced_members_a,
+                saw_issue_on_legacy,
+                synced_b,
+                legacy_adds,
+                saw_sync_mesh_on_legacy,
+            )
+        });
+
+        assert!(
+            !saw_issue_on_legacy,
+            "0.11.15 peer must not receive IssueMeshToken"
+        );
+        assert_eq!(synced_a, 1);
+        let synced_members_a = synced_members_a.expect("SyncMeshMembers must reach h_modern");
+        assert_eq!(synced_members_a.len(), 1);
+        assert_eq!(synced_members_a[0].host_id, h_legacy);
+        assert!(synced_members_a[0].token_id.is_none());
+        assert_eq!(synced_members_a[0].auth_secret, "sec_legacy");
+        assert!(
+            !synced_members_a.iter().any(|m| m.host_id == h_fail),
+            "modern peer failure must never fall back to master secret"
+        );
+
+        assert!(
+            !saw_sync_mesh_on_legacy,
+            "0.11.15 target must receive AddConnectedHost instead of SyncMeshMembers"
+        );
+        assert_eq!(synced_b, 1);
+        assert_eq!(legacy_adds.len(), 1);
+        let (uri, sent_mesh_id, sent_token_id) = &legacy_adds[0];
+        assert!(sent_mesh_id.is_none());
+        assert!(sent_token_id.is_none());
+        let parsed = orbit_crypto::PairingOffer::from_qr_uri(uri).expect("parse legacy uri");
+        assert_eq!(parsed.host_id, h_modern);
+        assert_eq!(parsed.pairing_secret, "scoped_secret_for_legacy");
     }
 
     #[test]
@@ -53405,6 +53895,85 @@ mod tests {
                 .map(|a| a.agent_id.as_str())
                 .collect::<Vec<_>>(),
             vec!["ag_a", "ag_b"]
+        );
+    }
+
+    #[test]
+    fn quota_refresh_helper_enforces_debounce_and_connect_cooldown() {
+        let mut last_sent = None;
+        let t0 = std::time::Instant::now();
+
+        assert!(should_send_quota_refresh(
+            &mut last_sent,
+            t0,
+            EXPLICIT_QUOTA_REFRESH_DEBOUNCE
+        ));
+        assert!(!should_send_quota_refresh(
+            &mut last_sent,
+            t0 + Duration::from_secs(4),
+            EXPLICIT_QUOTA_REFRESH_DEBOUNCE
+        ));
+        assert!(should_send_quota_refresh(
+            &mut last_sent,
+            t0 + EXPLICIT_QUOTA_REFRESH_DEBOUNCE,
+            EXPLICIT_QUOTA_REFRESH_DEBOUNCE
+        ));
+
+        let t1 = t0 + EXPLICIT_QUOTA_REFRESH_DEBOUNCE;
+        assert!(!should_send_quota_refresh(
+            &mut last_sent,
+            t1 + Duration::from_secs(29),
+            CONNECT_QUOTA_REFRESH_COOLDOWN
+        ));
+        assert!(should_send_quota_refresh(
+            &mut last_sent,
+            t1 + CONNECT_QUOTA_REFRESH_COOLDOWN,
+            CONNECT_QUOTA_REFRESH_COOLDOWN
+        ));
+
+        // Verify OrbitAppCore::refresh_quotas suppresses rapid back-to-back dispatches.
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let host_id = "host_quota_debounce";
+        {
+            let mut guard = core.hosts.write().expect("hosts lock");
+            guard.insert(
+                host_id.into(),
+                HostMemoryState::new(SavedHostProfile {
+                    host_id: host_id.into(),
+                    hostname: "Debounce Host".into(),
+                    custom_name: None,
+                    ssh_alias: None,
+                    route_mode: HostRouteMode::Auto,
+                    remote_daemon_port: 6868,
+                    custom_direct_endpoint: None,
+                    daemon_pubkey_b64: "pk_debounce".into(),
+                    direct_endpoints: vec![],
+                    relay_url: None,
+                    pairing_secret: String::new(),
+                    pairing_secret_updated_at_ms: 0,
+                    mesh_participate: true,
+                    state: HostConnectionState::Disconnected,
+                }),
+            );
+        }
+
+        core.refresh_quotas(host_id);
+        core.refresh_quotas(host_id);
+        core.refresh_quotas(host_id);
+
+        let queued = {
+            let guard = core.hosts.read().expect("hosts lock");
+            guard
+                .get(host_id)
+                .expect("host exists")
+                .transient_requests
+                .iter()
+                .filter(|m| matches!(m, WireMessage::RefreshQuotas { .. }))
+                .count()
+        };
+        assert_eq!(
+            queued, 1,
+            "rapid repeated refresh_quotas calls must be debounced to a single RefreshQuotas frame"
         );
     }
 }

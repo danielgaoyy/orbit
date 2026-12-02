@@ -90,11 +90,12 @@ use orbit_crypto::{
 };
 use orbit_protocol::{
     AgentMessageKind, AgentSummary, HostInfo, MeshScope, OrchestrationConfig, PROTOCOL_VERSION,
-    ProviderModelCatalog, ScheduleSpec, ScheduleStatus, TerminalBinaryFrame, WireMessage,
+    ProviderKind, ProviderModelCatalog, ProviderQuotaSnapshot, ScheduleSpec, ScheduleStatus,
+    TerminalBinaryFrame, WireMessage,
 };
 use orbit_providers::{
     SideQuestionSpec, catalogs_to_model_map, discover_installed_providers,
-    probe_all_provider_models, probe_all_provider_quotas, run_side_question,
+    probe_all_provider_models, probe_provider_quotas_with_options, run_side_question,
 };
 use orbit_relay_transport::{
     MAX_RELAY_CONTROL_WS_FRAME_BYTES, RelayConnector, normalize_relay_url, redact_relay_url,
@@ -559,6 +560,18 @@ pub struct DaemonConfig {
     pub relay_url: Option<String>,
 }
 
+const QUOTA_CACHE_TTL: Duration = Duration::from_secs(60);
+const QUOTA_ERROR_CACHE_TTL: Duration = Duration::from_secs(15);
+const ANTIGRAVITY_ACTIVE_AGENT_QUOTA_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone)]
+struct CachedQuotaSnapshots {
+    snapshots: Vec<ProviderQuotaSnapshot>,
+    fetched_at: std::time::Instant,
+    antigravity_fetched_at: Option<std::time::Instant>,
+    has_error: bool,
+}
+
 pub struct DaemonRuntime {
     exporter: std::sync::OnceLock<Arc<telemetry::Exporter>>,
     rpc_count: std::sync::atomic::AtomicU64,
@@ -596,11 +609,13 @@ pub struct DaemonRuntime {
     pub push: Arc<PushManager>,
     voice: voice::VoiceService,
     provider_catalogs: Arc<RwLock<Option<Vec<ProviderModelCatalog>>>>,
+    quota_cache: Arc<RwLock<Option<CachedQuotaSnapshots>>>,
     pub mcp_probe_cache: Arc<RwLock<HashMap<String, orbit_protocol::McpProbeResult>>>,
     pub mcp_config_lock: Arc<AsyncMutex<()>>,
     pub relay_url: Arc<RwLock<Option<String>>>,
     relay_task: AsyncMutex<Option<tokio::task::JoinHandle<()>>>,
     catalog_refresh_lock: AsyncMutex<()>,
+    quota_refresh_lock: AsyncMutex<()>,
     upgrade_lock: AsyncMutex<()>,
 }
 
@@ -1026,11 +1041,13 @@ impl DaemonRuntime {
             push,
             voice: voice::VoiceService::new(home_dir),
             provider_catalogs,
+            quota_cache: Arc::new(RwLock::new(None)),
             mcp_probe_cache: Arc::new(RwLock::new(HashMap::new())),
             mcp_config_lock: Arc::new(AsyncMutex::new(())),
             relay_url: Arc::new(RwLock::new(persisted_relay)),
             relay_task: AsyncMutex::new(None),
             catalog_refresh_lock: AsyncMutex::new(()),
+            quota_refresh_lock: AsyncMutex::new(()),
             upgrade_lock: AsyncMutex::new(()),
         }))
     }
@@ -1172,6 +1189,20 @@ impl DaemonRuntime {
         probed
     }
 
+    pub async fn get_or_probe_provider_quotas(&self) -> (Vec<ProviderQuotaSnapshot>, bool) {
+        get_or_probe_provider_quotas_with(
+            &self.quota_cache,
+            &self.quota_refresh_lock,
+            || {
+                self.orchestrator
+                    .has_live_provider_session(ProviderKind::Antigravity)
+            },
+            std::time::Instant::now,
+            probe_provider_quotas_with_options,
+        )
+        .await
+    }
+
     /// Read the currently active persisted pairing secret from `$ORBIT_HOME/pairing-secret`.
     /// Fails closed (`None`) if the file is missing, unreadable, or malformed so a deleted or
     /// rotated secret can never fall back to a stale in-memory bootstrap value.
@@ -1293,6 +1324,86 @@ impl DaemonRuntime {
         }
         write_live_relay_file(&self.home_dir, None);
     }
+}
+
+fn is_quota_cache_fresh(entry: &CachedQuotaSnapshots, now: std::time::Instant) -> bool {
+    let ttl = if entry.has_error {
+        QUOTA_ERROR_CACHE_TTL
+    } else {
+        QUOTA_CACHE_TTL
+    };
+    now.saturating_duration_since(entry.fetched_at) < ttl
+}
+
+async fn get_or_probe_provider_quotas_with<F, Fut, L, LFut>(
+    cache: &RwLock<Option<CachedQuotaSnapshots>>,
+    refresh_lock: &AsyncMutex<()>,
+    has_live_agy_fn: L,
+    now: impl Fn() -> std::time::Instant,
+    probe_fn: F,
+) -> (Vec<ProviderQuotaSnapshot>, bool)
+where
+    L: FnOnce() -> LFut,
+    LFut: std::future::Future<Output = bool>,
+    F: FnOnce(bool) -> Fut,
+    Fut: std::future::Future<Output = Vec<ProviderQuotaSnapshot>>,
+{
+    if let Some(cached) = cache.read().await.as_ref()
+        && is_quota_cache_fresh(cached, now())
+    {
+        return (cached.snapshots.clone(), false);
+    }
+    let _guard = refresh_lock.lock().await;
+    if let Some(cached) = cache.read().await.as_ref()
+        && is_quota_cache_fresh(cached, now())
+    {
+        return (cached.snapshots.clone(), false);
+    }
+
+    let current_now = now();
+    let live_agy = has_live_agy_fn().await;
+    let preserved_agy = if live_agy {
+        cache.read().await.as_ref().and_then(|cached| {
+            let agy_fetched_at = cached.antigravity_fetched_at?;
+            if current_now.saturating_duration_since(agy_fetched_at)
+                >= ANTIGRAVITY_ACTIVE_AGENT_QUOTA_TTL
+            {
+                return None;
+            }
+            let snap = cached.snapshots.iter().find(|s| {
+                s.provider == ProviderKind::Antigravity
+                    && s.error.is_none()
+                    && !s.windows.is_empty()
+            })?;
+            Some((snap.clone(), agy_fetched_at))
+        })
+    } else {
+        None
+    };
+    let skip_antigravity = preserved_agy.is_some();
+
+    let mut snapshots = probe_fn(skip_antigravity).await;
+    let finish_now = now();
+    let antigravity_fetched_at = if let Some((agy_snap, old_agy_ts)) = preserved_agy {
+        snapshots.retain(|s| s.provider != ProviderKind::Antigravity);
+        snapshots.insert(0, agy_snap);
+        Some(old_agy_ts)
+    } else if snapshots
+        .iter()
+        .any(|s| s.provider == ProviderKind::Antigravity)
+    {
+        Some(finish_now)
+    } else {
+        None
+    };
+    let has_error = snapshots.iter().any(|s| s.error.is_some());
+    *cache.write().await = Some(CachedQuotaSnapshots {
+        snapshots: snapshots.clone(),
+        fetched_at: finish_now,
+        antigravity_fetched_at,
+        has_error,
+    });
+    (snapshots, true)
 }
 
 fn write_live_relay_file(home_dir: &Path, relay_url: Option<&str>) {
@@ -3177,6 +3288,54 @@ fn is_schedule_visible_to_session(
                 .is_some_and(|m| m.mesh_id == eff_mesh)
         }
         SessionAuth::Master { .. } => true,
+    }
+}
+
+/// One-way automatic scope adoption for legacy unscoped threads resumed via human prompt from a
+/// scoped client whose mesh already has at least one active peer registered on this daemon.
+fn maybe_adopt_session_mesh_scope_for_legacy_agent(
+    runtime: &DaemonRuntime,
+    session_scope: Option<&MeshScope>,
+    agent_id: &str,
+) {
+    let Some(sc) = session_scope else {
+        return;
+    };
+    let Ok(Some(agent)) = runtime.store.get_agent(agent_id) else {
+        return;
+    };
+    if agent.mesh_scope().is_some() {
+        return;
+    }
+    let has_active_mesh_peer = runtime
+        .store
+        .list_connected_hosts_for_mesh(&sc.mesh_id)
+        .is_ok_and(|rows| rows.iter().any(|r| r.enabled));
+    if !has_active_mesh_peer {
+        return;
+    }
+    let mut updated_labels = agent.labels.clone();
+    sc.write_labels(&mut updated_labels);
+    if runtime
+        .store
+        .update_agent_fields(
+            agent_id,
+            None,
+            None,
+            None,
+            None,
+            Some(&updated_labels),
+            None,
+            None,
+            None,
+        )
+        .is_ok()
+        && let Ok(Some(updated)) = runtime.store.get_agent(agent_id)
+    {
+        let _ = runtime
+            .orchestrator
+            .broadcast_tx
+            .send(DaemonBroadcast::AgentUpdated(updated));
     }
 }
 
@@ -6746,6 +6905,11 @@ async fn handle_wire_rpc(
                     Err(e) => Some(rpc_err(request_id, "send_prompt_failed", e)),
                 }
             } else {
+                maybe_adopt_session_mesh_scope_for_legacy_agent(
+                    runtime,
+                    session_scope.as_ref(),
+                    &agent_id,
+                );
                 // Support `@all <message>` human broadcast to all sibling peers in the same Mission Workspace
                 let broadcast_body = prompt
                     .trim_start()
@@ -6820,6 +6984,11 @@ async fn handle_wire_rpc(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(agent_id.clone());
+            maybe_adopt_session_mesh_scope_for_legacy_agent(
+                runtime,
+                session_scope.as_ref(),
+                &agent_id,
+            );
             match runtime
                 .orchestrator
                 .enqueue_user_prompt(&agent_id, prompt, display_prompt, badges, queue_id)
@@ -10925,13 +11094,16 @@ async fn handle_wire_rpc(
             let tx = out_tx.clone();
             let zstd = *use_zstd;
             tokio::spawn(async move {
-                let snapshots = probe_all_provider_quotas().await;
-                let samples = crate::usage::quota_snapshots_to_samples(&snapshots);
-                if !samples.is_empty() {
-                    let store = Arc::clone(&rt.store);
-                    let _ =
-                        tokio::task::spawn_blocking(move || store.record_quota_samples(&samples))
-                            .await;
+                let (snapshots, freshly_probed) = rt.get_or_probe_provider_quotas().await;
+                if freshly_probed {
+                    let samples = crate::usage::quota_snapshots_to_samples(&snapshots);
+                    if !samples.is_empty() {
+                        let store = Arc::clone(&rt.store);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            store.record_quota_samples(&samples)
+                        })
+                        .await;
+                    }
                 }
                 let _ = tx
                     .send(SessionFrame::Wire {
@@ -15375,5 +15547,218 @@ utun6: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
                 .all(|ep| ep.ends_with(":16869/ws") && !orbit_crypto::is_tun_benchmark_endpoint(ep))
         );
         let _ = std::fs::remove_dir_all(&home_loop);
+    }
+
+    #[tokio::test]
+    async fn quota_cache_coalesces_concurrent_requests_backs_off_errors_and_protects_live_agy() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let make_snap =
+            |provider: ProviderKind, used: f32, err: Option<&str>| ProviderQuotaSnapshot {
+                provider,
+                account_label: Some("Pro".into()),
+                windows: if err.is_some() {
+                    Vec::new()
+                } else {
+                    vec![orbit_protocol::QuotaWindow {
+                        label: "5h".into(),
+                        used_percent: used,
+                        resets_at: None,
+                    }]
+                },
+                credits_remaining: None,
+                error: err.map(ToOwned::to_owned),
+                updated_at: chrono::Utc::now(),
+            };
+
+        let cache = Arc::new(RwLock::new(None));
+        let lock = Arc::new(AsyncMutex::new(()));
+        let base_now = std::time::Instant::now();
+        let clock = Arc::new(std::sync::Mutex::new(base_now));
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let live_agy = Arc::new(AtomicBool::new(false));
+        let observed_skips = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+        let codex_pct = Arc::new(std::sync::Mutex::new(10.0f32));
+
+        // 1. 8 concurrent callers coalesce into a single probe.
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&cache);
+            let l = Arc::clone(&lock);
+            let clk = Arc::clone(&clock);
+            let calls = Arc::clone(&probe_calls);
+            let live = Arc::clone(&live_agy);
+            let skips = Arc::clone(&observed_skips);
+            let cp = Arc::clone(&codex_pct);
+            handles.push(tokio::spawn(async move {
+                get_or_probe_provider_quotas_with(
+                    &c,
+                    &l,
+                    || {
+                        let flag = live.load(Ordering::SeqCst);
+                        async move { flag }
+                    },
+                    || *clk.lock().expect("clock"),
+                    |skip_agy| {
+                        let calls = Arc::clone(&calls);
+                        let skips = Arc::clone(&skips);
+                        let cp = Arc::clone(&cp);
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            skips.lock().expect("skips").push(skip_agy);
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            let c_used = *cp.lock().expect("codex pct");
+                            if skip_agy {
+                                vec![make_snap(ProviderKind::Codex, c_used, None)]
+                            } else {
+                                vec![
+                                    make_snap(ProviderKind::Antigravity, 15.0, None),
+                                    make_snap(ProviderKind::Codex, c_used, None),
+                                ]
+                            }
+                        }
+                    },
+                )
+                .await
+            }));
+        }
+
+        let mut fresh_count = 0usize;
+        for h in handles {
+            let (snaps, fresh) = h.await.expect("join quota task");
+            assert_eq!(snaps.len(), 2);
+            if fresh {
+                fresh_count += 1;
+            }
+        }
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fresh_count, 1);
+
+        // 2. Cache hit at +59s; cache miss at +60s -> error backoff 15s.
+        *clock.lock().expect("clock") = base_now + Duration::from_secs(59);
+        let (_, fresh_59) = get_or_probe_provider_quotas_with(
+            &cache,
+            &lock,
+            || async { false },
+            || *clock.lock().expect("clock"),
+            |_| async { panic!("must hit 60s cache") },
+        )
+        .await;
+        assert!(!fresh_59);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+
+        let t1 = base_now + Duration::from_secs(60);
+        *clock.lock().expect("clock") = t1;
+        let (err_snaps, fresh_60) = get_or_probe_provider_quotas_with(
+            &cache,
+            &lock,
+            || async { false },
+            || *clock.lock().expect("clock"),
+            |skip_agy| {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                observed_skips.lock().expect("skips").push(skip_agy);
+                async move { vec![make_snap(ProviderKind::Antigravity, 0.0, Some("boom"))] }
+            },
+        )
+        .await;
+        assert!(fresh_60);
+        assert_eq!(err_snaps[0].error.as_deref(), Some("boom"));
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 2);
+
+        // Within 15s error backoff -> cached error returned without re-probing.
+        *clock.lock().expect("clock") = t1 + Duration::from_secs(14);
+        let (cached_err, fresh_err_hit) = get_or_probe_provider_quotas_with(
+            &cache,
+            &lock,
+            || async { false },
+            || *clock.lock().expect("clock"),
+            |_| async { panic!("must hit 15s error backoff") },
+        )
+        .await;
+        assert!(!fresh_err_hit);
+        assert_eq!(cached_err[0].error.as_deref(), Some("boom"));
+
+        // After 15s error backoff -> recovers healthy Antigravity + Codex snapshot at t2.
+        let t2 = t1 + Duration::from_secs(15);
+        *clock.lock().expect("clock") = t2;
+        let (recovered, fresh_rec) = get_or_probe_provider_quotas_with(
+            &cache,
+            &lock,
+            || async { false },
+            || *clock.lock().expect("clock"),
+            |skip_agy| {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                observed_skips.lock().expect("skips").push(skip_agy);
+                async move {
+                    vec![
+                        make_snap(ProviderKind::Antigravity, 22.0, None),
+                        make_snap(ProviderKind::Codex, 12.0, None),
+                    ]
+                }
+            },
+        )
+        .await;
+        assert!(fresh_rec);
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 3);
+
+        // 3. Active Antigravity session protects healthy Antigravity snapshot for 300s while refreshing Codex.
+        *clock.lock().expect("clock") = t2 + Duration::from_secs(61);
+        *codex_pct.lock().expect("codex pct") = 55.0;
+        let (protected_snaps, fresh_protected) = get_or_probe_provider_quotas_with(
+            &cache,
+            &lock,
+            || async { true },
+            || *clock.lock().expect("clock"),
+            |skip_agy| {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                observed_skips.lock().expect("skips").push(skip_agy);
+                async move {
+                    assert!(
+                        skip_agy,
+                        "must skip Antigravity probe during 300s active-session window"
+                    );
+                    vec![make_snap(ProviderKind::Codex, 55.0, None)]
+                }
+            },
+        )
+        .await;
+        assert!(fresh_protected);
+        assert_eq!(protected_snaps.len(), 2);
+        assert_eq!(protected_snaps[0].provider, ProviderKind::Antigravity);
+        assert_eq!(protected_snaps[0].windows[0].used_percent, 22.0);
+        assert_eq!(protected_snaps[1].provider, ProviderKind::Codex);
+        assert_eq!(protected_snaps[1].windows[0].used_percent, 55.0);
+
+        // 4. After 300s active-session window expires, Antigravity is freshly probed again.
+        *clock.lock().expect("clock") = t2 + Duration::from_secs(301);
+        let (refreshed_agy, fresh_after_300) = get_or_probe_provider_quotas_with(
+            &cache,
+            &lock,
+            || async { true },
+            || *clock.lock().expect("clock"),
+            |skip_agy| {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                observed_skips.lock().expect("skips").push(skip_agy);
+                async move {
+                    assert!(
+                        !skip_agy,
+                        "must probe Antigravity again once 300s window expires"
+                    );
+                    vec![
+                        make_snap(ProviderKind::Antigravity, 33.0, None),
+                        make_snap(ProviderKind::Codex, 60.0, None),
+                    ]
+                }
+            },
+        )
+        .await;
+        assert!(fresh_after_300);
+        assert_eq!(refreshed_agy[0].windows[0].used_percent, 33.0);
+        assert_eq!(refreshed_agy[1].windows[0].used_percent, 60.0);
+        assert_eq!(
+            *observed_skips.lock().expect("skips"),
+            vec![false, false, false, true, false]
+        );
     }
 }

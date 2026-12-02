@@ -257,6 +257,7 @@ pub fn list_tool_definitions_for_caller(
                         "type": "object",
                         "properties": {
                             "host_id": { "type": "string", "description": "Target host ID (omit for local host)." },
+                            "mesh_id": { "type": "string" },
                             "workspace_id": { "type": "string", "description": "Existing Mission Workspace ID to reuse, if applicable." },
                             "cwd": { "type": "string", "description": "Target project directory path." },
                             "provider": { "type": "string" },
@@ -290,6 +291,7 @@ pub fn list_tool_definitions_for_caller(
                         "properties": {
                             "agent_id": { "type": "string" },
                             "host_id": { "type": "string" },
+                            "mesh_id": { "type": "string" },
                             "summary_note": { "type": "string", "description": "Optional concise 1-2 line outcome note to record." },
                             "append_to_workspace_board": { "type": "boolean", "default": false }
                         },
@@ -872,7 +874,19 @@ async fn execute_tool_inner(
     args: &Value,
 ) -> anyhow::Result<Value> {
     let caller = caller_agent_id.and_then(|id| rt.store.get_agent(id).ok().flatten());
-    let caller_scope = caller.as_ref().and_then(|c| c.mesh_scope());
+    let bound_scope = caller.as_ref().and_then(|c| c.mesh_scope());
+    let requested_mesh_id = opt_str(args, "mesh_id");
+    let caller_scope = match (bound_scope.as_ref(), requested_mesh_id.as_deref()) {
+        (Some(sc), Some(req_mid)) if req_mid != sc.mesh_id => {
+            anyhow::bail!(
+                "mesh_scope_forbidden: caller is bound to mesh `{}` and cannot access mesh `{req_mid}`",
+                sc.mesh_id
+            );
+        }
+        (Some(sc), _) => Some(sc.clone()),
+        (None, Some(req_mid)) => orbit_protocol::MeshScope::new(req_mid, Vec::<String>::new()),
+        (None, None) => None,
+    };
     let resolved_target = if name == "list_projects"
         && matches!(
             args.get("host_id").and_then(|v| v.as_str()),
@@ -3191,11 +3205,15 @@ async fn execute_tool_inner_collab(
         }
 
         "list_hosts" => {
+            let mesh_id = rt
+                .connected_hosts
+                .resolve_effective_mesh_id(caller_scope.as_ref().map(|s| s.mesh_id.as_str()))?;
             let peers = rt
                 .connected_hosts
                 .try_list_summaries_for_scope(caller_scope.as_ref())
                 .await?;
             Ok(json!({
+                "mesh_id": mesh_id,
                 "self": rt.effective_host_info().await,
                 "connected_hosts": peers,
             }))
@@ -4328,8 +4346,14 @@ async fn execute_tool_inner_ops(
             let max_duration_secs = args.get("max_duration_secs").and_then(Value::as_u64);
 
             let goal = if let Some(ref remote_host_id) = target_host {
-                authorize_remote_agent_control(rt, remote_host_id, caller_agent_id, &agent_id)
-                    .await?;
+                authorize_remote_agent_control(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    caller_agent_id,
+                    &agent_id,
+                )
+                .await?;
                 let req_id = Uuid::new_v4();
                 match send_scoped_peer_rpc(
                     rt,
@@ -4591,8 +4615,14 @@ async fn execute_tool_inner_ops(
             };
 
             let monitor = if let Some(ref remote_host_id) = target_host {
-                authorize_remote_agent_control(rt, remote_host_id, caller_agent_id, &agent_id)
-                    .await?;
+                authorize_remote_agent_control(
+                    rt,
+                    target_mesh_id.as_deref(),
+                    remote_host_id,
+                    caller_agent_id,
+                    &agent_id,
+                )
+                .await?;
                 let req_id = Uuid::new_v4();
                 match send_scoped_peer_rpc(
                     rt,
@@ -4670,6 +4700,7 @@ async fn execute_tool_inner_ops(
                     };
                     authorize_remote_agent_control(
                         rt,
+                        target_mesh_id.as_deref(),
                         remote_host_id,
                         caller_agent_id,
                         &owner_agent_id,
@@ -4724,6 +4755,7 @@ async fn execute_tool_inner_ops(
                 })?;
                 authorize_browser_session_access(
                     rt,
+                    target_mesh_id.as_deref(),
                     target_host.as_deref(),
                     caller_agent_id,
                     &session_id,
@@ -4731,6 +4763,7 @@ async fn execute_tool_inner_ops(
                 .await?;
                 let mut out = execute_browser_action_tool(
                     rt,
+                    target_mesh_id.as_deref(),
                     target_host.as_deref(),
                     caller_agent_id,
                     &session_id,
@@ -4816,6 +4849,7 @@ async fn execute_tool_inner_ops(
             let session_id = str_arg(args, "session_id")?;
             authorize_browser_session_access(
                 rt,
+                target_mesh_id.as_deref(),
                 target_host.as_deref(),
                 caller_agent_id,
                 &session_id,
@@ -4823,6 +4857,7 @@ async fn execute_tool_inner_ops(
             .await?;
             let mut out = execute_browser_action_tool(
                 rt,
+                target_mesh_id.as_deref(),
                 target_host.as_deref(),
                 caller_agent_id,
                 &session_id,
@@ -4847,6 +4882,7 @@ async fn execute_tool_inner_ops(
                 .unwrap_or(false);
             authorize_browser_session_access(
                 rt,
+                target_mesh_id.as_deref(),
                 target_host.as_deref(),
                 caller_agent_id,
                 &session_id,
@@ -4854,6 +4890,7 @@ async fn execute_tool_inner_ops(
             .await?;
             let mut out = execute_browser_action_tool(
                 rt,
+                target_mesh_id.as_deref(),
                 target_host.as_deref(),
                 caller_agent_id,
                 &session_id,
@@ -4878,6 +4915,7 @@ async fn execute_tool_inner_ops(
             let y = args.get("y").and_then(Value::as_f64);
             authorize_browser_session_access(
                 rt,
+                target_mesh_id.as_deref(),
                 target_host.as_deref(),
                 caller_agent_id,
                 &session_id,
@@ -4885,6 +4923,7 @@ async fn execute_tool_inner_ops(
             .await?;
             let mut out = execute_browser_action_tool(
                 rt,
+                target_mesh_id.as_deref(),
                 target_host.as_deref(),
                 caller_agent_id,
                 &session_id,
@@ -4908,6 +4947,7 @@ async fn execute_tool_inner_ops(
             let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
             authorize_browser_session_access(
                 rt,
+                target_mesh_id.as_deref(),
                 target_host.as_deref(),
                 caller_agent_id,
                 &session_id,
@@ -4915,6 +4955,7 @@ async fn execute_tool_inner_ops(
             .await?;
             let mut out = execute_browser_action_tool(
                 rt,
+                target_mesh_id.as_deref(),
                 target_host.as_deref(),
                 caller_agent_id,
                 &session_id,
@@ -4941,6 +4982,7 @@ async fn execute_tool_inner_ops(
             let delta_y = args.get("delta_y").and_then(Value::as_f64).unwrap_or(400.0);
             authorize_browser_session_access(
                 rt,
+                target_mesh_id.as_deref(),
                 target_host.as_deref(),
                 caller_agent_id,
                 &session_id,
@@ -4948,6 +4990,7 @@ async fn execute_tool_inner_ops(
             .await?;
             let mut out = execute_browser_action_tool(
                 rt,
+                target_mesh_id.as_deref(),
                 target_host.as_deref(),
                 caller_agent_id,
                 &session_id,
@@ -4980,6 +5023,7 @@ async fn execute_tool_inner_ops(
             let ref_id = opt_str(args, "ref_id");
             authorize_browser_session_access(
                 rt,
+                target_mesh_id.as_deref(),
                 target_host.as_deref(),
                 caller_agent_id,
                 &session_id,
@@ -4987,6 +5031,7 @@ async fn execute_tool_inner_ops(
             .await?;
             let mut out = execute_browser_action_tool(
                 rt,
+                target_mesh_id.as_deref(),
                 target_host.as_deref(),
                 caller_agent_id,
                 &session_id,
@@ -5019,6 +5064,7 @@ async fn execute_tool_inner_ops(
                 .and_then(|v| u32::try_from(v).ok());
             authorize_browser_session_access(
                 rt,
+                target_mesh_id.as_deref(),
                 target_host.as_deref(),
                 caller_agent_id,
                 &session_id,
@@ -5026,6 +5072,7 @@ async fn execute_tool_inner_ops(
             .await?;
             let mut out = execute_browser_action_tool(
                 rt,
+                target_mesh_id.as_deref(),
                 target_host.as_deref(),
                 caller_agent_id,
                 &session_id,
@@ -5074,6 +5121,7 @@ async fn execute_tool_inner_ops(
             }
             authorize_browser_session_access(
                 rt,
+                target_mesh_id.as_deref(),
                 target_host.as_deref(),
                 caller_agent_id,
                 &session_id,
@@ -5081,6 +5129,7 @@ async fn execute_tool_inner_ops(
             .await?;
             let mut out = execute_browser_action_tool(
                 rt,
+                target_mesh_id.as_deref(),
                 target_host.as_deref(),
                 caller_agent_id,
                 &session_id,
@@ -5113,6 +5162,7 @@ async fn execute_tool_inner_ops(
                 .unwrap_or(false);
             authorize_browser_session_access(
                 rt,
+                target_mesh_id.as_deref(),
                 target_host.as_deref(),
                 caller_agent_id,
                 &session_id,
@@ -5120,6 +5170,7 @@ async fn execute_tool_inner_ops(
             .await?;
             let mut out = execute_browser_action_tool(
                 rt,
+                target_mesh_id.as_deref(),
                 target_host.as_deref(),
                 caller_agent_id,
                 &session_id,
@@ -5147,6 +5198,7 @@ async fn execute_tool_inner_ops(
             let session_id = str_arg(args, "session_id")?;
             authorize_browser_session_access(
                 rt,
+                target_mesh_id.as_deref(),
                 target_host.as_deref(),
                 caller_agent_id,
                 &session_id,
@@ -5605,6 +5657,7 @@ async fn execute_tool_inner_ops(
 
 async fn authorize_browser_session_access(
     rt: &DaemonRuntime,
+    target_mesh_id: Option<&str>,
     remote_host_id: Option<&str>,
     caller_agent_id: Option<&str>,
     session_id: &str,
@@ -5616,6 +5669,7 @@ async fn authorize_browser_session_access(
         let req_id = Uuid::new_v4();
         let owner = match send_agent_scoped_rpc(
             rt,
+            target_mesh_id,
             caller_agent_id,
             remote_id,
             req_id,
@@ -5649,7 +5703,14 @@ async fn authorize_browser_session_access(
             );
         };
         if owner_id != caller_id {
-            authorize_remote_agent_control(rt, remote_id, Some(caller_id), &owner_id).await?;
+            authorize_remote_agent_control(
+                rt,
+                target_mesh_id,
+                remote_id,
+                Some(caller_id),
+                &owner_id,
+            )
+            .await?;
         }
         return Ok(());
     }
@@ -5680,6 +5741,7 @@ struct BrowserToolActionOutput {
 
 async fn execute_browser_action_tool(
     rt: &DaemonRuntime,
+    target_mesh_id: Option<&str>,
     remote_host_id: Option<&str>,
     caller_agent_id: Option<&str>,
     session_id: &str,
@@ -5689,6 +5751,7 @@ async fn execute_browser_action_tool(
         let req_id = Uuid::new_v4();
         match send_agent_scoped_rpc(
             rt,
+            target_mesh_id,
             caller_agent_id,
             remote_id,
             req_id,
@@ -5785,6 +5848,7 @@ fn send_scoped_peer_rpc<'a>(
 
 fn send_agent_scoped_rpc<'a>(
     rt: &'a DaemonRuntime,
+    target_mesh_id: Option<&'a str>,
     caller_agent_id: Option<&'a str>,
     target_host_id: &'a str,
     request_id: Uuid,
@@ -5797,16 +5861,26 @@ fn send_agent_scoped_rpc<'a>(
             .filter(|s| !s.is_empty())
             .and_then(|id| rt.store.get_agent(id).ok().flatten())
             .and_then(|ag| ag.mesh_scope());
+        let requested_mid = target_mesh_id.map(str::trim).filter(|s| !s.is_empty());
         if let Some(ref sc) = caller_scope {
+            if let Some(req_mid) = requested_mid {
+                anyhow::ensure!(
+                    req_mid == sc.mesh_id,
+                    "mesh_scope_forbidden: caller is bound to mesh `{}` and cannot access mesh `{req_mid}`",
+                    sc.mesh_id
+                );
+            }
             anyhow::ensure!(
                 sc.allows_host(target_host_id),
                 "mesh_scope violation: host `{target_host_id}` is not permitted in mesh `{}`",
                 sc.mesh_id
             );
         }
-        let mesh_id = rt
-            .connected_hosts
-            .resolve_effective_mesh_id(caller_scope.as_ref().map(|s| s.mesh_id.as_str()))?;
+        let eff_req = caller_scope
+            .as_ref()
+            .map(|s| s.mesh_id.as_str())
+            .or(requested_mid);
+        let mesh_id = rt.connected_hosts.resolve_effective_mesh_id(eff_req)?;
         rt.connected_hosts
             .send_rpc_in_mesh(&mesh_id, target_host_id, request_id, msg, timeout)
             .await
@@ -5838,6 +5912,7 @@ fn ensure_schedule_visible_to_caller(
 
 async fn authorize_remote_agent_control(
     rt: &DaemonRuntime,
+    target_mesh_id: Option<&str>,
     remote_host_id: &str,
     caller_agent_id: Option<&str>,
     target_agent_id: &str,
@@ -5854,6 +5929,7 @@ async fn authorize_remote_agent_control(
     let req_id = Uuid::new_v4();
     let resp = send_agent_scoped_rpc(
         rt,
+        target_mesh_id,
         Some(caller_id),
         remote_host_id,
         req_id,
@@ -6310,7 +6386,7 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                     "properties": {
                         "handle": { "type": "string", "description": "Peer @handle or `all`." },
                         "message": { "type": "string" },
-                        "active_turn_behavior": { "type": "string", "enum": ["queue", "steer", "interrupt"], "default": "queue", "description": "How to deliver when the recipient is mid-turn: `queue` waits without interrupting; `steer` injects natively only where supported (degrades to `queue` on ACP/Antigravity); `interrupt` explicitly preempts." },
+                        "active_turn_behavior": { "type": "string", "enum": ["queue", "steer", "interrupt"], "default": "queue", "description": "Mid-turn delivery: `queue` waits; `steer` injects natively where supported (else queues); `interrupt` preempts." },
                         "notify_on_finish": { "type": "boolean", "default": true },
                         "workspace_id": { "type": "string" }
                     },
@@ -6381,7 +6457,8 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "branch": { "type": "string" },
                         "allow_three_way_conflicts": { "type": "boolean", "default": false },
                         "dry_run": { "type": "boolean", "default": false },
-                        "host_id": { "type": "string" }
+                        "host_id": { "type": "string" },
+                        "mesh_id": { "type": "string" }
                     }
                 }),
             },
@@ -6412,6 +6489,7 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "auto_archive": { "type": "boolean" },
                         "notify_on_finish": { "type": "boolean", "default": true },
                         "host_id": { "type": "string" },
+                        "mesh_id": { "type": "string" },
                         "idempotency_key": { "type": "string" }
                     },
                     "required": ["initial_prompt"]
@@ -6428,10 +6506,11 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                     "properties": {
                         "agent_id": { "type": "string" },
                         "prompt": { "type": "string" },
-                        "active_turn_behavior": { "type": "string", "enum": ["queue", "steer", "interrupt"], "default": "queue", "description": "How to deliver when the recipient is mid-turn: `queue` waits without interrupting; `steer` injects natively only where supported (degrades to `queue` on ACP/Antigravity); `interrupt` explicitly preempts." },
+                        "active_turn_behavior": { "type": "string", "enum": ["queue", "steer", "interrupt"], "default": "queue", "description": "Mid-turn delivery: `queue` waits; `steer` injects natively where supported (else queues); `interrupt` preempts." },
                         "session_mode": { "type": "string", "enum": ["default", "auto", "plan", "accept_edits", "full_access"] },
                         "notify_on_finish": { "type": "boolean", "default": true },
                         "host_id": { "type": "string" },
+                        "mesh_id": { "type": "string" },
                         "message_id": { "type": "string" }
                     },
                     "required": ["agent_id", "prompt"]
@@ -6468,7 +6547,8 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "mode": { "type": "string" },
                         "include_archived": { "type": "boolean" },
                         "include_background": { "type": "boolean" },
-                        "host_id": { "type": "string" }
+                        "host_id": { "type": "string" },
+                        "mesh_id": { "type": "string" }
                     },
                     "required": ["action"]
                 }),
@@ -6495,7 +6575,8 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "keep_notes": { "type": "string" },
                         "script_name": { "type": "string" },
                         "include_archived": { "type": "boolean" },
-                        "host_id": { "type": "string" }
+                        "host_id": { "type": "string" },
+                        "mesh_id": { "type": "string" }
                     },
                     "required": ["action"]
                 }),
@@ -6516,7 +6597,8 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "condition": { "type": "string" },
                         "agent_id": { "type": "string" },
                         "include_resolved": { "type": "boolean" },
-                        "host_id": { "type": "string" }
+                        "host_id": { "type": "string" },
+                        "mesh_id": { "type": "string" }
                     },
                     "required": ["action"]
                 }),
@@ -6537,7 +6619,8 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "request_id": { "type": "string" },
                         "decision": { "type": "string", "enum": ["allow", "deny"] },
                         "reason": { "type": "string" },
-                        "host_id": { "type": "string", "description": "Target host ID (or `all` for `list_projects`)." }
+                        "host_id": { "type": "string", "description": "Target host ID (or `all` for `list_projects`)." },
+                        "mesh_id": { "type": "string" }
                     },
                     "required": ["action"]
                 }),
@@ -6589,7 +6672,8 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "headless": { "type": "boolean" },
                         "viewport_width": { "type": "integer" },
                         "viewport_height": { "type": "integer" },
-                        "host_id": { "type": "string" }
+                        "host_id": { "type": "string" },
+                        "mesh_id": { "type": "string" }
                     },
                     "required": ["action"]
                 }),
@@ -6620,7 +6704,9 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "max_runs": { "type": "integer" },
                         "expires_at": { "type": "string" },
                         "include_completed": { "type": "boolean" },
-                        "limit": { "type": "integer" }
+                        "limit": { "type": "integer" },
+                        "host_id": { "type": "string" },
+                        "mesh_id": { "type": "string" }
                     },
                     "required": ["action"]
                 }),
@@ -6680,7 +6766,8 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "isolated_worktree": { "type": "boolean" },
                         "verify_command": { "type": "string" },
                         "include_completed": { "type": "boolean" },
-                        "host_id": { "type": "string" }
+                        "host_id": { "type": "string" },
+                        "mesh_id": { "type": "string" }
                     },
                     "required": ["action"]
                 }),
@@ -6731,7 +6818,8 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "interval_secs": { "type": "integer" },
                         "expires_in_secs": { "type": "integer" },
                         "agent_id": { "type": "string" },
-                        "host_id": { "type": "string" }
+                        "host_id": { "type": "string" },
+                        "mesh_id": { "type": "string" }
                     },
                     "required": ["action"]
                 }),
@@ -6752,7 +6840,8 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "initial_command": { "type": "string" },
                         "text": { "type": "string" },
                         "keys": { "type": "array", "items": { "type": "string" } },
-                        "lines": { "type": "integer" }
+                        "lines": { "type": "integer" },
+                        "mesh_id": { "type": "string" }
                     },
                     "required": ["action"]
                 }),
@@ -6777,7 +6866,8 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "resource_uri": { "type": "string" },
                         "summary_note": { "type": "string" },
                         "version": { "type": "integer" },
-                        "host_id": { "type": "string" }
+                        "host_id": { "type": "string" },
+                        "mesh_id": { "type": "string" }
                     },
                     "required": ["action"]
                 }),
@@ -6798,7 +6888,8 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "line": { "type": "integer" },
                         "col": { "type": "integer" },
                         "limit": { "type": "integer" },
-                        "host_id": { "type": "string" }
+                        "host_id": { "type": "string" },
+                        "mesh_id": { "type": "string" }
                     },
                     "required": ["action"]
                 }),
@@ -6958,6 +7049,24 @@ mod tests {
             assert!(
                 def.input_schema["properties"].get("host_id").is_some(),
                 "MCP tool `{name}` must expose `host_id` for multi-host routing"
+            );
+        }
+        for name in [
+            "orbit_control",
+            "orbit_agent",
+            "create_agent",
+            "orbit_workspace",
+            "orbit_timer",
+            "orbit_workflow",
+            "orbit_browser",
+        ] {
+            let def = full_defs
+                .iter()
+                .find(|d| d.name == name)
+                .unwrap_or_else(|| panic!("missing MCP tool definition `{name}`"));
+            assert!(
+                def.input_schema["properties"].get("mesh_id").is_some(),
+                "MCP tool `{name}` must expose optional `mesh_id` for scoped mesh targeting"
             );
         }
     }
@@ -7245,10 +7354,15 @@ mod tests {
             .expect("create unowned session");
 
         // An agent caller MUST be denied access to an unowned session (P0 #4).
-        let err =
-            authorize_browser_session_access(&rt, None, Some("ag_intruder"), &sess.session_id)
-                .await
-                .expect_err("agent must not access unowned browser session");
+        let err = authorize_browser_session_access(
+            &rt,
+            None,
+            None,
+            Some("ag_intruder"),
+            &sess.session_id,
+        )
+        .await
+        .expect_err("agent must not access unowned browser session");
         assert!(
             err.to_string()
                 .contains("not authorized to access unowned browser session"),
@@ -7256,7 +7370,7 @@ mod tests {
         );
 
         // Human operator (`caller_agent_id: None`) is permitted.
-        authorize_browser_session_access(&rt, None, None, &sess.session_id)
+        authorize_browser_session_access(&rt, None, None, None, &sess.session_id)
             .await
             .expect("operator must be allowed");
 

@@ -2893,6 +2893,26 @@ impl AgentOrchestrator {
         &self.keep_awake
     }
 
+    /// Return `true` when at least one in-memory live session belongs to `provider`.
+    pub async fn has_live_provider_session(&self, provider: ProviderKind) -> bool {
+        let live_ids: Vec<String> = self.live_agents.read().await.keys().cloned().collect();
+        if live_ids.is_empty() {
+            return false;
+        }
+        self.try_store(move |s| {
+            for id in live_ids {
+                if let Some(agent) = s.get_agent(&id)?
+                    && agent.provider == provider
+                {
+                    return Ok::<bool, orbit_store::StoreError>(true);
+                }
+            }
+            Ok(false)
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     pub(crate) fn auto_name_semaphore(&self) -> &Arc<tokio::sync::Semaphore> {
         &self.auto_name_semaphore
     }

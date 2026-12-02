@@ -653,8 +653,12 @@ pub async fn spawn_provider_session(
     }
 }
 
-/// Concurrently fetch real-time quota/usage windows across installed providers that expose usage APIs.
-pub async fn probe_all_provider_quotas() -> Vec<ProviderQuotaSnapshot> {
+/// Fetch real-time quota/usage windows across installed providers that expose usage APIs,
+/// optionally skipping Antigravity CLI probing (e.g. to shield active Antigravity sessions
+/// from background OAuth token refresh contention).
+pub async fn probe_provider_quotas_with_options(
+    skip_antigravity: bool,
+) -> Vec<ProviderQuotaSnapshot> {
     let installed = tokio::task::spawn_blocking(discover_installed_providers)
         .await
         .unwrap_or_default();
@@ -664,7 +668,7 @@ pub async fn probe_all_provider_quotas() -> Vec<ProviderQuotaSnapshot> {
 
     for p in installed {
         match p.kind {
-            ProviderKind::Antigravity => agy_path = Some(p.executable_path),
+            ProviderKind::Antigravity if !skip_antigravity => agy_path = Some(p.executable_path),
             ProviderKind::Codex => has_codex = true,
             ProviderKind::ClaudeCode => has_claude = true,
             _ => {}
@@ -695,6 +699,11 @@ pub async fn probe_all_provider_quotas() -> Vec<ProviderQuotaSnapshot> {
 
     let (a, b, c) = tokio::join!(agy_fut, codex_fut, claude_fut);
     [a, b, c].into_iter().flatten().collect()
+}
+
+/// Concurrently fetch real-time quota/usage windows across installed providers that expose usage APIs.
+pub async fn probe_all_provider_quotas() -> Vec<ProviderQuotaSnapshot> {
+    probe_provider_quotas_with_options(false).await
 }
 
 /// Instant non-subprocess model catalogs across all 13 native providers.

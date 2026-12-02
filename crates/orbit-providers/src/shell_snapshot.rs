@@ -333,6 +333,25 @@ pub fn set_snapshot_orbit_home(orbit_home: &Path) {
     }
 }
 
+/// Resolve the active Orbit home directory (`ORBIT_HOME_OVERRIDE` -> `$ORBIT_HOME` -> `~/.orbit`).
+pub(crate) fn resolve_orbit_home() -> Option<PathBuf> {
+    if let Some(lock) = ORBIT_HOME_OVERRIDE.get()
+        && let Ok(guard) = lock.read()
+        && let Some(ref home) = *guard
+    {
+        return Some(home.clone());
+    }
+    if let Some(env_home) = std::env::var_os("ORBIT_HOME")
+        && !env_home.is_empty()
+    {
+        return Some(PathBuf::from(env_home));
+    }
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()))
+        .map(|h| PathBuf::from(h).join(".orbit"))
+}
+
 fn is_orbit_home_configured() -> bool {
     if let Some(lock) = ORBIT_HOME_OVERRIDE.get()
         && let Ok(guard) = lock.read()

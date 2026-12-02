@@ -420,6 +420,11 @@ export struct OrbitScopedAutomationsTabView {
   }
 
   private async submitTimerCreate(): Promise<void> {
+    const secs = Number(this.draftTimerSecs.trim());
+    if (!Number.isFinite(secs) || secs < 10) {
+      this.store.showToastResource($r('app.string.automations_timer_min_seconds_toast'), true);
+      return;
+    }
     const targetKey = this.currentTargetKey();
     const lockKey = this.submitLockKey('timer');
     const token = this.store.acquireAutomationSubmitToken(lockKey);
@@ -429,7 +434,6 @@ export struct OrbitScopedAutomationsTabView {
     const hostId = this.tab.hostId;
     const agentId = this.tab.agentId;
     const submitVersion = this.timerEditVersion;
-    const secs = Number(this.draftTimerSecs);
     const prompt = this.draftTimerPrompt;
     const cond = this.draftTimerCond;
     this.syncSubmittingFlagsForCurrentTarget();
@@ -438,7 +442,7 @@ export struct OrbitScopedAutomationsTabView {
       const ok = await this.store.createScopedConditionalTimer(
         hostId,
         agentId,
-        Number.isFinite(secs) && secs >= 10 ? secs : 300,
+        Math.round(secs),
         prompt,
         cond
       );
@@ -467,6 +471,11 @@ export struct OrbitScopedAutomationsTabView {
   }
 
   private async submitGoalCreate(): Promise<void> {
+    const maxIt = Number(this.draftGoalMaxIter.trim());
+    if (!Number.isFinite(maxIt) || maxIt < 1) {
+      this.store.showToastResource($r('app.string.automations_goal_min_iter_toast'), true);
+      return;
+    }
     const targetKey = this.currentTargetKey();
     const lockKey = this.submitLockKey('goal');
     const token = this.store.acquireAutomationSubmitToken(lockKey);
@@ -478,7 +487,6 @@ export struct OrbitScopedAutomationsTabView {
     const submitVersion = this.goalEditVersion;
     const objective = this.draftGoalObjective;
     const verifyCmd = this.draftGoalVerifyCmd.trim().length > 0 ? this.draftGoalVerifyCmd.trim() : null;
-    const maxIt = Number(this.draftGoalMaxIter);
     this.syncSubmittingFlagsForCurrentTarget();
     try {
       dismissHarmonyKeyboard(this.getUIContext());
@@ -487,7 +495,7 @@ export struct OrbitScopedAutomationsTabView {
         agentId,
         objective,
         verifyCmd,
-        Number.isFinite(maxIt) && maxIt >= 1 ? maxIt : 6
+        Math.round(maxIt)
       );
       if (!ok) {
         return;
@@ -619,24 +627,84 @@ export struct OrbitScopedAutomationsTabView {
     return this.store.palette.fgMuted;
   }
 
-  private formatStatusLabel(raw: string): string {
-    if (raw.length === 0) {
-      return 'Unknown';
+  private statusLabelResource(raw: string): ResourceStr {
+    const clean = raw.trim().toLowerCase();
+    if (clean === 'active') {
+      return $r('app.string.automations_status_active');
+    }
+    if (clean === 'paused') {
+      return $r('app.string.automations_status_paused');
+    }
+    if (clean === 'running') {
+      return $r('app.string.automations_status_running');
+    }
+    if (clean === 'verifying') {
+      return $r('app.string.automations_status_verifying');
+    }
+    if (clean === 'armed') {
+      return $r('app.string.automations_status_armed');
+    }
+    if (clean === 'succeeded') {
+      return $r('app.string.automations_status_succeeded');
+    }
+    if (clean === 'fired' || clean === 'triggered') {
+      return $r('app.string.automations_status_triggered');
+    }
+    if (clean === 'failed' || clean === 'error') {
+      return $r('app.string.automations_status_failed');
+    }
+    if (clean === 'canceled' || clean === 'cancelled') {
+      return $r('app.string.automations_status_canceled');
+    }
+    if (clean === 'pending') {
+      return $r('app.string.automations_status_pending');
+    }
+    if (clean === 'stopped') {
+      return $r('app.string.automations_status_stopped');
+    }
+    if (clean.length === 0) {
+      return $r('app.string.automations_status_unknown');
     }
     return raw.replace(/_/g, ' ').replace(/\b\w/g, (c: string): string => c.toUpperCase());
   }
 
-  private formatRemainingTimer(timer: ConditionalTimerRecordDto): string {
+  private formatRemainingTimer(timer: ConditionalTimerRecordDto): ResourceStr {
     if (timer.state !== 'armed') {
-      return this.formatStatusLabel(timer.state);
+      return this.statusLabelResource(timer.state);
     }
     const remSec = Math.max(0, Math.round((timer.fire_at_ms - Date.now()) / 1000));
     if (remSec < 60) {
-      return `${remSec}s left`;
+      return $r('app.string.automations_timer_secs_left', remSec);
     }
     const mins = Math.floor(remSec / 60);
     const secs = remSec % 60;
-    return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+    return secs > 0
+      ? $r('app.string.automations_timer_mins_secs_left', mins, secs)
+      : $r('app.string.automations_timer_mins_left', mins);
+  }
+
+  private confirmDeleteSchedule(sched: ScheduleSpecDto): void {
+    const hostId = this.tab.hostId;
+    const schedId = sched.schedule_id;
+    const schedName = sched.name;
+    this.getUIContext().showAlertDialog({
+      title: $r('app.string.automations_delete_schedule_title', schedName),
+      message: $r('app.string.automations_delete_schedule_message'),
+      autoCancel: true,
+      primaryButton: {
+        value: $r('app.string.action_cancel'),
+        fontColor: this.store.palette.fgSecondary,
+        action: () => {}
+      },
+      secondaryButton: {
+        value: $r('app.string.action_delete'),
+        fontColor: this.store.palette.statusDanger,
+        action: () => {
+          this.store.deleteScopedSchedule(hostId, schedId);
+          void this.refresh();
+        }
+      }
+    });
   }
 
   @Computed
@@ -645,7 +713,7 @@ export struct OrbitScopedAutomationsTabView {
   }
 
   @Builder
-  private renderEmpty(title: string, subtitle: string) {
+  private renderEmpty(title: ResourceStr, subtitle: ResourceStr) {
     Column({ space: OrbitTokens.SPACE_XS }) {
       Text(title)
         .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
@@ -665,10 +733,10 @@ export struct OrbitScopedAutomationsTabView {
     List({ space: OrbitTokens.SPACE_SM }) {
       ListItem() {
         Row({ space: OrbitTokens.SPACE_XS }) {
-          Text(`${this.data.schedules.length} configured`)
+          Text($r('app.string.automations_schedules_count', this.data.schedules.length))
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
           Blank()
-          Button(this.showScheduleForm ? $r('app.string.action_close') : 'New Schedule', {
+          Button(this.showScheduleForm ? $r('app.string.action_close') : $r('app.string.automations_new_schedule'), {
             type: ButtonType.Capsule,
             stateEffect: true
           })
@@ -678,8 +746,8 @@ export struct OrbitScopedAutomationsTabView {
                 this.showScheduleForm ? this.store.palette.subtleSurface : this.store.palette.accentPrimaryFill
               )
             )
-            .height(30)
-            .padding({ left: 10, right: 10 })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: 12, right: 12 })
             .onClick(() => {
               this.showScheduleForm = !this.showScheduleForm;
             })
@@ -694,7 +762,7 @@ export struct OrbitScopedAutomationsTabView {
               .attributeModifier(
                 orbitInputSubhead(this.store.palette.fgPrimary, this.store.palette.fgMuted, this.store.palette.recessed)
               )
-              .height(36)
+              .height(OrbitTokens.HIT_COMPACT)
               .borderRadius(OrbitTokens.RADIUS_MD)
               .width('100%')
               .onFocus(() => {
@@ -712,7 +780,7 @@ export struct OrbitScopedAutomationsTabView {
               .attributeModifier(
                 orbitInputMono(this.store.palette.fgPrimary, this.store.palette.fgMuted, this.store.palette.recessed)
               )
-              .height(36)
+              .height(OrbitTokens.HIT_COMPACT)
               .borderRadius(OrbitTokens.RADIUS_MD)
               .width('100%')
               .onFocus(() => {
@@ -726,29 +794,34 @@ export struct OrbitScopedAutomationsTabView {
                 this.markFormEdited('schedule');
               })
 
-            Row({ space: OrbitTokens.SPACE_XS }) {
-              ForEach(
-                SCOPED_CRON_PRESETS,
-                (preset: string) => {
-                  Button(preset, { type: ButtonType.Capsule, stateEffect: true })
-                    .attributeModifier(
-                      orbitButtonMeta(
-                        this.draftSchedCron === preset
-                          ? this.store.palette.accentPrimary
-                          : this.store.palette.fgSecondary,
-                        this.store.palette.subtleSurface
+            Scroll() {
+              Row({ space: OrbitTokens.SPACE_XS }) {
+                ForEach(
+                  SCOPED_CRON_PRESETS,
+                  (preset: string) => {
+                    Button(preset, { type: ButtonType.Capsule, stateEffect: true })
+                      .attributeModifier(
+                        orbitButtonMeta(
+                          this.draftSchedCron === preset
+                            ? this.store.palette.accentPrimary
+                            : this.store.palette.fgSecondary,
+                          this.store.palette.subtleSurface
+                        )
                       )
-                    )
-                    .height(26)
-                    .padding({ left: 8, right: 8 })
-                    .onClick(() => {
-                      this.draftSchedCron = preset;
-                      this.markFormEdited('schedule');
-                    })
-                },
-                (preset: string): string => `sc_pre_${preset}`
-              )
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .padding({ left: 10, right: 10 })
+                      .onClick(() => {
+                        this.draftSchedCron = preset;
+                        this.markFormEdited('schedule');
+                      })
+                  },
+                  (preset: string): string => `sc_pre_${preset}`
+                )
+              }
             }
+            .align(Alignment.Start)
+            .scrollable(ScrollDirection.Horizontal)
+            .scrollBar(BarState.Off)
             .width('100%')
 
             TextArea({ placeholder: $r('app.string.automations_ph_trigger_prompt'), text: this.draftSchedPrompt })
@@ -785,7 +858,7 @@ export struct OrbitScopedAutomationsTabView {
             Button($r('app.string.action_create'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
               .width('100%')
-              .height(34)
+              .height(OrbitTokens.HIT_COMPACT)
               .enabled(!this.submittingSchedule)
               .onClick(() => {
                 this.submitScheduleCreate();
@@ -800,7 +873,10 @@ export struct OrbitScopedAutomationsTabView {
 
       if (this.data.schedules.length === 0) {
         ListItem() {
-          this.renderEmpty('No schedules yet', 'Create a cron schedule on this host.')
+          this.renderEmpty(
+            $r('app.string.automations_empty_schedules_title'),
+            $r('app.string.automations_empty_schedules_sub')
+          )
         }
       } else {
         ForEach(
@@ -828,68 +904,79 @@ export struct OrbitScopedAutomationsTabView {
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .width('100%')
 
-                Row({ space: OrbitTokens.SPACE_XS }) {
-                  Text(`${this.formatStatusLabel(sched.status)} · ${sched.run_count} runs`)
-                    .attributeModifier(orbitTextMeta(this.statusColor(sched.status)))
-                    .layoutWeight(1)
+                Row({ space: 4 }) {
+                  Text(this.statusLabelResource(sched.status))
+                    .attributeModifier(orbitTextMeta(this.statusColor(sched.status), FontWeight.Medium))
+                  Text($r('app.string.automations_schedule_runs_suffix', sched.run_count))
+                    .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                }
+                .width('100%')
 
+                Row({ space: OrbitTokens.SPACE_XS }) {
                   if (sched.status === 'paused') {
-                    Button('Resume', { type: ButtonType.Capsule, stateEffect: true })
+                    Button($r('app.string.automations_action_resume'), { type: ButtonType.Capsule, stateEffect: true })
                       .attributeModifier(orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.subtleSurface))
-                      .height(28)
-                      .padding({ left: 9, right: 9 })
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .padding({ left: 10, right: 10 })
                       .onClick(() => {
                         this.store.resumeScopedSchedule(this.tab.hostId, sched.schedule_id);
                         void this.refresh();
                       })
                   } else if (sched.status === 'active') {
-                    Button('Pause', { type: ButtonType.Capsule, stateEffect: true })
+                    Button($r('app.string.automations_action_pause'), { type: ButtonType.Capsule, stateEffect: true })
                       .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
-                      .height(28)
-                      .padding({ left: 9, right: 9 })
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .padding({ left: 10, right: 10 })
                       .onClick(() => {
                         this.store.pauseScopedSchedule(this.tab.hostId, sched.schedule_id);
                         void this.refresh();
                       })
                   }
 
-                  Button('Run', { type: ButtonType.Capsule, stateEffect: true })
+                  Button($r('app.string.automations_action_run'), { type: ButtonType.Capsule, stateEffect: true })
                     .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface))
-                    .height(28)
-                    .padding({ left: 9, right: 9 })
+                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                    .padding({ left: 10, right: 10 })
                     .onClick(() => {
                       this.store.runScopedScheduleOnce(this.tab.hostId, sched.schedule_id);
                     })
 
-                  Button('Runs', { type: ButtonType.Capsule, stateEffect: true })
+                  Button($r('app.string.automations_action_runs'), { type: ButtonType.Capsule, stateEffect: true })
                     .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
-                    .height(28)
-                    .padding({ left: 9, right: 9 })
+                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                    .padding({ left: 10, right: 10 })
                     .onClick(() => {
-                      if (this.expandedScheduleRunsId === sched.schedule_id) {
-                        this.expandedScheduleRunsId = '';
-                        this.expandedScheduleRuns = [];
-                      } else {
-                        this.expandedScheduleRunsId = sched.schedule_id;
-                        this.expandedScheduleRuns = this.store.loadScopedScheduleRuns(this.tab.hostId, sched.schedule_id);
-                      }
+                      OrbitTheme.animateDisclosure(
+                        this.getUIContext(),
+                        this.store.shellStore.reducedMotion,
+                        () => {
+                          if (this.expandedScheduleRunsId === sched.schedule_id) {
+                            this.expandedScheduleRunsId = '';
+                            this.expandedScheduleRuns = [];
+                          } else {
+                            this.expandedScheduleRunsId = sched.schedule_id;
+                            this.expandedScheduleRuns = this.store.loadScopedScheduleRuns(this.tab.hostId, sched.schedule_id);
+                          }
+                        }
+                      );
                     })
+
+                  Blank()
 
                   Button({ type: ButtonType.Circle, stateEffect: true }) {
                     OrbitIcon({
                       icon: $r('app.media.ic_lucide_trash_2'),
-                      iconSize: 13,
+                      iconSize: 15,
                       iconColor: this.store.palette.statusDanger
                     })
                   }
-                  .width(28)
-                  .height(28)
+                  .width(OrbitTokens.HIT_COMPACT)
+                  .height(OrbitTokens.HIT_COMPACT)
                   .padding(0)
                   .backgroundColor(Color.Transparent)
-                  .accessibilityText(`Delete ${sched.name}`)
+                  .accessibilityText($r('app.string.action_delete'))
                   .onClick(() => {
-                    this.store.deleteScopedSchedule(this.tab.hostId, sched.schedule_id);
-                    void this.refresh();
+                    this.confirmDeleteSchedule(sched);
                   })
                 }
                 .width('100%')
@@ -905,7 +992,7 @@ export struct OrbitScopedAutomationsTabView {
                         this.expandedScheduleRuns,
                         (runRec: ScheduleRunRecordDto) => {
                           Row({ space: OrbitTokens.SPACE_XS }) {
-                            Text(this.formatStatusLabel(runRec.status))
+                            Text(this.statusLabelResource(runRec.status))
                               .attributeModifier(orbitTextMeta(this.statusColor(runRec.status), FontWeight.Medium))
                             Text(runRec.summary ?? runRec.error ?? runRec.started_at)
                               .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
@@ -923,6 +1010,7 @@ export struct OrbitScopedAutomationsTabView {
                   .padding(OrbitTokens.SPACE_SM)
                   .backgroundColor(this.store.palette.recessed)
                   .borderRadius(OrbitTokens.RADIUS_SM)
+                  .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
                 }
               }
               .width('100%')
@@ -948,7 +1036,7 @@ export struct OrbitScopedAutomationsTabView {
     List({ space: OrbitTokens.SPACE_SM }) {
       ListItem() {
         Row({ space: OrbitTokens.SPACE_XS }) {
-          Text(`${this.armedTimers.length} armed · ${this.data.timers.length} total`)
+          Text($r('app.string.automations_timers_count', this.armedTimers.length, this.data.timers.length))
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
           Blank()
           Button(this.showTimerForm ? $r('app.string.action_close') : $r('app.string.automations_new_timer'), {
@@ -961,8 +1049,8 @@ export struct OrbitScopedAutomationsTabView {
                 this.showTimerForm ? this.store.palette.subtleSurface : this.store.palette.accentPrimaryFill
               )
             )
-            .height(30)
-            .padding({ left: 10, right: 10 })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: 12, right: 12 })
             .onClick(() => {
               this.showTimerForm = !this.showTimerForm;
             })
@@ -979,7 +1067,7 @@ export struct OrbitScopedAutomationsTabView {
                 .attributeModifier(
                   orbitInputMono(this.store.palette.fgPrimary, this.store.palette.fgMuted, this.store.palette.recessed)
                 )
-                .height(36)
+                .height(OrbitTokens.HIT_COMPACT)
                 .borderRadius(OrbitTokens.RADIUS_MD)
                 .width(100)
                 .onFocus(() => {
@@ -992,12 +1080,17 @@ export struct OrbitScopedAutomationsTabView {
                   this.draftTimerSecs = v;
                   this.markFormEdited('timer');
                 })
-              Button(this.draftTimerCond === 'never' ? 'Unconditional' : 'Cancel on Reply', {
-                type: ButtonType.Capsule,
-                stateEffect: true
-              })
+              Button(
+                this.draftTimerCond === 'never'
+                  ? $r('app.string.automations_timer_unconditional')
+                  : $r('app.string.automations_timer_cancel_on_reply'),
+                {
+                  type: ButtonType.Capsule,
+                  stateEffect: true
+                }
+              )
                 .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface))
-                .height(36)
+                .height(OrbitTokens.HIT_COMPACT)
                 .layoutWeight(1)
                 .onClick(() => {
                   this.draftTimerCond = this.draftTimerCond === 'never' ? 'any_message' : 'never';
@@ -1028,7 +1121,7 @@ export struct OrbitScopedAutomationsTabView {
             Button($r('app.string.action_create'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
               .width('100%')
-              .height(34)
+              .height(OrbitTokens.HIT_COMPACT)
               .enabled(!this.submittingTimer)
               .onClick(() => {
                 void this.submitTimerCreate();
@@ -1043,7 +1136,10 @@ export struct OrbitScopedAutomationsTabView {
 
       if (this.data.timers.length === 0) {
         ListItem() {
-          this.renderEmpty('No timers', 'Conditional timers armed on this host will appear here.')
+          this.renderEmpty(
+            $r('app.string.automations_empty_timers_title'),
+            $r('app.string.automations_empty_timers_sub')
+          )
         }
       } else {
         ForEach(
@@ -1055,6 +1151,7 @@ export struct OrbitScopedAutomationsTabView {
                   Text(formatTimerConditionLabel(timer.condition))
                     .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
                     .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .layoutWeight(1)
                   Text(this.formatRemainingTimer(timer))
                     .attributeModifier(orbitTextMono(this.statusColor(timer.state), FontWeight.Medium))
@@ -1064,24 +1161,25 @@ export struct OrbitScopedAutomationsTabView {
                 Text(timer.prompt)
                   .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
                   .maxLines(3)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .width('100%')
 
                 if (timer.state === 'armed') {
                   Row({ space: OrbitTokens.SPACE_XS }) {
                     Blank()
-                    Button('Fire Now', { type: ButtonType.Capsule, stateEffect: true })
+                    Button($r('app.string.automations_action_fire_now'), { type: ButtonType.Capsule, stateEffect: true })
                       .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface))
-                      .height(28)
-                      .padding({ left: 10, right: 10 })
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .padding({ left: 12, right: 12 })
                       .onClick(() => {
                         this.store.fireScopedConditionalTimerNow(this.tab.hostId, timer.timer_id).then(() => {
                           void this.refresh();
                         });
                       })
-                    Button('Cancel', { type: ButtonType.Capsule, stateEffect: true })
+                    Button($r('app.string.action_cancel'), { type: ButtonType.Capsule, stateEffect: true })
                       .attributeModifier(orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft))
-                      .height(28)
-                      .padding({ left: 10, right: 10 })
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .padding({ left: 12, right: 12 })
                       .onClick(() => {
                         this.store.cancelScopedConditionalTimer(this.tab.hostId, timer.timer_id).then(() => {
                           void this.refresh();
@@ -1114,7 +1212,7 @@ export struct OrbitScopedAutomationsTabView {
     List({ space: OrbitTokens.SPACE_SM }) {
       ListItem() {
         Row({ space: OrbitTokens.SPACE_XS }) {
-          Text(`${this.data.goals.length} goal(s)`)
+          Text($r('app.string.automations_goals_count', this.data.goals.length))
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
           Blank()
           Button(this.showGoalForm ? $r('app.string.action_close') : $r('app.string.automations_new_goal'), {
@@ -1127,8 +1225,8 @@ export struct OrbitScopedAutomationsTabView {
                 this.showGoalForm ? this.store.palette.subtleSurface : this.store.palette.accentPrimaryFill
               )
             )
-            .height(30)
-            .padding({ left: 10, right: 10 })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: 12, right: 12 })
             .onClick(() => {
               this.showGoalForm = !this.showGoalForm;
             })
@@ -1163,7 +1261,7 @@ export struct OrbitScopedAutomationsTabView {
                 .attributeModifier(
                   orbitInputMono(this.store.palette.fgPrimary, this.store.palette.fgMuted, this.store.palette.recessed)
                 )
-                .height(36)
+                .height(OrbitTokens.HIT_COMPACT)
                 .borderRadius(OrbitTokens.RADIUS_MD)
                 .layoutWeight(1)
                 .onFocus(() => {
@@ -1181,9 +1279,9 @@ export struct OrbitScopedAutomationsTabView {
                 .attributeModifier(
                   orbitInputMono(this.store.palette.fgPrimary, this.store.palette.fgMuted, this.store.palette.recessed)
                 )
-                .height(36)
+                .height(OrbitTokens.HIT_COMPACT)
                 .borderRadius(OrbitTokens.RADIUS_MD)
-                .width(56)
+                .width(64)
                 .onFocus(() => {
                   this.store.shellStore.setTextInputFocused(true);
                 })
@@ -1200,7 +1298,7 @@ export struct OrbitScopedAutomationsTabView {
             Button($r('app.string.action_create'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
               .width('100%')
-              .height(34)
+              .height(OrbitTokens.HIT_COMPACT)
               .enabled(!this.submittingGoal)
               .onClick(() => {
                 void this.submitGoalCreate();
@@ -1215,7 +1313,10 @@ export struct OrbitScopedAutomationsTabView {
 
       if (this.data.goals.length === 0) {
         ListItem() {
-          this.renderEmpty('No active goals', 'Autonomous goal loops on this host will appear here.')
+          this.renderEmpty(
+            $r('app.string.automations_empty_goals_title'),
+            $r('app.string.automations_empty_goals_sub')
+          )
         }
       } else {
         ForEach(
@@ -1227,13 +1328,15 @@ export struct OrbitScopedAutomationsTabView {
                   Text(goal.objective)
                     .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
                     .maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .layoutWeight(1)
-                  Text(this.formatStatusLabel(goal.status))
+                  Text(this.statusLabelResource(goal.status))
                     .attributeModifier(orbitTextMeta(this.statusColor(goal.status), FontWeight.Medium))
+                    .flexShrink(0)
                 }
                 .width('100%')
 
-                Text(`Iteration ${goal.current_iteration} / ${goal.max_iterations}`)
+                Text($r('app.string.automations_goal_iteration', goal.current_iteration, goal.max_iterations))
                   .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
 
                 if (goal.criteria.length > 0) {
@@ -1254,6 +1357,7 @@ export struct OrbitScopedAutomationsTabView {
                           Text(crit.label)
                             .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
                             .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
                             .layoutWeight(1)
                         }
                         .width('100%')
@@ -1270,18 +1374,23 @@ export struct OrbitScopedAutomationsTabView {
                     if (goal.status === 'running') {
                       Button($r('app.string.automations_verify_now'), { type: ButtonType.Capsule, stateEffect: true })
                         .attributeModifier(orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft))
-                        .height(28)
-                        .padding({ left: 9, right: 9 })
+                        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                        .padding({ left: 10, right: 10 })
                         .onClick(() => {
                           this.store.controlScopedGoalRun(this.tab.hostId, goal.goal_id, 'verify_now').then(() => {
                             void this.refresh();
                           });
                         })
                     }
-                    Button(goal.status === 'paused' ? 'Resume' : 'Pause', { type: ButtonType.Capsule, stateEffect: true })
+                    Button(
+                      goal.status === 'paused'
+                        ? $r('app.string.automations_action_resume')
+                        : $r('app.string.automations_action_pause'),
+                      { type: ButtonType.Capsule, stateEffect: true }
+                    )
                       .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface))
-                      .height(28)
-                      .padding({ left: 9, right: 9 })
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .padding({ left: 10, right: 10 })
                       .onClick(() => {
                         this.store.controlScopedGoalRun(
                           this.tab.hostId,
@@ -1291,10 +1400,10 @@ export struct OrbitScopedAutomationsTabView {
                           void this.refresh();
                         });
                       })
-                    Button('Stop', { type: ButtonType.Capsule, stateEffect: true })
+                    Button($r('app.string.automations_action_stop'), { type: ButtonType.Capsule, stateEffect: true })
                       .attributeModifier(orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft))
-                      .height(28)
-                      .padding({ left: 9, right: 9 })
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .padding({ left: 10, right: 10 })
                       .onClick(() => {
                         this.store.controlScopedGoalRun(this.tab.hostId, goal.goal_id, 'cancel').then(() => {
                           void this.refresh();
@@ -1327,7 +1436,7 @@ export struct OrbitScopedAutomationsTabView {
     List({ space: OrbitTokens.SPACE_SM }) {
       ListItem() {
         Row({ space: OrbitTokens.SPACE_XS }) {
-          Text(`${this.data.monitors.length} monitor(s)`)
+          Text($r('app.string.automations_monitors_count', this.data.monitors.length))
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
           Blank()
           Button(this.showMonitorForm ? $r('app.string.action_close') : $r('app.string.automations_new_monitor'), {
@@ -1340,8 +1449,8 @@ export struct OrbitScopedAutomationsTabView {
                 this.showMonitorForm ? this.store.palette.subtleSurface : this.store.palette.accentPrimaryFill
               )
             )
-            .height(30)
-            .padding({ left: 10, right: 10 })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: 12, right: 12 })
             .onClick(() => {
               this.showMonitorForm = !this.showMonitorForm;
             })
@@ -1356,7 +1465,7 @@ export struct OrbitScopedAutomationsTabView {
               .attributeModifier(
                 orbitInputSubhead(this.store.palette.fgPrimary, this.store.palette.fgMuted, this.store.palette.recessed)
               )
-              .height(36)
+              .height(OrbitTokens.HIT_COMPACT)
               .borderRadius(OrbitTokens.RADIUS_MD)
               .width('100%')
               .onFocus(() => {
@@ -1371,27 +1480,27 @@ export struct OrbitScopedAutomationsTabView {
               })
 
             Row({ space: OrbitTokens.SPACE_XS }) {
-              Button('Command', { type: ButtonType.Capsule, stateEffect: true })
+              Button($r('app.string.automations_monitor_kind_cmd'), { type: ButtonType.Capsule, stateEffect: true })
                 .attributeModifier(
                   orbitButtonMeta(
                     this.draftMonitorKind === 'command_stream' ? this.store.palette.onAccent : this.store.palette.fgSecondary,
                     this.draftMonitorKind === 'command_stream' ? this.store.palette.accentPrimaryFill : this.store.palette.subtleSurface
                   )
                 )
-                .height(28)
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                 .layoutWeight(1)
                 .onClick(() => {
                   this.draftMonitorKind = 'command_stream';
                   this.markFormEdited('monitor');
                 })
-              Button('Log File', { type: ButtonType.Capsule, stateEffect: true })
+              Button($r('app.string.automations_monitor_kind_log'), { type: ButtonType.Capsule, stateEffect: true })
                 .attributeModifier(
                   orbitButtonMeta(
                     this.draftMonitorKind === 'log_file_tail' ? this.store.palette.onAccent : this.store.palette.fgSecondary,
                     this.draftMonitorKind === 'log_file_tail' ? this.store.palette.accentPrimaryFill : this.store.palette.subtleSurface
                   )
                 )
-                .height(28)
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                 .layoutWeight(1)
                 .onClick(() => {
                   this.draftMonitorKind = 'log_file_tail';
@@ -1404,7 +1513,7 @@ export struct OrbitScopedAutomationsTabView {
                     this.draftMonitorKind === 'http_health' ? this.store.palette.accentPrimaryFill : this.store.palette.subtleSurface
                   )
                 )
-                .height(28)
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                 .layoutWeight(1)
                 .onClick(() => {
                   this.draftMonitorKind = 'http_health';
@@ -1422,7 +1531,7 @@ export struct OrbitScopedAutomationsTabView {
               .attributeModifier(
                 orbitInputMono(this.store.palette.fgPrimary, this.store.palette.fgMuted, this.store.palette.recessed)
               )
-              .height(36)
+              .height(OrbitTokens.HIT_COMPACT)
               .borderRadius(OrbitTokens.RADIUS_MD)
               .width('100%')
               .onFocus(() => {
@@ -1441,7 +1550,7 @@ export struct OrbitScopedAutomationsTabView {
                 .attributeModifier(
                   orbitInputMono(this.store.palette.fgPrimary, this.store.palette.fgMuted, this.store.palette.recessed)
                 )
-                .height(36)
+                .height(OrbitTokens.HIT_COMPACT)
                 .borderRadius(OrbitTokens.RADIUS_MD)
                 .width('100%')
                 .onFocus(() => {
@@ -1459,7 +1568,7 @@ export struct OrbitScopedAutomationsTabView {
             Button($r('app.string.action_create'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
               .width('100%')
-              .height(34)
+              .height(OrbitTokens.HIT_COMPACT)
               .enabled(!this.submittingMonitor)
               .onClick(() => {
                 void this.submitMonitorCreate();
@@ -1474,7 +1583,10 @@ export struct OrbitScopedAutomationsTabView {
 
       if (this.data.monitors.length === 0) {
         ListItem() {
-          this.renderEmpty('No active monitors', 'Watch live command streams, logs, or HTTP health endpoints.')
+          this.renderEmpty(
+            $r('app.string.automations_empty_monitors_title'),
+            $r('app.string.automations_empty_monitors_sub')
+          )
         }
       } else {
         ForEach(
@@ -1486,9 +1598,15 @@ export struct OrbitScopedAutomationsTabView {
                   Text(mon.name)
                     .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
                     .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .layoutWeight(1)
-                  Text(`${this.formatStatusLabel(mon.status)} · ${mon.match_count}`)
-                    .attributeModifier(orbitTextMeta(this.statusColor(mon.status)))
+                  Row({ space: 4 }) {
+                    Text(this.statusLabelResource(mon.status))
+                      .attributeModifier(orbitTextMeta(this.statusColor(mon.status), FontWeight.Medium))
+                    Text(`· ${mon.match_count}`)
+                      .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                  }
+                  .flexShrink(0)
                 }
                 .width('100%')
 
@@ -1496,16 +1614,17 @@ export struct OrbitScopedAutomationsTabView {
                   Text(mon.last_event_preview)
                     .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
                     .maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .width('100%')
                 }
 
                 if (mon.status === 'active' || mon.status === 'triggered' || mon.status === 'paused') {
                   Row() {
                     Blank()
-                    Button('Stop', { type: ButtonType.Capsule, stateEffect: true })
+                    Button($r('app.string.automations_action_stop'), { type: ButtonType.Capsule, stateEffect: true })
                       .attributeModifier(orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft))
-                      .height(28)
-                      .padding({ left: 10, right: 10 })
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .padding({ left: 12, right: 12 })
                       .onClick(() => {
                         this.store.stopScopedMonitorWatch(this.tab.hostId, mon.monitor_id).then(() => {
                           void this.refresh();
@@ -1538,7 +1657,7 @@ export struct OrbitScopedAutomationsTabView {
     List({ space: OrbitTokens.SPACE_SM }) {
       ListItem() {
         Row({ space: OrbitTokens.SPACE_XS }) {
-          Text(`${this.data.workflows.length} run(s)`)
+          Text($r('app.string.automations_workflows_count', this.data.workflows.length))
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
           Blank()
           Button(this.showWorkflowForm ? $r('app.string.action_close') : $r('app.string.automations_new_workflow'), {
@@ -1551,8 +1670,8 @@ export struct OrbitScopedAutomationsTabView {
                 this.showWorkflowForm ? this.store.palette.subtleSurface : this.store.palette.accentPrimaryFill
               )
             )
-            .height(30)
-            .padding({ left: 10, right: 10 })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: 12, right: 12 })
             .onClick(() => {
               this.showWorkflowForm = !this.showWorkflowForm;
             })
@@ -1567,7 +1686,7 @@ export struct OrbitScopedAutomationsTabView {
               .attributeModifier(
                 orbitInputSubhead(this.store.palette.fgPrimary, this.store.palette.fgMuted, this.store.palette.recessed)
               )
-              .height(36)
+              .height(OrbitTokens.HIT_COMPACT)
               .borderRadius(OrbitTokens.RADIUS_MD)
               .width('100%')
               .onFocus(() => {
@@ -1603,7 +1722,7 @@ export struct OrbitScopedAutomationsTabView {
             Button($r('app.string.action_create'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
               .width('100%')
-              .height(34)
+              .height(OrbitTokens.HIT_COMPACT)
               .enabled(!this.submittingWorkflow)
               .onClick(() => {
                 void this.submitWorkflowCreate();
@@ -1618,7 +1737,10 @@ export struct OrbitScopedAutomationsTabView {
 
       if (this.data.workflows.length === 0) {
         ListItem() {
-          this.renderEmpty('No workflow runs', 'Batch fan-out, DAG pipelines, and arenas on this host appear here.')
+          this.renderEmpty(
+            $r('app.string.automations_empty_workflows_title'),
+            $r('app.string.automations_empty_workflows_sub')
+          )
         }
       } else {
         ForEach(
@@ -1630,11 +1752,14 @@ export struct OrbitScopedAutomationsTabView {
                   Text(run.name)
                     .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
                     .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .layoutWeight(1)
                   Text(formatWorkflowKindLabel(run.kind))
                     .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-                  Text(this.formatStatusLabel(run.status))
+                    .flexShrink(0)
+                  Text(this.statusLabelResource(run.status))
                     .attributeModifier(orbitTextMeta(this.statusColor(run.status), FontWeight.Medium))
+                    .flexShrink(0)
                 }
                 .width('100%')
 
@@ -1652,9 +1777,11 @@ export struct OrbitScopedAutomationsTabView {
                           Text(step.name)
                             .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary))
                             .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
                             .layoutWeight(1)
                           Text(formatProviderLabel(step.provider))
                             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                            .flexShrink(0)
                         }
                         .width('100%')
                       },
@@ -1667,10 +1794,10 @@ export struct OrbitScopedAutomationsTabView {
                 if (run.status === 'running' || run.status === 'pending') {
                   Row() {
                     Blank()
-                    Button('Cancel Run', { type: ButtonType.Capsule, stateEffect: true })
+                    Button($r('app.string.automations_action_cancel_run'), { type: ButtonType.Capsule, stateEffect: true })
                       .attributeModifier(orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft))
-                      .height(28)
-                      .padding({ left: 10, right: 10 })
+                      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                      .padding({ left: 12, right: 12 })
                       .onClick(() => {
                         this.store.cancelScopedWorkflowRun(this.tab.hostId, run.run_id).then(() => {
                           void this.refresh();
@@ -1705,7 +1832,14 @@ export struct OrbitScopedAutomationsTabView {
           Text($r('app.string.automations_title'))
             .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
           Text(
-            `${this.data.schedules.length} sched · ${this.data.timers.length} timer · ${this.data.goals.length} goal · ${this.data.monitors.length} mon · ${this.data.workflows.length} wf`
+            $r(
+              'app.string.automations_summary_counts',
+              this.data.schedules.length,
+              this.data.timers.length,
+              this.data.goals.length,
+              this.data.monitors.length,
+              this.data.workflows.length
+            )
           )
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
             .maxLines(1)
@@ -1728,8 +1862,8 @@ export struct OrbitScopedAutomationsTabView {
             iconColor: this.store.palette.iconPrimary
           })
         }
-        .width(30)
-        .height(30)
+        .width(OrbitTokens.HIT_COMPACT)
+        .height(OrbitTokens.HIT_COMPACT)
         .padding(0)
         .backgroundColor(this.store.palette.subtleSurface)
         .accessibilityText($r('app.string.automations_refresh_a11y'))
@@ -1741,37 +1875,53 @@ export struct OrbitScopedAutomationsTabView {
       .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_SM })
       .alignItems(VerticalAlign.Center)
 
-      Scroll() {
-        Row({ space: OrbitTokens.SPACE_XS }) {
-          ForEach(
-            SCOPED_AUTOMATION_TABS,
-            (tSpec: ScopedAutomationTabSpec) => {
-              Button(tSpec.label, { type: ButtonType.Capsule, stateEffect: true })
-                .attributeModifier(
-                  orbitButtonMeta(
-                    this.activeTabIndex === tSpec.idx
-                      ? this.store.palette.onAccent
-                      : this.store.palette.fgSecondary,
-                    this.activeTabIndex === tSpec.idx
-                      ? this.store.palette.accentPrimaryFill
-                      : this.store.palette.listCard
+      Stack({ alignContent: Alignment.End }) {
+        Scroll() {
+          Row({ space: OrbitTokens.SPACE_XS }) {
+            ForEach(
+              SCOPED_AUTOMATION_TABS,
+              (tSpec: ScopedAutomationTabSpec) => {
+                Button(tSpec.label, { type: ButtonType.Capsule, stateEffect: true })
+                  .attributeModifier(
+                    orbitButtonMeta(
+                      this.activeTabIndex === tSpec.idx
+                        ? this.store.palette.onAccent
+                        : this.store.palette.fgSecondary,
+                      this.activeTabIndex === tSpec.idx
+                        ? this.store.palette.accentPrimaryFill
+                        : this.store.palette.listCard
+                    )
                   )
-                )
-                .height(30)
-                .padding({ left: 10, right: 10 })
-                .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-                .onClick(() => {
-                  this.activeTabIndex = tSpec.idx;
-                  this.store.triggerHapticPreset('selection');
-                })
-            },
-            (tSpec: ScopedAutomationTabSpec): string => `sa_tab_${tSpec.idx}`
-          )
+                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                  .padding({ left: 12, right: 12 })
+                  .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+                  .onClick(() => {
+                    this.activeTabIndex = tSpec.idx;
+                    this.store.triggerHapticPreset('selection');
+                  })
+              },
+              (tSpec: ScopedAutomationTabSpec): string => `sa_tab_${tSpec.idx}`
+            )
+          }
+          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_XL })
         }
-        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+        .align(Alignment.Start)
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
+
+        Row()
+          .width(24)
+          .height(OrbitTokens.HIT_COMPACT)
+          .hitTestBehavior(HitTestMode.None)
+          .linearGradient({
+            angle: 90,
+            colors: [
+              [$r('app.color.orbit_surface_base_transparent'), 0.0],
+              [this.store.palette.canvas, 1.0]
+            ]
+          })
       }
-      .scrollable(ScrollDirection.Horizontal)
-      .scrollBar(BarState.Off)
       .width('100%')
 
       if (this.activeTabIndex === 0) {

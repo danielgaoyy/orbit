@@ -84,21 +84,29 @@ export interface OrbitCrossSliceActions {
     workspaceId?: string | null,
   ): void;
   focusComposer(opts?: ComposerFocusOptions): void;
-  setDraftConfig(patch: {
-    provider?: ProviderKind;
-    acpAgentId?: string | null;
-    model?: string | null;
-    effort?: ReasoningEffort;
-    fastMode?: boolean;
-    mode?: SessionMode;
-    profileId?: string | null;
-    useWorktree?: boolean;
-    worktreeBranch?: string;
-    worktreeRepoPath?: string | null;
-    workspaceId?: string | null;
-  }): void;
+  setDraftConfig(
+    patch: {
+      provider?: ProviderKind;
+      acpAgentId?: string | null;
+      model?: string | null;
+      effort?: ReasoningEffort;
+      fastMode?: boolean;
+      mode?: SessionMode;
+      profileId?: string | null;
+      useWorktree?: boolean;
+      worktreeBranch?: string;
+      worktreeRepoPath?: string | null;
+      workspaceId?: string | null;
+    },
+    opts?: { fromRemote?: boolean },
+  ): void;
   toggleActiveFastMode(action?: "toggle" | "enable" | "disable" | boolean): void;
-  setComposerDraft(text: string): void;
+  setComposerDraft(text: string, opts?: { fromRemote?: boolean; immediate?: boolean }): void;
+  applyRemoteComposerDraft(
+    hostId: string,
+    scopeKey: string,
+    draft: import("../lib/orbit-ipc").ComposerDraftState | null,
+  ): void;
   ensureWorkspaceFiles(hostId: string, cwd: string, force?: boolean): Promise<void>;
   addContextMention(item: ContextMentionItem): void;
   captureActiveTerminalTail(): { label: string; lineCount: number; content: string } | null;

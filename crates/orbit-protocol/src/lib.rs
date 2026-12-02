@@ -548,6 +548,66 @@ pub struct HostInfo {
     /// Older daemons omit this field, which deserializes as `false`.
     #[serde(default)]
     pub board_cas_supported: bool,
+    /// True when the daemon supports fire-and-forget live composer draft & pre-creation config
+    /// synchronization (`WireMessage::SyncComposerDraft` / `ComposerDraftUpdated` /
+    /// `ComposerDraftsSnapshot`) and broadcasts `OrchestrationConfigSnapshot` on default mode change.
+    /// Older daemons omit this field, which deserializes as `false`.
+    #[serde(default, skip_serializing_if = "wire_is_false")]
+    pub composer_draft_sync_supported: bool,
+}
+
+/// Hard UTF-8 byte cap for a single live-synced composer draft (64 KiB) to bound RAM and relay traffic.
+pub const MAX_SYNCED_COMPOSER_DRAFT_BYTES: usize = 65_536;
+
+/// Canonical daemon scope key for unsent new-session composer drafts (text + pre-creation config).
+pub const COMPOSER_DRAFT_NEW_SESSION_SCOPE: &str = "__draft__";
+
+/// Truncate a UTF-8 string cleanly at a valid char boundary so its byte length is `<= max_bytes`.
+pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_string()
+}
+
+/// Optional composer session configuration carried alongside a live draft (primarily used for
+/// pre-creation new-session drafts where no daemon `AgentSummary` exists yet).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComposerDraftConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SessionMode>,
+}
+
+/// Authoritative in-memory live composer draft state broadcast by `orbit-daemon` across all
+/// connected clients for a given scope (`agent_id` or `COMPOSER_DRAFT_NEW_SESSION_SCOPE`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComposerDraftState {
+    pub scope_key: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<ComposerDraftConfig>,
+    /// Daemon-assigned strictly monotonic revision (immune to client clock skew).
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_client_id: Option<String>,
 }
 
 /// Workspace record (either a direct local checkout, isolated git worktree, or multi-agent Mission Workspace).
@@ -2464,6 +2524,10 @@ pub enum WireMessage {
         agent_id: String,
         model: Option<String>,
         effort: Option<ReasoningEffort>,
+        /// Optional atomic fast-mode toggle applied alongside model/effort in a single RPC
+        /// (eliminates concurrent `SetAgentConfig` + `UpdateAgent` race conditions).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fast_mode: Option<bool>,
     },
     SetAgentModel {
         request_id: Uuid,
@@ -3222,6 +3286,32 @@ pub enum WireMessage {
         project_order: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_sort_mode: Option<String>,
+    },
+
+    // Real-Time Multi-Device Live Composer Draft & Pre-Creation Config Sync (Ephemeral In-Memory)
+    /// Fire-and-forget live composer text/config update from a client (no `Ack` round-trip).
+    SyncComposerDraft {
+        scope_key: String,
+        #[serde(default)]
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config: Option<ComposerDraftConfig>,
+        #[serde(default)]
+        client_id: String,
+        #[serde(default)]
+        client_seq: u64,
+        #[serde(default)]
+        updated_at_ms: i64,
+    },
+    /// Optional explicit pull of all active live composer drafts on this host.
+    ListComposerDrafts,
+    /// Broadcast by daemon to all OTHER connected sessions whenever a draft changes or clears.
+    ComposerDraftUpdated {
+        draft: ComposerDraftState,
+    },
+    /// Snapshot of currently active (non-empty) composer drafts pushed on connect or `ListComposerDrafts`.
+    ComposerDraftsSnapshot {
+        drafts: Vec<ComposerDraftState>,
     },
 
     // Mission Workspace Collaboration (Shared Blackboard, Activity/Conflict Feed, Clustering & Moves)

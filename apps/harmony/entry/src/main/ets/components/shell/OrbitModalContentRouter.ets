@@ -17,6 +17,7 @@ import { WorktreeHandoffSheet } from '../sheets/WorktreeHandoffSheet';
 import { WorkspaceScriptsSheet } from '../sheets/WorkspaceScriptsSheet';
 import { CreateWorkspaceV2Sheet } from '../sheets/CreateWorkspaceV2Sheet';
 import { RenameWorkspaceSheet } from '../sheets/RenameWorkspaceSheet';
+import { RenameProjectSheet } from '../sheets/RenameProjectSheet';
 import { PersonalAgentBriefingPanel } from '../personal-agent/PersonalAgentBriefingPanel';
 import { OrbitWebviewHost } from '../stage/OrbitWebviewHost';
 
@@ -27,7 +28,30 @@ struct OrbitImageViewerContent {
   @Event onClose: () => void = () => {};
 
   @Local private zoomScale: number = 1;
+  @Local private offsetX: number = 0;
+  @Local private offsetY: number = 0;
+  private pinchBaseScale: number = 1;
+  private panBaseX: number = 0;
+  private panBaseY: number = 0;
   private readonly store: OrbitHarmonyStore = orbitRuntime();
+
+  private clampZoom(scale: number): number {
+    return Math.max(1, Math.min(4, scale));
+  }
+
+  private clampPanOffset(val: number, scale: number, extentVp: number): number {
+    if (scale <= 1.01) {
+      return 0;
+    }
+    const maxOffset = Math.max(0, ((scale - 1) * extentVp) * 0.5);
+    return Math.max(-maxOffset, Math.min(maxOffset, val));
+  }
+
+  private resetZoom(): void {
+    this.zoomScale = 1;
+    this.offsetX = 0;
+    this.offsetY = 0;
+  }
 
   build() {
     Stack({ alignContent: Alignment.TopEnd }) {
@@ -51,9 +75,56 @@ struct OrbitImageViewerContent {
             .width('100%')
             .layoutWeight(1)
             .scale({ x: this.zoomScale, y: this.zoomScale })
-            .onClick(() => {
-              this.zoomScale = this.zoomScale > 1 ? 1 : 2;
-            })
+            .translate({ x: this.offsetX, y: this.offsetY })
+            .gesture(
+              GestureGroup(
+                GestureMode.Parallel,
+                TapGesture({ count: 2 }).onAction(() => {
+                  if (this.zoomScale > 1.05) {
+                    this.resetZoom();
+                  } else {
+                    this.zoomScale = 2.2;
+                  }
+                }),
+                PinchGesture({ fingers: 2 })
+                  .onActionStart(() => {
+                    this.pinchBaseScale = this.zoomScale;
+                  })
+                  .onActionUpdate((event: GestureEvent) => {
+                    const nextScale = this.clampZoom(this.pinchBaseScale * event.scale);
+                    this.zoomScale = nextScale;
+                    if (nextScale <= 1.01) {
+                      this.offsetX = 0;
+                      this.offsetY = 0;
+                    }
+                  })
+                  .onActionEnd(() => {
+                    if (this.zoomScale <= 1.05) {
+                      this.resetZoom();
+                    }
+                  }),
+                PanGesture({ fingers: 1, distance: 4 })
+                  .onActionStart(() => {
+                    this.panBaseX = this.offsetX;
+                    this.panBaseY = this.offsetY;
+                  })
+                  .onActionUpdate((event: GestureEvent) => {
+                    if (this.zoomScale <= 1.05) {
+                      return;
+                    }
+                    this.offsetX = this.clampPanOffset(
+                      this.panBaseX + event.offsetX,
+                      this.zoomScale,
+                      Math.max(320, this.store.windowWidthVp)
+                    );
+                    this.offsetY = this.clampPanOffset(
+                      this.panBaseY + event.offsetY,
+                      this.zoomScale,
+                      Math.max(480, this.store.windowHeightVp)
+                    );
+                  })
+              )
+            )
         }
         if (this.imageLabel.length > 0) {
           Text(this.imageLabel)
@@ -174,8 +245,25 @@ export struct OrbitModalContentRouter {
     return this.store.palette.drawer;
   }
 
+  private sheetKeyboardSpacerHeightVp(): number {
+    const current = this.activeRoute();
+    if (
+      current === null ||
+      current.kind === 'host_settings' ||
+      current.kind === 'image_viewer' ||
+      current.kind === 'diagram_viewer'
+    ) {
+      return 0;
+    }
+    if (this.store.windowWidthVp >= OrbitTokens.BP_FOLDABLE_MIN) {
+      return 0;
+    }
+    return this.store.keyboardHeightVp;
+  }
+
   build() {
-    Column() {
+    Column({ space: 0 }) {
+      Column() {
       if (this.activeRoute() === null) {
         Column() {
           Text('')
@@ -253,6 +341,18 @@ export struct OrbitModalContentRouter {
             this.onClose(id);
           }
         })
+      } else if (this.activeRoute()!.kind === 'rename_project') {
+        RenameProjectSheet({
+          hostId: this.activeRoute()!.hostId ?? '',
+          pinnedProjectId: this.activeRoute()!.projectId ?? '',
+          primaryCwd: this.activeRoute()!.cwd ?? '',
+          directories: this.activeRoute()!.projectDirectories ?? [],
+          initialName: this.activeRoute()!.title ?? '',
+          onClose: () => {
+            const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
+            this.onClose(id);
+          }
+        })
       } else if (this.activeRoute()!.kind === 'image_viewer') {
         OrbitImageViewerContent({
           imageUri: this.activeRoute()!.imageUri ?? '',
@@ -274,6 +374,16 @@ export struct OrbitModalContentRouter {
             this.onClose(id);
           }
         })
+      }
+      }
+      .width('100%')
+      .layoutWeight(1)
+
+      if (this.sheetKeyboardSpacerHeightVp() > 0) {
+        Column()
+          .width('100%')
+          .height(this.sheetKeyboardSpacerHeightVp())
+          .backgroundColor(this.containerBackgroundColor())
       }
     }
     .width('100%')

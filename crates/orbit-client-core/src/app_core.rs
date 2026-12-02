@@ -351,6 +351,122 @@ pub enum CoreNotification {
         slot: u8,
         raw_bytes: Vec<u8>,
     },
+    /// Lightweight ephemeral notification fired exclusively when a remote device updates or clears
+    /// a live composer draft (text or pre-creation config). Never triggers fleet/host/stage churn.
+    ComposerDraftChanged {
+        revision: u64,
+        host_id: String,
+        scope_key: String,
+    },
+}
+
+const COMPOSER_DRAFT_SYNC_INTERVAL_MS: u64 = 80;
+const COMPOSER_DRAFT_LARGE_PASTE_BYTES: usize = 4_096;
+const COMPOSER_DRAFT_LARGE_INTERVAL_MS: u64 = 250;
+const PENDING_CONFIG_GUARD_TTL: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone)]
+struct PendingComposerDraftSend {
+    scope_key: String,
+    text: String,
+    config: Option<orbit_protocol::ComposerDraftConfig>,
+    updated_at_ms: i64,
+    due_at: std::time::Instant,
+}
+
+#[derive(Default)]
+struct ComposerDraftCoalescer {
+    pending: Mutex<HashMap<(String, String), PendingComposerDraftSend>>,
+    notify: tokio::sync::Notify,
+}
+
+#[derive(Debug, Clone)]
+struct AgentConfigFieldsSnapshot {
+    provider: ProviderKind,
+    acp_agent_id: Option<String>,
+    model: Option<String>,
+    effort: Option<ReasoningEffort>,
+    fast_mode: bool,
+    mode: SessionMode,
+}
+
+#[derive(Debug, Clone)]
+struct PendingAgentConfigGuard {
+    req_id: Uuid,
+    set_at: std::time::Instant,
+    prev: AgentConfigFieldsSnapshot,
+    provider: Option<ProviderKind>,
+    acp_agent_id: Option<Option<String>>,
+    model: Option<Option<String>>,
+    effort: Option<Option<ReasoningEffort>>,
+    fast_mode: Option<bool>,
+    mode: Option<SessionMode>,
+}
+
+impl PendingAgentConfigGuard {
+    fn matches_agent(&self, ag: &AgentSummary) -> bool {
+        if let Some(p) = self.provider
+            && ag.provider != p
+        {
+            return false;
+        }
+        if let Some(ref acp) = self.acp_agent_id
+            && &ag.acp_agent_id != acp
+        {
+            return false;
+        }
+        if let Some(ref m) = self.model
+            && &ag.model != m
+        {
+            return false;
+        }
+        if let Some(e) = self.effort
+            && ag.effort != e
+        {
+            return false;
+        }
+        if let Some(fm) = self.fast_mode
+            && ag.fast_mode != fm
+        {
+            return false;
+        }
+        if let Some(ref md) = self.mode
+            && &ag.mode != md
+        {
+            return false;
+        }
+        true
+    }
+
+    fn apply_overlay(&self, ag: &mut AgentSummary) {
+        if let Some(p) = self.provider {
+            ag.provider = p;
+        }
+        if let Some(ref acp) = self.acp_agent_id {
+            ag.acp_agent_id = acp.clone();
+        }
+        if let Some(ref m) = self.model {
+            ag.model = m.clone();
+        }
+        if let Some(e) = self.effort {
+            ag.effort = e;
+        }
+        if let Some(fm) = self.fast_mode {
+            ag.fast_mode = fm;
+        }
+        if let Some(ref md) = self.mode {
+            ag.mode = md.clone();
+        }
+    }
+
+    fn restore_prev(&self, ag: &mut AgentSummary) {
+        ag.provider = self.prev.provider;
+        ag.acp_agent_id = self.prev.acp_agent_id.clone();
+        ag.model = self.prev.model.clone();
+        ag.effort = self.prev.effort;
+        ag.fast_mode = self.prev.fast_mode;
+        ag.mode = self.prev.mode.clone();
+    }
 }
 
 pub trait CoreEventSubscriber: Send + Sync {
@@ -1172,6 +1288,12 @@ struct HostMemoryState {
     daemon_version: Option<String>,
     daemon_protocol_version: Option<u32>,
     supports_safe_queue_flush: bool,
+    composer_draft_sync_supported: bool,
+    synced_composer_drafts: HashMap<String, orbit_protocol::ComposerDraftState>,
+    composer_draft_client_seq: HashMap<String, u64>,
+    last_sent_composer_draft:
+        HashMap<String, (String, Option<orbit_protocol::ComposerDraftConfig>)>,
+    pending_config_guards: HashMap<String, PendingAgentConfigGuard>,
     os_arch: Option<String>,
     reconnect_attempt: u32,
     ssh_heal_attempted: bool,
@@ -1374,7 +1496,9 @@ struct HostMemoryState {
     rewound_agents: std::collections::HashSet<String>,
     caught_up_agents: std::collections::HashSet<String>,
     timeline_has_older: HashMap<String, bool>,
+    timeline_reached_origin: HashSet<String>,
     timeline_loading_older: HashSet<String>,
+    pending_timeline_before_requests: HashMap<Uuid, String>,
     pending_tail_catchups: HashSet<String>,
     optimistic_by_req_id: HashMap<Uuid, String>,
     cancelled_optimistic_req_ids: HashSet<Uuid>,
@@ -1490,6 +1614,11 @@ impl HostMemoryState {
             daemon_version: None,
             daemon_protocol_version: None,
             supports_safe_queue_flush: false,
+            composer_draft_sync_supported: false,
+            synced_composer_drafts: HashMap::new(),
+            composer_draft_client_seq: HashMap::new(),
+            last_sent_composer_draft: HashMap::new(),
+            pending_config_guards: HashMap::new(),
             os_arch: None,
             reconnect_attempt: 0,
             ssh_heal_attempted: false,
@@ -1605,7 +1734,9 @@ impl HostMemoryState {
             rewound_agents: std::collections::HashSet::new(),
             caught_up_agents: std::collections::HashSet::new(),
             timeline_has_older: HashMap::new(),
+            timeline_reached_origin: HashSet::new(),
             timeline_loading_older: HashSet::new(),
+            pending_timeline_before_requests: HashMap::new(),
             pending_tail_catchups: HashSet::new(),
             optimistic_by_req_id: HashMap::new(),
             cancelled_optimistic_req_ids: HashSet::new(),
@@ -2099,6 +2230,7 @@ impl HostMemoryState {
                 }
                 self.timelines.remove(&id);
                 self.timeline_has_older.remove(&id);
+                self.timeline_reached_origin.remove(&id);
                 self.timeline_loading_older.remove(&id);
                 to_remove -= 1;
             }
@@ -2117,6 +2249,30 @@ impl HostMemoryState {
             }
         }
         self.enforce_provider_subagent_timeline_bounds(None);
+    }
+
+    fn outline_proves_older(&self, agent_id: &str, oldest_seq: u64) -> bool {
+        oldest_seq > 1
+            && self
+                .full_outline_prompts
+                .get(agent_id)
+                .and_then(|prompts| prompts.first())
+                .is_some_and(|first| first.seq > 0 && first.seq < oldest_seq)
+    }
+
+    fn effective_timeline_has_older(&self, agent_id: &str, oldest_seq: u64) -> bool {
+        if self
+            .timeline_has_older
+            .get(agent_id)
+            .copied()
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if self.timeline_reached_origin.contains(agent_id) {
+            return false;
+        }
+        self.outline_proves_older(agent_id, oldest_seq)
     }
 
     fn emulator_slot_mut(&mut self, slot: u8) -> &mut TerminalGridEmulator {
@@ -2192,6 +2348,7 @@ impl HostMemoryState {
             supports_server_queue: self.daemon_protocol_version.is_some_and(|pv| pv >= 4),
             supports_safe_queue_flush: self.supports_safe_queue_flush,
             board_cas_supported: self.board_cas_supported,
+            composer_draft_sync_supported: self.composer_draft_sync_supported,
             is_local: self.is_local,
             mesh_participate: self.profile.mesh_participate,
         }
@@ -2340,6 +2497,8 @@ pub struct OrbitAppCore {
     cloud_initial_pull_done: Arc<AtomicBool>,
     last_vault_fingerprint: Arc<RwLock<Option<String>>>,
     account_default_mode: Arc<RwLock<Option<(SessionMode, i64)>>>,
+    client_instance_id: String,
+    draft_coalescer: Arc<ComposerDraftCoalescer>,
 }
 
 const CONNECT_QUOTA_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
@@ -2664,7 +2823,69 @@ impl OrbitAppCore {
             cloud_initial_pull_done: Arc::new(AtomicBool::new(false)),
             last_vault_fingerprint: Arc::new(RwLock::new(None)),
             account_default_mode: Arc::new(RwLock::new(None)),
+            client_instance_id: format!("cli_{}", Uuid::new_v4().simple()),
+            draft_coalescer: Arc::new(ComposerDraftCoalescer::default()),
         });
+        {
+            let weak_core = Arc::downgrade(&core);
+            let coalescer = Arc::clone(&core.draft_coalescer);
+            core.runtime.spawn(async move {
+                loop {
+                    let (due_batch, next_due) = {
+                        let now = std::time::Instant::now();
+                        let Ok(mut pending) = coalescer.pending.lock() else {
+                            break;
+                        };
+                        let mut due: Vec<(String, PendingComposerDraftSend)> = Vec::new();
+                        let mut earliest: Option<std::time::Instant> = None;
+                        let keys: Vec<(String, String)> = pending.keys().cloned().collect();
+                        for key in keys {
+                            if let Some(entry) = pending.get(&key) {
+                                if entry.due_at <= now {
+                                    if let Some(removed) = pending.remove(&key) {
+                                        due.push((key.0, removed));
+                                    }
+                                } else {
+                                    earliest = Some(match earliest {
+                                        Some(cur) => cur.min(entry.due_at),
+                                        None => entry.due_at,
+                                    });
+                                }
+                            }
+                        }
+                        (due, earliest)
+                    };
+                    let Some(core_strong) = weak_core.upgrade() else {
+                        break;
+                    };
+                    for (host_id, item) in due_batch {
+                        core_strong.flush_composer_draft_wire(
+                            &host_id,
+                            &item.scope_key,
+                            item.text,
+                            item.config,
+                            item.updated_at_ms,
+                        );
+                    }
+                    drop(core_strong);
+                    match next_due {
+                        Some(deadline) => {
+                            let wait =
+                                deadline.saturating_duration_since(std::time::Instant::now());
+                            if !wait.is_zero() {
+                                tokio::select! {
+                                    _ = tokio::time::sleep(wait) => {}
+                                    _ = coalescer.notify.notified() => {}
+                                }
+                            }
+                        }
+                        None => {
+                            coalescer.notify.notified().await;
+                        }
+                    }
+                }
+            });
+        }
         if !core.store.is_replica_fts_backfill_done() {
             let store_bg = Arc::clone(&core.store);
             core.runtime.spawn(async move {
@@ -3776,7 +3997,7 @@ impl OrbitAppCore {
                 .get(agent_id)
                 .and_then(|evs| evs.iter().filter(|e| e.seq > 0).map(|e| e.seq).min())
                 .unwrap_or(0);
-            let remote_has_older = h.timeline_has_older.get(agent_id).copied().unwrap_or(false);
+            let remote_has_older = h.effective_timeline_has_older(agent_id, oldest_seq);
             delta.oldest_loaded_seq = oldest_seq;
             delta.has_older_history = remote_has_older;
             delta.has_older_turns = delta.window_start_turn_index > 0 || remote_has_older;
@@ -3987,7 +4208,7 @@ impl OrbitAppCore {
                 .get(agent_id)
                 .and_then(|evs| evs.iter().filter(|e| e.seq > 0).map(|e| e.seq).min())
                 .unwrap_or(0);
-            let remote_has_older = h.timeline_has_older.get(agent_id).copied().unwrap_or(false);
+            let remote_has_older = h.effective_timeline_has_older(agent_id, oldest_seq);
             delta.oldest_loaded_seq = oldest_seq;
             delta.has_older_history = remote_has_older;
             delta.has_older_turns = ws > 0 || remote_has_older;
@@ -4250,7 +4471,7 @@ impl OrbitAppCore {
                 .get(agent_id)
                 .and_then(|evs| evs.iter().filter(|e| e.seq > 0).map(|e| e.seq).min())
                 .unwrap_or(0);
-            let remote_has_older = h.timeline_has_older.get(agent_id).copied().unwrap_or(false);
+            let remote_has_older = h.effective_timeline_has_older(agent_id, oldest_seq);
             out.oldest_loaded_seq = oldest_seq;
             out.has_older_history = remote_has_older;
             out.has_older_turns = remote_has_older;
@@ -4885,10 +5106,16 @@ impl OrbitAppCore {
                 meta.cwd = Some(ag.cwd.clone());
                 meta.task_summary = ag.task_summary.clone();
                 meta.created_at = Some(ag.created_at);
+                let ws_member_count = host_state
+                    .agents
+                    .values()
+                    .filter(|other| other.workspace_id == ag.workspace_id)
+                    .count();
                 meta.workspace_title = host_state
                     .workspaces
                     .iter()
                     .find(|w| w.workspace_id == ag.workspace_id)
+                    .filter(|w| ws_member_count > 1 || w.mission_goal.is_some() || w.is_worktree)
                     .map(|w| w.title.clone());
             }
             if let Some(list) = host_state.timelines.get(agent_id) {
@@ -4912,6 +5139,7 @@ impl OrbitAppCore {
                 meta.workspace_title = ws_list
                     .into_iter()
                     .find(|w| w.workspace_id == ag.workspace_id)
+                    .filter(|w| w.mission_goal.is_some() || w.is_worktree)
                     .map(|w| w.title);
             }
             if meta.host_name.is_none()
@@ -6511,6 +6739,8 @@ impl OrbitAppCore {
                 h.session = None;
                 h.supports_safe_queue_flush = false;
                 h.board_cas_supported = false;
+                h.composer_draft_sync_supported = false;
+                h.last_sent_composer_draft.clear();
                 h.session_gen = h.session_gen.wrapping_add(1);
                 let _ = h.session_gen_tx.send(h.session_gen);
                 h.connecting_in_flight = false;
@@ -6869,6 +7099,8 @@ impl OrbitAppCore {
             h.session = None;
             h.supports_safe_queue_flush = false;
             h.board_cas_supported = false;
+            h.composer_draft_sync_supported = false;
+            h.last_sent_composer_draft.clear();
             h.session_gen = h.session_gen.wrapping_add(1);
             let dial_gen = h.session_gen;
             let _ = h.session_gen_tx.send(dial_gen);
@@ -6911,8 +7143,11 @@ impl OrbitAppCore {
             }
             h.supports_safe_queue_flush = false;
             h.board_cas_supported = false;
+            h.composer_draft_sync_supported = false;
+            h.last_sent_composer_draft.clear();
             h.caught_up_agents.clear();
             h.timeline_loading_older.clear();
+            h.pending_timeline_before_requests.clear();
             h.pending_tail_catchups.clear();
             h.slot_attach_dispatched_gen.clear();
             h.slot_confirmed_gen.clear();
@@ -7121,6 +7356,10 @@ impl OrbitAppCore {
                     h.supports_safe_queue_flush = welcome_host
                         .as_ref()
                         .is_some_and(|host_info| host_info.supports_safe_queue_flush);
+                    h.composer_draft_sync_supported = welcome_host
+                        .as_ref()
+                        .is_some_and(|host_info| host_info.composer_draft_sync_supported);
+                    h.last_sent_composer_draft.clear();
                     fail_pending_host_requests(h, "Host session replaced before request completed");
                     h.session = Some(handle.clone());
                     h.board_cas_supported = false;
@@ -7545,6 +7784,8 @@ impl OrbitAppCore {
                 h.via_ssh_tunnel = false;
                 h.supports_safe_queue_flush = false;
                 h.board_cas_supported = false;
+                h.composer_draft_sync_supported = false;
+                h.last_sent_composer_draft.clear();
                 h.last_error = Some(err.to_string());
                 h.reconnect_attempt = h.reconnect_attempt.saturating_add(1);
 
@@ -7557,6 +7798,7 @@ impl OrbitAppCore {
                     h.pending_epoch_outline_fallback.clear();
                     h.timeline_has_older.clear();
                     h.timeline_loading_older.clear();
+                    h.pending_timeline_before_requests.clear();
                     h.pending_tail_catchups.clear();
                     h.stage_cache.clear();
                     h.stage_dirty.clear();
@@ -7679,10 +7921,13 @@ impl OrbitAppCore {
             h.via_ssh_tunnel = false;
             h.supports_safe_queue_flush = false;
             h.board_cas_supported = false;
+            h.composer_draft_sync_supported = false;
+            h.last_sent_composer_draft.clear();
             h.session = None;
             let _ = h.session_gen_tx.send(h.session_gen);
             h.caught_up_agents.clear();
             h.timeline_loading_older.clear();
+            h.pending_timeline_before_requests.clear();
             h.pending_tail_catchups.clear();
             h.slot_attach_dispatched_gen.clear();
             h.slot_confirmed_gen.clear();
@@ -7782,6 +8027,16 @@ impl OrbitAppCore {
                 notify_git_cwds.push(git_cwd);
             }
         };
+        let mut notify_composer_draft_scopes: Vec<String> = Vec::new();
+        let mut push_notify_composer_draft = |scope: String| {
+            if !scope.is_empty()
+                && !notify_composer_draft_scopes
+                    .iter()
+                    .any(|existing| existing == &scope)
+            {
+                notify_composer_draft_scopes.push(scope);
+            }
+        };
         let mut git_diffs_to_redispatch: Vec<(String, Option<String>, bool)> = Vec::new();
         let mut git_statuses_to_redispatch: Vec<String> = Vec::new();
         let mut auto_subscribe_agent: Option<String> = None;
@@ -7826,6 +8081,7 @@ impl OrbitAppCore {
                     state.daemon_protocol_version = Some(host.protocol_version);
                     state.supports_safe_queue_flush = host.supports_safe_queue_flush;
                     state.board_cas_supported = host.board_cas_supported;
+                    state.composer_draft_sync_supported = host.composer_draft_sync_supported;
                     state.os_arch = Some(format!("{} / {}", host.os, host.arch));
                     if !host.available_providers.is_empty() {
                         state.available_providers = host.available_providers;
@@ -8172,6 +8428,15 @@ impl OrbitAppCore {
                 WireMessage::AgentUpdated { mut agent } => {
                     reconcile_pending_queue_ops(state, &mut agent);
                     let ag_id = agent.agent_id.clone();
+                    if let Some(guard) = state.pending_config_guards.get(&ag_id) {
+                        if guard.set_at.elapsed() >= PENDING_CONFIG_GUARD_TTL
+                            || guard.matches_agent(&agent)
+                        {
+                            state.pending_config_guards.remove(&ag_id);
+                        } else {
+                            guard.apply_overlay(&mut agent);
+                        }
+                    }
                     if state.cancelled_optimistic_agents.contains(&ag_id) {
                         if !agent.status.is_foreground_busy() {
                             state.cancelled_optimistic_agents.remove(&ag_id);
@@ -8938,6 +9203,11 @@ impl OrbitAppCore {
                         state
                             .timeline_has_older
                             .insert(agent_id.clone(), has_older_history);
+                        if has_older_history {
+                            state.timeline_reached_origin.remove(&agent_id);
+                        } else if was_tail {
+                            state.timeline_reached_origin.insert(agent_id.clone());
+                        }
                         persist_has_older = Some((agent_id.clone(), has_older_history));
                     }
 
@@ -9019,8 +9289,16 @@ impl OrbitAppCore {
                 } => {
                     state.timeline_loading_older.remove(&agent_id);
                     state
+                        .pending_timeline_before_requests
+                        .retain(|_, pending_agent| pending_agent != &agent_id);
+                    state
                         .timeline_has_older
                         .insert(agent_id.clone(), has_more_older);
+                    if has_more_older {
+                        state.timeline_reached_origin.remove(&agent_id);
+                    } else {
+                        state.timeline_reached_origin.insert(agent_id.clone());
+                    }
                     persist_has_older = Some((agent_id.clone(), has_more_older));
                     if !events.is_empty() {
                         for event in &events {
@@ -11388,6 +11666,9 @@ impl OrbitAppCore {
                 }
                 WireMessage::Ack { request_id } => {
                     state.agent_req_by_req_id.remove(&request_id);
+                    state
+                        .pending_config_guards
+                        .retain(|_, g| g.req_id != request_id);
                     clear_pending_queue_op_by_req(state, request_id, false);
                     if let Some(tx) = state.pending_queue_acks.remove(&request_id) {
                         let _ = tx.send(Ok(()));
@@ -11421,6 +11702,13 @@ impl OrbitAppCore {
                     code,
                     message,
                 } => {
+                    if let Some(req_id) = request_id
+                        && let Some(failed_agent_id) =
+                            state.pending_timeline_before_requests.remove(&req_id)
+                    {
+                        state.timeline_loading_older.remove(&failed_agent_id);
+                        push_notify_timeline(failed_agent_id);
+                    }
                     if let Some(req_id) = request_id
                         && let Some((
                             failed_norm_cwd,
@@ -11913,6 +12201,16 @@ impl OrbitAppCore {
                                 push_notify_timeline(opt_id);
                             } else if let Some(agent_id) = state.agent_req_by_req_id.remove(&req_id)
                             {
+                                if let Some(guard) = state.pending_config_guards.get(&agent_id)
+                                    && guard.req_id == req_id
+                                    && let Some(removed) =
+                                        state.pending_config_guards.remove(&agent_id)
+                                    && let Some(ag) = state.agents.get_mut(&agent_id)
+                                {
+                                    removed.restore_prev(ag);
+                                    state.mark_stage_meta_dirty(&agent_id);
+                                    notify_fleet = true;
+                                }
                                 let is_pending_turn =
                                     state.agents.get(&agent_id).is_some_and(|ag| {
                                         matches!(
@@ -11947,6 +12245,55 @@ impl OrbitAppCore {
                         .and_then(|g| g.clone());
                     if known.as_deref() != Some(vault_fingerprint.as_str()) {
                         schedule_vault_refresh = true;
+                    }
+                }
+                WireMessage::ComposerDraftUpdated { draft } => {
+                    if draft.origin_client_id.as_deref() != Some(self.client_instance_id.as_str()) {
+                        let scope = draft.scope_key.clone();
+                        let stale = state
+                            .synced_composer_drafts
+                            .get(&scope)
+                            .is_some_and(|prev| {
+                                draft.revision > 0 && draft.revision <= prev.revision
+                            });
+                        if !stale {
+                            if draft.text.is_empty() && draft.config.is_none() {
+                                state.synced_composer_drafts.remove(&scope);
+                            } else {
+                                state.synced_composer_drafts.insert(scope.clone(), draft);
+                            }
+                            state.last_sent_composer_draft.remove(&scope);
+                            push_notify_composer_draft(scope);
+                        }
+                    }
+                }
+                WireMessage::ComposerDraftsSnapshot { drafts } => {
+                    let mut changed_scopes: Vec<String> = Vec::new();
+                    let mut next_map: HashMap<String, orbit_protocol::ComposerDraftState> =
+                        HashMap::with_capacity(drafts.len());
+                    for draft in drafts {
+                        if draft.origin_client_id.as_deref()
+                            == Some(self.client_instance_id.as_str())
+                        {
+                            next_map.insert(draft.scope_key.clone(), draft);
+                            continue;
+                        }
+                        let unchanged = state
+                            .synced_composer_drafts
+                            .get(&draft.scope_key)
+                            .is_some_and(|prev| {
+                                prev.text == draft.text
+                                    && prev.config == draft.config
+                                    && prev.revision >= draft.revision
+                            });
+                        if !unchanged {
+                            changed_scopes.push(draft.scope_key.clone());
+                        }
+                        next_map.insert(draft.scope_key.clone(), draft);
+                    }
+                    state.synced_composer_drafts = next_map;
+                    for scope in changed_scopes {
+                        push_notify_composer_draft(scope);
                     }
                 }
                 _ => {}
@@ -12293,6 +12640,13 @@ impl OrbitAppCore {
                 revision,
                 host_id: host_id.to_string(),
                 cwd,
+            });
+        }
+        for scope_key in notify_composer_draft_scopes {
+            self.emit(|revision| CoreNotification::ComposerDraftChanged {
+                revision,
+                host_id: host_id.to_string(),
+                scope_key,
             });
         }
     }
@@ -13225,7 +13579,7 @@ impl OrbitAppCore {
                 .get(agent_id)
                 .and_then(|evs| evs.iter().filter(|e| e.seq > 0).map(|e| e.seq).min())
                 .unwrap_or(0);
-            let has_older_flag = h.timeline_has_older.get(agent_id).copied().unwrap_or(false);
+            let has_older_flag = h.effective_timeline_has_older(agent_id, oldest_seq);
             let has_session = h.session.is_some();
             let already_loading = h.timeline_loading_older.contains(agent_id);
             (oldest_seq, has_older_flag, has_session, already_loading)
@@ -13266,7 +13620,9 @@ impl OrbitAppCore {
                         .store
                         .has_replica_timeline_before(agent_id, new_oldest)
                         .unwrap_or(false);
-                let remote_flag = self.store.get_replica_has_older(agent_id).unwrap_or(false);
+                let remote_flag = self.store.get_replica_has_older(agent_id).unwrap_or(false)
+                    || (!h.timeline_reached_origin.contains(agent_id)
+                        && h.outline_proves_older(agent_id, new_oldest));
                 h.timeline_has_older
                     .insert(agent_id.to_string(), still_local || remote_flag);
                 h.mark_stage_dirty(agent_id, 0, true);
@@ -13283,6 +13639,7 @@ impl OrbitAppCore {
             return false;
         }
 
+        let req_id = Uuid::new_v4();
         if let Ok(mut guard) = self.hosts.write()
             && let Some(h) = guard.get_mut(host_id)
         {
@@ -13290,6 +13647,8 @@ impl OrbitAppCore {
                 return false;
             }
             h.timeline_loading_older.insert(agent_id.to_string());
+            h.pending_timeline_before_requests
+                .insert(req_id, agent_id.to_string());
         } else {
             return false;
         }
@@ -13297,7 +13656,7 @@ impl OrbitAppCore {
         self.dispatch_wire(
             host_id,
             WireMessage::FetchTimelineBefore {
-                request_id: Uuid::new_v4(),
+                request_id: req_id,
                 agent_id: agent_id.to_string(),
                 before_seq: oldest_seq,
                 limit,
@@ -14663,7 +15022,31 @@ impl OrbitAppCore {
             && let Some(h) = guard.get_mut(host_id)
         {
             if let Some(ag) = h.agents.get_mut(agent_id) {
+                let prev = AgentConfigFieldsSnapshot {
+                    provider: ag.provider,
+                    acp_agent_id: ag.acp_agent_id.clone(),
+                    model: ag.model.clone(),
+                    effort: ag.effort,
+                    fast_mode: ag.fast_mode,
+                    mode: ag.mode.clone(),
+                };
                 ag.mode = mode.clone();
+                if !agent_id.starts_with("opt_") {
+                    h.pending_config_guards.insert(
+                        agent_id.to_string(),
+                        PendingAgentConfigGuard {
+                            req_id,
+                            set_at: std::time::Instant::now(),
+                            prev,
+                            provider: None,
+                            acp_agent_id: None,
+                            model: None,
+                            effort: None,
+                            fast_mode: None,
+                            mode: Some(mode.clone()),
+                        },
+                    );
+                }
             }
             h.mark_stage_meta_dirty(agent_id);
             if !agent_id.starts_with("opt_") {
@@ -14684,6 +15067,11 @@ impl OrbitAppCore {
             revision,
             host_id: host_id.to_string(),
         });
+        self.emit(|revision| CoreNotification::TimelineChanged {
+            revision,
+            host_id: host_id.to_string(),
+            agent_id: agent_id.to_string(),
+        });
     }
 
     pub fn set_agent_config(
@@ -14693,14 +15081,52 @@ impl OrbitAppCore {
         model: Option<String>,
         effort: Option<ReasoningEffort>,
     ) {
+        self.set_agent_config_with_fast_mode(host_id, agent_id, model, effort, None);
+    }
+
+    pub fn set_agent_config_with_fast_mode(
+        self: &Arc<Self>,
+        host_id: &str,
+        agent_id: &str,
+        model: Option<String>,
+        effort: Option<ReasoningEffort>,
+        fast_mode: Option<bool>,
+    ) {
         let req_id = Uuid::new_v4();
         let clean_model = model.filter(|m| !m.trim().is_empty());
         if let Ok(mut guard) = self.hosts.write()
             && let Some(h) = guard.get_mut(host_id)
         {
             if let Some(ag) = h.agents.get_mut(agent_id) {
+                let prev = AgentConfigFieldsSnapshot {
+                    provider: ag.provider,
+                    acp_agent_id: ag.acp_agent_id.clone(),
+                    model: ag.model.clone(),
+                    effort: ag.effort,
+                    fast_mode: ag.fast_mode,
+                    mode: ag.mode.clone(),
+                };
                 ag.model = clean_model.clone();
                 ag.effort = effort;
+                if let Some(fm) = fast_mode {
+                    ag.fast_mode = fm;
+                }
+                if !agent_id.starts_with("opt_") {
+                    h.pending_config_guards.insert(
+                        agent_id.to_string(),
+                        PendingAgentConfigGuard {
+                            req_id,
+                            set_at: std::time::Instant::now(),
+                            prev,
+                            provider: None,
+                            acp_agent_id: None,
+                            model: Some(clean_model.clone()),
+                            effort: Some(effort),
+                            fast_mode,
+                            mode: None,
+                        },
+                    );
+                }
             }
             h.mark_stage_meta_dirty(agent_id);
             if !agent_id.starts_with("opt_") {
@@ -14715,12 +15141,18 @@ impl OrbitAppCore {
                     agent_id: agent_id.to_string(),
                     model: clean_model,
                     effort,
+                    fast_mode,
                 },
             );
         }
         self.emit(|revision| CoreNotification::HostChanged {
             revision,
             host_id: host_id.to_string(),
+        });
+        self.emit(|revision| CoreNotification::TimelineChanged {
+            revision,
+            host_id: host_id.to_string(),
+            agent_id: agent_id.to_string(),
         });
     }
 
@@ -14731,7 +15163,31 @@ impl OrbitAppCore {
             && let Some(h) = guard.get_mut(host_id)
         {
             if let Some(ag) = h.agents.get_mut(agent_id) {
+                let prev = AgentConfigFieldsSnapshot {
+                    provider: ag.provider,
+                    acp_agent_id: ag.acp_agent_id.clone(),
+                    model: ag.model.clone(),
+                    effort: ag.effort,
+                    fast_mode: ag.fast_mode,
+                    mode: ag.mode.clone(),
+                };
                 ag.model = clean_model.clone();
+                if !agent_id.starts_with("opt_") {
+                    h.pending_config_guards.insert(
+                        agent_id.to_string(),
+                        PendingAgentConfigGuard {
+                            req_id,
+                            set_at: std::time::Instant::now(),
+                            prev,
+                            provider: None,
+                            acp_agent_id: None,
+                            model: Some(clean_model.clone()),
+                            effort: None,
+                            fast_mode: None,
+                            mode: None,
+                        },
+                    );
+                }
             }
             h.mark_stage_meta_dirty(agent_id);
             if !agent_id.starts_with("opt_") {
@@ -14751,6 +15207,11 @@ impl OrbitAppCore {
         self.emit(|revision| CoreNotification::HostChanged {
             revision,
             host_id: host_id.to_string(),
+        });
+        self.emit(|revision| CoreNotification::TimelineChanged {
+            revision,
+            host_id: host_id.to_string(),
+            agent_id: agent_id.to_string(),
         });
     }
 
@@ -14785,10 +15246,34 @@ impl OrbitAppCore {
             && let Some(h) = guard.get_mut(host_id)
         {
             if let Some(ag) = h.agents.get_mut(agent_id) {
+                let prev = AgentConfigFieldsSnapshot {
+                    provider: ag.provider,
+                    acp_agent_id: ag.acp_agent_id.clone(),
+                    model: ag.model.clone(),
+                    effort: ag.effort,
+                    fast_mode: ag.fast_mode,
+                    mode: ag.mode.clone(),
+                };
                 ag.provider = provider;
                 ag.model = clean_model.clone();
                 ag.effort = effort;
                 ag.acp_agent_id = clean_acp_id.clone();
+                if !agent_id.starts_with("opt_") {
+                    h.pending_config_guards.insert(
+                        agent_id.to_string(),
+                        PendingAgentConfigGuard {
+                            req_id,
+                            set_at: std::time::Instant::now(),
+                            prev,
+                            provider: Some(provider),
+                            acp_agent_id: Some(clean_acp_id.clone()),
+                            model: Some(clean_model.clone()),
+                            effort: Some(effort),
+                            fast_mode: None,
+                            mode: None,
+                        },
+                    );
+                }
             }
             h.mark_stage_meta_dirty(agent_id);
             if !agent_id.starts_with("opt_") {
@@ -14811,6 +15296,11 @@ impl OrbitAppCore {
         self.emit(|revision| CoreNotification::HostChanged {
             revision,
             host_id: host_id.to_string(),
+        });
+        self.emit(|revision| CoreNotification::TimelineChanged {
+            revision,
+            host_id: host_id.to_string(),
+            agent_id: agent_id.to_string(),
         });
     }
 
@@ -15110,10 +15600,19 @@ impl OrbitAppCore {
         labels: Option<HashMap<String, String>>,
         handle: Option<String>,
     ) {
+        let req_id = Uuid::new_v4();
         if let Ok(mut guard) = self.hosts.write()
             && let Some(h) = guard.get_mut(host_id)
         {
             if let Some(ag) = h.agents.get_mut(agent_id) {
+                let prev = AgentConfigFieldsSnapshot {
+                    provider: ag.provider,
+                    acp_agent_id: ag.acp_agent_id.clone(),
+                    model: ag.model.clone(),
+                    effort: ag.effort,
+                    fast_mode: ag.fast_mode,
+                    mode: ag.mode.clone(),
+                };
                 if let Some(ref t) = title {
                     ag.title = t.clone();
                 }
@@ -15135,14 +15634,38 @@ impl OrbitAppCore {
                         ag.handle = Some(clean.to_string());
                     }
                 }
+                if !agent_id.starts_with("opt_")
+                    && (model.is_some()
+                        || effort.is_some()
+                        || fast_mode.is_some()
+                        || mode.is_some())
+                {
+                    h.pending_config_guards.insert(
+                        agent_id.to_string(),
+                        PendingAgentConfigGuard {
+                            req_id,
+                            set_at: std::time::Instant::now(),
+                            prev,
+                            provider: None,
+                            acp_agent_id: None,
+                            model: model.as_ref().map(|m| Some(m.clone())),
+                            effort: effort.map(Some),
+                            fast_mode,
+                            mode: mode.clone(),
+                        },
+                    );
+                }
             }
             h.mark_stage_meta_dirty(agent_id);
+            if !agent_id.starts_with("opt_") {
+                h.agent_req_by_req_id.insert(req_id, agent_id.to_string());
+            }
         }
         if !agent_id.starts_with("opt_") {
             self.dispatch_wire_queued(
                 host_id,
                 WireMessage::UpdateAgent {
-                    request_id: Uuid::new_v4(),
+                    request_id: req_id,
                     agent_id: agent_id.to_string(),
                     title,
                     model,
@@ -15160,6 +15683,180 @@ impl OrbitAppCore {
             revision,
             host_id: host_id.to_string(),
         });
+    }
+
+    /// Publish a live composer draft (text and/or pre-creation config) to `orbit-daemon`
+    /// using an adaptive trailing-edge throttle (80ms normal typing, 250ms >4 KiB pastes,
+    /// 0ms immediate on clear/config-change/explicit immediate). Safe no-op against older daemons.
+    pub fn sync_composer_draft(
+        self: &Arc<Self>,
+        host_id: &str,
+        scope_key: &str,
+        text: &str,
+        config: Option<orbit_protocol::ComposerDraftConfig>,
+        immediate: bool,
+    ) {
+        let clean_host = host_id.trim();
+        let clean_scope = scope_key.trim();
+        if clean_host.is_empty() || clean_scope.is_empty() || clean_scope.len() > 256 {
+            return;
+        }
+        let bounded_text = orbit_protocol::truncate_utf8_bytes(
+            text,
+            orbit_protocol::MAX_SYNCED_COMPOSER_DRAFT_BYTES,
+        );
+        let now_ms = Utc::now().timestamp_millis();
+        let (supported, config_changed, unchanged) = {
+            let Ok(mut guard) = self.hosts.write() else {
+                return;
+            };
+            let Some(h) = guard.get_mut(clean_host) else {
+                return;
+            };
+            let supported = h.composer_draft_sync_supported && h.session.is_some();
+            let prev_sent = h.last_sent_composer_draft.get(clean_scope);
+            let unchanged = prev_sent.is_some_and(|(pt, pc)| pt == &bounded_text && pc == &config);
+            let config_changed = prev_sent.map(|(_, pc)| pc) != Some(&config);
+            if bounded_text.is_empty() && config.is_none() {
+                h.synced_composer_drafts.remove(clean_scope);
+            } else {
+                let prev_rev = h
+                    .synced_composer_drafts
+                    .get(clean_scope)
+                    .map(|d| d.revision)
+                    .unwrap_or(0);
+                h.synced_composer_drafts.insert(
+                    clean_scope.to_string(),
+                    orbit_protocol::ComposerDraftState {
+                        scope_key: clean_scope.to_string(),
+                        text: bounded_text.clone(),
+                        config: config.clone(),
+                        revision: prev_rev,
+                        updated_at_ms: now_ms,
+                        origin_client_id: Some(self.client_instance_id.clone()),
+                    },
+                );
+            }
+            (supported, config_changed, unchanged)
+        };
+        if !supported || unchanged {
+            return;
+        }
+        let flush_now = immediate || bounded_text.is_empty() || config_changed;
+        let delay = if flush_now {
+            Duration::ZERO
+        } else if bounded_text.len() > COMPOSER_DRAFT_LARGE_PASTE_BYTES {
+            Duration::from_millis(COMPOSER_DRAFT_LARGE_INTERVAL_MS)
+        } else {
+            Duration::from_millis(COMPOSER_DRAFT_SYNC_INTERVAL_MS)
+        };
+        let now_inst = std::time::Instant::now();
+        let target_due = now_inst + delay;
+        if let Ok(mut pending) = self.draft_coalescer.pending.lock() {
+            let key = (clean_host.to_string(), clean_scope.to_string());
+            let effective_due = if flush_now {
+                now_inst
+            } else if let Some(existing) = pending.get(&key) {
+                // Keep earliest deadline so continuous typing streams every 80ms instead of starving.
+                existing.due_at.min(target_due)
+            } else {
+                target_due
+            };
+            pending.insert(
+                key,
+                PendingComposerDraftSend {
+                    scope_key: clean_scope.to_string(),
+                    text: bounded_text,
+                    config,
+                    updated_at_ms: now_ms,
+                    due_at: effective_due,
+                },
+            );
+        }
+        self.draft_coalescer.notify.notify_one();
+    }
+
+    fn flush_composer_draft_wire(
+        self: &Arc<Self>,
+        host_id: &str,
+        scope_key: &str,
+        text: String,
+        config: Option<orbit_protocol::ComposerDraftConfig>,
+        updated_at_ms: i64,
+    ) {
+        let maybe_send = {
+            let Ok(mut guard) = self.hosts.write() else {
+                return;
+            };
+            let Some(h) = guard.get_mut(host_id) else {
+                return;
+            };
+            if !h.composer_draft_sync_supported {
+                return;
+            }
+            let Some(session) = h.session.clone() else {
+                return;
+            };
+            if h.last_sent_composer_draft
+                .get(scope_key)
+                .is_some_and(|(pt, pc)| pt == &text && pc == &config)
+            {
+                return;
+            }
+            let seq = h
+                .composer_draft_client_seq
+                .entry(scope_key.to_string())
+                .and_modify(|v| *v = v.saturating_add(1))
+                .or_insert(1);
+            let client_seq = *seq;
+            h.last_sent_composer_draft
+                .insert(scope_key.to_string(), (text.clone(), config.clone()));
+            let msg = WireMessage::SyncComposerDraft {
+                scope_key: scope_key.to_string(),
+                text,
+                config,
+                client_id: self.client_instance_id.clone(),
+                client_seq,
+                updated_at_ms,
+            };
+            Some((session, msg))
+        };
+        if let Some((session, msg)) = maybe_send {
+            self.runtime.spawn(async move {
+                let _ = session.send_wire(msg).await;
+            });
+        }
+    }
+
+    /// Read the latest daemon-synced live composer draft for `(host_id, scope_key)` from RAM (O(1)).
+    pub fn synced_composer_draft(
+        &self,
+        host_id: &str,
+        scope_key: &str,
+    ) -> Option<orbit_protocol::ComposerDraftState> {
+        let guard = self.hosts.read().ok()?;
+        guard
+            .get(host_id.trim())?
+            .synced_composer_drafts
+            .get(scope_key.trim())
+            .cloned()
+    }
+
+    /// List all currently cached live composer drafts for `host_id` from RAM.
+    pub fn list_synced_composer_drafts(
+        &self,
+        host_id: &str,
+    ) -> Vec<orbit_protocol::ComposerDraftState> {
+        let Ok(guard) = self.hosts.read() else {
+            return Vec::new();
+        };
+        let Some(h) = guard.get(host_id.trim()) else {
+            return Vec::new();
+        };
+        let mut out: Vec<orbit_protocol::ComposerDraftState> =
+            h.synced_composer_drafts.values().cloned().collect();
+        out.sort_by_key(|d| d.revision);
+        out
     }
 
     pub fn set_agent_fast_mode(self: &Arc<Self>, host_id: &str, agent_id: &str, fast_mode: bool) {
@@ -32057,6 +32754,9 @@ impl CoreEventSubscriber for CoalescingSubscriber {
                     });
                 }
             }
+            CoreNotification::ComposerDraftChanged { .. } => {
+                self.downstream.on_notification(event);
+            }
         }
     }
 }
@@ -32293,6 +32993,7 @@ fn agent_stage_meta_unchanged(prev: &AgentSummary, next: &AgentSummary) -> bool 
         && prev.cwd == next.cwd
         && prev.title == next.title
         && prev.provider == next.provider
+        && prev.acp_agent_id == next.acp_agent_id
         && prev.model == next.model
         && prev.effort == next.effort
         && prev.fast_mode == next.fast_mode
@@ -35964,6 +36665,7 @@ mod tests {
                     direct_endpoints: vec![],
                     board_cas_supported: true,
                     supports_safe_queue_flush: false,
+                    composer_draft_sync_supported: false,
                 },
             },
         );
@@ -41050,6 +41752,146 @@ mod tests {
     }
 
     #[test]
+    fn outline_prompts_self_heals_stale_has_older_until_origin_reached() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let now = Utc::now();
+        {
+            let mut guard = core.hosts.write().expect("lock");
+            let mut mem = HostMemoryState::new(SavedHostProfile {
+                host_id: "h_heal".into(),
+                hostname: "heal-host".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: "pk_heal".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: String::new(),
+                pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
+                state: HostConnectionState::OnlineDirect,
+            });
+            mem.agents.insert(
+                "ag_heal".into(),
+                AgentSummary {
+                    agent_id: "ag_heal".into(),
+                    workspace_id: "ws_heal".into(),
+                    cwd: "/tmp/heal".into(),
+                    title: "Heal Agent".into(),
+                    provider: ProviderKind::Antigravity,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::Default,
+                    status: AgentStatus::Idle,
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    profile_id: None,
+                    background: false,
+                    auto_archive: false,
+                    attention: AttentionState::None,
+                    archived_at: None,
+                    last_activity_at: None,
+                    last_human_prompt_at: None,
+                    queued_prompts: Vec::new(),
+                    labels: HashMap::new(),
+                    latest_seq: 200,
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                    timeline_epoch: 1,
+                    created_at: now,
+                    updated_at: now,
+                },
+            );
+            guard.insert("h_heal".into(), mem);
+        }
+
+        // Simulate stale catchup with has_older_history = false, while daemon outline_prompts
+        // proves Turn 1 started at seq 10 (earlier than loaded oldest_seq = 100).
+        core.handle_inbound_wire(
+            "h_heal",
+            WireMessage::TimelineCatchup {
+                request_id: Uuid::new_v4(),
+                agent_id: "ag_heal".into(),
+                has_more: false,
+                has_older_history: false,
+                outline_prompts: vec![
+                    TimelineOutlinePrompt {
+                        seq: 10,
+                        preview: "Earliest prompt".into(),
+                    },
+                    TimelineOutlinePrompt {
+                        seq: 100,
+                        preview: "Later prompt".into(),
+                    },
+                ],
+                events: vec![
+                    TimelineEvent {
+                        seq: 100,
+                        epoch: 1,
+                        agent_id: "ag_heal".into(),
+                        turn_id: Some("t10".into()),
+                        timestamp: now,
+                        payload: TimelinePayload::UserPrompt {
+                            message_id: "u10".into(),
+                            text: "Later prompt".into(),
+                            badges: Vec::new(),
+                        },
+                    },
+                    TimelineEvent {
+                        seq: 101,
+                        epoch: 1,
+                        agent_id: "ag_heal".into(),
+                        turn_id: Some("t10".into()),
+                        timestamp: now,
+                        payload: TimelinePayload::AssistantMessage {
+                            item_id: "a10".into(),
+                            text: "Later reply".into(),
+                            streaming: false,
+                        },
+                    },
+                ],
+            },
+        );
+        let d0 = core.agent_stage_delta_windowed("h_heal", "ag_heal", 0, None, Some(24), None);
+        assert_eq!(d0.oldest_loaded_seq, 100);
+        assert!(
+            d0.has_older_history,
+            "outline_prompts earlier than oldest_loaded_seq must self-heal has_older_history"
+        );
+
+        // Once daemon authoritatively reports has_more_older = false on TimelineHistoryPage,
+        // timeline_reached_origin stops further requests cleanly.
+        core.handle_inbound_wire(
+            "h_heal",
+            WireMessage::TimelineHistoryPage {
+                request_id: Uuid::new_v4(),
+                agent_id: "ag_heal".into(),
+                events: Vec::new(),
+                has_more_older: false,
+            },
+        );
+        let d1 = core.agent_stage_delta_windowed(
+            "h_heal",
+            "ag_heal",
+            d0.revision,
+            Some(d0.aux_revision),
+            Some(24),
+            Some(0),
+        );
+        assert!(!d1.has_older_history);
+    }
+
+    #[test]
     fn aux_revision_remains_stable_when_status_event_does_not_change_aux() {
         let core = OrbitAppCore::open_in_memory().expect("open core");
         let now = Utc::now();
@@ -41226,6 +42068,7 @@ mod tests {
                     direct_endpoints: vec![],
                     supports_safe_queue_flush: false,
                     board_cas_supported: false,
+                    composer_draft_sync_supported: false,
                 },
             },
         );
@@ -41422,6 +42265,7 @@ mod tests {
                     direct_endpoints: vec![],
                     supports_safe_queue_flush: false,
                     board_cas_supported: false,
+                    composer_draft_sync_supported: false,
                 },
             },
         );
@@ -42093,6 +42937,7 @@ mod tests {
                     ],
                     supports_safe_queue_flush: false,
                     board_cas_supported: false,
+                    composer_draft_sync_supported: false,
                 },
             },
         );
@@ -42345,6 +43190,7 @@ mod tests {
                     direct_endpoints: vec!["ws://127.0.0.1:6868/ws".into()],
                     supports_safe_queue_flush: true,
                     board_cas_supported: false,
+                    composer_draft_sync_supported: false,
                 },
             },
         );
@@ -42392,6 +43238,7 @@ mod tests {
                     direct_endpoints: vec![],
                     supports_safe_queue_flush: true,
                     board_cas_supported: false,
+                    composer_draft_sync_supported: false,
                 },
             },
         );
@@ -44877,6 +45724,7 @@ mod tests {
                     direct_endpoints: vec![],
                     supports_safe_queue_flush: true,
                     board_cas_supported: false,
+                    composer_draft_sync_supported: false,
                 },
             },
         );
@@ -45048,6 +45896,7 @@ mod tests {
             direct_endpoints: vec![],
             supports_safe_queue_flush: true,
             board_cas_supported: false,
+            composer_draft_sync_supported: false,
         };
         core.handle_inbound_wire_for_gen(
             &hid,
@@ -52637,6 +53486,7 @@ mod tests {
                     ],
                     board_cas_supported: false,
                     supports_safe_queue_flush: false,
+                    composer_draft_sync_supported: false,
                 },
             },
         );
@@ -53974,6 +54824,297 @@ mod tests {
         assert_eq!(
             queued, 1,
             "rapid repeated refresh_quotas calls must be debounced to a single RefreshQuotas frame"
+        );
+    }
+
+    #[test]
+    fn composer_draft_updated_emits_only_draft_notification_and_ignores_stale_revision() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let host_id = "host_draft_sync";
+        {
+            let mut guard = core.hosts.write().expect("hosts lock");
+            guard.insert(
+                host_id.into(),
+                HostMemoryState::new(SavedHostProfile {
+                    host_id: host_id.into(),
+                    hostname: "Draft Host".into(),
+                    custom_name: None,
+                    ssh_alias: None,
+                    route_mode: HostRouteMode::Auto,
+                    remote_daemon_port: 6868,
+                    custom_direct_endpoint: None,
+                    daemon_pubkey_b64: "pk_draft".into(),
+                    direct_endpoints: vec![],
+                    relay_url: None,
+                    pairing_secret: String::new(),
+                    pairing_secret_updated_at_ms: 0,
+                    mesh_participate: true,
+                    state: HostConnectionState::OnlineDirect,
+                }),
+            );
+        }
+
+        struct DraftSub(std::sync::Mutex<Vec<CoreNotification>>);
+        impl CoreEventSubscriber for DraftSub {
+            fn on_notification(&self, event: CoreNotification) {
+                self.0.lock().expect("lock").push(event);
+            }
+        }
+        let sub = Arc::new(DraftSub(std::sync::Mutex::new(Vec::new())));
+        core.subscribe(sub.clone());
+
+        core.handle_inbound_wire(
+            host_id,
+            WireMessage::ComposerDraftUpdated {
+                draft: orbit_protocol::ComposerDraftState {
+                    scope_key: "ag_1".into(),
+                    text: "hello remote".into(),
+                    config: None,
+                    revision: 5,
+                    updated_at_ms: 5_000,
+                    origin_client_id: Some("other_device".into()),
+                },
+            },
+        );
+
+        {
+            let mut events = sub.0.lock().expect("lock");
+            assert_eq!(
+                events.len(),
+                1,
+                "composer draft update must emit ONLY ComposerDraftChanged (zero Fleet/Host/Timeline churn)"
+            );
+            match events.pop().expect("event") {
+                CoreNotification::ComposerDraftChanged {
+                    host_id: h,
+                    scope_key,
+                    ..
+                } => {
+                    assert_eq!(h, host_id);
+                    assert_eq!(scope_key, "ag_1");
+                }
+                other => panic!("expected only ComposerDraftChanged, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            core.synced_composer_draft(host_id, "ag_1")
+                .expect("cached draft")
+                .text,
+            "hello remote"
+        );
+
+        // Stale revision must be dropped with zero notification
+        core.handle_inbound_wire(
+            host_id,
+            WireMessage::ComposerDraftUpdated {
+                draft: orbit_protocol::ComposerDraftState {
+                    scope_key: "ag_1".into(),
+                    text: "stale text".into(),
+                    config: None,
+                    revision: 4,
+                    updated_at_ms: 4_000,
+                    origin_client_id: Some("other_device".into()),
+                },
+            },
+        );
+        assert!(sub.0.lock().expect("lock").is_empty());
+        assert_eq!(
+            core.synced_composer_draft(host_id, "ag_1")
+                .expect("cached draft unchanged")
+                .text,
+            "hello remote"
+        );
+    }
+
+    #[test]
+    fn pending_agent_config_guard_prevents_stale_flicker_and_rolls_back_on_rpc_error() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let host_id = "host_cfg_guard";
+        let now = Utc::now();
+        let initial_agent = AgentSummary {
+            agent_id: "ag_guard".into(),
+            workspace_id: "ws_guard".into(),
+            cwd: "/tmp/repo".into(),
+            title: "Guard Test".into(),
+            provider: ProviderKind::Codex,
+            model: Some("gpt-5.4".into()),
+            effort: Some(ReasoningEffort::Medium),
+            fast_mode: true,
+            mode: SessionMode::Default,
+            status: AgentStatus::Idle,
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 1,
+            timeline_epoch: 0,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::None,
+            last_activity_at: Some(now),
+            last_human_prompt_at: Some(now),
+            queued_prompts: vec![],
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        };
+        {
+            let mut guard = core.hosts.write().expect("hosts lock");
+            let mut host = HostMemoryState::new(SavedHostProfile {
+                host_id: host_id.into(),
+                hostname: "Guard Host".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: "pk_guard".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: String::new(),
+                pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
+                state: HostConnectionState::OnlineDirect,
+            });
+            host.agents.insert("ag_guard".into(), initial_agent.clone());
+            guard.insert(host_id.into(), host);
+        }
+
+        // Optimistically change model + effort + fast_mode atomically
+        core.set_agent_config_with_fast_mode(
+            host_id,
+            "ag_guard",
+            Some("o3".into()),
+            Some(ReasoningEffort::High),
+            Some(false),
+        );
+
+        let request_id = {
+            let guard = core.hosts.read().expect("hosts lock");
+            let host = guard.get(host_id).expect("host");
+            let ag = host.agents.get("ag_guard").expect("agent");
+            assert_eq!(ag.model.as_deref(), Some("o3"));
+            assert_eq!(ag.effort, Some(ReasoningEffort::High));
+            assert!(!ag.fast_mode);
+            host.pending_config_guards
+                .get("ag_guard")
+                .expect("guard installed")
+                .req_id
+        };
+
+        // An intermediate stale AgentUpdated with old model must NOT flicker back to gpt-5.4
+        let mut stale = initial_agent.clone();
+        stale.latest_seq = 2;
+        core.handle_inbound_wire(host_id, WireMessage::AgentUpdated { agent: stale });
+        {
+            let guard = core.hosts.read().expect("hosts lock");
+            let ag = guard
+                .get(host_id)
+                .expect("host")
+                .agents
+                .get("ag_guard")
+                .expect("agent");
+            assert_eq!(
+                ag.model.as_deref(),
+                Some("o3"),
+                "pending guard must suppress stale model flicker"
+            );
+            assert_eq!(ag.effort, Some(ReasoningEffort::High));
+            assert!(!ag.fast_mode);
+        }
+
+        // Matching RpcError rolls back cleanly to authoritative server values
+        core.handle_inbound_wire(
+            host_id,
+            WireMessage::RpcError {
+                request_id: Some(request_id),
+                code: "invalid_model".into(),
+                message: "rejected".into(),
+            },
+        );
+        {
+            let guard = core.hosts.read().expect("hosts lock");
+            let host = guard.get(host_id).expect("host");
+            assert!(!host.pending_config_guards.contains_key("ag_guard"));
+            let ag = host.agents.get("ag_guard").expect("agent");
+            assert_eq!(ag.model.as_deref(), Some("gpt-5.4"));
+            assert_eq!(ag.effort, Some(ReasoningEffort::Medium));
+            assert!(ag.fast_mode);
+        }
+    }
+
+    #[test]
+    fn sync_composer_draft_respects_host_capability_flag() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let host_id = "host_cap_gate";
+        {
+            let mut guard = core.hosts.write().expect("hosts lock");
+            let mut host = HostMemoryState::new(SavedHostProfile {
+                host_id: host_id.into(),
+                hostname: "Legacy Host".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: "pk_cap".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: String::new(),
+                pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
+                state: HostConnectionState::OnlineDirect,
+            });
+            host.composer_draft_sync_supported = false;
+            guard.insert(host_id.into(), host);
+        }
+
+        // Legacy daemon without composer_draft_sync_supported must never queue coalesced drafts
+        core.sync_composer_draft(host_id, "ag_1", "ignored on old daemon", None, false);
+        assert!(
+            core.draft_coalescer
+                .pending
+                .lock()
+                .expect("lock")
+                .is_empty(),
+            "legacy daemon without composer_draft_sync_supported must not enqueue coalesced drafts"
+        );
+        assert_eq!(
+            core.hosts
+                .read()
+                .expect("lock")
+                .get(host_id)
+                .expect("host")
+                .composer_draft_client_seq
+                .get("ag_1")
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+
+        // Enabling capability updates HostCardView advertisement cleanly
+        {
+            let mut guard = core.hosts.write().expect("hosts lock");
+            guard
+                .get_mut(host_id)
+                .expect("host")
+                .composer_draft_sync_supported = true;
+        }
+        assert!(
+            core.host_detail(host_id)
+                .expect("detail")
+                .host
+                .composer_draft_sync_supported,
+            "HostCardView must advertise composer_draft_sync_supported"
         );
     }
 }

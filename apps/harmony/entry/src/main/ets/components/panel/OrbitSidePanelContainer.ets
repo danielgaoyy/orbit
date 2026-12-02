@@ -10,6 +10,7 @@ import {
   syncCompactSidePanelSheetHost
 } from '../../model/stores/OrbitShellStore';
 import { OrbitTokens } from '../../theme/OrbitTokens';
+import { dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 import { OrbitSidePanelLaunchpad } from './OrbitSidePanelLaunchpad';
 import { OrbitSidePanelTabBar } from './OrbitSidePanelTabBar';
 import { OrbitSidePanelTabContent } from './OrbitSidePanelTabContent';
@@ -26,6 +27,7 @@ struct OrbitCompactSheetPanelContent {
   @Param launchpadCwd: string | null = null;
   @Event onNativeAppear: (id: number) => void = (_id: number) => {};
   @Event onNativeDisappear: (id: number) => void = (_id: number) => {};
+  @Event onRequestClose: () => void = () => {};
 
   private capturedPresentationId: number = 0;
   private readonly store: OrbitHarmonyStore = orbitRuntime();
@@ -53,22 +55,32 @@ struct OrbitCompactSheetPanelContent {
       OrbitSidePanelTabBar({
         isCompactSheet: true,
         onClosePanel: () => {
-          this.store.sidePanelStore.dismissPanel();
-          this.store.triggerHapticPreset('selection');
+          this.onRequestClose();
         }
       })
 
-      if (this.activeTab !== null) {
-        OrbitSidePanelTabContent({
-          tab: this.activeTab,
-          scopeKey: this.store.sidePanelStore.activeScopeKey
-        })
-      } else {
-        OrbitSidePanelLaunchpad({
-          boundHostId: this.launchpadHostId,
-          boundAgentId: this.launchpadAgentId,
-          boundCwd: this.launchpadCwd
-        })
+      Column() {
+        if (this.activeTab !== null) {
+          OrbitSidePanelTabContent({
+            tab: this.activeTab,
+            scopeKey: this.store.sidePanelStore.activeScopeKey
+          })
+        } else {
+          OrbitSidePanelLaunchpad({
+            boundHostId: this.launchpadHostId,
+            boundAgentId: this.launchpadAgentId,
+            boundCwd: this.launchpadCwd
+          })
+        }
+      }
+      .width('100%')
+      .layoutWeight(1)
+
+      if (this.store.keyboardHeightVp > 0) {
+        Column()
+          .width('100%')
+          .height(this.store.keyboardHeightVp)
+          .backgroundColor(this.store.palette.canvas)
       }
     }
     .width('100%')
@@ -110,7 +122,8 @@ export struct OrbitSidePanelContainer {
   @Monitor(
     'sidePanelStore.stateRevision',
     'shellStore.breakpoint',
-    'shellStore.isSheetModalPresented',
+    'shellStore.isStandardSheetPresented',
+    'shellStore.isFullScreenPagePresented',
     'shellStore.isLightboxPresented',
     'shellStore.pendingModalRoute',
     'sidePanelInline'
@@ -138,29 +151,73 @@ export struct OrbitSidePanelContainer {
     return this.store.sidePanelStore.activeSnapshot.getActiveTab();
   }
 
+  private requestCloseSidePanelWithDraftGuard(dismissAction?: () => void): void {
+    const performClose = (): void => {
+      dismissHarmonyKeyboard(this.getUIContext());
+      if (dismissAction !== undefined) {
+        dismissAction();
+      } else {
+        this.store.sidePanelStore.dismissPanel();
+      }
+      this.store.triggerHapticPreset('selection');
+    };
+    if (!this.store.hasUnsavedSidePanelDraft()) {
+      performClose();
+      return;
+    }
+    this.getUIContext().showAlertDialog({
+      title: $r('app.string.sidepanel_unsaved_title'),
+      message: $r('app.string.sidepanel_unsaved_message'),
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: {
+        value: $r('app.string.sidepanel_keep_editing'),
+        action: () => {}
+      },
+      secondaryButton: {
+        value: $r('app.string.sidepanel_discard_and_close'),
+        fontColor: this.store.palette.statusDanger,
+        action: () => {
+          this.store.clearUnsavedSidePanelDraftFlags();
+          performClose();
+        }
+      }
+    });
+  }
+
+  private compactSheetDetents(): [(SheetSize | Length), (SheetSize | Length)?] {
+    if (this.store.keyboardHeightVp > 0) {
+      return [SheetSize.LARGE];
+    }
+    return [SheetSize.LARGE, SheetSize.MEDIUM];
+  }
+
   @Builder
   private renderPanelInner(isCompactSheet: boolean) {
     Column({ space: 0 }) {
       OrbitSidePanelTabBar({
         isCompactSheet: isCompactSheet,
         onClosePanel: () => {
-          this.store.sidePanelStore.dismissPanel();
-          this.store.triggerHapticPreset('selection');
+          this.requestCloseSidePanelWithDraftGuard();
         }
       })
 
-      if (this.activeTab !== null) {
-        OrbitSidePanelTabContent({
-          tab: this.activeTab,
-          scopeKey: this.store.sidePanelStore.activeScopeKey
-        })
-      } else {
-        OrbitSidePanelLaunchpad({
-          boundHostId: this.launchpadHostId,
-          boundAgentId: this.launchpadAgentId,
-          boundCwd: this.launchpadCwd
-        })
+      Column() {
+        if (this.activeTab !== null) {
+          OrbitSidePanelTabContent({
+            tab: this.activeTab,
+            scopeKey: this.store.sidePanelStore.activeScopeKey
+          })
+        } else {
+          OrbitSidePanelLaunchpad({
+            boundHostId: this.launchpadHostId,
+            boundAgentId: this.launchpadAgentId,
+            boundCwd: this.launchpadCwd
+          })
+        }
       }
+      .width('100%')
+      .layoutWeight(1)
     }
     .width('100%')
     .height('100%')
@@ -200,6 +257,9 @@ export struct OrbitSidePanelContainer {
           },
           onNativeDisappear: (id: number) => {
             this.handleCompactSheetDisappear(id);
+          },
+          onRequestClose: () => {
+            this.requestCloseSidePanelWithDraftGuard();
           }
         })
       },
@@ -217,10 +277,26 @@ export struct OrbitSidePanelContainer {
         .height(0)
         .hitTestBehavior(HitTestMode.None)
         .bindSheet($$this.smSheetOpen, this.renderCompactSheetBuilder(), {
-          detents: [SheetSize.LARGE, SheetSize.MEDIUM],
+          detents: this.compactSheetDetents(),
           dragBar: true,
           showClose: false,
-          backgroundColor: this.store.palette.canvas
+          radius: { topLeft: 20, topRight: 20, bottomLeft: 0, bottomRight: 0 },
+          keyboardAvoidMode: SheetKeyboardAvoidMode.NONE,
+          backgroundColor: this.store.palette.canvas,
+          onWillDismiss: (action: DismissSheetAction) => {
+            if (action.reason === DismissReason.PRESS_BACK) {
+              if (this.store.keyboardHeightVp > 0) {
+                dismissHarmonyKeyboard(this.getUIContext());
+                return;
+              }
+              if (this.store.tryConsumeFileViewerBack()) {
+                return;
+              }
+            }
+            this.requestCloseSidePanelWithDraftGuard(() => {
+              action.dismiss();
+            });
+          }
         })
     } else if (this.store.sidePanelStore.isOpen && this.sidePanelInline) {
       Row({ space: 0 }) {

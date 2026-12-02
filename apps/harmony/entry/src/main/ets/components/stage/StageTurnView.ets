@@ -250,42 +250,34 @@ export struct StageTurnView {
 
   private setSegmentStepsExpanded(seg: OrbitLiveSegmentModel, nextExpanded: boolean): void {
     const nextState = nextExpanded ? 1 : -1;
-    const motion = OrbitTheme.resolveMotion(OrbitTheme.MOTION_UI, this.store.reducedMotion);
-    if (motion.duration > 0) {
-      this.getUIContext().animateTo(motion, () => {
-        seg.userStepsExpandState = nextState;
-        seg.stepsExpanded = nextExpanded;
-      });
-    } else {
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.reducedMotion, () => {
       seg.userStepsExpandState = nextState;
       seg.stepsExpanded = nextExpanded;
-    }
+    });
     this.store.triggerHapticPreset('selection');
   }
 
   private revealSegmentEarlierSteps(seg: OrbitLiveSegmentModel): void {
-    seg.earlierStepsRevealed = true;
-    seg.earlierStepsAnchorSeq = this.turn.anchorSeq;
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.reducedMotion, () => {
+      seg.earlierStepsRevealed = true;
+      seg.earlierStepsAnchorSeq = this.turn.anchorSeq;
+    });
   }
 
   private setTurnStepsExpanded(nextExpanded: boolean): void {
     const nextState = nextExpanded ? 1 : -1;
-    const motion = OrbitTheme.resolveMotion(OrbitTheme.MOTION_UI, this.store.reducedMotion);
-    if (motion.duration > 0) {
-      this.getUIContext().animateTo(motion, () => {
-        this.turn.userStepsExpandState = nextState;
-        this.turn.stepsExpanded = nextExpanded;
-      });
-    } else {
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.reducedMotion, () => {
       this.turn.userStepsExpandState = nextState;
       this.turn.stepsExpanded = nextExpanded;
-    }
+    });
     this.store.triggerHapticPreset('selection');
   }
 
   private revealTurnEarlierSteps(): void {
-    this.turn.earlierStepsRevealed = true;
-    this.turn.earlierStepsAnchorSeq = this.turn.anchorSeq;
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.reducedMotion, () => {
+      this.turn.earlierStepsRevealed = true;
+      this.turn.earlierStepsAnchorSeq = this.turn.anchorSeq;
+    });
   }
 
   @Builder

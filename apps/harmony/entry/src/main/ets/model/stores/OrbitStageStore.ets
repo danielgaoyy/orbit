@@ -33,7 +33,7 @@ import {
 export const ORBIT_STAGE_TAIL_LIMIT_COMPACT: number = 24;
 export const ORBIT_STAGE_TAIL_LIMIT_WIDE: number = 40;
 export const ORBIT_STAGE_OLDER_PAGE_SIZE: number = 8;
-export const ORBIT_STAGE_REMOTE_OLDER_EVENTS: number = 48;
+export const ORBIT_STAGE_REMOTE_OLDER_EVENTS: number = 100;
 const MAX_CACHED_STAGE_SESSIONS: number = 4;
 
 export interface OrbitStageReloadOptions {
@@ -262,7 +262,53 @@ export class OrbitStageSession {
       }
     }
 
-    this.stageRows.splice(0, oldHeadRowCount, ...newHeadRows);
+    // Preserve existing boundary row object identity via common-suffix matching so ArkUI `List`
+    // `.maintainVisibleContentPosition(true)` receives a PURE head insertion (`deleteCount === 0`)
+    // instead of deleting & re-inserting the visible boundary turn's rows.
+    let suffixMatched = 0;
+    while (
+      suffixMatched < oldHeadRowCount &&
+      suffixMatched < newHeadRows.length &&
+      this.stageRows[oldHeadRowCount - 1 - suffixMatched].rowKey ===
+        newHeadRows[newHeadRows.length - 1 - suffixMatched].rowKey &&
+      this.stageRows[oldHeadRowCount - 1 - suffixMatched].kind ===
+        newHeadRows[newHeadRows.length - 1 - suffixMatched].kind
+    ) {
+      suffixMatched += 1;
+    }
+
+    if (suffixMatched > 0) {
+      const reusedByKey: Map<string, OrbitStageRow> = new Map<string, OrbitStageRow>();
+      for (let k = 0; k < suffixMatched; k++) {
+        const existingRow = this.stageRows[oldHeadRowCount - 1 - k];
+        const nextRow = newHeadRows[newHeadRows.length - 1 - k];
+        if (existingRow !== nextRow) {
+          existingRow.syncFrom(nextRow);
+          newHeadRows[newHeadRows.length - 1 - k] = existingRow;
+        }
+        reusedByKey.set(existingRow.rowKey, existingRow);
+      }
+      // Keep `cachedTurnRows` pointing to the exact reused `OrbitStageRow` instances.
+      for (let i = 0; i < prependedTurnCount; i++) {
+        const entry = this.cachedTurnRows.get(this.turns[i].turnKey);
+        if (entry !== undefined) {
+          for (let r = 0; r < entry.rows.length; r++) {
+            const reused = reusedByKey.get(entry.rows[r].rowKey);
+            if (reused !== undefined && entry.rows[r] !== reused) {
+              entry.rows[r] = reused;
+            }
+          }
+        }
+      }
+    }
+
+    const deleteCount = oldHeadRowCount - suffixMatched;
+    const insertCount = newHeadRows.length - suffixMatched;
+    if (deleteCount > 0 || insertCount > 0) {
+      const insertRows: OrbitStageRow[] =
+        insertCount === newHeadRows.length ? newHeadRows : newHeadRows.slice(0, insertCount);
+      this.stageRows.splice(0, deleteCount, ...insertRows);
+    }
   }
 
   public updateActiveTurnKeyFromAgent(
@@ -900,13 +946,13 @@ export class OrbitStageStore {
 
       const activeKeyChanged = prevActiveTurnKey !== session.activeTurnKey;
       const olderFlagChanged = prevHasOlderHistory !== session.hasOlderHistory;
-      if (
-        prependedModels.length > 0 &&
-        tailDtos.length === 0 &&
-        !activeKeyChanged &&
-        session.stageRows.length > 0
-      ) {
+      if (prependedModels.length > 0 && session.stageRows.length > 0) {
+        // Always apply the suffix-preserving head splice first so any concurrent live tail update
+        // below preserves the entire head & visible viewport prefix in `reconcileStageRowsInPlace`.
         session.applyIncrementalHeadPrependRows(prependedModels.length, replacedHeadKeys, true);
+        if (tailDtos.length > 0 || activeKeyChanged) {
+          session.rebuildStageRows(true);
+        }
       } else if (
         prependedModels.length > 0 ||
         replaceHeadCount > 0 ||

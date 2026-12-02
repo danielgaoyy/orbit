@@ -1038,10 +1038,71 @@ fn set_agent_config(
     agent_id: String,
     model: Option<String>,
     effort: Option<ReasoningEffort>,
+    fast_mode: Option<bool>,
 ) {
     state
         .core
-        .set_agent_config(&host_id, &agent_id, model, effort);
+        .set_agent_config_with_fast_mode(&host_id, &agent_id, model, effort, fast_mode);
+}
+
+#[tauri::command]
+fn sync_composer_draft(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    scope_key: String,
+    text: String,
+    config: Option<orbit_protocol::ComposerDraftConfig>,
+    immediate: Option<bool>,
+) {
+    state.core.sync_composer_draft(
+        &host_id,
+        &scope_key,
+        &text,
+        config,
+        immediate.unwrap_or(false),
+    );
+}
+
+#[tauri::command]
+fn get_synced_composer_draft(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    scope_key: String,
+) -> Option<orbit_protocol::ComposerDraftState> {
+    state.core.synced_composer_draft(&host_id, &scope_key)
+}
+
+#[tauri::command]
+fn list_synced_composer_drafts(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+) -> Vec<orbit_protocol::ComposerDraftState> {
+    state.core.list_synced_composer_drafts(&host_id)
+}
+
+#[tauri::command]
+fn get_composer_draft(
+    state: State<'_, DesktopAppState>,
+    draft_key: String,
+) -> Result<Option<String>, String> {
+    state.core.get_composer_draft(&draft_key)
+}
+
+#[tauri::command]
+fn set_composer_draft(
+    state: State<'_, DesktopAppState>,
+    draft_key: String,
+    draft_json: String,
+) -> Result<(), String> {
+    state.core.set_composer_draft(&draft_key, &draft_json)
+}
+
+#[tauri::command]
+fn delete_composer_draft(
+    state: State<'_, DesktopAppState>,
+    draft_key: String,
+) -> Result<(), String> {
+    state.core.delete_composer_draft(&draft_key)
 }
 
 #[tauri::command]
@@ -5372,6 +5433,12 @@ pub fn run() {
             interrupt_agent_and_continue,
             set_session_mode,
             set_agent_config,
+            sync_composer_draft,
+            get_synced_composer_draft,
+            list_synced_composer_drafts,
+            get_composer_draft,
+            set_composer_draft,
+            delete_composer_draft,
             set_agent_model,
             switch_agent_provider,
             archive_agent,

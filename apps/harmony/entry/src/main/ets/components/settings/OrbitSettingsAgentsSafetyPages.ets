@@ -26,6 +26,7 @@ import {
   UsageModelBreakdownDto,
   UsageProjectBreakdownDto,
   basenameOfPath,
+  formatEffortLabel,
   formatProviderLabel,
   formatQuotaResetCountdown,
   isHostConnectionConnecting,
@@ -651,6 +652,7 @@ export struct OrbitSettingsPersonalAgentPage {
           bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
         })
       }
+      .align(Alignment.TopStart)
       .width('100%')
       .height('100%')
       .scrollBar(BarState.Auto)
@@ -747,10 +749,35 @@ export struct OrbitSettingsAgentsModelsPage {
   get providerCatalogs(): ProviderModelCatalogDto[] {
     const target = this.resolvedHostId();
     const detail = target.length > 0 ? this.store.hostDetailFor(target) : null;
-    if (detail !== null && detail.provider_catalogs.length > 0) {
-      return detail.provider_catalogs;
+    if (detail === null || detail.provider_catalogs.length === 0) {
+      return [];
     }
-    return [];
+    const deduped: ProviderModelCatalogDto[] = [];
+    const seen: Set<string> = new Set<string>();
+    for (let i = 0; i < detail.provider_catalogs.length; i++) {
+      const cat = detail.provider_catalogs[i];
+      const key = cat.provider.trim().toLowerCase();
+      if (key.length === 0 || seen.has(key)) {
+        continue;
+      }
+      seen.add(key);
+      deduped.push(cat);
+    }
+    return deduped;
+  }
+
+  private resolveTargetDefaultModelLabel(): string {
+    const raw = this.targetDefaultModel.trim();
+    if (raw.length === 0) {
+      return '';
+    }
+    const models = this.activeProviderModels;
+    for (let i = 0; i < models.length; i++) {
+      if (models[i].id === raw && models[i].label.trim().length > 0) {
+        return models[i].label.trim();
+      }
+    }
+    return raw;
   }
 
   @Computed
@@ -1066,13 +1093,14 @@ export struct OrbitSettingsAgentsModelsPage {
                       Blank()
                       Text(
                         this.targetDefaultModel.length > 0
-                          ? this.targetDefaultModel
+                          ? this.resolveTargetDefaultModelLabel()
                           : $r('app.string.common_default')
                       )
                         .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
                         .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .constraintSize({ maxWidth: '58%' })
                       OrbitDisclosureChevron({
                         expanded: this.expandedPicker === 'model',
                         iconSize: 12,
@@ -1092,7 +1120,13 @@ export struct OrbitSettingsAgentsModelsPage {
                     if (!this.isAgentsActionActive(ctrl)) {
                       return;
                     }
-                    this.expandedPicker = this.expandedPicker === 'model' ? '' : 'model';
+                    OrbitTheme.animateDisclosure(
+                      this.getUIContext(),
+                      this.store.reducedMotion,
+                      (): void => {
+                        this.expandedPicker = this.expandedPicker === 'model' ? '' : 'model';
+                      }
+                    );
                     this.store.triggerHapticPreset('selection');
                   })
                 },
@@ -1159,9 +1193,11 @@ export struct OrbitSettingsAgentsModelsPage {
                 }
                 .width('100%')
                 .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, bottom: OrbitTokens.SPACE_SM })
+                .transition(OrbitTheme.disclosureTransition(this.store.reducedMotion))
               }
             }
             .width('100%')
+            .clip(true)
           }
 
           ListItem() {
@@ -1177,7 +1213,7 @@ export struct OrbitSettingsAgentsModelsPage {
                       Blank()
                       Text(
                         this.targetDefaultEffort.length > 0
-                          ? this.targetDefaultEffort
+                          ? formatEffortLabel(this.targetDefaultEffort)
                           : $r('app.string.common_default')
                       )
                         .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
@@ -1201,7 +1237,13 @@ export struct OrbitSettingsAgentsModelsPage {
                     if (!this.isAgentsActionActive(ctrl)) {
                       return;
                     }
-                    this.expandedPicker = this.expandedPicker === 'effort' ? '' : 'effort';
+                    OrbitTheme.animateDisclosure(
+                      this.getUIContext(),
+                      this.store.reducedMotion,
+                      (): void => {
+                        this.expandedPicker = this.expandedPicker === 'effort' ? '' : 'effort';
+                      }
+                    );
                     this.store.triggerHapticPreset('selection');
                   })
                 },
@@ -1214,7 +1256,7 @@ export struct OrbitSettingsAgentsModelsPage {
                     ForEach(
                       this.boundEfforts,
                       (row: AgentsEffortOptionBinding) => {
-                        Button(row.effort, { type: ButtonType.Capsule, stateEffect: true })
+                        Button(formatEffortLabel(row.effort), { type: ButtonType.Capsule, stateEffect: true })
                           .attributeModifier(
                             orbitButtonMeta(
                               this.targetDefaultEffort === row.effort
@@ -1227,7 +1269,7 @@ export struct OrbitSettingsAgentsModelsPage {
                           )
                           .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                           .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-                          .accessibilityText(row.effort)
+                          .accessibilityText(formatEffortLabel(row.effort))
                           .onClick(() => {
                             if (!this.isAgentsActionActive(row.control)) {
                               return;
@@ -1240,12 +1282,15 @@ export struct OrbitSettingsAgentsModelsPage {
                   }
                   .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG, bottom: OrbitTokens.SPACE_SM })
                 }
+                .align(Alignment.Start)
                 .scrollable(ScrollDirection.Horizontal)
                 .scrollBar(BarState.Off)
                 .width('100%')
+                .transition(OrbitTheme.disclosureTransition(this.store.reducedMotion))
               }
             }
             .width('100%')
+            .clip(true)
           }
         }
         .backgroundColor(this.store.palette.listCard)
@@ -1472,7 +1517,7 @@ export struct OrbitSettingsAgentsModelsPage {
                       )
                       .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                       .borderRadius(OrbitTokens.RADIUS_MD)
-                      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+                      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 0, bottom: 0 })
                       .width('100%')
                       .accessibilityText($r('app.string.settings_acp_id_input_a11y'))
                       .onChange((v: string) => {
@@ -1491,7 +1536,7 @@ export struct OrbitSettingsAgentsModelsPage {
                       )
                       .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                       .borderRadius(OrbitTokens.RADIUS_MD)
-                      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+                      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 0, bottom: 0 })
                       .width('100%')
                       .accessibilityText($r('app.string.settings_acp_name_input_a11y'))
                       .onChange((v: string) => {
@@ -1510,7 +1555,7 @@ export struct OrbitSettingsAgentsModelsPage {
                       )
                       .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                       .borderRadius(OrbitTokens.RADIUS_MD)
-                      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+                      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 0, bottom: 0 })
                       .width('100%')
                       .accessibilityText($r('app.string.settings_acp_cmd_input_a11y'))
                       .onChange((v: string) => {
@@ -1529,7 +1574,7 @@ export struct OrbitSettingsAgentsModelsPage {
                       )
                       .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                       .borderRadius(OrbitTokens.RADIUS_MD)
-                      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+                      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 0, bottom: 0 })
                       .width('100%')
                       .accessibilityText($r('app.string.settings_acp_args_input_a11y'))
                       .onChange((v: string) => {
@@ -2458,6 +2503,7 @@ export struct OrbitSettingsPermissionsGuardianPage {
                     )
                   }
                 }
+                .align(Alignment.Start)
                 .scrollable(ScrollDirection.Horizontal)
                 .scrollBar(BarState.Off)
                 .width('100%')
@@ -2466,7 +2512,14 @@ export struct OrbitSettingsPermissionsGuardianPage {
                   ForEach(
                     this.boundRuleDecisions,
                     (row: PermStringOptionBinding) => {
-                      Button(row.value, { type: ButtonType.Capsule, stateEffect: true })
+                      Button(
+                        row.value === 'allow'
+                          ? $r('app.string.settings_rule_decision_allow')
+                          : (row.value === 'deny'
+                            ? $r('app.string.settings_rule_decision_deny')
+                            : $r('app.string.settings_rule_decision_ask')),
+                        { type: ButtonType.Capsule, stateEffect: true }
+                      )
                         .attributeModifier(
                           orbitButtonMeta(
                             this.ruleDecision === row.value
@@ -2508,7 +2561,7 @@ export struct OrbitSettingsPermissionsGuardianPage {
                       )
                       .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                       .borderRadius(OrbitTokens.RADIUS_MD)
-                      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+                      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 0, bottom: 0 })
                       .width('100%')
                       .accessibilityText($r('app.string.settings_rule_pattern_input_a11y'))
                       .onChange((v: string) => {
@@ -2574,9 +2627,38 @@ export struct OrbitSettingsPermissionsGuardianPage {
                           .attributeModifier(orbitTextMono(this.store.palette.fgPrimary, FontWeight.Medium))
                           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                           .maxLines(2)
-                        Text(`${row.rule.decision} · ${row.rule.tool_kind} · ${row.rule.scope_kind}`)
-                          .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                        Row({ space: 4 }) {
+                          Text(
+                            row.rule.decision === 'allow'
+                              ? $r('app.string.settings_rule_decision_allow')
+                              : (row.rule.decision === 'deny'
+                                ? $r('app.string.settings_rule_decision_deny')
+                                : $r('app.string.settings_rule_decision_ask'))
+                          )
+                            .attributeModifier(
+                              orbitTextMeta(
+                                row.rule.decision === 'deny'
+                                  ? this.store.palette.statusDanger
+                                  : (row.rule.decision === 'allow'
+                                    ? this.store.palette.statusDirect
+                                    : this.store.palette.statusWarning),
+                                FontWeight.Medium
+                              )
+                            )
+                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                          Text(`· ${row.rule.tool_kind} ·`)
+                            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                          Text(
+                            row.rule.scope_kind === 'global'
+                              ? $r('app.string.settings_rule_scope_global')
+                              : (row.rule.scope_kind === 'project'
+                                ? $r('app.string.settings_rule_scope_project')
+                                : $r('app.string.settings_rule_scope_session'))
+                          )
+                            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+                        }
                       }
                       .alignItems(HorizontalAlign.Start)
                       .layoutWeight(1)
@@ -2776,6 +2858,9 @@ export struct OrbitSettingsUsageQuotasPage {
   }
 
   private formatTokenCompact(n: number): string {
+    if (n >= 1000000000) {
+      return `${(n / 1000000000).toFixed(2)}B`;
+    }
     if (n >= 1000000) {
       return `${(n / 1000000).toFixed(2)}M`;
     }
@@ -2783,6 +2868,14 @@ export struct OrbitSettingsUsageQuotasPage {
       return `${(n / 1000).toFixed(1)}k`;
     }
     return `${n}`;
+  }
+
+  private formatUsd(n: number): string {
+    const neg = n < 0;
+    const fixed = Math.abs(n).toFixed(2);
+    const parts = fixed.split('.');
+    const intPart = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    return `${neg ? '-' : ''}$${intPart}.${parts[1] ?? '00'}`;
   }
 
   private usageControlBindings(scopeKey: string): OrbitSettingsControlBinding[] {
@@ -2931,7 +3024,7 @@ export struct OrbitSettingsUsageQuotasPage {
                     .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
                     .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                   Blank()
-                  Text(`$${this.snapshot.total_cost_usd.toFixed(2)}`)
+                  Text(this.formatUsd(this.snapshot.total_cost_usd))
                     .attributeModifier(orbitTextMono(this.store.palette.fgPrimary, FontWeight.Medium))
                     .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                 }
@@ -2946,7 +3039,7 @@ export struct OrbitSettingsUsageQuotasPage {
                     .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
                     .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                   Blank()
-                  Text(`$${this.snapshot.total_cache_savings_usd.toFixed(2)}`)
+                  Text(this.formatUsd(this.snapshot.total_cache_savings_usd))
                     .attributeModifier(orbitTextMono(this.store.palette.statusDirect))
                     .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                 }
@@ -2962,7 +3055,11 @@ export struct OrbitSettingsUsageQuotasPage {
                     .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                   Blank()
                   Text(
-                    `${this.formatTokenCompact(this.snapshot.total_input_tokens + this.snapshot.total_output_tokens)} · ${this.snapshot.total_turns}`
+                    $r(
+                      'app.string.settings_usage_tokens_turns_value',
+                      this.formatTokenCompact(this.snapshot.total_input_tokens + this.snapshot.total_output_tokens),
+                      this.snapshot.total_turns
+                    )
                   )
                     .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
                     .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
@@ -3005,7 +3102,7 @@ export struct OrbitSettingsUsageQuotasPage {
                         .alignItems(HorizontalAlign.Start)
                         .layoutWeight(1)
 
-                        Text(`$${row.cost_usd.toFixed(2)}`)
+                        Text(this.formatUsd(row.cost_usd))
                           .attributeModifier(orbitTextMono(this.store.palette.fgSecondary))
                           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                       }
@@ -3044,14 +3141,20 @@ export struct OrbitSettingsUsageQuotasPage {
                             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                             .maxLines(1)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
-                          Text(`${this.formatTokenCompact(proj.total_tokens)} · ${proj.turns}`)
+                          Text(
+                            $r(
+                              'app.string.settings_usage_tokens_turns_value',
+                              this.formatTokenCompact(proj.total_tokens),
+                              proj.turns
+                            )
+                          )
                             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
                             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                         }
                         .alignItems(HorizontalAlign.Start)
                         .layoutWeight(1)
 
-                        Text(`$${proj.cost_usd.toFixed(2)}`)
+                        Text(this.formatUsd(proj.cost_usd))
                           .attributeModifier(orbitTextMono(this.store.palette.fgSecondary))
                           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                       }
@@ -3138,7 +3241,7 @@ export struct OrbitSettingsUsageQuotasPage {
                           .attributeModifier(orbitTextMono(this.store.palette.fgPrimary))
                           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                         Blank()
-                        Text(`${this.formatTokenCompact(pt.input_tokens + pt.output_tokens)} · $${pt.cost_usd.toFixed(2)}`)
+                        Text(`${this.formatTokenCompact(pt.input_tokens + pt.output_tokens)} · ${this.formatUsd(pt.cost_usd)}`)
                           .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
                           .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                       }

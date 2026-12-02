@@ -3,5 +3,8 @@
   "cursor_col": 0,
   "cursor_row": 0,
   "rows": 24,
-  "rows_data": []
+  "rows_data": [],
+  "scrollback_lines": [
+    "line 1"
+  ]
 }

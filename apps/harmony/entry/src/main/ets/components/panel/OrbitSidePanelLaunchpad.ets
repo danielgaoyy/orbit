@@ -17,20 +17,69 @@ import { resolveSidePanelKindSymbol } from './OrbitSidePanelTabBar';
 
 interface OrbitLaunchpadTile {
   kind: OrbitSidePanelKind;
-  title: string;
-  subtitle: string;
+  titleRes: Resource;
+  subtitleRes: Resource;
+  fallbackTitle: string;
   requiresAgent: boolean;
 }
 
 const LAUNCHPAD_TILES: OrbitLaunchpadTile[] = [
-  { kind: 'review', title: 'Git Review', subtitle: 'Diffs & working tree', requiresAgent: false },
-  { kind: 'files', title: 'Files', subtitle: 'Browse & edit code', requiresAgent: false },
-  { kind: 'terminal', title: 'Terminal', subtitle: 'Interactive PTY slots', requiresAgent: false },
-  { kind: 'board', title: 'Board & Peers', subtitle: 'BOARD.md & siblings', requiresAgent: false },
-  { kind: 'side_question', title: 'Side Q&A', subtitle: '/btw without interrupting', requiresAgent: false },
-  { kind: 'subagent', title: 'Subagent Crew', subtitle: 'Inspect, steer & archive', requiresAgent: true },
-  { kind: 'briefing', title: 'Briefing', subtitle: 'Fleet decisions & status', requiresAgent: false },
-  { kind: 'automations', title: 'Automations', subtitle: 'Schedules, timers & goals', requiresAgent: false }
+  {
+    kind: 'review',
+    titleRes: $r('app.string.sidepanel_tile_review'),
+    subtitleRes: $r('app.string.sidepanel_tile_review_sub'),
+    fallbackTitle: 'Git Review',
+    requiresAgent: false
+  },
+  {
+    kind: 'files',
+    titleRes: $r('app.string.sidepanel_tile_files'),
+    subtitleRes: $r('app.string.sidepanel_tile_files_sub'),
+    fallbackTitle: 'Files',
+    requiresAgent: false
+  },
+  {
+    kind: 'terminal',
+    titleRes: $r('app.string.sidepanel_tile_terminal'),
+    subtitleRes: $r('app.string.sidepanel_tile_terminal_sub'),
+    fallbackTitle: 'Terminal',
+    requiresAgent: false
+  },
+  {
+    kind: 'board',
+    titleRes: $r('app.string.sidepanel_tile_board'),
+    subtitleRes: $r('app.string.sidepanel_tile_board_sub'),
+    fallbackTitle: 'Board & Peers',
+    requiresAgent: false
+  },
+  {
+    kind: 'side_question',
+    titleRes: $r('app.string.sidepanel_tile_side_question'),
+    subtitleRes: $r('app.string.sidepanel_tile_side_question_sub'),
+    fallbackTitle: 'Side Q&A',
+    requiresAgent: false
+  },
+  {
+    kind: 'subagent',
+    titleRes: $r('app.string.sidepanel_tile_subagent'),
+    subtitleRes: $r('app.string.sidepanel_tile_subagent_sub'),
+    fallbackTitle: 'Subagent Crew',
+    requiresAgent: true
+  },
+  {
+    kind: 'briefing',
+    titleRes: $r('app.string.sidepanel_tile_briefing'),
+    subtitleRes: $r('app.string.sidepanel_tile_briefing_sub'),
+    fallbackTitle: 'Briefing',
+    requiresAgent: false
+  },
+  {
+    kind: 'automations',
+    titleRes: $r('app.string.sidepanel_tile_automations'),
+    subtitleRes: $r('app.string.sidepanel_tile_automations_sub'),
+    fallbackTitle: 'Automations',
+    requiresAgent: false
+  }
 ];
 
 /**
@@ -89,11 +138,11 @@ export struct OrbitSidePanelLaunchpad {
       tabId: tabId,
       kind: tile.kind,
       hostId: this.boundHostId,
-      agentId: this.boundAgentId,
+      agentId: tile.kind === 'briefing' ? null : this.boundAgentId,
       cwd: this.boundCwd,
       path: null,
       parentHostId: this.boundHostId,
-      title: tile.title,
+      title: tile.fallbackTitle,
       closable: true,
       parentAgentId: this.boundAgentId,
       workspaceId: wsId,
@@ -129,11 +178,11 @@ export struct OrbitSidePanelLaunchpad {
                     })
 
                     Column({ space: OrbitTokens.SPACE_MICRO }) {
-                      Text(tile.title)
+                      Text(tile.titleRes)
                         .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      Text(tile.subtitle)
+                      Text(tile.subtitleRes)
                         .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -145,10 +194,11 @@ export struct OrbitSidePanelLaunchpad {
                   .alignItems(HorizontalAlign.Start)
                 }
                 .width('100%')
+                .constraintSize({ minHeight: 82 })
                 .padding(OrbitTokens.SPACE_MD)
                 .borderRadius(OrbitTokens.RADIUS_MD)
                 .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
-                .accessibilityText(`Open ${tile.title}`)
+                .accessibilityText(tile.titleRes)
                 .onClick(() => {
                   this.launchTile(tile);
                 })
@@ -196,10 +246,11 @@ export struct OrbitSidePanelLaunchpad {
         bottom: Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
       })
     }
+    .align(Alignment.TopStart)
     .width('100%')
     .layoutWeight(1)
     .scrollBar(BarState.Auto)
-    .edgeEffect(EdgeEffect.None)
+    .edgeEffect(EdgeEffect.Spring)
     .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     .backgroundColor(this.store.palette.canvas)
   }

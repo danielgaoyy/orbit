@@ -101,6 +101,10 @@
       "value": "閉じる"
     },
     {
+      "name": "action_collapse",
+      "value": "折りたたむ"
+    },
+    {
       "name": "action_confirm",
       "value": "確認"
     },
@@ -127,6 +131,10 @@
     {
       "name": "action_edit",
       "value": "編集"
+    },
+    {
+      "name": "action_expand",
+      "value": "展開"
     },
     {
       "name": "action_open",
@@ -163,6 +171,10 @@
     {
       "name": "action_save",
       "value": "保存"
+    },
+    {
+      "name": "action_saving",
+      "value": "保存中…"
     },
     {
       "name": "action_send",
@@ -233,16 +245,152 @@
       "value": "Diff を表示"
     },
     {
+      "name": "archived_delete_a11y",
+      "value": "セッションを完全に削除"
+    },
+    {
+      "name": "archived_delete_message",
+      "value": "ホストからこのアーカイブ済みセッションと履歴を完全に削除します。"
+    },
+    {
+      "name": "archived_delete_title",
+      "value": "「%s」を削除しますか？"
+    },
+    {
+      "name": "archived_empty_hint",
+      "value": "アーカイブされた会話がここに表示され、いつでも復元または削除できます。"
+    },
+    {
+      "name": "archived_empty_title",
+      "value": "アーカイブ済みセッションはありません"
+    },
+    {
+      "name": "archived_restore_action",
+      "value": "復元"
+    },
+    {
+      "name": "archived_search_placeholder",
+      "value": "アーカイブ済みセッションを検索…"
+    },
+    {
+      "name": "archived_subtitle_count",
+      "value": "現在のホストに %d 件アーカイブ済み"
+    },
+    {
+      "name": "archived_title",
+      "value": "アーカイブ済みセッション"
+    },
+    {
+      "name": "automations_action_cancel_run",
+      "value": "実行をキャンセル"
+    },
+    {
+      "name": "automations_action_fire_now",
+      "value": "今すぐ実行"
+    },
+    {
+      "name": "automations_action_pause",
+      "value": "一時停止"
+    },
+    {
+      "name": "automations_action_resume",
+      "value": "再開"
+    },
+    {
+      "name": "automations_action_run",
+      "value": "実行"
+    },
+    {
+      "name": "automations_action_runs",
+      "value": "履歴"
+    },
+    {
+      "name": "automations_action_stop",
+      "value": "停止"
+    },
+    {
       "name": "automations_create_schedule",
       "value": "スケジュールを作成"
+    },
+    {
+      "name": "automations_delete_schedule_message",
+      "value": "このホストからスケジュールを削除し、今後の実行を停止します。"
+    },
+    {
+      "name": "automations_delete_schedule_title",
+      "value": "スケジュール「%s」を削除しますか？"
+    },
+    {
+      "name": "automations_empty_goals_sub",
+      "value": "このホスト上の自律ゴールループがここに表示されます。"
+    },
+    {
+      "name": "automations_empty_goals_title",
+      "value": "アクティブなゴールはありません"
+    },
+    {
+      "name": "automations_empty_monitors_sub",
+      "value": "コマンド出力ストリーム、ログ、HTTP ヘルスチェックを監視できます。"
+    },
+    {
+      "name": "automations_empty_monitors_title",
+      "value": "アクティブなモニターはありません"
+    },
+    {
+      "name": "automations_empty_schedules_sub",
+      "value": "このホストに Cron スケジュールを作成できます。"
+    },
+    {
+      "name": "automations_empty_schedules_title",
+      "value": "スケジュールはまだありません"
+    },
+    {
+      "name": "automations_empty_timers_sub",
+      "value": "このホストに設定された条件付きタイマーがここに表示されます。"
+    },
+    {
+      "name": "automations_empty_timers_title",
+      "value": "タイマーはありません"
+    },
+    {
+      "name": "automations_empty_workflows_sub",
+      "value": "このホスト上のバッチ実行、DAG パイプライン、アリーナが表示されます。"
+    },
+    {
+      "name": "automations_empty_workflows_title",
+      "value": "ワークフロー実行はありません"
+    },
+    {
+      "name": "automations_goal_iteration",
+      "value": "イテレーション %d / %d"
+    },
+    {
+      "name": "automations_goal_min_iter_toast",
+      "value": "最大イテレーション数は 1 以上にしてください"
     },
     {
       "name": "automations_goals",
       "value": "ゴール"
     },
     {
+      "name": "automations_goals_count",
+      "value": "%d 件のゴール"
+    },
+    {
+      "name": "automations_monitor_kind_cmd",
+      "value": "コマンド"
+    },
+    {
+      "name": "automations_monitor_kind_log",
+      "value": "ログファイル"
+    },
+    {
       "name": "automations_monitors",
       "value": "モニター"
+    },
+    {
+      "name": "automations_monitors_count",
+      "value": "%d 件のモニター"
     },
     {
       "name": "automations_new_goal",
@@ -251,6 +399,10 @@
     {
       "name": "automations_new_monitor",
       "value": "新規モニター"
+    },
+    {
+      "name": "automations_new_schedule",
+      "value": "新規スケジュール"
     },
     {
       "name": "automations_new_timer",
@@ -325,12 +477,100 @@
       "value": "隔離された Git ワークツリーで実行"
     },
     {
+      "name": "automations_schedule_runs_suffix",
+      "value": "· %d 回実行"
+    },
+    {
       "name": "automations_schedules",
       "value": "スケジュール"
     },
     {
+      "name": "automations_schedules_count",
+      "value": "%d 件設定済み"
+    },
+    {
+      "name": "automations_status_active",
+      "value": "有効"
+    },
+    {
+      "name": "automations_status_armed",
+      "value": "待機中"
+    },
+    {
+      "name": "automations_status_canceled",
+      "value": "キャンセル済み"
+    },
+    {
+      "name": "automations_status_failed",
+      "value": "失敗"
+    },
+    {
+      "name": "automations_status_paused",
+      "value": "一時停止"
+    },
+    {
+      "name": "automations_status_pending",
+      "value": "保留中"
+    },
+    {
+      "name": "automations_status_running",
+      "value": "実行中"
+    },
+    {
+      "name": "automations_status_stopped",
+      "value": "停止済み"
+    },
+    {
+      "name": "automations_status_succeeded",
+      "value": "成功"
+    },
+    {
+      "name": "automations_status_triggered",
+      "value": "トリガー済み"
+    },
+    {
+      "name": "automations_status_unknown",
+      "value": "不明"
+    },
+    {
+      "name": "automations_status_verifying",
+      "value": "検証中"
+    },
+    {
+      "name": "automations_summary_counts",
+      "value": "定期 %d · タイマー %d · ゴール %d · 監視 %d · WF %d"
+    },
+    {
+      "name": "automations_timer_cancel_on_reply",
+      "value": "返信時にキャンセル"
+    },
+    {
+      "name": "automations_timer_min_seconds_toast",
+      "value": "タイマー時間は 10 秒以上を指定してください"
+    },
+    {
+      "name": "automations_timer_mins_left",
+      "value": "残り %d 分"
+    },
+    {
+      "name": "automations_timer_mins_secs_left",
+      "value": "残り %d 分 %d 秒"
+    },
+    {
+      "name": "automations_timer_secs_left",
+      "value": "残り %d 秒"
+    },
+    {
+      "name": "automations_timer_unconditional",
+      "value": "無条件で実行"
+    },
+    {
       "name": "automations_timers",
       "value": "タイマー"
+    },
+    {
+      "name": "automations_timers_count",
+      "value": "待機中 %d · 合計 %d"
     },
     {
       "name": "automations_title",
@@ -347,6 +587,10 @@
     {
       "name": "automations_workflows",
       "value": "ワークフロー"
+    },
+    {
+      "name": "automations_workflows_count",
+      "value": "%d 件の実行"
     },
     {
       "name": "avatar_name_arctic_fox",
@@ -445,6 +689,10 @@
       "value": "シロフクロウ"
     },
     {
+      "name": "banner_reconnect",
+      "value": "再接続"
+    },
+    {
       "name": "board_cas_conflict_body",
       "value": "編集中にリモートボードが rev %1$d へ更新されました（編集中は rev %2$d 基準）。解決方法を選択してください："
     },
@@ -541,6 +789,10 @@
       "value": "rev %d"
     },
     {
+      "name": "board_revision_header",
+      "value": "リビジョン #%d%s"
+    },
+    {
       "name": "board_save_failed",
       "value": "BOARD.md の保存に失敗しました"
     },
@@ -551,6 +803,10 @@
     {
       "name": "board_saved_toast",
       "value": "BOARD.md を保存しました"
+    },
+    {
+      "name": "board_shared_default_title",
+      "value": "共有ボード"
     },
     {
       "name": "board_sheet_title",
@@ -841,6 +1097,22 @@
       "value": "ブリーフィングを表示"
     },
     {
+      "name": "briefing_tab_all_clear",
+      "value": "保留中の判断や実行中のタスクはありません"
+    },
+    {
+      "name": "briefing_tab_counts",
+      "value": "待機 %d · 実行中 %d · 完了 %d"
+    },
+    {
+      "name": "briefing_tab_header",
+      "value": "ブリーフィング · %s"
+    },
+    {
+      "name": "briefing_tab_workers_section",
+      "value": "ホストのアクティビティ (%d)"
+    },
+    {
       "name": "briefing_title",
       "value": "ブリーフィング"
     },
@@ -1013,6 +1285,26 @@
       "value": "写真"
     },
     {
+      "name": "composer_delivery_header",
+      "value": "送信モード"
+    },
+    {
+      "name": "composer_delivery_interrupt_hint",
+      "value": "現在の出力を中断して即座に適用"
+    },
+    {
+      "name": "composer_delivery_queue_hint",
+      "value": "現在のターン終了後に自動送信"
+    },
+    {
+      "name": "composer_delivery_steer_hint",
+      "value": "中断せずに実行中の方向を誘導"
+    },
+    {
+      "name": "composer_delivery_waiting_queue",
+      "value": "キュー待機中"
+    },
+    {
       "name": "composer_editQueuedAria",
       "value": "キュー内のメッセージを編集"
     },
@@ -1023,6 +1315,30 @@
     {
       "name": "composer_imageCountOne",
       "value": "画像 1 件"
+    },
+    {
+      "name": "composer_perm_accept_edits_hint",
+      "value": "ファイル編集を自動許可し、コマンド実行前に確認"
+    },
+    {
+      "name": "composer_perm_always_ask",
+      "value": "毎回確認"
+    },
+    {
+      "name": "composer_perm_always_ask_hint",
+      "value": "編集やコマンド実行のたびに確認"
+    },
+    {
+      "name": "composer_perm_auto_hint",
+      "value": "ワークスペース規則とガーディアン方針に従う"
+    },
+    {
+      "name": "composer_perm_full_access_hint",
+      "value": "確認なしで編集とコマンドをすべて許可"
+    },
+    {
+      "name": "composer_perm_header",
+      "value": "実行権限"
     },
     {
       "name": "composer_placeholder",
@@ -1085,6 +1401,30 @@
       "value": "SSH"
     },
     {
+      "name": "conn_state_connecting",
+      "value": "接続中…"
+    },
+    {
+      "name": "conn_state_e2ee_relay",
+      "value": "E2EE リレー"
+    },
+    {
+      "name": "conn_state_lan_direct",
+      "value": "LAN 直接接続"
+    },
+    {
+      "name": "conn_state_offline",
+      "value": "オフライン"
+    },
+    {
+      "name": "conn_state_relaying",
+      "value": "リレー接続中…"
+    },
+    {
+      "name": "conn_state_ssh_tunnel",
+      "value": "SSH トンネル"
+    },
+    {
       "name": "decision_custom_answer_placeholder",
       "value": "カスタム回答を入力…"
     },
@@ -1129,6 +1469,10 @@
       "value": "パス入力をキャンセル"
     },
     {
+      "name": "dir_choose_workspace",
+      "value": "ワークスペースを選択"
+    },
+    {
       "name": "dir_enter_path_a11y",
       "value": "パスを手動入力"
     },
@@ -1137,12 +1481,32 @@
       "value": "フォルダやリポジトリを絞り込み…"
     },
     {
+      "name": "dir_folders_section",
+      "value": "フォルダ"
+    },
+    {
       "name": "dir_git_badge",
       "value": "git"
     },
     {
+      "name": "dir_go_action",
+      "value": "移動"
+    },
+    {
       "name": "dir_loading",
       "value": "ディレクトリを読み込み中…"
+    },
+    {
+      "name": "dir_no_matching_folders",
+      "value": "一致するフォルダがありません"
+    },
+    {
+      "name": "dir_no_subfolders",
+      "value": "このディレクトリにサブフォルダはありません"
+    },
+    {
+      "name": "dir_open_folder",
+      "value": "%s を開く"
     },
     {
       "name": "dir_parent_a11y",
@@ -1153,8 +1517,84 @@
       "value": "/ワークスペースのパス"
     },
     {
+      "name": "dir_pin",
+      "value": "ピン留め"
+    },
+    {
+      "name": "dir_pinned",
+      "value": "ピン留め済み"
+    },
+    {
+      "name": "dir_repos_section",
+      "value": "リポジトリ"
+    },
+    {
+      "name": "effort_desc_high",
+      "value": "複雑なタスク向けの深い推論"
+    },
+    {
+      "name": "effort_desc_low",
+      "value": "軽量な推論で高速応答"
+    },
+    {
+      "name": "effort_desc_max",
+      "value": "利用可能な最大の推論深度"
+    },
+    {
+      "name": "effort_desc_medium",
+      "value": "速度と推論深度のバランス"
+    },
+    {
+      "name": "effort_desc_off",
+      "value": "拡張思考を無効にして直接応答"
+    },
+    {
+      "name": "effort_desc_ultra",
+      "value": "超深度推論モード"
+    },
+    {
+      "name": "effort_desc_xhigh",
+      "value": "超高レベルの推論深度"
+    },
+    {
+      "name": "effort_high",
+      "value": "高"
+    },
+    {
+      "name": "effort_low",
+      "value": "低"
+    },
+    {
+      "name": "effort_max",
+      "value": "最大"
+    },
+    {
+      "name": "effort_medium",
+      "value": "中"
+    },
+    {
+      "name": "effort_off",
+      "value": "オフ"
+    },
+    {
+      "name": "effort_ultra",
+      "value": "ウルトラ"
+    },
+    {
+      "name": "effort_xhigh",
+      "value": "特高"
+    },
+    {
+      "name": "effort_xhigh_short",
+      "value": "特高"
+    },
+    {
       "name": "export_copy_action",
       "value": "エクスポート結果をコピー"
+    },
+    {
+      "name": "export_empty_hint",
+      "value": "履歴をエクスポートするには会話を開いてください。"
     },
     {
       "name": "export_format_html",
@@ -1181,12 +1621,24 @@
       "value": "ツール呼び出しを含める"
     },
     {
+      "name": "export_subtitle_meta",
+      "value": "%s · %d ターン · %s"
+    },
+    {
       "name": "export_title",
       "value": "履歴をエクスポート"
     },
     {
       "name": "files_action_quote",
       "value": "引用"
+    },
+    {
+      "name": "files_back_to_list",
+      "value": "戻る"
+    },
+    {
+      "name": "files_binary_readonly_notice",
+      "value": "バイナリファイルはテキスト編集できません。"
     },
     {
       "name": "files_chunk_binary_tail_locked",
@@ -1209,6 +1661,18 @@
       "value": "ファイル分塊の読み込みに失敗しました"
     },
     {
+      "name": "files_code_nowrap",
+      "value": "横スクロール"
+    },
+    {
+      "name": "files_code_wrap",
+      "value": "折り返し"
+    },
+    {
+      "name": "files_confirm_delete",
+      "value": "「%s」を削除しますか？"
+    },
+    {
       "name": "files_create_as_dir",
       "value": "ディレクトリを作成"
     },
@@ -1229,6 +1693,26 @@
       "value": "ファイルを絞り込む…"
     },
     {
+      "name": "files_header_summary",
+      "value": "%s · %d 件のファイル"
+    },
+    {
+      "name": "files_hide_dotfiles",
+      "value": "隠しファイルを非表示"
+    },
+    {
+      "name": "files_image_readonly_preview",
+      "value": "画像プレビュー（読み取り専用）"
+    },
+    {
+      "name": "files_image_tap_lightbox",
+      "value": "画像をタップして全画面・ピンチズーム表示"
+    },
+    {
+      "name": "files_image_too_large",
+      "value": "画像サイズが大きすぎるためインライン表示できません。"
+    },
+    {
       "name": "files_load_full",
       "value": "全文を読み込む"
     },
@@ -1247,6 +1731,14 @@
     {
       "name": "files_new_path_placeholder",
       "value": "相対パス（例: src/main.ts）"
+    },
+    {
+      "name": "files_no_directory",
+      "value": "ディレクトリ未選択"
+    },
+    {
+      "name": "files_no_search_matches",
+      "value": "一致するファイルが見つかりません。"
     },
     {
       "name": "files_overwrite_anyway",
@@ -1281,12 +1773,28 @@
       "value": "ファイルを再読み込み"
     },
     {
+      "name": "files_root_dir",
+      "value": "ルート"
+    },
+    {
       "name": "files_save_file",
       "value": "ファイルを保存"
     },
     {
+      "name": "files_search_count",
+      "value": "%d 件一致"
+    },
+    {
       "name": "files_search_placeholder",
       "value": "ワークスペースのファイルを絞り込む…"
+    },
+    {
+      "name": "files_show_dotfiles",
+      "value": "隠しファイルを表示 (%d)"
+    },
+    {
+      "name": "files_show_more",
+      "value": "さらに表示 (%d / %d)"
     },
     {
       "name": "files_showing_full",
@@ -1315,6 +1823,10 @@
     {
       "name": "files_unavailable_scope",
       "value": "このタブスコープではファイルを利用できません"
+    },
+    {
+      "name": "files_up_one_level",
+      "value": "上の階層へ"
     },
     {
       "name": "git_amend",
@@ -1370,7 +1882,7 @@
     },
     {
       "name": "git_diff_unconfirmed_notice",
-      "value": "並列切替または状態更新により Diff の帰属が未確定です。"
+      "value": "差分を更新中です。反映されない場合は更新をタップしてください。"
     },
     {
       "name": "git_discard",
@@ -1417,12 +1929,28 @@
       "value": "AI 生成"
     },
     {
+      "name": "git_header_staged_count",
+      "value": "ステージ済み %d 件"
+    },
+    {
+      "name": "git_header_unstaged_count",
+      "value": "未ステージ変更 %d 件"
+    },
+    {
       "name": "git_loading_staged_diff",
       "value": "ステージ済み差分を読み込み中…"
     },
     {
       "name": "git_loading_unstaged_diff",
       "value": "未ステージ差分を読み込み中…"
+    },
+    {
+      "name": "git_mode_staged",
+      "value": "ステージ済み"
+    },
+    {
+      "name": "git_mode_unstaged",
+      "value": "未ステージ"
     },
     {
       "name": "git_pr_body_placeholder",
@@ -1498,11 +2026,27 @@
     },
     {
       "name": "git_staged_unverified",
-      "value": "このスコープのステージ済み差分を確認できませんでした"
+      "value": "ステージ済み差分が未同期です。更新をタップして再読み込みしてください。"
+    },
+    {
+      "name": "git_stash_confirm_body",
+      "value": "現在の作業ツリーの未コミット変更を新しい Git Stash に退避しますか？"
+    },
+    {
+      "name": "git_stash_confirm_title",
+      "value": "変更をスタッシュしますか？"
+    },
+    {
+      "name": "git_stash_failed_toast",
+      "value": "スタッシュの保存に失敗しました"
     },
     {
       "name": "git_stash_list_title",
       "value": "保存済みスタッシュ"
+    },
+    {
+      "name": "git_stash_no_changes_toast",
+      "value": "スタッシュするローカル変更がありません"
     },
     {
       "name": "git_stash_pop",
@@ -1511,6 +2055,10 @@
     {
       "name": "git_stash_save",
       "value": "スタッシュ"
+    },
+    {
+      "name": "git_stash_saved_toast",
+      "value": "変更をスタッシュに保存しました"
     },
     {
       "name": "git_stashes_count",
@@ -1526,11 +2074,15 @@
     },
     {
       "name": "git_unstaged_unverified",
-      "value": "このスコープの未ステージ差分を確認できませんでした"
+      "value": "未ステージ差分が未同期です。更新をタップして再読み込みしてください。"
     },
     {
       "name": "git_working_tree_clean_scope",
       "value": "このスコープの作業ツリーはクリーンです"
+    },
+    {
+      "name": "git_working_tree_default",
+      "value": "作業ツリー"
     },
     {
       "name": "handoff_allow_three_way",
@@ -1635,6 +2187,10 @@
     {
       "name": "handoff_untracked_conflict",
       "value": "未追跡ファイルの競合は 3-way マージで解決できません"
+    },
+    {
+      "name": "math_block_label",
+      "value": "数式"
     },
     {
       "name": "model_picker_refresh_a11y",
@@ -1849,6 +2405,22 @@
       "value": "差分を表示"
     },
     {
+      "name": "peer_empty_messages",
+      "value": "ピアメッセージはまだありません。"
+    },
+    {
+      "name": "peer_focus_action",
+      "value": "フォーカス"
+    },
+    {
+      "name": "peer_header_meta",
+      "value": "ピア · %s"
+    },
+    {
+      "name": "peer_message_placeholder",
+      "value": "ピアへメッセージを送信…"
+    },
+    {
       "name": "peers_empty_notice",
       "value": "このワークスペースにアクティブなピアはいません。"
     },
@@ -2005,8 +2577,20 @@
       "value": "開発スクリプト"
     },
     {
+      "name": "search_badge_earlier_history",
+      "value": "以前の履歴"
+    },
+    {
+      "name": "search_badge_remote",
+      "value": "リモート"
+    },
+    {
       "name": "search_empty_hint",
       "value": "キーワードを入力して全フリートの FTS5 履歴を検索します。"
+    },
+    {
+      "name": "search_hosts_unreachable",
+      "value": "%d 台のホストに到達できません"
     },
     {
       "name": "search_no_results",
@@ -2021,24 +2605,16 @@
       "value": "リモートホストも検索"
     },
     {
+      "name": "search_subtitle_hits",
+      "value": "%d 件ヒット · リモートホスト %d 台"
+    },
+    {
+      "name": "search_subtitle_hosts",
+      "value": "ペアリング済みホスト %d 台"
+    },
+    {
       "name": "search_title",
       "value": "グローバル検索"
-    },
-    {
-      "name": "settings_about_encryption",
-      "value": "暗号化"
-    },
-    {
-      "name": "settings_about_encryption_value",
-      "value": "Noise NK · E2EE"
-    },
-    {
-      "name": "settings_about_platform",
-      "value": "プラットフォーム"
-    },
-    {
-      "name": "settings_about_platform_value",
-      "value": "HarmonyOS NEXT · ArkUI V2"
     },
     {
       "name": "settings_acp_add_custom",
@@ -2145,24 +2721,12 @@
       "value": "タップしてデフォルトモデルを選択"
     },
     {
-      "name": "settings_appearance_a11y_section",
-      "value": "アクセシビリティと表示"
-    },
-    {
       "name": "settings_appearance_dark",
       "value": "ダーク"
     },
     {
-      "name": "settings_appearance_font_scale_cap",
-      "value": "UI 文字拡大上限"
-    },
-    {
       "name": "settings_appearance_light",
       "value": "ライト"
-    },
-    {
-      "name": "settings_appearance_reduced_motion",
-      "value": "視差効果を減らす（システム）"
     },
     {
       "name": "settings_appearance_system",
@@ -2231,10 +2795,6 @@
     {
       "name": "settings_general_send_section",
       "value": "実行中のデフォルト送信動作"
-    },
-    {
-      "name": "settings_group_about",
-      "value": "このアプリについて"
     },
     {
       "name": "settings_group_agents_safety",
@@ -2585,12 +3145,24 @@
       "value": "スケジュール・条件タイマー発火"
     },
     {
+      "name": "settings_push_synced_count",
+      "value": "%d 台のホストに同期済み"
+    },
+    {
       "name": "settings_push_synced_daemons",
       "value": "同期済みデーモン"
     },
     {
       "name": "settings_push_token_label",
       "value": "Push Kit トークン"
+    },
+    {
+      "name": "settings_push_token_ready",
+      "value": "プッシュトークンの準備ができました"
+    },
+    {
+      "name": "settings_push_unavailable_hint",
+      "value": "現在の環境ではシステムプッシュを利用できません。アプリ内通知は有効です。"
     },
     {
       "name": "settings_readonly_badge",
@@ -2645,6 +3217,18 @@
       "value": "ルール判定：%s"
     },
     {
+      "name": "settings_rule_decision_allow",
+      "value": "許可"
+    },
+    {
+      "name": "settings_rule_decision_ask",
+      "value": "確認"
+    },
+    {
+      "name": "settings_rule_decision_deny",
+      "value": "拒否"
+    },
+    {
       "name": "settings_rule_delete_message",
       "value": "「%s」に一致する権限ルールを削除しますか？"
     },
@@ -2659,6 +3243,18 @@
     {
       "name": "settings_rule_pattern_placeholder",
       "value": "プレフィックスパターン（例：cargo test）"
+    },
+    {
+      "name": "settings_rule_scope_global",
+      "value": "グローバル"
+    },
+    {
+      "name": "settings_rule_scope_project",
+      "value": "プロジェクト"
+    },
+    {
+      "name": "settings_rule_scope_session",
+      "value": "セッション"
     },
     {
       "name": "settings_rule_tool_kind_a11y",
@@ -2734,7 +3330,7 @@
     },
     {
       "name": "settings_search_placeholder",
-      "value": "設定を検索（日 / 英 / 中 対応）…"
+      "value": "設定を検索"
     },
     {
       "name": "settings_send_interrupt",
@@ -2973,6 +3569,10 @@
       "value": "トークン・ターン数"
     },
     {
+      "name": "settings_usage_tokens_turns_value",
+      "value": "%s · %d ターン"
+    },
+    {
       "name": "settings_usage_total_cost",
       "value": "推定コスト"
     },
@@ -3085,6 +3685,46 @@
       "value": "パスをコピー"
     },
     {
+      "name": "sidebar_deleteProjectActiveMany",
+      "value": "%d 件のアクティブな会話"
+    },
+    {
+      "name": "sidebar_deleteProjectActiveOne",
+      "value": "1 件のアクティブな会話"
+    },
+    {
+      "name": "sidebar_deleteProjectArchivedMany",
+      "value": "%d 件のアーカイブ済み会話"
+    },
+    {
+      "name": "sidebar_deleteProjectArchivedOne",
+      "value": "1 件のアーカイブ済み会話"
+    },
+    {
+      "name": "sidebar_deleteProjectConfirm",
+      "value": "Orbit から「%s」を完全に削除しますか？"
+    },
+    {
+      "name": "sidebar_deleteProjectRunningMany",
+      "value": "実行中の会話 %d 件が先に停止されます。"
+    },
+    {
+      "name": "sidebar_deleteProjectRunningOne",
+      "value": "実行中の会話 1 件が先に停止されます。"
+    },
+    {
+      "name": "sidebar_deleteProjectSummary",
+      "value": "プロジェクト内の %s も完全に削除されます。"
+    },
+    {
+      "name": "sidebar_deleteProjectSummaryJoin",
+      "value": "%s と %s"
+    },
+    {
+      "name": "sidebar_deleteProjectTitle",
+      "value": "プロジェクトを削除"
+    },
+    {
       "name": "sidebar_draft",
       "value": "下書き"
     },
@@ -3107,6 +3747,10 @@
     {
       "name": "sidebar_filesCountOne",
       "value": "1 件のファイル"
+    },
+    {
+      "name": "sidebar_filesOnDiskUntouched",
+      "value": "ディスク上のファイルは削除されません。"
     },
     {
       "name": "sidebar_filterActiveUnread",
@@ -3193,6 +3837,10 @@
       "value": "ここで新規セッション"
     },
     {
+      "name": "sidebar_newThreadGroup",
+      "value": "新しいグループ"
+    },
+    {
       "name": "sidebar_noActiveOrUnread",
       "value": "実行中または未読の会話はありません"
     },
@@ -3231,6 +3879,10 @@
     {
       "name": "sidebar_openFolder",
       "value": "フォルダを開く"
+    },
+    {
+      "name": "sidebar_organizeThreads",
+      "value": "会話を整理"
     },
     {
       "name": "sidebar_pairHostAria",
@@ -3359,6 +4011,90 @@
     {
       "name": "sidebar_waitingForApproval",
       "value": "承認待ち"
+    },
+    {
+      "name": "sidepanel_discard_and_close",
+      "value": "破棄して閉じる"
+    },
+    {
+      "name": "sidepanel_discard_changes",
+      "value": "変更を破棄"
+    },
+    {
+      "name": "sidepanel_keep_editing",
+      "value": "編集を続ける"
+    },
+    {
+      "name": "sidepanel_tile_automations",
+      "value": "オートメーション"
+    },
+    {
+      "name": "sidepanel_tile_automations_sub",
+      "value": "定期実行・タイマー・ゴール・監視"
+    },
+    {
+      "name": "sidepanel_tile_board",
+      "value": "ボードとピア"
+    },
+    {
+      "name": "sidepanel_tile_board_sub",
+      "value": "共有 BOARD.md とワークスペースピア"
+    },
+    {
+      "name": "sidepanel_tile_briefing",
+      "value": "ブリーフィング"
+    },
+    {
+      "name": "sidepanel_tile_briefing_sub",
+      "value": "保留中の判断とホストの稼働状況"
+    },
+    {
+      "name": "sidepanel_tile_files",
+      "value": "ファイル"
+    },
+    {
+      "name": "sidepanel_tile_files_sub",
+      "value": "ワークスペースファイルの閲覧・編集"
+    },
+    {
+      "name": "sidepanel_tile_review",
+      "value": "Git レビュー"
+    },
+    {
+      "name": "sidepanel_tile_review_sub",
+      "value": "差分確認・ステージ・スタッシュ・コミット"
+    },
+    {
+      "name": "sidepanel_tile_side_question",
+      "value": "サイド Q&A"
+    },
+    {
+      "name": "sidepanel_tile_side_question_sub",
+      "value": "メイン履歴を汚さずに素早く質問"
+    },
+    {
+      "name": "sidepanel_tile_subagent",
+      "value": "サブエージェント"
+    },
+    {
+      "name": "sidepanel_tile_subagent_sub",
+      "value": "サブエージェントの確認・誘導・アーカイブ"
+    },
+    {
+      "name": "sidepanel_tile_terminal",
+      "value": "ターミナル"
+    },
+    {
+      "name": "sidepanel_tile_terminal_sub",
+      "value": "ホストの対話型 PTY シェル"
+    },
+    {
+      "name": "sidepanel_unsaved_message",
+      "value": "このパネルに未保存の編集があります。閉じると変更は破棄されます。"
+    },
+    {
+      "name": "sidepanel_unsaved_title",
+      "value": "未保存の変更を破棄しますか？"
     },
     {
       "name": "stage_activity_awaiting_subagents",
@@ -3545,6 +4281,86 @@
       "value": "処理中…"
     },
     {
+      "name": "store_failedRenameProject",
+      "value": "プロジェクト名の変更に失敗しました：%s"
+    },
+    {
+      "name": "store_projectRenamed",
+      "value": "プロジェクト名を「%s」に変更しました"
+    },
+    {
+      "name": "subagent_archive_a11y",
+      "value": "サブエージェントをアーカイブ"
+    },
+    {
+      "name": "subagent_archive_done",
+      "value": "完了済みをアーカイブ"
+    },
+    {
+      "name": "subagent_crew_counts",
+      "value": "稼働中 %d · 合計 %d"
+    },
+    {
+      "name": "subagent_default_role",
+      "value": "サブエージェント"
+    },
+    {
+      "name": "subagent_empty_events",
+      "value": "サブエージェントのイベントはまだありません。"
+    },
+    {
+      "name": "subagent_empty_session",
+      "value": "このセッションにサブエージェントはいません"
+    },
+    {
+      "name": "subagent_events_meta",
+      "value": "%d 件のイベント · %s"
+    },
+    {
+      "name": "subagent_refresh_a11y",
+      "value": "サブエージェント履歴を更新"
+    },
+    {
+      "name": "subagent_status_canceled",
+      "value": "キャンセル済み"
+    },
+    {
+      "name": "subagent_status_denied",
+      "value": "拒否"
+    },
+    {
+      "name": "subagent_status_done",
+      "value": "完了"
+    },
+    {
+      "name": "subagent_status_failed",
+      "value": "失敗"
+    },
+    {
+      "name": "subagent_status_idle",
+      "value": "待機中"
+    },
+    {
+      "name": "subagent_status_needs_approval",
+      "value": "承認待ち"
+    },
+    {
+      "name": "subagent_status_working",
+      "value": "実行中"
+    },
+    {
+      "name": "subagent_steer_action",
+      "value": "誘導"
+    },
+    {
+      "name": "subagent_steer_guidance_placeholder",
+      "value": "サブエージェントへ指示を送信…"
+    },
+    {
+      "name": "subagent_steer_placeholder",
+      "value": "サブエージェントを誘導…"
+    },
+    {
       "name": "sync_device_link_qr",
       "value": "デバイス連携 QR"
     },
@@ -3555,18 +4371,6 @@
     {
       "name": "sync_github_device_flow",
       "value": "GitHub でサインイン"
-    },
-    {
-      "name": "sync_huks_fallback",
-      "value": "アプリサンドボックス鍵"
-    },
-    {
-      "name": "sync_huks_hardware",
-      "value": "HUKS ハードウェア AES-256"
-    },
-    {
-      "name": "sync_huks_security",
-      "value": "鍵保護"
     },
     {
       "name": "sync_manual_passphrase",
@@ -3593,6 +4397,10 @@
       "value": "ターミナルの終了に失敗しました"
     },
     {
+      "name": "terminal_close_pty_a11y",
+      "value": "ターミナル %s を閉じる"
+    },
+    {
       "name": "terminal_closed_toast",
       "value": "ターミナルを閉じました"
     },
@@ -3611,6 +4419,22 @@
     {
       "name": "terminal_empty_slot",
       "value": "このスロットにアクティブな端末バッファはありません。"
+    },
+    {
+      "name": "terminal_jump_bottom",
+      "value": "最新へ"
+    },
+    {
+      "name": "terminal_kill_confirm_action",
+      "value": "ターミナルを終了"
+    },
+    {
+      "name": "terminal_kill_confirm_body",
+      "value": "シェルセッション「%s」を終了しますか？実行中のコマンドは停止します。"
+    },
+    {
+      "name": "terminal_kill_confirm_title",
+      "value": "ターミナルを閉じますか？"
     },
     {
       "name": "terminal_line_placeholder",
@@ -3699,6 +4523,30 @@
     {
       "name": "time_weeksShort",
       "value": "%d週間"
+    },
+    {
+      "name": "timeline_type_assistant",
+      "value": "アシスタント"
+    },
+    {
+      "name": "timeline_type_event",
+      "value": "イベント"
+    },
+    {
+      "name": "timeline_type_notice",
+      "value": "通知"
+    },
+    {
+      "name": "timeline_type_thinking",
+      "value": "思考"
+    },
+    {
+      "name": "timeline_type_tool",
+      "value": "ツール呼び出し"
+    },
+    {
+      "name": "timeline_type_user",
+      "value": "ユーザー"
     },
     {
       "name": "toast_clipboard_empty",

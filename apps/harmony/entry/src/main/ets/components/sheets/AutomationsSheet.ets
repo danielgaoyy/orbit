@@ -210,7 +210,13 @@ export struct AutomationsSheet {
             .height(34)
             .padding({ left: 12, right: 12 })
             .onClick(() => {
-              this.showCreateForm = !this.showCreateForm;
+              OrbitTheme.animateDisclosure(
+                this.getUIContext(),
+                this.store.shellStore.reducedMotion,
+                () => {
+                  this.showCreateForm = !this.showCreateForm;
+                }
+              );
               this.store.triggerHapticPreset('selection');
             })
         }
@@ -410,10 +416,15 @@ export struct AutomationsSheet {
                     .height(32)
                     .padding({ left: 10, right: 10 })
                     .onClick(() => {
-                      if (this.expandedScheduleRunsId === sched.schedule_id) {
-                        this.expandedScheduleRunsId = '';
-                      } else {
-                        this.expandedScheduleRunsId = sched.schedule_id;
+                      const closing = this.expandedScheduleRunsId === sched.schedule_id;
+                      OrbitTheme.animateDisclosure(
+                        this.getUIContext(),
+                        this.store.shellStore.reducedMotion,
+                        () => {
+                          this.expandedScheduleRunsId = closing ? '' : sched.schedule_id;
+                        }
+                      );
+                      if (!closing) {
                         this.store.loadScheduleRuns(sched.schedule_id);
                       }
                     })

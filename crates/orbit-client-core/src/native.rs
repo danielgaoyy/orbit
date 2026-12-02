@@ -2373,6 +2373,7 @@ mod direct_auth_tests {
                             direct_endpoints: vec![],
                             board_cas_supported: false,
                             supports_safe_queue_flush: false,
+                            composer_draft_sync_supported: false,
                         },
                     };
                     let json = serde_json::to_string(&welcome).expect("welcome json");
@@ -2452,6 +2453,7 @@ mod direct_auth_tests {
                                 direct_endpoints: vec![],
                                 board_cas_supported: false,
                                 supports_safe_queue_flush: false,
+                                composer_draft_sync_supported: false,
                             },
                         };
                         let json = serde_json::to_string(&welcome).expect("welcome json");

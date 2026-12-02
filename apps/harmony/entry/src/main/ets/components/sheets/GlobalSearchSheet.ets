@@ -34,8 +34,8 @@ export struct GlobalSearchSheet {
       OrbitSheetHeader({
         title: $r('app.string.search_title'),
         subtitle: this.store.globalSearchRemoteQueried > 0
-          ? `${this.store.globalSearchHits.length} hits · ${this.store.globalSearchRemoteQueried} remote host(s)`
-          : `${this.store.hosts.length} paired host(s)`,
+          ? $r('app.string.search_subtitle_hits', this.store.globalSearchHits.length, this.store.globalSearchRemoteQueried)
+          : $r('app.string.search_subtitle_hosts', this.store.hosts.length),
         onClose: () => {
           this.store.showGlobalSearchSheet = false;
         }
@@ -85,7 +85,7 @@ export struct GlobalSearchSheet {
           Blank()
 
           if (this.store.globalSearchRemoteFailed > 0) {
-            Text(`${this.store.globalSearchRemoteFailed} host(s) unreachable`)
+            Text($r('app.string.search_hosts_unreachable', this.store.globalSearchRemoteFailed))
               .attributeModifier(orbitTextMeta(this.store.palette.statusWarning))
           }
         }
@@ -156,7 +156,7 @@ export struct GlobalSearchSheet {
                         }
 
                         if (hit.is_remote) {
-                          Text('Remote')
+                          Text($r('app.string.search_badge_remote'))
                             .attributeModifier(orbitTextMeta(this.store.palette.statusRelay, FontWeight.Medium))
                             .padding({ left: 6, right: 6, top: 2, bottom: 2 })
                             .backgroundColor(this.store.palette.statusRelaySoft)
@@ -164,7 +164,7 @@ export struct GlobalSearchSheet {
                         }
 
                         if (hit.is_unloaded) {
-                          Text('Earlier history')
+                          Text($r('app.string.search_badge_earlier_history'))
                             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
                         }
                       }

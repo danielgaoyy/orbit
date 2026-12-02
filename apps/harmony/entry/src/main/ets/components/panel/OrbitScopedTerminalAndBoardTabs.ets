@@ -38,7 +38,8 @@ import {
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { OrbitIcon, OrbitSpinner, dismissHarmonyKeyboard, isUserInitiatedScrollSource } from '../common/OrbitCommonControls';
+import { OrbitIcon, OrbitSpinner, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { RichMarkdownView } from '../stage/RichMarkdownView';
 import {
   OrbitAgentListItem,
   mapAgentCardToListStatus,
@@ -189,10 +190,13 @@ export struct OrbitScopedTerminalTabView {
   @Local private copiedFeedback: boolean = false;
   @Local private gridCols: number = 80;
   @Local private gridRows: number = 24;
+  @Local private isTerminalScrolledUp: boolean = false;
 
   private lastTargetKey: string = '';
   private lastConsumedRevision: number = 0;
   private copiedTimerId: number = -1;
+  private terminalScroller: Scroller = new Scroller();
+  private lastRenderedRowCount: number = 0;
   private slotStateByKey: Map<string, OrbitTerminalSlotViewState> = new Map<string, OrbitTerminalSlotViewState>();
   @Local private store: OrbitHarmonyStore = orbitRuntime();
   @Local private fleetStore: OrbitFleetStore = orbitRuntime().fleetStore;
@@ -235,11 +239,12 @@ export struct OrbitScopedTerminalTabView {
   private restoreSlotState(targetKey: string, slotNum: number): void {
     const key = this.slotStateKeyFor(targetKey, slotNum);
     const saved = this.slotStateByKey.get(key);
+    const persistedDraft = this.store.getTerminalLineInputDraft(key);
     if (saved !== undefined) {
       this.screen = saved.screen;
       this.activeDeltaRevision = saved.revision;
       this.lastConsumedRevision = saved.lastRequestedRevision;
-      this.lineInput = saved.lineInput;
+      this.lineInput = saved.lineInput.length > 0 ? saved.lineInput : persistedDraft;
       this.rawMode = saved.rawMode;
       this.ctrlSticky = saved.ctrlSticky;
       this.altSticky = saved.altSticky;
@@ -247,7 +252,7 @@ export struct OrbitScopedTerminalTabView {
       this.screen = null;
       this.activeDeltaRevision = 0;
       this.lastConsumedRevision = 0;
-      this.lineInput = '';
+      this.lineInput = persistedDraft;
       this.rawMode = false;
       this.ctrlSticky = false;
       this.altSticky = false;
@@ -329,6 +334,7 @@ export struct OrbitScopedTerminalTabView {
       this.saveSlotState(targetKey, slot);
       if (delta.reset || applied.updatedRowCount > 0 || cursorMoved || forceReset || sinceRev === 0) {
         this.screenRev += 1;
+        this.scheduleTerminalAutoScroll();
       }
       return;
     }
@@ -338,6 +344,52 @@ export struct OrbitScopedTerminalTabView {
     this.lastConsumedRevision = 0;
     this.saveSlotState(targetKey, slot);
     this.screenRev += 1;
+    this.scheduleTerminalAutoScroll();
+  }
+
+  private scheduleTerminalAutoScroll(): void {
+    if (this.isTerminalScrolledUp) {
+      return;
+    }
+    setTimeout(() => {
+      const total = this.renderedRows.length;
+      if (total > 0 && !this.isTerminalScrolledUp) {
+        try {
+          this.terminalScroller.scrollToIndex(total - 1, false, ScrollAlign.END);
+        } catch (_err) {
+          // Ignore transient scroller lifecycle errors.
+        }
+      }
+    }, 16);
+  }
+
+  private formatPtyChipLabel(term: TerminalSummaryDto, tIdx: number): string {
+    const cleanTitle = term.title.trim();
+    const dirName = basenameOfPath(term.cwd);
+    if (cleanTitle.length > 0 && cleanTitle.toLowerCase() !== 'orbit pty') {
+      return `#${tIdx + 1} · ${cleanTitle}`;
+    }
+    return dirName.length > 0 ? `#${tIdx + 1} · ${dirName}` : `PTY #${tIdx + 1}`;
+  }
+
+  private confirmKillTerminal(term: TerminalSummaryDto, label: string): void {
+    this.getUIContext().showAlertDialog({
+      title: $r('app.string.terminal_kill_confirm_title'),
+      message: $r('app.string.terminal_kill_confirm_body', label),
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: {
+        value: $r('app.string.action_cancel'),
+        action: () => {}
+      },
+      secondaryButton: {
+        value: $r('app.string.terminal_kill_confirm_action'),
+        fontColor: this.store.palette.statusDanger,
+        action: () => {
+          this.store.killScopedTerminal(this.tab.hostId, term.terminal_id);
+        }
+      }
+    });
   }
 
   private selectSlot(slotNum: number): void {
@@ -487,8 +539,9 @@ export struct OrbitScopedTerminalTabView {
       );
     }
 
+    // Stable content-fingerprinted key WITHOUT `rev` so unchanged rows do not destroy/rebuild every frame.
     return {
-      rowKey: `sr_${rev}_${row.row_index}_${cursorCol}_${plainSig.length}_${spans.length}`,
+      rowKey: `sr_${row.row_index}_${cursorCol}_${plainSig}`,
       rowIndex: row.row_index,
       spans: spans
     };
@@ -496,21 +549,46 @@ export struct OrbitScopedTerminalTabView {
 
   @Computed
   get renderedRows(): OrbitScopedTerminalRenderRow[] {
-    const rev = this.screenRev;
-    const screen = this.screen;
-    if (screen === null || screen.rows_data.length === 0) {
+    const _rev = this.screenRev;
+    if (_rev < 0) {
       return [];
     }
+    const screen = this.screen;
+    if (screen === null || (screen.rows_data.length === 0 && (screen.scrollback_lines ?? []).length === 0)) {
+      return [];
+    }
+    const defaultFg = this.store.palette.terminalFg;
+    const defaultBg = this.store.palette.terminalBg;
+    const themeTag = this.store.palette.isDark ? 'd' : 'l';
+    const out: OrbitScopedTerminalRenderRow[] = [];
+
+    // Prepend real scrollback history lines above the active viewport (BUG-012).
+    const scrollback = screen.scrollback_lines ?? [];
+    for (let sIdx = 0; sIdx < scrollback.length; sIdx++) {
+      const lineText = scrollback[sIdx];
+      const textVal = lineText.length > 0 ? lineText : ' ';
+      out.push({
+        rowKey: `sb_${sIdx}_${textVal}`,
+        rowIndex: -(scrollback.length - sIdx),
+        spans: [
+          {
+            renderKey: `sb_${sIdx}_${themeTag}_${textVal.length}`,
+            text: textVal,
+            fgColor: defaultFg,
+            bgColor: null,
+            bold: false,
+            underline: false
+          }
+        ]
+      });
+    }
+
     const rows = screen.rows_data;
     const cursorVisible = screen.cols > 0;
     const cursorRow = cursorVisible ? screen.cursor_row : -1;
     const cursorCol = cursorVisible && screen.cursor_col >= 0
       ? Math.min(screen.cursor_col, screen.cols - 1)
       : -1;
-    const defaultFg = this.store.palette.terminalFg;
-    const defaultBg = this.store.palette.terminalBg;
-    const themeTag = this.store.palette.isDark ? 'd' : 'l';
-    const out: OrbitScopedTerminalRenderRow[] = [];
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
       out.push(
@@ -520,10 +598,11 @@ export struct OrbitScopedTerminalTabView {
           defaultFg,
           defaultBg,
           themeTag,
-          rev
+          _rev
         )
       );
     }
+    this.lastRenderedRowCount = out.length;
     return out;
   }
 
@@ -638,7 +717,9 @@ export struct OrbitScopedTerminalTabView {
     }
     const cmd = this.lineInput;
     this.lineInput = '';
+    this.store.setTerminalLineInputDraft(this.slotStateKeyFor(this.currentTargetKey(), this.activeSlot), '');
     this.saveSlotState(this.currentTargetKey(), this.activeSlot);
+    this.isTerminalScrolledUp = false;
     this.store.sendScopedTerminalUtf8(host, this.activeSlot, `${cmd}\r`);
     this.reloadScreen();
   }
@@ -677,8 +758,8 @@ export struct OrbitScopedTerminalTabView {
                       : this.store.palette.subtleSurface
                   )
                 )
-                .height(28)
-                .padding({ left: 9, right: 9 })
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                .padding({ left: 10, right: 10 })
                 .onClick(() => {
                   this.selectSlot(slotNum);
                 })
@@ -696,11 +777,19 @@ export struct OrbitScopedTerminalTabView {
                 this.rawMode ? this.store.palette.accentPrimaryFill : this.store.palette.subtleSurface
               )
             )
-            .height(28)
-            .padding({ left: 9, right: 9 })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: 10, right: 10 })
             .onClick(() => {
-              this.rawMode = !this.rawMode;
-              this.lineInput = '';
+              const slotKey = this.slotStateKeyFor(this.currentTargetKey(), this.activeSlot);
+              if (!this.rawMode) {
+                // Entering raw mode: preserve pending line-mode draft instead of wiping it (BUG-010).
+                this.store.setTerminalLineInputDraft(slotKey, this.lineInput);
+                this.rawMode = true;
+                this.lineInput = '';
+              } else {
+                this.rawMode = false;
+                this.lineInput = this.store.getTerminalLineInputDraft(slotKey);
+              }
               this.saveSlotState(this.currentTargetKey(), this.activeSlot);
               this.store.triggerHapticPreset('selection');
             })
@@ -710,14 +799,14 @@ export struct OrbitScopedTerminalTabView {
               icon: this.copiedFeedback
                 ? $r('app.media.ic_lucide_check')
                 : $r('app.media.ic_lucide_copy'),
-              iconSize: 14,
+              iconSize: 15,
               iconColor: this.copiedFeedback
                 ? this.store.palette.statusDirect
                 : this.store.palette.iconPrimary
             })
           }
-          .width(28)
-          .height(28)
+          .width(OrbitTokens.HIT_COMPACT)
+          .height(OrbitTokens.HIT_COMPACT)
           .padding(0)
           .backgroundColor(
             this.copiedFeedback ? this.store.palette.statusDirectSoft : this.store.palette.subtleSurface
@@ -743,8 +832,8 @@ export struct OrbitScopedTerminalTabView {
 
           Button($r('app.string.action_quote'), { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft))
-            .height(28)
-            .padding({ left: 9, right: 9 })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: 10, right: 10 })
             .onClick(() => {
               dismissHarmonyKeyboard(this.getUIContext());
               this.store.quoteScopedTerminalIntoComposer(this.screen, this.tab.cwd ?? '');
@@ -752,8 +841,8 @@ export struct OrbitScopedTerminalTabView {
 
           Button($r('app.string.terminal_new_shell'), { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface))
-            .height(28)
-            .padding({ left: 10, right: 10 })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: 12, right: 12 })
             .onClick(() => {
               const targetSlot = this.activeSlot;
               this.store.startScopedTerminal(
@@ -770,7 +859,7 @@ export struct OrbitScopedTerminalTabView {
               this.terminals,
               (term: TerminalSummaryDto, tIdx: number) => {
                 Button(
-                  term.title.length > 0 ? term.title : (basenameOfPath(term.cwd) || `Shell ${tIdx + 1}`),
+                  this.formatPtyChipLabel(term, tIdx),
                   { type: ButtonType.Capsule, stateEffect: true }
                 )
                   .attributeModifier(
@@ -783,8 +872,8 @@ export struct OrbitScopedTerminalTabView {
                         : this.store.palette.listCard
                     )
                   )
-                  .height(28)
-                  .padding({ left: 8, right: 8 })
+                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                  .padding({ left: 10, right: 10 })
                   .onClick(() => {
                     this.store.attachScopedTerminal(this.tab.hostId, term.terminal_id, this.activeSlot);
                     this.reloadScreen(true);
@@ -800,11 +889,12 @@ export struct OrbitScopedTerminalTabView {
           top: this.isCompactLandscape ? 2 : OrbitTokens.SPACE_SM
         })
       }
+      .align(Alignment.Start)
       .scrollable(ScrollDirection.Horizontal)
       .scrollBar(BarState.Off)
       .width('100%')
 
-      // Attached / available PTY pills with attach & kill actions (merged into top bar in compact landscape)
+      // Attached / available PTY pills with distinct titles & confirm-before-kill (BUG-011)
       if (!this.isCompactLandscape && this.terminals.length > 0) {
         Scroll() {
           Row({ space: OrbitTokens.SPACE_XS }) {
@@ -813,7 +903,7 @@ export struct OrbitScopedTerminalTabView {
               (term: TerminalSummaryDto, tIdx: number) => {
                 Row({ space: 2 }) {
                   Button({ type: ButtonType.Normal, stateEffect: true }) {
-                    Text(term.title.length > 0 ? term.title : basenameOfPath(term.cwd) || `Shell ${tIdx + 1}`)
+                    Text(this.formatPtyChipLabel(term, tIdx))
                       .attributeModifier(
                         orbitTextMono(
                           this.activeTerminalId === term.terminal_id
@@ -822,9 +912,12 @@ export struct OrbitScopedTerminalTabView {
                           FontWeight.Medium
                         )
                       )
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .constraintSize({ maxWidth: 168 })
                   }
-                  .height(28)
-                  .padding({ left: 9, right: 4 })
+                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                  .padding({ left: 10, right: 4 })
                   .backgroundColor(Color.Transparent)
                   .onClick(() => {
                     this.store.attachScopedTerminal(this.tab.hostId, term.terminal_id, this.activeSlot);
@@ -834,17 +927,18 @@ export struct OrbitScopedTerminalTabView {
                   Button({ type: ButtonType.Circle, stateEffect: true }) {
                     OrbitIcon({
                       icon: $r('app.media.ic_lucide_x'),
-                      iconSize: 11,
+                      iconSize: 12,
                       iconColor: this.store.palette.iconSecondary
                     })
                   }
-                  .width(24)
-                  .height(24)
+                  .width(32)
+                  .height(32)
+                  .responseRegion({ x: -4, y: -4, width: 40, height: 40 })
                   .padding(0)
                   .backgroundColor(Color.Transparent)
-                  .accessibilityText(`Close terminal ${term.title}`)
+                  .accessibilityText($r('app.string.terminal_close_pty_a11y', this.formatPtyChipLabel(term, tIdx)))
                   .onClick(() => {
-                    this.store.killScopedTerminal(this.tab.hostId, term.terminal_id);
+                    this.confirmKillTerminal(term, this.formatPtyChipLabel(term, tIdx));
                   })
                 }
                 .backgroundColor(
@@ -861,13 +955,14 @@ export struct OrbitScopedTerminalTabView {
           }
           .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
         }
+        .align(Alignment.Start)
         .scrollable(ScrollDirection.Horizontal)
         .scrollBar(BarState.Off)
         .width('100%')
       }
 
-      // Styled ANSI Terminal Canvas with dynamic PTY grid resize
-      Column() {
+      // Styled ANSI Terminal Canvas with real scrollback, auto-scroll, and jump-to-bottom pill (BUG-012)
+      Stack({ alignContent: Alignment.BottomEnd }) {
         if (this.renderedRows.length === 0) {
           Column({ space: OrbitTokens.SPACE_SM }) {
             Blank()
@@ -875,8 +970,8 @@ export struct OrbitScopedTerminalTabView {
               .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
             Button($r('app.string.terminal_spawn_shell'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
-              .height(36)
-              .padding({ left: 14, right: 14 })
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ left: 16, right: 16 })
               .onClick(() => {
                 const targetSlot = this.activeSlot;
                 this.store.startScopedTerminal(
@@ -893,7 +988,7 @@ export struct OrbitScopedTerminalTabView {
           .height('100%')
           .alignItems(HorizontalAlign.Center)
         } else {
-          List({ space: 0 }) {
+          List({ space: 0, scroller: this.terminalScroller }) {
             Repeat<OrbitScopedTerminalRenderRow>(this.renderedRows)
               .each((ri: RepeatItem<OrbitScopedTerminalRenderRow>) => {
                 ListItem() {
@@ -923,6 +1018,7 @@ export struct OrbitScopedTerminalTabView {
                       (sp: OrbitScopedTerminalRenderSpan): string => sp.renderKey
                     )
                   }
+                  .fontFamily(OrbitTokens.FAMILY_MONO)
                   .copyOption(CopyOptions.LocalDevice)
                   .width('100%')
                 }
@@ -932,17 +1028,44 @@ export struct OrbitScopedTerminalTabView {
           }
           .width('100%')
           .height('100%')
-          .cachedCount(8)
-          .scrollBar(BarState.Off)
-          .edgeEffect(EdgeEffect.None)
+          .cachedCount(10)
+          .scrollBar(BarState.Auto)
+          .edgeEffect(EdgeEffect.Spring)
           .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-          .onWillScroll(
-            (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
-              if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
-                dismissHarmonyKeyboard(this.getUIContext());
+          .onScrollIndex((_first: number, last: number) => {
+            const total = this.renderedRows.length;
+            this.isTerminalScrolledUp = total > 0 && last < total - 3;
+          })
+          .onAppear(() => {
+            this.scheduleTerminalAutoScroll();
+          })
+
+          if (this.isTerminalScrolledUp) {
+            Button({ type: ButtonType.Capsule, stateEffect: true }) {
+              Row({ space: 4 }) {
+                OrbitIcon({
+                  icon: $r('app.media.ic_lucide_arrow_down'),
+                  iconSize: 13,
+                  iconColor: this.store.palette.onAccent
+                })
+                Text($r('app.string.terminal_jump_bottom'))
+                  .attributeModifier(orbitTextMeta(this.store.palette.onAccent, FontWeight.Medium))
               }
+              .alignItems(VerticalAlign.Center)
             }
-          )
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+            .margin({ right: OrbitTokens.SPACE_SM, bottom: OrbitTokens.SPACE_SM })
+            .backgroundColor(this.store.palette.accentPrimaryFill)
+            .shadow(ShadowStyle.OUTER_DEFAULT_SM)
+            .onClick(() => {
+              this.isTerminalScrolledUp = false;
+              const total = this.renderedRows.length;
+              if (total > 0) {
+                this.terminalScroller.scrollToIndex(total - 1, true, ScrollAlign.END);
+              }
+            })
+          }
         }
       }
       .width('100%')
@@ -954,48 +1077,63 @@ export struct OrbitScopedTerminalTabView {
         const h = Number(newArea.height);
         if (w > 120 && h > 64) {
           const cols = Math.max(24, Math.floor((w - 16) / 7.4));
-          const rows = Math.max(8, Math.floor((h - 16) / 16.0));
+          const rows = Math.max(8, Math.floor((h - 16) / 16.8));
           this.gridCols = cols;
           this.gridRows = rows;
           this.store.resizeScopedTerminalIfChanged(this.tab.hostId, this.activeSlot, cols, rows);
         }
       })
 
-      // Compact VT100 Accessory Keybar
-      Scroll() {
-        Row({ space: OrbitTokens.SPACE_XS }) {
-          ForEach(
-            SCOPED_TERMINAL_KEYBAR,
-            (keyItem: DevKeyItem) => {
-              Button(keyItem.label)
-                .attributeModifier(
-                  orbitButtonMeta(
-                    (keyItem.id === 'ctrl' && this.ctrlSticky) || (keyItem.id === 'alt' && this.altSticky)
-                      ? this.store.palette.onAccent
-                      : this.store.palette.fgPrimary,
-                    (keyItem.id === 'ctrl' && this.ctrlSticky) || (keyItem.id === 'alt' && this.altSticky)
-                      ? this.store.palette.accentPrimaryFill
-                      : this.store.palette.listCard
+      // Compact VT100 Accessory Keybar with >= 40vp hit targets and right-edge scroll fade (BUG-022 / BUG-024)
+      Stack({ alignContent: Alignment.End }) {
+        Scroll() {
+          Row({ space: OrbitTokens.SPACE_XS }) {
+            ForEach(
+              SCOPED_TERMINAL_KEYBAR,
+              (keyItem: DevKeyItem) => {
+                Button(keyItem.label)
+                  .attributeModifier(
+                    orbitButtonMeta(
+                      (keyItem.id === 'ctrl' && this.ctrlSticky) || (keyItem.id === 'alt' && this.altSticky)
+                        ? this.store.palette.onAccent
+                        : this.store.palette.fgPrimary,
+                      (keyItem.id === 'ctrl' && this.ctrlSticky) || (keyItem.id === 'alt' && this.altSticky)
+                        ? this.store.palette.accentPrimaryFill
+                        : this.store.palette.listCard
+                    )
                   )
-                )
-                .fontFamily(OrbitTokens.FAMILY_MONO)
-                .height(32)
-                .constraintSize({ minWidth: 34 })
-                .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
-                .borderRadius(OrbitTokens.RADIUS_SM)
-                .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-                .accessibilityText(keyItem.a11yLabel)
-                .onClick(() => {
-                  this.handleDevKeyTap(keyItem);
-                })
-            },
-            (keyItem: DevKeyItem): string => keyItem.id
-          )
+                  .fontFamily(OrbitTokens.FAMILY_MONO)
+                  .constraintSize({ minWidth: OrbitTokens.HIT_COMPACT, minHeight: OrbitTokens.HIT_COMPACT })
+                  .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+                  .borderRadius(OrbitTokens.RADIUS_SM)
+                  .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+                  .accessibilityText(keyItem.a11yLabel)
+                  .onClick(() => {
+                    this.handleDevKeyTap(keyItem);
+                  })
+              },
+              (keyItem: DevKeyItem): string => keyItem.id
+            )
+          }
+          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_XL })
         }
-        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+        .align(Alignment.Start)
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
+
+        Row()
+          .width(20)
+          .height(OrbitTokens.HIT_COMPACT)
+          .hitTestBehavior(HitTestMode.None)
+          .linearGradient({
+            direction: GradientDirection.Left,
+            colors: [
+              [this.store.palette.canvas, 0.0],
+              [$r('app.color.orbit_surface_base_transparent'), 1.0]
+            ]
+          })
       }
-      .scrollable(ScrollDirection.Horizontal)
-      .scrollBar(BarState.Off)
       .width('100%')
 
       // Input Bar (Raw keystroke forwarding vs Line submission)
@@ -1008,7 +1146,7 @@ export struct OrbitScopedTerminalTabView {
               this.store.palette.recessed
             )
           )
-          .height(38)
+          .height(OrbitTokens.HIT_COMPACT)
           .borderRadius(OrbitTokens.RADIUS_MD)
           .layoutWeight(1)
           .onFocus(() => {
@@ -1028,6 +1166,10 @@ export struct OrbitScopedTerminalTabView {
           .onChange((val: string) => {
             if (!this.rawMode) {
               this.lineInput = val;
+              this.store.setTerminalLineInputDraft(
+                this.slotStateKeyFor(this.currentTargetKey(), this.activeSlot),
+                val
+              );
             } else if (val.length > 0) {
               this.lineInput = '';
             }
@@ -1038,8 +1180,8 @@ export struct OrbitScopedTerminalTabView {
 
         Button($r('app.string.action_send'), { type: ButtonType.Capsule, stateEffect: true })
           .attributeModifier(orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
-          .height(38)
-          .padding({ left: 12, right: 12 })
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
           .onClick(() => {
             this.submitCommand();
           })
@@ -1049,7 +1191,9 @@ export struct OrbitScopedTerminalTabView {
         left: OrbitTokens.SPACE_MD,
         right: OrbitTokens.SPACE_MD,
         top: 2,
-        bottom: Math.max(OrbitTokens.SPACE_SM, this.store.safeBottomVp)
+        bottom: this.store.keyboardHeightVp > 0
+          ? OrbitTokens.SPACE_SM
+          : Math.max(OrbitTokens.SPACE_SM, this.store.safeBottomVp)
       })
       .alignItems(VerticalAlign.Center)
     }
@@ -1286,6 +1430,7 @@ export struct OrbitScopedBoardTabView {
     this.casConflictRemoteContent = '';
     this.showCasConflictDialog = false;
     this.editing = true;
+    this.store.sidePanelBoardDirty = this.boardDraft !== this.boardData.content;
     this.store.triggerHapticPreset('selection');
   }
 
@@ -1357,6 +1502,7 @@ export struct OrbitScopedBoardTabView {
       this.casConflictRevision = 0;
       this.casConflictRemoteContent = '';
       this.showCasConflictDialog = false;
+      this.store.sidePanelBoardDirty = false;
       this.store.showToastResource($r('app.string.board_saved_toast'), false);
       this.store.triggerHapticPreset('success');
       this.reloadBoard(false);
@@ -1444,7 +1590,7 @@ export struct OrbitScopedBoardTabView {
               this.subTab === 'board' ? this.store.palette.accentPrimaryFill : this.store.palette.subtleSurface
             )
           )
-          .height(30)
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
           .padding({ left: 12, right: 12 })
           .onClick(() => {
             this.subTab = 'board';
@@ -1457,7 +1603,7 @@ export struct OrbitScopedBoardTabView {
               this.subTab === 'peers' ? this.store.palette.accentPrimaryFill : this.store.palette.subtleSurface
             )
           )
-          .height(30)
+          .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
           .padding({ left: 12, right: 12 })
           .onClick(() => {
             this.subTab = 'peers';
@@ -1476,7 +1622,7 @@ export struct OrbitScopedBoardTabView {
         if (this.hasVerifiedWorkspace && this.boardData !== null && !this.editing) {
           Button($r('app.string.board_dev_scripts'), { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
-            .height(30)
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
             .padding({ left: 10, right: 10 })
             .onClick(() => {
               if (this.boardData !== null) {
@@ -1493,8 +1639,8 @@ export struct OrbitScopedBoardTabView {
           if (this.editing) {
             Button($r('app.string.action_cancel'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
-              .height(30)
-              .padding({ left: 10, right: 10 })
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ left: 12, right: 12 })
               .onClick(() => {
                 dismissHarmonyKeyboard(this.getUIContext());
                 if (this.editingTargetKey.length > 0) {
@@ -1503,10 +1649,11 @@ export struct OrbitScopedBoardTabView {
                 this.editing = false;
                 this.editingTargetKey = '';
                 this.showCasConflictDialog = false;
+                this.store.sidePanelBoardDirty = false;
               })
             Button($r('app.string.action_save'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
-              .height(30)
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
               .padding({ left: 12, right: 12 })
               .enabled(!this.savingBoard && this.boardCasSupported)
               .onClick(() => {
@@ -1516,7 +1663,7 @@ export struct OrbitScopedBoardTabView {
             if (this.boardData.content.length > 0) {
               Button($r('app.string.action_copy'), { type: ButtonType.Capsule, stateEffect: true })
                 .attributeModifier(orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface))
-                .height(30)
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                 .padding({ left: 10, right: 10 })
                 .onClick(() => {
                   if (this.boardData !== null) {
@@ -1526,8 +1673,8 @@ export struct OrbitScopedBoardTabView {
             }
             Button($r('app.string.action_edit'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface))
-              .height(30)
-              .padding({ left: 10, right: 10 })
+              .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+              .padding({ left: 12, right: 12 })
               .onClick(() => {
                 this.beginEditing();
               })
@@ -1537,12 +1684,12 @@ export struct OrbitScopedBoardTabView {
         Button({ type: ButtonType.Circle, stateEffect: true }) {
           OrbitIcon({
             icon: $r('app.media.ic_lucide_refresh_cw'),
-            iconSize: 14,
+            iconSize: 15,
             iconColor: this.store.palette.iconPrimary
           })
         }
-        .width(30)
-        .height(30)
+        .width(OrbitTokens.HIT_COMPACT)
+        .height(OrbitTokens.HIT_COMPACT)
         .padding(0)
         .backgroundColor(this.store.palette.subtleSurface)
         .accessibilityText($r('app.string.board_refresh_aria'))
@@ -1685,12 +1832,13 @@ export struct OrbitScopedBoardTabView {
               .onBlur(() => {
                 this.store.shellStore.setTextInputFocused(false);
               })
-              .onChange((val: string) => {
-                this.boardDraft = val;
-                if (this.editingTargetKey.length > 0) {
-                  this.store.setWorkspaceBoardDraft(this.editingTargetKey, val, this.editBaseRevision);
-                }
-              })
+            .onChange((val: string) => {
+              this.boardDraft = val;
+              this.store.sidePanelBoardDirty = this.boardData !== null && val !== this.boardData.content;
+              if (this.editingTargetKey.length > 0) {
+                this.store.setWorkspaceBoardDraft(this.editingTargetKey, val, this.editBaseRevision);
+              }
+            })
           }
           .width('100%')
           .layoutWeight(1)
@@ -1699,27 +1847,34 @@ export struct OrbitScopedBoardTabView {
             Column({ space: OrbitTokens.SPACE_SM }) {
               Text(
                 this.boardData !== null && this.boardData.revision > 0
-                  ? `Revision ${this.boardData.revision}${this.boardData.updatedBy.length > 0 ? ` · ${this.boardData.updatedBy}` : ''}`
-                  : (this.boardData?.workspace?.title ?? 'Shared Blackboard')
+                  ? $r(
+                    'app.string.board_revision_header',
+                    this.boardData.revision,
+                    this.boardData.updatedBy.length > 0 ? ` · ${this.boardData.updatedBy}` : ''
+                  )
+                  : (this.boardData?.workspace?.title ?? $r('app.string.board_shared_default_title'))
               )
                 .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-              Text(
-                this.boardData !== null && this.boardData.content.trim().length > 0
-                  ? this.boardData.content
-                  : $r('app.string.board_empty_notice')
-              )
-                .attributeModifier(orbitTextBody(this.store.palette.fgPrimary))
-                .copyOption(CopyOptions.LocalDevice)
-                .width('100%')
+              if (this.boardData !== null && this.boardData.content.trim().length > 0) {
+                RichMarkdownView({
+                  blocks: this.store.parseMarkdownBlocksForPreview(this.boardData.content),
+                  fallbackText: this.boardData.content
+                })
+              } else {
+                Text($r('app.string.board_empty_notice'))
+                  .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
+                  .width('100%')
+              }
             }
             .width('100%')
             .padding(OrbitTokens.SPACE_MD)
             .alignItems(HorizontalAlign.Start)
           }
+          .align(Alignment.TopStart)
           .width('100%')
           .layoutWeight(1)
           .scrollBar(BarState.Auto)
-          .edgeEffect(EdgeEffect.None)
+          .edgeEffect(EdgeEffect.Spring)
           .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         }
       } else {

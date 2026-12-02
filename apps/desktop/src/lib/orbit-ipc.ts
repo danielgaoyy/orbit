@@ -3573,6 +3573,26 @@ export interface PrPatrolReport {
   duration_ms: number;
 }
 
+export const COMPOSER_DRAFT_NEW_SESSION_SCOPE = "__draft__";
+
+export interface ComposerDraftConfig {
+  provider?: ProviderKind | null;
+  acp_agent_id?: string | null;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
+  fast_mode?: boolean | null;
+  mode?: SessionMode | null;
+}
+
+export interface ComposerDraftState {
+  scope_key: string;
+  text: string;
+  config?: ComposerDraftConfig | null;
+  revision: number;
+  updated_at_ms: number;
+  origin_client_id?: string | null;
+}
+
 export type CoreNotification =
   | { kind: "fleet_changed"; revision: number }
   | { kind: "host_changed"; revision: number; host_id: string }
@@ -3584,6 +3604,12 @@ export type CoreNotification =
       host_id: string;
       slot: number;
       raw_bytes: number[];
+    }
+  | {
+      kind: "composer_draft_changed";
+      revision: number;
+      host_id: string;
+      scope_key: string;
     };
 
 export function isTauriRuntime(): boolean {
@@ -4689,9 +4715,16 @@ export const orbitIpc = {
     agentId: string,
     model: string | null,
     effort: ReasoningEffort | null,
+    fastMode?: boolean | null,
   ): Promise<void> => {
     if (!transport()) return;
-    await invoke<void>("set_agent_config", { hostId, agentId, model, effort });
+    await invoke<void>("set_agent_config", {
+      hostId,
+      agentId,
+      model,
+      effort,
+      ...(fastMode !== undefined ? { fastMode } : {}),
+    });
   },
 
   setAgentModel: async (
@@ -5054,6 +5087,51 @@ export const orbitIpc = {
       await invoke<void>("delete_composer_draft", { draftKey });
     } catch {
       // Ignore SQLite cleanup failure when falling back to localStorage.
+    }
+  },
+
+  syncComposerDraft: async (
+    hostId: string,
+    scopeKey: string,
+    text: string,
+    config?: ComposerDraftConfig | null,
+    immediate = false,
+  ): Promise<void> => {
+    if (!transport()) return;
+    try {
+      await invoke<void>("sync_composer_draft", {
+        hostId,
+        scopeKey,
+        text,
+        config: config ?? null,
+        immediate,
+      });
+    } catch {
+      // Fire-and-forget live sync must never disrupt local typing.
+    }
+  },
+
+  getSyncedComposerDraft: async (
+    hostId: string,
+    scopeKey: string,
+  ): Promise<ComposerDraftState | null> => {
+    if (!transport()) return null;
+    try {
+      return await invoke<ComposerDraftState | null>("get_synced_composer_draft", {
+        hostId,
+        scopeKey,
+      });
+    } catch {
+      return null;
+    }
+  },
+
+  listSyncedComposerDrafts: async (hostId: string): Promise<ComposerDraftState[]> => {
+    if (!transport()) return [];
+    try {
+      return await invoke<ComposerDraftState[]>("list_synced_composer_drafts", { hostId });
+    } catch {
+      return [];
     }
   },
 

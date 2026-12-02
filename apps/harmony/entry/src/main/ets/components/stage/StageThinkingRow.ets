@@ -1,6 +1,7 @@
 import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
+import { OrbitTheme } from '../../theme/OrbitTheme';
 import { ORBIT_COLOR, OrbitTokens, orbitSpanMetaFont, orbitTextMeta } from '../../theme/OrbitTokens';
 import { OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls';
 import { formatElapsedDurationSec } from './StageFoldLogic';
@@ -64,14 +65,9 @@ export struct StageThinkingRow {
   }
 
   private toggleExpanded(): void {
-    const duration = this.store.reducedMotion ? 0 : 180;
-    if (duration > 0) {
-      this.getUIContext().animateTo({ duration: duration, curve: Curve.EaseInOut }, () => {
-        this.item.detailExpanded = !this.item.detailExpanded;
-      });
-    } else {
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.reducedMotion, () => {
       this.item.detailExpanded = !this.item.detailExpanded;
-    }
+    });
     this.store.triggerHapticPreset('selection');
   }
 
@@ -173,10 +169,12 @@ export struct StageThinkingRow {
           .width('100%')
           .padding({ left: 6 })
           .alignItems(HorizontalAlign.Start)
+          .transition(OrbitTheme.disclosureTransition(this.shellStore.reducedMotion))
         }
       }
       .alignItems(HorizontalAlign.Start)
       .width('100%')
+      .clip(true)
     }
   }
 }

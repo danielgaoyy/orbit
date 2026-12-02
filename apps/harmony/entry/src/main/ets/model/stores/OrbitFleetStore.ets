@@ -65,6 +65,15 @@ function filterConversationsForSidebar(
   return out;
 }
 
+function projectHiddenScopeKey(hostId: string, cwd: string): string {
+  const cleanHost = hostId.trim();
+  let norm = cwd.replace(/\\/g, '/').replace(/\/+$/g, '');
+  if (norm.length === 0) {
+    norm = '/';
+  }
+  return `${cleanHost}::${norm}`;
+}
+
 /**
  * Pure deterministic builder flattening `FleetSidebarDto` into virtualized `OrbitSidebarRow[]`
  * with stable `hdr:` / `conv:` / `proj:` keys.
@@ -72,6 +81,7 @@ function filterConversationsForSidebar(
  * Rules:
  * - Filters out `is_home_workspace === true` groups that have zero visible conversations.
  * - Excludes the Personal Agent conversation from Pinned and Projects (defense-in-depth alongside core).
+ * - Excludes projects explicitly hidden via Delete Project (`hiddenProjectKeys`).
  */
 export function buildOrbitSidebarRows(
   sidebar: FleetSidebarDto | null,
@@ -79,7 +89,8 @@ export function buildOrbitSidebarRows(
   searchQuery: string,
   collapsedProjectIds: ReadonlySet<string>,
   expandedMoreProjectIds: ReadonlySet<string>,
-  personalAgentKey: string = ''
+  personalAgentKey: string = '',
+  hiddenProjectKeys: ReadonlySet<string> | null = null
 ): OrbitSidebarRow[] {
   const rows: OrbitSidebarRow[] = [];
   const normalizedQuery = searchQuery.trim().toLowerCase();
@@ -180,6 +191,20 @@ export function buildOrbitSidebarRows(
     }
     if (selectedHostId.length > 0 && group.host_id !== selectedHostId) {
       continue;
+    }
+    if (hiddenProjectKeys !== null && hiddenProjectKeys.size > 0) {
+      let isHidden = hiddenProjectKeys.has(projectHiddenScopeKey(group.host_id, group.primary_cwd));
+      if (!isHidden) {
+        for (let d = 0; d < group.directories.length; d += 1) {
+          if (hiddenProjectKeys.has(projectHiddenScopeKey(group.host_id, group.directories[d]))) {
+            isHidden = true;
+            break;
+          }
+        }
+      }
+      if (isHidden) {
+        continue;
+      }
     }
     const filteredConvs = filterConversationsForSidebar(
       group.conversations,
@@ -300,6 +325,9 @@ export class OrbitFleetStore {
   @Trace public currentHostDetail: HostDetailDto | null = null;
   @Trace public sidebarView: FleetSidebarDto | null = null;
   @Trace public sidebarRows: OrbitSidebarRow[] = [];
+  @Trace public sidebarAttentionRows: OrbitSidebarRow[] = [];
+  @Trace public sidebarPinnedRows: OrbitSidebarRow[] = [];
+  @Trace public sidebarProjectListRows: OrbitSidebarRow[] = [];
   @Trace public sidebarProjectSort: string = 'recent';
   @Trace public sidebarThreadFilter: string = 'all';
   @Trace public sidebarSearchQuery: string = '';
@@ -318,6 +346,7 @@ export class OrbitFleetStore {
   private readonly dirtyConversationIndex: Map<string, boolean> = new Map<string, boolean>();
   private readonly collapsedProjectIds: Set<string> = new Set<string>();
   private readonly expandedMoreProjectIds: Set<string> = new Set<string>();
+  private readonly hiddenProjectKeys: Set<string> = new Set<string>();
   private personalAgentKey: string = '';
 
   private bridge: OrbitFleetBridge | null = null;
@@ -565,15 +594,67 @@ export class OrbitFleetStore {
     this.rebuildSidebarRows();
   }
 
+  public hideProjectPaths(hostId: string, primaryCwd: string, directories: string[]): void {
+    if (hostId.trim().length === 0) {
+      return;
+    }
+    if (primaryCwd.trim().length > 0) {
+      this.hiddenProjectKeys.add(projectHiddenScopeKey(hostId, primaryCwd));
+    }
+    for (let i = 0; i < directories.length; i += 1) {
+      if (directories[i].trim().length > 0) {
+        this.hiddenProjectKeys.add(projectHiddenScopeKey(hostId, directories[i]));
+      }
+    }
+    this.rebuildSidebarRows();
+  }
+
+  public unhideProjectPath(hostId: string, cwd: string): void {
+    if (hostId.trim().length === 0 || cwd.trim().length === 0) {
+      return;
+    }
+    if (this.hiddenProjectKeys.delete(projectHiddenScopeKey(hostId, cwd))) {
+      this.rebuildSidebarRows();
+    }
+  }
+
+  public clearCollapsedProject(projectId: string): void {
+    this.collapsedProjectIds.delete(projectId);
+    this.expandedMoreProjectIds.delete(projectId);
+  }
+
   public rebuildSidebarRows(): void {
-    this.sidebarRows = buildOrbitSidebarRows(
+    const allRows = buildOrbitSidebarRows(
       this.sidebarView,
       this.selectedHostId,
       this.sidebarSearchQuery,
       this.collapsedProjectIds,
       this.expandedMoreProjectIds,
-      this.personalAgentKey
+      this.personalAgentKey,
+      this.hiddenProjectKeys
     );
+    this.sidebarRows = allRows;
+    const attnRows: OrbitSidebarRow[] = [];
+    const pinRows: OrbitSidebarRow[] = [];
+    const projRows: OrbitSidebarRow[] = [];
+    for (let i = 0; i < allRows.length; i += 1) {
+      const row = allRows[i];
+      if (row.section === 'attention' && row.kind === 'conv') {
+        attnRows.push(row);
+      } else if (row.section === 'pinned' && row.kind === 'conv') {
+        pinRows.push(row);
+      } else if (
+        row.kind === 'proj' ||
+        row.kind === 'proj_more' ||
+        row.kind === 'hdr_empty_projects' ||
+        (row.section === 'projects' && row.kind === 'conv')
+      ) {
+        projRows.push(row);
+      }
+    }
+    this.sidebarAttentionRows = attnRows;
+    this.sidebarPinnedRows = pinRows;
+    this.sidebarProjectListRows = projRows;
   }
 
   public getHostById(hostId: string): HostCardDto | null {

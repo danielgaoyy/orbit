@@ -234,7 +234,7 @@ export const ORBIT_SETTINGS_SEARCH_CATALOG: OrbitSettingsSearchEntry[] = [
     groupEn: 'Preferences',
     groupZh: '偏好设置',
     groupJa: '環境設定',
-    keywords: 'appearance theme mode system light dark color scheme reduced motion 外观（跟随系统 / 浅色 / 深色） 主题 深色 浅色 跟随系统 减弱动态 外観（システム / ライト / ダーク） テーマ ダーク ライト'
+    keywords: 'appearance theme mode system light dark color scheme 外观（跟随系统 / 浅色 / 深色） 主题 深色 浅色 跟随系统 外観（システム / ライト / ダーク） テーマ ダーク ライト'
   },
   {
     id: 'pref_notifications',

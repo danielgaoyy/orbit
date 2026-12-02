@@ -101,6 +101,10 @@
       "value": "关闭"
     },
     {
+      "name": "action_collapse",
+      "value": "收起"
+    },
+    {
       "name": "action_confirm",
       "value": "确认"
     },
@@ -127,6 +131,10 @@
     {
       "name": "action_edit",
       "value": "编辑"
+    },
+    {
+      "name": "action_expand",
+      "value": "展开"
     },
     {
       "name": "action_open",
@@ -163,6 +171,10 @@
     {
       "name": "action_save",
       "value": "保存"
+    },
+    {
+      "name": "action_saving",
+      "value": "保存中…"
     },
     {
       "name": "action_send",
@@ -233,16 +245,152 @@
       "value": "查看 Diff"
     },
     {
+      "name": "archived_delete_a11y",
+      "value": "永久删除此会话"
+    },
+    {
+      "name": "archived_delete_message",
+      "value": "此操作将从主机永久删除该已归档会话及全部记录，无法恢复。"
+    },
+    {
+      "name": "archived_delete_title",
+      "value": "删除「%s」？"
+    },
+    {
+      "name": "archived_empty_hint",
+      "value": "已归档的对话会显示在这里，你可以随时恢复或彻底删除。"
+    },
+    {
+      "name": "archived_empty_title",
+      "value": "暂无已归档会话"
+    },
+    {
+      "name": "archived_restore_action",
+      "value": "恢复"
+    },
+    {
+      "name": "archived_search_placeholder",
+      "value": "搜索已归档会话…"
+    },
+    {
+      "name": "archived_subtitle_count",
+      "value": "当前主机共 %d 条已归档"
+    },
+    {
+      "name": "archived_title",
+      "value": "已归档会话"
+    },
+    {
+      "name": "automations_action_cancel_run",
+      "value": "取消运行"
+    },
+    {
+      "name": "automations_action_fire_now",
+      "value": "立即触发"
+    },
+    {
+      "name": "automations_action_pause",
+      "value": "暂停"
+    },
+    {
+      "name": "automations_action_resume",
+      "value": "继续"
+    },
+    {
+      "name": "automations_action_run",
+      "value": "运行"
+    },
+    {
+      "name": "automations_action_runs",
+      "value": "记录"
+    },
+    {
+      "name": "automations_action_stop",
+      "value": "停止"
+    },
+    {
       "name": "automations_create_schedule",
       "value": "创建定时任务"
+    },
+    {
+      "name": "automations_delete_schedule_message",
+      "value": "删除后将从当前主机移除该定时任务，并停止后续执行。"
+    },
+    {
+      "name": "automations_delete_schedule_title",
+      "value": "删除定时任务「%s」？"
+    },
+    {
+      "name": "automations_empty_goals_sub",
+      "value": "当前主机上的自主目标循环会显示在这里。"
+    },
+    {
+      "name": "automations_empty_goals_title",
+      "value": "暂无运行中的目标"
+    },
+    {
+      "name": "automations_empty_monitors_sub",
+      "value": "可监听命令输出流、日志文件或 HTTP 健康检查接口。"
+    },
+    {
+      "name": "automations_empty_monitors_title",
+      "value": "暂无活跃监控"
+    },
+    {
+      "name": "automations_empty_schedules_sub",
+      "value": "可在当前主机创建 Cron 定时任务。"
+    },
+    {
+      "name": "automations_empty_schedules_title",
+      "value": "暂无定时任务"
+    },
+    {
+      "name": "automations_empty_timers_sub",
+      "value": "当前主机已设置的条件计时器会显示在这里。"
+    },
+    {
+      "name": "automations_empty_timers_title",
+      "value": "暂无计时器"
+    },
+    {
+      "name": "automations_empty_workflows_sub",
+      "value": "当前主机的批量扇出、DAG 流水线与对比运行将显示在这里。"
+    },
+    {
+      "name": "automations_empty_workflows_title",
+      "value": "暂无工作流运行记录"
+    },
+    {
+      "name": "automations_goal_iteration",
+      "value": "第 %d / %d 轮"
+    },
+    {
+      "name": "automations_goal_min_iter_toast",
+      "value": "最大轮次不能小于 1"
     },
     {
       "name": "automations_goals",
       "value": "目标循环"
     },
     {
+      "name": "automations_goals_count",
+      "value": "%d 个目标"
+    },
+    {
+      "name": "automations_monitor_kind_cmd",
+      "value": "命令流"
+    },
+    {
+      "name": "automations_monitor_kind_log",
+      "value": "日志文件"
+    },
+    {
       "name": "automations_monitors",
       "value": "监控守望"
+    },
+    {
+      "name": "automations_monitors_count",
+      "value": "%d 个监控"
     },
     {
       "name": "automations_new_goal",
@@ -251,6 +399,10 @@
     {
       "name": "automations_new_monitor",
       "value": "新建监控"
+    },
+    {
+      "name": "automations_new_schedule",
+      "value": "新建定时"
     },
     {
       "name": "automations_new_timer",
@@ -325,12 +477,100 @@
       "value": "在隔离的 Git Worktree 中运行"
     },
     {
+      "name": "automations_schedule_runs_suffix",
+      "value": "· 已运行 %d 次"
+    },
+    {
       "name": "automations_schedules",
       "value": "定时任务"
     },
     {
+      "name": "automations_schedules_count",
+      "value": "已配置 %d 项"
+    },
+    {
+      "name": "automations_status_active",
+      "value": "运行中"
+    },
+    {
+      "name": "automations_status_armed",
+      "value": "已就绪"
+    },
+    {
+      "name": "automations_status_canceled",
+      "value": "已取消"
+    },
+    {
+      "name": "automations_status_failed",
+      "value": "失败"
+    },
+    {
+      "name": "automations_status_paused",
+      "value": "已暂停"
+    },
+    {
+      "name": "automations_status_pending",
+      "value": "排队中"
+    },
+    {
+      "name": "automations_status_running",
+      "value": "执行中"
+    },
+    {
+      "name": "automations_status_stopped",
+      "value": "已停止"
+    },
+    {
+      "name": "automations_status_succeeded",
+      "value": "已完成"
+    },
+    {
+      "name": "automations_status_triggered",
+      "value": "已触发"
+    },
+    {
+      "name": "automations_status_unknown",
+      "value": "未知"
+    },
+    {
+      "name": "automations_status_verifying",
+      "value": "校验中"
+    },
+    {
+      "name": "automations_summary_counts",
+      "value": "%d 定时 · %d 计时 · %d 目标 · %d 监控 · %d 工作流"
+    },
+    {
+      "name": "automations_timer_cancel_on_reply",
+      "value": "收到回复时取消"
+    },
+    {
+      "name": "automations_timer_min_seconds_toast",
+      "value": "计时时长不能少于 10 秒"
+    },
+    {
+      "name": "automations_timer_mins_left",
+      "value": "剩余 %d 分"
+    },
+    {
+      "name": "automations_timer_mins_secs_left",
+      "value": "剩余 %d 分 %d 秒"
+    },
+    {
+      "name": "automations_timer_secs_left",
+      "value": "剩余 %d 秒"
+    },
+    {
+      "name": "automations_timer_unconditional",
+      "value": "到期必触发"
+    },
+    {
       "name": "automations_timers",
       "value": "条件计时器"
+    },
+    {
+      "name": "automations_timers_count",
+      "value": "%d 个待触发 · 共 %d 个"
     },
     {
       "name": "automations_title",
@@ -347,6 +587,10 @@
     {
       "name": "automations_workflows",
       "value": "工作流"
+    },
+    {
+      "name": "automations_workflows_count",
+      "value": "%d 次运行"
     },
     {
       "name": "avatar_name_arctic_fox",
@@ -445,6 +689,10 @@
       "value": "雪鸮"
     },
     {
+      "name": "banner_reconnect",
+      "value": "重连"
+    },
+    {
       "name": "board_cas_conflict_body",
       "value": "编辑期间远端白板已更新至修订 %1$d（草稿基于修订 %2$d），请选择处理方式："
     },
@@ -541,6 +789,10 @@
       "value": "修订 %d"
     },
     {
+      "name": "board_revision_header",
+      "value": "版本 #%d%s"
+    },
+    {
       "name": "board_save_failed",
       "value": "保存 BOARD.md 失败"
     },
@@ -551,6 +803,10 @@
     {
       "name": "board_saved_toast",
       "value": "已保存 BOARD.md"
+    },
+    {
+      "name": "board_shared_default_title",
+      "value": "共享协作板"
     },
     {
       "name": "board_sheet_title",
@@ -841,6 +1097,22 @@
       "value": "显示简报栏"
     },
     {
+      "name": "briefing_tab_all_clear",
+      "value": "一切正常，当前主机暂无待处理事项或运行任务"
+    },
+    {
+      "name": "briefing_tab_counts",
+      "value": "%d 待决策 · %d 运行中 · %d 已完成"
+    },
+    {
+      "name": "briefing_tab_header",
+      "value": "简报 · %s"
+    },
+    {
+      "name": "briefing_tab_workers_section",
+      "value": "主机任务动态（%d）"
+    },
+    {
       "name": "briefing_title",
       "value": "简报"
     },
@@ -1013,6 +1285,26 @@
       "value": "照片"
     },
     {
+      "name": "composer_delivery_header",
+      "value": "消息发送方式"
+    },
+    {
+      "name": "composer_delivery_interrupt_hint",
+      "value": "打断当前输出并立即处理"
+    },
+    {
+      "name": "composer_delivery_queue_hint",
+      "value": "等当前轮次完成后自动发送"
+    },
+    {
+      "name": "composer_delivery_steer_hint",
+      "value": "不中断运行，引导当前方向"
+    },
+    {
+      "name": "composer_delivery_waiting_queue",
+      "value": "已排队"
+    },
+    {
       "name": "composer_editQueuedAria",
       "value": "编辑排队消息"
     },
@@ -1023,6 +1315,30 @@
     {
       "name": "composer_imageCountOne",
       "value": "1 张图片"
+    },
+    {
+      "name": "composer_perm_accept_edits_hint",
+      "value": "自动允许编辑文件，执行命令前询问"
+    },
+    {
+      "name": "composer_perm_always_ask",
+      "value": "每次询问"
+    },
+    {
+      "name": "composer_perm_always_ask_hint",
+      "value": "每次编辑文件或执行命令前都需要确认"
+    },
+    {
+      "name": "composer_perm_auto_hint",
+      "value": "按工作区规则与守护策略自动判断"
+    },
+    {
+      "name": "composer_perm_full_access_hint",
+      "value": "无需询问，直接允许全部编辑与命令"
+    },
+    {
+      "name": "composer_perm_header",
+      "value": "执行权限"
     },
     {
       "name": "composer_placeholder",
@@ -1085,6 +1401,30 @@
       "value": "SSH"
     },
     {
+      "name": "conn_state_connecting",
+      "value": "连接中…"
+    },
+    {
+      "name": "conn_state_e2ee_relay",
+      "value": "端到端加密中继"
+    },
+    {
+      "name": "conn_state_lan_direct",
+      "value": "局域网直连"
+    },
+    {
+      "name": "conn_state_offline",
+      "value": "离线"
+    },
+    {
+      "name": "conn_state_relaying",
+      "value": "中继连接中…"
+    },
+    {
+      "name": "conn_state_ssh_tunnel",
+      "value": "SSH 隧道"
+    },
+    {
       "name": "decision_custom_answer_placeholder",
       "value": "输入自定义回答…"
     },
@@ -1129,6 +1469,10 @@
       "value": "取消路径输入"
     },
     {
+      "name": "dir_choose_workspace",
+      "value": "选择工作区"
+    },
+    {
       "name": "dir_enter_path_a11y",
       "value": "手动输入路径"
     },
@@ -1137,12 +1481,32 @@
       "value": "筛选文件夹或仓库…"
     },
     {
+      "name": "dir_folders_section",
+      "value": "文件夹"
+    },
+    {
       "name": "dir_git_badge",
       "value": "git"
     },
     {
+      "name": "dir_go_action",
+      "value": "前往"
+    },
+    {
       "name": "dir_loading",
       "value": "正在加载目录…"
+    },
+    {
+      "name": "dir_no_matching_folders",
+      "value": "未找到匹配的文件夹"
+    },
+    {
+      "name": "dir_no_subfolders",
+      "value": "当前目录没有子文件夹"
+    },
+    {
+      "name": "dir_open_folder",
+      "value": "打开 %s"
     },
     {
       "name": "dir_parent_a11y",
@@ -1153,8 +1517,84 @@
       "value": "/工作区路径"
     },
     {
+      "name": "dir_pin",
+      "value": "置顶"
+    },
+    {
+      "name": "dir_pinned",
+      "value": "已置顶"
+    },
+    {
+      "name": "dir_repos_section",
+      "value": "代码仓库"
+    },
+    {
+      "name": "effort_desc_high",
+      "value": "更深入的多步推理，适合复杂任务"
+    },
+    {
+      "name": "effort_desc_low",
+      "value": "轻度思考，响应更快"
+    },
+    {
+      "name": "effort_desc_max",
+      "value": "最高推理深度与预算"
+    },
+    {
+      "name": "effort_desc_medium",
+      "value": "速度与推理深度均衡"
+    },
+    {
+      "name": "effort_desc_off",
+      "value": "关闭扩展思考，直接作答"
+    },
+    {
+      "name": "effort_desc_ultra",
+      "value": "超深度推理，适合极难问题"
+    },
+    {
+      "name": "effort_desc_xhigh",
+      "value": "超高推理深度"
+    },
+    {
+      "name": "effort_high",
+      "value": "高"
+    },
+    {
+      "name": "effort_low",
+      "value": "低"
+    },
+    {
+      "name": "effort_max",
+      "value": "极高"
+    },
+    {
+      "name": "effort_medium",
+      "value": "中"
+    },
+    {
+      "name": "effort_off",
+      "value": "关闭"
+    },
+    {
+      "name": "effort_ultra",
+      "value": "极致"
+    },
+    {
+      "name": "effort_xhigh",
+      "value": "超高"
+    },
+    {
+      "name": "effort_xhigh_short",
+      "value": "超高"
+    },
+    {
       "name": "export_copy_action",
       "value": "复制导出内容"
+    },
+    {
+      "name": "export_empty_hint",
+      "value": "请先打开一段对话以导出记录。"
     },
     {
       "name": "export_format_html",
@@ -1181,12 +1621,24 @@
       "value": "包含工具调用"
     },
     {
+      "name": "export_subtitle_meta",
+      "value": "%s · %d 轮 · %s"
+    },
+    {
       "name": "export_title",
       "value": "导出对话记录"
     },
     {
       "name": "files_action_quote",
       "value": "引用"
+    },
+    {
+      "name": "files_back_to_list",
+      "value": "返回"
+    },
+    {
+      "name": "files_binary_readonly_notice",
+      "value": "二进制文件暂不支持在线文本编辑。"
     },
     {
       "name": "files_chunk_binary_tail_locked",
@@ -1209,6 +1661,18 @@
       "value": "加载文件分块失败"
     },
     {
+      "name": "files_code_nowrap",
+      "value": "水平滚动"
+    },
+    {
+      "name": "files_code_wrap",
+      "value": "自动换行"
+    },
+    {
+      "name": "files_confirm_delete",
+      "value": "确认删除「%s」？"
+    },
+    {
       "name": "files_create_as_dir",
       "value": "创建目录"
     },
@@ -1229,6 +1693,26 @@
       "value": "筛选文件…"
     },
     {
+      "name": "files_header_summary",
+      "value": "%s · %d 个文件"
+    },
+    {
+      "name": "files_hide_dotfiles",
+      "value": "隐藏系统目录"
+    },
+    {
+      "name": "files_image_readonly_preview",
+      "value": "图片预览（只读）"
+    },
+    {
+      "name": "files_image_tap_lightbox",
+      "value": "点击图片全屏查看，支持双指缩放"
+    },
+    {
+      "name": "files_image_too_large",
+      "value": "图片文件过大，暂不支持内联预览。"
+    },
+    {
       "name": "files_load_full",
       "value": "加载全文"
     },
@@ -1247,6 +1731,14 @@
     {
       "name": "files_new_path_placeholder",
       "value": "相对路径，例如 src/main.ts"
+    },
+    {
+      "name": "files_no_directory",
+      "value": "未选择目录"
+    },
+    {
+      "name": "files_no_search_matches",
+      "value": "未找到匹配的文件。"
     },
     {
       "name": "files_overwrite_anyway",
@@ -1281,12 +1773,28 @@
       "value": "重新加载文件"
     },
     {
+      "name": "files_root_dir",
+      "value": "根目录"
+    },
+    {
       "name": "files_save_file",
       "value": "保存文件"
     },
     {
+      "name": "files_search_count",
+      "value": "找到 %d 个匹配项"
+    },
+    {
       "name": "files_search_placeholder",
       "value": "筛选工作区文件…"
+    },
+    {
+      "name": "files_show_dotfiles",
+      "value": "显示隐藏项（%d）"
+    },
+    {
+      "name": "files_show_more",
+      "value": "显示更多（%d / %d）"
     },
     {
       "name": "files_showing_full",
@@ -1315,6 +1823,10 @@
     {
       "name": "files_unavailable_scope",
       "value": "当前标签作用域无法访问该文件"
+    },
+    {
+      "name": "files_up_one_level",
+      "value": "返回上一级"
     },
     {
       "name": "git_amend",
@@ -1370,7 +1882,7 @@
     },
     {
       "name": "git_diff_unconfirmed_notice",
-      "value": "并发切换或仅状态刷新导致 Diff 归属待确认。"
+      "value": "变更内容正在同步，如未更新请点击刷新。"
     },
     {
       "name": "git_discard",
@@ -1417,12 +1929,28 @@
       "value": "AI 生成"
     },
     {
+      "name": "git_header_staged_count",
+      "value": "%d 个已暂存文件"
+    },
+    {
+      "name": "git_header_unstaged_count",
+      "value": "%d 个未暂存变更"
+    },
+    {
       "name": "git_loading_staged_diff",
       "value": "正在加载已暂存差异…"
     },
     {
       "name": "git_loading_unstaged_diff",
       "value": "正在加载未暂存差异…"
+    },
+    {
+      "name": "git_mode_staged",
+      "value": "已暂存"
+    },
+    {
+      "name": "git_mode_unstaged",
+      "value": "未暂存"
     },
     {
       "name": "git_pr_body_placeholder",
@@ -1498,11 +2026,27 @@
     },
     {
       "name": "git_staged_unverified",
-      "value": "无法核验当前作用域的已暂存差异"
+      "value": "已暂存变更待同步，请点击刷新重新加载。"
+    },
+    {
+      "name": "git_stash_confirm_body",
+      "value": "将当前工作区的全部未提交修改存入新的 Git Stash，并恢复干净的工作区？"
+    },
+    {
+      "name": "git_stash_confirm_title",
+      "value": "暂存当前更改？"
+    },
+    {
+      "name": "git_stash_failed_toast",
+      "value": "暂存失败，请稍后重试"
     },
     {
       "name": "git_stash_list_title",
       "value": "已保存的暂存"
+    },
+    {
+      "name": "git_stash_no_changes_toast",
+      "value": "工作区没有可暂存的本地更改"
     },
     {
       "name": "git_stash_pop",
@@ -1511,6 +2055,10 @@
     {
       "name": "git_stash_save",
       "value": "储藏变更"
+    },
+    {
+      "name": "git_stash_saved_toast",
+      "value": "已将本地更改存入 Stash"
     },
     {
       "name": "git_stashes_count",
@@ -1526,11 +2074,15 @@
     },
     {
       "name": "git_unstaged_unverified",
-      "value": "无法核验当前作用域的未暂存差异"
+      "value": "未暂存变更待同步，请点击刷新重新加载。"
     },
     {
       "name": "git_working_tree_clean_scope",
       "value": "当前作用域工作区干净无变更"
+    },
+    {
+      "name": "git_working_tree_default",
+      "value": "工作区"
     },
     {
       "name": "handoff_allow_three_way",
@@ -1635,6 +2187,10 @@
     {
       "name": "handoff_untracked_conflict",
       "value": "未跟踪文件冲突不支持三方合并"
+    },
+    {
+      "name": "math_block_label",
+      "value": "公式"
     },
     {
       "name": "model_picker_refresh_a11y",
@@ -1849,6 +2405,22 @@
       "value": "查看变更"
     },
     {
+      "name": "peer_empty_messages",
+      "value": "暂无协作成员消息。"
+    },
+    {
+      "name": "peer_focus_action",
+      "value": "切换主屏"
+    },
+    {
+      "name": "peer_header_meta",
+      "value": "协作代理 · %s"
+    },
+    {
+      "name": "peer_message_placeholder",
+      "value": "给协作代理发消息…"
+    },
+    {
       "name": "peers_empty_notice",
       "value": "当前工作区暂无活跃同伴。"
     },
@@ -2005,8 +2577,20 @@
       "value": "开发脚本"
     },
     {
+      "name": "search_badge_earlier_history",
+      "value": "更早历史"
+    },
+    {
+      "name": "search_badge_remote",
+      "value": "远程主机"
+    },
+    {
       "name": "search_empty_hint",
       "value": "输入关键词即可跨机群全文检索 FTS5 历史对话。"
+    },
+    {
+      "name": "search_hosts_unreachable",
+      "value": "%d 台主机暂不可达"
     },
     {
       "name": "search_no_results",
@@ -2021,24 +2605,16 @@
       "value": "检索远端主机"
     },
     {
+      "name": "search_subtitle_hits",
+      "value": "%d 条结果 · 已查 %d 台远程主机"
+    },
+    {
+      "name": "search_subtitle_hosts",
+      "value": "已配对 %d 台主机"
+    },
+    {
       "name": "search_title",
       "value": "全局搜索"
-    },
-    {
-      "name": "settings_about_encryption",
-      "value": "加密传输"
-    },
-    {
-      "name": "settings_about_encryption_value",
-      "value": "Noise NK · 端到端加密"
-    },
-    {
-      "name": "settings_about_platform",
-      "value": "运行平台"
-    },
-    {
-      "name": "settings_about_platform_value",
-      "value": "HarmonyOS NEXT · ArkUI V2"
     },
     {
       "name": "settings_acp_add_custom",
@@ -2145,24 +2721,12 @@
       "value": "点击选择默认模型"
     },
     {
-      "name": "settings_appearance_a11y_section",
-      "value": "无障碍与显示"
-    },
-    {
       "name": "settings_appearance_dark",
       "value": "深色"
     },
     {
-      "name": "settings_appearance_font_scale_cap",
-      "value": "控件字体缩放上限"
-    },
-    {
       "name": "settings_appearance_light",
       "value": "浅色"
-    },
-    {
-      "name": "settings_appearance_reduced_motion",
-      "value": "减弱动态效果（跟随系统）"
     },
     {
       "name": "settings_appearance_system",
@@ -2231,10 +2795,6 @@
     {
       "name": "settings_general_send_section",
       "value": "代理运行时的默认发送行为"
-    },
-    {
-      "name": "settings_group_about",
-      "value": "关于"
     },
     {
       "name": "settings_group_agents_safety",
@@ -2585,12 +3145,24 @@
       "value": "定时任务与条件定时器触发"
     },
     {
+      "name": "settings_push_synced_count",
+      "value": "已同步至 %d 台主机"
+    },
+    {
       "name": "settings_push_synced_daemons",
       "value": "已同步主机"
     },
     {
       "name": "settings_push_token_label",
       "value": "Push Kit 令牌"
+    },
+    {
+      "name": "settings_push_token_ready",
+      "value": "系统推送令牌已就绪"
+    },
+    {
+      "name": "settings_push_unavailable_hint",
+      "value": "当前环境或模拟器暂不支持系统级 Push Kit 推送，应用内提醒仍正常生效。"
     },
     {
       "name": "settings_readonly_badge",
@@ -2645,6 +3217,18 @@
       "value": "规则动作：%s"
     },
     {
+      "name": "settings_rule_decision_allow",
+      "value": "允许"
+    },
+    {
+      "name": "settings_rule_decision_ask",
+      "value": "询问"
+    },
+    {
+      "name": "settings_rule_decision_deny",
+      "value": "拒绝"
+    },
+    {
       "name": "settings_rule_delete_message",
       "value": "确定要删除匹配“%s”的权限规则吗？"
     },
@@ -2659,6 +3243,18 @@
     {
       "name": "settings_rule_pattern_placeholder",
       "value": "前缀匹配规则（例如 cargo test）"
+    },
+    {
+      "name": "settings_rule_scope_global",
+      "value": "全局"
+    },
+    {
+      "name": "settings_rule_scope_project",
+      "value": "项目"
+    },
+    {
+      "name": "settings_rule_scope_session",
+      "value": "会话"
     },
     {
       "name": "settings_rule_tool_kind_a11y",
@@ -2734,7 +3330,7 @@
     },
     {
       "name": "settings_search_placeholder",
-      "value": "搜索设置（支持中 / 英 / 日三语）…"
+      "value": "搜索设置"
     },
     {
       "name": "settings_send_interrupt",
@@ -2973,6 +3569,10 @@
       "value": "令牌数 · 回合数"
     },
     {
+      "name": "settings_usage_tokens_turns_value",
+      "value": "%s · %d 轮"
+    },
+    {
       "name": "settings_usage_total_cost",
       "value": "估算费用"
     },
@@ -3085,6 +3685,46 @@
       "value": "复制路径"
     },
     {
+      "name": "sidebar_deleteProjectActiveMany",
+      "value": "%d 个活跃对话"
+    },
+    {
+      "name": "sidebar_deleteProjectActiveOne",
+      "value": "1 个活跃对话"
+    },
+    {
+      "name": "sidebar_deleteProjectArchivedMany",
+      "value": "%d 个已归档对话"
+    },
+    {
+      "name": "sidebar_deleteProjectArchivedOne",
+      "value": "1 个已归档对话"
+    },
+    {
+      "name": "sidebar_deleteProjectConfirm",
+      "value": "确定要从 Orbit 中永久移除项目“%s”吗？"
+    },
+    {
+      "name": "sidebar_deleteProjectRunningMany",
+      "value": "将先停止 %d 个运行中的对话。"
+    },
+    {
+      "name": "sidebar_deleteProjectRunningOne",
+      "value": "将先停止 1 个运行中的对话。"
+    },
+    {
+      "name": "sidebar_deleteProjectSummary",
+      "value": "这将同时永久删除其中的 %s。"
+    },
+    {
+      "name": "sidebar_deleteProjectSummaryJoin",
+      "value": "%s 和 %s"
+    },
+    {
+      "name": "sidebar_deleteProjectTitle",
+      "value": "删除项目"
+    },
+    {
       "name": "sidebar_draft",
       "value": "草稿"
     },
@@ -3107,6 +3747,10 @@
     {
       "name": "sidebar_filesCountOne",
       "value": "1 个文件"
+    },
+    {
+      "name": "sidebar_filesOnDiskUntouched",
+      "value": "磁盘上的本地文件不会被删除。"
     },
     {
       "name": "sidebar_filterActiveUnread",
@@ -3193,6 +3837,10 @@
       "value": "在此新建会话"
     },
     {
+      "name": "sidebar_newThreadGroup",
+      "value": "新建分组"
+    },
+    {
       "name": "sidebar_noActiveOrUnread",
       "value": "暂无运行中或未读对话"
     },
@@ -3231,6 +3879,10 @@
     {
       "name": "sidebar_openFolder",
       "value": "打开文件夹"
+    },
+    {
+      "name": "sidebar_organizeThreads",
+      "value": "智能整理对话"
     },
     {
       "name": "sidebar_pairHostAria",
@@ -3359,6 +4011,90 @@
     {
       "name": "sidebar_waitingForApproval",
       "value": "等待审批"
+    },
+    {
+      "name": "sidepanel_discard_and_close",
+      "value": "放弃并关闭"
+    },
+    {
+      "name": "sidepanel_discard_changes",
+      "value": "放弃更改"
+    },
+    {
+      "name": "sidepanel_keep_editing",
+      "value": "继续编辑"
+    },
+    {
+      "name": "sidepanel_tile_automations",
+      "value": "自动化"
+    },
+    {
+      "name": "sidepanel_tile_automations_sub",
+      "value": "定时任务、计时器、目标循环与监控"
+    },
+    {
+      "name": "sidepanel_tile_board",
+      "value": "协作板"
+    },
+    {
+      "name": "sidepanel_tile_board_sub",
+      "value": "共享 BOARD.md 与同工作区协作代理"
+    },
+    {
+      "name": "sidepanel_tile_briefing",
+      "value": "主机简报"
+    },
+    {
+      "name": "sidepanel_tile_briefing_sub",
+      "value": "待确认决策与主机任务动态"
+    },
+    {
+      "name": "sidepanel_tile_files",
+      "value": "文件浏览"
+    },
+    {
+      "name": "sidepanel_tile_files_sub",
+      "value": "浏览目录树、预览与编辑工作区文件"
+    },
+    {
+      "name": "sidepanel_tile_review",
+      "value": "变更审查"
+    },
+    {
+      "name": "sidepanel_tile_review_sub",
+      "value": "查看差异、暂存、Stash 与提交"
+    },
+    {
+      "name": "sidepanel_tile_side_question",
+      "value": "旁路问答"
+    },
+    {
+      "name": "sidepanel_tile_side_question_sub",
+      "value": "不干扰主对话的临时快速提问"
+    },
+    {
+      "name": "sidepanel_tile_subagent",
+      "value": "子代理团队"
+    },
+    {
+      "name": "sidepanel_tile_subagent_sub",
+      "value": "查看子代理进度、引导或归档"
+    },
+    {
+      "name": "sidepanel_tile_terminal",
+      "value": "终端"
+    },
+    {
+      "name": "sidepanel_tile_terminal_sub",
+      "value": "交互式主机 PTY 终端会话"
+    },
+    {
+      "name": "sidepanel_unsaved_message",
+      "value": "当前面板有未保存的编辑内容，现在关闭将丢弃这些更改。"
+    },
+    {
+      "name": "sidepanel_unsaved_title",
+      "value": "放弃未保存的更改？"
     },
     {
       "name": "stage_activity_awaiting_subagents",
@@ -3545,6 +4281,86 @@
       "value": "处理中…"
     },
     {
+      "name": "store_failedRenameProject",
+      "value": "重命名项目失败：%s"
+    },
+    {
+      "name": "store_projectRenamed",
+      "value": "项目已重命名为“%s”"
+    },
+    {
+      "name": "subagent_archive_a11y",
+      "value": "归档子代理"
+    },
+    {
+      "name": "subagent_archive_done",
+      "value": "归档已完成"
+    },
+    {
+      "name": "subagent_crew_counts",
+      "value": "%d 个运行中 · 共 %d 个"
+    },
+    {
+      "name": "subagent_default_role",
+      "value": "子代理"
+    },
+    {
+      "name": "subagent_empty_events",
+      "value": "暂未加载到子代理时间线事件。"
+    },
+    {
+      "name": "subagent_empty_session",
+      "value": "当前会话暂无子代理"
+    },
+    {
+      "name": "subagent_events_meta",
+      "value": "%d 条事件 · %s"
+    },
+    {
+      "name": "subagent_refresh_a11y",
+      "value": "刷新子代理时间线"
+    },
+    {
+      "name": "subagent_status_canceled",
+      "value": "已取消"
+    },
+    {
+      "name": "subagent_status_denied",
+      "value": "已拒绝"
+    },
+    {
+      "name": "subagent_status_done",
+      "value": "已完成"
+    },
+    {
+      "name": "subagent_status_failed",
+      "value": "失败"
+    },
+    {
+      "name": "subagent_status_idle",
+      "value": "空闲"
+    },
+    {
+      "name": "subagent_status_needs_approval",
+      "value": "待审批"
+    },
+    {
+      "name": "subagent_status_working",
+      "value": "运行中"
+    },
+    {
+      "name": "subagent_steer_action",
+      "value": "引导"
+    },
+    {
+      "name": "subagent_steer_guidance_placeholder",
+      "value": "向子代理发送引导指令…"
+    },
+    {
+      "name": "subagent_steer_placeholder",
+      "value": "引导子代理…"
+    },
+    {
       "name": "sync_device_link_qr",
       "value": "设备配对二维码"
     },
@@ -3555,18 +4371,6 @@
     {
       "name": "sync_github_device_flow",
       "value": "使用 GitHub 登录"
-    },
-    {
-      "name": "sync_huks_fallback",
-      "value": "应用沙箱密钥"
-    },
-    {
-      "name": "sync_huks_hardware",
-      "value": "HUKS 硬件级 AES-256"
-    },
-    {
-      "name": "sync_huks_security",
-      "value": "密钥保护"
     },
     {
       "name": "sync_manual_passphrase",
@@ -3593,6 +4397,10 @@
       "value": "关闭终端失败"
     },
     {
+      "name": "terminal_close_pty_a11y",
+      "value": "关闭终端 %s"
+    },
+    {
       "name": "terminal_closed_toast",
       "value": "终端已关闭"
     },
@@ -3611,6 +4419,22 @@
     {
       "name": "terminal_empty_slot",
       "value": "当前槽位暂无活跃终端缓冲区。"
+    },
+    {
+      "name": "terminal_jump_bottom",
+      "value": "回到底部"
+    },
+    {
+      "name": "terminal_kill_confirm_action",
+      "value": "关闭终端"
+    },
+    {
+      "name": "terminal_kill_confirm_body",
+      "value": "确认终止终端会话「%s」？正在运行的前台命令将被中断。"
+    },
+    {
+      "name": "terminal_kill_confirm_title",
+      "value": "关闭终端会话？"
     },
     {
       "name": "terminal_line_placeholder",
@@ -3699,6 +4523,30 @@
     {
       "name": "time_weeksShort",
       "value": "%d周"
+    },
+    {
+      "name": "timeline_type_assistant",
+      "value": "助手"
+    },
+    {
+      "name": "timeline_type_event",
+      "value": "事件"
+    },
+    {
+      "name": "timeline_type_notice",
+      "value": "提示"
+    },
+    {
+      "name": "timeline_type_thinking",
+      "value": "思考"
+    },
+    {
+      "name": "timeline_type_tool",
+      "value": "工具调用"
+    },
+    {
+      "name": "timeline_type_user",
+      "value": "用户"
     },
     {
       "name": "toast_clipboard_empty",

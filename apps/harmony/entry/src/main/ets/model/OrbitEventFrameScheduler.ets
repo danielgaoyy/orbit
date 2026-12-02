@@ -32,6 +32,7 @@ export interface OrbitEventFlushHandler {
   onVisibleGitDirty(hostId: string, cwd: string): void;
   onBackgroundGitDirty(hostId: string, cwd: string): void;
   onVisibleTerminalDirty(hostId: string, slot: number): void;
+  onComposerDraftDirty?(hostId: string, scopeKey: string): void;
   onResync(): void;
 }
 
@@ -77,6 +78,7 @@ export class OrbitEventFrameScheduler {
   private dirtyTimelines: Set<string> = new Set<string>();
   private dirtyGit: Set<string> = new Set<string>();
   private dirtyTerminals: Set<string> = new Set<string>();
+  private dirtyComposerDrafts: Set<string> = new Set<string>();
   private dirtyBriefing: boolean = false;
   private flushScheduled: boolean = false;
   private resyncPending: boolean = false;
@@ -169,6 +171,15 @@ export class OrbitEventFrameScheduler {
           this.dirtyTerminals.add(`${hostId}::${slot}`);
           this.ensureScheduled();
         }
+        return;
+      }
+      if (ev.kind === 'composer_draft_changed') {
+        const hostId = ev.host_id !== undefined ? ev.host_id : '';
+        const scopeKey = ev.scope_key !== undefined ? ev.scope_key : '';
+        if (hostId.length > 0 && scopeKey.length > 0) {
+          this.dirtyComposerDrafts.add(`${hostId}::${scopeKey}`);
+          this.ensureScheduled();
+        }
       }
     } catch (err) {
       orbitLogWarn('OrbitScheduler', 'Malformed core notification payload', err as Object);
@@ -203,6 +214,7 @@ export class OrbitEventFrameScheduler {
     this.dirtyTimelines.clear();
     this.dirtyGit.clear();
     this.dirtyTerminals.clear();
+    this.dirtyComposerDrafts.clear();
   }
 
   private ensureScheduled(): void {
@@ -262,6 +274,10 @@ export class OrbitEventFrameScheduler {
     this.dirtyTerminals.forEach((tm: string): void => {
       terminalsToFlush.push(tm);
     });
+    const draftsToFlush: string[] = [];
+    this.dirtyComposerDrafts.forEach((d: string): void => {
+      draftsToFlush.push(d);
+    });
 
     this.resyncPending = false;
     this.dirtyFleet = false;
@@ -270,6 +286,7 @@ export class OrbitEventFrameScheduler {
     this.dirtyTimelines.clear();
     this.dirtyGit.clear();
     this.dirtyTerminals.clear();
+    this.dirtyComposerDrafts.clear();
 
     if (
       !doResync &&
@@ -278,7 +295,8 @@ export class OrbitEventFrameScheduler {
       hostsToFlush.length === 0 &&
       timelinesToFlush.length === 0 &&
       gitToFlush.length === 0 &&
-      terminalsToFlush.length === 0
+      terminalsToFlush.length === 0 &&
+      draftsToFlush.length === 0
     ) {
       return;
     }
@@ -336,6 +354,17 @@ export class OrbitEventFrameScheduler {
         const normalizedSlot = Number.isFinite(slot) && slot > 0 ? slot : 1;
         if (this.handler.isTerminalScopeVisible(hostId, normalizedSlot)) {
           this.handler.onVisibleTerminalDirty(hostId, normalizedSlot);
+        }
+      }
+
+      if (this.handler.onComposerDraftDirty !== undefined) {
+        for (let i = 0; i < draftsToFlush.length; i++) {
+          const parts = splitScopeKey(draftsToFlush[i]);
+          const hostId = parts[0];
+          const scopeKey = parts[1];
+          if (hostId.length > 0 && scopeKey.length > 0) {
+            this.handler.onComposerDraftDirty(hostId, scopeKey);
+          }
         }
       }
     } finally {

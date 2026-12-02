@@ -4,6 +4,7 @@ import {
 } from '../../model/OrbitTypes';
 import { OrbitStageTurnModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import { OrbitTheme } from '../../theme/OrbitTheme';
 import { ORBIT_COLOR, OrbitTokens, orbitTextMeta, orbitTextMono } from '../../theme/OrbitTokens';
 import { OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls';
 
@@ -83,7 +84,7 @@ export struct StageChangesBar {
           })
         }
         .width('100%')
-        .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
+        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
         .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
         .backgroundColor(ORBIT_COLOR.subtleSurface)
         .borderRadius(OrbitTokens.RADIUS_MD)
@@ -91,18 +92,13 @@ export struct StageChangesBar {
         .alignItems(VerticalAlign.Center)
         .onClick(() => {
           if (this.turn.turnDiffs.length === 1) {
-            this.store.openGitInspector(this.turn.turnDiffs[0].path);
+            this.store.openTurnChangedFile(this.turn.turnDiffs[0].path);
             this.store.triggerHapticPreset('selection');
             return;
           }
-          const duration = this.store.reducedMotion ? 0 : 160;
-          if (duration > 0) {
-            this.getUIContext().animateTo({ duration: duration, curve: Curve.EaseInOut }, () => {
-              this.turn.changesExpanded = !this.turn.changesExpanded;
-            });
-          } else {
+          OrbitTheme.animateDisclosure(this.getUIContext(), this.store.reducedMotion, () => {
             this.turn.changesExpanded = !this.turn.changesExpanded;
-          }
+          });
           this.store.triggerHapticPreset('selection');
         })
 
@@ -128,24 +124,27 @@ export struct StageChangesBar {
                   }
                 }
                 .width('100%')
-                .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
+                .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
                 .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
                 .backgroundColor(ORBIT_COLOR.listCard)
                 .borderRadius(OrbitTokens.RADIUS_SM)
                 .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
                 .alignItems(VerticalAlign.Center)
                 .onClick(() => {
-                  this.store.openGitInspector(diff.path);
+                  this.store.openTurnChangedFile(diff.path);
+                  this.store.triggerHapticPreset('selection');
                 })
               },
               (diff: TurnFileDiffSummaryDto): string => `diff_${diff.path}_${diff.additions}_${diff.deletions}`
             )
           }
           .width('100%')
+          .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
         }
       }
       .width('100%')
       .padding({ top: OrbitTokens.SPACE_XS })
+      .clip(true)
     }
   }
 }

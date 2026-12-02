@@ -80,14 +80,17 @@ export struct AdaptiveWorkspace {
   @Local private isDraggingSidebarWidth: boolean = false;
   @Local private bottomDockHeightVp: number = 112;
   @Local private renderedSidebarVisible: boolean = false;
+  @Local private compactDrawerScrimBlocking: boolean = false;
   @Local private compactDrawerTranslateX: number = -324;
   @Local private drawerScrimOpacity: number = 0;
   @Local private compactDrawerAnimParam: AnimateParam = { duration: 0, curve: Curve.Linear };
   private lastSidebarBreakpoint: string = '';
   private isSwipingCompactDrawer: boolean = false;
+  private isEdgePullingOpenDrawer: boolean = false;
   private compactDrawerPanAxisDecided: boolean = false;
   private compactDrawerDragStartX: number = 0;
   private compactDrawerDragOffsetVp: number = 0;
+  private compactDrawerScrimTimerId: number = -1;
   private sidebarDragStartWidthVp: number = 280;
   private pressedCtrl: boolean = false;
   private pressedMeta: boolean = false;
@@ -105,17 +108,34 @@ export struct AdaptiveWorkspace {
     this.lastSidebarBreakpoint = this.shellStore.breakpoint;
     this.compactDrawerAnimParam = { duration: 0, curve: Curve.Linear };
     this.renderedSidebarVisible = open;
+    this.compactDrawerScrimBlocking = open;
     this.compactDrawerTranslateX = open ? 0 : this.compactDrawerClosedX();
     this.drawerScrimOpacity = open ? 1 : 0;
+  }
+
+  aboutToDisappear(): void {
+    if (this.compactDrawerScrimTimerId !== -1) {
+      clearTimeout(this.compactDrawerScrimTimerId);
+      this.compactDrawerScrimTimerId = -1;
+    }
+  }
+
+  private clearCompactDrawerScrimTimer(): void {
+    if (this.compactDrawerScrimTimerId !== -1) {
+      clearTimeout(this.compactDrawerScrimTimerId);
+      this.compactDrawerScrimTimerId = -1;
+    }
   }
 
   private animateCompactDrawerTo(targetOpen: boolean, releaseVelocity: number = 0): void {
     const targetX = targetOpen ? 0 : this.compactDrawerClosedX();
     const targetAlpha = targetOpen ? 1 : 0;
+    this.clearCompactDrawerScrimTimer();
 
     if (this.shellStore.reducedMotion) {
       this.compactDrawerAnimParam = { duration: 0, curve: Curve.Linear };
       this.renderedSidebarVisible = targetOpen;
+      this.compactDrawerScrimBlocking = targetOpen;
       this.compactDrawerTranslateX = targetX;
       this.drawerScrimOpacity = targetAlpha;
       return;
@@ -129,6 +149,19 @@ export struct AdaptiveWorkspace {
       curve: curves.interpolatingSpring(releaseVelocity, 1, 155, 25)
     };
     this.renderedSidebarVisible = targetOpen;
+    if (targetOpen) {
+      this.compactDrawerScrimBlocking = true;
+    } else {
+      // Keep scrim blocking hits briefly during the close glide so rapid taps do not
+      // bleed through onto Stage controls underneath while the drawer is still sliding out.
+      this.compactDrawerScrimBlocking = true;
+      this.compactDrawerScrimTimerId = setTimeout(() => {
+        this.compactDrawerScrimTimerId = -1;
+        if (!this.renderedSidebarVisible && !this.isSwipingCompactDrawer) {
+          this.compactDrawerScrimBlocking = false;
+        }
+      }, 280);
+    }
     this.compactDrawerTranslateX = targetX;
     this.drawerScrimOpacity = targetAlpha;
   }
@@ -413,14 +446,22 @@ export struct AdaptiveWorkspace {
 
   private modalSheetDetents(): [(SheetSize | Length), (SheetSize | Length)?, (SheetSize | Length)?] {
     const kind = this.store.shellStore.modalRoute?.kind;
-    if (kind === 'rename_workspace') {
-      return [240, SheetSize.MEDIUM];
+    const kbVp = Math.round(this.store.keyboardHeightVp);
+    if (kind === 'rename_workspace' || kind === 'rename_project') {
+      if (kbVp > 0 && this.store.windowWidthVp < OrbitTokens.BP_FOLDABLE_MIN) {
+        const lifted = Math.min(Math.round(this.store.windowHeightVp * 0.9), 268 + kbVp);
+        return [lifted];
+      }
+      return [260, SheetSize.MEDIUM];
     }
     if (
       kind === 'host_settings' ||
       kind === 'image_viewer' ||
       kind === 'diagram_viewer'
     ) {
+      return [SheetSize.LARGE];
+    }
+    if (kbVp > 0 && this.store.windowWidthVp < OrbitTokens.BP_FOLDABLE_MIN) {
       return [SheetSize.LARGE];
     }
     if (
@@ -437,6 +478,18 @@ export struct AdaptiveWorkspace {
     return [SheetSize.LARGE, SheetSize.MEDIUM];
   }
 
+  private stageKeyboardAvoidanceHeightVp(): number {
+    if (
+      this.store.shellStore.isStandardSheetPresented ||
+      this.store.shellStore.isFullScreenPagePresented ||
+      this.store.shellStore.isLightboxPresented ||
+      (this.store.sidePanelStore.isOpen && !this.shellLayout.sidePanelInline)
+    ) {
+      return 0;
+    }
+    return this.store.keyboardHeightVp;
+  }
+
   private modalSheetPreferType(): SheetType {
     return this.store.windowWidthVp >= OrbitTokens.BP_FOLDABLE_MIN
       ? SheetType.CENTER
@@ -448,7 +501,7 @@ export struct AdaptiveWorkspace {
       return '100%';
     }
     const kind = this.store.shellStore.modalRoute?.kind;
-    if (kind === 'rename_workspace') {
+    if (kind === 'rename_workspace' || kind === 'rename_project') {
       return Math.min(400, this.store.windowWidthVp - 48);
     }
     if (
@@ -1344,15 +1397,106 @@ export struct AdaptiveWorkspace {
         right: this.store.safeRightVp
       })
 
-      // Dedicated keyboard avoidance spacer animated inside UIContext.animateTo + UIUtils.applySync
+      // Dedicated keyboard avoidance spacer animated inside UIContext.animateTo + UIUtils.applySync.
+      // Disabled when a foreground modal sheet / cover / compact side-panel sheet owns the IME so
+      // background Stage / OmniComposer never jumps behind the scrim (BUG-003).
       Column()
         .width('100%')
-        .height(this.store.keyboardHeightVp)
+        .height(this.stageKeyboardAvoidanceHeightVp())
         .backgroundColor(this.store.palette.canvas)
     }
     .width('100%')
     .height('100%')
     .backgroundColor(this.store.palette.canvas)
+  }
+
+  private canSwipeOpenCompactDrawer(): boolean {
+    return (
+      this.isCompactLayout() &&
+      !this.renderedSidebarVisible &&
+      !this.store.shellStore.isModalSheetPresented &&
+      !this.store.sidePanelStore.isOpen &&
+      !this.store.showModelPickerSheet &&
+      !this.store.composerOverlayVisible
+    );
+  }
+
+  private handleStageSwipeOpenStart(): void {
+    this.isEdgePullingOpenDrawer = false;
+    this.compactDrawerPanAxisDecided = false;
+    this.compactDrawerDragStartX = this.compactDrawerClosedX();
+    this.compactDrawerDragOffsetVp = this.compactDrawerClosedX();
+  }
+
+  private handleStageSwipeOpenUpdate(offsetX: number, offsetY: number): void {
+    if (!this.canSwipeOpenCompactDrawer()) {
+      return;
+    }
+    if (!this.compactDrawerPanAxisDecided) {
+      const absX = Math.abs(offsetX);
+      const absY = Math.abs(offsetY);
+      if (absX < 10 && absY < 10) {
+        return;
+      }
+      this.compactDrawerPanAxisDecided = true;
+      if (offsetX > 0 && absX > absY * 1.45) {
+        this.isEdgePullingOpenDrawer = true;
+        this.isSwipingCompactDrawer = true;
+        this.clearCompactDrawerScrimTimer();
+        this.compactDrawerScrimBlocking = true;
+        this.store.shellStore.setCompactDrawerSwipeActive(true);
+        this.compactDrawerAnimParam = { duration: 0, curve: Curve.Linear };
+      } else {
+        this.isEdgePullingOpenDrawer = false;
+        return;
+      }
+    }
+    if (!this.isEdgePullingOpenDrawer) {
+      return;
+    }
+    const width = Math.max(240, this.shellLayout.sidebarWidthVp);
+    const closedX = this.compactDrawerClosedX();
+    const clamped = Math.max(closedX, Math.min(0, closedX + offsetX));
+    this.compactDrawerDragOffsetVp = clamped;
+    this.compactDrawerTranslateX = clamped;
+    this.drawerScrimOpacity = Math.max(0, Math.min(1, 1 + clamped / width));
+  }
+
+  private handleStageSwipeOpenEnd(velocityX: number): void {
+    const wasPulling = this.isEdgePullingOpenDrawer;
+    this.isEdgePullingOpenDrawer = false;
+    this.isSwipingCompactDrawer = false;
+    this.compactDrawerPanAxisDecided = false;
+    if (!wasPulling) {
+      return;
+    }
+    this.store.shellStore.setCompactDrawerSwipeActive(false);
+    const width = Math.max(240, this.shellLayout.sidebarWidthVp);
+    const shouldOpen = this.compactDrawerDragOffsetVp > -width * 0.72 || velocityX > 420;
+    const targetX = shouldOpen ? 0 : this.compactDrawerClosedX();
+    const remaining = targetX - this.compactDrawerTranslateX;
+    const normVel = Math.abs(remaining) >= 1
+      ? Math.max(-12, Math.min(12, velocityX / remaining))
+      : 0;
+    if (shouldOpen) {
+      dismissHarmonyKeyboard(this.getUIContext());
+      this.store.shellStore.sidebarOpen = true;
+      this.animateCompactDrawerTo(true, normVel);
+    } else {
+      this.store.shellStore.sidebarOpen = false;
+      this.animateCompactDrawerTo(false, normVel);
+    }
+  }
+
+  private handleStageSwipeOpenCancel(): void {
+    const wasPulling = this.isEdgePullingOpenDrawer;
+    this.isEdgePullingOpenDrawer = false;
+    this.isSwipingCompactDrawer = false;
+    this.compactDrawerPanAxisDecided = false;
+    if (wasPulling) {
+      this.store.shellStore.setCompactDrawerSwipeActive(false);
+      this.animateCompactDrawerTo(false, 0);
+    }
   }
 
   private handleCompactDrawerPanStart(requireHorizontalDominance: boolean): void {
@@ -1433,7 +1577,26 @@ export struct AdaptiveWorkspace {
         // Compact (`sm`) GPU-Composited Native Spring Overlay Drawer (zero relayout, warm FleetSidebar,
         // 120Hz RSNode translateX + synchronized scrim opacity + interactive left-swipe dismiss)
         Stack({ alignContent: Alignment.Start }) {
-          this.renderMainContentHost()
+          Column() {
+            this.renderMainContentHost()
+          }
+          .width('100%')
+          .height('100%')
+          .parallelGesture(
+            PanGesture({ direction: PanDirection.Right, distance: 16 })
+              .onActionStart(() => {
+                this.handleStageSwipeOpenStart();
+              })
+              .onActionUpdate((event: GestureEvent) => {
+                this.handleStageSwipeOpenUpdate(event.offsetX, event.offsetY);
+              })
+              .onActionEnd((event: GestureEvent) => {
+                this.handleStageSwipeOpenEnd(event.velocityX);
+              })
+              .onActionCancel(() => {
+                this.handleStageSwipeOpenCancel();
+              })
+          )
 
           // Edge-to-edge Scrim (GPU opacity synchronized 1:1 with drawer position)
           Column()
@@ -1442,7 +1605,11 @@ export struct AdaptiveWorkspace {
             .backgroundColor(this.store.palette.scrim)
             .opacity(this.drawerScrimOpacity)
             .animation(this.compactDrawerAnimParam)
-            .hitTestBehavior(this.renderedSidebarVisible ? HitTestMode.Block : HitTestMode.None)
+            .hitTestBehavior(
+              this.renderedSidebarVisible || this.compactDrawerScrimBlocking
+                ? HitTestMode.Block
+                : HitTestMode.None
+            )
             .accessibilityLevel(this.renderedSidebarVisible ? 'auto' : 'no')
             .expandSafeArea(
               [SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
@@ -1592,7 +1759,17 @@ export struct AdaptiveWorkspace {
           width: this.modalSheetWidth(),
           dragBar: true,
           showClose: false,
-          backgroundColor: this.modalSheetBgColor()
+          radius: { topLeft: 20, topRight: 20, bottomLeft: 0, bottomRight: 0 },
+          keyboardAvoidMode: SheetKeyboardAvoidMode.NONE,
+          backgroundColor: this.modalSheetBgColor(),
+          onWillDismiss: (action: DismissSheetAction) => {
+            if (action.reason === DismissReason.PRESS_BACK && this.store.keyboardHeightVp > 0) {
+              dismissHarmonyKeyboard(this.getUIContext());
+              return;
+            }
+            dismissHarmonyKeyboard(this.getUIContext());
+            action.dismiss();
+          }
         })
 
       // Full-Screen Native Page Host (Settings aligned with Claude / ChatGPT / HarmonyOS Settings).

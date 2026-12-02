@@ -15,6 +15,7 @@
     "available_providers": [],
     "board_cas_supported": false,
     "client_protocol_version": 0,
+    "composer_draft_sync_supported": false,
     "connection_state": "disconnected",
     "custom_direct_endpoint": null,
     "custom_name": null,

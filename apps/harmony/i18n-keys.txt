@@ -188,3 +188,21 @@ composer.steerAction
 composer.editQueuedAria
 composer.imageCountOne
 composer.imageCountMany
+
+# Sidebar Project Context Menu (Desktop Parity)
+banner.reconnect
+sidebar.newThreadGroup
+sidebar.organizeThreads
+sidebar.deleteProjectTitle
+sidebar.deleteProjectConfirm
+sidebar.deleteProjectSummary
+sidebar.deleteProjectActiveOne
+sidebar.deleteProjectActiveMany
+sidebar.deleteProjectArchivedOne
+sidebar.deleteProjectArchivedMany
+sidebar.deleteProjectSummaryJoin
+sidebar.deleteProjectRunningOne
+sidebar.deleteProjectRunningMany
+sidebar.filesOnDiskUntouched
+store.projectRenamed
+store.failedRenameProject

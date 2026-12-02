@@ -376,6 +376,7 @@ pub(super) fn contracts() -> Result<Vec<(String, Value)>, Box<dyn Error>> {
                 cursor_row: 0,
                 cursor_col: 0,
                 rows_data: vec![],
+                scrollback_lines: vec!["line 1".into()],
             })?,
         ),
     ];

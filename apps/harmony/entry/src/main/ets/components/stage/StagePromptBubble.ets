@@ -1,5 +1,6 @@
 import { PromptBadgeDto } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
   ORBIT_COLOR,
   OrbitTokens,
@@ -215,9 +216,16 @@ export struct StagePromptBubble {
           })
           .constraintSize({ maxWidth: '86%' })
           .alignItems(HorizontalAlign.Start)
+          .clip(true)
           .onClick(() => {
             if (this.isLongPrompt) {
-              this.promptExpanded = !this.promptExpanded;
+              OrbitTheme.animateDisclosure(
+                this.getUIContext(),
+                this.store.shellStore.reducedMotion,
+                () => {
+                  this.promptExpanded = !this.promptExpanded;
+                }
+              );
               this.store.triggerHapticPreset('selection');
               return;
             }

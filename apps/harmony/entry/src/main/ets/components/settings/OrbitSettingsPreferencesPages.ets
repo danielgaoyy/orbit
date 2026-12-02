@@ -527,73 +527,6 @@ export struct OrbitSettingsAppearancePage {
           .borderRadius(OrbitTokens.RADIUS_LG)
           .alignItems(HorizontalAlign.Start)
         }
-
-        ListItem() {
-          OrbitSectionHeader({ title: $r('app.string.settings_appearance_a11y_section') })
-        }
-
-        ListItemGroup() {
-          ListItem() {
-            Row({ space: OrbitTokens.SPACE_SM }) {
-              Text($r('app.string.settings_appearance_reduced_motion'))
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                .layoutWeight(1)
-              Text(
-                this.store.shellStore.reducedMotion
-                  ? $r('app.string.settings_state_enabled')
-                  : $r('app.string.settings_state_off')
-              )
-                .attributeModifier(
-                  orbitTextMono(
-                    this.store.shellStore.reducedMotion
-                      ? this.store.palette.accentPrimary
-                      : this.store.palette.fgMuted
-                  )
-                )
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-            }
-            .width('100%')
-            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-            .padding({
-              left: OrbitTokens.SPACE_LG,
-              right: OrbitTokens.SPACE_LG,
-              top: OrbitTokens.SPACE_SM,
-              bottom: OrbitTokens.SPACE_SM
-            })
-            .alignItems(VerticalAlign.Center)
-          }
-
-          ListItem() {
-            Row({ space: OrbitTokens.SPACE_SM }) {
-              Text($r('app.string.settings_appearance_font_scale_cap'))
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                .layoutWeight(1)
-              Text(`${OrbitTokens.MAX_FONT_SCALE_CHROME}x`)
-                .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-            }
-            .width('100%')
-            .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-            .padding({
-              left: OrbitTokens.SPACE_LG,
-              right: OrbitTokens.SPACE_LG,
-              top: OrbitTokens.SPACE_SM,
-              bottom: OrbitTokens.SPACE_SM
-            })
-            .alignItems(VerticalAlign.Center)
-          }
-        }
-        .backgroundColor(this.store.palette.listCard)
-        .borderRadius(OrbitTokens.RADIUS_LG)
-        .clip(true)
-        .divider({
-          strokeWidth: OrbitTokens.HAIRLINE,
-          color: this.store.palette.hairline,
-          startMargin: OrbitTokens.SPACE_LG,
-          endMargin: OrbitTokens.SPACE_LG
-        })
       }
       .width('100%')
       .height('100%')
@@ -738,6 +671,30 @@ export struct OrbitSettingsNotificationsPage {
     });
   }
 
+  private localizedPushStatusMessage(): ResourceStr {
+    const raw = this.store.pushStatusMessage.trim();
+    const lower = raw.toLowerCase();
+    if (lower === 'push kit token ready') {
+      return $r('app.string.settings_push_token_ready');
+    }
+    if (lower.startsWith('synced to ')) {
+      return $r('app.string.settings_push_synced_count', this.store.pushSyncedHostIds.length);
+    }
+    if (
+      lower.includes('push kit') ||
+      lower.includes('gettoken') ||
+      lower.includes('client id') ||
+      lower.includes('clientid') ||
+      lower.includes('application identity') ||
+      lower.includes('1000900') ||
+      lower.includes('invalid parameter') ||
+      lower.includes('not configured')
+    ) {
+      return $r('app.string.settings_push_unavailable_hint');
+    }
+    return raw;
+  }
+
   private updatePushPrefField(binding: OrbitSettingsControlBinding, field: string, nextVal: boolean): void {
     if (!this.isActionBindingActive(binding)) {
       return;
@@ -796,7 +753,7 @@ export struct OrbitSettingsNotificationsPage {
             .width('100%')
 
             if (this.store.pushStatusMessage.length > 0) {
-              Text(this.store.pushStatusMessage)
+              Text(this.localizedPushStatusMessage())
                 .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
                 .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                 .width('100%')

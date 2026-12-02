@@ -548,6 +548,70 @@ pub enum FfiCoreEvent {
         host_id: String,
         slot: u8,
     },
+    ComposerDraftChanged {
+        revision: u64,
+        host_id: String,
+        scope_key: String,
+    },
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiComposerDraftConfig {
+    pub provider: Option<FfiProviderKind>,
+    pub acp_agent_id: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<FfiReasoningEffort>,
+    pub fast_mode: Option<bool>,
+    pub mode: Option<FfiSessionMode>,
+}
+
+impl From<FfiComposerDraftConfig> for orbit_protocol::ComposerDraftConfig {
+    fn from(v: FfiComposerDraftConfig) -> Self {
+        Self {
+            provider: v.provider.map(Into::into),
+            acp_agent_id: v.acp_agent_id,
+            model: v.model,
+            effort: v.effort.map(Into::into),
+            fast_mode: v.fast_mode,
+            mode: v.mode.map(Into::into),
+        }
+    }
+}
+
+impl From<orbit_protocol::ComposerDraftConfig> for FfiComposerDraftConfig {
+    fn from(v: orbit_protocol::ComposerDraftConfig) -> Self {
+        Self {
+            provider: v.provider.map(Into::into),
+            acp_agent_id: v.acp_agent_id,
+            model: v.model,
+            effort: v.effort.map(Into::into),
+            fast_mode: v.fast_mode,
+            mode: v.mode.map(Into::into),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiComposerDraftState {
+    pub scope_key: String,
+    pub text: String,
+    pub config: Option<FfiComposerDraftConfig>,
+    pub revision: u64,
+    pub updated_at_ms: i64,
+    pub origin_client_id: Option<String>,
+}
+
+impl From<orbit_protocol::ComposerDraftState> for FfiComposerDraftState {
+    fn from(v: orbit_protocol::ComposerDraftState) -> Self {
+        Self {
+            scope_key: v.scope_key,
+            text: v.text,
+            config: v.config.map(Into::into),
+            revision: v.revision,
+            updated_at_ms: v.updated_at_ms,
+            origin_client_id: v.origin_client_id,
+        }
+    }
 }
 
 #[uniffi::export(with_foreign)]
@@ -593,6 +657,15 @@ impl CoreEventSubscriber for BridgeSubscriber {
                 revision,
                 host_id,
                 slot,
+            },
+            CoreNotification::ComposerDraftChanged {
+                revision,
+                host_id,
+                scope_key,
+            } => FfiCoreEvent::ComposerDraftChanged {
+                revision,
+                host_id,
+                scope_key,
             },
         };
         self.foreign.on_core_event(mapped);
@@ -5951,6 +6024,58 @@ impl OrbitMobileCore {
     ) {
         self.inner
             .set_agent_config(&host_id, &agent_id, model, effort.map(Into::into));
+    }
+
+    pub fn set_agent_config_with_fast_mode(
+        &self,
+        host_id: String,
+        agent_id: String,
+        model: Option<String>,
+        effort: Option<FfiReasoningEffort>,
+        fast_mode: Option<bool>,
+    ) {
+        self.inner.set_agent_config_with_fast_mode(
+            &host_id,
+            &agent_id,
+            model,
+            effort.map(Into::into),
+            fast_mode,
+        );
+    }
+
+    pub fn sync_composer_draft(
+        &self,
+        host_id: String,
+        scope_key: String,
+        text: String,
+        config: Option<FfiComposerDraftConfig>,
+        immediate: bool,
+    ) {
+        self.inner.sync_composer_draft(
+            &host_id,
+            &scope_key,
+            &text,
+            config.map(Into::into),
+            immediate,
+        );
+    }
+
+    pub fn synced_composer_draft(
+        &self,
+        host_id: String,
+        scope_key: String,
+    ) -> Option<FfiComposerDraftState> {
+        self.inner
+            .synced_composer_draft(&host_id, &scope_key)
+            .map(Into::into)
+    }
+
+    pub fn list_synced_composer_drafts(&self, host_id: String) -> Vec<FfiComposerDraftState> {
+        self.inner
+            .list_synced_composer_drafts(&host_id)
+            .into_iter()
+            .map(Into::into)
+            .collect()
     }
 
     pub fn set_agent_fast_mode(&self, host_id: String, agent_id: String, fast_mode: bool) {

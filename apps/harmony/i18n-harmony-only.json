@@ -694,21 +694,6 @@
     "zh-CN": "使用 GitHub 登录",
     "ja": "GitHub でサインイン"
   },
-  "sync_huks_security": {
-    "en": "Key Protection",
-    "zh-CN": "密钥保护",
-    "ja": "鍵保護"
-  },
-  "sync_huks_hardware": {
-    "en": "HUKS Hardware AES-256",
-    "zh-CN": "HUKS 硬件级 AES-256",
-    "ja": "HUKS ハードウェア AES-256"
-  },
-  "sync_huks_fallback": {
-    "en": "App Sandbox Key",
-    "zh-CN": "应用沙箱密钥",
-    "ja": "アプリサンドボックス鍵"
-  },
   "push_title": {
     "en": "Push Kit & Notifications",
     "zh-CN": "推送与通知",
@@ -2020,9 +2005,9 @@
     "ja": "Git レビューを更新"
   },
   "git_diff_unconfirmed_notice": {
-    "en": "A concurrent mode switch or status-only refresh left diff ownership unconfirmed.",
-    "zh-CN": "并发切换或仅状态刷新导致 Diff 归属待确认。",
-    "ja": "並列切替または状態更新により Diff の帰属が未確定です。"
+    "en": "Working tree diff is refreshing. Tap Refresh if it does not update.",
+    "zh-CN": "变更内容正在同步，如未更新请点击刷新。",
+    "ja": "差分を更新中です。反映されない場合は更新をタップしてください。"
   },
   "git_refresh_diff": {
     "en": "Refresh Diff",
@@ -2110,9 +2095,9 @@
     "ja": "BOARD.md を更新"
   },
   "board_editor_placeholder": {
-    "en": "## Goal\n\n## Contracts",
-    "zh-CN": "## 目标\n\n## 契约",
-    "ja": "## 目標\n\n## 契約"
+    "en": "## Goal\n\n## Contracts\n\n## Findings",
+    "zh-CN": "## 目标\n\n## 接口契约\n\n## 关键发现",
+    "ja": "## 目標\n\n## 契約\n\n## 知見"
   },
   "board_recent_activity": {
     "en": "Recent Activity",
@@ -2240,34 +2225,14 @@
     "ja": "未ステージ差分を読み込み中…"
   },
   "git_staged_unverified": {
-    "en": "Staged diff could not be verified for this scope",
-    "zh-CN": "无法核验当前作用域的已暂存差异",
-    "ja": "このスコープのステージ済み差分を確認できませんでした"
+    "en": "Staged diff is temporarily out of sync — tap Refresh to reload.",
+    "zh-CN": "已暂存变更待同步，请点击刷新重新加载。",
+    "ja": "ステージ済み差分が未同期です。更新をタップして再読み込みしてください。"
   },
   "git_unstaged_unverified": {
-    "en": "Unstaged diff could not be verified for this scope",
-    "zh-CN": "无法核验当前作用域的未暂存差异",
-    "ja": "このスコープの未ステージ差分を確認できませんでした"
-  },
-  "settings_about_encryption": {
-    "en": "Encryption",
-    "zh-CN": "加密传输",
-    "ja": "暗号化"
-  },
-  "settings_about_encryption_value": {
-    "en": "Noise NK · E2EE",
-    "zh-CN": "Noise NK · 端到端加密",
-    "ja": "Noise NK · E2EE"
-  },
-  "settings_about_platform": {
-    "en": "Platform",
-    "zh-CN": "运行平台",
-    "ja": "プラットフォーム"
-  },
-  "settings_about_platform_value": {
-    "en": "HarmonyOS NEXT · ArkUI V2",
-    "zh-CN": "HarmonyOS NEXT · ArkUI V2",
-    "ja": "HarmonyOS NEXT · ArkUI V2"
+    "en": "Unstaged diff is temporarily out of sync — tap Refresh to reload.",
+    "zh-CN": "未暂存变更待同步，请点击刷新重新加载。",
+    "ja": "未ステージ差分が未同期です。更新をタップして再読み込みしてください。"
   },
   "settings_acp_add_custom": {
     "en": "Add Custom ACP Agent",
@@ -2364,30 +2329,15 @@
     "zh-CN": "主机已安装提供商",
     "ja": "ホストのプロバイダー"
   },
-  "settings_appearance_a11y_section": {
-    "en": "Accessibility & Display",
-    "zh-CN": "无障碍与显示",
-    "ja": "アクセシビリティと表示"
-  },
   "settings_appearance_dark": {
     "en": "Dark",
     "zh-CN": "深色",
     "ja": "ダーク"
   },
-  "settings_appearance_font_scale_cap": {
-    "en": "Chrome Font Scale Cap",
-    "zh-CN": "控件字体缩放上限",
-    "ja": "UI 文字拡大上限"
-  },
   "settings_appearance_light": {
     "en": "Light",
     "zh-CN": "浅色",
     "ja": "ライト"
-  },
-  "settings_appearance_reduced_motion": {
-    "en": "Reduced Motion (System)",
-    "zh-CN": "减弱动态效果（跟随系统）",
-    "ja": "視差効果を減らす（システム）"
   },
   "settings_appearance_system": {
     "en": "System",
@@ -2468,11 +2418,6 @@
     "en": "Default Send Behavior While Running",
     "zh-CN": "代理运行时的默认发送行为",
     "ja": "実行中のデフォルト送信動作"
-  },
-  "settings_group_about": {
-    "en": "About",
-    "zh-CN": "关于",
-    "ja": "このアプリについて"
   },
   "settings_group_agents_safety": {
     "en": "Agents & Safety",
@@ -3055,9 +3000,9 @@
     "ja": "一致する設定が見つかりません。"
   },
   "settings_search_placeholder": {
-    "en": "Search settings (EN / 中文 / 日本語)…",
-    "zh-CN": "搜索设置（支持中 / 英 / 日三语）…",
-    "ja": "設定を検索（日 / 英 / 中 対応）…"
+    "en": "Search settings",
+    "zh-CN": "搜索设置",
+    "ja": "設定を検索"
   },
   "settings_send_interrupt": {
     "en": "Interrupt & Send",
@@ -3799,11 +3744,6 @@
     "zh-CN": "刷新共享黑板",
     "ja": "ボードを更新"
   },
-  "board_editor_placeholder": {
-    "en": "## Goal\n\n## Contracts\n\n## Findings",
-    "zh-CN": "## 目标\n\n## 接口契约\n\n## 关键发现",
-    "ja": "## 目標\n\n## 契約\n\n## 知見"
-  },
   "board_peer_handle_placeholder": {
     "en": "Optional @handle (e.g. reviewer)",
     "zh-CN": "可选 @代号（如 reviewer）",
@@ -4023,5 +3963,1040 @@
     "en": "Autonomous goal running",
     "zh-CN": "自主目标运行中",
     "ja": "自律ゴール実行中"
+  },
+  "action_collapse": {
+    "en": "Collapse",
+    "zh-CN": "收起",
+    "ja": "折りたたむ"
+  },
+  "action_expand": {
+    "en": "Expand",
+    "zh-CN": "展开",
+    "ja": "展開"
+  },
+  "action_saving": {
+    "en": "Saving…",
+    "zh-CN": "保存中…",
+    "ja": "保存中…"
+  },
+  "archived_delete_a11y": {
+    "en": "Delete session permanently",
+    "zh-CN": "永久删除此会话",
+    "ja": "セッションを完全に削除"
+  },
+  "archived_delete_message": {
+    "en": "This permanently deletes the archived session transcript from the host.",
+    "zh-CN": "此操作将从主机永久删除该已归档会话及全部记录，无法恢复。",
+    "ja": "ホストからこのアーカイブ済みセッションと履歴を完全に削除します。"
+  },
+  "archived_delete_title": {
+    "en": "Delete \"%s\"?",
+    "zh-CN": "删除「%s」？",
+    "ja": "「%s」を削除しますか？"
+  },
+  "archived_empty_hint": {
+    "en": "Archived conversations appear here so you can restore or delete them anytime.",
+    "zh-CN": "已归档的对话会显示在这里，你可以随时恢复或彻底删除。",
+    "ja": "アーカイブされた会話がここに表示され、いつでも復元または削除できます。"
+  },
+  "archived_empty_title": {
+    "en": "No archived sessions",
+    "zh-CN": "暂无已归档会话",
+    "ja": "アーカイブ済みセッションはありません"
+  },
+  "archived_restore_action": {
+    "en": "Restore",
+    "zh-CN": "恢复",
+    "ja": "復元"
+  },
+  "archived_search_placeholder": {
+    "en": "Search archived sessions…",
+    "zh-CN": "搜索已归档会话…",
+    "ja": "アーカイブ済みセッションを検索…"
+  },
+  "archived_subtitle_count": {
+    "en": "%d archived on current host",
+    "zh-CN": "当前主机共 %d 条已归档",
+    "ja": "現在のホストに %d 件アーカイブ済み"
+  },
+  "archived_title": {
+    "en": "Archived Sessions",
+    "zh-CN": "已归档会话",
+    "ja": "アーカイブ済みセッション"
+  },
+  "automations_action_cancel_run": {
+    "en": "Cancel Run",
+    "zh-CN": "取消运行",
+    "ja": "実行をキャンセル"
+  },
+  "automations_action_fire_now": {
+    "en": "Fire Now",
+    "zh-CN": "立即触发",
+    "ja": "今すぐ実行"
+  },
+  "automations_action_pause": {
+    "en": "Pause",
+    "zh-CN": "暂停",
+    "ja": "一時停止"
+  },
+  "automations_action_resume": {
+    "en": "Resume",
+    "zh-CN": "继续",
+    "ja": "再開"
+  },
+  "automations_action_run": {
+    "en": "Run",
+    "zh-CN": "运行",
+    "ja": "実行"
+  },
+  "automations_action_runs": {
+    "en": "History",
+    "zh-CN": "记录",
+    "ja": "履歴"
+  },
+  "automations_action_stop": {
+    "en": "Stop",
+    "zh-CN": "停止",
+    "ja": "停止"
+  },
+  "automations_delete_schedule_message": {
+    "en": "This will remove the schedule from this host and stop future runs.",
+    "zh-CN": "删除后将从当前主机移除该定时任务，并停止后续执行。",
+    "ja": "このホストからスケジュールを削除し、今後の実行を停止します。"
+  },
+  "automations_delete_schedule_title": {
+    "en": "Delete schedule \"%s\"?",
+    "zh-CN": "删除定时任务「%s」？",
+    "ja": "スケジュール「%s」を削除しますか？"
+  },
+  "automations_empty_goals_sub": {
+    "en": "Autonomous goal loops on this host will appear here.",
+    "zh-CN": "当前主机上的自主目标循环会显示在这里。",
+    "ja": "このホスト上の自律ゴールループがここに表示されます。"
+  },
+  "automations_empty_goals_title": {
+    "en": "No active goals",
+    "zh-CN": "暂无运行中的目标",
+    "ja": "アクティブなゴールはありません"
+  },
+  "automations_empty_monitors_sub": {
+    "en": "Watch live command streams, logs, or HTTP health endpoints.",
+    "zh-CN": "可监听命令输出流、日志文件或 HTTP 健康检查接口。",
+    "ja": "コマンド出力ストリーム、ログ、HTTP ヘルスチェックを監視できます。"
+  },
+  "automations_empty_monitors_title": {
+    "en": "No active monitors",
+    "zh-CN": "暂无活跃监控",
+    "ja": "アクティブなモニターはありません"
+  },
+  "automations_empty_schedules_sub": {
+    "en": "Create a cron schedule on this host.",
+    "zh-CN": "可在当前主机创建 Cron 定时任务。",
+    "ja": "このホストに Cron スケジュールを作成できます。"
+  },
+  "automations_empty_schedules_title": {
+    "en": "No schedules yet",
+    "zh-CN": "暂无定时任务",
+    "ja": "スケジュールはまだありません"
+  },
+  "automations_empty_timers_sub": {
+    "en": "Conditional timers armed on this host will appear here.",
+    "zh-CN": "当前主机已设置的条件计时器会显示在这里。",
+    "ja": "このホストに設定された条件付きタイマーがここに表示されます。"
+  },
+  "automations_empty_timers_title": {
+    "en": "No timers",
+    "zh-CN": "暂无计时器",
+    "ja": "タイマーはありません"
+  },
+  "automations_empty_workflows_sub": {
+    "en": "Batch fan-out, DAG pipelines, and arenas on this host appear here.",
+    "zh-CN": "当前主机的批量扇出、DAG 流水线与对比运行将显示在这里。",
+    "ja": "このホスト上のバッチ実行、DAG パイプライン、アリーナが表示されます。"
+  },
+  "automations_empty_workflows_title": {
+    "en": "No workflow runs",
+    "zh-CN": "暂无工作流运行记录",
+    "ja": "ワークフロー実行はありません"
+  },
+  "automations_goal_iteration": {
+    "en": "Iteration %d / %d",
+    "zh-CN": "第 %d / %d 轮",
+    "ja": "イテレーション %d / %d"
+  },
+  "automations_goal_min_iter_toast": {
+    "en": "Max iterations must be at least 1",
+    "zh-CN": "最大轮次不能小于 1",
+    "ja": "最大イテレーション数は 1 以上にしてください"
+  },
+  "automations_goals_count": {
+    "en": "%d goal(s)",
+    "zh-CN": "%d 个目标",
+    "ja": "%d 件のゴール"
+  },
+  "automations_monitor_kind_cmd": {
+    "en": "Command",
+    "zh-CN": "命令流",
+    "ja": "コマンド"
+  },
+  "automations_monitor_kind_log": {
+    "en": "Log File",
+    "zh-CN": "日志文件",
+    "ja": "ログファイル"
+  },
+  "automations_monitors_count": {
+    "en": "%d monitor(s)",
+    "zh-CN": "%d 个监控",
+    "ja": "%d 件のモニター"
+  },
+  "automations_new_schedule": {
+    "en": "New Schedule",
+    "zh-CN": "新建定时",
+    "ja": "新規スケジュール"
+  },
+  "automations_schedule_runs_suffix": {
+    "en": "· %d run(s)",
+    "zh-CN": "· 已运行 %d 次",
+    "ja": "· %d 回実行"
+  },
+  "automations_schedules_count": {
+    "en": "%d configured",
+    "zh-CN": "已配置 %d 项",
+    "ja": "%d 件設定済み"
+  },
+  "automations_status_active": {
+    "en": "Active",
+    "zh-CN": "运行中",
+    "ja": "有効"
+  },
+  "automations_status_armed": {
+    "en": "Armed",
+    "zh-CN": "已就绪",
+    "ja": "待機中"
+  },
+  "automations_status_canceled": {
+    "en": "Canceled",
+    "zh-CN": "已取消",
+    "ja": "キャンセル済み"
+  },
+  "automations_status_failed": {
+    "en": "Failed",
+    "zh-CN": "失败",
+    "ja": "失敗"
+  },
+  "automations_status_paused": {
+    "en": "Paused",
+    "zh-CN": "已暂停",
+    "ja": "一時停止"
+  },
+  "automations_status_pending": {
+    "en": "Pending",
+    "zh-CN": "排队中",
+    "ja": "保留中"
+  },
+  "automations_status_running": {
+    "en": "Running",
+    "zh-CN": "执行中",
+    "ja": "実行中"
+  },
+  "automations_status_stopped": {
+    "en": "Stopped",
+    "zh-CN": "已停止",
+    "ja": "停止済み"
+  },
+  "automations_status_succeeded": {
+    "en": "Succeeded",
+    "zh-CN": "已完成",
+    "ja": "成功"
+  },
+  "automations_status_triggered": {
+    "en": "Triggered",
+    "zh-CN": "已触发",
+    "ja": "トリガー済み"
+  },
+  "automations_status_unknown": {
+    "en": "Unknown",
+    "zh-CN": "未知",
+    "ja": "不明"
+  },
+  "automations_status_verifying": {
+    "en": "Verifying",
+    "zh-CN": "校验中",
+    "ja": "検証中"
+  },
+  "automations_summary_counts": {
+    "en": "%d sched · %d timer · %d goal · %d mon · %d wf",
+    "zh-CN": "%d 定时 · %d 计时 · %d 目标 · %d 监控 · %d 工作流",
+    "ja": "定期 %d · タイマー %d · ゴール %d · 監視 %d · WF %d"
+  },
+  "automations_timer_cancel_on_reply": {
+    "en": "Cancel on Reply",
+    "zh-CN": "收到回复时取消",
+    "ja": "返信時にキャンセル"
+  },
+  "automations_timer_min_seconds_toast": {
+    "en": "Duration must be at least 10 seconds",
+    "zh-CN": "计时时长不能少于 10 秒",
+    "ja": "タイマー時間は 10 秒以上を指定してください"
+  },
+  "automations_timer_mins_left": {
+    "en": "%dm left",
+    "zh-CN": "剩余 %d 分",
+    "ja": "残り %d 分"
+  },
+  "automations_timer_mins_secs_left": {
+    "en": "%dm %ds left",
+    "zh-CN": "剩余 %d 分 %d 秒",
+    "ja": "残り %d 分 %d 秒"
+  },
+  "automations_timer_secs_left": {
+    "en": "%ds left",
+    "zh-CN": "剩余 %d 秒",
+    "ja": "残り %d 秒"
+  },
+  "automations_timer_unconditional": {
+    "en": "Unconditional",
+    "zh-CN": "到期必触发",
+    "ja": "無条件で実行"
+  },
+  "automations_timers_count": {
+    "en": "%d armed · %d total",
+    "zh-CN": "%d 个待触发 · 共 %d 个",
+    "ja": "待機中 %d · 合計 %d"
+  },
+  "automations_workflows_count": {
+    "en": "%d run(s)",
+    "zh-CN": "%d 次运行",
+    "ja": "%d 件の実行"
+  },
+  "board_revision_header": {
+    "en": "Revision #%d%s",
+    "zh-CN": "版本 #%d%s",
+    "ja": "リビジョン #%d%s"
+  },
+  "board_shared_default_title": {
+    "en": "Shared Board",
+    "zh-CN": "共享协作板",
+    "ja": "共有ボード"
+  },
+  "briefing_tab_all_clear": {
+    "en": "All clear — no pending decisions or active runs on this host",
+    "zh-CN": "一切正常，当前主机暂无待处理事项或运行任务",
+    "ja": "保留中の判断や実行中のタスクはありません"
+  },
+  "briefing_tab_counts": {
+    "en": "%d waiting · %d running · %d done",
+    "zh-CN": "%d 待决策 · %d 运行中 · %d 已完成",
+    "ja": "待機 %d · 実行中 %d · 完了 %d"
+  },
+  "briefing_tab_header": {
+    "en": "Briefing · %s",
+    "zh-CN": "简报 · %s",
+    "ja": "ブリーフィング · %s"
+  },
+  "briefing_tab_workers_section": {
+    "en": "Host Activity (%d)",
+    "zh-CN": "主机任务动态（%d）",
+    "ja": "ホストのアクティビティ (%d)"
+  },
+  "composer_delivery_header": {
+    "en": "Delivery Mode",
+    "zh-CN": "消息发送方式",
+    "ja": "送信モード"
+  },
+  "composer_delivery_interrupt_hint": {
+    "en": "Stop current output and apply immediately",
+    "zh-CN": "打断当前输出并立即处理",
+    "ja": "現在の出力を中断して即座に適用"
+  },
+  "composer_delivery_queue_hint": {
+    "en": "Send automatically after current turn finishes",
+    "zh-CN": "等当前轮次完成后自动发送",
+    "ja": "現在のターン終了後に自動送信"
+  },
+  "composer_delivery_steer_hint": {
+    "en": "Guide the active run without interrupting",
+    "zh-CN": "不中断运行，引导当前方向",
+    "ja": "中断せずに実行中の方向を誘導"
+  },
+  "composer_delivery_waiting_queue": {
+    "en": "Queued",
+    "zh-CN": "已排队",
+    "ja": "キュー待機中"
+  },
+  "composer_perm_accept_edits_hint": {
+    "en": "Auto-approve file edits; ask before shell commands",
+    "zh-CN": "自动允许编辑文件，执行命令前询问",
+    "ja": "ファイル編集を自動許可し、コマンド実行前に確認"
+  },
+  "composer_perm_always_ask": {
+    "en": "Always Ask",
+    "zh-CN": "每次询问",
+    "ja": "毎回確認"
+  },
+  "composer_perm_always_ask_hint": {
+    "en": "Ask for approval before edits or commands",
+    "zh-CN": "每次编辑文件或执行命令前都需要确认",
+    "ja": "編集やコマンド実行のたびに確認"
+  },
+  "composer_perm_auto_hint": {
+    "en": "Follow workspace rules and Guardian policy",
+    "zh-CN": "按工作区规则与守护策略自动判断",
+    "ja": "ワークスペース規則とガーディアン方針に従う"
+  },
+  "composer_perm_full_access_hint": {
+    "en": "Allow edits and commands without prompting",
+    "zh-CN": "无需询问，直接允许全部编辑与命令",
+    "ja": "確認なしで編集とコマンドをすべて許可"
+  },
+  "composer_perm_header": {
+    "en": "Execution Permissions",
+    "zh-CN": "执行权限",
+    "ja": "実行権限"
+  },
+  "conn_state_connecting": {
+    "en": "Connecting…",
+    "zh-CN": "连接中…",
+    "ja": "接続中…"
+  },
+  "conn_state_e2ee_relay": {
+    "en": "E2EE Relay",
+    "zh-CN": "端到端加密中继",
+    "ja": "E2EE リレー"
+  },
+  "conn_state_lan_direct": {
+    "en": "LAN Direct",
+    "zh-CN": "局域网直连",
+    "ja": "LAN 直接接続"
+  },
+  "conn_state_offline": {
+    "en": "Offline",
+    "zh-CN": "离线",
+    "ja": "オフライン"
+  },
+  "conn_state_relaying": {
+    "en": "Relaying…",
+    "zh-CN": "中继连接中…",
+    "ja": "リレー接続中…"
+  },
+  "conn_state_ssh_tunnel": {
+    "en": "SSH Tunnel",
+    "zh-CN": "SSH 隧道",
+    "ja": "SSH トンネル"
+  },
+  "dir_choose_workspace": {
+    "en": "Choose Workspace",
+    "zh-CN": "选择工作区",
+    "ja": "ワークスペースを選択"
+  },
+  "dir_folders_section": {
+    "en": "Folders",
+    "zh-CN": "文件夹",
+    "ja": "フォルダ"
+  },
+  "dir_go_action": {
+    "en": "Go",
+    "zh-CN": "前往",
+    "ja": "移動"
+  },
+  "dir_no_matching_folders": {
+    "en": "No matching folders",
+    "zh-CN": "未找到匹配的文件夹",
+    "ja": "一致するフォルダがありません"
+  },
+  "dir_no_subfolders": {
+    "en": "No subfolders in this directory",
+    "zh-CN": "当前目录没有子文件夹",
+    "ja": "このディレクトリにサブフォルダはありません"
+  },
+  "dir_open_folder": {
+    "en": "Open %s",
+    "zh-CN": "打开 %s",
+    "ja": "%s を開く"
+  },
+  "dir_pin": {
+    "en": "Pin",
+    "zh-CN": "置顶",
+    "ja": "ピン留め"
+  },
+  "dir_pinned": {
+    "en": "Pinned",
+    "zh-CN": "已置顶",
+    "ja": "ピン留め済み"
+  },
+  "dir_repos_section": {
+    "en": "Repositories",
+    "zh-CN": "代码仓库",
+    "ja": "リポジトリ"
+  },
+  "effort_desc_high": {
+    "en": "Deep multi-step reasoning for complex tasks",
+    "zh-CN": "更深入的多步推理，适合复杂任务",
+    "ja": "複雑なタスク向けの深い推論"
+  },
+  "effort_desc_low": {
+    "en": "Fast responses with light reasoning",
+    "zh-CN": "轻度思考，响应更快",
+    "ja": "軽量な推論で高速応答"
+  },
+  "effort_desc_max": {
+    "en": "Maximum reasoning budget available",
+    "zh-CN": "最高推理深度与预算",
+    "ja": "利用可能な最大の推論深度"
+  },
+  "effort_desc_medium": {
+    "en": "Balanced speed and reasoning depth",
+    "zh-CN": "速度与推理深度均衡",
+    "ja": "速度と推論深度のバランス"
+  },
+  "effort_desc_off": {
+    "en": "Direct reply with thinking disabled",
+    "zh-CN": "关闭扩展思考，直接作答",
+    "ja": "拡張思考を無効にして直接応答"
+  },
+  "effort_desc_ultra": {
+    "en": "Extended ultra-deep reasoning",
+    "zh-CN": "超深度推理，适合极难问题",
+    "ja": "超深度推論モード"
+  },
+  "effort_desc_xhigh": {
+    "en": "Extra high reasoning depth",
+    "zh-CN": "超高推理深度",
+    "ja": "超高レベルの推論深度"
+  },
+  "effort_high": {
+    "en": "High",
+    "zh-CN": "高",
+    "ja": "高"
+  },
+  "effort_low": {
+    "en": "Low",
+    "zh-CN": "低",
+    "ja": "低"
+  },
+  "effort_max": {
+    "en": "Max",
+    "zh-CN": "极高",
+    "ja": "最大"
+  },
+  "effort_medium": {
+    "en": "Medium",
+    "zh-CN": "中",
+    "ja": "中"
+  },
+  "effort_off": {
+    "en": "Off",
+    "zh-CN": "关闭",
+    "ja": "オフ"
+  },
+  "effort_ultra": {
+    "en": "Ultra",
+    "zh-CN": "极致",
+    "ja": "ウルトラ"
+  },
+  "effort_xhigh": {
+    "en": "Extra High",
+    "zh-CN": "超高",
+    "ja": "特高"
+  },
+  "effort_xhigh_short": {
+    "en": "XHigh",
+    "zh-CN": "超高",
+    "ja": "特高"
+  },
+  "export_empty_hint": {
+    "en": "Open a conversation to export its transcript.",
+    "zh-CN": "请先打开一段对话以导出记录。",
+    "ja": "履歴をエクスポートするには会話を開いてください。"
+  },
+  "export_subtitle_meta": {
+    "en": "%s · %d turns · %s",
+    "zh-CN": "%s · %d 轮 · %s",
+    "ja": "%s · %d ターン · %s"
+  },
+  "files_back_to_list": {
+    "en": "Back",
+    "zh-CN": "返回",
+    "ja": "戻る"
+  },
+  "files_binary_readonly_notice": {
+    "en": "Binary file — inline text editing is unavailable.",
+    "zh-CN": "二进制文件暂不支持在线文本编辑。",
+    "ja": "バイナリファイルはテキスト編集できません。"
+  },
+  "files_code_nowrap": {
+    "en": "Scroll",
+    "zh-CN": "水平滚动",
+    "ja": "横スクロール"
+  },
+  "files_code_wrap": {
+    "en": "Wrap",
+    "zh-CN": "自动换行",
+    "ja": "折り返し"
+  },
+  "files_confirm_delete": {
+    "en": "Delete \"%s\"?",
+    "zh-CN": "确认删除「%s」？",
+    "ja": "「%s」を削除しますか？"
+  },
+  "files_header_summary": {
+    "en": "%s · %d files",
+    "zh-CN": "%s · %d 个文件",
+    "ja": "%s · %d 件のファイル"
+  },
+  "files_hide_dotfiles": {
+    "en": "Hide hidden",
+    "zh-CN": "隐藏系统目录",
+    "ja": "隠しファイルを非表示"
+  },
+  "files_image_readonly_preview": {
+    "en": "Image preview (read-only)",
+    "zh-CN": "图片预览（只读）",
+    "ja": "画像プレビュー（読み取り専用）"
+  },
+  "files_image_tap_lightbox": {
+    "en": "Tap image to inspect full-screen with pinch zoom",
+    "zh-CN": "点击图片全屏查看，支持双指缩放",
+    "ja": "画像をタップして全画面・ピンチズーム表示"
+  },
+  "files_image_too_large": {
+    "en": "Image preview is too large to display inline.",
+    "zh-CN": "图片文件过大，暂不支持内联预览。",
+    "ja": "画像サイズが大きすぎるためインライン表示できません。"
+  },
+  "files_no_directory": {
+    "en": "No directory",
+    "zh-CN": "未选择目录",
+    "ja": "ディレクトリ未選択"
+  },
+  "files_no_search_matches": {
+    "en": "No matching files found.",
+    "zh-CN": "未找到匹配的文件。",
+    "ja": "一致するファイルが見つかりません。"
+  },
+  "files_root_dir": {
+    "en": "Root",
+    "zh-CN": "根目录",
+    "ja": "ルート"
+  },
+  "files_search_count": {
+    "en": "%d match(es)",
+    "zh-CN": "找到 %d 个匹配项",
+    "ja": "%d 件一致"
+  },
+  "files_show_dotfiles": {
+    "en": "Show hidden (%d)",
+    "zh-CN": "显示隐藏项（%d）",
+    "ja": "隠しファイルを表示 (%d)"
+  },
+  "files_show_more": {
+    "en": "Show more (%d / %d)",
+    "zh-CN": "显示更多（%d / %d）",
+    "ja": "さらに表示 (%d / %d)"
+  },
+  "files_up_one_level": {
+    "en": "Up one level",
+    "zh-CN": "返回上一级",
+    "ja": "上の階層へ"
+  },
+  "git_header_staged_count": {
+    "en": "%d staged file(s)",
+    "zh-CN": "%d 个已暂存文件",
+    "ja": "ステージ済み %d 件"
+  },
+  "git_header_unstaged_count": {
+    "en": "%d changed file(s)",
+    "zh-CN": "%d 个未暂存变更",
+    "ja": "未ステージ変更 %d 件"
+  },
+  "git_mode_staged": {
+    "en": "Staged",
+    "zh-CN": "已暂存",
+    "ja": "ステージ済み"
+  },
+  "git_mode_unstaged": {
+    "en": "Unstaged",
+    "zh-CN": "未暂存",
+    "ja": "未ステージ"
+  },
+  "git_stash_confirm_body": {
+    "en": "Save all current working tree modifications to a new Git stash and clean the working directory?",
+    "zh-CN": "将当前工作区的全部未提交修改存入新的 Git Stash，并恢复干净的工作区？",
+    "ja": "現在の作業ツリーの未コミット変更を新しい Git Stash に退避しますか？"
+  },
+  "git_stash_confirm_title": {
+    "en": "Stash local changes?",
+    "zh-CN": "暂存当前更改？",
+    "ja": "変更をスタッシュしますか？"
+  },
+  "git_stash_failed_toast": {
+    "en": "Failed to save stash",
+    "zh-CN": "暂存失败，请稍后重试",
+    "ja": "スタッシュの保存に失敗しました"
+  },
+  "git_stash_no_changes_toast": {
+    "en": "No local changes to stash",
+    "zh-CN": "工作区没有可暂存的本地更改",
+    "ja": "スタッシュするローカル変更がありません"
+  },
+  "git_stash_saved_toast": {
+    "en": "Changes saved to stash",
+    "zh-CN": "已将本地更改存入 Stash",
+    "ja": "変更をスタッシュに保存しました"
+  },
+  "git_working_tree_default": {
+    "en": "Working Tree",
+    "zh-CN": "工作区",
+    "ja": "作業ツリー"
+  },
+  "math_block_label": {
+    "en": "Formula",
+    "zh-CN": "公式",
+    "ja": "数式"
+  },
+  "peer_empty_messages": {
+    "en": "No peer messages loaded yet.",
+    "zh-CN": "暂无协作成员消息。",
+    "ja": "ピアメッセージはまだありません。"
+  },
+  "peer_focus_action": {
+    "en": "Focus",
+    "zh-CN": "切换主屏",
+    "ja": "フォーカス"
+  },
+  "peer_header_meta": {
+    "en": "Peer · %s",
+    "zh-CN": "协作代理 · %s",
+    "ja": "ピア · %s"
+  },
+  "peer_message_placeholder": {
+    "en": "Message peer…",
+    "zh-CN": "给协作代理发消息…",
+    "ja": "ピアへメッセージを送信…"
+  },
+  "search_badge_earlier_history": {
+    "en": "Earlier history",
+    "zh-CN": "更早历史",
+    "ja": "以前の履歴"
+  },
+  "search_badge_remote": {
+    "en": "Remote",
+    "zh-CN": "远程主机",
+    "ja": "リモート"
+  },
+  "search_hosts_unreachable": {
+    "en": "%d host(s) unreachable",
+    "zh-CN": "%d 台主机暂不可达",
+    "ja": "%d 台のホストに到達できません"
+  },
+  "search_subtitle_hits": {
+    "en": "%d hits · %d remote host(s)",
+    "zh-CN": "%d 条结果 · 已查 %d 台远程主机",
+    "ja": "%d 件ヒット · リモートホスト %d 台"
+  },
+  "search_subtitle_hosts": {
+    "en": "%d paired host(s)",
+    "zh-CN": "已配对 %d 台主机",
+    "ja": "ペアリング済みホスト %d 台"
+  },
+  "settings_push_synced_count": {
+    "en": "Synced to %d host(s)",
+    "zh-CN": "已同步至 %d 台主机",
+    "ja": "%d 台のホストに同期済み"
+  },
+  "settings_push_token_ready": {
+    "en": "System push token is ready",
+    "zh-CN": "系统推送令牌已就绪",
+    "ja": "プッシュトークンの準備ができました"
+  },
+  "settings_push_unavailable_hint": {
+    "en": "System push is unavailable in this build or simulator; in-app alerts remain active.",
+    "zh-CN": "当前环境或模拟器暂不支持系统级 Push Kit 推送，应用内提醒仍正常生效。",
+    "ja": "現在の環境ではシステムプッシュを利用できません。アプリ内通知は有効です。"
+  },
+  "settings_rule_decision_allow": {
+    "en": "Allow",
+    "zh-CN": "允许",
+    "ja": "許可"
+  },
+  "settings_rule_decision_ask": {
+    "en": "Ask",
+    "zh-CN": "询问",
+    "ja": "確認"
+  },
+  "settings_rule_decision_deny": {
+    "en": "Deny",
+    "zh-CN": "拒绝",
+    "ja": "拒否"
+  },
+  "settings_rule_scope_global": {
+    "en": "Global",
+    "zh-CN": "全局",
+    "ja": "グローバル"
+  },
+  "settings_rule_scope_project": {
+    "en": "Project",
+    "zh-CN": "项目",
+    "ja": "プロジェクト"
+  },
+  "settings_rule_scope_session": {
+    "en": "Session",
+    "zh-CN": "会话",
+    "ja": "セッション"
+  },
+  "settings_usage_tokens_turns_value": {
+    "en": "%s · %d turns",
+    "zh-CN": "%s · %d 轮",
+    "ja": "%s · %d ターン"
+  },
+  "sidepanel_discard_and_close": {
+    "en": "Discard & Close",
+    "zh-CN": "放弃并关闭",
+    "ja": "破棄して閉じる"
+  },
+  "sidepanel_discard_changes": {
+    "en": "Discard Changes",
+    "zh-CN": "放弃更改",
+    "ja": "変更を破棄"
+  },
+  "sidepanel_keep_editing": {
+    "en": "Keep Editing",
+    "zh-CN": "继续编辑",
+    "ja": "編集を続ける"
+  },
+  "sidepanel_tile_automations": {
+    "en": "Automations",
+    "zh-CN": "自动化",
+    "ja": "オートメーション"
+  },
+  "sidepanel_tile_automations_sub": {
+    "en": "Schedules, timers, goals, monitors & DAGs",
+    "zh-CN": "定时任务、计时器、目标循环与监控",
+    "ja": "定期実行・タイマー・ゴール・監視"
+  },
+  "sidepanel_tile_board": {
+    "en": "Board & Peers",
+    "zh-CN": "协作板",
+    "ja": "ボードとピア"
+  },
+  "sidepanel_tile_board_sub": {
+    "en": "Shared BOARD.md & sibling peers",
+    "zh-CN": "共享 BOARD.md 与同工作区协作代理",
+    "ja": "共有 BOARD.md とワークスペースピア"
+  },
+  "sidepanel_tile_briefing": {
+    "en": "Briefing",
+    "zh-CN": "主机简报",
+    "ja": "ブリーフィング"
+  },
+  "sidepanel_tile_briefing_sub": {
+    "en": "Pending decisions & host activity",
+    "zh-CN": "待确认决策与主机任务动态",
+    "ja": "保留中の判断とホストの稼働状況"
+  },
+  "sidepanel_tile_files": {
+    "en": "Files",
+    "zh-CN": "文件浏览",
+    "ja": "ファイル"
+  },
+  "sidepanel_tile_files_sub": {
+    "en": "Browse, preview & edit workspace files",
+    "zh-CN": "浏览目录树、预览与编辑工作区文件",
+    "ja": "ワークスペースファイルの閲覧・編集"
+  },
+  "sidepanel_tile_review": {
+    "en": "Git Review",
+    "zh-CN": "变更审查",
+    "ja": "Git レビュー"
+  },
+  "sidepanel_tile_review_sub": {
+    "en": "Stage, diff, stash & commit changes",
+    "zh-CN": "查看差异、暂存、Stash 与提交",
+    "ja": "差分確認・ステージ・スタッシュ・コミット"
+  },
+  "sidepanel_tile_side_question": {
+    "en": "Side Q&A",
+    "zh-CN": "旁路问答",
+    "ja": "サイド Q&A"
+  },
+  "sidepanel_tile_side_question_sub": {
+    "en": "Ask a quick question without polluting history",
+    "zh-CN": "不干扰主对话的临时快速提问",
+    "ja": "メイン履歴を汚さずに素早く質問"
+  },
+  "sidepanel_tile_subagent": {
+    "en": "Subagent Crew",
+    "zh-CN": "子代理团队",
+    "ja": "サブエージェント"
+  },
+  "sidepanel_tile_subagent_sub": {
+    "en": "Inspect, steer & archive subagents",
+    "zh-CN": "查看子代理进度、引导或归档",
+    "ja": "サブエージェントの確認・誘導・アーカイブ"
+  },
+  "sidepanel_tile_terminal": {
+    "en": "Terminal",
+    "zh-CN": "终端",
+    "ja": "ターミナル"
+  },
+  "sidepanel_tile_terminal_sub": {
+    "en": "Interactive host PTY shells",
+    "zh-CN": "交互式主机 PTY 终端会话",
+    "ja": "ホストの対話型 PTY シェル"
+  },
+  "sidepanel_unsaved_message": {
+    "en": "You have unsaved edits in this panel. Closing now will discard them.",
+    "zh-CN": "当前面板有未保存的编辑内容，现在关闭将丢弃这些更改。",
+    "ja": "このパネルに未保存の編集があります。閉じると変更は破棄されます。"
+  },
+  "sidepanel_unsaved_title": {
+    "en": "Discard unsaved changes?",
+    "zh-CN": "放弃未保存的更改？",
+    "ja": "未保存の変更を破棄しますか？"
+  },
+  "subagent_archive_a11y": {
+    "en": "Archive subagent",
+    "zh-CN": "归档子代理",
+    "ja": "サブエージェントをアーカイブ"
+  },
+  "subagent_archive_done": {
+    "en": "Archive done",
+    "zh-CN": "归档已完成",
+    "ja": "完了済みをアーカイブ"
+  },
+  "subagent_crew_counts": {
+    "en": "%d active · %d total",
+    "zh-CN": "%d 个运行中 · 共 %d 个",
+    "ja": "稼働中 %d · 合計 %d"
+  },
+  "subagent_default_role": {
+    "en": "Subagent",
+    "zh-CN": "子代理",
+    "ja": "サブエージェント"
+  },
+  "subagent_empty_events": {
+    "en": "No subagent timeline events loaded yet.",
+    "zh-CN": "暂未加载到子代理时间线事件。",
+    "ja": "サブエージェントのイベントはまだありません。"
+  },
+  "subagent_empty_session": {
+    "en": "No active subagents in this session",
+    "zh-CN": "当前会话暂无子代理",
+    "ja": "このセッションにサブエージェントはいません"
+  },
+  "subagent_events_meta": {
+    "en": "%d event(s) · %s",
+    "zh-CN": "%d 条事件 · %s",
+    "ja": "%d 件のイベント · %s"
+  },
+  "subagent_refresh_a11y": {
+    "en": "Refresh subagent timeline",
+    "zh-CN": "刷新子代理时间线",
+    "ja": "サブエージェント履歴を更新"
+  },
+  "subagent_status_canceled": {
+    "en": "Canceled",
+    "zh-CN": "已取消",
+    "ja": "キャンセル済み"
+  },
+  "subagent_status_denied": {
+    "en": "Denied",
+    "zh-CN": "已拒绝",
+    "ja": "拒否"
+  },
+  "subagent_status_done": {
+    "en": "Done",
+    "zh-CN": "已完成",
+    "ja": "完了"
+  },
+  "subagent_status_failed": {
+    "en": "Failed",
+    "zh-CN": "失败",
+    "ja": "失敗"
+  },
+  "subagent_status_idle": {
+    "en": "Idle",
+    "zh-CN": "空闲",
+    "ja": "待機中"
+  },
+  "subagent_status_needs_approval": {
+    "en": "Needs approval",
+    "zh-CN": "待审批",
+    "ja": "承認待ち"
+  },
+  "subagent_status_working": {
+    "en": "Working",
+    "zh-CN": "运行中",
+    "ja": "実行中"
+  },
+  "subagent_steer_action": {
+    "en": "Steer",
+    "zh-CN": "引导",
+    "ja": "誘導"
+  },
+  "subagent_steer_guidance_placeholder": {
+    "en": "Send guidance to subagent…",
+    "zh-CN": "向子代理发送引导指令…",
+    "ja": "サブエージェントへ指示を送信…"
+  },
+  "subagent_steer_placeholder": {
+    "en": "Steer subagent…",
+    "zh-CN": "引导子代理…",
+    "ja": "サブエージェントを誘導…"
+  },
+  "terminal_close_pty_a11y": {
+    "en": "Close terminal %s",
+    "zh-CN": "关闭终端 %s",
+    "ja": "ターミナル %s を閉じる"
+  },
+  "terminal_jump_bottom": {
+    "en": "Bottom",
+    "zh-CN": "回到底部",
+    "ja": "最新へ"
+  },
+  "terminal_kill_confirm_action": {
+    "en": "Close Terminal",
+    "zh-CN": "关闭终端",
+    "ja": "ターミナルを終了"
+  },
+  "terminal_kill_confirm_body": {
+    "en": "Terminate shell session \"%s\"? Any running foreground command will be stopped.",
+    "zh-CN": "确认终止终端会话「%s」？正在运行的前台命令将被中断。",
+    "ja": "シェルセッション「%s」を終了しますか？実行中のコマンドは停止します。"
+  },
+  "terminal_kill_confirm_title": {
+    "en": "Close terminal session?",
+    "zh-CN": "关闭终端会话？",
+    "ja": "ターミナルを閉じますか？"
+  },
+  "timeline_type_assistant": {
+    "en": "Assistant",
+    "zh-CN": "助手",
+    "ja": "アシスタント"
+  },
+  "timeline_type_event": {
+    "en": "Event",
+    "zh-CN": "事件",
+    "ja": "イベント"
+  },
+  "timeline_type_notice": {
+    "en": "Notice",
+    "zh-CN": "提示",
+    "ja": "通知"
+  },
+  "timeline_type_thinking": {
+    "en": "Thinking",
+    "zh-CN": "思考",
+    "ja": "思考"
+  },
+  "timeline_type_tool": {
+    "en": "Tool Call",
+    "zh-CN": "工具调用",
+    "ja": "ツール呼び出し"
+  },
+  "timeline_type_user": {
+    "en": "User",
+    "zh-CN": "用户",
+    "ja": "ユーザー"
   }
 }

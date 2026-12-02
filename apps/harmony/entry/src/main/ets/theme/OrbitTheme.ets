@@ -1,3 +1,4 @@
+import { UIContext, UIUtils } from '@kit.ArkUI';
 import {
   DARK_PALETTE,
   LIGHT_PALETTE,
@@ -34,6 +35,11 @@ export class OrbitTheme {
     curve: Curve.FastOutSlowIn
   };
 
+  public static readonly MOTION_DISCLOSURE: OrbitMotionConfig = {
+    duration: 180,
+    curve: Curve.FastOutSlowIn
+  };
+
   public static readonly MOTION_OVERLAY: OrbitMotionConfig = {
     duration: OrbitTokens.DUR_OVERLAY,
     curve: Curve.FastOutSlowIn
@@ -66,6 +72,46 @@ export class OrbitTheme {
       return 0;
     }
     return durationMs;
+  }
+
+  /**
+   * ArkUI V2 disclosure animation primitive:
+   * Flushes any pre-existing dirty UI state first, then applies `mutate` synchronously via
+   * `UIUtils.applySync` inside `uiContext.animateTo(...)` so outer containers, `ListItem`
+   * siblings, chevrons, and `.transition(...)` bodies interpolate smoothly on both expand and collapse.
+   */
+  public static animateDisclosure(
+    uiContext: UIContext | null | undefined,
+    reducedMotion: boolean,
+    mutate: () => void
+  ): void {
+    const motion = OrbitTheme.resolveMotion(OrbitTheme.MOTION_DISCLOSURE, reducedMotion);
+    if (motion.duration <= 0 || uiContext === null || uiContext === undefined) {
+      mutate();
+      return;
+    }
+    try {
+      UIUtils.flushUIUpdates();
+      uiContext.animateTo(motion, () => {
+        UIUtils.applySync(mutate);
+      });
+    } catch (_err) {
+      mutate();
+    }
+  }
+
+  public static disclosureTransition(reducedMotion: boolean): TransitionEffect {
+    if (reducedMotion) {
+      return TransitionEffect.IDENTITY;
+    }
+    return TransitionEffect.asymmetric(
+      TransitionEffect.OPACITY
+        .combine(TransitionEffect.translate({ y: -6 }))
+        .animation({ duration: 180, curve: Curve.FastOutSlowIn }),
+      TransitionEffect.OPACITY
+        .combine(TransitionEffect.translate({ y: -4 }))
+        .animation({ duration: 130, curve: Curve.EaseOut })
+    );
   }
 
   public static raisedCard(palette: OrbitThemePalette): OrbitSurfaceModifier {

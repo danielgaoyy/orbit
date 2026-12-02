@@ -352,6 +352,24 @@ export class OrbitCoreBridge
     });
   }
 
+  public syncComposerDraftJson(reqJson: string): void {
+    this.traceVoidSync('syncComposerDraftJson', reqJson.length, (): void => {
+      this.core.syncComposerDraftJson(reqJson);
+    });
+  }
+
+  public syncedComposerDraftJson(hostId: string, scopeKey: string): string | null {
+    return this.traceNullableStringSync('syncedComposerDraftJson', (): string | null => {
+      return this.core.syncedComposerDraftJson(hostId, scopeKey);
+    });
+  }
+
+  public listSyncedComposerDraftsJson(hostId: string): string {
+    return this.traceJsonSync('listSyncedComposerDraftsJson', (): string => {
+      return this.core.listSyncedComposerDraftsJson(hostId);
+    });
+  }
+
   public connectAllHosts(): void {
     this.traceVoidSync('connectAllHosts', 0, (): void => {
       this.core.connectAllHosts();
@@ -438,6 +456,17 @@ export class OrbitCoreBridge
   public removeProject(projectId: string): void {
     this.traceVoidSync('removeProject', 0, (): void => {
       this.core.removeProject(projectId);
+    });
+  }
+
+  public organizeProjectWorkspaces(
+    hostId: string,
+    projectRoot: string,
+    agentIds: string[],
+    autoApply: boolean
+  ): void {
+    this.traceVoidSync('organizeProjectWorkspaces', 0, (): void => {
+      this.core.organizeProjectWorkspaces(hostId, projectRoot, agentIds, autoApply);
     });
   }
 
@@ -1045,6 +1074,12 @@ export class OrbitCoreBridge
   ): void {
     this.traceVoidSync('fetchGitDiff', 0, (): void => {
       this.core.fetchGitDiff(hostId, cwd, path, staged);
+    });
+  }
+
+  public parseMarkdownPreviewJson(markdown: string, streaming: boolean): string {
+    return this.traceJsonSync('parseMarkdownPreviewJson', (): string => {
+      return this.core.parseMarkdownPreviewJson(markdown, streaming);
     });
   }
 

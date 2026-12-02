@@ -70,13 +70,13 @@ export class OrbitTokens {
   public static readonly MAX_FONT_SCALE_CHROME: number = 1.45;
   public static readonly MAX_FONT_SCALE_BODY: number = 2.0;
 
-  public static readonly FAMILY_MONO: string = 'HarmonyOS Sans Mono';
+  public static readonly FAMILY_MONO: string = 'monospace';
 
   // Compact Popup / Menu / Popover Metrics (strictly on 4vp grid, proportional to 280vp sidebar)
   public static readonly MENU_WIDTH_COMPACT: number = 184;
   public static readonly MENU_WIDTH_STANDARD: number = 256;
-  public static readonly MENU_ITEM_HEIGHT: number = 36;
-  public static readonly MENU_ITEM_MIN_HEIGHT: number = 36;
+  public static readonly MENU_ITEM_HEIGHT: number = 40;
+  public static readonly MENU_ITEM_MIN_HEIGHT: number = 40;
   public static readonly MENU_HEADER_FIRST_HEIGHT: number = 20;
   public static readonly MENU_HEADER_HEIGHT: number = 24;
   public static readonly MENU_ICON_SIZE: number = 15;
@@ -439,7 +439,7 @@ export class OrbitMenuModifier implements AttributeModifier<MenuAttribute> {
 
   applyNormalAttribute(instance: MenuAttribute): void {
     instance.width(this.menuWidth);
-    instance.radius(OrbitTokens.RADIUS_MD);
+    instance.radius({ topLeft: 12, topRight: 12, bottomLeft: 12, bottomRight: 12 });
     instance.padding(OrbitTokens.SPACE_XS);
     instance.font({ size: OrbitTokens.FONT_SUBHEAD, weight: FontWeight.Normal });
     instance.fontColor(this.fgColor);
@@ -790,8 +790,8 @@ export function orbitComposerArea(
 }
 
 export const ORBIT_SHEET_NESTED_SCROLL: NestedScrollOptions = {
-  scrollForward: NestedScrollMode.PARENT_FIRST,
-  scrollBackward: NestedScrollMode.SELF_FIRST
+  scrollForward: NestedScrollMode.SELF_ONLY,
+  scrollBackward: NestedScrollMode.SELF_ONLY
 };
 
 export function orbitSurface(

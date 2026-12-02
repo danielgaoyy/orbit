@@ -46,7 +46,12 @@ export struct ExportTranscriptSheet {
       OrbitSheetHeader({
         title: $r('app.string.export_title'),
         subtitle: this.previewResult !== null
-          ? `${this.previewResult.suggested_filename} · ${this.previewResult.turn_count} turns · ${this.formatSizeLabel(this.previewResult.byte_len)}`
+          ? $r(
+            'app.string.export_subtitle_meta',
+            this.previewResult.suggested_filename,
+            this.previewResult.turn_count,
+            this.formatSizeLabel(this.previewResult.byte_len)
+          )
           : '',
         onClose: () => {
           this.store.showExportTranscriptSheet = false;
@@ -177,6 +182,7 @@ export struct ExportTranscriptSheet {
               .width('100%')
               .padding(OrbitTokens.SPACE_SM)
           }
+          .align(Alignment.TopStart)
           .width('100%')
           .layoutWeight(1)
           .backgroundColor(this.store.palette.code)
@@ -188,7 +194,7 @@ export struct ExportTranscriptSheet {
         } else {
           Column() {
             Blank()
-            Text('Open a conversation to export its transcript.')
+            Text($r('app.string.export_empty_hint'))
               .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
             Blank()
           }

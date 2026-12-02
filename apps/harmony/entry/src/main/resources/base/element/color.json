@@ -21,6 +21,18 @@
       "value": "#00FCFCFE"
     },
     {
+      "name": "orbit_surface_recessed_transparent",
+      "value": "#00F5F6F8"
+    },
+    {
+      "name": "orbit_surface_grouped_transparent",
+      "value": "#00F1F3F6"
+    },
+    {
+      "name": "orbit_surface_raised_transparent",
+      "value": "#00FFFFFF"
+    },
+    {
       "name": "orbit_surface_raised",
       "value": "#FFFFFF"
     },

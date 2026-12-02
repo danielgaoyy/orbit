@@ -374,6 +374,70 @@ fn effective_title(meta: &ExportAgentMeta) -> &str {
     if t.is_empty() { "Conversation" } else { t }
 }
 
+fn cwd_basename(cwd: &str) -> Option<&str> {
+    let trimmed = cwd.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed
+        .rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty())
+}
+
+fn effective_workspace_title<'a>(
+    meta: &'a ExportAgentMeta,
+    events: &[TimelineEvent],
+) -> Option<&'a str> {
+    let raw = meta
+        .workspace_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let fallback = meta.cwd.as_deref().and_then(cwd_basename);
+
+    let Some(ws) = raw else {
+        return fallback;
+    };
+
+    let looks_like_prompt = ws.contains('\n')
+        || ws.contains('\r')
+        || ws.chars().count() > 80
+        || ws.contains(['，', '。', '！', '？', '；'])
+        || (!meta.title.trim().is_empty() && ws == meta.title.trim())
+        || events
+            .iter()
+            .find_map(|ev| match &ev.payload {
+                TimelinePayload::UserPrompt { text, .. } => {
+                    let first = text.trim();
+                    (!first.is_empty()).then_some(first)
+                }
+                _ => None,
+            })
+            .is_some_and(|first_prompt| {
+                let norm_prompt = sanitize_md_single_line(first_prompt);
+                let norm_ws = sanitize_md_single_line(ws);
+                if norm_ws.is_empty() || norm_prompt.is_empty() {
+                    return false;
+                }
+                if norm_prompt == norm_ws {
+                    return true;
+                }
+                let ws_chars = norm_ws.chars().count();
+                if ws_chars >= 12 && norm_prompt.starts_with(&norm_ws) {
+                    return true;
+                }
+                let prompt_prefix: String = norm_prompt.chars().take(24).collect();
+                prompt_prefix.chars().count() >= 12 && norm_ws.starts_with(&prompt_prefix)
+            });
+
+    if looks_like_prompt {
+        fallback
+    } else {
+        Some(ws)
+    }
+}
+
 fn count_turns(events: &[TimelineEvent]) -> usize {
     let user_turns = events
         .iter()
@@ -607,11 +671,7 @@ fn render_markdown(
     if let Some(host) = meta.host_name.as_deref().filter(|s| !s.trim().is_empty()) {
         let _ = writeln!(out, "- **Host**: {}", sanitize_md_single_line(host));
     }
-    if let Some(ws) = meta
-        .workspace_title
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
+    if let Some(ws) = effective_workspace_title(meta, events) {
         let _ = writeln!(out, "- **Workspace**: {}", sanitize_md_single_line(ws));
     }
     if let Some(cwd) = meta.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -932,7 +992,7 @@ fn render_json(
             provider: meta.provider,
             model: meta.model.as_deref(),
             cwd: meta.cwd.as_deref(),
-            workspace_title: meta.workspace_title.as_deref(),
+            workspace_title: effective_workspace_title(meta, events),
             task_summary: meta.task_summary.as_deref(),
             created_at: meta.created_at,
         },
@@ -1697,11 +1757,7 @@ fn render_html(
             escape_html(host)
         );
     }
-    if let Some(ws) = meta
-        .workspace_title
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
+    if let Some(ws) = effective_workspace_title(meta, events) {
         let _ = write!(
             out,
             "<span class=\"meta-pill\"><strong>Workspace</strong> {}</span>",
@@ -2782,5 +2838,20 @@ mod tests {
         assert!(!mixed.contains("<blockquote><div class=\"math-block\">"));
         assert!(mixed.contains("<p>Before </p>\n<div class=\"math-block\">"));
         assert!(mixed.contains("<p> after</p>"));
+    }
+
+    #[test]
+    fn prompt_derived_workspace_title_falls_back_to_cwd_basename() {
+        let mut meta = sample_meta();
+        meta.cwd = Some("/Users/jess/Code/orbit".into());
+        meta.workspace_title = Some("请帮我写一个 Rust 示例并运行测试".into());
+        let events = sample_events();
+        let exported = export_timeline_transcript(&meta, &events, &ExportOptions::default());
+        assert!(exported.content.contains("- **Workspace**: orbit\n"));
+        assert!(
+            !exported
+                .content
+                .contains("- **Workspace**: 请帮我写一个 Rust 示例并运行测试")
+        );
     }
 }

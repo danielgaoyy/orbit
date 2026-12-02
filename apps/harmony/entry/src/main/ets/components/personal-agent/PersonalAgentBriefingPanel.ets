@@ -324,11 +324,14 @@ export struct PersonalAgentBriefingPanel {
   }
 
   private toggleActivityExpanded(key: string): void {
-    if (this.isActivityExpanded(key)) {
-      this.expandedActivityKeys = this.expandedActivityKeys.filter((k: string): boolean => k !== key);
-    } else {
-      this.expandedActivityKeys = this.expandedActivityKeys.concat([key]);
-    }
+    OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
+      if (this.isActivityExpanded(key)) {
+        this.expandedActivityKeys = this.expandedActivityKeys.filter((k: string): boolean => k !== key);
+      } else {
+        this.expandedActivityKeys = this.expandedActivityKeys.concat([key]);
+      }
+    });
+    this.store.triggerHapticPreset('selection');
   }
 
   private handleRefresh(): void {
@@ -676,7 +679,10 @@ export struct PersonalAgentBriefingPanel {
               : $r('app.string.briefing_collapseSection')
           )
           .onClick(() => {
-            this.collapsedNeedsYou = !this.collapsedNeedsYou;
+            OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
+              this.collapsedNeedsYou = !this.collapsedNeedsYou;
+            });
+            this.store.triggerHapticPreset('selection');
           })
         }
         .width('100%')
@@ -745,10 +751,12 @@ export struct PersonalAgentBriefingPanel {
             )
           }
           .width('100%')
+          .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
         }
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
+      .clip(true)
     }
   }
 
@@ -824,7 +832,10 @@ export struct PersonalAgentBriefingPanel {
               : $r('app.string.briefing_collapseSection')
           )
           .onClick(() => {
-            this.collapsedInProgress = !this.collapsedInProgress;
+            OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
+              this.collapsedInProgress = !this.collapsedInProgress;
+            });
+            this.store.triggerHapticPreset('selection');
           })
         }
         .width('100%')
@@ -865,16 +876,20 @@ export struct PersonalAgentBriefingPanel {
                 .attributeModifier(orbitButtonMeta(this.store.palette.fgMuted, Color.Transparent))
                 .constraintSize({ minHeight: 30 })
                 .onClick(() => {
-                  this.showAllInProgress = !this.showAllInProgress;
+                  OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
+                    this.showAllInProgress = !this.showAllInProgress;
+                  });
                 })
             }
           }
           .width('100%')
           .alignItems(HorizontalAlign.Start)
+          .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
         }
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
+      .clip(true)
     }
   }
 
@@ -918,7 +933,10 @@ export struct PersonalAgentBriefingPanel {
               : $r('app.string.briefing_collapseSection')
           )
           .onClick(() => {
-            this.collapsedWaiting = !this.collapsedWaiting;
+            OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
+              this.collapsedWaiting = !this.collapsedWaiting;
+            });
+            this.store.triggerHapticPreset('selection');
           })
         }
         .width('100%')
@@ -1001,16 +1019,20 @@ export struct PersonalAgentBriefingPanel {
                 .attributeModifier(orbitButtonMeta(this.store.palette.fgMuted, Color.Transparent))
                 .constraintSize({ minHeight: 30 })
                 .onClick(() => {
-                  this.showAllWaiting = !this.showAllWaiting;
+                  OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
+                    this.showAllWaiting = !this.showAllWaiting;
+                  });
                 })
             }
           }
           .width('100%')
           .alignItems(HorizontalAlign.Start)
+          .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
         }
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
+      .clip(true)
     }
   }
 
@@ -1057,7 +1079,10 @@ export struct PersonalAgentBriefingPanel {
               : $r('app.string.briefing_collapseSection')
           )
           .onClick(() => {
-            this.collapsedCompleted = !this.collapsedCompleted;
+            OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
+              this.collapsedCompleted = !this.collapsedCompleted;
+            });
+            this.store.triggerHapticPreset('selection');
           })
         }
         .width('100%')
@@ -1088,16 +1113,20 @@ export struct PersonalAgentBriefingPanel {
                 .attributeModifier(orbitButtonMeta(this.store.palette.fgMuted, Color.Transparent))
                 .constraintSize({ minHeight: 30 })
                 .onClick(() => {
-                  this.showAllCompleted = !this.showAllCompleted;
+                  OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
+                    this.showAllCompleted = !this.showAllCompleted;
+                  });
                 })
             }
           }
           .width('100%')
           .alignItems(HorizontalAlign.Start)
+          .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
         }
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
+      .clip(true)
     }
   }
 
@@ -1134,7 +1163,10 @@ export struct PersonalAgentBriefingPanel {
               : $r('app.string.briefing_collapseSection')
           )
           .onClick(() => {
-            this.collapsedHandled = !this.collapsedHandled;
+            OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
+              this.collapsedHandled = !this.collapsedHandled;
+            });
+            this.store.triggerHapticPreset('selection');
           })
         }
         .width('100%')
@@ -1249,6 +1281,7 @@ export struct PersonalAgentBriefingPanel {
                       .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
                       .padding({ left: 20, top: 2 })
                       .width('100%')
+                      .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
                   }
                 }
                 .width('100%')
@@ -1273,16 +1306,20 @@ export struct PersonalAgentBriefingPanel {
                 .attributeModifier(orbitButtonMeta(this.store.palette.fgMuted, Color.Transparent))
                 .constraintSize({ minHeight: 30 })
                 .onClick(() => {
-                  this.showAllActivity = !this.showAllActivity;
+                  OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
+                    this.showAllActivity = !this.showAllActivity;
+                  });
                 })
             }
           }
           .width('100%')
           .alignItems(HorizontalAlign.Start)
+          .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
         }
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
+      .clip(true)
     }
   }
 
@@ -1325,7 +1362,10 @@ export struct PersonalAgentBriefingPanel {
               : $r('app.string.briefing_collapseSection')
           )
           .onClick(() => {
-            this.collapsedHosts = !this.collapsedHosts;
+            OrbitTheme.animateDisclosure(this.getUIContext(), this.store.shellStore.reducedMotion, () => {
+              this.collapsedHosts = !this.collapsedHosts;
+            });
+            this.store.triggerHapticPreset('selection');
           })
         }
         .width('100%')
@@ -1378,6 +1418,9 @@ export struct PersonalAgentBriefingPanel {
                 .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
                 .alignItems(VerticalAlign.Center)
                 .onClick(() => {
+                  if (!this.embedded) {
+                    this.onClose();
+                  }
                   this.store.selectHost(host.host_id);
                 })
               },
@@ -1385,10 +1428,12 @@ export struct PersonalAgentBriefingPanel {
             )
           }
           .width('100%')
+          .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
         }
       }
       .width('100%')
       .alignItems(HorizontalAlign.Start)
+      .clip(true)
     }
   }
 
@@ -1402,10 +1447,50 @@ export struct PersonalAgentBriefingPanel {
     );
   }
 
+  @Builder
+  private renderBriefingScrollBody() {
+    Scroll() {
+      Column({ space: OrbitTokens.SPACE_MD }) {
+        this.renderAwayBanner()
+        this.renderNeedsYouSection()
+        this.renderInProgressSection()
+        this.renderWaitingSection()
+        this.renderCompletedSection()
+        this.renderHandledForYouSection()
+
+        if (!this.hasAnyWorkSection() && this.hostItems.length <= 1) {
+          Text($r('app.string.briefing_allQuiet'))
+            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+            .width('100%')
+            .textAlign(TextAlign.Center)
+            .padding({ top: OrbitTokens.SPACE_XL, bottom: OrbitTokens.SPACE_XL })
+        }
+
+        this.renderHostsSection()
+      }
+      .width('100%')
+      .padding({
+        left: OrbitTokens.SPACE_MD,
+        right: OrbitTokens.SPACE_MD,
+        top: OrbitTokens.SPACE_MD,
+        bottom: this.embedded
+          ? OrbitTokens.SPACE_XL
+          : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
+      })
+      .alignItems(HorizontalAlign.Start)
+    }
+    .align(Alignment.TopStart)
+    .width('100%')
+    .height('100%')
+    .scrollBar(BarState.Auto)
+    .edgeEffect(this.embedded ? EdgeEffect.Spring : EdgeEffect.None)
+    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+  }
+
   build() {
     Column({ space: 0 }) {
       // Header bar
-      Row({ space: OrbitTokens.SPACE_SM }) {
+      Row({ space: OrbitTokens.SPACE_XS }) {
         OrbitIcon({
           icon: $r('app.media.ic_lucide_bot'),
           iconSize: 15,
@@ -1418,15 +1503,33 @@ export struct PersonalAgentBriefingPanel {
           .maxLines(1)
           .layoutWeight(1)
 
+        if (!this.embedded) {
+          Button({ type: ButtonType.Circle, stateEffect: true }) {
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_refresh_cw'),
+              iconSize: 15,
+              iconColor: this.store.palette.iconSecondary
+            })
+          }
+          .width(OrbitTokens.HIT_COMPACT)
+          .height(OrbitTokens.HIT_COMPACT)
+          .padding(0)
+          .backgroundColor(Color.Transparent)
+          .accessibilityText($r('app.string.action_refresh'))
+          .onClick(() => {
+            this.handleRefresh();
+          })
+        }
+
         Button({ type: ButtonType.Circle, stateEffect: true }) {
           OrbitIcon({
             icon: $r('app.media.ic_lucide_settings_2'),
-            iconSize: 15,
+            iconSize: 16,
             iconColor: this.store.palette.iconSecondary
           })
         }
-        .width(32)
-        .height(32)
+        .width(OrbitTokens.HIT_COMPACT)
+        .height(OrbitTokens.HIT_COMPACT)
         .padding(0)
         .backgroundColor(Color.Transparent)
         .accessibilityText($r('app.string.briefing_openSettings'))
@@ -1440,12 +1543,12 @@ export struct PersonalAgentBriefingPanel {
         Button({ type: ButtonType.Circle, stateEffect: true }) {
           OrbitIcon({
             icon: $r('app.media.ic_lucide_x'),
-            iconSize: 14,
+            iconSize: 15,
             iconColor: this.store.palette.iconPrimary
           })
         }
-        .width(32)
-        .height(32)
+        .width(OrbitTokens.HIT_COMPACT)
+        .height(OrbitTokens.HIT_COMPACT)
         .padding(0)
         .backgroundColor(this.store.palette.subtleSurface)
         .accessibilityText($r('app.string.briefing_hideBriefing'))
@@ -1468,50 +1571,24 @@ export struct PersonalAgentBriefingPanel {
         .color(this.store.palette.hairline)
         .width('100%')
 
-      // Six-section scrollable briefing body
-      Refresh({ refreshing: $$this.isRefreshing }) {
-        Scroll() {
-          Column({ space: OrbitTokens.SPACE_MD }) {
-            this.renderAwayBanner()
-            this.renderNeedsYouSection()
-            this.renderInProgressSection()
-            this.renderWaitingSection()
-            this.renderCompletedSection()
-            this.renderHandledForYouSection()
-
-            if (!this.hasAnyWorkSection() && this.hostItems.length <= 1) {
-              Text($r('app.string.briefing_allQuiet'))
-                .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                .width('100%')
-                .textAlign(TextAlign.Center)
-                .padding({ top: OrbitTokens.SPACE_XL, bottom: OrbitTokens.SPACE_XL })
-            }
-
-            this.renderHostsSection()
-          }
-          .width('100%')
-          .padding({
-            left: OrbitTokens.SPACE_MD,
-            right: OrbitTokens.SPACE_MD,
-            top: OrbitTokens.SPACE_MD,
-            bottom: this.embedded
-              ? OrbitTokens.SPACE_XL
-              : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
-          })
-          .alignItems(HorizontalAlign.Start)
+      // Six-section scrollable briefing body: only use pull-to-refresh when embedded so bottom-sheet drag doesn't conflict.
+      if (this.embedded) {
+        Refresh({ refreshing: $$this.isRefreshing }) {
+          this.renderBriefingScrollBody()
+        }
+        .pullToRefresh(true)
+        .onRefreshing(() => {
+          this.handleRefresh();
+        })
+        .width('100%')
+        .layoutWeight(1)
+      } else {
+        Column() {
+          this.renderBriefingScrollBody()
         }
         .width('100%')
-        .height('100%')
-        .scrollBar(BarState.Auto)
-        .edgeEffect(this.embedded ? EdgeEffect.Spring : EdgeEffect.None)
-        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+        .layoutWeight(1)
       }
-      .pullToRefresh(this.embedded)
-      .onRefreshing(() => {
-        this.handleRefresh();
-      })
-      .width('100%')
-      .layoutWeight(1)
     }
     .width('100%')
     .height('100%')

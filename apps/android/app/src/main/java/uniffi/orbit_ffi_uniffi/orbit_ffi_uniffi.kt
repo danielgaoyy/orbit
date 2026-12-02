@@ -907,6 +907,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_push_devices(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_synced_composer_drafts(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_workflow_runs(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_load_older_agent_timeline(
@@ -1023,6 +1025,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_config(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_config_with_fast_mode(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_fast_mode(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_pinned(
@@ -1048,6 +1052,10 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_summarize_agent(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_switch_agent_provider(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_sync_composer_draft(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_synced_composer_draft(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_terminal_screen(
     ): Int
@@ -1397,6 +1405,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_push_devices(`ptr`: Long,`hostId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_synced_composer_drafts(`ptr`: Long,`hostId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_workflow_runs(`ptr`: Long,`hostId`: RustBuffer.ByValue,`includeCompleted`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_load_older_agent_timeline(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`limitEvents`: Int,uniffi_out_err: UniffiRustCallStatus, 
@@ -1513,6 +1523,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_agent_config(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`model`: RustBuffer.ByValue,`effort`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_agent_config_with_fast_mode(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`model`: RustBuffer.ByValue,`effort`: RustBuffer.ByValue,`fastMode`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_agent_fast_mode(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`fastMode`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_agent_pinned(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`pinned`: Byte,uniffi_out_err: UniffiRustCallStatus, 
@@ -1539,6 +1551,10 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_switch_agent_provider(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`provider`: RustBuffer.ByValue,`model`: RustBuffer.ByValue,`effort`: RustBuffer.ByValue,`acpAgentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_sync_composer_draft(`ptr`: Long,`hostId`: RustBuffer.ByValue,`scopeKey`: RustBuffer.ByValue,`text`: RustBuffer.ByValue,`config`: RustBuffer.ByValue,`immediate`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_synced_composer_draft(`ptr`: Long,`hostId`: RustBuffer.ByValue,`scopeKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_terminal_screen(`ptr`: Long,`hostId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_terminal_screen_slot(`ptr`: Long,`hostId`: RustBuffer.ByValue,`slot`: Byte,uniffi_out_err: UniffiRustCallStatus, 
@@ -2090,6 +2106,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_push_devices() and 0xFFFF) != 33011) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_synced_composer_drafts() and 0xFFFF) != 2736) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_workflow_runs() and 0xFFFF) != 14912) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2264,6 +2283,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_config() and 0xFFFF) != 45534) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_config_with_fast_mode() and 0xFFFF) != 46394) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_agent_fast_mode() and 0xFFFF) != 10221) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2301,6 +2323,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_switch_agent_provider() and 0xFFFF) != 31107) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_sync_composer_draft() and 0xFFFF) != 26482) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_synced_composer_draft() and 0xFFFF) != 7477) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_terminal_screen() and 0xFFFF) != 21410) {
@@ -3565,6 +3593,8 @@ public interface OrbitMobileCoreInterface {
     
     fun `listPushDevices`(`hostId`: kotlin.String): FfiPushDevicesSnapshot
     
+    fun `listSyncedComposerDrafts`(`hostId`: kotlin.String): List<FfiComposerDraftState>
+    
     fun `listWorkflowRuns`(`hostId`: kotlin.String, `includeCompleted`: kotlin.Boolean): List<FfiWorkflowRunRecord>
     
     fun `loadOlderAgentTimeline`(`hostId`: kotlin.String, `agentId`: kotlin.String, `limitEvents`: kotlin.UInt): kotlin.Boolean
@@ -3681,6 +3711,8 @@ public interface OrbitMobileCoreInterface {
     
     fun `setAgentConfig`(`hostId`: kotlin.String, `agentId`: kotlin.String, `model`: kotlin.String?, `effort`: FfiReasoningEffort?)
     
+    fun `setAgentConfigWithFastMode`(`hostId`: kotlin.String, `agentId`: kotlin.String, `model`: kotlin.String?, `effort`: FfiReasoningEffort?, `fastMode`: kotlin.Boolean?)
+    
     fun `setAgentFastMode`(`hostId`: kotlin.String, `agentId`: kotlin.String, `fastMode`: kotlin.Boolean)
     
     fun `setAgentPinned`(`hostId`: kotlin.String, `agentId`: kotlin.String, `pinned`: kotlin.Boolean)
@@ -3706,6 +3738,10 @@ public interface OrbitMobileCoreInterface {
     fun `summarizeAgent`(`hostId`: kotlin.String, `agentId`: kotlin.String)
     
     fun `switchAgentProvider`(`hostId`: kotlin.String, `agentId`: kotlin.String, `provider`: FfiProviderKind, `model`: kotlin.String?, `effort`: FfiReasoningEffort?, `acpAgentId`: kotlin.String?)
+    
+    fun `syncComposerDraft`(`hostId`: kotlin.String, `scopeKey`: kotlin.String, `text`: kotlin.String, `config`: FfiComposerDraftConfig?, `immediate`: kotlin.Boolean)
+    
+    fun `syncedComposerDraft`(`hostId`: kotlin.String, `scopeKey`: kotlin.String): FfiComposerDraftState?
     
     fun `terminalScreen`(`hostId`: kotlin.String): FfiTerminalScreen?
     
@@ -5225,6 +5261,20 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     }
     
 
+    override fun `listSyncedComposerDrafts`(`hostId`: kotlin.String): List<FfiComposerDraftState> {
+            return FfiConverterSequenceTypeFfiComposerDraftState.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_synced_composer_drafts(
+        it,
+        
+        FfiConverterString.lower(`hostId`),_status)
+}
+    }
+    )
+    }
+    
+
     
     @Throws(FfiOrbitException::class)override fun `listWorkflowRuns`(`hostId`: kotlin.String, `includeCompleted`: kotlin.Boolean): List<FfiWorkflowRunRecord> {
             return FfiConverterSequenceTypeFfiWorkflowRunRecord.lift(
@@ -6082,6 +6132,23 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     
     
 
+    override fun `setAgentConfigWithFastMode`(`hostId`: kotlin.String, `agentId`: kotlin.String, `model`: kotlin.String?, `effort`: FfiReasoningEffort?, `fastMode`: kotlin.Boolean?)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_agent_config_with_fast_mode(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`agentId`),
+        FfiConverterOptionalString.lower(`model`),
+        FfiConverterOptionalTypeFfiReasoningEffort.lower(`effort`),
+        FfiConverterOptionalBoolean.lower(`fastMode`),_status)
+}
+    }
+    
+    
+
     override fun `setAgentFastMode`(`hostId`: kotlin.String, `agentId`: kotlin.String, `fastMode`: kotlin.Boolean)
         = 
     callWithHandle {
@@ -6279,6 +6346,38 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
 }
     }
     
+    
+
+    override fun `syncComposerDraft`(`hostId`: kotlin.String, `scopeKey`: kotlin.String, `text`: kotlin.String, `config`: FfiComposerDraftConfig?, `immediate`: kotlin.Boolean)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_sync_composer_draft(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`scopeKey`),
+        FfiConverterString.lower(`text`),
+        FfiConverterOptionalTypeFfiComposerDraftConfig.lower(`config`),
+        FfiConverterBoolean.lower(`immediate`),_status)
+}
+    }
+    
+    
+
+    override fun `syncedComposerDraft`(`hostId`: kotlin.String, `scopeKey`: kotlin.String): FfiComposerDraftState? {
+            return FfiConverterOptionalTypeFfiComposerDraftState.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_synced_composer_draft(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`scopeKey`),_status)
+}
+    }
+    )
+    }
     
 
     override fun `terminalScreen`(`hostId`: kotlin.String): FfiTerminalScreen? {
@@ -9752,6 +9851,122 @@ public object FfiConverterTypeFfiComposedPrompt: FfiConverterRustBuffer<FfiCompo
             FfiConverterOptionalString.write(value.`forkPrompt`, buf)
             FfiConverterOptionalTypeFfiFastModeSlashAction.write(value.`fastModeAction`, buf)
             FfiConverterBoolean.write(value.`isEmpty`, buf)
+    }
+}
+
+
+
+data class FfiComposerDraftConfig (
+    var `provider`: FfiProviderKind?
+    , 
+    var `acpAgentId`: kotlin.String?
+    , 
+    var `model`: kotlin.String?
+    , 
+    var `effort`: FfiReasoningEffort?
+    , 
+    var `fastMode`: kotlin.Boolean?
+    , 
+    var `mode`: FfiSessionMode?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiComposerDraftConfig: FfiConverterRustBuffer<FfiComposerDraftConfig> {
+    override fun read(buf: ByteBuffer): FfiComposerDraftConfig {
+        return FfiComposerDraftConfig(
+            FfiConverterOptionalTypeFfiProviderKind.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalTypeFfiReasoningEffort.read(buf),
+            FfiConverterOptionalBoolean.read(buf),
+            FfiConverterOptionalTypeFfiSessionMode.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiComposerDraftConfig) = (
+            FfiConverterOptionalTypeFfiProviderKind.allocationSize(value.`provider`) +
+            FfiConverterOptionalString.allocationSize(value.`acpAgentId`) +
+            FfiConverterOptionalString.allocationSize(value.`model`) +
+            FfiConverterOptionalTypeFfiReasoningEffort.allocationSize(value.`effort`) +
+            FfiConverterOptionalBoolean.allocationSize(value.`fastMode`) +
+            FfiConverterOptionalTypeFfiSessionMode.allocationSize(value.`mode`)
+    )
+
+    override fun write(value: FfiComposerDraftConfig, buf: ByteBuffer) {
+            FfiConverterOptionalTypeFfiProviderKind.write(value.`provider`, buf)
+            FfiConverterOptionalString.write(value.`acpAgentId`, buf)
+            FfiConverterOptionalString.write(value.`model`, buf)
+            FfiConverterOptionalTypeFfiReasoningEffort.write(value.`effort`, buf)
+            FfiConverterOptionalBoolean.write(value.`fastMode`, buf)
+            FfiConverterOptionalTypeFfiSessionMode.write(value.`mode`, buf)
+    }
+}
+
+
+
+data class FfiComposerDraftState (
+    var `scopeKey`: kotlin.String
+    , 
+    var `text`: kotlin.String
+    , 
+    var `config`: FfiComposerDraftConfig?
+    , 
+    var `revision`: kotlin.ULong
+    , 
+    var `updatedAtMs`: kotlin.Long
+    , 
+    var `originClientId`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiComposerDraftState: FfiConverterRustBuffer<FfiComposerDraftState> {
+    override fun read(buf: ByteBuffer): FfiComposerDraftState {
+        return FfiComposerDraftState(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalTypeFfiComposerDraftConfig.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiComposerDraftState) = (
+            FfiConverterString.allocationSize(value.`scopeKey`) +
+            FfiConverterString.allocationSize(value.`text`) +
+            FfiConverterOptionalTypeFfiComposerDraftConfig.allocationSize(value.`config`) +
+            FfiConverterULong.allocationSize(value.`revision`) +
+            FfiConverterLong.allocationSize(value.`updatedAtMs`) +
+            FfiConverterOptionalString.allocationSize(value.`originClientId`)
+    )
+
+    override fun write(value: FfiComposerDraftState, buf: ByteBuffer) {
+            FfiConverterString.write(value.`scopeKey`, buf)
+            FfiConverterString.write(value.`text`, buf)
+            FfiConverterOptionalTypeFfiComposerDraftConfig.write(value.`config`, buf)
+            FfiConverterULong.write(value.`revision`, buf)
+            FfiConverterLong.write(value.`updatedAtMs`, buf)
+            FfiConverterOptionalString.write(value.`originClientId`, buf)
     }
 }
 
@@ -19915,6 +20130,17 @@ sealed class FfiCoreEvent {
         companion object
     }
     
+    data class ComposerDraftChanged(
+        val `revision`: kotlin.ULong, 
+        val `hostId`: kotlin.String, 
+        val `scopeKey`: kotlin.String) : FfiCoreEvent()
+        
+    {
+        
+
+        companion object
+    }
+    
 
     
 
@@ -19952,6 +20178,11 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
                 FfiConverterULong.read(buf),
                 FfiConverterString.read(buf),
                 FfiConverterUByte.read(buf),
+                )
+            6 -> FfiCoreEvent.ComposerDraftChanged(
+                FfiConverterULong.read(buf),
+                FfiConverterString.read(buf),
+                FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
@@ -20000,6 +20231,15 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
                 + FfiConverterUByte.allocationSize(value.`slot`)
             )
         }
+        is FfiCoreEvent.ComposerDraftChanged -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterULong.allocationSize(value.`revision`)
+                + FfiConverterString.allocationSize(value.`hostId`)
+                + FfiConverterString.allocationSize(value.`scopeKey`)
+            )
+        }
     }
 
     override fun write(value: FfiCoreEvent, buf: ByteBuffer) {
@@ -20034,6 +20274,13 @@ public object FfiConverterTypeFfiCoreEvent : FfiConverterRustBuffer<FfiCoreEvent
                 FfiConverterULong.write(value.`revision`, buf)
                 FfiConverterString.write(value.`hostId`, buf)
                 FfiConverterUByte.write(value.`slot`, buf)
+                Unit
+            }
+            is FfiCoreEvent.ComposerDraftChanged -> {
+                buf.putInt(6)
+                FfiConverterULong.write(value.`revision`, buf)
+                FfiConverterString.write(value.`hostId`, buf)
+                FfiConverterString.write(value.`scopeKey`, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
@@ -24626,6 +24873,70 @@ public object FfiConverterOptionalTypeFfiCloudSyncStatus: FfiConverterRustBuffer
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeFfiComposerDraftConfig: FfiConverterRustBuffer<FfiComposerDraftConfig?> {
+    override fun read(buf: ByteBuffer): FfiComposerDraftConfig? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiComposerDraftConfig.read(buf)
+    }
+
+    override fun allocationSize(value: FfiComposerDraftConfig?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiComposerDraftConfig.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiComposerDraftConfig?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiComposerDraftConfig.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiComposerDraftState: FfiConverterRustBuffer<FfiComposerDraftState?> {
+    override fun read(buf: ByteBuffer): FfiComposerDraftState? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiComposerDraftState.read(buf)
+    }
+
+    override fun allocationSize(value: FfiComposerDraftState?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiComposerDraftState.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiComposerDraftState?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiComposerDraftState.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeFfiDirectoryListing: FfiConverterRustBuffer<FfiDirectoryListing?> {
     override fun read(buf: ByteBuffer): FfiDirectoryListing? {
         if (buf.get().toInt() == 0) {
@@ -25792,6 +26103,34 @@ public object FfiConverterSequenceTypeFfiClientProject: FfiConverterRustBuffer<L
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiClientProject.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiComposerDraftState: FfiConverterRustBuffer<List<FfiComposerDraftState>> {
+    override fun read(buf: ByteBuffer): List<FfiComposerDraftState> {
+        val len = buf.getInt()
+        return List<FfiComposerDraftState>(len) {
+            FfiConverterTypeFfiComposerDraftState.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiComposerDraftState>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiComposerDraftState.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiComposerDraftState>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiComposerDraftState.write(it, buf)
         }
     }
 }

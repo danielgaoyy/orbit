@@ -29,27 +29,27 @@ function isRunningSubagentStatus(status: string): boolean {
   return s === 'running' || s === 'working' || s === 'streaming' || s === 'initializing';
 }
 
-function subagentStatusLabel(status: string): string {
+function subagentStatusResource(status: string): Resource {
   const s = status.trim().toLowerCase();
   if (s === 'awaiting_permission') {
-    return 'Needs approval';
+    return $r('app.string.subagent_status_needs_approval');
   }
   if (isRunningSubagentStatus(s)) {
-    return 'Working';
+    return $r('app.string.subagent_status_working');
   }
   if (s === 'denied') {
-    return 'Denied';
+    return $r('app.string.subagent_status_denied');
   }
   if (s === 'failed' || s === 'error') {
-    return 'Failed';
+    return $r('app.string.subagent_status_failed');
   }
   if (s === 'completed' || s === 'done' || s === 'succeeded') {
-    return 'Done';
+    return $r('app.string.subagent_status_done');
   }
   if (s === 'canceled' || s === 'cancelled') {
-    return 'Canceled';
+    return $r('app.string.subagent_status_canceled');
   }
-  return status.length > 0 ? status : 'Idle';
+  return $r('app.string.subagent_status_idle');
 }
 
 /**
@@ -107,7 +107,7 @@ struct OrbitCrewMemberRow {
 
         Column({ space: 2 }) {
           Row({ space: 6 }) {
-            Text(this.sub.role.trim().length > 0 ? this.sub.role.trim() : 'Subagent')
+            Text(this.sub.role.trim().length > 0 ? this.sub.role.trim() : $r('app.string.subagent_default_role'))
               .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -124,14 +124,21 @@ struct OrbitCrewMemberRow {
           .width('100%')
           .alignItems(VerticalAlign.Center)
 
-          Text(
-            this.sub.prompt_preview.trim().length > 0
-              ? `${subagentStatusLabel(this.sub.status)} · ${this.sub.prompt_preview.trim()}`
-              : subagentStatusLabel(this.sub.status)
-          )
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Row({ space: 4 }) {
+            Text(subagentStatusResource(this.sub.status))
+              .attributeModifier(orbitTextMeta(this.statusColor(this.sub.status), FontWeight.Medium))
+              .maxLines(1)
+              .flexShrink(0)
+            if (this.sub.prompt_preview.trim().length > 0) {
+              Text(`· ${this.sub.prompt_preview.trim()}`)
+                .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+            }
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -140,12 +147,12 @@ struct OrbitCrewMemberRow {
         })
 
         if (this.sub.child_agent_id !== null && this.sub.child_agent_id.length > 0) {
-          Button('Steer', { type: ButtonType.Capsule, stateEffect: true })
+          Button($r('app.string.subagent_steer_action'), { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(
               orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
             )
-            .height(28)
-            .padding({ left: 10, right: 10 })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: 12, right: 12 })
             .onClick(() => {
               this.onToggleSteer();
             })
@@ -154,15 +161,15 @@ struct OrbitCrewMemberRow {
         Button({ type: ButtonType.Circle, stateEffect: true }) {
           OrbitIcon({
             icon: $r('app.media.ic_lucide_archive'),
-            iconSize: 14,
+            iconSize: 15,
             iconColor: this.store.palette.iconSecondary
           })
         }
-        .width(30)
-        .height(30)
+        .width(OrbitTokens.HIT_COMPACT)
+        .height(OrbitTokens.HIT_COMPACT)
         .padding(0)
         .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText(`Archive ${this.sub.role || 'subagent'}`)
+        .accessibilityText($r('app.string.subagent_archive_a11y'))
         .onClick(() => {
           this.onArchive();
         })
@@ -172,7 +179,7 @@ struct OrbitCrewMemberRow {
 
       if (this.isSteering && this.sub.child_agent_id !== null && this.sub.child_agent_id.length > 0) {
         Row({ space: OrbitTokens.SPACE_XS }) {
-          TextInput({ placeholder: 'Send guidance to subagent…', text: this.steerDraft })
+          TextInput({ placeholder: $r('app.string.subagent_steer_guidance_placeholder'), text: this.steerDraft })
             .attributeModifier(
               orbitInputSubhead(
                 this.store.palette.fgPrimary,
@@ -180,7 +187,7 @@ struct OrbitCrewMemberRow {
                 this.store.palette.recessed
               )
             )
-            .height(36)
+            .height(OrbitTokens.HIT_COMPACT)
             .borderRadius(OrbitTokens.RADIUS_MD)
             .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
             .layoutWeight(1)
@@ -197,21 +204,23 @@ struct OrbitCrewMemberRow {
               this.onSubmitSteer();
             })
 
-          Button('Send', { type: ButtonType.Capsule, stateEffect: true })
+          Button($r('app.string.action_send'), { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
-            .height(36)
-            .padding({ left: 12, right: 12 })
+            .height(OrbitTokens.HIT_COMPACT)
+            .padding({ left: 14, right: 14 })
             .enabled(this.steerDraft.trim().length > 0)
             .onClick(() => {
               this.onSubmitSteer();
             })
         }
         .width('100%')
+        .transition(OrbitTheme.disclosureTransition(this.store.shellStore.reducedMotion))
       }
     }
     .width('100%')
     .padding(OrbitTokens.SPACE_MD)
     .borderRadius(OrbitTokens.RADIUS_MD)
+    .clip(true)
     .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
   }
 }
@@ -354,10 +363,10 @@ export struct OrbitSubagentCrewPanel {
       // Header bar with counts + Archive done batch action
       Row({ space: OrbitTokens.SPACE_SM }) {
         Column({ space: 2 }) {
-          Text('Subagent Crew')
+          Text($r('app.string.sidepanel_tile_subagent'))
             .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
             .maxLines(1)
-          Text(`${this.activeCount} active · ${this.subagents.length} total`)
+          Text($r('app.string.subagent_crew_counts', this.activeCount, this.subagents.length))
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
             .maxLines(1)
         }
@@ -365,14 +374,14 @@ export struct OrbitSubagentCrewPanel {
         .layoutWeight(1)
 
         if (this.settledCount > 0) {
-          Button('Archive done', { type: ButtonType.Capsule, stateEffect: true })
+          Button($r('app.string.subagent_archive_done'), { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(
               orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
             )
-            .height(30)
-            .padding({ left: 10, right: 10 })
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: 12, right: 12 })
             .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .accessibilityText(`Archive ${this.settledCount} finished subagents`)
+            .accessibilityText($r('app.string.subagent_archive_done'))
             .onClick(() => {
               this.store.archiveSettledSubagentsForSession(
                 this.boundHostId,
@@ -399,7 +408,7 @@ export struct OrbitSubagentCrewPanel {
             iconSize: 26,
             iconColor: this.store.palette.fgMuted
           })
-          Text('No active subagents in this session')
+          Text($r('app.string.subagent_empty_session'))
             .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
             .textAlign(TextAlign.Center)
           Blank()
@@ -424,8 +433,14 @@ export struct OrbitSubagentCrewPanel {
                   },
                   onToggleSteer: () => {
                     const key = this.subagentKey(sub);
-                    this.steeringSubagentKey = this.steeringSubagentKey === key ? '' : key;
-                    this.steerDraft = '';
+                    OrbitTheme.animateDisclosure(
+                      this.getUIContext(),
+                      this.store.shellStore.reducedMotion,
+                      () => {
+                        this.steeringSubagentKey = this.steeringSubagentKey === key ? '' : key;
+                        this.steerDraft = '';
+                      }
+                    );
                   },
                   onSteerDraftChange: (val: string) => {
                     this.steerDraft = val;

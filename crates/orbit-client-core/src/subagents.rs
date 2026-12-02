@@ -322,6 +322,9 @@ mod tests {
                     "Idle".into()
                 },
                 is_running: running,
+                is_foreground_running: running,
+                is_background_waiting: false,
+                supports_fast_mode: false,
                 has_background_tasks: false,
                 has_armed_timers: false,
                 has_running_subagents: false,

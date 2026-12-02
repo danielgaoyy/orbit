@@ -1,13 +1,108 @@
 use super::{OhosCoreFacade, block_on_core_rpc, parse_effort_opt, parse_mode_str};
 use crate::dto::OhosUpdateAgentPayload;
 use orbit_client_core::app_core::TimelineItemView;
-use orbit_client_core::contract::{AgentStageDeltaRequest, ForkAgentRequest, RenderDiagramRequest};
+use orbit_client_core::contract::{
+    AgentStageDeltaRequest, AgentStagePrependRequest, ForkAgentRequest, RenderDiagramRequest,
+};
 use orbit_client_core::diagram::{
     DiagramKind, detect_diagram_kind as core_detect_diagram_kind,
     render_diagram as core_render_diagram,
 };
 use orbit_client_core::export::ExportOptions;
-use orbit_client_core::stage::describe_tool_step;
+use orbit_client_core::stage::{StageTurnView, TurnLiveSegmentView, describe_tool_step};
+use orbit_protocol::ToolCallDetail;
+
+fn truncate_utf8_prefix_str(raw: &mut String, max_bytes: usize) {
+    if raw.len() > max_bytes {
+        let mut cut = max_bytes;
+        while cut > 0 && !raw.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        raw.truncate(cut);
+        raw.push_str("\n... (truncated)");
+    }
+}
+
+fn truncate_utf8_tail_str(raw: &mut String, max_bytes: usize) {
+    if raw.len() > max_bytes {
+        let mut cut = raw.len().saturating_sub(max_bytes);
+        while cut < raw.len() && !raw.is_char_boundary(cut) {
+            cut += 1;
+        }
+        *raw = format!("... (truncated)\n{}", &raw[cut..]);
+    }
+}
+
+fn slim_ohos_timeline_item(item: &mut TimelineItemView) {
+    if let TimelineItemView::ToolCall {
+        detail, diff_files, ..
+    } = item
+    {
+        if !diff_files.is_empty() {
+            // `StageToolRow` renders at most 16 mini-diff preview lines and does not consume
+            // diff syntax tokens; full diffs remain available on demand via `getToolCallDiffJson`.
+            let mut remaining = 16usize;
+            for df in diff_files.iter_mut() {
+                if df.lines.len() > remaining {
+                    df.lines.truncate(remaining);
+                }
+                for ln in df.lines.iter_mut() {
+                    ln.tokens.clear();
+                }
+                remaining = remaining.saturating_sub(df.lines.len());
+            }
+            if let ToolCallDetail::FileEdit { unified_diff, .. } = detail {
+                *unified_diff = None;
+            }
+        }
+        match detail {
+            ToolCallDetail::Shell { output_preview, .. } => {
+                if let Some(raw) = output_preview.as_mut() {
+                    truncate_utf8_tail_str(raw, 2048);
+                }
+            }
+            ToolCallDetail::Generic { arguments_json, .. } => {
+                truncate_utf8_prefix_str(arguments_json, 1024);
+            }
+            ToolCallDetail::FileEdit { unified_diff, .. } => {
+                if let Some(raw) = unified_diff.as_mut() {
+                    truncate_utf8_prefix_str(raw, 2048);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn compact_stage_turn_for_ohos(turn: &mut StageTurnView) {
+    let had_segments = !turn.live_segments.is_empty() || turn.display_segments.is_some();
+    if let Some(ds) = turn.display_segments.take() {
+        turn.live_segments = ds;
+    }
+    if had_segments {
+        // Every visible step & reply is already in `live_segments` (and `footer_reply_text` is
+        // precomputed by Rust). Clearing the duplicate projections cuts per-turn wire JSON by
+        // ~50-65% while ArkTS view models fall back seamlessly to `displaySegments`.
+        turn.folded_steps.clear();
+        turn.terminal_reply = None;
+        turn.last_assistant_reply = None;
+    }
+    for seg in turn.live_segments.iter_mut() {
+        match seg {
+            TurnLiveSegmentView::StepGroup { items, .. } => {
+                for item in items.iter_mut() {
+                    slim_ohos_timeline_item(item);
+                }
+            }
+            TurnLiveSegmentView::AssistantMessage { item, .. }
+            | TurnLiveSegmentView::AgentMessage { item, .. }
+            | TurnLiveSegmentView::Notice { item, .. } => {
+                slim_ohos_timeline_item(item);
+            }
+            TurnLiveSegmentView::Compaction { .. } | TurnLiveSegmentView::Wakeup { .. } => {}
+        }
+    }
+}
 
 impl OhosCoreFacade {
     pub fn agent_stage_turns_slice_json(
@@ -17,12 +112,15 @@ impl OhosCoreFacade {
         start_turn_index: u32,
         count: u32,
     ) -> Result<String, String> {
-        let turns = self.inner.agent_stage_turns_slice(
+        let mut turns = self.inner.agent_stage_turns_slice(
             host_id,
             agent_id,
             start_turn_index as usize,
             count as usize,
         );
+        for turn in turns.iter_mut() {
+            compact_stage_turn_for_ohos(turn);
+        }
         serde_json::to_string(&turns).map_err(|error| error.to_string())
     }
 
@@ -87,8 +185,24 @@ impl OhosCoreFacade {
         if let Some(json) = self.replay_delta_json(&req)? {
             return Ok(json);
         }
-        serde_json::to_string(&self.inner.agent_stage_delta_by_request(&req))
-            .map_err(|e| e.to_string())
+        let mut delta = self.inner.agent_stage_delta_by_request(&req);
+        for turn in delta.changed_turns.iter_mut() {
+            compact_stage_turn_for_ohos(turn);
+        }
+        serde_json::to_string(&delta).map_err(|e| e.to_string())
+    }
+
+    pub fn agent_stage_prepend_delta_json(&self, req_json: &str) -> Result<String, String> {
+        let req: AgentStagePrependRequest =
+            serde_json::from_str(req_json).map_err(|e| e.to_string())?;
+        let mut delta = self.inner.agent_stage_prepend_delta(&req);
+        for turn in delta.prepended_turns.iter_mut() {
+            compact_stage_turn_for_ohos(turn);
+        }
+        for turn in delta.tail_changed_turns.iter_mut() {
+            compact_stage_turn_for_ohos(turn);
+        }
+        serde_json::to_string(&delta).map_err(|e| e.to_string())
     }
 
     pub fn agent_stage_json(&self, host_id: &str, agent_id: &str) -> Result<String, String> {

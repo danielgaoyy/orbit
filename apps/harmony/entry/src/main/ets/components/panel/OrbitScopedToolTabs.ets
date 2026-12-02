@@ -14,7 +14,7 @@ import {
   orbitTextMeta,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
-import { dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitIcon, OrbitSpinner, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 
 export {
   OrbitScopedFileViewerTabView,
@@ -100,10 +100,10 @@ export struct OrbitScopedSideQuestionTabView {
         .layoutWeight(1)
 
         if (this.sideState.streaming) {
-          LoadingProgress()
-            .width(16)
-            .height(16)
-            .color(this.store.palette.accentPrimary)
+          OrbitSpinner({
+            spinnerSize: 14,
+            tone: 'secondary'
+          })
         }
 
         if (
@@ -208,13 +208,13 @@ export struct OrbitScopedSideQuestionTabView {
           })
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.arrow_up'))
-            .fontSize(15)
-            .fontColor([
-              this.sideState.draft.trim().length > 0
-                ? this.store.palette.onAccent
-                : this.store.palette.fgMuted
-            ])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_arrow_up'),
+            iconSize: 15,
+            iconColor: this.sideState.draft.trim().length > 0
+              ? this.store.palette.onAccent
+              : this.store.palette.fgMuted
+          })
         }
         .width(40)
         .height(40)

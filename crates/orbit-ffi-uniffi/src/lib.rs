@@ -2367,11 +2367,11 @@ pub enum FfiRichBlock {
 impl From<RichBlockView> for FfiRichBlock {
     fn from(v: RichBlockView) -> Self {
         match v {
-            RichBlockView::Heading { level, spans } => Self::Heading {
+            RichBlockView::Heading { level, spans, .. } => Self::Heading {
                 level,
                 spans: spans.into_iter().map(Into::into).collect(),
             },
-            RichBlockView::Paragraph { spans } => Self::Paragraph {
+            RichBlockView::Paragraph { spans, .. } => Self::Paragraph {
                 spans: spans.into_iter().map(Into::into).collect(),
             },
             RichBlockView::CodeBlock {
@@ -2390,6 +2390,7 @@ impl From<RichBlockView> for FfiRichBlock {
                 checked,
                 depth,
                 spans,
+                ..
             } => Self::ListItem {
                 ordered,
                 index,
@@ -2397,13 +2398,14 @@ impl From<RichBlockView> for FfiRichBlock {
                 depth,
                 spans: spans.into_iter().map(Into::into).collect(),
             },
-            RichBlockView::BlockQuote { spans } => Self::BlockQuote {
+            RichBlockView::BlockQuote { spans, .. } => Self::BlockQuote {
                 spans: spans.into_iter().map(Into::into).collect(),
             },
             RichBlockView::Table {
                 alignments,
                 headers,
                 rows,
+                ..
             } => Self::Table {
                 alignments: alignments.into_iter().map(Into::into).collect(),
                 headers: headers.into_iter().map(Into::into).collect(),

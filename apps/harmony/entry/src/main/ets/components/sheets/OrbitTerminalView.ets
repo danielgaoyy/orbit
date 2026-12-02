@@ -14,7 +14,7 @@ import {
   orbitSpanMonoFont,
   orbitTextMono
 } from '../../theme/OrbitTokens';
-import { dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitIcon, dismissHarmonyKeyboard, isUserInitiatedScrollSource } from '../common/OrbitCommonControls';
 
 interface OrbitTerminalRenderSpan {
   renderKey: string;
@@ -432,14 +432,15 @@ export struct OrbitTerminalView {
         })
 
       Button({ type: ButtonType.Circle, stateEffect: true }) {
-        SymbolGlyph(
-          this.copiedFeedback ? $r('sys.symbol.checkmark') : $r('sys.symbol.square_and_square')
-        )
-          .fontSize(17)
-          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-          .fontColor([
-            this.copiedFeedback ? this.store.palette.statusDirect : this.store.palette.iconPrimary
-          ])
+        OrbitIcon({
+          icon: this.copiedFeedback
+            ? $r('app.media.ic_lucide_check')
+            : $r('app.media.ic_lucide_copy'),
+          iconSize: 17,
+          iconColor: this.copiedFeedback
+            ? this.store.palette.statusDirect
+            : this.store.palette.iconPrimary
+        })
       }
       .width(OrbitTokens.HIT_COMPACT)
       .height(OrbitTokens.HIT_COMPACT)
@@ -475,10 +476,11 @@ export struct OrbitTerminalView {
         })
 
       Button({ type: ButtonType.Circle, stateEffect: true }) {
-        SymbolGlyph($r('sys.symbol.plus'))
-          .fontSize(18)
-          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-          .fontColor([this.store.palette.iconPrimary])
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_plus'),
+          iconSize: 18,
+          iconColor: this.store.palette.iconPrimary
+        })
       }
       .width(OrbitTokens.HIT_COMPACT)
       .height(OrbitTokens.HIT_COMPACT)
@@ -522,10 +524,11 @@ export struct OrbitTerminalView {
                     })
 
                     Button({ type: ButtonType.Circle, stateEffect: true }) {
-                      SymbolGlyph($r('sys.symbol.xmark'))
-                        .fontSize(12)
-                        .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                        .fontColor([this.store.palette.iconSecondary])
+                      OrbitIcon({
+                        icon: $r('app.media.ic_lucide_x'),
+                        iconSize: 12,
+                        iconColor: this.store.palette.iconSecondary
+                      })
                     }
                     .width(OrbitTokens.HIT_COMPACT)
                     .height(OrbitTokens.HIT_COMPACT)
@@ -633,9 +636,13 @@ export struct OrbitTerminalView {
             .width('100%')
             .height('100%')
             .scrollBar(BarState.Off)
-            .onScrollStart(() => {
-              dismissHarmonyKeyboard(this.getUIContext());
-            })
+            .onWillScroll(
+              (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+                if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
+                  dismissHarmonyKeyboard(this.getUIContext());
+                }
+              }
+            )
           }
         }
         .width('100%')
@@ -729,10 +736,11 @@ export struct OrbitTerminalView {
             })
 
           Button({ type: ButtonType.Circle, stateEffect: true }) {
-            SymbolGlyph($r('sys.symbol.paperplane_fill'))
-              .fontSize(18)
-              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-              .fontColor([this.store.palette.onAccent])
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_send'),
+              iconSize: 18,
+              iconColor: this.store.palette.onAccent
+            })
           }
           .width(OrbitTokens.HIT_MIN)
           .height(OrbitTokens.HIT_MIN)

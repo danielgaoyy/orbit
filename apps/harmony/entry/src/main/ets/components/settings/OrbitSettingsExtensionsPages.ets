@@ -8,14 +8,13 @@ import {
   nonBlankPath
 } from '../../model/OrbitTypes';
 import {
-  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitTextMeta,
   orbitTextMono,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
-import { OrbitSectionHeader } from '../common/OrbitCommonControls';
+import { OrbitSectionHeader, OrbitSpinner } from '../common/OrbitCommonControls';
 import {
   OrbitMcpRowBinding,
   OrbitMemoryCwdOptionBinding,
@@ -460,7 +459,7 @@ export struct OrbitSettingsMcpPage {
         } else if (this.loading && this.serverBindings.length === 0) {
           ListItem() {
             Row({ space: OrbitTokens.SPACE_SM }) {
-              LoadingProgress().width(18).height(18).color(this.store.palette.accentPrimary)
+              OrbitSpinner({ spinnerSize: 14, tone: 'secondary' })
               Text($r('app.string.common_loading'))
                 .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
                 .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
@@ -587,11 +586,11 @@ export struct OrbitSettingsMcpPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.None)
-      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+      .edgeEffect(EdgeEffect.Spring)
     }
     .title($r('app.string.settings_item_mcp'))
-    .backgroundColor(this.store.palette.drawer)
+    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
+    .backgroundColor(this.store.palette.groupedCanvas)
     .onShown(() => {
       const wasHidden = this.hasHiddenSinceAppear || !this.pageVisible || !this.guard.isVisible;
       this.hasHiddenSinceAppear = false;
@@ -829,7 +828,7 @@ export struct OrbitSettingsSkillsPage {
         } else if (this.loading && this.skills.length === 0) {
           ListItem() {
             Row({ space: OrbitTokens.SPACE_SM }) {
-              LoadingProgress().width(18).height(18).color(this.store.palette.accentPrimary)
+              OrbitSpinner({ spinnerSize: 14, tone: 'secondary' })
               Text($r('app.string.common_loading'))
                 .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
                 .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
@@ -948,11 +947,11 @@ export struct OrbitSettingsSkillsPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.None)
-      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+      .edgeEffect(EdgeEffect.Spring)
     }
     .title($r('app.string.settings_item_skills'))
-    .backgroundColor(this.store.palette.drawer)
+    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
+    .backgroundColor(this.store.palette.groupedCanvas)
     .onShown(() => {
       const wasHidden = this.hasHiddenSinceAppear || !this.pageVisible || !this.guard.isVisible;
       this.hasHiddenSinceAppear = false;
@@ -1480,7 +1479,7 @@ export struct OrbitSettingsMemoryPage {
         } else if (this.loading && this.memoryBindings.length === 0) {
           ListItem() {
             Row({ space: OrbitTokens.SPACE_SM }) {
-              LoadingProgress().width(18).height(18).color(this.store.palette.accentPrimary)
+              OrbitSpinner({ spinnerSize: 14, tone: 'secondary' })
               Text($r('app.string.common_loading'))
                 .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
                 .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
@@ -1612,11 +1611,11 @@ export struct OrbitSettingsMemoryPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.None)
-      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+      .edgeEffect(EdgeEffect.Spring)
     }
     .title($r('app.string.settings_item_memory'))
-    .backgroundColor(this.store.palette.drawer)
+    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
+    .backgroundColor(this.store.palette.groupedCanvas)
     .onShown(() => {
       const wasHidden = this.hasHiddenSinceAppear || !this.pageVisible || !this.guard.isVisible;
       this.hasHiddenSinceAppear = false;
@@ -1916,7 +1915,7 @@ export struct OrbitSettingsPluginsPage {
         } else if (this.loading && this.pluginBindings.length === 0) {
           ListItem() {
             Row({ space: OrbitTokens.SPACE_SM }) {
-              LoadingProgress().width(18).height(18).color(this.store.palette.accentPrimary)
+              OrbitSpinner({ spinnerSize: 14, tone: 'secondary' })
               Text($r('app.string.common_loading'))
                 .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
                 .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
@@ -2030,11 +2029,11 @@ export struct OrbitSettingsPluginsPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.None)
-      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+      .edgeEffect(EdgeEffect.Spring)
     }
     .title($r('app.string.settings_item_plugins'))
-    .backgroundColor(this.store.palette.drawer)
+    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
+    .backgroundColor(this.store.palette.groupedCanvas)
     .onShown(() => {
       const wasHidden = this.hasHiddenSinceAppear || !this.pageVisible || !this.guard.isVisible;
       this.hasHiddenSinceAppear = false;
@@ -2237,7 +2236,7 @@ export struct OrbitSettingsSandboxPage {
         } else if (this.loading && !this.loaded) {
           ListItem() {
             Row({ space: OrbitTokens.SPACE_SM }) {
-              LoadingProgress().width(18).height(18).color(this.store.palette.accentPrimary)
+              OrbitSpinner({ spinnerSize: 14, tone: 'secondary' })
               Text($r('app.string.common_loading'))
                 .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
                 .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
@@ -2379,11 +2378,11 @@ export struct OrbitSettingsSandboxPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.None)
-      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+      .edgeEffect(EdgeEffect.Spring)
     }
     .title($r('app.string.settings_item_sandbox'))
-    .backgroundColor(this.store.palette.drawer)
+    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
+    .backgroundColor(this.store.palette.groupedCanvas)
     .onShown(() => {
       const wasHidden = this.hasHiddenSinceAppear || !this.pageVisible || !this.guard.isVisible;
       this.hasHiddenSinceAppear = false;

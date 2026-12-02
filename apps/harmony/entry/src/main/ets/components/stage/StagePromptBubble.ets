@@ -1,11 +1,14 @@
 import { PromptBadgeDto } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
+  ORBIT_COLOR,
   OrbitTokens,
   orbitTextBody,
   orbitTextMeta,
-  orbitTextMono
+  orbitTextMono,
+  resolveSemanticFileSymbol
 } from '../../theme/OrbitTokens';
+import { OrbitIcon } from '../common/OrbitCommonControls';
 import {
   SeparatedPromptBadges,
   separatePromptBadges,
@@ -29,8 +32,13 @@ export struct StagePromptBubble {
   @Param canNavigateSource: boolean = false;
   @Param onTapSource: () => void = () => {};
 
-  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   @Local private promptExpanded: boolean = false;
+
+  @Monitor('displayText')
+  onPromptDisplayChanged(_mon: IMonitor): void {
+    this.promptExpanded = false;
+  }
 
   @Computed
   get isLongPrompt(): boolean {
@@ -71,20 +79,31 @@ export struct StagePromptBubble {
     return this.hasBubbleContent || this.separated.attachmentBadges.length > 0;
   }
 
-  private badgeDisplaySymbol(kind: string): Resource {
+  private badgeDisplaySymbol(kind: string, label: string): Resource {
     if (kind === 'image') {
-      return $r('sys.symbol.picture');
+      return $r('app.media.ic_lucide_file_image');
     }
-    if (kind === 'diff' || kind === 'staged' || kind === 'git_diff') {
-      return $r('sys.symbol.arrow_left_arrow_right');
+    if (kind === 'staged') {
+      return $r('app.media.ic_lucide_git_compare_arrows');
+    }
+    if (kind === 'diff' || kind === 'git_diff') {
+      return $r('app.media.ic_lucide_file_diff');
     }
     if (kind === 'terminal') {
-      return $r('sys.symbol.code');
+      return $r('app.media.ic_lucide_square_terminal');
     }
     if (kind === 'quote') {
-      return $r('sys.symbol.quote');
+      return $r('app.media.ic_lucide_quote');
     }
-    return $r('sys.symbol.doc_text');
+    return resolveSemanticFileSymbol(label.startsWith('@') ? label.substring(1) : label);
+  }
+
+  private sourceProvenanceIcon(): Resource {
+    const lower = this.sourceLabel.trim().toLowerCase();
+    if (lower.includes('personal') || lower.includes('个人代理') || lower.includes('router')) {
+      return $r('app.media.ic_lucide_bot');
+    }
+    return $r('app.media.ic_lucide_message_square_text');
   }
 
   build() {
@@ -92,13 +111,15 @@ export struct StagePromptBubble {
       Column({ space: OrbitTokens.SPACE_XS }) {
         if (this.sourceLabel.trim().length > 0) {
           Row({ space: 4 }) {
-            SymbolGlyph($r('sys.symbol.person_2'))
-              .fontSize(11)
-              .fontColor([this.store.palette.fgMuted])
+            OrbitIcon({
+              icon: this.sourceProvenanceIcon(),
+              iconSize: 11,
+              iconColor: ORBIT_COLOR.fgMuted
+            })
             Text(`From ${this.sourceLabel.trim()}`)
               .fontSize(OrbitTokens.FONT_META)
               .fontWeight(FontWeight.Medium)
-              .fontColor(this.store.palette.fgMuted)
+              .fontColor(ORBIT_COLOR.fgMuted)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
@@ -116,11 +137,13 @@ export struct StagePromptBubble {
               this.separated.attachmentBadges,
               (badge: PromptBadgeDto, idx: number) => {
                 Row({ space: 4 }) {
-                  SymbolGlyph(this.badgeDisplaySymbol(badge.kind))
-                    .fontSize(12)
-                    .fontColor([this.store.palette.iconSecondary])
+                  OrbitIcon({
+                    icon: this.badgeDisplaySymbol(badge.kind, badge.label),
+                    iconSize: 12,
+                    iconColor: ORBIT_COLOR.iconSecondary
+                  })
                   Text(badge.label)
-                    .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
+                    .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
                     .maxLines(1)
                 }
                 .padding({
@@ -130,9 +153,9 @@ export struct StagePromptBubble {
                   bottom: OrbitTokens.SPACE_XS
                 })
                 .margin({ left: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
-                .backgroundColor(this.store.palette.recessed)
+                .backgroundColor(ORBIT_COLOR.recessed)
                 .borderRadius(OrbitTokens.RADIUS_SM)
-                .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+                .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
                 .alignItems(VerticalAlign.Center)
               },
               (badge: PromptBadgeDto, idx: number): string => `pb_${badge.kind}_${badge.label}_${idx}`
@@ -145,20 +168,23 @@ export struct StagePromptBubble {
           Column({ space: OrbitTokens.SPACE_XS }) {
             if (this.separated.slashDirective.length > 0) {
               Text(this.separated.slashDirective)
-                .attributeModifier(orbitTextMono(this.store.palette.accentPrimary, FontWeight.Medium))
+                .attributeModifier(orbitTextMono(ORBIT_COLOR.accentPrimary, FontWeight.Medium))
                 .padding({
                   left: OrbitTokens.SPACE_SM,
                   right: OrbitTokens.SPACE_SM,
                   top: OrbitTokens.SPACE_MICRO,
                   bottom: OrbitTokens.SPACE_MICRO
                 })
-                .backgroundColor(this.store.palette.accentPrimarySoft)
+                .backgroundColor(ORBIT_COLOR.accentPrimarySoft)
                 .borderRadius(999)
             }
 
             if (this.trimmedBody.length > 0) {
               Text(this.trimmedBody)
-                .attributeModifier(orbitTextBody(this.store.palette.fgPrimary))
+                .attributeModifier(orbitTextBody(ORBIT_COLOR.fgPrimary))
+                .lineHeight(OrbitTokens.LINE_HEIGHT_BUBBLE)
+                .letterSpacing(0.1)
+                .wordBreak(WordBreak.BREAK_WORD)
                 .copyOption(CopyOptions.LocalDevice)
                 .textAlign(TextAlign.Start)
                 .maxLines(this.isLongPrompt && !this.promptExpanded ? 5 : 999)
@@ -170,22 +196,22 @@ export struct StagePromptBubble {
                     ? $r('app.string.stage_show_less')
                     : $r('app.string.stage_show_more')
                 )
-                  .attributeModifier(orbitTextMeta(this.store.palette.accentPrimary, FontWeight.Medium))
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.accentPrimary, FontWeight.Medium))
                   .padding({ top: OrbitTokens.SPACE_MICRO })
               }
             }
           }
           .padding({
-            left: OrbitTokens.SPACE_MD,
-            right: OrbitTokens.SPACE_MD,
-            top: OrbitTokens.SPACE_SM,
-            bottom: OrbitTokens.SPACE_SM
+            left: 14,
+            right: 14,
+            top: 10,
+            bottom: 10
           })
-          .backgroundColor(this.store.palette.subtleSurface)
+          .backgroundColor(ORBIT_COLOR.subtleSurface)
           .borderRadius(OrbitTokens.RADIUS_XL)
           .border({
             width: OrbitTokens.HAIRLINE,
-            color: this.store.palette.hairline
+            color: ORBIT_COLOR.hairline
           })
           .constraintSize({ maxWidth: '86%' })
           .alignItems(HorizontalAlign.Start)

@@ -1013,6 +1013,18 @@
       "value": "写真"
     },
     {
+      "name": "composer_editQueuedAria",
+      "value": "キュー内のメッセージを編集"
+    },
+    {
+      "name": "composer_imageCountMany",
+      "value": "画像 %d 件"
+    },
+    {
+      "name": "composer_imageCountOne",
+      "value": "画像 1 件"
+    },
+    {
       "name": "composer_placeholder",
       "value": "質問や指示を入力、@ で参照、/ で操作"
     },
@@ -1027,6 +1039,10 @@
     {
       "name": "composer_queue_waiting",
       "value": "待機中"
+    },
+    {
+      "name": "composer_steerAction",
+      "value": "割り込み指示"
     },
     {
       "name": "composer_voice_cancel",

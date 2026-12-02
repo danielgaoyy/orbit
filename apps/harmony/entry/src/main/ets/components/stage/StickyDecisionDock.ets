@@ -22,6 +22,8 @@ import {
   orbitTextMono,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
+import { OrbitTheme } from '../../theme/OrbitTheme';
+import { OrbitIcon } from '../common/OrbitCommonControls';
 import {
   OrbitCustomAnswerDraftModel,
   QuestionDraftCoordinator,
@@ -360,10 +362,11 @@ export struct StickyDecisionDock {
         .alignItems(VerticalAlign.Center)
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.chevron_left'))
-            .fontSize(14)
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_chevron_left'),
+            iconSize: 14,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(OrbitTokens.HIT_COMPACT)
         .height(OrbitTokens.HIT_COMPACT)
@@ -378,10 +381,11 @@ export struct StickyDecisionDock {
         })
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.chevron_right'))
-            .fontSize(14)
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_chevron_right'),
+            iconSize: 14,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(OrbitTokens.HIT_COMPACT)
         .height(OrbitTokens.HIT_COMPACT)
@@ -399,13 +403,35 @@ export struct StickyDecisionDock {
     }
   }
 
+  private permissionHeaderIcon(perm: OrbitTimelineItemModel): Resource {
+    const key = `${perm.kind} ${perm.title}`.toLowerCase();
+    if (key.includes('bash') || key.includes('shell') || key.includes('command') || key.includes('exec')) {
+      return $r('app.media.ic_lucide_terminal');
+    }
+    if (key.includes('edit') || key.includes('write') || key.includes('patch') || key.includes('file')) {
+      return $r('app.media.ic_lucide_file_pen_line');
+    }
+    if (key.includes('read') || key.includes('view')) {
+      return $r('app.media.ic_lucide_file_text');
+    }
+    if (key.includes('search') || key.includes('grep') || key.includes('glob')) {
+      return $r('app.media.ic_lucide_search');
+    }
+    if (key.includes('agent') || key.includes('subagent')) {
+      return $r('app.media.ic_lucide_bot');
+    }
+    return $r('app.media.ic_lucide_shield');
+  }
+
   @Builder
   private renderPermissionDiffPreview(diff: PermissionDiffPreviewData) {
     Column({ space: OrbitTokens.SPACE_XS }) {
       Row({ space: OrbitTokens.SPACE_XS }) {
-        SymbolGlyph($r('sys.symbol.arrow_left_arrow_right'))
-          .fontSize(12)
-          .fontColor([this.store.palette.iconSecondary])
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_file_diff'),
+          iconSize: 12,
+          iconColor: this.store.palette.iconSecondary
+        })
         Text(
           diff.filePath.length > 0
             ? stripWorkspacePrefix(diff.filePath, this.store.activeCwd)
@@ -488,13 +514,14 @@ export struct StickyDecisionDock {
   private renderRecommendationBanner(perm: OrbitTimelineItemModel) {
     if (this.activeRouterRecommendation !== null) {
       Row({ space: OrbitTokens.SPACE_SM }) {
-        SymbolGlyph($r('sys.symbol.checkmark_shield'))
-          .fontSize(13)
-          .fontColor([
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_shield_check'),
+          iconSize: 13,
+          iconColor:
             this.activeRouterRecommendation.decision.toLowerCase().indexOf('deny') >= 0
               ? this.store.palette.statusDanger
               : this.store.palette.statusDirect
-          ])
+        })
         Column({ space: 2 }) {
           Text(`Router recommends: ${formatPermissionDecisionLabel(this.activeRouterRecommendation.decision)}`)
             .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Medium))
@@ -525,15 +552,16 @@ export struct StickyDecisionDock {
       .alignItems(VerticalAlign.Top)
     } else if (perm.guardianAssessment !== null) {
       Row({ space: OrbitTokens.SPACE_SM }) {
-        SymbolGlyph($r('sys.symbol.security_shield'))
-          .fontSize(13)
-          .fontColor([
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_shield_alert'),
+          iconSize: 13,
+          iconColor:
             perm.guardianAssessment.risk_level === 'high'
               ? this.store.palette.statusDanger
               : perm.guardianAssessment.risk_level === 'medium'
                 ? this.store.palette.statusWarning
                 : this.store.palette.statusDirect
-          ])
+        })
         Column({ space: OrbitTokens.SPACE_MICRO }) {
           Text(`Guardian · ${perm.guardianAssessment.risk_level} risk (${perm.guardianAssessment.decision})`)
             .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Medium))
@@ -646,6 +674,12 @@ export struct StickyDecisionDock {
           .borderRadius(3)
           .backgroundColor(this.store.palette.statusWarning)
 
+        OrbitIcon({
+          icon: this.permissionHeaderIcon(perm),
+          iconSize: 13,
+          iconColor: this.store.palette.statusWarning
+        })
+
         Text(perm.title.length > 0 ? perm.title : 'Approval Required')
           .attributeModifier(orbitTextSubhead(this.store.palette.statusWarning, FontWeight.Bold))
           .maxLines(1)
@@ -725,13 +759,10 @@ export struct StickyDecisionDock {
       .width('100%')
     }
     .width('100%')
+    .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
     .padding(OrbitTokens.SPACE_MD)
-    .backgroundColor(this.store.palette.listCard)
-    .borderRadius(OrbitTokens.RADIUS_LG)
-    .border({
-      width: OrbitTokens.HAIRLINE,
-      color: this.store.palette.hairline
-    })
+    .borderRadius(OrbitTokens.RADIUS_XL)
+    .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
   }
 
   @Builder
@@ -742,7 +773,13 @@ export struct StickyDecisionDock {
           .width(OrbitTokens.DOT_SIZE)
           .height(OrbitTokens.DOT_SIZE)
           .borderRadius(3)
-          .backgroundColor(this.store.palette.accentPrimary)
+          .backgroundColor(this.store.palette.statusWarning)
+
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_message_circle_question'),
+          iconSize: 13,
+          iconColor: this.store.palette.statusWarning
+        })
 
         Text(
           (qItem.questions.length > 0 &&
@@ -751,7 +788,7 @@ export struct StickyDecisionDock {
             ? qItem.questions[0].header
             : 'Question Required'
         )
-          .attributeModifier(orbitTextSubhead(this.store.palette.accentPrimary, FontWeight.Bold))
+          .attributeModifier(orbitTextSubhead(this.store.palette.statusWarning, FontWeight.Bold))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
@@ -842,13 +879,10 @@ export struct StickyDecisionDock {
       }
     }
     .width('100%')
+    .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
     .padding(OrbitTokens.SPACE_MD)
-    .backgroundColor(this.store.palette.listCard)
-    .borderRadius(OrbitTokens.RADIUS_LG)
-    .border({
-      width: OrbitTokens.HAIRLINE,
-      color: this.store.palette.hairline
-    })
+    .borderRadius(OrbitTokens.RADIUS_XL)
+    .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
   }
 
   build() {
@@ -869,6 +903,7 @@ export struct StickyDecisionDock {
         }
       }
       .width('100%')
+      .alignItems(HorizontalAlign.Center)
       .padding({
         left: OrbitTokens.SPACE_LG,
         right: OrbitTokens.SPACE_LG,

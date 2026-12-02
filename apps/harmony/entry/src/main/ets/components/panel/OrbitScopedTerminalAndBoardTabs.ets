@@ -38,7 +38,7 @@ import {
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitIcon, OrbitSpinner, dismissHarmonyKeyboard, isUserInitiatedScrollSource } from '../common/OrbitCommonControls';
 import {
   OrbitAgentListItem,
   mapAgentCardToListStatus,
@@ -706,11 +706,15 @@ export struct OrbitScopedTerminalTabView {
             })
 
           Button({ type: ButtonType.Circle, stateEffect: true }) {
-            SymbolGlyph(
-              this.copiedFeedback ? $r('sys.symbol.checkmark') : $r('sys.symbol.square_and_square')
-            )
-              .fontSize(14)
-              .fontColor([this.copiedFeedback ? this.store.palette.statusDirect : this.store.palette.iconPrimary])
+            OrbitIcon({
+              icon: this.copiedFeedback
+                ? $r('app.media.ic_lucide_check')
+                : $r('app.media.ic_lucide_copy'),
+              iconSize: 14,
+              iconColor: this.copiedFeedback
+                ? this.store.palette.statusDirect
+                : this.store.palette.iconPrimary
+            })
           }
           .width(28)
           .height(28)
@@ -828,9 +832,11 @@ export struct OrbitScopedTerminalTabView {
                   })
 
                   Button({ type: ButtonType.Circle, stateEffect: true }) {
-                    SymbolGlyph($r('sys.symbol.xmark'))
-                      .fontSize(11)
-                      .fontColor([this.store.palette.iconSecondary])
+                    OrbitIcon({
+                      icon: $r('app.media.ic_lucide_x'),
+                      iconSize: 11,
+                      iconColor: this.store.palette.iconSecondary
+                    })
                   }
                   .width(24)
                   .height(24)
@@ -930,9 +936,13 @@ export struct OrbitScopedTerminalTabView {
           .scrollBar(BarState.Off)
           .edgeEffect(EdgeEffect.None)
           .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-          .onScrollStart(() => {
-            dismissHarmonyKeyboard(this.getUIContext());
-          })
+          .onWillScroll(
+            (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+              if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
+                dismissHarmonyKeyboard(this.getUIContext());
+              }
+            }
+          )
         }
       }
       .width('100%')
@@ -1525,9 +1535,11 @@ export struct OrbitScopedBoardTabView {
         }
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-            .fontSize(14)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_refresh_cw'),
+            iconSize: 14,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(30)
         .height(30)
@@ -1546,10 +1558,10 @@ export struct OrbitScopedBoardTabView {
         Column({ space: OrbitTokens.SPACE_SM }) {
           Blank()
           if (this.isHostDetailLoading) {
-            LoadingProgress()
-              .width(24)
-              .height(24)
-              .color(this.store.palette.accentPrimary)
+            OrbitSpinner({
+              spinnerSize: 18,
+              tone: 'secondary'
+            })
             Text($r('app.string.board_loading_metadata'))
               .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
             Text($r('app.string.board_loading_metadata_hint'))
@@ -1557,9 +1569,11 @@ export struct OrbitScopedBoardTabView {
               .textAlign(TextAlign.Center)
               .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
           } else {
-            SymbolGlyph($r('sys.symbol.doc_text'))
-              .fontSize(26)
-              .fontColor([this.store.palette.fgMuted])
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_file_text'),
+              iconSize: 26,
+              iconColor: this.store.palette.fgMuted
+            })
             Text($r('app.string.board_unbound_title'))
               .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
             Text($r('app.string.board_unbound_hint'))
@@ -1576,10 +1590,10 @@ export struct OrbitScopedBoardTabView {
         if (this.isSnapshotLoading) {
           Column({ space: OrbitTokens.SPACE_SM }) {
             Blank()
-            LoadingProgress()
-              .width(24)
-              .height(24)
-              .color(this.store.palette.accentPrimary)
+            OrbitSpinner({
+              spinnerSize: 18,
+              tone: 'secondary'
+            })
             Text($r('app.string.board_loading_snapshot'))
               .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
             Text($r('app.string.board_loading_snapshot_hint'))

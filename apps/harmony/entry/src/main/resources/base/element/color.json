@@ -13,6 +13,14 @@
       "value": "#FCFCFE"
     },
     {
+      "name": "orbit_surface_grouped",
+      "value": "#F1F3F6"
+    },
+    {
+      "name": "orbit_surface_base_transparent",
+      "value": "#00FCFCFE"
+    },
+    {
       "name": "orbit_surface_raised",
       "value": "#FFFFFF"
     },

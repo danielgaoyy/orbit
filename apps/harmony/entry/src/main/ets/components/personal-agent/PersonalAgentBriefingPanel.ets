@@ -21,6 +21,7 @@ import {
   orbitTextMono,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
+import { OrbitDisclosureChevron, OrbitIcon, OrbitSpinner } from '../common/OrbitCommonControls';
 import {
   OrbitAgentListItem,
   resolveAgentEffortDisplay,
@@ -434,12 +435,11 @@ export struct PersonalAgentBriefingPanel {
   private renderAwayBanner() {
     if (!this.awayBannerDismissed && this.sinceLastVisit.hasSummary) {
       Row({ space: OrbitTokens.SPACE_SM }) {
-        Image($r('app.media.orbit_agent_bot'))
-          .width(14)
-          .height(14)
-          .objectFit(ImageFit.Contain)
-          .fillColor($r('app.color.icon_primary'))
-          .draggable(false)
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_bot'),
+          iconSize: 14,
+          iconColor: this.store.palette.iconPrimary
+        })
           .flexShrink(0)
 
         Text(
@@ -457,9 +457,11 @@ export struct PersonalAgentBriefingPanel {
           .layoutWeight(1)
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(11)
-            .fontColor([this.store.palette.fgMuted])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_x'),
+            iconSize: 11,
+            iconColor: this.store.palette.fgMuted
+          })
         }
         .width(26)
         .height(26)
@@ -508,12 +510,11 @@ export struct PersonalAgentBriefingPanel {
 
       if (decision.router_recommendation !== null) {
         Row({ space: OrbitTokens.SPACE_SM }) {
-          Image($r('app.media.orbit_agent_bot'))
-            .width(12)
-            .height(12)
-            .objectFit(ImageFit.Contain)
-            .fillColor($r('app.color.icon_primary'))
-            .draggable(false)
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_bot'),
+            iconSize: 12,
+            iconColor: this.store.palette.iconPrimary
+          })
             .flexShrink(0)
 
           Column({ space: 2 }) {
@@ -658,11 +659,12 @@ export struct PersonalAgentBriefingPanel {
           }
 
           Button({ type: ButtonType.Circle, stateEffect: true }) {
-            SymbolGlyph(
-              this.collapsedNeedsYou ? $r('sys.symbol.chevron_right') : $r('sys.symbol.chevron_down')
-            )
-              .fontSize(11)
-              .fontColor([this.store.palette.fgMuted])
+            OrbitDisclosureChevron({
+              expanded: !this.collapsedNeedsYou,
+              iconSize: 11,
+              slotSize: 16,
+              iconColor: this.store.palette.fgMuted
+            })
           }
           .width(OrbitTokens.CONTROL_PILL_MD)
           .height(OrbitTokens.CONTROL_PILL_MD)
@@ -787,11 +789,12 @@ export struct PersonalAgentBriefingPanel {
     if (this.partitionedWorkers.inProgressCount > 0) {
       Column({ space: OrbitTokens.SPACE_XS }) {
         Row({ space: OrbitTokens.SPACE_SM }) {
-          LoadingProgress()
-            .width(12)
-            .height(12)
-            .color(this.store.palette.iconSecondary)
-            .flexShrink(0)
+          if (this.collapsedInProgress) {
+            OrbitSpinner({
+              spinnerSize: 12,
+              tone: 'secondary'
+            })
+          }
 
           Text($r('app.string.briefing_inProgressTitle'))
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
@@ -804,11 +807,12 @@ export struct PersonalAgentBriefingPanel {
           Blank()
 
           Button({ type: ButtonType.Circle, stateEffect: true }) {
-            SymbolGlyph(
-              this.collapsedInProgress ? $r('sys.symbol.chevron_right') : $r('sys.symbol.chevron_down')
-            )
-              .fontSize(11)
-              .fontColor([this.store.palette.fgMuted])
+            OrbitDisclosureChevron({
+              expanded: !this.collapsedInProgress,
+              iconSize: 11,
+              slotSize: 16,
+              iconColor: this.store.palette.fgMuted
+            })
           }
           .width(OrbitTokens.CONTROL_PILL_MD)
           .height(OrbitTokens.CONTROL_PILL_MD)
@@ -879,9 +883,11 @@ export struct PersonalAgentBriefingPanel {
     if (this.waitingItems.length > 0) {
       Column({ space: OrbitTokens.SPACE_XS }) {
         Row({ space: OrbitTokens.SPACE_SM }) {
-          SymbolGlyph($r('sys.symbol.clock'))
-            .fontSize(12)
-            .fontColor([this.store.palette.statusInfo])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_alarm_clock'),
+            iconSize: 12,
+            iconColor: this.store.palette.statusInfo
+          })
             .flexShrink(0)
 
           Text($r('app.string.briefing_waitingTitle'))
@@ -895,11 +901,12 @@ export struct PersonalAgentBriefingPanel {
           Blank()
 
           Button({ type: ButtonType.Circle, stateEffect: true }) {
-            SymbolGlyph(
-              this.collapsedWaiting ? $r('sys.symbol.chevron_right') : $r('sys.symbol.chevron_down')
-            )
-              .fontSize(11)
-              .fontColor([this.store.palette.fgMuted])
+            OrbitDisclosureChevron({
+              expanded: !this.collapsedWaiting,
+              iconSize: 11,
+              slotSize: 16,
+              iconColor: this.store.palette.fgMuted
+            })
           }
           .width(OrbitTokens.CONTROL_PILL_MD)
           .height(OrbitTokens.CONTROL_PILL_MD)
@@ -925,17 +932,15 @@ export struct PersonalAgentBriefingPanel {
                 : this.waitingItems.slice(0, DEFAULT_VISIBLE_WAITING),
               (item: BriefingWaitItemDto) => {
                 Row({ space: OrbitTokens.SPACE_SM }) {
-                  SymbolGlyph(
-                    item.kind === 'timer'
-                      ? $r('sys.symbol.clock')
-                      : (item.kind === 'goal' ? $r('sys.symbol.checkmark_circle') : $r('sys.symbol.bolt'))
-                  )
-                    .fontSize(13)
-                    .fontColor([
-                      item.kind === 'goal'
-                        ? this.store.palette.statusDirect
-                        : this.store.palette.statusInfo
-                    ])
+                  OrbitIcon({
+                    icon: item.kind === 'timer'
+                      ? $r('app.media.ic_lucide_alarm_clock')
+                      : (item.kind === 'goal' ? $r('app.media.ic_lucide_target') : $r('app.media.ic_lucide_clock')),
+                    iconSize: 13,
+                    iconColor: item.kind === 'goal'
+                      ? this.store.palette.statusDirect
+                      : (item.kind === 'timer' ? this.store.palette.statusInfo : this.store.palette.fgMuted)
+                  })
                     .flexShrink(0)
 
                   Column({ space: 2 }) {
@@ -1035,11 +1040,12 @@ export struct PersonalAgentBriefingPanel {
           }
 
           Button({ type: ButtonType.Circle, stateEffect: true }) {
-            SymbolGlyph(
-              this.collapsedCompleted ? $r('sys.symbol.chevron_right') : $r('sys.symbol.chevron_down')
-            )
-              .fontSize(11)
-              .fontColor([this.store.palette.fgMuted])
+            OrbitDisclosureChevron({
+              expanded: !this.collapsedCompleted,
+              iconSize: 11,
+              slotSize: 16,
+              iconColor: this.store.palette.fgMuted
+            })
           }
           .width(OrbitTokens.CONTROL_PILL_MD)
           .height(OrbitTokens.CONTROL_PILL_MD)
@@ -1111,11 +1117,12 @@ export struct PersonalAgentBriefingPanel {
           Blank()
 
           Button({ type: ButtonType.Circle, stateEffect: true }) {
-            SymbolGlyph(
-              this.collapsedHandled ? $r('sys.symbol.chevron_right') : $r('sys.symbol.chevron_down')
-            )
-              .fontSize(11)
-              .fontColor([this.store.palette.fgMuted])
+            OrbitDisclosureChevron({
+              expanded: !this.collapsedHandled,
+              iconSize: 11,
+              slotSize: 16,
+              iconColor: this.store.palette.fgMuted
+            })
           }
           .width(OrbitTokens.CONTROL_PILL_MD)
           .height(OrbitTokens.CONTROL_PILL_MD)
@@ -1142,17 +1149,15 @@ export struct PersonalAgentBriefingPanel {
               (entry: PersonalAgentActivityEntryDto) => {
                 Column({ space: 4 }) {
                   Row({ space: 8 }) {
-                    SymbolGlyph(
-                      entry.decision.toLowerCase() === 'deny'
-                        ? $r('sys.symbol.xmark')
-                        : $r('sys.symbol.checkmark')
-                    )
-                      .fontSize(12)
-                      .fontColor([
-                        entry.decision.toLowerCase() === 'deny'
-                          ? this.store.palette.statusDanger
-                          : this.store.palette.statusDirect
-                      ])
+                    OrbitIcon({
+                      icon: entry.decision.toLowerCase() === 'deny'
+                        ? $r('app.media.ic_lucide_x')
+                        : $r('app.media.ic_lucide_check'),
+                      iconSize: 12,
+                      iconColor: entry.decision.toLowerCase() === 'deny'
+                        ? this.store.palette.statusDanger
+                        : this.store.palette.statusDirect
+                    })
                       .flexShrink(0)
 
                     Column({ space: 2 }) {
@@ -1207,9 +1212,11 @@ export struct PersonalAgentBriefingPanel {
                       entry.agent_id.length > 0
                     ) {
                       Button({ type: ButtonType.Circle, stateEffect: true }) {
-                        SymbolGlyph($r('sys.symbol.chevron_right'))
-                          .fontSize(12)
-                          .fontColor([this.store.palette.fgMuted])
+                        OrbitIcon({
+                          icon: $r('app.media.ic_lucide_arrow_up_right'),
+                          iconSize: 12,
+                          iconColor: this.store.palette.fgMuted
+                        })
                       }
                       .width(28)
                       .height(28)
@@ -1301,11 +1308,12 @@ export struct PersonalAgentBriefingPanel {
             .maxLines(1)
 
           Button({ type: ButtonType.Circle, stateEffect: true }) {
-            SymbolGlyph(
-              this.collapsedHosts ? $r('sys.symbol.chevron_right') : $r('sys.symbol.chevron_down')
-            )
-              .fontSize(11)
-              .fontColor([this.store.palette.fgMuted])
+            OrbitDisclosureChevron({
+              expanded: !this.collapsedHosts,
+              iconSize: 11,
+              slotSize: 16,
+              iconColor: this.store.palette.fgMuted
+            })
           }
           .width(OrbitTokens.CONTROL_PILL_MD)
           .height(OrbitTokens.CONTROL_PILL_MD)
@@ -1352,12 +1360,11 @@ export struct PersonalAgentBriefingPanel {
                     .constraintSize({ maxWidth: 120 })
 
                   if (host.is_personal_agent_host) {
-                    Image($r('app.media.orbit_agent_bot'))
-                      .width(11)
-                      .height(11)
-                      .objectFit(ImageFit.Contain)
-                      .fillColor($r('app.color.icon_primary'))
-                      .draggable(false)
+                    OrbitIcon({
+                      icon: $r('app.media.ic_lucide_bot'),
+                      iconSize: 11,
+                      iconColor: this.store.palette.iconPrimary
+                    })
                       .flexShrink(0)
                   }
                 }
@@ -1399,12 +1406,11 @@ export struct PersonalAgentBriefingPanel {
     Column({ space: 0 }) {
       // Header bar
       Row({ space: OrbitTokens.SPACE_SM }) {
-        Image($r('app.media.orbit_agent_bot'))
-          .width(15)
-          .height(15)
-          .objectFit(ImageFit.Contain)
-          .fillColor($r('app.color.icon_primary'))
-          .draggable(false)
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_bot'),
+          iconSize: 15,
+          iconColor: this.store.palette.iconPrimary
+        })
           .flexShrink(0)
 
         Text($r('app.string.briefing_title'))
@@ -1413,9 +1419,11 @@ export struct PersonalAgentBriefingPanel {
           .layoutWeight(1)
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.gearshape'))
-            .fontSize(15)
-            .fontColor([this.store.palette.iconSecondary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_settings_2'),
+            iconSize: 15,
+            iconColor: this.store.palette.iconSecondary
+          })
         }
         .width(32)
         .height(32)
@@ -1430,9 +1438,11 @@ export struct PersonalAgentBriefingPanel {
         })
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(14)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_x'),
+            iconSize: 14,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(32)
         .height(32)

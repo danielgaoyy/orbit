@@ -1,4 +1,5 @@
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
+import { basenameOfPath } from '../../model/OrbitTypes';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import {
   OrbitSidePanelKind,
@@ -6,38 +7,40 @@ import {
 } from '../../model/stores/OrbitSidePanelStore';
 import {
   OrbitTokens,
-  orbitTextMeta
+  orbitTextMeta,
+  resolveSemanticFileSymbol
 } from '../../theme/OrbitTokens';
+import { OrbitIcon } from '../common/OrbitCommonControls';
 
 export function resolveSidePanelKindSymbol(kind: OrbitSidePanelKind): Resource {
   if (kind === 'review') {
-    return $r('sys.symbol.arrow_left_arrow_right');
+    return $r('app.media.ic_lucide_file_diff');
   }
   if (kind === 'files') {
-    return $r('sys.symbol.folder');
+    return $r('app.media.ic_lucide_file');
   }
   if (kind === 'file') {
-    return $r('sys.symbol.doc_text');
+    return $r('app.media.ic_lucide_file_code_2');
   }
   if (kind === 'terminal') {
-    return $r('sys.symbol.code_square');
+    return $r('app.media.ic_lucide_square_terminal');
   }
   if (kind === 'board') {
-    return $r('sys.symbol.square_grid_2x2');
+    return $r('app.media.ic_lucide_file_text');
   }
   if (kind === 'side_question') {
-    return $r('sys.symbol.message');
+    return $r('app.media.ic_lucide_message_circle_question');
   }
   if (kind === 'subagent') {
-    return $r('sys.symbol.person_2');
+    return $r('app.media.ic_lucide_users');
   }
   if (kind === 'peer') {
-    return $r('sys.symbol.person');
+    return $r('app.media.ic_lucide_columns_2');
   }
   if (kind === 'briefing') {
-    return $r('sys.symbol.house');
+    return $r('app.media.ic_lucide_layout_list');
   }
-  return $r('sys.symbol.clock');
+  return $r('app.media.ic_lucide_clock');
 }
 
 /**
@@ -74,14 +77,15 @@ export struct OrbitSidePanelTabBar {
               this.tabs,
               (tab: OrbitSidePanelTab) => {
                 Row({ space: OrbitTokens.SPACE_XS }) {
-                  SymbolGlyph(resolveSidePanelKindSymbol(tab.kind))
-                    .fontSize(12)
-                    .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                    .fontColor([
-                      this.activeTabId === tab.tabId
-                        ? this.store.palette.iconPrimary
-                        : this.store.palette.iconSecondary
-                    ])
+                  OrbitIcon({
+                    icon: tab.kind === 'file' && tab.path !== null && tab.path.trim().length > 0
+                      ? resolveSemanticFileSymbol(basenameOfPath(tab.path))
+                      : resolveSidePanelKindSymbol(tab.kind),
+                    iconSize: 12,
+                    iconColor: this.activeTabId === tab.tabId
+                      ? this.store.palette.iconPrimary
+                      : this.store.palette.iconSecondary
+                  })
 
                   Text(tab.title)
                     .attributeModifier(
@@ -107,9 +111,11 @@ export struct OrbitSidePanelTabBar {
 
                   if (tab.closable) {
                     Button({ type: ButtonType.Circle, stateEffect: true }) {
-                      SymbolGlyph($r('sys.symbol.xmark'))
-                        .fontSize(10)
-                        .fontColor([this.store.palette.fgMuted])
+                      OrbitIcon({
+                        icon: $r('app.media.ic_lucide_x'),
+                        iconSize: 10,
+                        iconColor: this.store.palette.fgMuted
+                      })
                     }
                     .width(24)
                     .height(24)
@@ -152,13 +158,13 @@ export struct OrbitSidePanelTabBar {
 
             // `+` Launchpad button
             Button({ type: ButtonType.Circle, stateEffect: true }) {
-              SymbolGlyph($r('sys.symbol.plus'))
-                .fontSize(14)
-                .fontColor([
-                  this.activeTabId.length === 0
-                    ? this.store.palette.onAccent
-                    : this.store.palette.iconPrimary
-                ])
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_plus'),
+                iconSize: 14,
+                iconColor: this.activeTabId.length === 0
+                  ? this.store.palette.onAccent
+                  : this.store.palette.iconPrimary
+              })
             }
             .width(OrbitTokens.CONTROL_PILL_MD)
             .height(OrbitTokens.CONTROL_PILL_MD)
@@ -183,10 +189,11 @@ export struct OrbitSidePanelTabBar {
         .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(14)
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_x'),
+            iconSize: 14,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(OrbitTokens.CONTROL_PILL_MD)
         .height(OrbitTokens.CONTROL_PILL_MD)

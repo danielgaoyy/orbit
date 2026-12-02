@@ -592,13 +592,15 @@ export const DelegationMilestoneRow = memo(function DelegationMilestoneRow({
               {entry.detailText ? (
                 <TraceCollapsible open={isOpen} onOpenChange={changeOpen}>
                   <TraceCollapsibleTrigger>{line}</TraceCollapsibleTrigger>
-                  <TraceCollapsibleContent className="flex items-start gap-2">
-                    <ScrollArea className="min-w-0 flex-1" viewportClassName="max-h-56 overscroll-contain">
-                      <p className="selectable-text text-[13px] leading-[1.5] whitespace-pre-wrap break-words text-ink-secondary">
-                        {entry.detailText}
-                      </p>
-                    </ScrollArea>
-                    <StageCopyButton text={entry.detailText} className="shrink-0" />
+                  <TraceCollapsibleContent>
+                    <div className="relative min-w-0">
+                      <ScrollArea className="w-full min-w-0" viewportClassName="max-h-56 overscroll-contain pr-8">
+                        <p className="selectable-text text-[13px] leading-[1.5] whitespace-pre-wrap break-words text-ink-secondary">
+                          {entry.detailText}
+                        </p>
+                      </ScrollArea>
+                      <StageCopyButton text={entry.detailText} className="absolute top-0 right-1 z-10" />
+                    </div>
                   </TraceCollapsibleContent>
                 </TraceCollapsible>
               ) : line}

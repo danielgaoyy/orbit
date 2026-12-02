@@ -16,6 +16,7 @@ import {
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
+import { OrbitIcon } from '../common/OrbitCommonControls';
 
 /**
  * Scoped Workspace Dev Scripts Panel Sheet (PR-5).
@@ -109,9 +110,11 @@ export struct WorkspaceScriptsSheet {
         .layoutWeight(1)
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-            .fontSize(15)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_refresh_cw'),
+            iconSize: 15,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(OrbitTokens.HIT_COMPACT)
         .height(OrbitTokens.HIT_COMPACT)
@@ -123,9 +126,11 @@ export struct WorkspaceScriptsSheet {
         })
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(15)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_x'),
+            iconSize: 15,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(OrbitTokens.HIT_COMPACT)
         .height(OrbitTokens.HIT_COMPACT)
@@ -143,9 +148,11 @@ export struct WorkspaceScriptsSheet {
       if (this.scripts.length === 0) {
         Column({ space: OrbitTokens.SPACE_SM }) {
           Blank()
-          SymbolGlyph($r('sys.symbol.code_square'))
-            .fontSize(26)
-            .fontColor([this.store.palette.fgMuted])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_square_terminal'),
+            iconSize: 26,
+            iconColor: this.store.palette.fgMuted
+          })
           Text($r('app.string.scripts_empty'))
             .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
             .textAlign(TextAlign.Center)

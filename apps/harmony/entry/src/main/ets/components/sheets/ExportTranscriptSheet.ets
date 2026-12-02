@@ -225,6 +225,6 @@ export struct ExportTranscriptSheet {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(this.store.palette.canvas)
+    .backgroundColor(this.store.palette.groupedCanvas)
   }
 }

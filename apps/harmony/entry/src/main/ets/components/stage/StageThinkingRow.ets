@@ -1,31 +1,51 @@
 import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
-import { OrbitTokens, orbitSpanMetaFont, orbitTextMeta } from '../../theme/OrbitTokens';
-import { OrbitDisclosureChevron } from '../common/OrbitCommonControls';
+import { ORBIT_COLOR, OrbitTokens, orbitSpanMetaFont, orbitTextMeta } from '../../theme/OrbitTokens';
+import { OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls';
 import { formatElapsedDurationSec } from './StageFoldLogic';
 
 @ComponentV2
 export struct StageThinkingRow {
-  @Param item: OrbitTimelineItemModel = new OrbitTimelineItemModel({ item_type: 'assistant_thinking', seq: 0 });
+  @Param @Require item: OrbitTimelineItemModel;
+  @Param isGroupActive: boolean = false;
   @Param thoughtDurationMs: number = 0;
   @Param startedAtMs: number = 0;
 
   @Local private pulseOpacity: number = 1.0;
-  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   @Local private shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
+
+  @Computed
+  get effectiveActiveThinking(): boolean {
+    return this.item.isActiveThinking && this.isGroupActive;
+  }
 
   aboutToAppear(): void {
     this.syncPulseAnimation();
   }
 
-  @Monitor('item.isActiveThinking', 'shellStore.reducedMotion')
+  aboutToDisappear(): void {
+    this.stopPulseAnimation();
+  }
+
+  @Monitor('item.isActiveThinking', 'isGroupActive', 'shellStore.reducedMotion')
   onPulseInputChanged(_mon: IMonitor): void {
     this.syncPulseAnimation();
   }
 
+  private stopPulseAnimation(): void {
+    try {
+      this.getUIContext().animateTo({ duration: 0, curve: Curve.Linear }, () => {
+        this.pulseOpacity = 1.0;
+      });
+    } catch (_err) {
+      this.pulseOpacity = 1.0;
+    }
+  }
+
   private syncPulseAnimation(): void {
-    if (this.item.isActiveThinking && !this.shellStore.reducedMotion) {
+    if (this.effectiveActiveThinking && !this.shellStore.reducedMotion) {
       this.pulseOpacity = 1.0;
       this.getUIContext().animateTo(
         {
@@ -39,7 +59,7 @@ export struct StageThinkingRow {
         }
       );
     } else {
-      this.pulseOpacity = 1.0;
+      this.stopPulseAnimation();
     }
   }
 
@@ -57,7 +77,7 @@ export struct StageThinkingRow {
 
   @Computed
   get activeElapsedLabel(): string {
-    if (!this.item.isActiveThinking) {
+    if (!this.effectiveActiveThinking) {
       return '';
     }
     const startMs: number = this.item.startedAtMs > 0 ? this.item.startedAtMs : this.startedAtMs;
@@ -70,47 +90,46 @@ export struct StageThinkingRow {
 
   @Computed
   get settledDurationLabel(): string {
-    if (this.item.isActiveThinking || this.thoughtDurationMs < 1000) {
+    if (this.effectiveActiveThinking || this.thoughtDurationMs < 1000) {
       return '';
     }
     return formatElapsedDurationSec(Math.round(this.thoughtDurationMs / 1000));
   }
 
   build() {
-    if (this.item.rawText.trim().length > 0 || this.item.isActiveThinking) {
+    if (this.item.rawText.trim().length > 0 || this.effectiveActiveThinking) {
       Column({ space: OrbitTokens.SPACE_XS }) {
         Row({ space: OrbitTokens.SPACE_SM }) {
-          Image($r('app.media.orbit_thinking'))
-            .width(14)
-            .height(14)
-            .objectFit(ImageFit.Contain)
-            .fillColor($r('app.color.icon_tertiary'))
-            .opacity(this.item.isActiveThinking && !this.store.reducedMotion ? this.pulseOpacity : 1.0)
-            .draggable(false)
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_brain'),
+            iconSize: 14,
+            iconColor: ORBIT_COLOR.fgMuted
+          })
+            .opacity(this.effectiveActiveThinking && !this.store.reducedMotion ? this.pulseOpacity : 1.0)
 
-          if (this.item.isActiveThinking) {
+          if (this.effectiveActiveThinking) {
             if (this.activeElapsedLabel.length > 0) {
               Text() {
                 Span($r('app.string.stage_thinking_prefix'))
                   .font(orbitSpanMetaFont(FontWeight.Medium))
-                  .fontColor(this.store.palette.fgSecondary)
+                  .fontColor(ORBIT_COLOR.fgSecondary)
                 Span(` ${this.activeElapsedLabel}`)
                   .font(orbitSpanMetaFont(FontWeight.Medium))
-                  .fontColor(this.store.palette.fgSecondary)
+                  .fontColor(ORBIT_COLOR.fgSecondary)
               }
               .opacity(!this.store.reducedMotion ? this.pulseOpacity : 1.0)
             } else {
               Text($r('app.string.stage_thinking_active'))
-                .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
                 .opacity(!this.store.reducedMotion ? this.pulseOpacity : 1.0)
             }
           } else {
             if (this.settledDurationLabel.length > 0) {
               Text($r('app.string.stage_thought_for', this.settledDurationLabel))
-                .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
             } else {
               Text($r('app.string.stage_thought_about_it'))
-                .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
             }
           }
 
@@ -119,11 +138,11 @@ export struct StageThinkingRow {
               expanded: this.item.detailExpanded,
               iconSize: 12,
               slotSize: 16,
-              iconColor: this.store.palette.fgMuted
+              iconColor: ORBIT_COLOR.fgMuted
             })
           }
         }
-        .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+        .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
         .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
         .alignItems(VerticalAlign.Center)
         .onClick(() => {
@@ -134,19 +153,26 @@ export struct StageThinkingRow {
 
         if (this.item.detailExpanded && this.item.rawText.trim().length > 0) {
           Column() {
-            Text(this.item.rawText.trim())
-              .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-              .copyOption(CopyOptions.LocalDevice)
-              .padding({ left: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+            Column() {
+              Text(this.item.rawText.trim())
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
+                .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+                .wordBreak(WordBreak.BREAK_WORD)
+                .copyOption(CopyOptions.LocalDevice)
+                .width('100%')
+            }
+            .width('100%')
+            .padding({ left: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+            .alignItems(HorizontalAlign.Start)
+            .border({
+              width: { left: 1 },
+              color: ORBIT_COLOR.hairline
+            })
+            .clip(true)
           }
           .width('100%')
-          .margin({ left: 6 })
+          .padding({ left: 6 })
           .alignItems(HorizontalAlign.Start)
-          .border({
-            width: { left: 1 },
-            color: this.store.palette.hairline
-          })
-          .clip(true)
         }
       }
       .alignItems(HorizontalAlign.Start)

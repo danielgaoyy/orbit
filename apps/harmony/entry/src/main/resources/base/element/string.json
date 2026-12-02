@@ -1013,6 +1013,18 @@
       "value": "Photos"
     },
     {
+      "name": "composer_editQueuedAria",
+      "value": "Edit queued message"
+    },
+    {
+      "name": "composer_imageCountMany",
+      "value": "%d images"
+    },
+    {
+      "name": "composer_imageCountOne",
+      "value": "1 image"
+    },
+    {
       "name": "composer_placeholder",
       "value": "Ask anything, @ to mention, / for actions"
     },
@@ -1027,6 +1039,10 @@
     {
       "name": "composer_queue_waiting",
       "value": "Waiting"
+    },
+    {
+      "name": "composer_steerAction",
+      "value": "Steer"
     },
     {
       "name": "composer_voice_cancel",

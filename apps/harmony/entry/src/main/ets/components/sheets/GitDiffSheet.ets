@@ -20,6 +20,7 @@ import {
   orbitButtonMeta,
   orbitButtonSubhead,
   orbitInputSubhead,
+  orbitSearchIcons,
   orbitSegmentSelectedBg,
   orbitSegmentSelectedFg,
   orbitSpanMonoFont,
@@ -28,7 +29,7 @@ import {
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { OrbitDisclosureChevron, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitDisclosureChevron, OrbitIcon, dismissHarmonyKeyboard, isUserInitiatedScrollSource } from '../common/OrbitCommonControls';
 
 const INITIAL_DIFF_LINE_CAP: number = 120;
 
@@ -275,10 +276,11 @@ export struct GitDiffSheet {
   private renderDiffMenus() {
     Row({ space: OrbitTokens.SPACE_XS }) {
       Button({ type: ButtonType.Circle, stateEffect: true }) {
-        SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-          .fontSize(18)
-          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-          .fontColor([this.store.palette.iconPrimary])
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_refresh_cw'),
+          iconSize: 18,
+          iconColor: this.store.palette.iconPrimary
+        })
       }
       .width(OrbitTokens.HIT_COMPACT)
       .height(OrbitTokens.HIT_COMPACT)
@@ -291,10 +293,11 @@ export struct GitDiffSheet {
 
       if (this.isEmbeddedPane) {
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(16)
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_x'),
+            iconSize: 16,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(OrbitTokens.HIT_COMPACT)
         .height(OrbitTokens.HIT_COMPACT)
@@ -482,9 +485,13 @@ export struct GitDiffSheet {
     .scrollBar(BarState.Auto)
     .edgeEffect(EdgeEffect.None)
     .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-    .onScrollStart(() => {
-      dismissHarmonyKeyboard(this.getUIContext());
-    })
+    .onWillScroll(
+      (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+        if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
+          dismissHarmonyKeyboard(this.getUIContext());
+        }
+      }
+    )
   }
 
   @Builder
@@ -583,9 +590,11 @@ export struct GitDiffSheet {
       if (this.store.gitConflicts.length > 0 || (this.store.gitRebaseStatus !== null && this.store.gitRebaseStatus.in_progress)) {
         Column({ space: OrbitTokens.SPACE_XS }) {
           Row({ space: OrbitTokens.SPACE_SM }) {
-            SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
-              .fontSize(14)
-              .fontColor([this.store.palette.statusDanger])
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_triangle_alert'),
+              iconSize: 14,
+              iconColor: this.store.palette.statusDanger
+            })
             Text(
               this.store.gitConflicts.length > 0
                 ? `${this.store.gitConflicts.length} merge conflict(s)`
@@ -824,6 +833,7 @@ export struct GitDiffSheet {
       if (this.displayedDiffFiles.length > 0) {
         Row({ space: OrbitTokens.SPACE_SM }) {
           Search({ value: this.fileFilterQuery, placeholder: $r('app.string.git_diff_filter_placeholder') })
+            .attributeModifier(orbitSearchIcons(this.store.palette))
             .layoutWeight(1)
             .height(OrbitTokens.HIT_COMPACT)
             .backgroundColor(this.store.palette.listCard)
@@ -1000,6 +1010,6 @@ export struct GitDiffSheet {
     .mode(NavigationMode.Stack)
     .width('100%')
     .height('100%')
-    .backgroundColor(this.store.palette.drawer)
+    .backgroundColor(this.store.palette.groupedCanvas)
   }
 }

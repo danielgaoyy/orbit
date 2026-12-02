@@ -1,6 +1,7 @@
 import { TimelineItemDto } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
+  ORBIT_COLOR,
   ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitTextBody,
@@ -8,8 +9,7 @@ import {
   orbitTextMono,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
-import { OrbitTheme } from '../../theme/OrbitTheme';
-import { OrbitSheetHeader } from '../common/OrbitCommonControls';
+import { OrbitIcon, OrbitSheetHeader } from '../common/OrbitCommonControls';
 import { RichMarkdownView } from '../stage/RichMarkdownView';
 
 @ComponentV2
@@ -58,9 +58,11 @@ export struct SubagentTimelineSheet {
       if (this.store.inspectedSubagentItems.length === 0) {
         Column({ space: OrbitTokens.SPACE_SM }) {
           Blank()
-          SymbolGlyph($r('sys.symbol.person_2'))
-            .fontSize(26)
-            .fontColor([this.store.palette.fgMuted])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_users'),
+            iconSize: 26,
+            iconColor: this.store.palette.fgMuted
+          })
           Text('No subagent timeline events loaded yet.')
             .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
           Blank()
@@ -70,31 +72,30 @@ export struct SubagentTimelineSheet {
         .alignItems(HorizontalAlign.Center)
       } else {
         List({ space: OrbitTokens.SPACE_SM }) {
-          ForEach(
-            this.store.inspectedSubagentItems,
-            (item: TimelineItemDto) => {
+          Repeat<TimelineItemDto>(this.store.inspectedSubagentItems)
+            .each((ri: RepeatItem<TimelineItemDto>) => {
               ListItem() {
                 Column({ space: OrbitTokens.SPACE_XS }) {
                   Row({ space: OrbitTokens.SPACE_XS }) {
-                    Text(item.item_type.replace(/_/g, ' '))
-                      .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
+                    Text(ri.item.item_type.replace(/_/g, ' '))
+                      .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
                     Blank()
-                    Text(`#${item.seq}`)
-                      .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
+                    Text(`#${ri.item.seq}`)
+                      .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
                   }
                   .width('100%')
 
-                  if (item.item_type === 'assistant_message') {
+                  if (ri.item.item_type === 'assistant_message') {
                     RichMarkdownView({
-                      blocks: item.blocks ?? [],
-                      fallbackText: item.text ?? ''
+                      blocks: ri.item.blocks ?? [],
+                      fallbackText: ri.item.text ?? ''
                     })
                   } else {
-                    Text(this.itemSummary(item))
+                    Text(this.itemSummary(ri.item))
                       .attributeModifier(
-                        item.item_type === 'tool_call'
-                          ? orbitTextMono(this.store.palette.fgPrimary)
-                          : orbitTextBody(this.store.palette.fgPrimary)
+                        ri.item.item_type === 'tool_call'
+                          ? orbitTextMono(ORBIT_COLOR.fgPrimary)
+                          : orbitTextBody(ORBIT_COLOR.fgPrimary)
                       )
                       .width('100%')
                       .copyOption(CopyOptions.LocalDevice)
@@ -103,12 +104,14 @@ export struct SubagentTimelineSheet {
                 .width('100%')
                 .padding(OrbitTokens.SPACE_MD)
                 .borderRadius(OrbitTokens.RADIUS_MD)
-                .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+                .backgroundColor(ORBIT_COLOR.listCard)
+                .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
               }
-            },
-            (item: TimelineItemDto, idx: number) => this.itemKey(item, idx)
-          )
+            })
+            .key((item: TimelineItemDto, idx: number): string => this.itemKey(item, idx))
+            .virtualScroll({ totalCount: this.store.inspectedSubagentItems.length })
         }
+        .cachedCount(6)
         .width('100%')
         .layoutWeight(1)
         .padding({

@@ -2210,4 +2210,30 @@ public enum OrbitMathFormatter {
     }
 }
 
+// MARK: - Host Connection Refresh Policy
+
+public enum OrbitHostConnectionPhase: String, Equatable, Sendable {
+    case onlineDirect = "online_direct"
+    case onlineRelay = "online_relay"
+    case connectingDirect = "connecting_direct"
+    case connectingRelay = "connecting_relay"
+    case disconnected = "disconnected"
+}
+
+public enum OrbitHostConnectionLogic {
+    public static func isOnline(_ phase: OrbitHostConnectionPhase?) -> Bool {
+        phase == .onlineDirect || phase == .onlineRelay
+    }
+
+    public static func isConnecting(_ phase: OrbitHostConnectionPhase?) -> Bool {
+        phase == .connectingDirect || phase == .connectingRelay
+    }
+
+    /// Passive refreshes (pull-to-refresh, host switching) only initiate `connectHost`
+    /// when a host is disconnected or unknown. Online and already-connecting hosts preserve
+    /// their live encrypted session so in-band refresh requests run without re-handshaking.
+    public static func shouldConnectOnRefresh(_ phase: OrbitHostConnectionPhase?) -> Bool {
+        !isOnline(phase) && !isConnecting(phase)
+    }
+}
 

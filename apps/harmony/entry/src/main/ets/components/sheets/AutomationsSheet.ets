@@ -26,7 +26,10 @@ import {
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
-  dismissHarmonyKeyboard
+  OrbitIcon,
+  OrbitSpinner,
+  dismissHarmonyKeyboard,
+  isUserInitiatedScrollSource
 } from '../common/OrbitCommonControls';
 
 interface OrbitAutomationTabItem {
@@ -416,9 +419,11 @@ export struct AutomationsSheet {
                     })
 
                   Button({ type: ButtonType.Circle, stateEffect: true }) {
-                    SymbolGlyph($r('sys.symbol.trash'))
-                      .fontSize(14)
-                      .fontColor([this.store.palette.statusDanger])
+                    OrbitIcon({
+                      icon: $r('app.media.ic_lucide_trash_2'),
+                      iconSize: 14,
+                      iconColor: this.store.palette.statusDanger
+                    })
                   }
                   .width(32)
                   .height(32)
@@ -480,9 +485,13 @@ export struct AutomationsSheet {
     .scrollBar(BarState.Auto)
     .edgeEffect(EdgeEffect.None)
     .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-    .onScrollStart(() => {
-      dismissHarmonyKeyboard(this.getUIContext());
-    })
+    .onWillScroll(
+      (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+        if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
+          dismissHarmonyKeyboard(this.getUIContext());
+        }
+      }
+    )
   }
 
   @Builder
@@ -797,13 +806,15 @@ export struct AutomationsSheet {
                       goal.criteria,
                       (crit: GoalCriterionDto) => {
                         Row({ space: 6 }) {
-                          SymbolGlyph(
-                            crit.passed ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.circle')
-                          )
-                            .fontSize(13)
-                            .fontColor([
-                              crit.passed ? this.store.palette.statusDirect : this.store.palette.fgMuted
-                            ])
+                          OrbitIcon({
+                            icon: crit.passed
+                              ? $r('app.media.ic_lucide_circle_check')
+                              : $r('app.media.ic_lucide_circle'),
+                            iconSize: 13,
+                            iconColor: crit.passed
+                              ? this.store.palette.statusDirect
+                              : this.store.palette.fgMuted
+                          })
                           Text(crit.label)
                             .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
                             .maxLines(1)
@@ -1276,16 +1287,18 @@ export struct AutomationsSheet {
           .layoutWeight(1)
 
         if (this.store.automationsLoading) {
-          LoadingProgress()
-            .width(18)
-            .height(18)
-            .color(this.store.palette.iconSecondary)
+          OrbitSpinner({
+            spinnerSize: 14,
+            tone: 'secondary'
+          })
         }
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-            .fontSize(17)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_refresh_cw'),
+            iconSize: 17,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(OrbitTokens.HIT_COMPACT)
         .height(OrbitTokens.HIT_COMPACT)
@@ -1354,6 +1367,6 @@ export struct AutomationsSheet {
         ? OrbitTokens.SPACE_MD
         : Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
     })
-    .backgroundColor(this.store.palette.drawer)
+    .backgroundColor(this.store.palette.groupedCanvas)
   }
 }

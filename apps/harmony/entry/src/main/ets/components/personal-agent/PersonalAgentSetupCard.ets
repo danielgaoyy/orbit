@@ -17,6 +17,7 @@ import {
   orbitTextSubhead,
   orbitTextTitle
 } from '../../theme/OrbitTokens';
+import { OrbitIcon, OrbitSpinner } from '../common/OrbitCommonControls';
 import { OrbitProviderBrandIcon } from '../composer/ModelPickerSheet';
 import {
   mergePersonalAgentSetupConfig,
@@ -263,12 +264,11 @@ export struct PersonalAgentSetupCard {
           // Header
           Column({ space: OrbitTokens.SPACE_SM }) {
             Stack({ alignContent: Alignment.Center }) {
-              Image($r('app.media.orbit_agent_bot'))
-                .width(18)
-                .height(18)
-                .objectFit(ImageFit.Contain)
-                .fillColor($r('app.color.icon_primary'))
-                .draggable(false)
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_bot'),
+                iconSize: 18,
+                iconColor: this.store.palette.iconPrimary
+              })
             }
             .width(38)
             .height(38)
@@ -287,10 +287,10 @@ export struct PersonalAgentSetupCard {
           // 1. Primary Host picker
           if (this.discovering && this.candidateHosts().length === 0) {
             Row({ space: OrbitTokens.SPACE_SM }) {
-              LoadingProgress()
-                .width(16)
-                .height(16)
-                .color(this.store.palette.iconSecondary)
+              OrbitSpinner({
+                spinnerSize: 14,
+                tone: 'secondary'
+              })
               Text($r('app.string.briefing_setupDiscovering'))
                 .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
             }
@@ -340,9 +340,11 @@ export struct PersonalAgentSetupCard {
                     .layoutWeight(1)
 
                     if (this.selectedHostId === cand.host_id) {
-                      SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
-                        .fontSize(16)
-                        .fontColor([this.store.palette.accentPrimary])
+                      OrbitIcon({
+                        icon: $r('app.media.ic_lucide_circle_check'),
+                        iconSize: 16,
+                        iconColor: this.store.palette.accentPrimary
+                      })
                     }
                   }
                   .width('100%')

@@ -12,7 +12,7 @@ import {
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitIcon, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 import { RichMarkdownView } from './RichMarkdownView';
 
 @ComponentV2
@@ -103,9 +103,11 @@ export struct PlanReviewCard {
     Column({ space: OrbitTokens.SPACE_SM }) {
       // Header bar: title + Preview/Edit toggle
       Row({ space: OrbitTokens.SPACE_SM }) {
-        SymbolGlyph($r('sys.symbol.list_checkmark'))
-          .fontSize(15)
-          .fontColor([this.store.palette.accentPrimary])
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_scroll_text'),
+          iconSize: 15,
+          iconColor: this.store.palette.accentPrimary
+        })
 
         Column({ space: 2 }) {
           Text(
@@ -186,14 +188,15 @@ export struct PlanReviewCard {
             })
           }
           .width('100%')
+          .padding(OrbitTokens.SPACE_SM)
           .alignItems(HorizontalAlign.Start)
         }
         .width('100%')
         .constraintSize({ maxHeight: 240 })
-        .padding(OrbitTokens.SPACE_SM)
         .backgroundColor(this.store.palette.recessed)
         .borderRadius(OrbitTokens.RADIUS_MD)
         .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+        .clip(true)
         .scrollBar(BarState.Auto)
       }
 
@@ -261,6 +264,6 @@ export struct PlanReviewCard {
     .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
     .padding(OrbitTokens.SPACE_MD)
     .borderRadius(OrbitTokens.RADIUS_XL)
-    .attributeModifier(OrbitTheme.dockedCard(this.store.palette))
+    .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
   }
 }

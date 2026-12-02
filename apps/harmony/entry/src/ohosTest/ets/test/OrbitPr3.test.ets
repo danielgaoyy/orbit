@@ -19,13 +19,21 @@ import {
   extractQuotedSourceText
 } from '../../../main/ets/model/viewmodels/OrbitStageModels';
 import {
+  ActiveTurnAgentStatusInput,
   StepItemSummaryInput,
   findTrailingUnrecoveredFailureStartFromSummaries,
+  hasStreamingAssistantMessage,
+  hasVisibleTurnBody,
   isAgentMessageVisible,
+  isCompactionMarkerTurn,
+  isHiddenWakeupLabel,
   isTurnStalled,
   reconcileEarlierStepsRevealOnAnchorChange,
+  resolveActiveTurnKeyFromState,
   resolveAgentVisibility,
   resolveStepFoldCounts,
+  resolveTurnFooterModel,
+  resolveTurnForkUpToSeq,
   shouldAutoExpandToolRow
 } from '../../../main/ets/components/stage/StageFoldLogic';
 import {
@@ -420,7 +428,8 @@ export default function orbitPr3Test(): void {
           }
         ]
       });
-      expect(listBlk.renderedPlainText).assertEqual('•  Use  foo α² 公式 ');
+      // List markers are rendered in a separate hanging-indent column outside the quotable text span.
+      expect(listBlk.renderedPlainText).assertEqual('Use  foo α² 公式 ');
 
       // Math Lightbox emits `<pre class="tex">` once when mathMl is empty (P1-10)
       const emptyMlHtml = buildMathLightboxHtml('x^2 + y^2', '', true);
@@ -1844,6 +1853,318 @@ export default function orbitPr3Test(): void {
       expect(store.sidePanelStore.isOpen).assertTrue();
       expect(store.handlePageBackPress()).assertTrue();
       expect(store.sidePanelStore.isOpen).assertFalse();
+    });
+
+    it('desktopParityActiveTurnKeyNeverFlickersMidTurn', 0, () => {
+      // 1. Mid-turn gap between tool calls (hasActiveItem=false while foreground running) MUST stay active
+      const runningGap: ActiveTurnAgentStatusInput = {
+        isRunning: true,
+        statusState: 'running',
+        statusLabel: 'Working',
+        hasBackgroundTasks: false,
+        isAwaitingPermission: false,
+        hasPendingPermissions: false,
+        hasPendingQuestions: false
+      };
+      expect(resolveActiveTurnKeyFromState('turn-9', runningGap, false, false)).assertEqual('turn-9');
+
+      // 2. Awaiting permission or clarifying question MUST stay active so footer does not flash
+      const awaitingPerm: ActiveTurnAgentStatusInput = {
+        isRunning: false,
+        statusState: 'awaiting_permission',
+        statusLabel: 'Awaiting approval',
+        hasBackgroundTasks: false,
+        isAwaitingPermission: true,
+        hasPendingPermissions: true,
+        hasPendingQuestions: false
+      };
+      expect(resolveActiveTurnKeyFromState('turn-9', awaitingPerm, false, false)).assertEqual('turn-9');
+
+      const pendingQuestion: ActiveTurnAgentStatusInput = {
+        isRunning: false,
+        statusState: 'idle',
+        statusLabel: 'Idle',
+        hasBackgroundTasks: false,
+        isAwaitingPermission: false,
+        hasPendingPermissions: false,
+        hasPendingQuestions: true
+      };
+      expect(resolveActiveTurnKeyFromState('turn-9', pendingQuestion, false, false)).assertEqual('turn-9');
+
+      // 3. Initializing agent MUST stay active
+      const initializing: ActiveTurnAgentStatusInput = {
+        isRunning: false,
+        statusState: 'initializing',
+        statusLabel: 'Starting',
+        hasBackgroundTasks: false
+      };
+      expect(resolveActiveTurnKeyFromState('turn-9', initializing, false, false)).assertEqual('turn-9');
+
+      // 4. Out-of-order delta where assistant reply is still streaming=true MUST stay active
+      const idleWhileStreaming: ActiveTurnAgentStatusInput = {
+        isRunning: false,
+        statusState: 'idle',
+        statusLabel: 'Idle',
+        hasBackgroundTasks: false
+      };
+      expect(resolveActiveTurnKeyFromState('turn-9', idleWhileStreaming, false, true)).assertEqual('turn-9');
+      expect(resolveActiveTurnKeyFromState('turn-9', idleWhileStreaming, false, false)).assertEqual('');
+
+      // 5. Background-waiting MUST settle (never stay phantom-active even if stale flags remain)
+      const bgWaiting: ActiveTurnAgentStatusInput = {
+        isRunning: true,
+        statusState: 'running',
+        statusLabel: 'Running (1 background task)',
+        hasBackgroundTasks: true,
+        isAwaitingPermission: false
+      };
+      expect(resolveActiveTurnKeyFromState('turn-9', bgWaiting, true, true)).assertEqual('');
+
+      // 6. Closed / error agent MUST settle
+      const closedAgent: ActiveTurnAgentStatusInput = {
+        isRunning: false,
+        statusState: 'closed',
+        statusLabel: 'Closed',
+        hasBackgroundTasks: false
+      };
+      expect(resolveActiveTurnKeyFromState('turn-9', closedAgent, true, true)).assertEqual('');
+
+      // 7. Null agent fallback (cold optimistic turn before host detail hydrates)
+      expect(resolveActiveTurnKeyFromState('turn-9', null, true, false)).assertEqual('turn-9');
+      expect(resolveActiveTurnKeyFromState('turn-9', null, false, true)).assertEqual('turn-9');
+      expect(resolveActiveTurnKeyFromState('turn-9', null, false, false)).assertEqual('');
+      expect(resolveActiveTurnKeyFromState('', runningGap, true, true)).assertEqual('');
+    });
+
+    it('desktopParityTurnFooterVisibilityForkSeqAndNoStartedAtFallback', 0, () => {
+      const zeroCounts: TurnWorkCountsDto = {
+        edited_file_count: 0,
+        created_file_count: 0,
+        command_count: 0,
+        read_file_count: 0,
+        search_count: 0,
+        subagent_count: 0,
+        mcp_server_count: 0,
+        other_tool_count: 0,
+        thought_count: 0,
+        narration_count: 0,
+        action_steps: 0,
+        total_steps: 0,
+        failed_count: 0,
+        denied_count: 0,
+        unrecovered_failure_count: 0,
+        additions: 0,
+        deletions: 0
+      };
+
+      expect(isHiddenWakeupLabel('Waiting for a peer')).assertTrue();
+      expect(isHiddenWakeupLabel('Resumed from background task')).assertTrue();
+      expect(isHiddenWakeupLabel('Peer resumed')).assertFalse();
+
+      // 1. Prompt-only turn (no assistant body yet) MUST NOT render a phantom footer
+      const promptOnlyTurn = new OrbitStageTurnModel({
+        key: 'turn-prompt-only',
+        turn_index: 0,
+        anchor_seq: 10,
+        user_prompt: { item_type: 'user_prompt', seq: 10, text: 'hello' },
+        is_compaction_command: false,
+        folded_steps: [],
+        work_counts: zeroCounts,
+        work_summary_label: '',
+        work_summary_live_label: '',
+        work_summary_includes_failure: false,
+        thought_duration_ms: null,
+        turn_duration_ms: null,
+        terminal_reply: null,
+        last_assistant_reply: null,
+        notices: [],
+        live_segments: [],
+        turn_diffs: [],
+        has_error: false,
+        has_unrecovered_error: false,
+        has_active_item: false,
+        started_at_ms: 1700000000000,
+        completed_at_ms: null
+      });
+      expect(hasVisibleTurnBody(promptOnlyTurn)).assertFalse();
+      expect(resolveTurnFooterModel(promptOnlyTurn, {
+        isActive: false,
+        isLastTurn: true,
+        canFork: true
+      }) === null).assertTrue();
+
+      // 2. Hidden wakeup & hidden agent_message turns MUST NOT render footers
+      const hiddenWakeupTurn = new OrbitStageTurnModel({
+        key: 'turn-hidden-wakeup',
+        turn_index: 1,
+        anchor_seq: 11,
+        user_prompt: null,
+        is_compaction_command: false,
+        folded_steps: [],
+        work_counts: zeroCounts,
+        work_summary_label: '',
+        work_summary_live_label: '',
+        work_summary_includes_failure: false,
+        thought_duration_ms: null,
+        turn_duration_ms: null,
+        terminal_reply: null,
+        notices: [],
+        live_segments: [{ kind: 'wakeup', key: 'wk-1', label: 'Waiting for background task' }],
+        turn_diffs: [],
+        has_error: false,
+        has_unrecovered_error: false,
+        has_active_item: false,
+        started_at_ms: 1700000001000,
+        completed_at_ms: 1700000002000
+      });
+      expect(resolveTurnFooterModel(hiddenWakeupTurn, {
+        isActive: false,
+        isLastTurn: false,
+        canFork: true
+      }) === null).assertTrue();
+
+      const hiddenAgentMsgTurn = new OrbitStageTurnModel({
+        key: 'turn-hidden-msg',
+        turn_index: 2,
+        anchor_seq: 12,
+        user_prompt: null,
+        is_compaction_command: false,
+        folded_steps: [],
+        work_counts: zeroCounts,
+        work_summary_label: '',
+        work_summary_live_label: '',
+        work_summary_includes_failure: false,
+        thought_duration_ms: null,
+        turn_duration_ms: null,
+        terminal_reply: null,
+        notices: [],
+        live_segments: [{
+          kind: 'agent_message',
+          key: 'am-1',
+          item: {
+            item_type: 'agent_message',
+            seq: 12,
+            visibility: 'hidden',
+            text: 'routine callback'
+          }
+        }],
+        turn_diffs: [],
+        has_error: false,
+        has_unrecovered_error: false,
+        has_active_item: false,
+        started_at_ms: 1700000003000,
+        completed_at_ms: 1700000004000
+      });
+      expect(resolveTurnFooterModel(hiddenAgentMsgTurn, {
+        isActive: false,
+        isLastTurn: false,
+        canFork: true
+      }) === null).assertTrue();
+
+      // 3. Compaction marker turn MUST NOT render footer
+      const compactionMarkerTurn = new OrbitStageTurnModel({
+        key: 'turn-compact',
+        turn_index: 3,
+        anchor_seq: 13,
+        user_prompt: null,
+        is_compaction_command: true,
+        folded_steps: [],
+        work_counts: zeroCounts,
+        work_summary_label: '',
+        work_summary_live_label: '',
+        work_summary_includes_failure: false,
+        thought_duration_ms: null,
+        turn_duration_ms: null,
+        terminal_reply: null,
+        notices: [],
+        live_segments: [{ kind: 'compaction', key: 'c-13', label: 'Context compacted' }],
+        turn_diffs: [],
+        has_error: false,
+        has_unrecovered_error: false,
+        has_active_item: false,
+        started_at_ms: 1700000005000,
+        completed_at_ms: 1700000006000
+      });
+      expect(isCompactionMarkerTurn(compactionMarkerTurn)).assertTrue();
+      expect(resolveTurnFooterModel(compactionMarkerTurn, {
+        isActive: false,
+        isLastTurn: true,
+        canFork: true
+      }) === null).assertTrue();
+
+      // 4. Settled multi-step turn: uses max seq (24, NOT anchor_seq 10), trims last_assistant_reply,
+      //    does NOT fall back to started_at_ms when completed_at_ms is null, and hides while active
+      const replyItem: TimelineItemDto = {
+        item_type: 'assistant_message',
+        seq: 24,
+        item_id: 'msg-24',
+        text: '  Finished work  ',
+        streaming: false
+      };
+      const multiStepTurn = new OrbitStageTurnModel({
+        key: 'turn-settled',
+        turn_index: 4,
+        anchor_seq: 10,
+        user_prompt: { item_type: 'user_prompt', seq: 10, text: 'fix it' },
+        is_compaction_command: false,
+        folded_steps: [{ item_type: 'tool_call', seq: 18, item_id: 'tc-18', status: 'completed' }],
+        work_counts: zeroCounts,
+        work_summary_label: 'Ran command',
+        work_summary_live_label: '',
+        work_summary_includes_failure: false,
+        thought_duration_ms: null,
+        turn_duration_ms: null,
+        terminal_reply: null,
+        last_assistant_reply: replyItem,
+        notices: [],
+        live_segments: [
+          { kind: 'step_group', key: 'sg-1', items: [{ item_type: 'tool_call', seq: 18, status: 'completed' }] },
+          { kind: 'assistant_message', key: 'msg-24', item: replyItem }
+        ],
+        turn_diffs: [],
+        has_error: false,
+        has_unrecovered_error: false,
+        has_active_item: false,
+        started_at_ms: 1700000010000,
+        completed_at_ms: null
+      });
+
+      expect(hasStreamingAssistantMessage(multiStepTurn)).assertFalse();
+      expect(resolveTurnForkUpToSeq(multiStepTurn)).assertEqual(24);
+
+      // Hidden while active
+      expect(resolveTurnFooterModel(multiStepTurn, {
+        isActive: true,
+        isLastTurn: true,
+        canFork: true
+      }) === null).assertTrue();
+
+      // Settled without completedAtMs: NO startedAtMs fallback!
+      const footerNoTime = resolveTurnFooterModel(multiStepTurn, {
+        isActive: false,
+        isLastTurn: false,
+        canFork: true
+      });
+      expect(footerNoTime !== null).assertTrue();
+      if (footerNoTime !== null) {
+        expect(footerNoTime.replyText).assertEqual('Finished work');
+        expect(footerNoTime.forkUpToSeq).assertEqual(24);
+        expect(footerNoTime.showFork).assertTrue();
+        expect(footerNoTime.completedAtMs).assertEqual(0);
+      }
+
+      // Settled with completedAtMs
+      multiStepTurn.completedAtMs = 1700000055000;
+      const footerWithTime = resolveTurnFooterModel(multiStepTurn, {
+        isActive: false,
+        isLastTurn: true,
+        canFork: false
+      });
+      expect(footerWithTime !== null).assertTrue();
+      if (footerWithTime !== null) {
+        expect(footerWithTime.completedAtMs).assertEqual(1700000055000);
+        expect(footerWithTime.showFork).assertFalse();
+      }
     });
   });
 }

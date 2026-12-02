@@ -6,6 +6,7 @@ import {
   orbitTextMeta,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
+import { OrbitIcon } from '../common/OrbitCommonControls';
 import { ContextPickerSheet } from '../composer/ContextPickerSheet';
 import { ArchivedSessionsSheet } from '../sheets/ArchivedSessionsSheet';
 import { DirectoryBrowserSheet } from '../sheets/DirectoryBrowserSheet';
@@ -73,9 +74,11 @@ struct OrbitImageViewerContent {
       .alignItems(HorizontalAlign.Center)
 
       Button({ type: ButtonType.Circle, stateEffect: true }) {
-        SymbolGlyph($r('sys.symbol.xmark'))
-          .fontSize(16)
-          .fontColor([this.store.palette.iconPrimary])
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_x'),
+          iconSize: 16,
+          iconColor: this.store.palette.iconPrimary
+        })
       }
       .width(OrbitTokens.HIT_COMPACT)
       .height(OrbitTokens.HIT_COMPACT)
@@ -112,12 +115,23 @@ export struct OrbitModalContentRouter {
   @Event onNativeDisappear: (presentationId: number) => void = (_id: number) => {};
 
   private capturedPresentationId: number = 0;
+  @Local private latchedRoute: OrbitModalRoute | null = null;
   private readonly store: OrbitHarmonyStore = orbitRuntime();
 
   aboutToAppear(): void {
     this.capturedPresentationId = this.presentationId;
+    if (this.route !== null) {
+      this.latchedRoute = this.route;
+    }
     if (this.capturedPresentationId > 0) {
       this.onNativeAppear(this.capturedPresentationId);
+    }
+  }
+
+  @Monitor('route')
+  onRouteChanged(_mon: IMonitor): void {
+    if (this.route !== null) {
+      this.latchedRoute = this.route;
     }
   }
 
@@ -132,31 +146,63 @@ export struct OrbitModalContentRouter {
     return this.capturedPresentationId > 0 ? this.capturedPresentationId : this.presentationId;
   }
 
+  private activeRoute(): OrbitModalRoute | null {
+    return this.route !== null ? this.route : this.latchedRoute;
+  }
+
+  private containerBackgroundColor(): ResourceColor {
+    const current = this.activeRoute();
+    if (current === null) {
+      return this.store.palette.drawer;
+    }
+    if (current.kind === 'image_viewer') {
+      return this.store.palette.scrim;
+    }
+    if (current.kind === 'pa_briefing' || current.kind === 'diagram_viewer') {
+      return this.store.palette.canvas;
+    }
+    if (
+      current.kind === 'host_settings' ||
+      current.kind === 'archived' ||
+      current.kind === 'global_search' ||
+      current.kind === 'directory_browser' ||
+      current.kind === 'work_picker' ||
+      current.kind === 'export_transcript'
+    ) {
+      return this.store.palette.groupedCanvas;
+    }
+    return this.store.palette.drawer;
+  }
+
   build() {
     Column() {
-      if (this.route === null) {
+      if (this.activeRoute() === null) {
         Column() {
           Text('')
             .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
         }
         .width('100%')
         .height('100%')
-      } else if (this.route.kind === 'host_settings') {
+      } else if (this.activeRoute()!.kind === 'host_settings') {
         OrbitSettingsRoot({
-          initialDestination: this.route.initialPath ?? '',
-          initialHostId: this.route.hostId ?? ''
+          initialDestination: this.activeRoute()!.initialPath ?? '',
+          initialHostId: this.activeRoute()!.hostId ?? '',
+          onClose: () => {
+            const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
+            this.onClose(id);
+          }
         })
-      } else if (this.route.kind === 'global_search') {
+      } else if (this.activeRoute()!.kind === 'global_search') {
         GlobalSearchSheet()
-      } else if (this.route.kind === 'archived') {
+      } else if (this.activeRoute()!.kind === 'archived') {
         ArchivedSessionsSheet()
-      } else if (this.route.kind === 'export_transcript') {
+      } else if (this.activeRoute()!.kind === 'export_transcript') {
         ExportTranscriptSheet()
-      } else if (this.route.kind === 'directory_browser') {
+      } else if (this.activeRoute()!.kind === 'directory_browser') {
         DirectoryBrowserSheet()
-      } else if (this.route.kind === 'work_picker') {
+      } else if (this.activeRoute()!.kind === 'work_picker') {
         ContextPickerSheet()
-      } else if (this.route.kind === 'pa_briefing') {
+      } else if (this.activeRoute()!.kind === 'pa_briefing') {
         PersonalAgentBriefingPanel({
           embedded: false,
           onClose: () => {
@@ -165,52 +211,52 @@ export struct OrbitModalContentRouter {
             this.onClose(id);
           }
         })
-      } else if (this.route.kind === 'worktree_handoff') {
+      } else if (this.activeRoute()!.kind === 'worktree_handoff') {
         WorktreeHandoffSheet({
-          hostId: this.route.hostId ?? '',
-          workspaceId: this.route.workspaceId ?? '',
-          sourceAgentId: this.route.agentId ?? '',
-          cwd: this.route.cwd ?? '',
-          title: this.route.title ?? '',
+          hostId: this.activeRoute()!.hostId ?? '',
+          workspaceId: this.activeRoute()!.workspaceId ?? '',
+          sourceAgentId: this.activeRoute()!.agentId ?? '',
+          cwd: this.activeRoute()!.cwd ?? '',
+          title: this.activeRoute()!.title ?? '',
           onClose: () => {
             const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
             this.onClose(id);
           }
         })
-      } else if (this.route.kind === 'workspace_scripts') {
+      } else if (this.activeRoute()!.kind === 'workspace_scripts') {
         WorkspaceScriptsSheet({
-          hostId: this.route.hostId ?? '',
-          workspaceId: this.route.workspaceId ?? '',
-          title: this.route.title ?? '',
+          hostId: this.activeRoute()!.hostId ?? '',
+          workspaceId: this.activeRoute()!.workspaceId ?? '',
+          title: this.activeRoute()!.title ?? '',
           onClose: () => {
             const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
             this.onClose(id);
           }
         })
-      } else if (this.route.kind === 'create_workspace_v2') {
+      } else if (this.activeRoute()!.kind === 'create_workspace_v2') {
         CreateWorkspaceV2Sheet({
-          hostId: this.route.hostId ?? '',
-          sourceCwd: this.route.cwd ?? '',
-          projectTitle: this.route.title ?? '',
+          hostId: this.activeRoute()!.hostId ?? '',
+          sourceCwd: this.activeRoute()!.cwd ?? '',
+          projectTitle: this.activeRoute()!.title ?? '',
           onClose: () => {
             const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
             this.onClose(id);
           }
         })
-      } else if (this.route.kind === 'rename_workspace') {
+      } else if (this.activeRoute()!.kind === 'rename_workspace') {
         RenameWorkspaceSheet({
-          hostId: this.route.hostId ?? '',
-          workspaceId: this.route.workspaceId ?? '',
-          initialTitle: this.route.title ?? '',
+          hostId: this.activeRoute()!.hostId ?? '',
+          workspaceId: this.activeRoute()!.workspaceId ?? '',
+          initialTitle: this.activeRoute()!.title ?? '',
           onClose: () => {
             const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
             this.onClose(id);
           }
         })
-      } else if (this.route.kind === 'image_viewer') {
+      } else if (this.activeRoute()!.kind === 'image_viewer') {
         OrbitImageViewerContent({
-          imageUri: this.route.imageUri ?? '',
-          imageLabel: this.route.imageLabel ?? '',
+          imageUri: this.activeRoute()!.imageUri ?? '',
+          imageLabel: this.activeRoute()!.imageLabel ?? '',
           onClose: () => {
             const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
             this.onClose(id);
@@ -218,11 +264,11 @@ export struct OrbitModalContentRouter {
         })
       } else {
         OrbitWebviewHost({
-          title: this.route.title ?? (this.route.lightboxContentKind === 'math' ? 'Formula' : 'Diagram'),
-          kind: this.route.lightboxContentKind ?? 'diagram',
-          htmlContent: this.route.lightboxHtml ?? '',
-          diagramSvg: this.route.diagramSvg ?? '',
-          sourceText: this.route.diagramSource ?? '',
+          title: this.activeRoute()!.title ?? (this.activeRoute()!.lightboxContentKind === 'math' ? 'Formula' : 'Diagram'),
+          kind: this.activeRoute()!.lightboxContentKind ?? 'diagram',
+          htmlContent: this.activeRoute()!.lightboxHtml ?? '',
+          diagramSvg: this.activeRoute()!.diagramSvg ?? '',
+          sourceText: this.activeRoute()!.diagramSource ?? '',
           onClose: () => {
             const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
             this.onClose(id);
@@ -232,7 +278,7 @@ export struct OrbitModalContentRouter {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(this.store.palette.drawer)
+    .backgroundColor(this.containerBackgroundColor())
     .expandSafeArea(
       [SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
       [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END]

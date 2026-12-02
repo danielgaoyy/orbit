@@ -37,6 +37,7 @@ import {
   orbitButtonSubhead,
   orbitInputMono,
   orbitInputSubhead,
+  orbitSearchIcons,
   orbitSpanMonoFont,
   orbitTextBody,
   orbitTextMeta,
@@ -45,7 +46,7 @@ import {
   resolveSemanticFileSymbol
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { OrbitDisclosureChevron, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitDisclosureChevron, OrbitIcon, OrbitSpinner, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 import { OrbitPullRefreshController } from '../settings/OrbitSettingsNavModel';
 import { RichMarkdownView } from '../stage/RichMarkdownView';
 
@@ -735,9 +736,11 @@ export struct OrbitScopedGitTabView {
         }
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-            .fontSize(15)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_refresh_cw'),
+            iconSize: 15,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(32)
         .height(32)
@@ -887,9 +890,11 @@ export struct OrbitScopedGitTabView {
       ) {
         Column({ space: OrbitTokens.SPACE_XS }) {
           Row({ space: OrbitTokens.SPACE_XS }) {
-            SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
-              .fontSize(14)
-              .fontColor([this.store.palette.statusDanger])
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_triangle_alert'),
+              iconSize: 14,
+              iconColor: this.store.palette.statusDanger
+            })
             Text(
               this.collabData.conflicts.length > 0
                 ? `${this.collabData.conflicts.length} merge conflict(s)`
@@ -1439,6 +1444,7 @@ export struct OrbitScopedGitTabView {
 
       Row() {
         Search({ value: this.filterQuery, placeholder: $r('app.string.git_filter_changed_placeholder') })
+          .attributeModifier(orbitSearchIcons(this.store.palette))
           .width('100%')
           .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
           .backgroundColor(this.store.palette.recessed)
@@ -1464,10 +1470,10 @@ export struct OrbitScopedGitTabView {
         if (this.diffModeState === 'loading' && this.flatDiffRows.length === 0) {
           Column({ space: OrbitTokens.SPACE_SM }) {
             Blank()
-            LoadingProgress()
-              .width(24)
-              .height(24)
-              .color(this.store.palette.accentPrimary)
+            OrbitSpinner({
+              spinnerSize: 18,
+              tone: 'secondary'
+            })
             Text(
               this.stagedMode
                 ? $r('app.string.git_loading_staged_diff')
@@ -1483,9 +1489,11 @@ export struct OrbitScopedGitTabView {
         } else if (this.diffModeState === 'unverified' && this.flatDiffRows.length === 0) {
           Column({ space: OrbitTokens.SPACE_SM }) {
             Blank()
-            SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
-              .fontSize(24)
-              .fontColor([this.store.palette.statusWarning])
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_triangle_alert'),
+              iconSize: 24,
+              iconColor: this.store.palette.statusWarning
+            })
             Text(
               this.stagedMode
                 ? $r('app.string.git_staged_unverified')
@@ -1517,9 +1525,11 @@ export struct OrbitScopedGitTabView {
         } else if (this.flatDiffRows.length === 0) {
           Column({ space: OrbitTokens.SPACE_SM }) {
             Blank()
-            SymbolGlyph($r('sys.symbol.checkmark_circle'))
-              .fontSize(26)
-              .fontColor([this.store.palette.fgMuted])
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_circle_check'),
+              iconSize: 26,
+              iconColor: this.store.palette.fgMuted
+            })
             Text($r('app.string.git_working_tree_clean_scope'))
               .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
               .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
@@ -1705,9 +1715,11 @@ export struct OrbitScopedFilesTabView {
           })
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-            .fontSize(15)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_refresh_cw'),
+            iconSize: 15,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(32)
         .height(32)
@@ -1773,6 +1785,7 @@ export struct OrbitScopedFilesTabView {
 
       Row() {
         Search({ value: this.query, placeholder: $r('app.string.files_filter_placeholder') })
+          .attributeModifier(orbitSearchIcons(this.store.palette))
           .width('100%')
           .height(OrbitTokens.CONTROL_SM)
           .backgroundColor(this.store.palette.recessed)
@@ -1797,9 +1810,11 @@ export struct OrbitScopedFilesTabView {
       if (this.filteredFiles.length === 0) {
         Column({ space: OrbitTokens.SPACE_SM }) {
           Blank()
-          SymbolGlyph($r('sys.symbol.folder'))
-            .fontSize(26)
-            .fontColor([this.store.palette.fgMuted])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_folder'),
+            iconSize: 26,
+            iconColor: this.store.palette.fgMuted
+          })
           Text($r('app.string.files_empty_indexed'))
             .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
           Blank()
@@ -1814,9 +1829,11 @@ export struct OrbitScopedFilesTabView {
               ListItem() {
                 Button({ type: ButtonType.Normal, stateEffect: true }) {
                   Row({ space: OrbitTokens.SPACE_SM }) {
-                    SymbolGlyph(resolveSemanticFileSymbol(basenameOfPath(ri.item)))
-                      .fontSize(14)
-                      .fontColor([this.store.palette.iconSecondary])
+                    OrbitIcon({
+                      icon: resolveSemanticFileSymbol(basenameOfPath(ri.item)),
+                      iconSize: 14,
+                      iconColor: this.store.palette.iconSecondary
+                    })
                     Column({ space: 2 }) {
                       Text(basenameOfPath(ri.item))
                         .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
@@ -2442,9 +2459,11 @@ export struct OrbitScopedFileViewerTabView {
           Blank()
 
           Button({ type: ButtonType.Circle, stateEffect: true }) {
-            SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-              .fontSize(14)
-              .fontColor([this.store.palette.iconPrimary])
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_refresh_cw'),
+              iconSize: 14,
+              iconColor: this.store.palette.iconPrimary
+            })
           }
           .width(28)
           .height(28)
@@ -2580,10 +2599,10 @@ export struct OrbitScopedFileViewerTabView {
       if (this.loading) {
         Column() {
           Blank()
-          LoadingProgress()
-            .width(24)
-            .height(24)
-            .color(this.store.palette.accentPrimary)
+          OrbitSpinner({
+            spinnerSize: 18,
+            tone: 'secondary'
+          })
           Blank()
         }
         .width('100%')
@@ -2621,9 +2640,11 @@ export struct OrbitScopedFileViewerTabView {
       } else if (this.fileView.content_kind !== 'text') {
         Column({ space: OrbitTokens.SPACE_SM }) {
           Blank()
-          SymbolGlyph(resolveSemanticFileSymbol(basenameOfPath(this.fileView.path)))
-            .fontSize(28)
-            .fontColor([this.store.palette.fgMuted])
+          OrbitIcon({
+            icon: resolveSemanticFileSymbol(basenameOfPath(this.fileView.path)),
+            iconSize: 28,
+            iconColor: this.store.palette.fgMuted
+          })
           Text(`${basenameOfPath(this.fileView.path)} · ${this.formatBytes(this.fileView.size_bytes)}`)
             .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
           Blank()
@@ -2803,6 +2824,7 @@ export struct OrbitScopedFileViewerTabView {
                     .layoutWeight(1)
                   }
                   .width('100%')
+                  .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
                   .alignItems(VerticalAlign.Top)
                 }
               })
@@ -2812,12 +2834,8 @@ export struct OrbitScopedFileViewerTabView {
           .width('100%')
           .layoutWeight(1)
           .cachedCount(8)
-          .padding({
-            left: OrbitTokens.SPACE_SM,
-            right: OrbitTokens.SPACE_SM,
-            top: OrbitTokens.SPACE_SM,
-            bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
-          })
+          .contentStartOffset(OrbitTokens.SPACE_SM)
+          .contentEndOffset(Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp))
           .backgroundColor(this.store.palette.code)
           .scrollBar(BarState.Auto)
           .edgeEffect(EdgeEffect.None)

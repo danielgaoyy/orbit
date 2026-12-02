@@ -3,6 +3,16 @@ import { window } from '@kit.ArkUI';
 import { describe, expect, it } from '@ohos/hypium';
 import { OrbitCoreBridge } from '../../../main/ets/model/OrbitCoreBridge';
 import { OrbitHarmonyStore } from '../../../main/ets/model/OrbitHarmonyStore';
+import {
+  OrbitRichBlockModel,
+  OrbitStageTurnModel
+} from '../../../main/ets/model/viewmodels/OrbitStageModels';
+import {
+  OrbitStageRow,
+  projectTurnToStageRows,
+  reconcileStageRowsInPlace
+} from '../../../main/ets/model/viewmodels/OrbitStageRows';
+import { resolveToolStepSymbol } from '../../../main/ets/components/stage/StageToolRow';
 import { OrbitKeyValuePrefsBackend } from '../../../main/ets/model/OrbitPreferences';
 import {
   OrbitHapticPreset,
@@ -62,7 +72,10 @@ import {
   InstalledPluginDto,
   OrbitScopedActionOutcome,
   ProjectMemoryItemDto,
-  UsageInsightsSnapshotDto
+  UsageInsightsSnapshotDto,
+  isHostConnectionConnecting,
+  isHostConnectionOnline,
+  shouldConnectHostOnRefresh
 } from '../../../main/ets/model/OrbitTypes';
 
 interface DeferredStringResult {
@@ -127,6 +140,11 @@ class FakePr6CoreBridge extends OrbitCoreBridge {
   public hostDetailByHost: Map<string, string> = new Map<string, string>();
 
   public connectAllCalls: number = 0;
+  public connectHostCalls: string[] = [];
+  public refreshHostCalls: string[] = [];
+  public openTimelineCalls: string[] = [];
+  public fetchWorkspaceFilesCalls: string[] = [];
+  public fetchGitStatusCalls: string[] = [];
 
   constructor() {
     super(null, false);
@@ -169,8 +187,30 @@ class FakePr6CoreBridge extends OrbitCoreBridge {
     this.setAgentConfigCalls.push(`${hostId}|${agentId}|${model ?? ''}|${effort ?? ''}`);
   }
   public override connectAllHosts(): void { this.connectAllCalls += 1; }
-  public override connectHost(_hostId: string): void {}
-  public override refreshHost(_hostId: string): void {}
+  public override connectHost(hostId: string): void { this.connectHostCalls.push(hostId); }
+  public override refreshHost(hostId: string): void { this.refreshHostCalls.push(hostId); }
+  public override openAgentTimeline(hostId: string, agentId: string): void {
+    this.openTimelineCalls.push(`${hostId}|${agentId}`);
+  }
+  public override fetchWorkspaceFiles(hostId: string, cwd: string): void {
+    this.fetchWorkspaceFilesCalls.push(`${hostId}|${cwd}`);
+  }
+  public override workspaceFilesJson(_hostId: string, _cwd: string): string { return '[]'; }
+  public override fetchGitStatus(hostId: string, cwd: string): void {
+    this.fetchGitStatusCalls.push(`${hostId}|${cwd}`);
+  }
+  public override fetchGitDiff(
+    _hostId: string,
+    _cwd: string,
+    _path: string | null | undefined,
+    _staged: boolean
+  ): void {}
+  public override gitReviewJson(
+    _hostId: string,
+    _cwd: string,
+    _path?: string | null,
+    _staged?: boolean | null
+  ): string { return 'null'; }
   public override refreshQuotas(_hostId: string): void {}
   public override refreshProviderModels(_hostId: string, _force?: boolean): void {}
   public override async discoverFleetRouterHostsJson(): Promise<string> { return '[]'; }
@@ -427,12 +467,30 @@ export default function orbitPr6Test(): void {
       const store = createPr6TestStore(bridge);
       store.fleetStore.setSelectedHostId('h1');
 
-      // Personal Agent & Mesh routes directly into Settings Navigation stack (no nested sheet!)
+      // Personal Agent & Mesh routes directly into full-screen Settings Navigation stack (no bottom drawer!)
       store.openRouterMeshSheet();
       const route = store.shellStore.modalRoute;
       expect(route !== null).assertTrue();
       expect(route!.kind).assertEqual('host_settings');
       expect(route!.initialPath).assertEqual('personal_agent');
+      expect(store.shellStore.isFullScreenPagePresented).assertTrue();
+      expect(store.shellStore.isStandardSheetPresented).assertFalse();
+      expect(store.shellStore.activeSerializedHostKind).assertEqual('fullscreen');
+
+      // Inner subpage back handler pops subpage before dismissing full-screen Settings
+      let subpagePopped = false;
+      const backHandler = (): boolean => {
+        if (!subpagePopped) {
+          subpagePopped = true;
+          return true;
+        }
+        return false;
+      };
+      store.shellStore.setFullScreenSubpageBackHandler(backHandler);
+      expect(store.handlePageBackPress()).assertTrue();
+      expect(subpagePopped).assertTrue();
+      expect(store.shellStore.isFullScreenPagePresented).assertTrue();
+      store.shellStore.clearFullScreenSubpageBackHandler(backHandler);
 
       store.openHostSettings('mcp', 'h2');
       const nextRoute = store.shellStore.pendingModalRoute ?? store.shellStore.modalRoute;
@@ -440,6 +498,8 @@ export default function orbitPr6Test(): void {
       expect(nextRoute!.kind).assertEqual('host_settings');
       expect(nextRoute!.initialPath).assertEqual('mcp');
       expect(nextRoute!.hostId).assertEqual('h2');
+      expect(store.shellStore.isFullScreenPagePresented).assertTrue();
+      expect(store.shellStore.isStandardSheetPresented).assertFalse();
     });
 
     it('restricts Appearance strictly to System / Light / Dark and migrates legacy graphite/oled safely', 0, () => {
@@ -1898,6 +1958,315 @@ export default function orbitPr6Test(): void {
       const freshPaConfig = createSettingsControlBinding('h1', ep3, 2, 4, 'pa_config');
       expect(isSettingsControlBindingActive(freshPaRefresh, true, true, 4, 'h1', ep3, 2, 'pa_refresh')).assertTrue();
       expect(isSettingsControlBindingActive(freshPaConfig, true, true, 4, 'h1', ep3, 2, 'pa_config')).assertTrue();
+    });
+
+    it('evaluates host connection predicates and passive refresh reconnect gating accurately', 0, () => {
+      expect(isHostConnectionOnline('online_direct')).assertTrue();
+      expect(isHostConnectionOnline('online_relay')).assertTrue();
+      expect(isHostConnectionOnline(' ONLINE_DIRECT ')).assertTrue();
+      expect(isHostConnectionOnline('connecting_direct')).assertFalse();
+      expect(isHostConnectionOnline('disconnected')).assertFalse();
+      expect(isHostConnectionOnline('')).assertFalse();
+
+      expect(isHostConnectionConnecting('connecting_direct')).assertTrue();
+      expect(isHostConnectionConnecting('connecting_relay')).assertTrue();
+      expect(isHostConnectionConnecting('connecting')).assertTrue();
+      expect(isHostConnectionConnecting('online_relay')).assertFalse();
+      expect(isHostConnectionConnecting('disconnected')).assertFalse();
+
+      // Online and connecting hosts MUST NOT reconnect on passive refresh / host switch
+      expect(shouldConnectHostOnRefresh('online_direct')).assertFalse();
+      expect(shouldConnectHostOnRefresh('online_relay')).assertFalse();
+      expect(shouldConnectHostOnRefresh('connecting_direct')).assertFalse();
+      expect(shouldConnectHostOnRefresh('connecting_relay')).assertFalse();
+      expect(shouldConnectHostOnRefresh('connecting')).assertFalse();
+
+      // Disconnected / offline / unknown / missing hosts SHOULD connect on refresh
+      expect(shouldConnectHostOnRefresh('disconnected')).assertTrue();
+      expect(shouldConnectHostOnRefresh('offline')).assertTrue();
+      expect(shouldConnectHostOnRefresh('')).assertTrue();
+      expect(shouldConnectHostOnRefresh(undefined)).assertTrue();
+      expect(shouldConnectHostOnRefresh(null)).assertTrue();
+      expect(isHostConnectionOnline(undefined)).assertFalse();
+      expect(isHostConnectionConnecting(null)).assertFalse();
+    });
+
+    it('preserves live host sessions on stage, fleet, git pull-to-refresh and host switch while keeping manual reconnect forced', 0, async () => {
+      const bridge = new FakePr6CoreBridge();
+      bridge.fleetJson =
+        '{"revision":1,"hosts":[' +
+        '{"host_id":"h_online","display_name":"Mac Studio","connection_state":"online_relay","via_ssh_tunnel":false,"last_error":null,"active_agents":1,"pending_approvals":0},' +
+        '{"host_id":"h_direct","display_name":"Mac Mini","connection_state":"online_direct","via_ssh_tunnel":false,"last_error":null,"active_agents":0,"pending_approvals":0},' +
+        '{"host_id":"h_connecting","display_name":"Linux Box","connection_state":"connecting_direct","via_ssh_tunnel":false,"last_error":null,"active_agents":0,"pending_approvals":0},' +
+        '{"host_id":"h_offline","display_name":"Lab Server","connection_state":"disconnected","via_ssh_tunnel":false,"last_error":"timeout","active_agents":0,"pending_approvals":0}' +
+        '],"projects":[],"total_pending_approvals":0}';
+      const store = createPr6TestStore(bridge);
+      store.pullRefreshSettleMs = 0;
+
+      // Reset counters after cold-boot initialization
+      bridge.connectAllCalls = 0;
+      bridge.connectHostCalls = [];
+      bridge.refreshHostCalls = [];
+      bridge.openTimelineCalls = [];
+      bridge.fetchWorkspaceFilesCalls = [];
+      bridge.fetchGitStatusCalls = [];
+
+      // 1. Stage pull-to-refresh on online host -> NO connectHost, only in-band refresh
+      store.selectHost('h_online');
+      expect(bridge.connectHostCalls.length).assertEqual(0);
+      bridge.refreshHostCalls = [];
+      bridge.fetchWorkspaceFilesCalls = [];
+      await store.pullRefreshStageAsync();
+      expect(bridge.connectAllCalls).assertEqual(0);
+      expect(bridge.connectHostCalls.length).assertEqual(0);
+      expect(bridge.refreshHostCalls.length).assertEqual(1);
+      expect(bridge.refreshHostCalls[0]).assertEqual('h_online');
+      expect(bridge.fetchWorkspaceFilesCalls.length).assertEqual(1);
+
+      // 2. Host switch to another online host -> NO connectHost
+      bridge.connectHostCalls = [];
+      bridge.refreshHostCalls = [];
+      store.selectHost('h_direct');
+      expect(bridge.connectHostCalls.length).assertEqual(0);
+      expect(bridge.refreshHostCalls.length).assertEqual(1);
+      expect(bridge.refreshHostCalls[0]).assertEqual('h_direct');
+
+      // 3. Stage pull-to-refresh on already-connecting host -> does NOT preempt in-flight handshake
+      bridge.connectHostCalls = [];
+      bridge.refreshHostCalls = [];
+      store.selectHost('h_connecting');
+      expect(bridge.connectHostCalls.length).assertEqual(0);
+      bridge.refreshHostCalls = [];
+      await store.pullRefreshStageAsync();
+      expect(bridge.connectHostCalls.length).assertEqual(0);
+      expect(bridge.refreshHostCalls.length).assertEqual(0);
+
+      // 4. Host switch & stage pull-to-refresh on offline host -> DOES trigger connectHost
+      bridge.connectHostCalls = [];
+      bridge.refreshHostCalls = [];
+      store.selectHost('h_offline');
+      expect(bridge.connectHostCalls.length).assertEqual(1);
+      expect(bridge.connectHostCalls[0]).assertEqual('h_offline');
+      bridge.connectHostCalls = [];
+      bridge.refreshHostCalls = [];
+      await store.pullRefreshStageAsync();
+      expect(bridge.connectHostCalls.length).assertEqual(1);
+      expect(bridge.connectHostCalls[0]).assertEqual('h_offline');
+      expect(bridge.refreshHostCalls.length).assertEqual(0);
+
+      // 5. Fleet pull-to-refresh (Sidebar / Personal Agent Briefing):
+      //    NEVER calls connectAllHosts; ONLY connects disconnected hosts and refreshes online hosts
+      bridge.connectAllCalls = 0;
+      bridge.connectHostCalls = [];
+      bridge.refreshHostCalls = [];
+      await store.pullRefreshFleetAsync();
+      expect(bridge.connectAllCalls).assertEqual(0);
+      expect(bridge.connectHostCalls.length).assertEqual(1);
+      expect(bridge.connectHostCalls[0]).assertEqual('h_offline');
+      expect(bridge.refreshHostCalls.length).assertEqual(2);
+      expect(bridge.refreshHostCalls[0]).assertEqual('h_online');
+      expect(bridge.refreshHostCalls[1]).assertEqual('h_direct');
+
+      // 6. Git review pull-to-refresh: online host stays connected; offline host reconnects
+      store.selectHost('h_online');
+      bridge.connectHostCalls = [];
+      bridge.refreshHostCalls = [];
+      store.pullRefreshGitReview();
+      expect(bridge.connectHostCalls.length).assertEqual(0);
+      expect(bridge.refreshHostCalls.length).assertEqual(1);
+      expect(bridge.refreshHostCalls[0]).assertEqual('h_online');
+
+      store.selectHost('h_offline');
+      bridge.connectHostCalls = [];
+      bridge.refreshHostCalls = [];
+      store.pullRefreshGitReview();
+      expect(bridge.connectHostCalls.length).assertEqual(1);
+      expect(bridge.connectHostCalls[0]).assertEqual('h_offline');
+      expect(bridge.refreshHostCalls.length).assertEqual(0);
+
+      // 7. Explicit manual reconnectHost() ALWAYS forces connectHost even for online hosts
+      bridge.connectHostCalls = [];
+      store.reconnectHost('h_online');
+      expect(bridge.connectHostCalls.length).assertEqual(1);
+      expect(bridge.connectHostCalls[0]).assertEqual('h_online');
+    });
+
+    it('flattens turns into typed virtualized rows, reconciles in-place, and consumes Rust hashes & icons', 0, () => {
+      // 1. OrbitRichBlockModel consumes Rust precomputed `content_hash` in O(1) and detects plain single-span fast path
+      const plainBlk = new OrbitRichBlockModel('paragraph#0', {
+        kind: 'paragraph',
+        content_hash: '0123456789abcdef',
+        spans: [
+          {
+            text: 'Plain prose paragraph.',
+            bold: false,
+            italic: false,
+            strikethrough: false,
+            inline_code: false,
+            link_url: null
+          }
+        ]
+      });
+      expect(plainBlk.contentSig).assertEqual('paragraph:0123456789abcdef');
+      expect(plainBlk.isPlainSingleSpan).assertEqual(true);
+      expect(plainBlk.blockVersion).assertEqual(1);
+
+      const richBlk = new OrbitRichBlockModel('paragraph#1', {
+        kind: 'paragraph',
+        content_hash: 'fedcba9876543210',
+        spans: [
+          {
+            text: 'Bold ',
+            bold: true,
+            italic: false,
+            strikethrough: false,
+            inline_code: false,
+            link_url: null
+          },
+          {
+            text: 'code',
+            bold: false,
+            italic: false,
+            strikethrough: false,
+            inline_code: true,
+            link_url: null
+          }
+        ]
+      });
+      expect(richBlk.isPlainSingleSpan).assertEqual(false);
+
+      // 2. Rust `ToolStepDescriptorDto.icon_kind` resolves semantic icons without JS string heuristics
+      const mcpIcon = resolveToolStepSymbol({
+        kind: 'generic',
+        icon_kind: 'mcp',
+        verb: 'Query',
+        target: '',
+        secondary_meta: null,
+        open_path: null,
+        additions: 0,
+        deletions: 0,
+        exit_code: null,
+        is_running: false,
+        is_failed: false,
+        is_denied: false,
+        has_expandable_detail: true
+      }, 'opaque_custom_name');
+      expect(mcpIcon.id).assertEqual($r('app.media.ic_lucide_plug').id);
+
+      // 3. Flattening a multi-block turn emits typed rows (`user_prompt`, `md_plain`, `md_code`, `turn_meta`)
+      const turn = new OrbitStageTurnModel({
+        key: 'turn-perf-1',
+        turn_index: 0,
+        anchor_seq: 10,
+        user_prompt: {
+          item_type: 'user_prompt',
+          seq: 10,
+          message_id: 'm10',
+          text: 'Explain Rust',
+          display_text: 'Explain Rust'
+        },
+        is_compaction_command: false,
+        folded_steps: [],
+        work_counts: {
+          edited_file_count: 0,
+          created_file_count: 0,
+          command_count: 0,
+          read_file_count: 0,
+          search_count: 0,
+          subagent_count: 0,
+          mcp_server_count: 0,
+          other_tool_count: 0,
+          thought_count: 0,
+          narration_count: 0,
+          action_steps: 0,
+          total_steps: 0,
+          failed_count: 0,
+          denied_count: 0,
+          unrecovered_failure_count: 0,
+          additions: 0,
+          deletions: 0
+        },
+        work_summary_label: '',
+        work_summary_live_label: '',
+        work_summary_includes_failure: false,
+        thought_duration_ms: null,
+        turn_duration_ms: 2000,
+        terminal_reply: null,
+        notices: [],
+        live_segments: [
+          {
+            kind: 'assistant_message',
+            key: 'seg-a1',
+            item: {
+              item_type: 'assistant_message',
+              seq: 11,
+              item_id: 'a11',
+              text: 'Intro\n```rust\nfn main() {}\n```',
+              streaming: false,
+              blocks: [
+                {
+                  kind: 'paragraph',
+                  content_hash: 'aaaa1111bbbb2222',
+                  spans: [
+                    {
+                      text: 'Intro',
+                      bold: false,
+                      italic: false,
+                      strikethrough: false,
+                      inline_code: false,
+                      link_url: null
+                    }
+                  ]
+                },
+                {
+                  kind: 'code_block',
+                  content_hash: 'cccc3333dddd4444',
+                  language: 'rust',
+                  raw_code: 'fn main() {}',
+                  lines: []
+                }
+              ]
+            }
+          }
+        ],
+        turn_diffs: [],
+        has_error: false,
+        has_unrecovered_error: false,
+        has_active_item: false,
+        started_at_ms: 1000,
+        completed_at_ms: 3000,
+        has_visible_body: true,
+        fork_up_to_seq: 11,
+        footer_reply_text: 'Intro',
+        effective_work_duration_ms: 2000
+      });
+
+      const rows: OrbitStageRow[] = projectTurnToStageRows(turn, {
+        turnListIndex: 0,
+        isTurnActive: false,
+        isLastTurn: true,
+        canForkSession: true,
+        loadingOlderAtTop: false
+      });
+      expect(rows.length).assertEqual(4);
+      expect(rows[0].kind).assertEqual('user_prompt');
+      expect(rows[1].kind).assertEqual('md_plain');
+      expect(rows[2].kind).assertEqual('md_code');
+      expect(rows[3].kind).assertEqual('turn_meta');
+      expect(rows[3].footerReplyText).assertEqual('Intro');
+      expect(rows[3].footerForkUpToSeq).assertEqual(11);
+
+      // 4. In-place reconciliation preserves object identity when structure is unchanged
+      const firstRowRef = rows[1];
+      const nextRows = projectTurnToStageRows(turn, {
+        turnListIndex: 0,
+        isTurnActive: false,
+        isLastTurn: true,
+        canForkSession: true,
+        loadingOlderAtTop: false
+      });
+      reconcileStageRowsInPlace(rows, nextRows);
+      expect(rows[1] === firstRowRef).assertEqual(true);
     });
   });
 }

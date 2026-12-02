@@ -296,4 +296,28 @@ class OrbitReducersTest {
         assertEquals(2, StageDeltaReducer.resolvePrependedAnchorIndex(null, keys, 10))
         assertNull(StageDeltaReducer.resolvePrependedAnchorIndex("current", emptyList(), 3))
     }
+
+    @Test
+    fun hostRefreshPolicyOnlyConnectsDisconnectedOrUnknownHosts() {
+        assertTrue(HostRefreshPolicy.isOnline(FfiConnectionState.ONLINE_DIRECT))
+        assertTrue(HostRefreshPolicy.isOnline(FfiConnectionState.ONLINE_RELAY))
+        assertFalse(HostRefreshPolicy.isOnline(FfiConnectionState.CONNECTING_DIRECT))
+        assertFalse(HostRefreshPolicy.isOnline(FfiConnectionState.DISCONNECTED))
+        assertFalse(HostRefreshPolicy.isOnline(null))
+
+        assertTrue(HostRefreshPolicy.isConnecting(FfiConnectionState.CONNECTING_DIRECT))
+        assertTrue(HostRefreshPolicy.isConnecting(FfiConnectionState.CONNECTING_RELAY))
+        assertFalse(HostRefreshPolicy.isConnecting(FfiConnectionState.ONLINE_RELAY))
+        assertFalse(HostRefreshPolicy.isConnecting(FfiConnectionState.DISCONNECTED))
+
+        // Online and connecting hosts MUST keep their live session on passive refresh / host switch
+        assertFalse(HostRefreshPolicy.shouldConnectOnRefresh(FfiConnectionState.ONLINE_DIRECT))
+        assertFalse(HostRefreshPolicy.shouldConnectOnRefresh(FfiConnectionState.ONLINE_RELAY))
+        assertFalse(HostRefreshPolicy.shouldConnectOnRefresh(FfiConnectionState.CONNECTING_DIRECT))
+        assertFalse(HostRefreshPolicy.shouldConnectOnRefresh(FfiConnectionState.CONNECTING_RELAY))
+
+        // Disconnected or unknown hosts SHOULD trigger connectHost
+        assertTrue(HostRefreshPolicy.shouldConnectOnRefresh(FfiConnectionState.DISCONNECTED))
+        assertTrue(HostRefreshPolicy.shouldConnectOnRefresh(null))
+    }
 }

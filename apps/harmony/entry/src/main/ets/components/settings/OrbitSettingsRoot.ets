@@ -2,15 +2,15 @@ import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { HostCardDto } from '../../model/OrbitTypes';
 import {
-  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitInputSubhead,
   orbitTextMeta,
   orbitTextMono,
-  orbitTextSubhead
+  orbitTextSubhead,
+  orbitTextTitle
 } from '../../theme/OrbitTokens';
-import { OrbitSectionHeader, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitIcon, OrbitSectionHeader, dismissHarmonyKeyboard, isUserInitiatedScrollSource } from '../common/OrbitCommonControls';
 import {
   OrbitSettingsDestinationId,
   OrbitSettingsNavParam,
@@ -49,6 +49,7 @@ import {
 export struct OrbitSettingsRoot {
   @Param initialDestination: string = '';
   @Param initialHostId: string = '';
+  @Event onClose: () => void = () => {};
 
   @Local private store: OrbitHarmonyStore = orbitRuntime();
   private readonly navPathStack: NavPathStack = new NavPathStack();
@@ -57,9 +58,18 @@ export struct OrbitSettingsRoot {
   @Local private inspectedHostId: string = '';
   @Local private rootScopeEpoch: number = 0;
   private pageMounted: boolean = false;
+  private readonly subpageBackHandler: () => boolean = (): boolean => {
+    if (this.navPathStack.size() > 0) {
+      dismissHarmonyKeyboard(this.getUIContext());
+      this.navPathStack.pop();
+      return true;
+    }
+    return false;
+  };
 
   aboutToAppear(): void {
     this.pageMounted = true;
+    this.store.shellStore.setFullScreenSubpageBackHandler(this.subpageBackHandler);
     this.targetHostId = this.initialHostId.trim().length > 0
       ? this.initialHostId.trim()
       : this.store.selectedHostId.trim();
@@ -76,6 +86,7 @@ export struct OrbitSettingsRoot {
 
   aboutToDisappear(): void {
     this.pageMounted = false;
+    this.store.shellStore.clearFullScreenSubpageBackHandler(this.subpageBackHandler);
   }
 
   @Monitor('store.hostSelectionEpoch')
@@ -176,9 +187,11 @@ export struct OrbitSettingsRoot {
       Button({ type: ButtonType.Normal, stateEffect: true }) {
         Row({ space: OrbitTokens.SPACE_MD }) {
           Row() {
-            SymbolGlyph(icon)
-              .fontSize(16)
-              .fontColor([this.store.palette.iconPrimary])
+            OrbitIcon({
+              icon: icon,
+              iconSize: 16,
+              iconColor: this.store.palette.iconPrimary
+            })
           }
           .width(24)
           .justifyContent(FlexAlign.Center)
@@ -208,9 +221,11 @@ export struct OrbitSettingsRoot {
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
 
-          SymbolGlyph($r('sys.symbol.chevron_right'))
-            .fontSize(13)
-            .fontColor([this.store.palette.fgMuted])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_chevron_right'),
+            iconSize: 13,
+            iconColor: this.store.palette.fgMuted
+          })
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
@@ -238,9 +253,11 @@ export struct OrbitSettingsRoot {
   @Builder
   private renderSearchBar() {
     Row({ space: OrbitTokens.SPACE_SM }) {
-      SymbolGlyph($r('sys.symbol.magnifyingglass'))
-        .fontSize(15)
-        .fontColor([this.store.palette.fgMuted])
+      OrbitIcon({
+        icon: $r('app.media.ic_lucide_search'),
+        iconSize: 15,
+        iconColor: this.store.palette.fgMuted
+      })
 
       TextInput({
         placeholder: $r('app.string.settings_search_placeholder'),
@@ -266,9 +283,11 @@ export struct OrbitSettingsRoot {
 
       if (this.searchQuery.length > 0) {
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(12)
-            .fontColor([this.store.palette.iconSecondary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_x'),
+            iconSize: 12,
+            iconColor: this.store.palette.iconSecondary
+          })
         }
         .width(28)
         .height(28)
@@ -289,6 +308,7 @@ export struct OrbitSettingsRoot {
     .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
     .backgroundColor(this.store.palette.listCard)
     .borderRadius(OrbitTokens.RADIUS_LG)
+    .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
     .alignItems(VerticalAlign.Center)
   }
 
@@ -344,8 +364,53 @@ export struct OrbitSettingsRoot {
   }
 
   @Builder
+  private renderFullScreenHeader() {
+    Column({ space: 0 }) {
+      Row({ space: OrbitTokens.SPACE_MD }) {
+        Button({ type: ButtonType.Circle, stateEffect: true }) {
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_chevron_left'),
+            iconSize: 18,
+            iconColor: this.store.palette.iconPrimary
+          })
+        }
+        .width(OrbitTokens.HIT_COMPACT)
+        .height(OrbitTokens.HIT_COMPACT)
+        .padding(0)
+        .backgroundColor(this.store.palette.listCard)
+        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+        .accessibilityText($r('app.string.action_close'))
+        .onClick(() => {
+          dismissHarmonyKeyboard(this.getUIContext());
+          this.store.triggerHaptic('selection');
+          this.onClose();
+        })
+
+        Text($r('app.string.nav_settings'))
+          .attributeModifier(orbitTextTitle(this.store.palette.fgPrimary))
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+      }
+      .width('100%')
+      .constraintSize({ minHeight: OrbitTokens.TOP_BAR_HEIGHT })
+      .padding({
+        left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+        right: OrbitTokens.SPACE_LG + this.store.safeRightVp
+      })
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .backgroundColor(this.store.palette.groupedCanvas)
+  }
+
+  @Builder
   private renderRootSettings() {
-    List({ space: 0 }) {
+    Column({ space: 0 }) {
+      this.renderFullScreenHeader()
+
+      List({ space: 0 }) {
       // Search Bar
       ListItem() {
         this.renderSearchBar()
@@ -378,6 +443,7 @@ export struct OrbitSettingsRoot {
             .padding(OrbitTokens.SPACE_XL)
             .backgroundColor(this.store.palette.listCard)
             .borderRadius(OrbitTokens.RADIUS_LG)
+            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
             .alignItems(HorizontalAlign.Center)
           }
           .margin({ top: OrbitTokens.SPACE_MD })
@@ -401,9 +467,11 @@ export struct OrbitSettingsRoot {
                       .alignItems(HorizontalAlign.Start)
                       .layoutWeight(1)
 
-                      SymbolGlyph($r('sys.symbol.chevron_right'))
-                        .fontSize(13)
-                        .fontColor([this.store.palette.fgMuted])
+                      OrbitIcon({
+                        icon: $r('app.media.ic_lucide_chevron_right'),
+                        iconSize: 13,
+                        iconColor: this.store.palette.fgMuted
+                      })
                     }
                     .width('100%')
                     .alignItems(VerticalAlign.Center)
@@ -442,6 +510,7 @@ export struct OrbitSettingsRoot {
           .margin({ top: OrbitTokens.SPACE_SM })
           .backgroundColor(this.store.palette.listCard)
           .borderRadius(OrbitTokens.RADIUS_LG)
+          .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
           .clip(true)
           .divider({
             strokeWidth: OrbitTokens.HAIRLINE,
@@ -462,19 +531,19 @@ export struct OrbitSettingsRoot {
 
         ListItemGroup() {
           this.renderNavRow(
-            $r('sys.symbol.gearshape'),
+            $r('app.media.ic_lucide_settings_2'),
             $r('app.string.settings_item_general'),
             this.languageSummaryResource(),
             'general'
           )
           this.renderNavRow(
-            $r('sys.symbol.sun_max'),
+            $r('app.media.ic_lucide_palette'),
             $r('app.string.settings_item_appearance'),
             this.appearanceSummaryResource(),
             'appearance'
           )
           this.renderNavRow(
-            $r('sys.symbol.bell'),
+            $r('app.media.ic_lucide_bell'),
             $r('app.string.settings_item_notifications'),
             this.store.pushPrefs.enabled
               ? $r('app.string.settings_state_enabled')
@@ -484,6 +553,7 @@ export struct OrbitSettingsRoot {
         }
         .backgroundColor(this.store.palette.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
+        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
         .clip(true)
         .divider({
           strokeWidth: OrbitTokens.HAIRLINE,
@@ -499,13 +569,13 @@ export struct OrbitSettingsRoot {
 
         ListItemGroup() {
           this.renderNavRow(
-            $r('sys.symbol.display'),
+            $r('app.media.ic_lucide_server'),
             $r('app.string.settings_item_hosts'),
             $r('app.string.settings_hosts_count_summary', this.store.hosts.length),
             'hosts'
           )
           this.renderNavRow(
-            $r('sys.symbol.cloud'),
+            $r('app.media.ic_lucide_cloud'),
             $r('app.string.settings_item_cloud_sync'),
             this.cloudSyncSummaryResource(),
             'cloud_sync'
@@ -513,6 +583,7 @@ export struct OrbitSettingsRoot {
         }
         .backgroundColor(this.store.palette.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
+        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
         .clip(true)
         .divider({
           strokeWidth: OrbitTokens.HAIRLINE,
@@ -528,25 +599,25 @@ export struct OrbitSettingsRoot {
 
         ListItemGroup() {
           this.renderNavRow(
-            $r('sys.symbol.link'),
+            $r('app.media.ic_lucide_bot'),
             $r('app.string.nav_personal_router'),
             $r('app.string.settings_pa_row_subtitle', this.store.fleetMeshPeers.length),
             'personal_agent'
           )
           this.renderNavRow(
-            $r('sys.symbol.wand_and_stars'),
+            $r('app.media.ic_lucide_cpu'),
             $r('app.string.settings_item_agents_models'),
             $r('app.string.settings_agents_models_subtitle'),
             'agents_models'
           )
           this.renderNavRow(
-            $r('sys.symbol.checkmark_shield'),
+            $r('app.media.ic_lucide_shield_check'),
             $r('app.string.settings_item_permissions_guardian'),
             $r('app.string.settings_permissions_subtitle'),
             'permissions_guardian'
           )
           this.renderNavRow(
-            $r('sys.symbol.waveform'),
+            $r('app.media.ic_lucide_bar_chart_3'),
             $r('app.string.settings_item_usage_quotas'),
             $r('app.string.settings_usage_subtitle'),
             'usage_quotas'
@@ -554,6 +625,7 @@ export struct OrbitSettingsRoot {
         }
         .backgroundColor(this.store.palette.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
+        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
         .clip(true)
         .divider({
           strokeWidth: OrbitTokens.HAIRLINE,
@@ -569,31 +641,31 @@ export struct OrbitSettingsRoot {
 
         ListItemGroup() {
           this.renderNavRow(
-            $r('sys.symbol.wrench_and_screwdriver'),
+            $r('app.media.ic_lucide_plug'),
             $r('app.string.settings_item_mcp'),
             $r('app.string.settings_mcp_subtitle'),
             'mcp'
           )
           this.renderNavRow(
-            $r('sys.symbol.book'),
+            $r('app.media.ic_lucide_book_open'),
             $r('app.string.settings_item_skills'),
             $r('app.string.settings_skills_subtitle'),
             'skills'
           )
           this.renderNavRow(
-            $r('sys.symbol.doc_plaintext'),
+            $r('app.media.ic_lucide_brain'),
             $r('app.string.settings_item_memory'),
             $r('app.string.settings_memory_subtitle'),
             'memory'
           )
           this.renderNavRow(
-            $r('sys.symbol.square_grid_2x2'),
+            $r('app.media.ic_lucide_puzzle'),
             $r('app.string.settings_item_plugins'),
             $r('app.string.settings_plugins_subtitle'),
             'plugins'
           )
           this.renderNavRow(
-            $r('sys.symbol.lock'),
+            $r('app.media.ic_lucide_lock'),
             $r('app.string.settings_item_sandbox'),
             $r('app.string.settings_sandbox_subtitle'),
             'sandbox'
@@ -601,6 +673,7 @@ export struct OrbitSettingsRoot {
         }
         .backgroundColor(this.store.palette.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
+        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
         .clip(true)
         .divider({
           strokeWidth: OrbitTokens.HAIRLINE,
@@ -675,6 +748,7 @@ export struct OrbitSettingsRoot {
         }
         .backgroundColor(this.store.palette.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
+        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
         .clip(true)
         .divider({
           strokeWidth: OrbitTokens.HAIRLINE,
@@ -683,21 +757,32 @@ export struct OrbitSettingsRoot {
           endMargin: OrbitTokens.SPACE_LG
         })
       }
+      }
+      .width('100%')
+      .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
+      .layoutWeight(1)
+      .padding({
+        left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
+        right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
+        top: OrbitTokens.SPACE_XS,
+        bottom: this.store.keyboardHeightVp > 0
+          ? OrbitTokens.SPACE_MD
+          : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
+      })
+      .scrollBar(BarState.Auto)
+      .edgeEffect(EdgeEffect.Spring)
+      .onWillScroll(
+        (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+          if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
+            dismissHarmonyKeyboard(this.getUIContext());
+          }
+        }
+      )
     }
     .width('100%')
     .height('100%')
-    .padding({
-      left: OrbitTokens.SPACE_LG,
-      right: OrbitTokens.SPACE_LG,
-      top: OrbitTokens.SPACE_XS,
-      bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
-    })
-    .scrollBar(BarState.Auto)
-    .edgeEffect(EdgeEffect.None)
-    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-    .onScrollStart(() => {
-      dismissHarmonyKeyboard(this.getUIContext());
-    })
+    .alignItems(HorizontalAlign.Center)
+    .backgroundColor(this.store.palette.groupedCanvas)
   }
 
   @Builder
@@ -786,16 +871,35 @@ export struct OrbitSettingsRoot {
   }
 
   build() {
-    Navigation(this.navPathStack) {
-      this.renderRootSettings()
+    Column({ space: 0 }) {
+      // Status-bar / cutout clearance shared by Root Settings AND all 16 NavDestination subpages
+      Column()
+        .width('100%')
+        .height(this.store.safeTopVp)
+        .backgroundColor(this.store.palette.groupedCanvas)
+
+      Navigation(this.navPathStack) {
+        this.renderRootSettings()
+      }
+      .hideTitleBar(true)
+      .mode(NavigationMode.Stack)
+      .navDestination(this.buildNavDestination)
+      .width('100%')
+      .layoutWeight(1)
+      .backgroundColor(this.store.palette.groupedCanvas)
+
+      // Synchronized keyboard avoidance spacer for full-screen Settings & all 16 subpages
+      Column()
+        .width('100%')
+        .height(this.store.keyboardHeightVp)
+        .backgroundColor(this.store.palette.groupedCanvas)
     }
-    .title($r('app.string.nav_settings'))
-    .titleMode(NavigationTitleMode.Mini)
-    .hideBackButton(true)
-    .mode(NavigationMode.Stack)
-    .navDestination(this.buildNavDestination)
     .width('100%')
     .height('100%')
-    .backgroundColor(this.store.palette.drawer)
+    .backgroundColor(this.store.palette.groupedCanvas)
+    .expandSafeArea(
+      [SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
+      [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END]
+    )
   }
 }

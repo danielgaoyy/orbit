@@ -14,6 +14,7 @@ import {
   orbitTextSheetTitle,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
+import { OrbitIcon } from '../common/OrbitCommonControls';
 import {
   OrbitAgentListItem,
   mapAgentCardToListStatus,
@@ -67,9 +68,11 @@ export struct ArchivedSessionsSheet {
         })
 
       Button({ type: ButtonType.Circle, stateEffect: true }) {
-        SymbolGlyph($r('sys.symbol.trash'))
-          .fontSize(15)
-          .fontColor([this.store.palette.statusDanger])
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_trash_2'),
+          iconSize: 15,
+          iconColor: this.store.palette.statusDanger
+        })
       }
       .width(34)
       .height(34)
@@ -155,6 +158,6 @@ export struct ArchivedSessionsSheet {
       top: OrbitTokens.SPACE_LG,
       bottom: Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
     })
-    .backgroundColor(this.store.palette.drawer)
+    .backgroundColor(this.store.palette.groupedCanvas)
   }
 }

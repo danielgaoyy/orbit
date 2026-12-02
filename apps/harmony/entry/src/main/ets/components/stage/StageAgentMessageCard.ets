@@ -1,20 +1,22 @@
 import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
+  ORBIT_COLOR,
   OrbitTokens,
-  orbitTextMeta,
-  orbitTextSubhead
+  orbitTextBody,
+  orbitTextMeta
 } from '../../theme/OrbitTokens';
+import { OrbitIcon } from '../common/OrbitCommonControls';
 import { RichMarkdownView } from './RichMarkdownView';
 import { resolveAgentVisibility } from './StageFoldLogic';
 import { StagePromptBubble } from './StagePromptBubble';
 
 @ComponentV2
 export struct StageAgentMessageCard {
-  @Param item: OrbitTimelineItemModel = new OrbitTimelineItemModel({ item_type: 'agent_message', seq: 0 });
+  @Param @Require item: OrbitTimelineItemModel;
   @Param turnIndex: number = 0;
 
-  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
   @Computed
   get resolvedVisibility(): 'hidden' | 'direct_prompt_bubble' | 'inline_card' {
@@ -98,22 +100,30 @@ export struct StageAgentMessageCard {
       // Inline agent message card: prefer cleaned text whenever protocol wrapper was stripped
       Column({ space: OrbitTokens.SPACE_XS }) {
         Row({ space: OrbitTokens.SPACE_XS }) {
-          SymbolGlyph($r('sys.symbol.person_2'))
-            .fontSize(12)
-            .fontColor([this.store.palette.accentPrimary])
+          OrbitIcon({
+            icon: this.item.deliveryStatus === 'failed'
+              ? $r('app.media.ic_lucide_triangle_alert')
+              : $r('app.media.ic_lucide_message_square_text'),
+            iconSize: 12,
+            iconColor: this.item.deliveryStatus === 'failed'
+              ? ORBIT_COLOR.statusDanger
+              : ORBIT_COLOR.accentPrimary
+          })
           Text(this.sourceLabel)
-            .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Medium))
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
           if (this.item.deliveryStatus.length > 0) {
             Text(this.item.deliveryStatus)
-              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
           }
           if (this.canNavigateToSource()) {
-            SymbolGlyph($r('sys.symbol.chevron_right'))
-              .fontSize(11)
-              .fontColor([this.store.palette.fgMuted])
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_arrow_up_right'),
+              iconSize: 11,
+              iconColor: ORBIT_COLOR.fgMuted
+            })
           }
         }
         .width('100%')
@@ -126,7 +136,8 @@ export struct StageAgentMessageCard {
 
         if (this.hasCleanedWrapperDiff || (this.item.cleanText.trim().length > 0 && this.item.blocks.length === 0)) {
           Text(this.displayBodyText)
-            .attributeModifier(orbitTextSubhead(this.store.palette.fgSecondary))
+            .attributeModifier(orbitTextBody(ORBIT_COLOR.fgSecondary))
+            .wordBreak(WordBreak.BREAK_WORD)
             .copyOption(CopyOptions.LocalDevice)
             .width('100%')
         } else if (this.item.blocks.length > 0 || this.displayBodyText.length > 0) {
@@ -139,11 +150,11 @@ export struct StageAgentMessageCard {
       }
       .width('100%')
       .padding(OrbitTokens.SPACE_MD)
-      .backgroundColor(this.store.palette.recessed)
+      .backgroundColor(ORBIT_COLOR.recessed)
       .borderRadius(OrbitTokens.RADIUS_MD)
       .border({
         width: OrbitTokens.HAIRLINE,
-        color: this.store.palette.hairline
+        color: ORBIT_COLOR.hairline
       })
       .alignItems(HorizontalAlign.Start)
     }

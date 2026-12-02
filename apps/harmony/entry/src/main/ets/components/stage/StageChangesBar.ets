@@ -1,17 +1,16 @@
 import {
   TurnFileDiffSummaryDto,
-  basenameOfPath,
-  stripWorkspacePrefix
+  basenameOfPath
 } from '../../model/OrbitTypes';
 import { OrbitStageTurnModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
-import { OrbitTokens, orbitTextMeta, orbitTextMono } from '../../theme/OrbitTokens';
-import { OrbitDisclosureChevron } from '../common/OrbitCommonControls';
+import { ORBIT_COLOR, OrbitTokens, orbitTextMeta, orbitTextMono } from '../../theme/OrbitTokens';
+import { OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls';
 
 @ComponentV2
 export struct StageChangesBar {
-  @Param turn: OrbitStageTurnModel = new OrbitStageTurnModel();
-  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  @Param @Require turn: OrbitStageTurnModel;
+  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
   @Computed
   get totalAdditions(): number {
@@ -37,22 +36,25 @@ export struct StageChangesBar {
     if (this.turn.turnDiffs.length > 0) {
       Column({ space: OrbitTokens.SPACE_XS }) {
         Row({ space: OrbitTokens.SPACE_SM }) {
-          SymbolGlyph($r('sys.symbol.doc_text'))
-            .fontSize(13)
-            .fontColor([this.store.palette.iconSecondary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_file_code_2'),
+            iconSize: 13,
+            iconColor: ORBIT_COLOR.iconSecondary
+          })
 
           if (this.turn.turnDiffs.length === 1) {
             Text(
-              stripWorkspacePrefix(this.turn.turnDiffs[0].path, this.store.activeCwd) ||
-                basenameOfPath(this.turn.turnDiffs[0].path)
+              this.turn.turnDiffs[0].path.length > 0
+                ? this.turn.turnDiffs[0].path
+                : basenameOfPath(this.turn.turnDiffs[0].path)
             )
-              .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
           } else {
             Text($r('app.string.stage_files_changed', this.turn.turnDiffs.length))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
@@ -60,16 +62,16 @@ export struct StageChangesBar {
 
           if (this.totalAdditions > 0) {
             Text(`+${this.totalAdditions}`)
-              .attributeModifier(orbitTextMono(this.store.palette.statusDirect, FontWeight.Medium))
+              .attributeModifier(orbitTextMono(ORBIT_COLOR.statusDirect, FontWeight.Medium))
           }
           if (this.totalDeletions > 0) {
             Text(`-${this.totalDeletions}`)
-              .attributeModifier(orbitTextMono(this.store.palette.statusDanger, FontWeight.Medium))
+              .attributeModifier(orbitTextMono(ORBIT_COLOR.statusDanger, FontWeight.Medium))
           }
 
           if (this.turn.turnDiffs.length === 1) {
             Text($r('app.string.stage_review_changes'))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
               .flexShrink(0)
           }
 
@@ -77,15 +79,15 @@ export struct StageChangesBar {
             expanded: this.turn.turnDiffs.length > 1 && this.turn.changesExpanded,
             iconSize: 12,
             slotSize: 16,
-            iconColor: this.store.palette.fgMuted
+            iconColor: ORBIT_COLOR.fgMuted
           })
         }
         .width('100%')
         .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
         .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-        .backgroundColor(this.store.palette.subtleSurface)
+        .backgroundColor(ORBIT_COLOR.subtleSurface)
         .borderRadius(OrbitTokens.RADIUS_MD)
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
         .alignItems(VerticalAlign.Center)
         .onClick(() => {
           if (this.turn.turnDiffs.length === 1) {
@@ -110,27 +112,27 @@ export struct StageChangesBar {
               this.turn.turnDiffs,
               (diff: TurnFileDiffSummaryDto) => {
                 Row({ space: OrbitTokens.SPACE_SM }) {
-                  Text(stripWorkspacePrefix(diff.path, this.store.activeCwd) || basenameOfPath(diff.path))
-                    .attributeModifier(orbitTextMono(this.store.palette.fgPrimary))
+                  Text(diff.path.length > 0 ? diff.path : basenameOfPath(diff.path))
+                    .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary))
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .layoutWeight(1)
 
                   if (diff.additions > 0) {
                     Text(`+${diff.additions}`)
-                      .attributeModifier(orbitTextMono(this.store.palette.statusDirect, FontWeight.Medium))
+                      .attributeModifier(orbitTextMono(ORBIT_COLOR.statusDirect, FontWeight.Medium))
                   }
                   if (diff.deletions > 0) {
                     Text(`-${diff.deletions}`)
-                      .attributeModifier(orbitTextMono(this.store.palette.statusDanger, FontWeight.Medium))
+                      .attributeModifier(orbitTextMono(ORBIT_COLOR.statusDanger, FontWeight.Medium))
                   }
                 }
                 .width('100%')
                 .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
                 .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-                .backgroundColor(this.store.palette.listCard)
+                .backgroundColor(ORBIT_COLOR.listCard)
                 .borderRadius(OrbitTokens.RADIUS_SM)
-                .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+                .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
                 .alignItems(VerticalAlign.Center)
                 .onClick(() => {
                   this.store.openGitInspector(diff.path);

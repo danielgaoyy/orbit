@@ -1,5 +1,13 @@
 import { TurnFoldHintDto } from '../../model/OrbitTypes';
-import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels';
+import {
+  OrbitLiveSegmentModel,
+  OrbitStageTurnModel,
+  OrbitTimelineItemModel
+} from '../../model/viewmodels/OrbitStageModels';
+import {
+  isAgentBackgroundWaiting,
+  isAgentForegroundRunning
+} from '../composer/ComposerDispatchLogic';
 
 export const STAGE_LONG_STEP_LIST_THRESHOLD: number = 12;
 export const STAGE_RECENT_VISIBLE_STEP_COUNT: number = 8;
@@ -297,4 +305,279 @@ export function formatRelativeTimestampParts(
   const month = d.getMonth() + 1;
   const day = d.getDate();
   return { kind: 'date', value: days, dateText: `${month}/${day}` };
+}
+
+export interface ActiveTurnAgentStatusInput {
+  isRunning: boolean;
+  statusState: string;
+  statusLabel?: string;
+  hasBackgroundTasks?: boolean | null;
+  isAwaitingPermission?: boolean;
+  hasPendingPermissions?: boolean;
+  hasPendingQuestions?: boolean;
+}
+
+/**
+ * Exact HarmonyOS port of Desktop `isHiddenWakeupLabel`
+ * (`apps/desktop/src/components/stage/stage-helpers.ts:975-982`).
+ */
+export function isHiddenWakeupLabel(label: string | null | undefined): boolean {
+  if (typeof label !== 'string') {
+    return true;
+  }
+  const trimmed = label.trim();
+  if (trimmed.length === 0) {
+    return true;
+  }
+  return (
+    /^waiting for\b/i.test(trimmed) ||
+    /^resumed from background task\b/i.test(trimmed)
+  );
+}
+
+/**
+ * Exact HarmonyOS port of Desktop `isCompactionMarkerTurn`
+ * (`apps/desktop/src/components/stage/stage-helpers.ts:1236-1241`).
+ */
+export function isCompactionMarkerTurn(turn: OrbitStageTurnModel): boolean {
+  if (
+    !turn.isCompactionCommand ||
+    turn.foldedSteps.length > 0 ||
+    turn.terminalReply !== null ||
+    turn.lastAssistantReply !== null
+  ) {
+    return false;
+  }
+  const segs = turn.displaySegments.length > 0 ? turn.displaySegments : turn.liveSegments;
+  for (let i = 0; i < segs.length; i++) {
+    if (segs[i].kind === 'step_group' || segs[i].kind === 'assistant_message') {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Exact HarmonyOS port of Desktop `resolveTurnForkSeq`
+ * (`apps/desktop/src/components/stage/stage-helpers.ts:948-969`).
+ * Computes the inclusive maximum timeline `seq` across the entire turn so forking
+ * a historical turn preserves that turn's assistant reply and tool outputs.
+ */
+export function resolveTurnForkUpToSeq(turn: OrbitStageTurnModel): number | null {
+  if (turn.forkUpToSeq !== null && turn.forkUpToSeq > 0) {
+    return turn.forkUpToSeq;
+  }
+  let maxSeq = 0;
+  const record = (seq: number | null | undefined): void => {
+    if (typeof seq === 'number' && seq > maxSeq) {
+      maxSeq = seq;
+    }
+  };
+  record(turn.anchorSeq);
+  record(turn.userPrompt !== null ? turn.userPrompt.seq : 0);
+  record(turn.agentMessage !== null ? turn.agentMessage.seq : 0);
+  record(turn.terminalReply !== null ? turn.terminalReply.seq : 0);
+  record(turn.lastAssistantReply !== null ? turn.lastAssistantReply.seq : 0);
+  for (let i = 0; i < turn.foldedSteps.length; i++) {
+    record(turn.foldedSteps[i].seq);
+  }
+  for (let i = 0; i < turn.notices.length; i++) {
+    record(turn.notices[i].seq);
+  }
+  for (let i = 0; i < turn.compactions.length; i++) {
+    record(turn.compactions[i].seq);
+  }
+  const scanSegments = (segs: OrbitLiveSegmentModel[]): void => {
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i];
+      if (seg.kind === 'step_group') {
+        for (let j = 0; j < seg.items.length; j++) {
+          record(seg.items[j].seq);
+        }
+      } else if (seg.item !== null) {
+        record(seg.item.seq);
+      }
+    }
+  };
+  scanSegments(turn.liveSegments);
+  scanSegments(turn.displaySegments);
+  return maxSeq > 0 ? maxSeq : null;
+}
+
+export function hasStreamingAssistantMessage(turn: OrbitStageTurnModel): boolean {
+  if (turn.terminalReply !== null && turn.terminalReply.streaming) {
+    return true;
+  }
+  if (turn.lastAssistantReply !== null && turn.lastAssistantReply.streaming) {
+    return true;
+  }
+  const checkSegs = (segs: OrbitLiveSegmentModel[]): boolean => {
+    for (let i = segs.length - 1; i >= 0; i--) {
+      const seg = segs[i];
+      if (seg.kind === 'assistant_message' && seg.item !== null && seg.item.streaming) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return checkSegs(turn.displaySegments) || checkSegs(turn.liveSegments);
+}
+
+function segmentContributesVisibleTurnBody(seg: OrbitLiveSegmentModel): boolean {
+  if (seg.kind === 'wakeup') {
+    return !isHiddenWakeupLabel(seg.label);
+  }
+  if (seg.kind === 'agent_message') {
+    if (seg.item === null) {
+      return false;
+    }
+    const vis = resolveAgentVisibility(seg.item.agentVisibility);
+    return vis === 'inline_card';
+  }
+  return true;
+}
+
+/**
+ * Exact HarmonyOS port of Desktop `hasBody` in `getTurnFooter`
+ * (`apps/desktop/src/components/stage/stage-helpers.ts:1264-1274`):
+ * A turn made up solely of a user prompt, hidden wakeups, hidden inter-agent callbacks,
+ * direct prompt bubbles, or a compaction marker has no assistant footer toolbar.
+ */
+export function hasVisibleTurnBody(turn: OrbitStageTurnModel): boolean {
+  if (turn.hasVisibleBodyKnown) {
+    return turn.hasVisibleBody;
+  }
+  if (isCompactionMarkerTurn(turn)) {
+    return false;
+  }
+  const segs = turn.liveSegments.length > 0 ? turn.liveSegments : turn.displaySegments;
+  if (segs.length > 0) {
+    for (let i = 0; i < segs.length; i++) {
+      if (segmentContributesVisibleTurnBody(segs[i])) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return (
+    turn.foldedSteps.length > 0 ||
+    turn.terminalReply !== null ||
+    turn.lastAssistantReply !== null ||
+    turn.notices.length > 0
+  );
+}
+
+/**
+ * Authoritative active-turn key resolution aligned with Desktop (`stream-stage.tsx:979-985`)
+ * and iOS (`StreamStageView.swift:41-46`, `OrbitIosStore.swift:1239-1248`).
+ *
+ * Uses agent foreground-running status + awaiting permission/question gates instead of
+ * per-item `hasActiveItem` alone so `TurnFooter`, `StageChangesBar`, and step disclosures
+ * NEVER flicker in the gaps between tool calls or intermediate assistant replies.
+ */
+export function resolveActiveTurnKeyFromState(
+  lastTurnKey: string,
+  agent: ActiveTurnAgentStatusInput | null,
+  lastTurnHasActiveItem: boolean,
+  lastTurnHasStreamingReply: boolean = false
+): string {
+  if (lastTurnKey.length === 0) {
+    return '';
+  }
+  if (agent !== null) {
+    const foregroundRunning = isAgentForegroundRunning(
+      agent.isRunning,
+      agent.hasBackgroundTasks,
+      agent.statusLabel
+    );
+    const awaitingGate =
+      agent.isAwaitingPermission === true ||
+      agent.statusState === 'awaiting_permission' ||
+      agent.hasPendingPermissions === true ||
+      agent.hasPendingQuestions === true;
+    const initializing = agent.statusState === 'initializing';
+    if (foregroundRunning || awaitingGate || initializing) {
+      return lastTurnKey;
+    }
+    const backgroundWaiting = isAgentBackgroundWaiting(
+      agent.hasBackgroundTasks,
+      agent.statusLabel
+    );
+    if (
+      !backgroundWaiting &&
+      agent.statusState !== 'closed' &&
+      agent.statusState !== 'error' &&
+      lastTurnHasStreamingReply
+    ) {
+      return lastTurnKey;
+    }
+    return '';
+  }
+  return lastTurnHasActiveItem || lastTurnHasStreamingReply ? lastTurnKey : '';
+}
+
+export interface ResolveTurnFooterOptions {
+  isActive: boolean;
+  isLastTurn: boolean;
+  canFork: boolean;
+}
+
+export interface ResolvedTurnFooterModel {
+  replyText: string;
+  forkUpToSeq: number | null;
+  showFork: boolean;
+  completedAtMs: number;
+}
+
+function resolveTurnFooterReplyText(turn: OrbitStageTurnModel): string {
+  if (turn.footerReplyText.length > 0) {
+    return turn.footerReplyText;
+  }
+  if (turn.lastAssistantReply !== null && turn.lastAssistantReply.rawText.trim().length > 0) {
+    return turn.lastAssistantReply.rawText.trim();
+  }
+  if (turn.terminalReply !== null && turn.terminalReply.rawText.trim().length > 0) {
+    return turn.terminalReply.rawText.trim();
+  }
+  const segs = turn.displaySegments.length > 0 ? turn.displaySegments : turn.liveSegments;
+  for (let i = segs.length - 1; i >= 0; i--) {
+    const seg = segs[i];
+    if (seg.kind === 'assistant_message' && seg.item !== null && seg.item.rawText.trim().length > 0) {
+      return seg.item.rawText.trim();
+    }
+  }
+  return '';
+}
+
+/**
+ * Exact HarmonyOS port of Desktop `getTurnFooter`
+ * (`apps/desktop/src/components/stage/stage-helpers.ts:1250-1287`).
+ * - Always hidden while `options.isActive` is true (zero mid-turn flicker).
+ * - Hidden on compaction markers and bodyless / prompt-only / hidden-wakeup turns.
+ * - Uses `completedAtMs` only (never falls back to `startedAtMs`).
+ * - Resolves `forkUpToSeq` to the turn's inclusive maximum `seq`.
+ */
+export function resolveTurnFooterModel(
+  turn: OrbitStageTurnModel,
+  options: ResolveTurnFooterOptions
+): ResolvedTurnFooterModel | null {
+  if (options.isActive) {
+    return null;
+  }
+  if (!hasVisibleTurnBody(turn)) {
+    return null;
+  }
+  const replyText = resolveTurnFooterReplyText(turn);
+  const forkUpToSeq = resolveTurnForkUpToSeq(turn);
+  const completedAtMs = turn.completedAtMs > 0 ? turn.completedAtMs : 0;
+  const showFork = options.canFork && (options.isLastTurn || forkUpToSeq !== null);
+  if (replyText.length === 0 && !showFork && completedAtMs <= 0) {
+    return null;
+  }
+  return {
+    replyText: replyText,
+    forkUpToSeq: forkUpToSeq,
+    showFork: showFork,
+    completedAtMs: completedAtMs
+  };
 }

@@ -1686,6 +1686,9 @@ mod tests {
                 "Idle".to_string()
             },
             is_running,
+            is_foreground_running: is_running,
+            is_background_waiting: false,
+            supports_fast_mode: false,
             has_background_tasks: false,
             has_armed_timers: false,
             has_running_subagents: false,

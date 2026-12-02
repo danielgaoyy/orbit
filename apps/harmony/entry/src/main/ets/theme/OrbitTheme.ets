@@ -69,20 +69,27 @@ export class OrbitTheme {
   }
 
   public static raisedCard(palette: OrbitThemePalette): OrbitSurfaceModifier {
+    const quietShadow: ShadowOptions = palette.isDark
+      ? { radius: 8, color: '#28000000', offsetX: 0, offsetY: 1 }
+      : { radius: 8, color: '#0B14161D', offsetX: 0, offsetY: 1 };
     return orbitSurface(
       palette.listCard,
       palette.hairline,
       OrbitTokens.HAIRLINE,
-      palette.isDark ? undefined : ShadowStyle.OUTER_DEFAULT_XS
+      quietShadow
     );
   }
 
   public static dockedCard(palette: OrbitThemePalette): OrbitSurfaceModifier {
+    // Precision restrained elevation matching Desktop `.composer-surface` (~4.3% light / quiet dark rim)
+    const composerShadow: ShadowOptions = palette.isDark
+      ? { radius: 12, color: '#2E000000', offsetX: 0, offsetY: 2 }
+      : { radius: 10, color: '#0B14161D', offsetX: 0, offsetY: 1 };
     return orbitSurface(
       palette.listCard,
-      palette.hairline,
+      palette.borderDefault,
       OrbitTokens.HAIRLINE,
-      ShadowStyle.OUTER_FLOATING_SM
+      composerShadow
     );
   }
 

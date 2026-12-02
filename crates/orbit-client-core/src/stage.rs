@@ -77,9 +77,30 @@ pub enum ToolStepKind {
     Generic,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolIconKind {
+    Shell,
+    FileRead,
+    FileCreate,
+    FileEdit,
+    SearchText,
+    SearchFiles,
+    Web,
+    Subagent,
+    Timer,
+    Message,
+    Plan,
+    Mcp,
+    #[default]
+    Generic,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolStepDescriptorView {
     pub kind: ToolStepKind,
+    #[serde(default)]
+    pub icon_kind: ToolIconKind,
     pub verb: String,
     pub target: String,
     pub secondary_meta: Option<String>,
@@ -244,6 +265,20 @@ pub struct StageTurnView {
     /// Omitted (`None`) when identical to `live_segments` to keep zero extra payload on normal turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_segments: Option<Vec<TurnLiveSegmentView>>,
+    /// Authoritative Desktop-parity verdict: whether this turn has visible assistant/step body
+    /// content eligible for a `TurnFooter` (false for compaction markers, prompt-only turns, or
+    /// turns containing only hidden wakeups/callbacks).
+    #[serde(default)]
+    pub has_visible_body: bool,
+    /// Inclusive maximum timeline `seq` across the turn so forking preserves replies & tool output.
+    #[serde(default)]
+    pub fork_up_to_seq: Option<u64>,
+    /// Trimmed copyable assistant synthesis reply text for `TurnFooter` Copy button.
+    #[serde(default)]
+    pub footer_reply_text: Option<String>,
+    /// Best resolved work duration in milliseconds (`>= 1000`) across turn/step-group timing.
+    #[serde(default)]
+    pub effective_work_duration_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -581,6 +616,44 @@ pub struct AgentStageDeltaView {
     pub has_older_history: bool,
     #[serde(default)]
     pub oldest_loaded_seq: u64,
+    /// Authoritative key of the currently active (streaming/running/awaiting-gate) turn, or `None`.
+    /// Computed centrally so Desktop, iOS, Android, and HarmonyOS never flicker `TurnFooter`.
+    #[serde(default)]
+    pub active_turn_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentStagePrependDeltaView {
+    pub revision: u64,
+    pub host_id: String,
+    pub agent: Option<AgentCardView>,
+    /// True when the client's head anchor was not found or the timeline rewound/reset;
+    /// callers should fall back to standard `agent_stage_delta_by_request`.
+    pub fallback_full: bool,
+    /// Number of existing leading turns (`0` or `1`) in the client's array replaced by `prepended_turns`.
+    pub replace_head_count: u32,
+    /// Newly prepended older turns (plus the updated boundary turn when `replace_head_count > 0`).
+    pub prepended_turns: Vec<StageTurnView>,
+    /// Post-prepend turn index where optional concurrent tail edits begin (`== total_turn_count` when empty).
+    pub tail_replace_from_turn_index: u32,
+    pub tail_changed_turns: Vec<StageTurnView>,
+    pub total_turn_count: u32,
+    pub window_start_turn_index: u32,
+    pub has_older_turns: bool,
+    pub has_older_history: bool,
+    pub oldest_loaded_seq: u64,
+    pub latest_seq: u64,
+    pub aux_revision: u64,
+    pub aux_unchanged: bool,
+    pub pending_permissions: Vec<TimelineItemView>,
+    pub pending_questions: Vec<TimelineItemView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_plan_approval: Option<PendingPlanApprovalView>,
+    pub session_turn_diffs: Vec<DiffFileView>,
+    #[serde(default)]
+    pub insights: SessionInsightsView,
+    #[serde(default)]
+    pub active_turn_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -940,6 +1013,7 @@ pub fn describe_tool_detail(
             };
             ToolStepDescriptorView {
                 kind: ToolStepKind::FileRead,
+                icon_kind: ToolIconKind::FileRead,
                 verb: verb.to_string(),
                 target,
                 secondary_meta,
@@ -985,6 +1059,11 @@ pub fn describe_tool_detail(
                     ToolStepKind::FileCreate
                 } else {
                     ToolStepKind::FileEdit
+                },
+                icon_kind: if is_create {
+                    ToolIconKind::FileCreate
+                } else {
+                    ToolIconKind::FileEdit
                 },
                 verb: verb.to_string(),
                 target,
@@ -1039,8 +1118,25 @@ pub fn describe_tool_detail(
                 .as_deref()
                 .map(|s| strip_workspace_prefix(s, cwd))
                 .filter(|s| !s.is_empty());
+            let search_title_lower = summary_title.trim().to_ascii_lowercase();
+            let search_icon = match subkind {
+                SearchSubkind::Web => ToolIconKind::Web,
+                SearchSubkind::Glob => ToolIconKind::SearchFiles,
+                SearchSubkind::Grep => {
+                    if search_title_lower.contains("web") || search_title_lower.contains("fetch") {
+                        ToolIconKind::Web
+                    } else if search_title_lower.contains("glob")
+                        || search_title_lower.contains("find_by_name")
+                    {
+                        ToolIconKind::SearchFiles
+                    } else {
+                        ToolIconKind::SearchText
+                    }
+                }
+            };
             ToolStepDescriptorView {
                 kind: ToolStepKind::Search,
+                icon_kind: search_icon,
                 verb: verb.to_string(),
                 target: query.clone(),
                 secondary_meta: scope_rel.map(|s| format!("in {s}")),
@@ -1071,6 +1167,7 @@ pub fn describe_tool_detail(
             };
             ToolStepDescriptorView {
                 kind: ToolStepKind::Shell,
+                icon_kind: ToolIconKind::Shell,
                 verb: verb.to_string(),
                 target: if command.is_empty() {
                     "command".to_string()
@@ -1105,6 +1202,7 @@ pub fn describe_tool_detail(
             };
             ToolStepDescriptorView {
                 kind: ToolStepKind::Subagent,
+                icon_kind: ToolIconKind::Subagent,
                 verb: verb.to_string(),
                 target: if !role.is_empty() {
                     role.clone()
@@ -1159,8 +1257,34 @@ pub fn describe_tool_detail(
             let clean_args = arguments_json.trim();
             let has_non_empty_args =
                 !clean_args.is_empty() && clean_args != "{}" && clean_args != "null";
+            let lower_tool = tool_name.trim().to_ascii_lowercase();
+            let lower_verb = verb.trim().to_ascii_lowercase();
+            let icon_kind = if is_plan
+                || is_plan_approval
+                || lower_tool.contains("todo")
+                || lower_tool.contains("plan")
+                || lower_tool.contains("update_steps")
+                || lower_verb.contains("plan")
+                || lower_verb.contains("todo")
+            {
+                ToolIconKind::Plan
+            } else if lower_tool.contains("timer") || lower_tool.contains("schedule") {
+                ToolIconKind::Timer
+            } else if lower_tool.contains("send_message")
+                || lower_tool.contains("message_peer")
+                || lower_tool.contains("send_agent_prompt")
+            {
+                ToolIconKind::Message
+            } else if lower_tool.starts_with("mcp_") || lower_tool.contains("mcp") {
+                ToolIconKind::Mcp
+            } else if lower_tool.contains("web") || lower_tool.contains("fetch") {
+                ToolIconKind::Web
+            } else {
+                ToolIconKind::Generic
+            };
             ToolStepDescriptorView {
                 kind: ToolStepKind::Generic,
+                icon_kind,
                 verb,
                 target,
                 secondary_meta: None,
@@ -1171,7 +1295,7 @@ pub fn describe_tool_detail(
                 is_running,
                 is_failed,
                 is_denied,
-                has_expandable_detail: has_non_empty_args,
+                has_expandable_detail: has_non_empty_args || has_first_diff_lines,
             }
         }
     }
@@ -1736,6 +1860,22 @@ pub fn process_timeline_turns_slice_with_options(
     cwd: Option<&str>,
     split_finish_reports: bool,
 ) -> SlicedStageTurns {
+    process_timeline_turns_slice_borrowed(
+        items,
+        start_item_idx,
+        start_turn_index,
+        cwd,
+        split_finish_reports,
+    )
+}
+
+pub(crate) fn process_timeline_turns_slice_borrowed<T: std::borrow::Borrow<TimelineItemView>>(
+    items: &[T],
+    start_item_idx: usize,
+    start_turn_index: u32,
+    cwd: Option<&str>,
+    split_finish_reports: bool,
+) -> SlicedStageTurns {
     struct TurnBuilder {
         prompt: Option<TimelineItemView>,
         body: Vec<TimelineItemView>,
@@ -1750,7 +1890,8 @@ pub fn process_timeline_turns_slice_with_options(
     // them from splitting the active turn prematurely and stealing its assistant message.
     let mut deferred_finish_reports: Vec<(usize, TimelineItemView)> = Vec::new();
 
-    for (abs_idx, raw_item) in items.iter().enumerate().skip(start_item_idx) {
+    for (abs_idx, raw_item_entry) in items.iter().enumerate().skip(start_item_idx) {
+        let raw_item = raw_item_entry.borrow();
         let item = enrich_item_descriptor(raw_item, cwd);
         if let TimelineItemView::PermissionRequest {
             ref resolved_decision,
@@ -1967,6 +2108,28 @@ pub fn collect_stage_auxiliary_state(
     Vec<DiffFileView>,
     SessionInsightsView,
 ) {
+    collect_stage_auxiliary_state_borrowed(
+        items,
+        cwd,
+        current_agent,
+        host_agents,
+        provider_subagents,
+    )
+}
+
+pub(crate) fn collect_stage_auxiliary_state_borrowed<T: std::borrow::Borrow<TimelineItemView>>(
+    items: &[T],
+    cwd: Option<&str>,
+    current_agent: Option<&AgentCardView>,
+    host_agents: &[AgentCardView],
+    provider_subagents: &[ProviderSubagentDescriptor],
+) -> (
+    Vec<TimelineItemView>,
+    Vec<TimelineItemView>,
+    Option<PendingPlanApprovalView>,
+    Vec<DiffFileView>,
+    SessionInsightsView,
+) {
     const MAX_SESSION_TURN_DIFF_FILES: usize = 64;
 
     let mut pending_permissions: Vec<TimelineItemView> = Vec::new();
@@ -1984,7 +2147,8 @@ pub fn collect_stage_auxiliary_state(
             )
     });
 
-    for raw_item in items {
+    for raw_item_entry in items {
+        let raw_item = raw_item_entry.borrow();
         match raw_item {
             TimelineItemView::ToolCall { diff_files, .. } => {
                 for df in diff_files {
@@ -2032,8 +2196,13 @@ pub fn collect_stage_auxiliary_state(
         }
     }
 
-    let insights =
-        derive_session_insights(items, cwd, current_agent, host_agents, provider_subagents);
+    let insights = derive_session_insights_borrowed(
+        items,
+        cwd,
+        current_agent,
+        host_agents,
+        provider_subagents,
+    );
     (
         pending_permissions,
         pending_questions,
@@ -2412,6 +2581,97 @@ fn finalize_turn(
     let effective_segments = display_segments.as_deref().unwrap_or(&live_segments);
     let fold_hint = Some(compute_turn_fold_hint(effective_segments, has_active_item));
 
+    let is_compaction_marker = is_compaction_command
+        && folded_steps.is_empty()
+        && terminal_reply.is_none()
+        && last_assistant_reply.is_none();
+    let has_visible_body = if is_compaction_marker {
+        false
+    } else if !live_segments.is_empty() {
+        live_segments.iter().any(segment_contributes_visible_body)
+    } else {
+        !folded_steps.is_empty()
+            || terminal_reply.is_some()
+            || last_assistant_reply.is_some()
+            || !notices.is_empty()
+    };
+
+    let mut max_seq = anchor_seq;
+    let mut record_seq = |seq: u64| {
+        if seq > max_seq {
+            max_seq = seq;
+        }
+    };
+    if let Some(item) = &user_prompt {
+        record_seq(timeline_item_seq(item));
+    }
+    if let Some(item) = &agent_message {
+        record_seq(timeline_item_seq(item));
+    }
+    if let Some(item) = &terminal_reply {
+        record_seq(timeline_item_seq(item));
+    }
+    if let Some(item) = &last_assistant_reply {
+        record_seq(timeline_item_seq(item));
+    }
+    for item in &folded_steps {
+        record_seq(timeline_item_seq(item));
+    }
+    for item in &notices {
+        record_seq(timeline_item_seq(item));
+    }
+    for comp in &compactions {
+        record_seq(comp.seq);
+    }
+    for seg in &live_segments {
+        record_segment_max_seq(seg, &mut record_seq);
+    }
+    if let Some(segs) = &display_segments {
+        for seg in segs {
+            record_segment_max_seq(seg, &mut record_seq);
+        }
+    }
+    let fork_up_to_seq = (max_seq > 0).then_some(max_seq);
+
+    let footer_reply_text = extract_non_empty_assistant_text(last_assistant_reply.as_ref())
+        .or_else(|| extract_non_empty_assistant_text(terminal_reply.as_ref()))
+        .or_else(|| {
+            effective_segments.iter().rev().find_map(|seg| match seg {
+                TurnLiveSegmentView::AssistantMessage { item, .. } => {
+                    extract_non_empty_assistant_text(Some(item))
+                }
+                _ => None,
+            })
+        });
+
+    let effective_work_duration_ms = {
+        let base = if work_duration_ms.is_some_and(|ms| ms >= 1000) {
+            work_duration_ms
+        } else if turn_duration_ms.is_some_and(|ms| ms >= 1000) {
+            turn_duration_ms
+        } else if let (Some(start), Some(end)) = (started_at_ms, completed_at_ms)
+            && end > start
+            && end - start >= 1000
+        {
+            Some(end - start)
+        } else {
+            None
+        };
+        base.or_else(|| {
+            let seg_sum: i64 = effective_segments
+                .iter()
+                .filter_map(|seg| match seg {
+                    TurnLiveSegmentView::StepGroup {
+                        work_duration_ms: Some(ms),
+                        ..
+                    } if *ms > 0 => Some(*ms),
+                    _ => None,
+                })
+                .sum();
+            (seg_sum >= 1000).then_some(seg_sum)
+        })
+    };
+
     StageTurnView {
         key,
         turn_index,
@@ -2443,7 +2703,153 @@ fn finalize_turn(
         latest_visible_progress_ms,
         fold_hint,
         display_segments,
+        has_visible_body,
+        fork_up_to_seq,
+        footer_reply_text,
+        effective_work_duration_ms,
     }
+}
+
+fn is_hidden_wakeup_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("waiting for ")
+        || lower == "waiting for"
+        || lower.starts_with("resumed from background task")
+}
+
+fn segment_contributes_visible_body(seg: &TurnLiveSegmentView) -> bool {
+    match seg {
+        TurnLiveSegmentView::Wakeup { label, .. } => !is_hidden_wakeup_label(label),
+        TurnLiveSegmentView::AgentMessage { item, .. } => matches!(
+            item,
+            TimelineItemView::AgentMessage {
+                visibility: AgentMessageVisibility::InlineCard,
+                ..
+            }
+        ),
+        _ => true,
+    }
+}
+
+fn record_segment_max_seq(seg: &TurnLiveSegmentView, record: &mut impl FnMut(u64)) {
+    match seg {
+        TurnLiveSegmentView::StepGroup { items, .. } => {
+            for item in items {
+                record(timeline_item_seq(item));
+            }
+        }
+        TurnLiveSegmentView::AssistantMessage { item, .. }
+        | TurnLiveSegmentView::AgentMessage { item, .. }
+        | TurnLiveSegmentView::Notice { item, .. } => {
+            record(timeline_item_seq(item));
+        }
+        TurnLiveSegmentView::Compaction { .. } | TurnLiveSegmentView::Wakeup { .. } => {}
+    }
+}
+
+fn extract_non_empty_assistant_text(item: Option<&TimelineItemView>) -> Option<String> {
+    match item {
+        Some(TimelineItemView::AssistantMessage { text, .. }) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn turn_has_streaming_assistant_message(turn: &StageTurnView) -> bool {
+    if matches!(
+        turn.terminal_reply,
+        Some(TimelineItemView::AssistantMessage {
+            streaming: true,
+            ..
+        })
+    ) || matches!(
+        turn.last_assistant_reply,
+        Some(TimelineItemView::AssistantMessage {
+            streaming: true,
+            ..
+        })
+    ) {
+        return true;
+    }
+    let segs = turn
+        .display_segments
+        .as_deref()
+        .unwrap_or(&turn.live_segments);
+    segs.iter().rev().any(|seg| {
+        matches!(
+            seg,
+            TurnLiveSegmentView::AssistantMessage {
+                item: TimelineItemView::AssistantMessage {
+                    streaming: true,
+                    ..
+                },
+                ..
+            }
+        )
+    })
+}
+
+/// Authoritative active-turn key resolution shared across Desktop, iOS, Android, and HarmonyOS.
+/// Uses foreground-running status + awaiting-permission/question gates so `TurnFooter`,
+/// `StageChangesBar`, and step disclosures never flicker between consecutive tool calls.
+pub fn resolve_active_turn_key(
+    turns: &[StageTurnView],
+    agent: Option<&AgentCardView>,
+    pending_permissions: &[TimelineItemView],
+    pending_questions: &[TimelineItemView],
+) -> Option<String> {
+    resolve_active_turn_key_borrowed(turns, agent, pending_permissions, pending_questions)
+}
+
+pub(crate) fn resolve_active_turn_key_borrowed<T: std::borrow::Borrow<StageTurnView>>(
+    turns: &[T],
+    agent: Option<&AgentCardView>,
+    pending_permissions: &[TimelineItemView],
+    pending_questions: &[TimelineItemView],
+) -> Option<String> {
+    let last_turn = turns.last()?.borrow();
+    if last_turn.key.is_empty() {
+        return None;
+    }
+    let has_streaming = turn_has_streaming_assistant_message(last_turn);
+    let Some(ag) = agent else {
+        return (last_turn.has_active_item || has_streaming).then(|| last_turn.key.clone());
+    };
+    let is_bg_waiting = ag.is_background_waiting
+        || ag.has_background_tasks
+        || ag
+            .status_label
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("waiting");
+    let is_fg_running = ag.is_running && !is_bg_waiting;
+    let awaiting_gate = ag.is_awaiting_permission
+        || matches!(
+            ag.status,
+            orbit_protocol::AgentStatus::AwaitingPermission { .. }
+        )
+        || !pending_permissions.is_empty()
+        || !pending_questions.is_empty();
+    let initializing = matches!(ag.status, orbit_protocol::AgentStatus::Initializing);
+    if is_fg_running || awaiting_gate || initializing {
+        return Some(last_turn.key.clone());
+    }
+    if !is_bg_waiting
+        && !matches!(
+            ag.status,
+            orbit_protocol::AgentStatus::Closed | orbit_protocol::AgentStatus::Error { .. }
+        )
+        && has_streaming
+    {
+        return Some(last_turn.key.clone());
+    }
+    None
 }
 
 /// Returns the first index of the trailing unrecovered failure streak in `items`, or `None`
@@ -5631,6 +6037,16 @@ pub fn derive_session_insights(
     host_agents: &[AgentCardView],
     provider_subagents: &[ProviderSubagentDescriptor],
 ) -> SessionInsightsView {
+    derive_session_insights_borrowed(items, cwd, current_agent, host_agents, provider_subagents)
+}
+
+pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineItemView>>(
+    items: &[T],
+    cwd: Option<&str>,
+    current_agent: Option<&AgentCardView>,
+    host_agents: &[AgentCardView],
+    provider_subagents: &[ProviderSubagentDescriptor],
+) -> SessionInsightsView {
     let mut plan = SessionPlan::default();
     let mut outline_prompts = Vec::new();
     let mut file_map: HashMap<String, SessionTouchedFileView> = HashMap::new();
@@ -5644,7 +6060,8 @@ pub fn derive_session_insights(
     let agent_has_live_work = current_agent
         .is_some_and(|a| a.is_running || a.has_background_tasks || a.is_awaiting_permission);
 
-    for (index, item) in items.iter().enumerate() {
+    for (index, raw_item_entry) in items.iter().enumerate() {
+        let item = raw_item_entry.borrow();
         plan.observe(item, index > 0);
         match item {
             TimelineItemView::UserPrompt {
@@ -7058,6 +7475,7 @@ mod tests {
                 resolved_decision: None,
                 guardian_assessment: None,
                 plan_approval: None,
+                diff_files: Vec::new(),
                 timestamp_ms: Some(23_000),
             },
             TimelineItemView::QuestionRequest {
@@ -7210,6 +7628,9 @@ mod tests {
             },
             status_label: "Waking (cron)".into(),
             is_running: true,
+            is_foreground_running: true,
+            is_background_waiting: false,
+            supports_fast_mode: false,
             has_background_tasks: false,
             has_armed_timers: false,
             has_running_subagents: false,
@@ -7391,6 +7812,9 @@ Log: file:///tmp/spoofed.log\n";
             },
             status_label: status_label.into(),
             is_running: running,
+            is_foreground_running: running,
+            is_background_waiting: false,
+            supports_fast_mode: false,
             has_background_tasks: false,
             has_armed_timers: false,
             has_running_subagents: false,
@@ -7645,6 +8069,9 @@ Log: file:///tmp/spoofed.log\n";
             },
             status_label: status_label.into(),
             is_running: running,
+            is_foreground_running: running,
+            is_background_waiting: false,
+            supports_fast_mode: false,
             has_background_tasks: false,
             has_armed_timers: false,
             has_running_subagents: false,
@@ -7900,6 +8327,9 @@ Log: file:///tmp/spoofed.log\n";
             },
             status_label: "1 background task".into(),
             is_running: false,
+            is_foreground_running: false,
+            is_background_waiting: true,
+            supports_fast_mode: false,
             has_background_tasks: true,
             has_armed_timers: true,
             has_running_subagents: false,
@@ -8631,6 +9061,7 @@ Log: file:///tmp/spoofed.log\n";
                 allowed_prompts: vec!["Bash: cargo test".into()],
                 source: Some("exit_plan_mode".into()),
             }),
+            diff_files: Vec::new(),
             timestamp_ms: Some(12_000),
         };
         let (perms, _, pending_plan, _, _) = collect_stage_auxiliary_state(
@@ -8661,6 +9092,7 @@ Log: file:///tmp/spoofed.log\n";
             resolved_decision: None,
             guardian_assessment: None,
             plan_approval: None,
+            diff_files: Vec::new(),
             timestamp_ms: Some(12_500),
         };
         let (_, _, untyped_plan, _, _) =
@@ -8681,6 +9113,7 @@ Log: file:///tmp/spoofed.log\n";
             resolved_decision: Some("approve_and_build".into()),
             guardian_assessment: None,
             plan_approval: None,
+            diff_files: Vec::new(),
             timestamp_ms: Some(12_000),
         };
         let (perms_after, _, pending_plan_after, _, _) =
@@ -10054,6 +10487,9 @@ Log: file:///tmp/spoofed.log\n";
             },
             status_label: status_label.into(),
             is_running: false,
+            is_foreground_running: false,
+            is_background_waiting: is_bg_waiting,
+            supports_fast_mode: false,
             is_awaiting_permission: false,
             has_background_tasks: is_bg_waiting,
             has_armed_timers: is_bg_waiting,
@@ -10159,6 +10595,7 @@ Log: file:///tmp/spoofed.log\n";
                 resolved_decision: None,
                 guardian_assessment: None,
                 plan_approval: None,
+                diff_files: Vec::new(),
                 timestamp_ms: Some(1_000),
             },
             TimelineItemView::QuestionRequest {
@@ -10185,6 +10622,9 @@ Log: file:///tmp/spoofed.log\n";
             status: orbit_protocol::AgentStatus::Closed,
             status_label: "Closed".into(),
             is_running: false,
+            is_foreground_running: false,
+            is_background_waiting: false,
+            supports_fast_mode: false,
             is_awaiting_permission: false,
             has_background_tasks: false,
             has_armed_timers: false,
@@ -10243,5 +10683,65 @@ Log: file:///tmp/spoofed.log\n";
                 ..
             } if ans.is_empty()
         ));
+    }
+
+    #[test]
+    fn tool_icon_kind_and_stage_turn_precomputed_verdicts_match_cross_platform_rules() {
+        let mcp = describe_tool_detail(
+            ToolCallStatus::Completed,
+            "Query DB",
+            &ToolCallDetail::Generic {
+                tool_name: "mcp_ninedata_query".into(),
+                arguments_json: "{\"sql\":\"select 1\"}".into(),
+            },
+            &[],
+            None,
+        );
+        assert_eq!(mcp.icon_kind, ToolIconKind::Mcp);
+        assert!(mcp.has_expandable_detail);
+
+        let web = describe_tool_detail(
+            ToolCallStatus::Completed,
+            "search_web",
+            &ToolCallDetail::Search {
+                query: "rust napi".into(),
+                scope: None,
+            },
+            &[],
+            None,
+        );
+        assert_eq!(web.icon_kind, ToolIconKind::Web);
+
+        let items = vec![
+            TimelineItemView::UserPrompt {
+                seq: 10,
+                turn_id: Some("t1".into()),
+                message_id: "u1".into(),
+                text: "Hello".into(),
+                display_text: "Hello".into(),
+                slash_directive: None,
+                badges: vec![],
+                inferred_badges: vec![],
+                blocks: vec![],
+                timestamp_ms: Some(1_000),
+            },
+            TimelineItemView::AssistantMessage {
+                seq: 12,
+                turn_id: Some("t1".into()),
+                item_id: "a1".into(),
+                text: "  Final reply text  ".into(),
+                streaming: false,
+                blocks: vec![],
+                timestamp_ms: Some(4_500),
+            },
+        ];
+        let mut turns = process_timeline_turns_slice(&items, 0, 0, Some("/repo")).turns;
+        assert_eq!(turns.len(), 1);
+        let turn = turns.remove(0);
+        assert!(turn.has_visible_body);
+        assert_eq!(turn.fork_up_to_seq, Some(12));
+        assert_eq!(turn.footer_reply_text.as_deref(), Some("Final reply text"));
+        assert_eq!(turn.effective_work_duration_ms, Some(3_500));
+        assert_eq!(resolve_active_turn_key(&[turn], None, &[], &[]), None);
     }
 }

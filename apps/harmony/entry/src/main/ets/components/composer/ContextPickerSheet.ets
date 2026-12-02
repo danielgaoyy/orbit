@@ -5,11 +5,12 @@ import {
   OrbitTokens,
   orbitButtonSubhead,
   orbitInputMono,
+  orbitSearchIcons,
   orbitTextMeta,
   orbitTextMono,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
-import { OrbitSectionHeader, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitIcon, OrbitSectionHeader, dismissHarmonyKeyboard, isUserInitiatedScrollSource } from '../common/OrbitCommonControls';
 
 @ComponentV2
 export struct ContextPickerSheet {
@@ -58,9 +59,11 @@ export struct ContextPickerSheet {
             .layoutWeight(1)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          SymbolGlyph($r('sys.symbol.plus'))
-            .fontSize(16)
-            .fontColor([this.store.palette.accentPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_plus'),
+            iconSize: 16,
+            iconColor: this.store.palette.accentPrimary
+          })
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
@@ -176,9 +179,11 @@ export struct ContextPickerSheet {
               ListItem() {
                 Button({ type: ButtonType.Normal, stateEffect: true }) {
                   Row({ space: OrbitTokens.SPACE_MD }) {
-                    SymbolGlyph(slashCommandSymbol(cmd.id))
-                      .fontSize(16)
-                      .fontColor([this.store.palette.accentPrimary])
+                    OrbitIcon({
+                      icon: slashCommandSymbol(cmd.id),
+                      iconSize: 16,
+                      iconColor: this.store.palette.accentPrimary
+                    })
                     Column({ space: 2 }) {
                       Text(cmd.command)
                         .attributeModifier(orbitTextMono(this.store.palette.fgPrimary, FontWeight.Medium))
@@ -229,6 +234,7 @@ export struct ContextPickerSheet {
 
         ListItem() {
           Search({ value: this.fileQuery, placeholder: 'Filter files in workspace…' })
+            .attributeModifier(orbitSearchIcons(this.store.palette))
             .width('100%')
             .height(OrbitTokens.HIT_COMPACT)
             .backgroundColor(this.store.palette.listCard)
@@ -309,9 +315,13 @@ export struct ContextPickerSheet {
       .scrollBar(BarState.Auto)
       .edgeEffect(EdgeEffect.None)
       .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-      .onScrollStart(() => {
-        dismissHarmonyKeyboard(this.getUIContext());
-      })
+      .onWillScroll(
+        (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+          if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
+            dismissHarmonyKeyboard(this.getUIContext());
+          }
+        }
+      )
     }
     .title('Attach Context')
     .titleMode(NavigationTitleMode.Mini)
@@ -319,6 +329,6 @@ export struct ContextPickerSheet {
     .mode(NavigationMode.Stack)
     .width('100%')
     .height('100%')
-    .backgroundColor(this.store.palette.drawer)
+    .backgroundColor(this.store.palette.groupedCanvas)
   }
 }

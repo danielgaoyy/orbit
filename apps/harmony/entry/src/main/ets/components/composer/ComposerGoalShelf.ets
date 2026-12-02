@@ -15,6 +15,7 @@ import {
   orbitTextMono,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
+import { OrbitIcon, OrbitSpinner } from '../common/OrbitCommonControls';
 import {
   GOAL_SUCCEEDED_AUTO_DISMISS_MS,
   GoalShelfState,
@@ -356,17 +357,15 @@ export struct ComposerGoalShelf {
               goal.criteria,
               (crit: GoalCriterionDto) => {
                 Row({ space: OrbitTokens.SPACE_XS }) {
-                  SymbolGlyph(
-                    crit.passed
-                      ? $r('sys.symbol.checkmark_circle_fill')
-                      : $r('sys.symbol.circle')
-                  )
-                    .fontSize(13)
-                    .fontColor([
-                      crit.passed
-                        ? this.store.palette.statusDirect
-                        : this.store.palette.fgMuted
-                    ])
+                  OrbitIcon({
+                    icon: crit.passed
+                      ? $r('app.media.ic_lucide_circle_check')
+                      : $r('app.media.ic_lucide_circle'),
+                    iconSize: 13,
+                    iconColor: crit.passed
+                      ? this.store.palette.statusDirect
+                      : this.store.palette.fgMuted
+                  })
                   Text(crit.label)
                     .attributeModifier(
                       orbitTextMeta(
@@ -454,11 +453,33 @@ export struct ComposerGoalShelf {
       Column({ space: OrbitTokens.SPACE_XS }) {
         // Phone compact single-line capsule header
         Row({ space: OrbitTokens.SPACE_XS }) {
-          Row()
-            .width(OrbitTokens.DOT_SIZE_LG)
-            .height(OrbitTokens.DOT_SIZE_LG)
-            .borderRadius(4)
-            .backgroundColor(this.statusDotColor(this.shelfState.visibleGoal.status))
+          if (
+            this.shelfState.visibleGoal.status === 'running' ||
+            this.shelfState.visibleGoal.status === 'verifying'
+          ) {
+            OrbitSpinner({
+              spinnerSize: 13,
+              tone: 'secondary'
+            })
+          } else if (this.shelfState.visibleGoal.status === 'paused') {
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_circle_pause'),
+              iconSize: 13,
+              iconColor: this.store.palette.statusWarning
+            })
+          } else if (this.shelfState.visibleGoal.status === 'succeeded') {
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_circle_check'),
+              iconSize: 13,
+              iconColor: this.store.palette.statusDirect
+            })
+          } else {
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_target'),
+              iconSize: 13,
+              iconColor: this.statusDotColor(this.shelfState.visibleGoal.status)
+            })
+          }
 
           Text(this.statusLabel(this.shelfState.visibleGoal.status))
             .attributeModifier(
@@ -493,16 +514,19 @@ export struct ComposerGoalShelf {
           )
             .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
 
-          SymbolGlyph(
-            this.shelfState.expanded ? $r('sys.symbol.chevron_down') : $r('sys.symbol.chevron_up')
-          )
-            .fontSize(11)
-            .fontColor([this.store.palette.fgMuted])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_chevron_down'),
+            iconSize: 11,
+            iconColor: this.store.palette.fgMuted
+          })
+            .rotate({ angle: this.shelfState.expanded ? 180 : 0 })
 
           Button({ type: ButtonType.Circle, stateEffect: true }) {
-            SymbolGlyph($r('sys.symbol.xmark'))
-              .fontSize(11)
-              .fontColor([this.store.palette.iconSecondary])
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_x'),
+              iconSize: 11,
+              iconColor: this.store.palette.iconSecondary
+            })
           }
           .width(OrbitTokens.CONTROL_PILL_SM)
           .height(OrbitTokens.CONTROL_PILL_SM)
@@ -528,7 +552,7 @@ export struct ComposerGoalShelf {
       .width('100%')
       .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
       .borderRadius(OrbitTokens.RADIUS_LG)
-      .attributeModifier(OrbitTheme.dockedCard(this.store.palette))
+      .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
     }
   }
 }

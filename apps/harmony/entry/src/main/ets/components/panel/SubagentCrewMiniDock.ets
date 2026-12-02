@@ -8,6 +8,7 @@ import {
   OrbitTokens,
   orbitTextMono
 } from '../../theme/OrbitTokens';
+import { OrbitIcon } from '../common/OrbitCommonControls';
 
 /**
  * TopBar Crew MiniDock capsule aligned with Desktop's SubagentCrewMiniDock.
@@ -101,10 +102,11 @@ export struct SubagentCrewMiniDock {
             .borderRadius(3)
             .backgroundColor(this.statusDotColor)
 
-          SymbolGlyph($r('sys.symbol.person_2'))
-            .fontSize(13)
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_users'),
+            iconSize: 13,
+            iconColor: this.store.palette.iconPrimary
+          })
 
           Text(this.badgeText)
             .attributeModifier(orbitTextMono(this.store.palette.fgPrimary, FontWeight.Medium))

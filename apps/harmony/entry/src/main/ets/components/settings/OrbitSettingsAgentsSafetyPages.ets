@@ -28,10 +28,10 @@ import {
   basenameOfPath,
   formatProviderLabel,
   formatQuotaResetCountdown,
+  isHostConnectionConnecting,
   normalizeModeSlug
 } from '../../model/OrbitTypes';
 import {
-  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
@@ -45,7 +45,7 @@ import {
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { OrbitSectionHeader, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitDisclosureChevron, OrbitIcon, OrbitSectionHeader, OrbitSpinner, dismissHarmonyKeyboard, isUserInitiatedScrollSource } from '../common/OrbitCommonControls';
 import { OrbitProviderBrandIcon } from '../composer/ModelPickerSheet';
 import {
   ORBIT_USAGE_PERIOD_DAYS,
@@ -262,7 +262,7 @@ export struct OrbitSettingsPersonalAgentPage {
     if (s === 'online_relay' || s === 'relay') {
       return this.store.palette.statusRelay;
     }
-    if (s === 'connecting') {
+    if (isHostConnectionConnecting(s)) {
       return this.store.palette.statusWarning;
     }
     return this.store.palette.fgMuted;
@@ -343,9 +343,11 @@ export struct OrbitSettingsPersonalAgentPage {
                       .layoutWeight(1)
 
                       if (this.selectedRouterHostId === entry.cand.host_id) {
-                        SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
-                          .fontSize(16)
-                          .fontColor([this.store.palette.accentPrimary])
+                        OrbitIcon({
+                          icon: $r('app.media.ic_lucide_circle_check'),
+                          iconSize: 16,
+                          iconColor: this.store.palette.accentPrimary
+                        })
                       }
                     }
                     .width('100%')
@@ -652,11 +654,11 @@ export struct OrbitSettingsPersonalAgentPage {
       .width('100%')
       .height('100%')
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.None)
-      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+      .edgeEffect(EdgeEffect.Spring)
     }
     .title($r('app.string.nav_personal_router'))
-    .backgroundColor(this.store.palette.drawer)
+    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
+    .backgroundColor(this.store.palette.groupedCanvas)
     .onShown(() => {
       const wasHidden = !this.pageVisible;
       this.pageVisible = true;
@@ -1071,13 +1073,12 @@ export struct OrbitSettingsAgentsModelsPage {
                         .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      SymbolGlyph(
-                        this.expandedPicker === 'model'
-                          ? $r('sys.symbol.chevron_down')
-                          : $r('sys.symbol.chevron_right')
-                      )
-                        .fontSize(12)
-                        .fontColor([this.store.palette.fgMuted])
+                      OrbitDisclosureChevron({
+                        expanded: this.expandedPicker === 'model',
+                        iconSize: 12,
+                        slotSize: 16,
+                        iconColor: this.store.palette.fgMuted
+                      })
                     }
                     .width('100%')
                     .alignItems(VerticalAlign.Center)
@@ -1125,9 +1126,11 @@ export struct OrbitSettingsAgentsModelsPage {
                               .textOverflow({ overflow: TextOverflow.Ellipsis })
                               .layoutWeight(1)
                             if (this.targetDefaultModel === row.spec.id) {
-                              SymbolGlyph($r('sys.symbol.checkmark'))
-                                .fontSize(13)
-                                .fontColor([this.store.palette.accentPrimary])
+                              OrbitIcon({
+                                icon: $r('app.media.ic_lucide_check'),
+                                iconSize: 13,
+                                iconColor: this.store.palette.accentPrimary
+                              })
                             }
                           }
                           .width('100%')
@@ -1179,13 +1182,12 @@ export struct OrbitSettingsAgentsModelsPage {
                       )
                         .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
                         .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                      SymbolGlyph(
-                        this.expandedPicker === 'effort'
-                          ? $r('sys.symbol.chevron_down')
-                          : $r('sys.symbol.chevron_right')
-                      )
-                        .fontSize(12)
-                        .fontColor([this.store.palette.fgMuted])
+                      OrbitDisclosureChevron({
+                        expanded: this.expandedPicker === 'effort',
+                        iconSize: 12,
+                        slotSize: 16,
+                        iconColor: this.store.palette.fgMuted
+                      })
                     }
                     .width('100%')
                     .alignItems(VerticalAlign.Center)
@@ -1321,9 +1323,11 @@ export struct OrbitSettingsAgentsModelsPage {
                       .layoutWeight(1)
 
                       if (this.targetDefaultProvider === row.catalog.provider) {
-                        SymbolGlyph($r('sys.symbol.checkmark'))
-                          .fontSize(15)
-                          .fontColor([this.store.palette.accentPrimary])
+                        OrbitIcon({
+                          icon: $r('app.media.ic_lucide_check'),
+                          iconSize: 15,
+                          iconColor: this.store.palette.accentPrimary
+                        })
                       }
                     }
                     .width('100%')
@@ -1677,14 +1681,18 @@ export struct OrbitSettingsAgentsModelsPage {
           : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.None)
-      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-      .onScrollStart(() => {
-        dismissHarmonyKeyboard(this.getUIContext());
-      })
+      .edgeEffect(EdgeEffect.Spring)
+      .onWillScroll(
+        (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+          if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
+            dismissHarmonyKeyboard(this.getUIContext());
+          }
+        }
+      )
     }
     .title($r('app.string.settings_item_agents_models'))
-    .backgroundColor(this.store.palette.drawer)
+    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
+    .backgroundColor(this.store.palette.groupedCanvas)
     .onShown(() => {
       const wasHidden = !this.pageVisible || !this.guard.isVisible;
       this.pageVisible = true;
@@ -2615,14 +2623,18 @@ export struct OrbitSettingsPermissionsGuardianPage {
           : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.None)
-      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-      .onScrollStart(() => {
-        dismissHarmonyKeyboard(this.getUIContext());
-      })
+      .edgeEffect(EdgeEffect.Spring)
+      .onWillScroll(
+        (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+          if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
+            dismissHarmonyKeyboard(this.getUIContext());
+          }
+        }
+      )
     }
     .title($r('app.string.settings_item_permissions_guardian'))
-    .backgroundColor(this.store.palette.drawer)
+    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
+    .backgroundColor(this.store.palette.groupedCanvas)
     .onShown(() => {
       const wasHidden = !this.pageVisible || !this.guardianGuard.isVisible || !this.rulesGuard.isVisible;
       this.pageVisible = true;
@@ -2883,7 +2895,7 @@ export struct OrbitSettingsUsageQuotasPage {
           if (this.loading && this.snapshot === null) {
             ListItem() {
               Row({ space: OrbitTokens.SPACE_SM }) {
-                LoadingProgress().width(18).height(18).color(this.store.palette.accentPrimary)
+                OrbitSpinner({ spinnerSize: 14, tone: 'secondary' })
                 Text($r('app.string.common_loading'))
                   .attributeModifier(orbitTextSubhead(this.store.palette.fgMuted))
                   .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
@@ -3274,11 +3286,11 @@ export struct OrbitSettingsUsageQuotasPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.None)
-      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+      .edgeEffect(EdgeEffect.Spring)
     }
     .title($r('app.string.settings_item_usage_quotas'))
-    .backgroundColor(this.store.palette.drawer)
+    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
+    .backgroundColor(this.store.palette.groupedCanvas)
     .onShown(() => {
       const wasHidden = this.hasHiddenSinceAppear || !this.pageVisible || !this.guard.isVisible;
       this.hasHiddenSinceAppear = false;

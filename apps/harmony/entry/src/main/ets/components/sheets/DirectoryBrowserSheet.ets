@@ -18,13 +18,17 @@ import {
   orbitButtonMeta,
   orbitButtonSubhead,
   orbitInputMono,
+  orbitSearchIcons,
   orbitTextMeta,
   orbitTextMono,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import {
+  OrbitIcon,
   OrbitSectionHeader,
+  OrbitSpinner,
   dismissHarmonyKeyboard,
+  isUserInitiatedScrollSource,
   resolveSelectedHost
 } from '../common/OrbitCommonControls';
 
@@ -183,9 +187,11 @@ export struct DirectoryBrowserSheet {
         Column({ space: OrbitTokens.SPACE_SM }) {
           if (this.isEditingPath) {
             Row({ space: OrbitTokens.SPACE_SM }) {
-              SymbolGlyph($r('sys.symbol.folder'))
-                .fontSize(15)
-                .fontColor([this.store.palette.fgMuted])
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_folder'),
+                iconSize: 15,
+                iconColor: this.store.palette.fgMuted
+              })
 
               TextInput({
                 placeholder: $r('app.string.dir_path_placeholder'),
@@ -219,10 +225,11 @@ export struct DirectoryBrowserSheet {
                 })
 
               Button({ type: ButtonType.Circle, stateEffect: true }) {
-                SymbolGlyph($r('sys.symbol.xmark'))
-                  .fontSize(14)
-                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                  .fontColor([this.store.palette.iconSecondary])
+                OrbitIcon({
+                  icon: $r('app.media.ic_lucide_x'),
+                  iconSize: 14,
+                  iconColor: this.store.palette.iconSecondary
+                })
               }
               .width(OrbitTokens.HIT_COMPACT)
               .height(OrbitTokens.HIT_COMPACT)
@@ -244,10 +251,11 @@ export struct DirectoryBrowserSheet {
             Row({ space: OrbitTokens.SPACE_XS }) {
               if (this.parentPath !== null) {
                 Button({ type: ButtonType.Circle, stateEffect: true }) {
-                  SymbolGlyph($r('sys.symbol.chevron_left'))
-                    .fontSize(15)
-                    .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                    .fontColor([this.store.palette.iconPrimary])
+                  OrbitIcon({
+                    icon: $r('app.media.ic_lucide_chevron_left'),
+                    iconSize: 15,
+                    iconColor: this.store.palette.iconPrimary
+                  })
                 }
                 .width(OrbitTokens.HIT_COMPACT)
                 .height(OrbitTokens.HIT_COMPACT)
@@ -268,9 +276,11 @@ export struct DirectoryBrowserSheet {
                     (seg: WorkspaceBreadcrumbItem, idx: number) => {
                       Row({ space: 4 }) {
                         if (idx > 0) {
-                          SymbolGlyph($r('sys.symbol.chevron_right'))
-                            .fontSize(11)
-                            .fontColor([this.store.palette.fgMuted])
+                          OrbitIcon({
+                            icon: $r('app.media.ic_lucide_chevron_right'),
+                            iconSize: 11,
+                            iconColor: this.store.palette.fgMuted
+                          })
                         }
                         Button(seg.label, { type: ButtonType.Capsule, stateEffect: true })
                           .attributeModifier(
@@ -305,10 +315,11 @@ export struct DirectoryBrowserSheet {
               .layoutWeight(1)
 
               Button({ type: ButtonType.Circle, stateEffect: true }) {
-                SymbolGlyph($r('sys.symbol.pencil_line'))
-                  .fontSize(15)
-                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                  .fontColor([this.store.palette.iconSecondary])
+                OrbitIcon({
+                  icon: $r('app.media.ic_lucide_pencil'),
+                  iconSize: 15,
+                  iconColor: this.store.palette.iconSecondary
+                })
               }
               .width(OrbitTokens.HIT_COMPACT)
               .height(OrbitTokens.HIT_COMPACT)
@@ -326,6 +337,7 @@ export struct DirectoryBrowserSheet {
           }
 
           Search({ value: this.filterQuery, placeholder: $r('app.string.dir_filter_placeholder') })
+            .attributeModifier(orbitSearchIcons(this.store.palette))
             .width('100%')
             .height(OrbitTokens.HIT_COMPACT)
             .backgroundColor(this.store.palette.listCard)
@@ -356,10 +368,10 @@ export struct DirectoryBrowserSheet {
             if (this.listing === null) {
               ListItem() {
                 Row({ space: OrbitTokens.SPACE_SM }) {
-                  LoadingProgress()
-                    .width(18)
-                    .height(18)
-                    .color(this.store.palette.iconSecondary)
+                  OrbitSpinner({
+                    spinnerSize: 14,
+                    tone: 'secondary'
+                  })
                   Text($r('app.string.dir_loading'))
                     .attributeModifier(orbitTextSubhead(this.store.palette.fgSecondary))
                 }
@@ -390,17 +402,15 @@ export struct DirectoryBrowserSheet {
                     Button({ type: ButtonType.Normal, stateEffect: true }) {
                       Row({ space: 10 }) {
                         Row() {
-                          SymbolGlyph(
-                            ri.item.is_git_repo
-                              ? $r('sys.symbol.arrow_triangle_divide')
-                              : $r('sys.symbol.folder')
-                          )
-                            .fontSize(16)
-                            .fontColor([
-                              ri.item.is_git_repo
-                                ? this.store.palette.accentPrimary
-                                : this.store.palette.iconSecondary
-                            ])
+                          OrbitIcon({
+                            icon: ri.item.is_git_repo
+                              ? $r('app.media.ic_lucide_folder_git_2')
+                              : $r('app.media.ic_lucide_folder'),
+                            iconSize: 16,
+                            iconColor: ri.item.is_git_repo
+                              ? this.store.palette.accentPrimary
+                              : this.store.palette.iconSecondary
+                          })
                         }
                         .width(20)
                         .justifyContent(FlexAlign.Center)
@@ -421,9 +431,11 @@ export struct DirectoryBrowserSheet {
 
                         Blank()
 
-                        SymbolGlyph($r('sys.symbol.chevron_right'))
-                          .fontSize(13)
-                          .fontColor([this.store.palette.fgMuted])
+                        OrbitIcon({
+                          icon: $r('app.media.ic_lucide_chevron_right'),
+                          iconSize: 13,
+                          iconColor: this.store.palette.fgMuted
+                        })
                       }
                       .width('100%')
                       .alignItems(VerticalAlign.Center)
@@ -466,9 +478,11 @@ export struct DirectoryBrowserSheet {
                     Button({ type: ButtonType.Normal, stateEffect: true }) {
                       Row({ space: 10 }) {
                         Row() {
-                          SymbolGlyph($r('sys.symbol.arrow_triangle_divide'))
-                            .fontSize(16)
-                            .fontColor([this.store.palette.accentPrimary])
+                          OrbitIcon({
+                            icon: $r('app.media.ic_lucide_folder_git_2'),
+                            iconSize: 16,
+                            iconColor: this.store.palette.accentPrimary
+                          })
                         }
                         .width(20)
                         .justifyContent(FlexAlign.Center)
@@ -545,9 +559,13 @@ export struct DirectoryBrowserSheet {
         .scrollBar(BarState.Auto)
         .edgeEffect(EdgeEffect.None)
         .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-        .onScrollStart(() => {
-          dismissHarmonyKeyboard(this.getUIContext());
-        })
+        .onWillScroll(
+          (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+            if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
+              dismissHarmonyKeyboard(this.getUIContext());
+            }
+          }
+        )
 
         // Sticky Bottom Thumb-Zone Action Dock
         Divider()
@@ -556,9 +574,11 @@ export struct DirectoryBrowserSheet {
 
         Column({ space: OrbitTokens.SPACE_SM }) {
           Row({ space: OrbitTokens.SPACE_SM }) {
-            SymbolGlyph($r('sys.symbol.folder'))
-              .fontSize(13)
-              .fontColor([this.store.palette.fgMuted])
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_folder'),
+              iconSize: 13,
+              iconColor: this.store.palette.fgMuted
+            })
             Text(compactPath(this.currentPath))
               .attributeModifier(orbitTextMono(this.store.palette.fgSecondary))
               .maxLines(1)
@@ -571,15 +591,15 @@ export struct DirectoryBrowserSheet {
           Row({ space: OrbitTokens.SPACE_SM }) {
             Button({ type: ButtonType.Normal, stateEffect: true }) {
               Row({ space: 6 }) {
-                SymbolGlyph(
-                  this.isCurrentPinned ? $r('sys.symbol.pin_fill') : $r('sys.symbol.pin')
-                )
-                  .fontSize(15)
-                  .fontColor([
-                    this.isCurrentPinned
-                      ? this.store.palette.accentPrimary
-                      : this.store.palette.iconPrimary
-                  ])
+                OrbitIcon({
+                  icon: this.isCurrentPinned
+                    ? $r('app.media.ic_lucide_pin_off')
+                    : $r('app.media.ic_lucide_pin'),
+                  iconSize: 15,
+                  iconColor: this.isCurrentPinned
+                    ? this.store.palette.accentPrimary
+                    : this.store.palette.iconPrimary
+                })
                 Text(this.isCurrentPinned ? 'Pinned' : 'Pin')
                   .attributeModifier(
                     orbitTextSubhead(
@@ -628,7 +648,7 @@ export struct DirectoryBrowserSheet {
             ? OrbitTokens.SPACE_SM
             : Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
         })
-        .backgroundColor(this.store.palette.drawer)
+        .backgroundColor(this.store.palette.groupedCanvas)
       }
       .width('100%')
       .height('100%')
@@ -643,6 +663,6 @@ export struct DirectoryBrowserSheet {
     .mode(NavigationMode.Stack)
     .width('100%')
     .height('100%')
-    .backgroundColor(this.store.palette.drawer)
+    .backgroundColor(this.store.palette.groupedCanvas)
   }
 }

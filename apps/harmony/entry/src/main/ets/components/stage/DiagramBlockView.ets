@@ -9,7 +9,7 @@ import {
   orbitTextMeta,
   orbitTextMono
 } from '../../theme/OrbitTokens';
-import { OrbitCopyIconButton } from '../common/OrbitCommonControls';
+import { OrbitCopyIconButton, OrbitIcon, OrbitSpinner } from '../common/OrbitCommonControls';
 import { OrbitDiagramSvgCache } from './DiagramSvgCache';
 import { CodeHighlightBox } from './RichMarkdownView';
 
@@ -23,6 +23,35 @@ import { CodeHighlightBox } from './RichMarkdownView';
  * Tapping the diagram opens the globally unique lazy Lightbox host (`OrbitWebviewHost`)
  * with `javaScriptAccess(false)`.
  */
+interface ResolvedDiagramMemEntry {
+  view: RenderDiagramViewDto;
+  filePath: string;
+}
+
+const DIAGRAM_MEM_CACHE_MAX: number = 48;
+const diagramMemCache: Map<string, ResolvedDiagramMemEntry> = new Map<string, ResolvedDiagramMemEntry>();
+
+function getDiagramMemCache(key: string): ResolvedDiagramMemEntry | undefined {
+  const hit = diagramMemCache.get(key);
+  if (hit !== undefined) {
+    diagramMemCache.delete(key);
+    diagramMemCache.set(key, hit);
+  }
+  return hit;
+}
+
+function putDiagramMemCache(key: string, entry: ResolvedDiagramMemEntry): void {
+  if (diagramMemCache.has(key)) {
+    diagramMemCache.delete(key);
+  } else if (diagramMemCache.size >= DIAGRAM_MEM_CACHE_MAX) {
+    const first = diagramMemCache.keys().next();
+    if (!first.done) {
+      diagramMemCache.delete(first.value);
+    }
+  }
+  diagramMemCache.set(key, entry);
+}
+
 @ComponentV2
 export struct DiagramBlockView {
   @Param diagramKind: string = 'mermaid';
@@ -30,6 +59,7 @@ export struct DiagramBlockView {
   @Param diagramSource: string = '';
   @Param diagramRawCodeLines: string[] = [];
   @Param diagramLines: HighlightedLineDto[] = [];
+  @Param diagramContentKey: string = '';
 
   @Local renderedView: RenderDiagramViewDto | null = null;
   @Local svgFilePath: string = '';
@@ -54,13 +84,31 @@ export struct DiagramBlockView {
   private async requestRender(forceRetry: boolean): Promise<void> {
     this.requestSeq += 1;
     const curSeq = this.requestSeq;
+    const isDark = this.store.palette.isDark;
+    const themeKey = isDark ? 'dark' : 'light';
+    const memKey = `${this.diagramKind}|${themeKey}|${this.diagramContentKey.length > 0 ? this.diagramContentKey : this.diagramSource}`;
     const inputSig = `${this.diagramKind}::${this.diagramSource}`;
     const sourceChanged = inputSig !== this.lastInputSignature;
     this.lastInputSignature = inputSig;
+
+    if (!forceRetry) {
+      const memHit = getDiagramMemCache(memKey);
+      if (memHit !== undefined) {
+        this.renderedView = memHit.view;
+        this.svgFilePath = memHit.filePath;
+        this.renderFailed = false;
+        this.isLoading = false;
+        if (sourceChanged) {
+          this.viewMode = 'diagram';
+        }
+        return;
+      }
+    } else {
+      diagramMemCache.delete(memKey);
+    }
+
     this.isLoading = true;
     this.renderFailed = false;
-    const isDark = this.store.palette.isDark;
-    const themeKey = isDark ? 'dark' : 'light';
 
     if (forceRetry && this.renderedView !== null && this.renderedView.svg !== null) {
       OrbitDiagramSvgCache.getInstance().invalidateEntry(this.renderedView.svg, themeKey);
@@ -91,6 +139,7 @@ export struct DiagramBlockView {
       if (path !== null && path.length > 0) {
         this.svgFilePath = path;
         this.renderFailed = false;
+        putDiagramMemCache(memKey, { view: view, filePath: path });
         if (forceRetry || sourceChanged) {
           this.viewMode = 'diagram';
         }
@@ -176,12 +225,25 @@ export struct DiagramBlockView {
     );
   }
 
+  private diagramHeaderIcon(): Resource {
+    const kind = this.diagramKind.trim().toLowerCase();
+    if (kind === 'graphviz' || kind === 'dot') {
+      return $r('app.media.ic_lucide_git_fork');
+    }
+    if (kind === 'svg') {
+      return $r('app.media.ic_lucide_image');
+    }
+    return $r('app.media.ic_lucide_workflow');
+  }
+
   build() {
     Column() {
       Row({ space: OrbitTokens.SPACE_XS }) {
-        SymbolGlyph($r('sys.symbol.code'))
-          .fontSize(14)
-          .fontColor([this.store.palette.iconSecondary])
+        OrbitIcon({
+          icon: this.diagramHeaderIcon(),
+          iconSize: 14,
+          iconColor: this.store.palette.iconSecondary
+        })
 
         Text(this.headerLabel)
           .attributeModifier(orbitTextMono(this.store.palette.fgMuted, FontWeight.Medium))
@@ -237,9 +299,11 @@ export struct DiagramBlockView {
           .backgroundColor(this.store.palette.subtleSurface)
 
           Button({ type: ButtonType.Normal, stateEffect: true }) {
-            SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
-              .fontSize(14)
-              .fontColor([this.store.palette.iconSecondary])
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_maximize_2'),
+              iconSize: 14,
+              iconColor: this.store.palette.iconSecondary
+            })
           }
           .width(OrbitTokens.HIT_COMPACT)
           .height(OrbitTokens.HIT_COMPACT)
@@ -297,10 +361,10 @@ export struct DiagramBlockView {
         })
       } else if (this.isLoading && this.viewMode === 'diagram') {
         Row({ space: OrbitTokens.SPACE_SM }) {
-          LoadingProgress()
-            .width(18)
-            .height(18)
-            .color(this.store.palette.accentPrimary)
+          OrbitSpinner({
+            spinnerSize: 16,
+            tone: 'muted'
+          })
           Text($r('app.string.diagram_rendering', this.kindBaseTitle))
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)

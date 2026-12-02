@@ -230,6 +230,12 @@ pub struct AgentCardView {
     pub status_label: String,
     pub is_running: bool,
     #[serde(default)]
+    pub is_foreground_running: bool,
+    #[serde(default)]
+    pub is_background_waiting: bool,
+    #[serde(default)]
+    pub supports_fast_mode: bool,
+    #[serde(default)]
     pub has_background_tasks: bool,
     #[serde(default)]
     pub has_armed_timers: bool,
@@ -445,6 +451,8 @@ pub enum TimelineItemView {
         guardian_assessment: Option<GuardianAssessment>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan_approval: Option<PlanApprovalPayload>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        diff_files: Vec<DiffFileView>,
         #[serde(default)]
         timestamp_ms: Option<i64>,
     },
@@ -1303,18 +1311,22 @@ pub(crate) fn render_timeline_event_view(
             allowed_decisions,
             guardian_assessment,
             plan_approval,
-        } => Some(TimelineItemView::PermissionRequest {
-            seq: ev.seq,
-            turn_id,
-            request_id: request_id.clone(),
-            title: title.clone(),
-            detail: detail.clone(),
-            allowed_decisions: allowed_decisions.clone(),
-            resolved_decision: all_resolved_perms.get(request_id).cloned(),
-            guardian_assessment: guardian_assessment.clone(),
-            plan_approval: plan_approval.clone(),
-            timestamp_ms: ts_ms,
-        }),
+        } => {
+            let (_, diff_files) = summarize_tool_detail(detail, highlight_diff);
+            Some(TimelineItemView::PermissionRequest {
+                seq: ev.seq,
+                turn_id,
+                request_id: request_id.clone(),
+                title: title.clone(),
+                detail: detail.clone(),
+                allowed_decisions: allowed_decisions.clone(),
+                resolved_decision: all_resolved_perms.get(request_id).cloned(),
+                guardian_assessment: guardian_assessment.clone(),
+                plan_approval: plan_approval.clone(),
+                diff_files,
+                timestamp_ms: ts_ms,
+            })
+        }
         TimelinePayload::QuestionRequest {
             request_id,
             questions,
@@ -1639,6 +1651,15 @@ pub fn project_agent_card(
     } else {
         a.provider.display_name().to_string()
     };
+    let is_background_waiting = has_background_tasks
+        || status_label
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("waiting");
+    let is_foreground_running = is_running && !is_background_waiting;
+    let supports_fast_mode =
+        crate::catalog::resolve_model_selection(&[], a.provider, a.model.as_deref(), a.effort)
+            .supports_fast_mode;
     AgentCardView {
         agent_id: a.agent_id.clone(),
         workspace_id: a.workspace_id.clone(),
@@ -1653,6 +1674,9 @@ pub fn project_agent_card(
         status: a.status.clone(),
         status_label,
         is_running,
+        is_foreground_running,
+        is_background_waiting,
+        supports_fast_mode,
         has_background_tasks,
         has_armed_timers,
         has_running_subagents,

@@ -119,6 +119,7 @@ fn delta(revision: u64, replace: u32, turns: Vec<StageTurnView>) -> AgentStageDe
         has_older_turns: false,
         has_older_history: false,
         oldest_loaded_seq: 1,
+        active_turn_key: None,
     }
 }
 

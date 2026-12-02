@@ -148,13 +148,16 @@ export struct OrbitSubagentAvatar {
 
       if (this.showTerminalBadge()) {
         Row() {
-          SymbolGlyph(
+          Image(
             this.status === 'completed'
-              ? $r('sys.symbol.checkmark')
-              : $r('sys.symbol.xmark')
+              ? $r('app.media.ic_lucide_check')
+              : $r('app.media.ic_lucide_x')
           )
-            .fontSize(6)
-            .fontColor([$r('sys.color.font_on_primary')])
+            .width(6)
+            .height(6)
+            .objectFit(ImageFit.Contain)
+            .fillColor($r('sys.color.font_on_primary'))
+            .draggable(false)
         }
         .width(8)
         .height(8)

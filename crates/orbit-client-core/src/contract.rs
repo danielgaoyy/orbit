@@ -66,6 +66,28 @@ pub struct AgentStageDeltaRequest {
     pub since_window_start_turn_index: Option<u32>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentStagePrependRequest {
+    pub host_id: String,
+    pub agent_id: String,
+    #[serde(default)]
+    pub since_revision: u64,
+    #[serde(default)]
+    pub since_aux_revision: Option<u64>,
+    #[serde(default)]
+    pub known_first_turn_key: String,
+    #[serde(default)]
+    pub known_second_turn_key: String,
+    #[serde(default)]
+    pub known_tail_turn_key: String,
+    #[serde(default)]
+    pub known_turn_count: u32,
+    #[serde(default)]
+    pub known_latest_seq: Option<u64>,
+    #[serde(default)]
+    pub omit_session_diffs: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateSessionRequest {
     pub host_id: String,

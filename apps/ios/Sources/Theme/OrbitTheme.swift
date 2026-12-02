@@ -965,13 +965,31 @@ public enum OrbitFormatters {
         }
     }
 
-    public static func isHostOnline(_ state: FfiConnectionState) -> Bool {
+    public static func connectionPhase(_ state: FfiConnectionState) -> OrbitHostConnectionPhase {
         switch state {
-        case .onlineDirect, .onlineRelay:
-            return true
-        case .connectingDirect, .connectingRelay, .disconnected:
-            return false
+        case .onlineDirect:
+            return .onlineDirect
+        case .onlineRelay:
+            return .onlineRelay
+        case .connectingDirect:
+            return .connectingDirect
+        case .connectingRelay:
+            return .connectingRelay
+        case .disconnected:
+            return .disconnected
         }
+    }
+
+    public static func isHostOnline(_ state: FfiConnectionState) -> Bool {
+        OrbitHostConnectionLogic.isOnline(connectionPhase(state))
+    }
+
+    public static func isHostConnecting(_ state: FfiConnectionState) -> Bool {
+        OrbitHostConnectionLogic.isConnecting(connectionPhase(state))
+    }
+
+    public static func shouldConnectHostOnRefresh(_ state: FfiConnectionState?) -> Bool {
+        OrbitHostConnectionLogic.shouldConnectOnRefresh(state.map(connectionPhase))
     }
 
     public static func isGenericHarnessHandle(_ raw: String?) -> Bool {

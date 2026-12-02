@@ -7,7 +7,7 @@ import {
   orbitTextMono,
   orbitTextSheetTitle
 } from '../../theme/OrbitTokens';
-import { dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitIcon, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 
 /**
  * Single-modal Workspace Rename Sheet (`route.kind === 'rename_workspace'`).
@@ -114,9 +114,11 @@ export struct RenameWorkspaceSheet {
         .layoutWeight(1)
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(15)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_x'),
+            iconSize: 15,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(OrbitTokens.HIT_COMPACT)
         .height(OrbitTokens.HIT_COMPACT)

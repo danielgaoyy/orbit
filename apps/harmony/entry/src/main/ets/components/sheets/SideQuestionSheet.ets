@@ -10,7 +10,7 @@ import {
   orbitTextSheetTitle,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
-import { dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitIcon, OrbitSpinner, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 
 @ComponentV2
 export struct SideQuestionSheet {
@@ -115,10 +115,10 @@ export struct SideQuestionSheet {
                   Text('Answer')
                     .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
                   if (this.store.sideQuestionStreaming) {
-                    LoadingProgress()
-                      .width(14)
-                      .height(14)
-                      .color(this.store.palette.accentPrimary)
+                    OrbitSpinner({
+                      spinnerSize: 13,
+                      tone: 'secondary'
+                    })
                   }
                 }
                 .width('100%')
@@ -170,13 +170,13 @@ export struct SideQuestionSheet {
           })
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.arrow_up'))
-            .fontSize(16)
-            .fontColor([
-              this.questionDraft.trim().length > 0
-                ? this.store.palette.onAccent
-                : this.store.palette.fgMuted
-            ])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_arrow_up'),
+            iconSize: 16,
+            iconColor: this.questionDraft.trim().length > 0
+              ? this.store.palette.onAccent
+              : this.store.palette.fgMuted
+          })
         }
         .width(OrbitTokens.HIT_MIN)
         .height(OrbitTokens.HIT_MIN)
@@ -204,6 +204,6 @@ export struct SideQuestionSheet {
         ? OrbitTokens.SPACE_MD
         : Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
     })
-    .backgroundColor(this.store.palette.drawer)
+    .backgroundColor(this.store.palette.groupedCanvas)
   }
 }

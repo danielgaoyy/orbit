@@ -10,13 +10,21 @@ export interface OrbitBridgeOpenOutcome {
 
 export interface OrbitStageBridge {
   agentStageDeltaByRequestJsonAsync(reqJson: string): Promise<string>;
+  agentStagePrependDeltaJsonAsync?(reqJson: string): Promise<string>;
   agentStageTurnsSliceJson(
     hostId: string,
     agentId: string,
     startTurnIndex: number,
     count: number
   ): string;
+  agentStageTurnsSliceJsonAsync?(
+    hostId: string,
+    agentId: string,
+    startTurnIndex: number,
+    count: number
+  ): Promise<string>;
   loadOlderAgentTimeline(hostId: string, agentId: string, limitEvents: number): boolean;
+  loadOlderAgentTimelineAsync?(hostId: string, agentId: string, limitEvents: number): Promise<boolean>;
 }
 
 export interface OrbitFleetBridge {
@@ -282,6 +290,12 @@ export class OrbitCoreBridge
     });
   }
 
+  public async agentStagePrependDeltaJsonAsync(reqJson: string): Promise<string> {
+    return await this.traceJsonAsync('agentStagePrependDeltaJsonAsync', async (): Promise<string> => {
+      return await this.core.agentStagePrependDeltaJsonAsync(reqJson);
+    });
+  }
+
   public agentStageTurnsSliceJson(
     hostId: string,
     agentId: string,
@@ -290,6 +304,17 @@ export class OrbitCoreBridge
   ): string {
     return this.traceJsonSync('agentStageTurnsSliceJson', (): string => {
       return this.core.agentStageTurnsSliceJson(hostId, agentId, startTurnIndex, count);
+    });
+  }
+
+  public async agentStageTurnsSliceJsonAsync(
+    hostId: string,
+    agentId: string,
+    startTurnIndex: number,
+    count: number
+  ): Promise<string> {
+    return await this.traceJsonAsync('agentStageTurnsSliceJsonAsync', async (): Promise<string> => {
+      return await this.core.agentStageTurnsSliceJsonAsync(hostId, agentId, startTurnIndex, count);
     });
   }
 
@@ -464,6 +489,20 @@ export class OrbitCoreBridge
     return this.traceBoolSync('loadOlderAgentTimeline', (): boolean => {
       return this.core.loadOlderAgentTimeline(hostId, agentId, limitEvents);
     });
+  }
+
+  public async loadOlderAgentTimelineAsync(
+    hostId: string,
+    agentId: string,
+    limitEvents: number
+  ): Promise<boolean> {
+    const metric = 'ffi.loadOlderAgentTimelineAsync';
+    OrbitPerfProbe.begin(metric);
+    try {
+      return await this.core.loadOlderAgentTimelineAsync(hostId, agentId, limitEvents);
+    } finally {
+      OrbitPerfProbe.end(metric, 0);
+    }
   }
 
   public fallbackProviderCatalogsJson(): string {

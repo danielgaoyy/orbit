@@ -33,6 +33,7 @@
             "deletions": 0,
             "exit_code": null,
             "has_expandable_detail": false,
+            "icon_kind": "file_read",
             "is_denied": false,
             "is_failed": false,
             "is_running": false,
@@ -64,6 +65,7 @@
             "deletions": 0,
             "exit_code": 1,
             "has_expandable_detail": true,
+            "icon_kind": "shell",
             "is_denied": false,
             "is_failed": true,
             "is_running": false,
@@ -120,6 +122,7 @@
       "item": {
         "blocks": [
           {
+            "content_hash": "c5de1f0ebef40c0a",
             "kind": "paragraph",
             "spans": [
               {
@@ -146,6 +149,7 @@
       "kind": "assistant_message"
     }
   ],
+  "effective_work_duration_ms": null,
   "fold_hint": {
     "hidden_count": 0,
     "is_worked_only_foldable": false,
@@ -171,6 +175,7 @@
         "deletions": 0,
         "exit_code": null,
         "has_expandable_detail": false,
+        "icon_kind": "file_read",
         "is_denied": false,
         "is_failed": false,
         "is_running": false,
@@ -202,6 +207,7 @@
         "deletions": 0,
         "exit_code": 1,
         "has_expandable_detail": true,
+        "icon_kind": "shell",
         "is_denied": false,
         "is_failed": true,
         "is_running": false,
@@ -216,9 +222,12 @@
       "turn_id": "turn-rich"
     }
   ],
+  "footer_reply_text": "Finished.",
+  "fork_up_to_seq": 6,
   "has_active_item": false,
   "has_error": true,
   "has_unrecovered_error": true,
+  "has_visible_body": true,
   "is_compaction_command": false,
   "key": "turn-prompt-1",
   "last_assistant_reply": {
@@ -261,6 +270,7 @@
             "deletions": 0,
             "exit_code": null,
             "has_expandable_detail": false,
+            "icon_kind": "file_read",
             "is_denied": false,
             "is_failed": false,
             "is_running": false,
@@ -312,6 +322,7 @@
       "item": {
         "blocks": [
           {
+            "content_hash": "4ad02288f98c5853",
             "kind": "paragraph",
             "spans": [
               {
@@ -377,6 +388,7 @@
             "deletions": 0,
             "exit_code": 1,
             "has_expandable_detail": true,
+            "icon_kind": "shell",
             "is_denied": false,
             "is_failed": true,
             "is_running": false,
@@ -433,6 +445,7 @@
       "item": {
         "blocks": [
           {
+            "content_hash": "c5de1f0ebef40c0a",
             "kind": "paragraph",
             "spans": [
               {
@@ -473,6 +486,7 @@
   "terminal_reply": {
     "blocks": [
       {
+        "content_hash": "c5de1f0ebef40c0a",
         "kind": "paragraph",
         "spans": [
           {
@@ -508,6 +522,7 @@
     ],
     "blocks": [
       {
+        "content_hash": "6f4006e05cdf2381",
         "kind": "paragraph",
         "spans": [
           {

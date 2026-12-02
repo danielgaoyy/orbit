@@ -1,0 +1,747 @@
+import { TurnFoldHintDto } from '../OrbitTypes';
+import { OrbitTokens } from '../../theme/OrbitTokens';
+import {
+  OrbitLiveSegmentModel,
+  OrbitRichBlockModel,
+  OrbitStageTurnModel,
+  OrbitTimelineItemModel
+} from './OrbitStageModels';
+import {
+  countTrailingUnrecoveredFailures,
+  isTurnStalled,
+  resolveEffectiveWorkDurationMs,
+  resolveTurnFooterModel
+} from '../../components/stage/StageFoldLogic';
+
+/**
+ * Fine-grained typed row kinds for the virtualized conversation `List` (`Repeat.templateId`).
+ * Breaking whole-turn monoliths into individual typed rows drops per-`ListItem` node count from
+ * 400–2,000+ nodes down to 2–12 nodes and unlocks ArkUI `@ReusableV2` template recycling at 120Hz.
+ */
+export const ORBIT_STAGE_PREFETCH_MIN_ROWS: number = 6;
+export const ORBIT_STAGE_PREFETCH_MAX_ROWS: number = 14;
+export const ORBIT_STAGE_PREFETCH_FALLBACK_ROWS: number = 8;
+
+/**
+ * Computes the ~1-screen older-history prefetch threshold in flattened stage rows from the
+ * currently visible viewport span `[firstVisibleIndex..lastVisibleIndex]`.
+ */
+export function computeOlderPrefetchThresholdRows(
+  firstVisibleIndex: number,
+  lastVisibleIndex: number
+): number {
+  const visibleSpan = lastVisibleIndex >= firstVisibleIndex
+    ? (lastVisibleIndex - firstVisibleIndex + 1)
+    : ORBIT_STAGE_PREFETCH_FALLBACK_ROWS;
+  return Math.min(ORBIT_STAGE_PREFETCH_MAX_ROWS, Math.max(ORBIT_STAGE_PREFETCH_MIN_ROWS, visibleSpan));
+}
+
+export type OrbitStageRowKind =
+  | 'user_prompt'
+  | 'agent_msg'
+  | 'step_group'
+  | 'md_plain'
+  | 'md_rich'
+  | 'md_code'
+  | 'md_table'
+  | 'md_media'
+  | 'notice_divider'
+  | 'turn_meta';
+
+export type OrbitNoticeDividerSubKind = 'notice' | 'compaction' | 'wakeup' | 'working' | 'stall';
+
+@ObservedV2
+export class OrbitStageRow {
+  readonly rowKey: string;
+  readonly kind: OrbitStageRowKind;
+  readonly turnKey: string;
+  @Trace turnIndex: number = 0;
+  @Trace topMarginVp: number = 0;
+  @Trace isTurnActive: boolean = false;
+  @Trace isLastTurn: boolean = false;
+
+  // Linked live @ObservedV2 models (streaming updates mutate inside these without replacing the row;
+  // @Trace guarantees reactivity if syncFrom ever rebinds a reference in place)
+  @Trace turn: OrbitStageTurnModel;
+  @Trace segment: OrbitLiveSegmentModel | null = null;
+  @Trace item: OrbitTimelineItemModel | null = null;
+  @Trace block: OrbitRichBlockModel | null = null;
+
+  // Step-group precomputed display metadata (zero recomputation inside build())
+  @Trace stepDisclosureMode: string = 'activity'; // 'worked' | 'activity'
+  @Trace stepIsActive: boolean = false;
+  @Trace stepAutoOpenForError: boolean = false;
+  @Trace stepUnrecoveredFailureCount: number = 0;
+  @Trace stepWorkSummaryLabel: string = '';
+  @Trace stepWorkSummaryLiveLabel: string = '';
+  @Trace stepWorkSummaryIncludesFailure: boolean = false;
+  @Trace stepWorkDurationMs: number = 0;
+  @Trace stepThoughtDurationMs: number = 0;
+  @Trace stepStartedAtMs: number = 0;
+  @Trace stepItems: OrbitTimelineItemModel[] = [];
+  @Trace stepFoldHint: TurnFoldHintDto | null = null;
+
+  // Notice / divider / stall / working metadata
+  @Trace dividerSubKind: OrbitNoticeDividerSubKind = 'notice';
+  @Trace dividerLabel: string = '';
+  @Trace noticeLevel: string = '';
+  @Trace noticeMessage: string = '';
+
+  // Turn meta (StageChangesBar + TurnFooter) precomputed metadata
+  @Trace showChangesBar: boolean = false;
+  @Trace showFooter: boolean = false;
+  @Trace footerReplyText: string = '';
+  @Trace footerForkUpToSeq: number | null = null;
+  @Trace footerShowFork: boolean = false;
+  @Trace footerCompletedAtMs: number = 0;
+
+  // Plain fallback text for assistant messages that have not yet produced parsed blocks
+  @Trace fallbackText: string = '';
+
+  constructor(rowKey: string, kind: OrbitStageRowKind, turn: OrbitStageTurnModel) {
+    this.rowKey = rowKey;
+    this.kind = kind;
+    this.turnKey = turn.turnKey;
+    this.turn = turn;
+    this.turnIndex = turn.turnIndex;
+  }
+
+  public syncFrom(other: OrbitStageRow): void {
+    if (this.turn !== other.turn) {
+      this.turn = other.turn;
+    }
+    if (this.segment !== other.segment) {
+      this.segment = other.segment;
+    }
+    if (this.item !== other.item) {
+      this.item = other.item;
+    }
+    if (this.block !== other.block) {
+      this.block = other.block;
+    }
+
+    if (this.turnIndex !== other.turnIndex) {
+      this.turnIndex = other.turnIndex;
+    }
+    if (this.topMarginVp !== other.topMarginVp) {
+      this.topMarginVp = other.topMarginVp;
+    }
+    if (this.isTurnActive !== other.isTurnActive) {
+      this.isTurnActive = other.isTurnActive;
+    }
+    if (this.isLastTurn !== other.isLastTurn) {
+      this.isLastTurn = other.isLastTurn;
+    }
+    if (this.kind === 'step_group') {
+      if (this.stepDisclosureMode !== other.stepDisclosureMode) {
+        this.stepDisclosureMode = other.stepDisclosureMode;
+      }
+      if (this.stepIsActive !== other.stepIsActive) {
+        this.stepIsActive = other.stepIsActive;
+      }
+      if (this.stepAutoOpenForError !== other.stepAutoOpenForError) {
+        this.stepAutoOpenForError = other.stepAutoOpenForError;
+      }
+      if (this.stepUnrecoveredFailureCount !== other.stepUnrecoveredFailureCount) {
+        this.stepUnrecoveredFailureCount = other.stepUnrecoveredFailureCount;
+      }
+      if (this.stepWorkSummaryLabel !== other.stepWorkSummaryLabel) {
+        this.stepWorkSummaryLabel = other.stepWorkSummaryLabel;
+      }
+      if (this.stepWorkSummaryLiveLabel !== other.stepWorkSummaryLiveLabel) {
+        this.stepWorkSummaryLiveLabel = other.stepWorkSummaryLiveLabel;
+      }
+      if (this.stepWorkSummaryIncludesFailure !== other.stepWorkSummaryIncludesFailure) {
+        this.stepWorkSummaryIncludesFailure = other.stepWorkSummaryIncludesFailure;
+      }
+      if (this.stepWorkDurationMs !== other.stepWorkDurationMs) {
+        this.stepWorkDurationMs = other.stepWorkDurationMs;
+      }
+      if (this.stepThoughtDurationMs !== other.stepThoughtDurationMs) {
+        this.stepThoughtDurationMs = other.stepThoughtDurationMs;
+      }
+      if (this.stepStartedAtMs !== other.stepStartedAtMs) {
+        this.stepStartedAtMs = other.stepStartedAtMs;
+      }
+      if (this.stepItems !== other.stepItems) {
+        this.stepItems = other.stepItems;
+      }
+      if (this.stepFoldHint !== other.stepFoldHint) {
+        this.stepFoldHint = other.stepFoldHint;
+      }
+    } else if (this.kind === 'notice_divider') {
+      if (this.dividerSubKind !== other.dividerSubKind) {
+        this.dividerSubKind = other.dividerSubKind;
+      }
+      if (this.dividerLabel !== other.dividerLabel) {
+        this.dividerLabel = other.dividerLabel;
+      }
+      if (this.noticeLevel !== other.noticeLevel) {
+        this.noticeLevel = other.noticeLevel;
+      }
+      if (this.noticeMessage !== other.noticeMessage) {
+        this.noticeMessage = other.noticeMessage;
+      }
+    } else if (this.kind === 'turn_meta') {
+      if (this.showChangesBar !== other.showChangesBar) {
+        this.showChangesBar = other.showChangesBar;
+      }
+      if (this.showFooter !== other.showFooter) {
+        this.showFooter = other.showFooter;
+      }
+      if (this.footerReplyText !== other.footerReplyText) {
+        this.footerReplyText = other.footerReplyText;
+      }
+      if (this.footerForkUpToSeq !== other.footerForkUpToSeq) {
+        this.footerForkUpToSeq = other.footerForkUpToSeq;
+      }
+      if (this.footerShowFork !== other.footerShowFork) {
+        this.footerShowFork = other.footerShowFork;
+      }
+      if (this.footerCompletedAtMs !== other.footerCompletedAtMs) {
+        this.footerCompletedAtMs = other.footerCompletedAtMs;
+      }
+    } else if (this.kind === 'md_plain') {
+      if (this.fallbackText !== other.fallbackText) {
+        this.fallbackText = other.fallbackText;
+      }
+    }
+  }
+}
+
+function classifyMarkdownBlockRowKind(blk: OrbitRichBlockModel): OrbitStageRowKind {
+  if (blk.kind === 'code_block') {
+    return blk.diagramKind.length > 0 ? 'md_media' : 'md_code';
+  }
+  if (blk.kind === 'table') {
+    return 'md_table';
+  }
+  if (blk.kind === 'math_block' || blk.kind === 'horizontal_rule') {
+    return 'md_media';
+  }
+  if (
+    blk.isPlainSingleSpan &&
+    (blk.kind === 'paragraph' || blk.kind === 'heading' || blk.kind === 'list_item' || blk.kind === 'block_quote')
+  ) {
+    return 'md_plain';
+  }
+  return 'md_rich';
+}
+
+function resolveBlockGapVp(blocks: OrbitRichBlockModel[], idx: number): number {
+  if (idx <= 0 || idx >= blocks.length) {
+    return 0;
+  }
+  const blk = blocks[idx];
+  const prev = blocks[idx - 1];
+  if (blk.kind === 'heading') {
+    return blk.level <= 2 ? OrbitTokens.SPACE_LG : OrbitTokens.SPACE_MD;
+  }
+  if (blk.kind === 'list_item') {
+    return prev.kind === 'list_item' ? 6 : OrbitTokens.SPACE_SM;
+  }
+  if (blk.kind === 'paragraph') {
+    return prev.kind === 'heading' ? OrbitTokens.SPACE_SM : OrbitTokens.SPACE_MD;
+  }
+  return OrbitTokens.SPACE_MD;
+}
+
+function isTurnWorkedOnlyFoldableSettled(turn: OrbitStageTurnModel, isTurnActive: boolean): boolean {
+  if (isTurnActive) {
+    return false;
+  }
+  if (turn.foldHint !== null) {
+    return turn.foldHint.is_worked_only_foldable;
+  }
+  const segs = turn.displaySegments;
+  if (segs.length < 2) {
+    return false;
+  }
+  const lastSeg = segs[segs.length - 1];
+  if (
+    lastSeg.kind !== 'assistant_message' ||
+    lastSeg.item === null ||
+    lastSeg.item.rawText.trim().length === 0
+  ) {
+    return false;
+  }
+  let totalActions = 0;
+  for (let i = 0; i < segs.length - 1; i++) {
+    if (segs[i].kind !== 'step_group') {
+      return false;
+    }
+    totalActions += segs[i].actionSteps;
+  }
+  return totalActions > 0;
+}
+
+function resolveCombinedWorkedSteps(turn: OrbitStageTurnModel): OrbitTimelineItemModel[] {
+  if (turn.foldedSteps.length > 0) {
+    return turn.foldedSteps;
+  }
+  const segs = turn.displaySegments;
+  const combined: OrbitTimelineItemModel[] = [];
+  for (let i = 0; i < segs.length - 1; i++) {
+    if (segs[i].kind === 'step_group') {
+      const items = segs[i].items;
+      for (let j = 0; j < items.length; j++) {
+        combined.push(items[j]);
+      }
+    }
+  }
+  return combined;
+}
+
+function resolveWorkedFinalReplyItem(turn: OrbitStageTurnModel): OrbitTimelineItemModel | null {
+  if (turn.terminalReply !== null) {
+    return turn.terminalReply;
+  }
+  const segs = turn.displaySegments;
+  for (let i = segs.length - 1; i >= 0; i--) {
+    if (segs[i].kind === 'assistant_message' && segs[i].item !== null) {
+      return segs[i].item;
+    }
+  }
+  return null;
+}
+
+function resolveTurnEffectiveWorkedDurationMs(turn: OrbitStageTurnModel): number {
+  if (turn.effectiveWorkDurationMs >= 1000) {
+    return turn.effectiveWorkDurationMs;
+  }
+  const base = resolveEffectiveWorkDurationMs(
+    turn.workDurationMs,
+    turn.turnDurationMs,
+    turn.startedAtMs,
+    turn.completedAtMs
+  );
+  if (base >= 1000) {
+    return base;
+  }
+  let segWorkSum = 0;
+  const segs = turn.displaySegments;
+  for (let i = 0; i < segs.length; i++) {
+    if (segs[i].kind === 'step_group') {
+      segWorkSum += segs[i].workDurationMs;
+    }
+  }
+  return segWorkSum >= 1000 ? segWorkSum : 0;
+}
+
+function shouldShowTurnLevelStallBanner(turn: OrbitStageTurnModel, isTurnActive: boolean): boolean {
+  if (
+    !isTurnStalled(
+      isTurnActive,
+      turn.latestActivityMs > 0 ? turn.latestActivityMs : null,
+      turn.latestVisibleProgressMs > 0 ? turn.latestVisibleProgressMs : null
+    )
+  ) {
+    return false;
+  }
+  const segs = turn.displaySegments;
+  for (let i = segs.length - 1; i >= 0; i--) {
+    const seg = segs[i];
+    if (seg.kind === 'step_group' && seg.items.length > 0) {
+      const last = seg.items[seg.items.length - 1];
+      if (
+        last.itemType === 'tool_call' &&
+        (last.status === 'running' || (last.stepDescriptor !== null && last.stepDescriptor.is_running))
+      ) {
+        return false;
+      }
+      break;
+    }
+  }
+  return true;
+}
+
+function isSegmentGroupActive(
+  turn: OrbitStageTurnModel,
+  seg: OrbitLiveSegmentModel,
+  segIndex: number,
+  isTurnActive: boolean
+): boolean {
+  if (!isTurnActive || seg.hasFollowingContent) {
+    return false;
+  }
+  const isLastSeg = segIndex === turn.displaySegments.length - 1;
+  const isTrailingFailedGroup = !seg.isRunning && seg.unrecoveredFailureCount > 0;
+  return seg.isRunning || (isLastSeg && !isTrailingFailedGroup);
+}
+
+function appendAssistantReplyRows(
+  out: OrbitStageRow[],
+  turn: OrbitStageTurnModel,
+  item: OrbitTimelineItemModel,
+  firstRowTopGapVp: number,
+  isTurnActive: boolean,
+  isLastTurn: boolean
+): void {
+  const blocks = item.blocks;
+  if (blocks.length > 0) {
+    for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
+      const blk = blocks[bIdx];
+      const rowKind = classifyMarkdownBlockRowKind(blk);
+      const row = new OrbitStageRow(
+        `${turn.turnKey}:msg:${item.itemKey}:${blk.blockKey}`,
+        rowKind,
+        turn
+      );
+      row.item = item;
+      row.block = blk;
+      row.isTurnActive = isTurnActive;
+      row.isLastTurn = isLastTurn;
+      row.topMarginVp = bIdx === 0 ? firstRowTopGapVp : resolveBlockGapVp(blocks, bIdx);
+      out.push(row);
+    }
+    return;
+  }
+  const fallback = item.rawText.trim();
+  if (fallback.length > 0) {
+    const row = new OrbitStageRow(`${turn.turnKey}:msg:${item.itemKey}:fallback`, 'md_plain', turn);
+    row.item = item;
+    row.fallbackText = item.rawText;
+    row.isTurnActive = isTurnActive;
+    row.isLastTurn = isLastTurn;
+    row.topMarginVp = firstRowTopGapVp;
+    out.push(row);
+  }
+}
+
+export interface ProjectTurnRowsOptions {
+  turnListIndex: number;
+  isTurnActive: boolean;
+  isLastTurn: boolean;
+  canForkSession: boolean;
+  loadingOlderAtTop: boolean;
+}
+
+/**
+ * Projects a single `OrbitStageTurnModel` into fine-grained virtualizable `OrbitStageRow`s
+ * with exact top spacing so flattened visual rhythm matches `StageTurnView` pixel-for-pixel.
+ */
+export function projectTurnToStageRows(
+  turn: OrbitStageTurnModel,
+  opts: ProjectTurnRowsOptions
+): OrbitStageRow[] {
+  const out: OrbitStageRow[] = [];
+  const turnStartGapVp = opts.turnListIndex === 0
+    ? (opts.loadingOlderAtTop ? 0 : OrbitTokens.SPACE_SM)
+    : OrbitTokens.SPACE_SECTION;
+
+  let hasEmittedInTurn = false;
+  let justEmittedPrompt = false;
+
+  const nextTopGap = (): number => {
+    if (!hasEmittedInTurn) {
+      return turnStartGapVp;
+    }
+    if (justEmittedPrompt) {
+      return OrbitTokens.SPACE_MD;
+    }
+    return OrbitTokens.SPACE_SM;
+  };
+
+  const pushRow = (row: OrbitStageRow, isPrompt: boolean = false): void => {
+    row.topMarginVp = nextTopGap();
+    row.isTurnActive = opts.isTurnActive;
+    row.isLastTurn = opts.isLastTurn;
+    out.push(row);
+    hasEmittedInTurn = true;
+    justEmittedPrompt = isPrompt;
+  };
+
+  // 1. Opener: UserPrompt or AgentMessage
+  if (turn.userPrompt !== null) {
+    const promptRow = new OrbitStageRow(`${turn.turnKey}:prompt`, 'user_prompt', turn);
+    promptRow.item = turn.userPrompt;
+    pushRow(promptRow, true);
+  } else if (turn.agentMessage !== null) {
+    const amRow = new OrbitStageRow(`${turn.turnKey}:am:${turn.agentMessage.itemKey}`, 'agent_msg', turn);
+    amRow.item = turn.agentMessage;
+    pushRow(amRow, false);
+  }
+
+  const effectiveWorkMs = resolveTurnEffectiveWorkedDurationMs(turn);
+
+  // 2. Body: Display segments (or Legacy fallback)
+  if (turn.displaySegments.length > 0 || opts.isTurnActive) {
+    const workedFoldable = isTurnWorkedOnlyFoldableSettled(turn, opts.isTurnActive);
+    const combinedWorked = workedFoldable ? resolveCombinedWorkedSteps(turn) : [];
+    const workedReply = workedFoldable ? resolveWorkedFinalReplyItem(turn) : null;
+
+    if (workedFoldable && combinedWorked.length > 0 && workedReply !== null) {
+      const failCount = countTrailingUnrecoveredFailures(combinedWorked);
+      const stepRow = new OrbitStageRow(`${turn.turnKey}:worked`, 'step_group', turn);
+      stepRow.stepDisclosureMode = 'worked';
+      stepRow.stepItems = combinedWorked;
+      stepRow.stepFoldHint = turn.foldHint;
+      stepRow.stepIsActive = false;
+      stepRow.stepUnrecoveredFailureCount = failCount;
+      stepRow.stepAutoOpenForError = turn.hasUnrecoveredError && failCount > 0;
+      stepRow.stepWorkSummaryLabel = turn.workSummaryLabel;
+      stepRow.stepWorkSummaryLiveLabel = turn.workSummaryLiveLabel;
+      stepRow.stepWorkSummaryIncludesFailure = turn.workSummaryIncludesFailure;
+      stepRow.stepWorkDurationMs = effectiveWorkMs;
+      stepRow.stepThoughtDurationMs = turn.thoughtDurationMs;
+      stepRow.stepStartedAtMs = turn.startedAtMs;
+      pushRow(stepRow, false);
+
+      const gapBeforeReply = nextTopGap();
+      const prevLen = out.length;
+      appendAssistantReplyRows(
+        out,
+        turn,
+        workedReply,
+        gapBeforeReply,
+        opts.isTurnActive,
+        opts.isLastTurn
+      );
+      if (out.length > prevLen) {
+        hasEmittedInTurn = true;
+        justEmittedPrompt = false;
+      }
+    } else {
+      const segs = turn.displaySegments;
+      for (let segIdx = 0; segIdx < segs.length; segIdx++) {
+        const seg = segs[segIdx];
+        if (seg.kind === 'step_group') {
+          const active = isSegmentGroupActive(turn, seg, segIdx, opts.isTurnActive);
+          const failCount = seg.unrecoveredFailureCount > 0
+            ? seg.unrecoveredFailureCount
+            : countTrailingUnrecoveredFailures(seg.items);
+          const stepRow = new OrbitStageRow(`${turn.turnKey}:seg:${seg.segKey}`, 'step_group', turn);
+          stepRow.segment = seg;
+          stepRow.stepDisclosureMode = 'activity';
+          stepRow.stepItems = seg.items;
+          stepRow.stepFoldHint = seg.foldHint ?? turn.foldHint;
+          stepRow.stepIsActive = active;
+          stepRow.stepUnrecoveredFailureCount = failCount;
+          stepRow.stepAutoOpenForError = !active && !seg.hasFollowingContent && failCount > 0;
+          stepRow.stepWorkSummaryLabel =
+            seg.summary.length > 0 ? seg.summary : turn.workSummaryLabel;
+          stepRow.stepWorkSummaryLiveLabel =
+            seg.liveSummaryLabel.length > 0 ? seg.liveSummaryLabel : turn.workSummaryLiveLabel;
+          stepRow.stepWorkSummaryIncludesFailure =
+            seg.summaryIncludesFailure || turn.workSummaryIncludesFailure;
+          stepRow.stepWorkDurationMs = seg.workDurationMs > 0 ? seg.workDurationMs : effectiveWorkMs;
+          stepRow.stepThoughtDurationMs =
+            seg.thoughtDurationMs > 0 ? seg.thoughtDurationMs : turn.thoughtDurationMs;
+          stepRow.stepStartedAtMs = seg.startedAtMs > 0 ? seg.startedAtMs : turn.startedAtMs;
+          pushRow(stepRow, false);
+        } else if (seg.kind === 'assistant_message' && seg.item !== null) {
+          const gap = nextTopGap();
+          const prevLen = out.length;
+          appendAssistantReplyRows(
+            out,
+            turn,
+            seg.item,
+            gap,
+            opts.isTurnActive,
+            opts.isLastTurn
+          );
+          if (out.length > prevLen) {
+            hasEmittedInTurn = true;
+            justEmittedPrompt = false;
+          }
+        } else if (seg.kind === 'agent_message' && seg.item !== null) {
+          const amRow = new OrbitStageRow(`${turn.turnKey}:seg:${seg.segKey}`, 'agent_msg', turn);
+          amRow.segment = seg;
+          amRow.item = seg.item;
+          pushRow(amRow, false);
+        } else if (seg.kind === 'notice' && seg.item !== null) {
+          const nRow = new OrbitStageRow(`${turn.turnKey}:seg:${seg.segKey}`, 'notice_divider', turn);
+          nRow.segment = seg;
+          nRow.item = seg.item;
+          nRow.dividerSubKind = 'notice';
+          nRow.noticeLevel = seg.item.level;
+          nRow.noticeMessage = seg.item.rawText;
+          pushRow(nRow, false);
+        } else if (seg.kind === 'compaction') {
+          const cRow = new OrbitStageRow(`${turn.turnKey}:seg:${seg.segKey}`, 'notice_divider', turn);
+          cRow.segment = seg;
+          cRow.dividerSubKind = 'compaction';
+          cRow.dividerLabel = seg.label;
+          pushRow(cRow, false);
+        } else if (seg.kind === 'wakeup') {
+          const wRow = new OrbitStageRow(`${turn.turnKey}:seg:${seg.segKey}`, 'notice_divider', turn);
+          wRow.segment = seg;
+          wRow.dividerSubKind = 'wakeup';
+          wRow.dividerLabel = seg.label;
+          pushRow(wRow, false);
+        }
+      }
+    }
+
+    if (turn.displaySegments.length === 0 && opts.isTurnActive) {
+      const workRow = new OrbitStageRow(`${turn.turnKey}:working`, 'notice_divider', turn);
+      workRow.dividerSubKind = 'working';
+      workRow.dividerLabel = turn.workSummaryLiveLabel;
+      pushRow(workRow, false);
+    }
+
+    if (shouldShowTurnLevelStallBanner(turn, opts.isTurnActive)) {
+      const stallRow = new OrbitStageRow(`${turn.turnKey}:stall`, 'notice_divider', turn);
+      stallRow.dividerSubKind = 'stall';
+      pushRow(stallRow, false);
+    }
+  } else {
+    // Legacy fallback body when no display_segments exist on an older payload
+    if (turn.foldedSteps.length > 0) {
+      const failCount = countTrailingUnrecoveredFailures(turn.foldedSteps);
+      const stepRow = new OrbitStageRow(`${turn.turnKey}:legacy_steps`, 'step_group', turn);
+      stepRow.stepDisclosureMode = isTurnWorkedOnlyFoldableSettled(turn, false) ? 'worked' : 'activity';
+      stepRow.stepItems = turn.foldedSteps;
+      stepRow.stepFoldHint = turn.foldHint;
+      stepRow.stepIsActive = false;
+      stepRow.stepUnrecoveredFailureCount = failCount;
+      stepRow.stepAutoOpenForError = turn.hasUnrecoveredError && failCount > 0;
+      stepRow.stepWorkSummaryLabel = turn.workSummaryLabel;
+      stepRow.stepWorkSummaryLiveLabel = turn.workSummaryLiveLabel;
+      stepRow.stepWorkSummaryIncludesFailure = turn.workSummaryIncludesFailure;
+      stepRow.stepWorkDurationMs = effectiveWorkMs;
+      stepRow.stepThoughtDurationMs = turn.thoughtDurationMs;
+      stepRow.stepStartedAtMs = turn.startedAtMs;
+      pushRow(stepRow, false);
+    }
+    for (let cIdx = 0; cIdx < turn.compactions.length; cIdx++) {
+      const comp = turn.compactions[cIdx];
+      const cRow = new OrbitStageRow(`${turn.turnKey}:comp:${comp.compactionKey}`, 'notice_divider', turn);
+      cRow.dividerSubKind = 'compaction';
+      cRow.dividerLabel = comp.label;
+      pushRow(cRow, false);
+    }
+    if (turn.terminalReply !== null) {
+      const gap = nextTopGap();
+      const prevLen = out.length;
+      appendAssistantReplyRows(
+        out,
+        turn,
+        turn.terminalReply,
+        gap,
+        opts.isTurnActive,
+        opts.isLastTurn
+      );
+      if (out.length > prevLen) {
+        hasEmittedInTurn = true;
+        justEmittedPrompt = false;
+      }
+    }
+    for (let nIdx = 0; nIdx < turn.notices.length; nIdx++) {
+      const nItem = turn.notices[nIdx];
+      const nRow = new OrbitStageRow(`${turn.turnKey}:notice:${nItem.itemKey}`, 'notice_divider', turn);
+      nRow.item = nItem;
+      nRow.dividerSubKind = 'notice';
+      nRow.noticeLevel = nItem.level;
+      nRow.noticeMessage = nItem.rawText;
+      pushRow(nRow, false);
+    }
+  }
+
+  // 3. Turn Meta (StageChangesBar + TurnFooter) for settled turns
+  const showChanges = !opts.isTurnActive && turn.turnDiffs.length > 0;
+  const resolvedFooter = resolveTurnFooterModel(turn, {
+    isActive: opts.isTurnActive,
+    isLastTurn: opts.isLastTurn,
+    canFork: opts.canForkSession && !opts.isTurnActive
+  });
+  if (showChanges || resolvedFooter !== null) {
+    const metaRow = new OrbitStageRow(`${turn.turnKey}:meta`, 'turn_meta', turn);
+    metaRow.showChangesBar = showChanges;
+    metaRow.showFooter = resolvedFooter !== null;
+    if (resolvedFooter !== null) {
+      metaRow.footerReplyText = resolvedFooter.replyText;
+      metaRow.footerForkUpToSeq = resolvedFooter.forkUpToSeq;
+      metaRow.footerShowFork = resolvedFooter.showFork;
+      metaRow.footerCompletedAtMs = resolvedFooter.completedAtMs;
+    }
+    pushRow(metaRow, false);
+  }
+
+  return out;
+}
+
+/**
+ * Reconciles `target` (`@Trace stageRows`) in-place against `next` so `Repeat.virtualScroll`
+ * preserves component identity for unchanged rows, updates in-place for matching `(rowKey, kind)`,
+ * and only triggers list splice mutations when rows are actually added, removed, or change template kind.
+ */
+export function reconcileStageRowsInPlace(target: OrbitStageRow[], next: OrbitStageRow[]): void {
+  // Fast-path: identical key & kind sequence (covers ~95% of streaming text deltas!)
+  if (target.length === next.length) {
+    let allSameStructure = true;
+    for (let i = 0; i < target.length; i++) {
+      if (target[i].rowKey !== next[i].rowKey || target[i].kind !== next[i].kind) {
+        allSameStructure = false;
+        break;
+      }
+    }
+    if (allSameStructure) {
+      for (let i = 0; i < target.length; i++) {
+        if (target[i] !== next[i]) {
+          target[i].syncFrom(next[i]);
+        }
+      }
+      return;
+    }
+  }
+
+  // Fast-path: pure head prepend (loadOlder history pagination) — single atomic splice(0, 0, ...)
+  if (next.length > target.length && target.length > 0) {
+    const delta = next.length - target.length;
+    let tailMatches = true;
+    for (let i = 0; i < target.length; i++) {
+      if (
+        target[i].rowKey !== next[i + delta].rowKey ||
+        target[i].kind !== next[i + delta].kind
+      ) {
+        tailMatches = false;
+        break;
+      }
+    }
+    if (tailMatches) {
+      for (let i = 0; i < target.length; i++) {
+        const nextRow = next[i + delta];
+        if (target[i] !== nextRow) {
+          target[i].syncFrom(nextRow);
+        }
+      }
+      const headSlice: OrbitStageRow[] = next.slice(0, delta);
+      target.splice(0, 0, ...headSlice);
+      return;
+    }
+  }
+
+  // Fast-path: common prefix preserved (streaming appends new blocks / turns at tail)
+  let commonPrefix = 0;
+  const minLen = Math.min(target.length, next.length);
+  while (
+    commonPrefix < minLen &&
+    target[commonPrefix].rowKey === next[commonPrefix].rowKey &&
+    target[commonPrefix].kind === next[commonPrefix].kind
+  ) {
+    if (target[commonPrefix] !== next[commonPrefix]) {
+      target[commonPrefix].syncFrom(next[commonPrefix]);
+    }
+    commonPrefix += 1;
+  }
+
+  const tailInsert: OrbitStageRow[] = [];
+  const existingTailMap: Map<string, OrbitStageRow> = new Map<string, OrbitStageRow>();
+  for (let i = commonPrefix; i < target.length; i++) {
+    existingTailMap.set(`${target[i].rowKey}#${target[i].kind}`, target[i]);
+  }
+  for (let i = commonPrefix; i < next.length; i++) {
+    const candidate = next[i];
+    const reused = existingTailMap.get(`${candidate.rowKey}#${candidate.kind}`);
+    if (reused !== undefined) {
+      if (reused !== candidate) {
+        reused.syncFrom(candidate);
+      }
+      tailInsert.push(reused);
+    } else {
+      tailInsert.push(candidate);
+    }
+  }
+  target.splice(commonPrefix, target.length - commonPrefix, ...tailInsert);
+}

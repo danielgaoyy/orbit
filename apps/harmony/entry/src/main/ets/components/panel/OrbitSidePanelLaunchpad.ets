@@ -12,6 +12,7 @@ import {
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
+import { OrbitIcon } from '../common/OrbitCommonControls';
 import { resolveSidePanelKindSymbol } from './OrbitSidePanelTabBar';
 
 interface OrbitLaunchpadTile {
@@ -121,10 +122,11 @@ export struct OrbitSidePanelLaunchpad {
               GridItem() {
                 Button({ type: ButtonType.Normal, stateEffect: true }) {
                   Column({ space: OrbitTokens.SPACE_SM }) {
-                    SymbolGlyph(resolveSidePanelKindSymbol(tile.kind))
-                      .fontSize(18)
-                      .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                      .fontColor([this.store.palette.iconPrimary])
+                    OrbitIcon({
+                      icon: resolveSidePanelKindSymbol(tile.kind),
+                      iconSize: 18,
+                      iconColor: this.store.palette.iconPrimary
+                    })
 
                     Column({ space: OrbitTokens.SPACE_MICRO }) {
                       Text(tile.title)
@@ -163,9 +165,11 @@ export struct OrbitSidePanelLaunchpad {
         if (this.canReopenClosed) {
           Button({ type: ButtonType.Normal, stateEffect: true }) {
             Row({ space: OrbitTokens.SPACE_SM }) {
-              SymbolGlyph($r('sys.symbol.arrow_counterclockwise'))
-                .fontSize(15)
-                .fontColor([this.store.palette.iconSecondary])
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_rotate_ccw'),
+                iconSize: 15,
+                iconColor: this.store.palette.iconSecondary
+              })
               Text($r('app.string.side_panel_reopen_closed'))
                 .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
                 .layoutWeight(1)

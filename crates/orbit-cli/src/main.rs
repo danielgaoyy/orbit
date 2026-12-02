@@ -1057,6 +1057,7 @@ async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         }
 
         Commands::Quotas => {
+            set_snapshot_orbit_home(&home_dir);
             println!("Probing real-time quotas across installed providers...");
             let snapshots = probe_all_provider_quotas().await;
             for snap in snapshots {

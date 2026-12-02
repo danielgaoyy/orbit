@@ -1054,16 +1054,17 @@ impl OrbitStore {
             );
 
             CREATE TABLE IF NOT EXISTS timeline_events (
-                seq             INTEGER PRIMARY KEY AUTOINCREMENT,
-                epoch           INTEGER NOT NULL,
-                agent_id        TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
-                turn_id         TEXT,
-                timestamp       TEXT NOT NULL,
-                payload_json    TEXT NOT NULL,
-                event_type      TEXT,
-                coalesce_key    TEXT,
-                source_shim_seq INTEGER NOT NULL DEFAULT 0,
-                source_shim_gen TEXT NOT NULL DEFAULT ''
+                seq                   INTEGER PRIMARY KEY AUTOINCREMENT,
+                epoch                 INTEGER NOT NULL,
+                agent_id              TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
+                turn_id               TEXT,
+                timestamp             TEXT NOT NULL,
+                payload_json          TEXT NOT NULL,
+                event_type            TEXT,
+                coalesce_key          TEXT,
+                source_shim_seq       INTEGER NOT NULL DEFAULT 0,
+                source_shim_gen       TEXT NOT NULL DEFAULT '',
+                first_source_shim_seq INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_timeline_agent_seq
@@ -1346,12 +1347,6 @@ impl OrbitStore {
 
             CREATE INDEX IF NOT EXISTS idx_shim_control_ops_agent_status
                 ON shim_control_operations (agent_id, status);
-
-            CREATE INDEX IF NOT EXISTS idx_timeline_events_unseq_open_assistant
-                ON timeline_events (agent_id, event_type, source_shim_seq, seq)
-                WHERE event_type = 'assistant_message'
-                  AND source_shim_seq = 0
-                  AND json_extract(payload_json, '$.streaming') = 1;
             ",
         )?;
         // Non-destructive forward-compatible column migrations for pre-existing databases
@@ -1395,15 +1390,256 @@ impl OrbitStore {
             "ALTER TABLE agent_field_versions ADD COLUMN source_op_id TEXT NOT NULL DEFAULT ''",
             [],
         );
+        let _ = conn.execute("ALTER TABLE agents ADD COLUMN effort_json TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE agents ADD COLUMN timeline_epoch INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE client_hosts ADD COLUMN meta_json TEXT", []);
+        let _ = conn.execute("ALTER TABLE timeline_events ADD COLUMN event_type TEXT", []);
+        let _ = conn.execute(
+            "ALTER TABLE timeline_events ADD COLUMN coalesce_key TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE client_replica_events ADD COLUMN event_type TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE client_replica_events ADD COLUMN coalesce_key TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE client_replica_cursors ADD COLUMN has_older INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE unrecovered_turn_frame_gaps ADD COLUMN expected_frame_sha256 TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE unrecovered_turn_frame_gaps ADD COLUMN rejected_frame_sha256 TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE unrecovered_turn_frame_gaps ADD COLUMN reconcile_after_shim_seq INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE unrecovered_turn_frame_gaps ADD COLUMN confirmed_open_segment_json TEXT",
+            [],
+        );
+        // R31-01 / R31-03: Backfill legacy pre-R30 conflict gap rows whose `reason` already
+        // encodes `journal_sha256=` / `live_sha256=` into structured columns, and strip any stale
+        // authoritative digest accidentally left inside `rejected_frame_sha256`.
+        let legacy_gap_rows: Vec<(String, String, i64, i64, String, String, String)> = conn
+            .prepare(
+                "SELECT agent_id, turn_id, gap_start_seq, gap_end_seq, reason,
+                        COALESCE(expected_frame_sha256, ''),
+                        COALESCE(rejected_frame_sha256, '')
+                 FROM unrecovered_turn_frame_gaps
+                 WHERE (COALESCE(expected_frame_sha256, '') = '' AND COALESCE(rejected_frame_sha256, '') = '' AND LOWER(reason) LIKE '%conflict%')
+                    OR (COALESCE(expected_frame_sha256, '') != '' AND COALESCE(rejected_frame_sha256, '') != '')",
+            )
+            .ok()
+            .and_then(|mut s| {
+                s.query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })
+                .ok()
+                .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default();
+        for (ag_id, t_id, gs, ge, reason, cur_exp, cur_rej) in legacy_gap_rows {
+            let (new_exp, new_rej) = if cur_exp.trim().is_empty() && cur_rej.trim().is_empty() {
+                let (p_exp, p_rej) =
+                    StoredTurnFrameGap::parse_legacy_conflict_digests_from_reason(&reason);
+                (p_exp.unwrap_or_default(), p_rej.unwrap_or_default())
+            } else {
+                let cleaned = Self::filter_out_authoritative_digest(&cur_rej, cur_exp.trim());
+                (cur_exp.clone(), cleaned)
+            };
+            if new_exp != cur_exp || new_rej != cur_rej {
+                let _ = conn.execute(
+                    "UPDATE unrecovered_turn_frame_gaps
+                     SET expected_frame_sha256 = ?1, rejected_frame_sha256 = ?2
+                     WHERE agent_id = ?3 AND turn_id = ?4 AND gap_start_seq = ?5 AND gap_end_seq = ?6",
+                    params![new_exp, new_rej, ag_id, t_id, gs, ge],
+                );
+            }
+        }
+        // One-time schema v2 migration: self-heal legacy pre-v0.2.4 client replica caches once
+        let user_ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if user_ver < 2 {
+            let _ = conn.execute(
+                "DELETE FROM client_replica_events
+                 WHERE agent_id IN (
+                     SELECT DISTINCT agent_id FROM client_replica_events
+                     WHERE payload_json LIKE '%\"agy_msg_default\"%'
+                        OR payload_json LIKE '%\"agy_thought_default\"%'
+                 )",
+                [],
+            );
+            let _ = conn.execute_batch("PRAGMA user_version = 2;");
+        }
+        orchestration::migrate_orchestration_schema(&conn)?;
+        workspace_sync::migrate_sync_and_mission_schema(&conn)?;
+        let post_orch_ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if post_orch_ver < 4 {
+            conn.execute_batch(
+                "
+                BEGIN IMMEDIATE;
+
+                UPDATE timeline_events
+                SET event_type = json_extract(payload_json, '$.type'),
+                    coalesce_key = CASE
+                        WHEN json_extract(payload_json, '$.type') IN ('assistant_message', 'assistant_thinking')
+                             AND COALESCE(json_extract(payload_json, '$.item_id'), '') != ''
+                            THEN 'item_id:' || json_extract(payload_json, '$.item_id')
+                        WHEN json_extract(payload_json, '$.type') = 'tool_call'
+                             AND COALESCE(json_extract(payload_json, '$.call_id'), '') != ''
+                            THEN 'call_id:' || json_extract(payload_json, '$.call_id')
+                        ELSE NULL
+                    END
+                WHERE event_type IS NULL AND json_valid(payload_json);
+
+                UPDATE client_replica_events
+                SET event_type = json_extract(payload_json, '$.type'),
+                    coalesce_key = CASE
+                        WHEN json_extract(payload_json, '$.type') IN ('assistant_message', 'assistant_thinking')
+                             AND COALESCE(json_extract(payload_json, '$.item_id'), '') != ''
+                            THEN 'item_id:' || json_extract(payload_json, '$.item_id')
+                        WHEN json_extract(payload_json, '$.type') = 'tool_call'
+                             AND COALESCE(json_extract(payload_json, '$.call_id'), '') != ''
+                            THEN 'call_id:' || json_extract(payload_json, '$.call_id')
+                        ELSE NULL
+                    END
+                WHERE event_type IS NULL AND json_valid(payload_json);
+
+                PRAGMA user_version = 4;
+
+                COMMIT;
+                ",
+            )?;
+        }
+        let post_v4_ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if post_v4_ver < 5 {
+            // One-time schema v5 migration: reset only `client_replica_cursors` while preserving
+            // all cached `client_replica_events` so previously gapped threads self-heal via a
+            // single silent `since_seq = 0` catchup pass without losing 0ms instant open.
+            conn.execute_batch(
+                "
+                BEGIN IMMEDIATE;
+                DELETE FROM client_replica_cursors;
+                PRAGMA user_version = 5;
+                COMMIT;
+                ",
+            )?;
+        }
+        conn.execute_batch(
+            "
+            CREATE INDEX IF NOT EXISTS idx_timeline_agent_type_seq
+                ON timeline_events(agent_id, event_type, seq);
+            CREATE INDEX IF NOT EXISTS idx_timeline_agent_coalesce_seq
+                ON timeline_events(agent_id, coalesce_key, seq);
+            CREATE INDEX IF NOT EXISTS idx_replica_agent_type_seq
+                ON client_replica_events(agent_id, event_type, seq);
+            CREATE INDEX IF NOT EXISTS idx_replica_agent_coalesce_seq
+                ON client_replica_events(agent_id, coalesce_key, seq);
+            CREATE INDEX IF NOT EXISTS idx_agents_workspace_id
+                ON agents(workspace_id);
+            CREATE INDEX IF NOT EXISTS idx_agents_parent_agent_id
+                ON agents(parent_agent_id);
+            CREATE INDEX IF NOT EXISTS idx_workspaces_cwd
+                ON workspaces(cwd);
+            CREATE INDEX IF NOT EXISTS idx_schedules_status_next_run
+                ON schedules(status, next_run_at);
+            ",
+        )?;
+        search::migrate_fts5_schema(&mut conn)?;
+        memory::migrate(&conn)?;
+        // Idempotent Wave 2 column migrations checked via `PRAGMA table_info` (NO `PRAGMA user_version` bump)
+        for (table, col, col_type) in [
+            ("agents", "forked_from_agent_id", "TEXT"),
+            ("agents", "forked_at_seq", "INTEGER"),
+            ("agents", "fast_mode", "INTEGER NOT NULL DEFAULT 0"),
+            ("agents", "acp_agent_id", "TEXT"),
+            (
+                "agents",
+                "shim_cursor_generation",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            ("agents", "shim_instance_id", "TEXT NOT NULL DEFAULT ''"),
+            ("agents", "last_human_prompt_at", "TEXT"),
+            ("client_replica_agents", "forked_from_agent_id", "TEXT"),
+            ("client_replica_agents", "forked_at_seq", "INTEGER"),
+            (
+                "client_replica_agents",
+                "fast_mode",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            ("client_replica_agents", "acp_agent_id", "TEXT"),
+            ("client_replica_agents", "last_human_prompt_at", "TEXT"),
+            ("agent_profiles", "fast_mode", "INTEGER NOT NULL DEFAULT 0"),
+            ("agent_profiles", "acp_agent_id", "TEXT"),
+            ("client_hosts", "pairing_secret", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "timeline_events",
+                "source_shim_seq",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "timeline_events",
+                "source_shim_gen",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "timeline_events",
+                "first_source_shim_seq",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "shim_control_operations",
+                "request_payload",
+                "TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "client_hosts",
+                "mesh_participate",
+                "INTEGER NOT NULL DEFAULT 1",
+            ),
+        ] {
+            ensure_table_column(&conn, table, col, col_type)?;
+        }
+        // Partial index depends on migrated `event_type` and `source_shim_seq` columns on
+        // pre-v0.11.17 databases, so it MUST run after column migrations complete.
+        conn.execute_batch(
+            "
+            CREATE INDEX IF NOT EXISTS idx_timeline_events_unseq_open_assistant
+                ON timeline_events (agent_id, event_type, source_shim_seq, seq)
+                WHERE event_type = 'assistant_message'
+                  AND source_shim_seq = 0
+                  AND json_extract(payload_json, '$.streaming') = 1;
+            ",
+        )?;
         // R41-03 / R42-02: Deterministic positive monotonic `op_seq` backfill for upgraded pre-R40
-        // databases where legacy rows migrated with `op_seq = 0`. Cross-instance order follows
-        // each physical instance's earliest `MIN(rowid) ASC` (preserving older-instance <
-        // newer-instance guards), while same-instance order follows `rpc_id_num ASC, sub_index
-        // ASC, rowid ASC`. Existing `agent_field_versions` entries are remapped by true provenance
-        // rather than blindly shifted by `+K` so a previously settled legacy op (`op_seq=0,
-        // version=1`) maps to its exact backfilled `op_seq` (allowing subsequent in-flight legacy
-        // RPCs on the same field to settle) while genuinely newer local writes and cross-instance
-        // newer ops remain strictly above all legacy `op_seq` values!
+        // databases where legacy rows migrated with `op_seq = 0`. Runs after Wave 2 column
+        // migrations so `agents.effort_json` and `agents.fast_mode` are guaranteed present when
+        // verifying field provenance.
         let has_legacy_zero_op_seq: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM shim_control_operations WHERE op_seq <= 0)",
@@ -1622,240 +1858,6 @@ impl OrbitStore {
                 }
             }
             tx.commit()?;
-        }
-        let _ = conn.execute("ALTER TABLE agents ADD COLUMN effort_json TEXT", []);
-        let _ = conn.execute(
-            "ALTER TABLE agents ADD COLUMN timeline_epoch INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute("ALTER TABLE client_hosts ADD COLUMN meta_json TEXT", []);
-        let _ = conn.execute("ALTER TABLE timeline_events ADD COLUMN event_type TEXT", []);
-        let _ = conn.execute(
-            "ALTER TABLE timeline_events ADD COLUMN coalesce_key TEXT",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE timeline_events ADD COLUMN first_source_shim_seq INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE client_replica_events ADD COLUMN event_type TEXT",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE client_replica_events ADD COLUMN coalesce_key TEXT",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE client_replica_cursors ADD COLUMN has_older INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE unrecovered_turn_frame_gaps ADD COLUMN expected_frame_sha256 TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE unrecovered_turn_frame_gaps ADD COLUMN rejected_frame_sha256 TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE unrecovered_turn_frame_gaps ADD COLUMN reconcile_after_shim_seq INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE unrecovered_turn_frame_gaps ADD COLUMN confirmed_open_segment_json TEXT",
-            [],
-        );
-        // R31-01 / R31-03: Backfill legacy pre-R30 conflict gap rows whose `reason` already
-        // encodes `journal_sha256=` / `live_sha256=` into structured columns, and strip any stale
-        // authoritative digest accidentally left inside `rejected_frame_sha256`.
-        let legacy_gap_rows: Vec<(String, String, i64, i64, String, String, String)> = conn
-            .prepare(
-                "SELECT agent_id, turn_id, gap_start_seq, gap_end_seq, reason,
-                        COALESCE(expected_frame_sha256, ''),
-                        COALESCE(rejected_frame_sha256, '')
-                 FROM unrecovered_turn_frame_gaps
-                 WHERE (COALESCE(expected_frame_sha256, '') = '' AND COALESCE(rejected_frame_sha256, '') = '' AND LOWER(reason) LIKE '%conflict%')
-                    OR (COALESCE(expected_frame_sha256, '') != '' AND COALESCE(rejected_frame_sha256, '') != '')",
-            )
-            .ok()
-            .and_then(|mut s| {
-                s.query_map([], |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                })
-                .ok()
-                .map(|rows| rows.flatten().collect())
-            })
-            .unwrap_or_default();
-        for (ag_id, t_id, gs, ge, reason, cur_exp, cur_rej) in legacy_gap_rows {
-            let (new_exp, new_rej) = if cur_exp.trim().is_empty() && cur_rej.trim().is_empty() {
-                let (p_exp, p_rej) =
-                    StoredTurnFrameGap::parse_legacy_conflict_digests_from_reason(&reason);
-                (p_exp.unwrap_or_default(), p_rej.unwrap_or_default())
-            } else {
-                let cleaned = Self::filter_out_authoritative_digest(&cur_rej, cur_exp.trim());
-                (cur_exp.clone(), cleaned)
-            };
-            if new_exp != cur_exp || new_rej != cur_rej {
-                let _ = conn.execute(
-                    "UPDATE unrecovered_turn_frame_gaps
-                     SET expected_frame_sha256 = ?1, rejected_frame_sha256 = ?2
-                     WHERE agent_id = ?3 AND turn_id = ?4 AND gap_start_seq = ?5 AND gap_end_seq = ?6",
-                    params![new_exp, new_rej, ag_id, t_id, gs, ge],
-                );
-            }
-        }
-        // One-time schema v2 migration: self-heal legacy pre-v0.2.4 client replica caches once
-        let user_ver: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap_or(0);
-        if user_ver < 2 {
-            let _ = conn.execute(
-                "DELETE FROM client_replica_events
-                 WHERE agent_id IN (
-                     SELECT DISTINCT agent_id FROM client_replica_events
-                     WHERE payload_json LIKE '%\"agy_msg_default\"%'
-                        OR payload_json LIKE '%\"agy_thought_default\"%'
-                 )",
-                [],
-            );
-            let _ = conn.execute_batch("PRAGMA user_version = 2;");
-        }
-        orchestration::migrate_orchestration_schema(&conn)?;
-        workspace_sync::migrate_sync_and_mission_schema(&conn)?;
-        let post_orch_ver: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap_or(0);
-        if post_orch_ver < 4 {
-            conn.execute_batch(
-                "
-                BEGIN IMMEDIATE;
-
-                UPDATE timeline_events
-                SET event_type = json_extract(payload_json, '$.type'),
-                    coalesce_key = CASE
-                        WHEN json_extract(payload_json, '$.type') IN ('assistant_message', 'assistant_thinking')
-                             AND COALESCE(json_extract(payload_json, '$.item_id'), '') != ''
-                            THEN 'item_id:' || json_extract(payload_json, '$.item_id')
-                        WHEN json_extract(payload_json, '$.type') = 'tool_call'
-                             AND COALESCE(json_extract(payload_json, '$.call_id'), '') != ''
-                            THEN 'call_id:' || json_extract(payload_json, '$.call_id')
-                        ELSE NULL
-                    END
-                WHERE event_type IS NULL AND json_valid(payload_json);
-
-                UPDATE client_replica_events
-                SET event_type = json_extract(payload_json, '$.type'),
-                    coalesce_key = CASE
-                        WHEN json_extract(payload_json, '$.type') IN ('assistant_message', 'assistant_thinking')
-                             AND COALESCE(json_extract(payload_json, '$.item_id'), '') != ''
-                            THEN 'item_id:' || json_extract(payload_json, '$.item_id')
-                        WHEN json_extract(payload_json, '$.type') = 'tool_call'
-                             AND COALESCE(json_extract(payload_json, '$.call_id'), '') != ''
-                            THEN 'call_id:' || json_extract(payload_json, '$.call_id')
-                        ELSE NULL
-                    END
-                WHERE event_type IS NULL AND json_valid(payload_json);
-
-                PRAGMA user_version = 4;
-
-                COMMIT;
-                ",
-            )?;
-        }
-        let post_v4_ver: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap_or(0);
-        if post_v4_ver < 5 {
-            // One-time schema v5 migration: reset only `client_replica_cursors` while preserving
-            // all cached `client_replica_events` so previously gapped threads self-heal via a
-            // single silent `since_seq = 0` catchup pass without losing 0ms instant open.
-            conn.execute_batch(
-                "
-                BEGIN IMMEDIATE;
-                DELETE FROM client_replica_cursors;
-                PRAGMA user_version = 5;
-                COMMIT;
-                ",
-            )?;
-        }
-        conn.execute_batch(
-            "
-            CREATE INDEX IF NOT EXISTS idx_timeline_agent_type_seq
-                ON timeline_events(agent_id, event_type, seq);
-            CREATE INDEX IF NOT EXISTS idx_timeline_agent_coalesce_seq
-                ON timeline_events(agent_id, coalesce_key, seq);
-            CREATE INDEX IF NOT EXISTS idx_replica_agent_type_seq
-                ON client_replica_events(agent_id, event_type, seq);
-            CREATE INDEX IF NOT EXISTS idx_replica_agent_coalesce_seq
-                ON client_replica_events(agent_id, coalesce_key, seq);
-            CREATE INDEX IF NOT EXISTS idx_agents_workspace_id
-                ON agents(workspace_id);
-            CREATE INDEX IF NOT EXISTS idx_agents_parent_agent_id
-                ON agents(parent_agent_id);
-            CREATE INDEX IF NOT EXISTS idx_workspaces_cwd
-                ON workspaces(cwd);
-            CREATE INDEX IF NOT EXISTS idx_schedules_status_next_run
-                ON schedules(status, next_run_at);
-            ",
-        )?;
-        search::migrate_fts5_schema(&mut conn)?;
-        memory::migrate(&conn)?;
-        // Idempotent Wave 2 column migrations checked via `PRAGMA table_info` (NO `PRAGMA user_version` bump)
-        for (table, col, col_type) in [
-            ("agents", "forked_from_agent_id", "TEXT"),
-            ("agents", "forked_at_seq", "INTEGER"),
-            ("agents", "fast_mode", "INTEGER NOT NULL DEFAULT 0"),
-            ("agents", "acp_agent_id", "TEXT"),
-            (
-                "agents",
-                "shim_cursor_generation",
-                "TEXT NOT NULL DEFAULT ''",
-            ),
-            ("agents", "shim_instance_id", "TEXT NOT NULL DEFAULT ''"),
-            ("agents", "last_human_prompt_at", "TEXT"),
-            ("client_replica_agents", "forked_from_agent_id", "TEXT"),
-            ("client_replica_agents", "forked_at_seq", "INTEGER"),
-            (
-                "client_replica_agents",
-                "fast_mode",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            ("client_replica_agents", "acp_agent_id", "TEXT"),
-            ("client_replica_agents", "last_human_prompt_at", "TEXT"),
-            ("agent_profiles", "fast_mode", "INTEGER NOT NULL DEFAULT 0"),
-            ("agent_profiles", "acp_agent_id", "TEXT"),
-            ("client_hosts", "pairing_secret", "TEXT NOT NULL DEFAULT ''"),
-            (
-                "timeline_events",
-                "source_shim_seq",
-                "INTEGER NOT NULL DEFAULT 0",
-            ),
-            (
-                "timeline_events",
-                "source_shim_gen",
-                "TEXT NOT NULL DEFAULT ''",
-            ),
-            (
-                "shim_control_operations",
-                "request_payload",
-                "TEXT NOT NULL DEFAULT ''",
-            ),
-            (
-                "client_hosts",
-                "mesh_participate",
-                "INTEGER NOT NULL DEFAULT 1",
-            ),
-        ] {
-            ensure_table_column(&conn, table, col, col_type)?;
         }
         backfill_last_human_prompt_at(&mut conn)?;
         artifacts::migrate_artifacts_schema(&conn)?;
@@ -22257,5 +22259,382 @@ mod tests {
         assert_eq!(full.agent.latest_seq, 0);
         assert_eq!(full.agent.read_seq, 0);
         assert_eq!(full.agent.attention, AttentionState::None);
+    }
+
+    #[test]
+    fn upgrade_from_v0_11_16_legacy_schema_preserves_data_and_creates_partial_index() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_store_v0_11_16_upgrade_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("desktop-client.sqlite");
+
+        // Construct a real-world pre-v0.11.17 (v0.11.16) database on disk where
+        // `timeline_events` has 8 columns (NO `source_shim_seq`, `source_shim_gen`, or
+        // `first_source_shim_seq`) and `PRAGMA user_version = 6`.
+        {
+            let conn = Connection::open(&db_path).expect("open raw legacy db");
+            conn.execute_batch(
+                "
+                CREATE TABLE workspaces (
+                    workspace_id TEXT PRIMARY KEY,
+                    title        TEXT NOT NULL,
+                    cwd          TEXT NOT NULL,
+                    git_branch   TEXT,
+                    is_worktree  INTEGER NOT NULL DEFAULT 0,
+                    updated_at   TEXT NOT NULL
+                );
+                CREATE TABLE agents (
+                    agent_id        TEXT PRIMARY KEY,
+                    workspace_id    TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+                    cwd             TEXT NOT NULL,
+                    title           TEXT NOT NULL,
+                    provider_json   TEXT NOT NULL,
+                    model           TEXT,
+                    effort_json     TEXT,
+                    mode_json       TEXT NOT NULL,
+                    status_json     TEXT NOT NULL,
+                    parent_agent_id TEXT,
+                    persistence_ref TEXT,
+                    latest_seq      INTEGER NOT NULL DEFAULT 0,
+                    timeline_epoch  INTEGER NOT NULL DEFAULT 0,
+                    created_at      TEXT NOT NULL,
+                    updated_at      TEXT NOT NULL
+                );
+                CREATE TABLE timeline_events (
+                    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    epoch        INTEGER NOT NULL,
+                    agent_id     TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
+                    turn_id      TEXT,
+                    timestamp    TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    event_type   TEXT,
+                    coalesce_key TEXT
+                );
+                CREATE TABLE client_hosts (
+                    host_id               TEXT PRIMARY KEY,
+                    display_name          TEXT NOT NULL,
+                    daemon_pubkey_b64     TEXT NOT NULL,
+                    direct_endpoints_json TEXT NOT NULL,
+                    relay_url             TEXT,
+                    pairing_secret        TEXT NOT NULL DEFAULT '',
+                    mesh_participate      INTEGER NOT NULL DEFAULT 1,
+                    meta_json             TEXT,
+                    updated_at            TEXT NOT NULL
+                );
+                CREATE TABLE client_projects (
+                    project_id       TEXT PRIMARY KEY,
+                    host_id          TEXT NOT NULL,
+                    name             TEXT NOT NULL,
+                    directories_json TEXT NOT NULL,
+                    updated_at_ms    INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE client_replica_workspaces (
+                    host_id      TEXT NOT NULL,
+                    workspace_id TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (host_id, workspace_id)
+                );
+                CREATE TABLE client_replica_agents (
+                    host_id      TEXT NOT NULL,
+                    agent_id     TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (host_id, agent_id)
+                );
+                CREATE TABLE client_replica_events (
+                    agent_id     TEXT NOT NULL,
+                    seq          INTEGER NOT NULL,
+                    epoch        INTEGER NOT NULL,
+                    turn_id      TEXT,
+                    timestamp    TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    event_type   TEXT,
+                    coalesce_key TEXT,
+                    PRIMARY KEY (agent_id, seq)
+                );
+                CREATE TABLE client_replica_cursors (
+                    agent_id       TEXT PRIMARY KEY,
+                    contiguous_seq INTEGER NOT NULL DEFAULT 0,
+                    has_older      INTEGER NOT NULL DEFAULT 0
+                );
+                PRAGMA user_version = 6;
+                ",
+            )
+            .expect("seed v0.11.16 schema");
+
+            let open_assistant_payload =
+                serde_json::to_string(&TimelinePayload::AssistantMessage {
+                    item_id: "legacy_open_item".into(),
+                    text: "partial answer".into(),
+                    streaming: true,
+                })
+                .expect("serialize open assistant payload");
+
+            conn.execute(
+                "INSERT INTO workspaces (workspace_id, title, cwd, is_worktree, updated_at)
+                 VALUES ('ws_legacy', 'Legacy WS', '/tmp/legacy', 0, '2026-12-01T12:00:00Z')",
+                [],
+            )
+            .expect("insert workspace");
+            conn.execute(
+                "INSERT INTO agents (
+                    agent_id, workspace_id, cwd, title, provider_json, mode_json, status_json,
+                    latest_seq, timeline_epoch, created_at, updated_at
+                 ) VALUES (
+                    'ag_legacy', 'ws_legacy', '/tmp/legacy', 'Legacy Agent',
+                    '\"claude_code\"', '\"default\"', '\"idle\"',
+                    1, 1, '2026-12-01T12:00:00Z', '2026-12-01T12:00:00Z'
+                 )",
+                [],
+            )
+            .expect("insert agent");
+            conn.execute(
+                "INSERT INTO timeline_events (
+                    seq, epoch, agent_id, turn_id, timestamp, payload_json, event_type, coalesce_key
+                 ) VALUES (
+                    1, 1, 'ag_legacy', 't_legacy', '2026-12-01T12:00:01Z', ?1,
+                    'assistant_message', 'item_id:legacy_open_item'
+                 )",
+                params![open_assistant_payload],
+            )
+            .expect("insert legacy timeline event");
+            conn.execute(
+                "INSERT INTO client_hosts (
+                    host_id, display_name, daemon_pubkey_b64, direct_endpoints_json,
+                    pairing_secret, mesh_participate, updated_at
+                 ) VALUES (
+                    'host_legacy_1', 'MacBook Pro', 'pk_b64', '[\"ws://127.0.0.1:6868/ws\"]',
+                    'secret_legacy', 1, '2026-12-01T12:00:00Z'
+                 )",
+                [],
+            )
+            .expect("insert client_host");
+            conn.execute(
+                "INSERT INTO client_projects (project_id, host_id, name, directories_json, updated_at_ms)
+                 VALUES ('proj_legacy_1', 'host_legacy_1', 'orbit', '[\"/tmp/legacy\"]', 1796139268000)",
+                [],
+            )
+            .expect("insert client_project");
+        }
+
+        // Opening the legacy DB must migrate cleanly without failing on missing `source_shim_seq`.
+        let store = OrbitStore::open(&db_path).expect("upgrade v0.11.16 store");
+
+        let hosts = store.list_client_hosts().expect("list_client_hosts");
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].host_id, "host_legacy_1");
+        assert_eq!(hosts[0].display_name, "MacBook Pro");
+
+        let projects = store.list_client_projects().expect("list_client_projects");
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].project_id, "proj_legacy_1");
+
+        let workspaces = store.list_workspaces().expect("list_workspaces");
+        assert_eq!(workspaces.len(), 1);
+        assert_eq!(workspaces[0].workspace_id, "ws_legacy");
+
+        let agents = store.list_agents(None).expect("list_agents");
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].agent_id, "ag_legacy");
+
+        let open_segments =
+            store.list_open_streaming_assistant_segments_with_source("ag_legacy", Some("t_legacy"));
+        assert_eq!(open_segments.len(), 1);
+        assert_eq!(open_segments[0].item_id, "legacy_open_item");
+        assert_eq!(open_segments[0].source_shim_seq, 0);
+
+        {
+            let conn = store.conn.lock().expect("lock");
+            for col in [
+                "source_shim_seq",
+                "source_shim_gen",
+                "first_source_shim_seq",
+            ] {
+                assert!(
+                    table_has_column(&conn, "timeline_events", col).expect("table_has_column"),
+                    "timeline_events must contain migrated column {col}"
+                );
+            }
+            let user_ver: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .expect("user_version");
+            assert_eq!(user_ver, 6);
+
+            let mut stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT seq, payload_json
+                     FROM timeline_events
+                     WHERE agent_id = 'ag_legacy'
+                       AND event_type = 'assistant_message'
+                       AND source_shim_seq = 0
+                       AND json_extract(payload_json, '$.streaming') = 1",
+                )
+                .expect("explain");
+            let details: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .expect("query plan")
+                .flatten()
+                .collect();
+            assert!(
+                details
+                    .iter()
+                    .any(|d| d.contains("idx_timeline_events_unseq_open_assistant")),
+                "upgraded DB must build and use partial index, plan={details:?}"
+            );
+        }
+
+        drop(store);
+        // Second open must remain idempotent.
+        let reopened = OrbitStore::open(&db_path).expect("reopen upgraded store");
+        assert_eq!(
+            reopened.list_client_hosts().expect("hosts on reopen").len(),
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_from_ancient_schema_without_event_type_or_fast_mode_with_legacy_op_seq() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit_store_ancient_upgrade_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("orbit.db");
+
+        // Simulate a database missing both `timeline_events.event_type` / `source_shim_seq`
+        // AND `agents.effort_json` / `agents.fast_mode`, while also containing a legacy
+        // `shim_control_operations` row (`op_seq = 0`) that triggers `has_legacy_zero_op_seq`
+        // provenance verification (`agent_current_field_matches_target_tx`).
+        {
+            let conn = Connection::open(&db_path).expect("open raw ancient db");
+            conn.execute_batch(
+                "
+                CREATE TABLE workspaces (
+                    workspace_id TEXT PRIMARY KEY,
+                    title        TEXT NOT NULL,
+                    cwd          TEXT NOT NULL,
+                    git_branch   TEXT,
+                    is_worktree  INTEGER NOT NULL DEFAULT 0,
+                    updated_at   TEXT NOT NULL
+                );
+                CREATE TABLE agents (
+                    agent_id        TEXT PRIMARY KEY,
+                    workspace_id    TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+                    cwd             TEXT NOT NULL,
+                    title           TEXT NOT NULL,
+                    provider_json   TEXT NOT NULL,
+                    model           TEXT,
+                    mode_json       TEXT NOT NULL,
+                    status_json     TEXT NOT NULL,
+                    parent_agent_id TEXT,
+                    persistence_ref TEXT,
+                    latest_seq      INTEGER NOT NULL DEFAULT 0,
+                    created_at      TEXT NOT NULL,
+                    updated_at      TEXT NOT NULL
+                );
+                CREATE TABLE timeline_events (
+                    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    epoch        INTEGER NOT NULL,
+                    agent_id     TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
+                    turn_id      TEXT,
+                    timestamp    TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+                CREATE TABLE shim_control_operations (
+                    op_id                TEXT NOT NULL,
+                    sub_index            INTEGER NOT NULL DEFAULT 0,
+                    agent_id             TEXT NOT NULL,
+                    shim_generation_id   TEXT NOT NULL,
+                    shim_instance_id     TEXT NOT NULL DEFAULT '',
+                    rpc_key              TEXT NOT NULL,
+                    rpc_id_num           INTEGER NOT NULL DEFAULT 0,
+                    method               TEXT NOT NULL DEFAULT '',
+                    target_field         TEXT NOT NULL DEFAULT '',
+                    target_value         TEXT NOT NULL DEFAULT '',
+                    status               TEXT NOT NULL DEFAULT 'reserved',
+                    error_message        TEXT NOT NULL DEFAULT '',
+                    resolved_at_shim_seq INTEGER NOT NULL DEFAULT 0,
+                    created_at           TEXT NOT NULL,
+                    updated_at           TEXT NOT NULL,
+                    PRIMARY KEY (op_id, sub_index)
+                );
+                CREATE TABLE agent_field_versions (
+                    agent_id   TEXT NOT NULL,
+                    field      TEXT NOT NULL,
+                    version    INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (agent_id, field)
+                );
+                ",
+            )
+            .expect("seed ancient schema");
+
+            conn.execute(
+                "INSERT INTO workspaces (workspace_id, title, cwd, is_worktree, updated_at)
+                 VALUES ('ws_old', 'Old WS', '/tmp/old', 0, '2026-12-01T10:00:00Z')",
+                [],
+            )
+            .expect("insert ws");
+            conn.execute(
+                "INSERT INTO agents (
+                    agent_id, workspace_id, cwd, title, provider_json, mode_json, status_json,
+                    latest_seq, created_at, updated_at
+                 ) VALUES (
+                    'ag_old', 'ws_old', '/tmp/old', 'Old Agent',
+                    '\"claude_code\"', '\"default\"', '\"idle\"',
+                    0, '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z'
+                 )",
+                [],
+            )
+            .expect("insert ag");
+            conn.execute(
+                "INSERT INTO shim_control_operations (
+                    op_id, sub_index, agent_id, shim_generation_id, shim_instance_id,
+                    rpc_key, rpc_id_num, method, target_field, target_value,
+                    status, error_message, resolved_at_shim_seq, created_at, updated_at
+                 ) VALUES (
+                    'op_legacy_fast', 0, 'ag_old', 'gen_1', 'inst_1',
+                    'n:1', 1, 'set_fast_mode', 'fast_mode', 'false',
+                    'applied', '', 10, '2026-12-01T10:00:01Z', '2026-12-01T10:00:01Z'
+                 )",
+                [],
+            )
+            .expect("insert legacy op");
+            conn.execute(
+                "INSERT INTO agent_field_versions (agent_id, field, version, updated_at)
+                 VALUES ('ag_old', 'fast_mode', 1, '2026-12-01T10:00:01Z')",
+                [],
+            )
+            .expect("insert legacy field version");
+        }
+
+        let store = OrbitStore::open(&db_path).expect("upgrade ancient store");
+        let (op_seq, ver, source_op_id): (i64, i64, String) = {
+            let conn = store.conn.lock().expect("lock");
+            let op_seq: i64 = conn
+                .query_row(
+                    "SELECT op_seq FROM shim_control_operations WHERE op_id = 'op_legacy_fast'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("op_seq");
+            let (ver, src): (i64, String) = conn
+                .query_row(
+                    "SELECT version, source_op_id FROM agent_field_versions WHERE agent_id = 'ag_old' AND field = 'fast_mode'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .expect("field version");
+            (op_seq, ver, src)
+        };
+        assert_eq!(op_seq, 1);
+        assert_eq!(ver, 1);
+        assert_eq!(source_op_id, "op_legacy_fast");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

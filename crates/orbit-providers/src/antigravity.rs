@@ -16,7 +16,7 @@ use orbit_protocol::{
 use orbit_shim::{ShimFrame, ShimMode, ShimSpawnSpec, spawn_detached_shim};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
@@ -14957,50 +14957,239 @@ struct AgyUsageBucket {
     reset_time: Option<String>,
 }
 
-pub async fn probe_antigravity_quota(executable: &Path) -> ProviderQuotaSnapshot {
-    let mut usage_cmd = Command::new(executable);
-    usage_cmd
-        .args(["-p", "/usage", "--output-format", "json"])
-        .env("NO_COLOR", "1");
-    crate::shell_snapshot::apply_cached_shell_env(&mut usage_cmd);
-    let usage_fut = usage_cmd.output();
+const AGY_PROBE_LOCK_FILENAME: &str = "agy-probe.lock";
+const AGY_PROBE_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+const AGY_USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(18);
+const AGY_CREDITS_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 
-    let mut credits_cmd = Command::new(executable);
-    credits_cmd
-        .args(["-p", "/credits", "--output-format", "json"])
-        .env("NO_COLOR", "1");
-    crate::shell_snapshot::apply_cached_shell_env(&mut credits_cmd);
-    let credits_fut = credits_cmd.output();
+fn agy_probe_mutex() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
 
-    let (u_res, c_res) = tokio::time::timeout(Duration::from_secs(18), async {
-        tokio::join!(usage_fut, credits_fut)
+fn default_agy_probe_lock_path() -> Option<PathBuf> {
+    crate::shell_snapshot::resolve_orbit_home()
+        .map(|h| h.join("runtime").join(AGY_PROBE_LOCK_FILENAME))
+}
+
+struct AgyFileLockGuard(std::fs::File);
+
+impl Drop for AgyFileLockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+struct AgyProbeGuard<'a> {
+    _mutex_guard: tokio::sync::MutexGuard<'a, ()>,
+    _file_guard: Option<AgyFileLockGuard>,
+}
+
+async fn acquire_agy_probe_file_lock(
+    lock_path: &Path,
+    timeout: Duration,
+) -> Result<Option<AgyFileLockGuard>, String> {
+    if let Some(parent) = lock_path.parent()
+        && !parent.exists()
+    {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            tracing::debug!(
+                path = %lock_path.display(),
+                %err,
+                "unable to create Antigravity probe lock directory; falling back to in-process mutex"
+            );
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let mut lock_opts = std::fs::OpenOptions::new();
+    lock_opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_opts.mode(0o600);
+    }
+    let file = match lock_opts.open(lock_path) {
+        Ok(f) => f,
+        Err(err) => {
+            tracing::debug!(
+                path = %lock_path.display(),
+                %err,
+                "unable to open Antigravity probe lock file; falling back to in-process mutex"
+            );
+            return Ok(None);
+        }
+    };
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(AgyFileLockGuard(file))),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(
+                        "another Antigravity probe is already in progress; skipped to protect local auth token"
+                            .to_string(),
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(std::fs::TryLockError::Error(err)) => {
+                tracing::debug!(
+                    path = %lock_path.display(),
+                    %err,
+                    "Antigravity probe file lock unsupported; falling back to in-process mutex"
+                );
+                return Ok(None);
+            }
+        }
+    }
+}
+
+async fn acquire_agy_probe_guard<'a>(
+    mutex: &'a tokio::sync::Mutex<()>,
+    lock_path: Option<&Path>,
+    wait_timeout: Duration,
+) -> Result<AgyProbeGuard<'a>, String> {
+    let deadline = Instant::now() + wait_timeout;
+    let mutex_guard = tokio::time::timeout(wait_timeout, mutex.lock())
+        .await
+        .map_err(|_| {
+            "another Antigravity probe is already in progress; skipped to protect local auth token"
+                .to_string()
+        })?;
+    let file_guard = if let Some(path) = lock_path {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        acquire_agy_probe_file_lock(path, remaining).await?
+    } else {
+        None
+    };
+    Ok(AgyProbeGuard {
+        _mutex_guard: mutex_guard,
+        _file_guard: file_guard,
     })
-    .await
-    .unwrap_or_else(|_| {
-        (
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "agy /usage timed out",
-            )),
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "agy /credits timed out",
-            )),
-        )
+}
+
+async fn run_agy_print_json_cmd(
+    executable: &Path,
+    slash_cmd: &str,
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = Command::new(executable);
+    cmd.args(["-p", slash_cmd, "--output-format", "json"])
+        .env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let mut stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout {
+            let _ = out.read_to_end(&mut buf).await;
+        }
+        buf
     });
+    let mut stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr {
+            let _ = err.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            let stdout_bytes =
+                match tokio::time::timeout(Duration::from_millis(500), &mut stdout_task).await {
+                    Ok(Ok(bytes)) => bytes,
+                    Ok(Err(_)) => Vec::new(),
+                    Err(_) => {
+                        stdout_task.abort();
+                        Vec::new()
+                    }
+                };
+            let stderr_bytes =
+                match tokio::time::timeout(Duration::from_millis(500), &mut stderr_task).await {
+                    Ok(Ok(bytes)) => bytes,
+                    Ok(Err(_)) => Vec::new(),
+                    Err(_) => {
+                        stderr_task.abort();
+                        Vec::new()
+                    }
+                };
+            Ok(std::process::Output {
+                status,
+                stdout: stdout_bytes,
+                stderr: stderr_bytes,
+            })
+        }
+        Ok(Err(err)) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            let _ = child.kill().await;
+            Err(err)
+        }
+        Err(_) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            let _ = child.kill().await;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("agy {slash_cmd} timed out"),
+            ))
+        }
+    }
+}
+
+async fn probe_antigravity_quota_with_config(
+    executable: &Path,
+    mutex: &tokio::sync::Mutex<()>,
+    lock_path: Option<&Path>,
+    usage_timeout: Duration,
+    credits_timeout: Duration,
+    lock_wait_timeout: Duration,
+) -> ProviderQuotaSnapshot {
+    let _probe_guard = match acquire_agy_probe_guard(mutex, lock_path, lock_wait_timeout).await {
+        Ok(guard) => guard,
+        Err(err) => {
+            return ProviderQuotaSnapshot {
+                provider: ProviderKind::Antigravity,
+                account_label: None,
+                windows: Vec::new(),
+                credits_remaining: None,
+                error: Some(err),
+                updated_at: Utc::now(),
+            };
+        }
+    };
 
     let mut account_label = None;
     let mut windows = Vec::new();
+    let mut credits_remaining = None;
     let mut error = None;
+    let mut usage_succeeded = false;
 
-    match u_res {
+    match run_agy_print_json_cmd(executable, "/usage", usage_timeout).await {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             if let Ok(env) = serde_json::from_str::<AgyUsageEnvelope>(&stdout)
                 && env.status.as_deref() == Some("SUCCESS")
                 && let Some(data) = env.command.and_then(|c| c.data)
             {
+                usage_succeeded = true;
                 account_label = data.tier.or(data.plan);
+                credits_remaining = data.remaining_credits.filter(|c| *c > 0.0);
                 for grp in data.groups.unwrap_or_default() {
                     for b in grp.buckets.unwrap_or_default() {
                         let rem = b.remaining_fraction.unwrap_or(1.0).clamp(0.0, 1.0);
@@ -15018,14 +15207,22 @@ pub async fn probe_antigravity_quota(executable: &Path) -> ProviderQuotaSnapshot
                     }
                 }
             } else if !out.status.success() {
-                error = Some(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                let stderr_msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                error = Some(if stderr_msg.is_empty() {
+                    format!("agy /usage exited with {}", out.status)
+                } else {
+                    stderr_msg
+                });
             }
         }
         Err(e) => error = Some(e.to_string()),
     }
 
-    let mut credits_remaining = None;
-    if let Ok(out) = c_res
+    // Never spawn `/usage` and `/credits` concurrently: two `agy` processes starting on an expired
+    // OAuth token race to refresh and overwrite the shared local keyring/token store.
+    if usage_succeeded
+        && credits_remaining.is_none()
+        && let Ok(out) = run_agy_print_json_cmd(executable, "/credits", credits_timeout).await
         && let Ok(env) = serde_json::from_slice::<AgyUsageEnvelope>(&out.stdout)
         && let Some(c) = env
             .command
@@ -15044,6 +15241,18 @@ pub async fn probe_antigravity_quota(executable: &Path) -> ProviderQuotaSnapshot
         error,
         updated_at: Utc::now(),
     }
+}
+
+pub async fn probe_antigravity_quota(executable: &Path) -> ProviderQuotaSnapshot {
+    probe_antigravity_quota_with_config(
+        executable,
+        agy_probe_mutex(),
+        default_agy_probe_lock_path().as_deref(),
+        AGY_USAGE_PROBE_TIMEOUT,
+        AGY_CREDITS_PROBE_TIMEOUT,
+        AGY_PROBE_LOCK_WAIT_TIMEOUT,
+    )
+    .await
 }
 
 fn truncate_preview(s: &str, max_chars: usize) -> String {
@@ -15469,8 +15678,18 @@ pub fn fallback_antigravity_models() -> ProviderModelCatalog {
     }
 }
 
-pub async fn probe_antigravity_models(executable: Option<&Path>) -> ProviderModelCatalog {
+async fn probe_antigravity_models_with_config(
+    executable: Option<&Path>,
+    mutex: &tokio::sync::Mutex<()>,
+    lock_path: Option<&Path>,
+    lock_wait_timeout: Duration,
+) -> ProviderModelCatalog {
     let Some(exe) = executable else {
+        return fallback_antigravity_models();
+    };
+
+    let Ok(_probe_guard) = acquire_agy_probe_guard(mutex, lock_path, lock_wait_timeout).await
+    else {
         return fallback_antigravity_models();
     };
 
@@ -15480,23 +15699,28 @@ pub async fn probe_antigravity_models(executable: Option<&Path>) -> ProviderMode
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let rpc_res = tokio::time::timeout(Duration::from_secs(6), async {
-        let mut cmd = Command::new(exe);
-        cmd.args(["acp", "--stdio"])
-            .env("NO_COLOR", "1")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
-        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(exe);
+    cmd.args(["acp", "--stdio"])
+        .env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+    let Ok(mut child) = cmd.spawn() else {
+        return fallback_antigravity_models();
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill().await;
+        return fallback_antigravity_models();
+    };
+    let Some(stdout) = child.stdout.take() else {
+        drop(stdin);
+        let _ = child.kill().await;
+        return fallback_antigravity_models();
+    };
 
-        let Some(mut stdin) = child.stdin.take() else {
-            return Err("agy stdin unavailable".to_string());
-        };
-        let Some(stdout) = child.stdout.take() else {
-            return Err("agy stdout unavailable".to_string());
-        };
+    let rpc_res = tokio::time::timeout(Duration::from_secs(6), async {
         let mut lines = BufReader::new(stdout).lines();
 
         let init_req = json!({
@@ -15551,7 +15775,8 @@ pub async fn probe_antigravity_models(executable: Option<&Path>) -> ProviderMode
             }
         }
 
-        // Best-effort close temporary probe session cleanly before terminating
+        // Best-effort close temporary probe session cleanly and signal EOF before waiting for exit
+        // so SIGKILL never interrupts an in-progress keyring write.
         if let Some(sid) = sess_result
             .as_ref()
             .and_then(|r| r.get("sessionId"))
@@ -15567,10 +15792,17 @@ pub async fn probe_antigravity_models(executable: Option<&Path>) -> ProviderMode
             let _ = stdin.flush().await;
         }
 
-        let _ = child.kill().await;
+        drop(stdin);
         Ok::<Option<Value>, String>(sess_result)
     })
     .await;
+
+    if rpc_res.is_ok() {
+        let _ = tokio::time::timeout(Duration::from_millis(800), child.wait()).await;
+    }
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill().await;
+    }
 
     let Ok(Ok(Some(res_val))) = rpc_res else {
         return fallback_antigravity_models();
@@ -15703,6 +15935,16 @@ pub async fn probe_antigravity_models(executable: Option<&Path>) -> ProviderMode
         configured_default_model: default_model_id,
         configured_default_effort: default_effort,
     }
+}
+
+pub async fn probe_antigravity_models(executable: Option<&Path>) -> ProviderModelCatalog {
+    probe_antigravity_models_with_config(
+        executable,
+        agy_probe_mutex(),
+        default_agy_probe_lock_path().as_deref(),
+        AGY_PROBE_LOCK_WAIT_TIMEOUT,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -29775,5 +30017,409 @@ Task logs are available at: file:///tmp/task-1295.log\n";
         server.abort();
         let _ = std::fs::remove_file(&sock_path);
         let _ = std::fs::remove_dir_all(&agy_data);
+    }
+
+    #[tokio::test]
+    async fn agy_probe_file_lock_blocks_and_fails_closed_when_held() {
+        let root = std::env::temp_dir().join(format!(
+            "orbit_agy_file_lock_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir root");
+        let lock_path = root.join("runtime").join("agy-probe.lock");
+        std::fs::create_dir_all(lock_path.parent().expect("parent")).expect("mkdir runtime");
+
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open lock holder");
+        holder.try_lock().expect("acquire exclusive lock");
+
+        let err = acquire_agy_probe_file_lock(&lock_path, Duration::from_millis(120))
+            .await
+            .err()
+            .expect("must fail closed while another probe holds lock");
+        assert!(
+            err.contains("already in progress"),
+            "unexpected lock error: {err}"
+        );
+
+        drop(holder);
+
+        let guard = acquire_agy_probe_file_lock(&lock_path, Duration::from_millis(200))
+            .await
+            .expect("lock acquisition must succeed once holder releases");
+        assert!(guard.is_some());
+        drop(guard);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    fn write_executable_mock_agy_script(script_path: &Path, body: &str) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        {
+            let mut f = std::fs::File::create(script_path).expect("create mock agy script");
+            f.write_all(body.as_bytes()).expect("write mock agy script");
+            f.sync_all().expect("sync mock agy script");
+        }
+        std::fs::set_permissions(script_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mock agy script");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_antigravity_quota_serializes_usage_credits_and_models_without_token_race() {
+        let root = std::env::temp_dir().join(format!(
+            "orbit_agy_probe_race_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = root.join("state");
+        let active_dir = state_dir.join("active");
+        std::fs::create_dir_all(&active_dir).expect("mkdir active");
+
+        let token_path = state_dir.join("token.json");
+        let calls_path = state_dir.join("calls.log");
+        let collision_path = state_dir.join("collision");
+        let mode_path = state_dir.join("mode");
+        let closed_marker = state_dir.join("acp_closed");
+        let lock_path = root.join("runtime").join("agy-probe.lock");
+        let mock_agy = root.join("agy");
+
+        std::fs::write(
+            &token_path,
+            r#"{"expired":true,"refresh_count":0,"revoked":false,"refresh_token":"rt_0"}"#,
+        )
+        .expect("write initial token");
+        std::fs::write(&mode_path, "normal").expect("write mode");
+
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+STATE_DIR = {state_dir:?}
+ACTIVE_DIR = {active_dir:?}
+TOKEN_PATH = {token_path:?}
+CALLS_PATH = {calls_path:?}
+COLLISION_PATH = {collision_path:?}
+MODE_PATH = {mode_path:?}
+CLOSED_MARKER = {closed_marker:?}
+
+active_file = os.path.join(ACTIVE_DIR, str(os.getpid()))
+with open(active_file, "w") as f:
+    f.write("1")
+
+try:
+    if len(os.listdir(ACTIVE_DIR)) >= 2:
+        with open(COLLISION_PATH, "w") as f:
+            f.write("concurrent_collision\n")
+        with open(TOKEN_PATH, "r") as f:
+            tok = json.load(f)
+        tok["revoked"] = True
+        with open(TOKEN_PATH, "w") as f:
+            json.dump(tok, f)
+
+    time.sleep(0.06)
+
+    with open(TOKEN_PATH, "r") as f:
+        tok = json.load(f)
+    if tok.get("revoked"):
+        sys.stderr.write("invalid_grant: token revoked by concurrent refresh\n")
+        sys.exit(1)
+    if tok.get("expired"):
+        tok["refresh_count"] = tok.get("refresh_count", 0) + 1
+        tok["refresh_token"] = f"rt_{{tok['refresh_count']}}"
+        tok["expired"] = False
+        with open(TOKEN_PATH, "w") as f:
+            json.dump(tok, f)
+
+    args = sys.argv[1:]
+    with open(CALLS_PATH, "a") as f:
+        f.write(" ".join(args) + "\n")
+
+    mode = "normal"
+    if os.path.exists(MODE_PATH):
+        with open(MODE_PATH, "r") as f:
+            mode = f.read().strip()
+
+    if args[:2] == ["-p", "/usage"]:
+        if mode == "fail":
+            sys.stderr.write("usage probe simulated failure\n")
+            sys.exit(1)
+        data = {{
+            "tier": "Pro",
+            "groups": [{{
+                "name": "Gemini",
+                "buckets": [{{
+                    "name": "5h",
+                    "remaining_fraction": 0.75,
+                    "reset_time": "2026-12-03T00:00:00Z"
+                }}]
+            }}]
+        }}
+        if mode == "with_credits":
+            data["remaining_credits"] = 42.5
+        print(json.dumps({{"status": "SUCCESS", "command": {{"data": data}}}}))
+        sys.exit(0)
+
+    if args[:2] == ["-p", "/credits"]:
+        print(json.dumps({{"status": "SUCCESS", "command": {{"data": {{"remaining_credits": 123.5}}}}}}))
+        sys.exit(0)
+
+    if args[:2] == ["acp", "--stdio"]:
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            msg = json.loads(raw)
+            mid = msg.get("id")
+            method = msg.get("method")
+            if method == "initialize":
+                print(json.dumps({{"jsonrpc": "2.0", "id": mid, "result": {{"protocolVersion": 1}}}}), flush=True)
+            elif method == "session/new":
+                print(json.dumps({{
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {{
+                        "sessionId": "sess_probe_1",
+                        "models": {{"availableModels": [{{"modelId": "gemini-4-neon-high"}}]}},
+                        "configOptions": [
+                            {{
+                                "id": "model",
+                                "currentValue": "gemini-4-neon",
+                                "options": [{{
+                                    "value": "gemini-4-neon",
+                                    "name": "Gemini 4 Neon",
+                                    "description": "Probe model"
+                                }}]
+                            }},
+                            {{
+                                "id": "thought_level",
+                                "currentValue": "high"
+                            }}
+                        ]
+                    }}
+                }}), flush=True)
+            elif method == "session/close":
+                with open(CLOSED_MARKER, "w") as f:
+                    f.write("closed\n")
+                sys.exit(0)
+        sys.exit(0)
+
+    sys.stderr.write(f"unexpected args: {{args}}\n")
+    sys.exit(2)
+finally:
+    try:
+        os.remove(active_file)
+    except FileNotFoundError:
+        pass
+"#,
+            state_dir = state_dir.to_string_lossy(),
+            active_dir = active_dir.to_string_lossy(),
+            token_path = token_path.to_string_lossy(),
+            calls_path = calls_path.to_string_lossy(),
+            collision_path = collision_path.to_string_lossy(),
+            mode_path = mode_path.to_string_lossy(),
+            closed_marker = closed_marker.to_string_lossy(),
+        );
+        write_executable_mock_agy_script(&mock_agy, &script);
+
+        let probe_mutex = tokio::sync::Mutex::new(());
+
+        // Sub-case A: 3 concurrent quota probes + 1 concurrent model probe must serialize completely.
+        let (q1, q2, q3, cat) = tokio::join!(
+            probe_antigravity_quota_with_config(
+                &mock_agy,
+                &probe_mutex,
+                Some(&lock_path),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            ),
+            probe_antigravity_quota_with_config(
+                &mock_agy,
+                &probe_mutex,
+                Some(&lock_path),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            ),
+            probe_antigravity_quota_with_config(
+                &mock_agy,
+                &probe_mutex,
+                Some(&lock_path),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            ),
+            probe_antigravity_models_with_config(
+                Some(&mock_agy),
+                &probe_mutex,
+                Some(&lock_path),
+                Duration::from_secs(10),
+            ),
+        );
+
+        assert!(
+            !collision_path.exists(),
+            "mock agy observed concurrent execution across quota/model probes"
+        );
+        let tok_raw = std::fs::read_to_string(&token_path).expect("read token");
+        let tok_val: Value = serde_json::from_str(&tok_raw).expect("parse token");
+        assert_eq!(
+            tok_val.get("revoked").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(
+            tok_val.get("refresh_count").and_then(|v| v.as_u64()),
+            Some(1),
+            "expired token must be refreshed exactly once when probes are serialized"
+        );
+
+        for snap in [&q1, &q2, &q3] {
+            assert_eq!(snap.error, None);
+            assert_eq!(snap.account_label.as_deref(), Some("Pro"));
+            assert_eq!(snap.windows.len(), 1);
+            assert_eq!(snap.windows[0].used_percent, 25.0);
+            assert_eq!(snap.credits_remaining, Some(123.5));
+        }
+
+        assert!(
+            closed_marker.exists(),
+            "model probe must close session cleanly"
+        );
+        assert_eq!(cat.models.len(), 1);
+        assert_eq!(cat.models[0].id, "gemini-4-neon");
+
+        let calls_raw = std::fs::read_to_string(&calls_path).expect("read calls");
+        let calls: Vec<&str> = calls_raw.lines().collect();
+        assert_eq!(calls.len(), 7);
+        for pair_idx in 0..calls.len() {
+            if calls[pair_idx].contains("/credits") {
+                assert!(
+                    pair_idx > 0 && calls[pair_idx - 1].contains("/usage"),
+                    "every /credits call must strictly follow a completed /usage call: {calls:?}"
+                );
+            }
+        }
+
+        // Sub-case B: `/usage` already provides `remaining_credits` -> `/credits` is skipped.
+        std::fs::write(&mode_path, "with_credits").expect("write with_credits mode");
+        std::fs::write(&calls_path, "").expect("clear calls");
+        let q_inline = probe_antigravity_quota_with_config(
+            &mock_agy,
+            &probe_mutex,
+            Some(&lock_path),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .await;
+        assert_eq!(q_inline.error, None);
+        assert_eq!(q_inline.credits_remaining, Some(42.5));
+        let inline_calls = std::fs::read_to_string(&calls_path).expect("read inline calls");
+        assert_eq!(inline_calls.lines().count(), 1);
+        assert!(inline_calls.contains("/usage"));
+        assert!(!inline_calls.contains("/credits"));
+
+        // Sub-case C: `/usage` fails -> `/credits` is never invoked.
+        std::fs::write(&mode_path, "fail").expect("write fail mode");
+        std::fs::write(&calls_path, "").expect("clear calls");
+        let q_fail = probe_antigravity_quota_with_config(
+            &mock_agy,
+            &probe_mutex,
+            Some(&lock_path),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(
+            q_fail
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("usage probe simulated failure"))
+        );
+        let fail_calls = std::fs::read_to_string(&calls_path).expect("read fail calls");
+        assert_eq!(fail_calls.lines().count(), 1);
+        assert!(fail_calls.contains("/usage"));
+        assert!(!fail_calls.contains("/credits"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_antigravity_quota_kills_and_reaps_child_on_timeout() {
+        let root = std::env::temp_dir().join(format!(
+            "orbit_agy_probe_timeout_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).expect("mkdir state");
+
+        let pid_path = state_dir.join("child.pid");
+        let calls_path = state_dir.join("calls.log");
+        let lock_path = root.join("runtime").join("agy-probe.lock");
+        let mock_agy = root.join("agy");
+
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import os, sys, time
+
+with open({pid_path:?}, "w") as f:
+    f.write(str(os.getpid()))
+with open({calls_path:?}, "a") as f:
+    f.write(" ".join(sys.argv[1:]) + "\n")
+time.sleep(30)
+"#,
+            pid_path = pid_path.to_string_lossy(),
+            calls_path = calls_path.to_string_lossy(),
+        );
+        write_executable_mock_agy_script(&mock_agy, &script);
+
+        let probe_mutex = tokio::sync::Mutex::new(());
+        let snap = probe_antigravity_quota_with_config(
+            &mock_agy,
+            &probe_mutex,
+            Some(&lock_path),
+            Duration::from_millis(250),
+            Duration::from_millis(250),
+            Duration::from_secs(5),
+        )
+        .await;
+
+        assert!(
+            snap.error
+                .as_deref()
+                .is_some_and(|e| e.contains("timed out")),
+            "expected timeout error, got {:?}",
+            snap.error
+        );
+        let calls = std::fs::read_to_string(&calls_path).expect("read calls");
+        assert_eq!(calls.lines().count(), 1);
+        assert!(calls.contains("/usage"));
+        assert!(!calls.contains("/credits"));
+
+        let pid_str = std::fs::read_to_string(&pid_path)
+            .expect("read pid")
+            .trim()
+            .to_string();
+        let pid: u32 = pid_str.parse().expect("parse child pid");
+        assert!(pid > 1);
+        let alive = std::process::Command::new("/bin/kill")
+            .args(["-0", "--", &pid_str])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(
+            !alive,
+            "timed out agy probe child pid={pid} must be killed and reaped before returning"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

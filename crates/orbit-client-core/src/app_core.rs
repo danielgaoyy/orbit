@@ -1304,6 +1304,7 @@ struct HostMemoryState {
     stage_input_epoch: HashMap<String, u64>,
     markdown_caches: Arc<Mutex<StageMarkdownCaches>>,
     quotas: Vec<ProviderQuotaSnapshot>,
+    last_quota_refresh_sent_at: Option<std::time::Instant>,
     provider_catalogs: Vec<ProviderModelCatalog>,
     terminals: Vec<TerminalSummary>,
     active_terminal_id: Option<String>,
@@ -1534,6 +1535,7 @@ impl HostMemoryState {
             stage_input_epoch: HashMap::new(),
             markdown_caches: Arc::new(Mutex::new(StageMarkdownCaches::default())),
             quotas: Vec::new(),
+            last_quota_refresh_sent_at: None,
             provider_catalogs: Vec::new(),
             terminals: Vec::new(),
             active_terminal_id: None,
@@ -2243,6 +2245,23 @@ pub struct OrbitAppCore {
     cloud_initial_pull_done: Arc<AtomicBool>,
     last_vault_fingerprint: Arc<RwLock<Option<String>>>,
     account_default_mode: Arc<RwLock<Option<(SessionMode, i64)>>>,
+}
+
+const CONNECT_QUOTA_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+const EXPLICIT_QUOTA_REFRESH_DEBOUNCE: Duration = Duration::from_secs(5);
+
+fn should_send_quota_refresh(
+    last_sent_at: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+    cooldown: Duration,
+) -> bool {
+    if let Some(prev) = *last_sent_at
+        && now.saturating_duration_since(prev) < cooldown
+    {
+        return false;
+    }
+    *last_sent_at = Some(now);
+    true
 }
 
 impl OrbitAppCore {
@@ -6942,6 +6961,7 @@ impl OrbitAppCore {
                     })
                     .await;
                 let bg_skills_req_id = Uuid::new_v4();
+                let mut send_quota_refresh = true;
                 if let Ok(mut hosts) = self.hosts.write()
                     && let Some(h) = hosts.get_mut(host_id)
                 {
@@ -6949,6 +6969,11 @@ impl OrbitAppCore {
                         h.background_managed_skills_reqs.clear();
                     }
                     h.background_managed_skills_reqs.insert(bg_skills_req_id);
+                    send_quota_refresh = should_send_quota_refresh(
+                        &mut h.last_quota_refresh_sent_at,
+                        std::time::Instant::now(),
+                        CONNECT_QUOTA_REFRESH_COOLDOWN,
+                    );
                 }
                 let _ = handle
                     .send_wire(WireMessage::ListManagedSkills {
@@ -6973,11 +6998,13 @@ impl OrbitAppCore {
                         request_id: Uuid::new_v4(),
                     })
                     .await;
-                let _ = handle
-                    .send_wire(WireMessage::RefreshQuotas {
-                        request_id: Uuid::new_v4(),
-                    })
-                    .await;
+                if send_quota_refresh {
+                    let _ = handle
+                        .send_wire(WireMessage::RefreshQuotas {
+                            request_id: Uuid::new_v4(),
+                        })
+                        .await;
+                }
 
                 for (agent_id, since_seq) in resub_timelines {
                     let _ = handle
@@ -12438,6 +12465,16 @@ impl OrbitAppCore {
     }
 
     pub fn refresh_quotas(self: &Arc<Self>, host_id: &str) {
+        if let Ok(mut hosts) = self.hosts.write()
+            && let Some(h) = hosts.get_mut(host_id)
+            && !should_send_quota_refresh(
+                &mut h.last_quota_refresh_sent_at,
+                std::time::Instant::now(),
+                EXPLICIT_QUOTA_REFRESH_DEBOUNCE,
+            )
+        {
+            return;
+        }
         self.dispatch_wire_queued(
             host_id,
             WireMessage::RefreshQuotas {
@@ -52479,6 +52516,85 @@ mod tests {
                 .map(|a| a.agent_id.as_str())
                 .collect::<Vec<_>>(),
             vec!["ag_a", "ag_b"]
+        );
+    }
+
+    #[test]
+    fn quota_refresh_helper_enforces_debounce_and_connect_cooldown() {
+        let mut last_sent = None;
+        let t0 = std::time::Instant::now();
+
+        assert!(should_send_quota_refresh(
+            &mut last_sent,
+            t0,
+            EXPLICIT_QUOTA_REFRESH_DEBOUNCE
+        ));
+        assert!(!should_send_quota_refresh(
+            &mut last_sent,
+            t0 + Duration::from_secs(4),
+            EXPLICIT_QUOTA_REFRESH_DEBOUNCE
+        ));
+        assert!(should_send_quota_refresh(
+            &mut last_sent,
+            t0 + EXPLICIT_QUOTA_REFRESH_DEBOUNCE,
+            EXPLICIT_QUOTA_REFRESH_DEBOUNCE
+        ));
+
+        let t1 = t0 + EXPLICIT_QUOTA_REFRESH_DEBOUNCE;
+        assert!(!should_send_quota_refresh(
+            &mut last_sent,
+            t1 + Duration::from_secs(29),
+            CONNECT_QUOTA_REFRESH_COOLDOWN
+        ));
+        assert!(should_send_quota_refresh(
+            &mut last_sent,
+            t1 + CONNECT_QUOTA_REFRESH_COOLDOWN,
+            CONNECT_QUOTA_REFRESH_COOLDOWN
+        ));
+
+        // Verify OrbitAppCore::refresh_quotas suppresses rapid back-to-back dispatches.
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let host_id = "host_quota_debounce";
+        {
+            let mut guard = core.hosts.write().expect("hosts lock");
+            guard.insert(
+                host_id.into(),
+                HostMemoryState::new(SavedHostProfile {
+                    host_id: host_id.into(),
+                    hostname: "Debounce Host".into(),
+                    custom_name: None,
+                    ssh_alias: None,
+                    route_mode: HostRouteMode::Auto,
+                    remote_daemon_port: 6868,
+                    custom_direct_endpoint: None,
+                    daemon_pubkey_b64: "pk_debounce".into(),
+                    direct_endpoints: vec![],
+                    relay_url: None,
+                    pairing_secret: String::new(),
+                    pairing_secret_updated_at_ms: 0,
+                    mesh_participate: true,
+                    state: HostConnectionState::Disconnected,
+                }),
+            );
+        }
+
+        core.refresh_quotas(host_id);
+        core.refresh_quotas(host_id);
+        core.refresh_quotas(host_id);
+
+        let queued = {
+            let guard = core.hosts.read().expect("hosts lock");
+            guard
+                .get(host_id)
+                .expect("host exists")
+                .transient_requests
+                .iter()
+                .filter(|m| matches!(m, WireMessage::RefreshQuotas { .. }))
+                .count()
+        };
+        assert_eq!(
+            queued, 1,
+            "rapid repeated refresh_quotas calls must be debounced to a single RefreshQuotas frame"
         );
     }
 }

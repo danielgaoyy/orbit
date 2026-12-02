@@ -1677,6 +1677,10 @@
       "value": "サイド質問 (/btw)"
     },
     {
+      "name": "nav_subagent_crew",
+      "value": "サブエージェント"
+    },
+    {
       "name": "nav_terminal",
       "value": "ターミナル"
     },
@@ -3341,6 +3345,34 @@
       "value": "承認待ち"
     },
     {
+      "name": "stage_activity_awaiting_subagents",
+      "value": "%d 件のサブエージェントが承認待ち"
+    },
+    {
+      "name": "stage_activity_goal",
+      "value": "自律ゴール実行中"
+    },
+    {
+      "name": "stage_activity_running_subagents",
+      "value": "%d 件のサブエージェントが実行中"
+    },
+    {
+      "name": "stage_activity_timers",
+      "value": "%d 件のタイマー待機中"
+    },
+    {
+      "name": "stage_context_compacted",
+      "value": "コンテキストを圧縮しました"
+    },
+    {
+      "name": "stage_copied_prompt",
+      "value": "メッセージをコピーしました"
+    },
+    {
+      "name": "stage_copied_reply",
+      "value": "返信をコピーしました"
+    },
+    {
       "name": "stage_delivery_dispatched",
       "value": "配信済み"
     },
@@ -3355,6 +3387,14 @@
     {
       "name": "stage_delivery_settled",
       "value": "完了"
+    },
+    {
+      "name": "stage_failed_count_suffix",
+      "value": "%d 件失敗"
+    },
+    {
+      "name": "stage_files_changed",
+      "value": "%d ファイル変更"
     },
     {
       "name": "stage_interrupt_and_continue",
@@ -3405,6 +3445,30 @@
       "value": "ホストへ再接続中…"
     },
     {
+      "name": "stage_resumed_background",
+      "value": "バックグラウンドタスクから再開"
+    },
+    {
+      "name": "stage_review_changes",
+      "value": "確認"
+    },
+    {
+      "name": "stage_show_earlier_step",
+      "value": "前の 1 ステップを表示"
+    },
+    {
+      "name": "stage_show_earlier_steps",
+      "value": "前の %d ステップを表示"
+    },
+    {
+      "name": "stage_show_less",
+      "value": "折りたたむ"
+    },
+    {
+      "name": "stage_show_more",
+      "value": "もっと見る"
+    },
+    {
       "name": "stage_stalled_hint",
       "value": "2分以上進捗がありません"
     },
@@ -3417,16 +3481,52 @@
       "value": "思考中"
     },
     {
+      "name": "stage_thought_about_it",
+      "value": "思考済み"
+    },
+    {
+      "name": "stage_thought_for",
+      "value": "%s 思考"
+    },
+    {
       "name": "stage_thought_label",
       "value": "思考"
+    },
+    {
+      "name": "stage_thought_process",
+      "value": "思考プロセス"
     },
     {
       "name": "stage_thought_settled",
       "value": "思考"
     },
     {
+      "name": "stage_time_days_ago",
+      "value": "%d日前"
+    },
+    {
+      "name": "stage_time_hours_ago",
+      "value": "%d時間前"
+    },
+    {
+      "name": "stage_time_mins_ago",
+      "value": "%d分前"
+    },
+    {
       "name": "stage_welcome_prompt",
       "value": "何を作りましょうか？"
+    },
+    {
+      "name": "stage_worked",
+      "value": "作業完了"
+    },
+    {
+      "name": "stage_worked_for",
+      "value": "%s 作業"
+    },
+    {
+      "name": "stage_working",
+      "value": "処理中…"
     },
     {
       "name": "sync_device_link_qr",

@@ -30,6 +30,25 @@ export struct StagePromptBubble {
   @Param onTapSource: () => void = () => {};
 
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  @Local private promptExpanded: boolean = false;
+
+  @Computed
+  get isLongPrompt(): boolean {
+    const body = this.trimmedBody;
+    if (body.length > 220) {
+      return true;
+    }
+    let newlines = 0;
+    for (let i = 0; i < body.length; i++) {
+      if (body.charCodeAt(i) === 10) {
+        newlines += 1;
+        if (newlines >= 4) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
 
   @Computed
   get separated(): SeparatedPromptBadges {
@@ -77,7 +96,7 @@ export struct StagePromptBubble {
               .fontSize(11)
               .fontColor([this.store.palette.fgMuted])
             Text(`From ${this.sourceLabel.trim()}`)
-              .fontSize(11)
+              .fontSize(OrbitTokens.FONT_META)
               .fontWeight(FontWeight.Medium)
               .fontColor(this.store.palette.fgMuted)
               .maxLines(1)
@@ -104,8 +123,13 @@ export struct StagePromptBubble {
                     .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
                     .maxLines(1)
                 }
-                .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                .margin({ left: 4, bottom: 4 })
+                .padding({
+                  left: OrbitTokens.SPACE_SM,
+                  right: OrbitTokens.SPACE_SM,
+                  top: OrbitTokens.SPACE_XS,
+                  bottom: OrbitTokens.SPACE_XS
+                })
+                .margin({ left: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
                 .backgroundColor(this.store.palette.recessed)
                 .borderRadius(OrbitTokens.RADIUS_SM)
                 .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
@@ -122,7 +146,12 @@ export struct StagePromptBubble {
             if (this.separated.slashDirective.length > 0) {
               Text(this.separated.slashDirective)
                 .attributeModifier(orbitTextMono(this.store.palette.accentPrimary, FontWeight.Medium))
-                .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+                .padding({
+                  left: OrbitTokens.SPACE_SM,
+                  right: OrbitTokens.SPACE_SM,
+                  top: OrbitTokens.SPACE_MICRO,
+                  bottom: OrbitTokens.SPACE_MICRO
+                })
                 .backgroundColor(this.store.palette.accentPrimarySoft)
                 .borderRadius(999)
             }
@@ -132,6 +161,18 @@ export struct StagePromptBubble {
                 .attributeModifier(orbitTextBody(this.store.palette.fgPrimary))
                 .copyOption(CopyOptions.LocalDevice)
                 .textAlign(TextAlign.Start)
+                .maxLines(this.isLongPrompt && !this.promptExpanded ? 5 : 999)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+              if (this.isLongPrompt) {
+                Text(
+                  this.promptExpanded
+                    ? $r('app.string.stage_show_less')
+                    : $r('app.string.stage_show_more')
+                )
+                  .attributeModifier(orbitTextMeta(this.store.palette.accentPrimary, FontWeight.Medium))
+                  .padding({ top: OrbitTokens.SPACE_MICRO })
+              }
             }
           }
           .padding({
@@ -146,9 +187,14 @@ export struct StagePromptBubble {
             width: OrbitTokens.HAIRLINE,
             color: this.store.palette.hairline
           })
-          .constraintSize({ maxWidth: '88%' })
+          .constraintSize({ maxWidth: '86%' })
           .alignItems(HorizontalAlign.Start)
           .onClick(() => {
+            if (this.isLongPrompt) {
+              this.promptExpanded = !this.promptExpanded;
+              this.store.triggerHapticPreset('selection');
+              return;
+            }
             if (this.canNavigateSource) {
               this.onTapSource();
             }

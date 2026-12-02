@@ -94,7 +94,7 @@ export struct SubagentCrewMiniDock {
   build() {
     if (this.crewEntries.length > 0) {
       Button({ type: ButtonType.Capsule, stateEffect: true }) {
-        Row({ space: 5 }) {
+        Row({ space: OrbitTokens.SPACE_XS }) {
           Row()
             .width(OrbitTokens.DOT_SIZE)
             .height(OrbitTokens.DOT_SIZE)
@@ -112,8 +112,8 @@ export struct SubagentCrewMiniDock {
         }
         .alignItems(VerticalAlign.Center)
       }
-      .height(OrbitTokens.HIT_COMPACT - 6)
-      .padding({ left: 10, right: 10 })
+      .height(OrbitTokens.CONTROL_PILL_MD)
+      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
       .backgroundColor(
         this.hasAwaitingApproval
           ? this.store.palette.statusWarningSoft

@@ -2,6 +2,7 @@ import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { HostCardDto } from '../../model/OrbitTypes';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitInputSubhead,
@@ -173,13 +174,13 @@ export struct OrbitSettingsRoot {
   ) {
     ListItem() {
       Button({ type: ButtonType.Normal, stateEffect: true }) {
-        Row({ space: 10 }) {
+        Row({ space: OrbitTokens.SPACE_MD }) {
           Row() {
             SymbolGlyph(icon)
               .fontSize(16)
               .fontColor([this.store.palette.iconPrimary])
           }
-          .width(22)
+          .width(24)
           .justifyContent(FlexAlign.Center)
 
           Column({ space: 2 }) {
@@ -215,7 +216,7 @@ export struct OrbitSettingsRoot {
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .constraintSize({ minHeight: 54 })
+      .constraintSize({ minHeight: OrbitTokens.LIST_ROW_TWO_LINE_MIN })
       .padding({
         left: OrbitTokens.SPACE_LG,
         right: OrbitTokens.SPACE_LG,
@@ -692,7 +693,8 @@ export struct OrbitSettingsRoot {
       bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
     })
     .scrollBar(BarState.Auto)
-    .edgeEffect(EdgeEffect.Spring)
+    .edgeEffect(EdgeEffect.None)
+    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     .onScrollStart(() => {
       dismissHarmonyKeyboard(this.getUIContext());
     })

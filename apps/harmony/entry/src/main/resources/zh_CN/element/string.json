@@ -1677,6 +1677,10 @@
       "value": "旁白追问 (/btw)"
     },
     {
+      "name": "nav_subagent_crew",
+      "value": "子代理"
+    },
+    {
       "name": "nav_terminal",
       "value": "终端"
     },
@@ -3341,6 +3345,34 @@
       "value": "等待审批"
     },
     {
+      "name": "stage_activity_awaiting_subagents",
+      "value": "%d 个子代理等待审批"
+    },
+    {
+      "name": "stage_activity_goal",
+      "value": "自主目标运行中"
+    },
+    {
+      "name": "stage_activity_running_subagents",
+      "value": "%d 个子代理运行中"
+    },
+    {
+      "name": "stage_activity_timers",
+      "value": "%d 个定时器等待中"
+    },
+    {
+      "name": "stage_context_compacted",
+      "value": "上下文已压缩"
+    },
+    {
+      "name": "stage_copied_prompt",
+      "value": "已复制消息"
+    },
+    {
+      "name": "stage_copied_reply",
+      "value": "已复制回复"
+    },
+    {
       "name": "stage_delivery_dispatched",
       "value": "已投递"
     },
@@ -3355,6 +3387,14 @@
     {
       "name": "stage_delivery_settled",
       "value": "已处理"
+    },
+    {
+      "name": "stage_failed_count_suffix",
+      "value": "%d 项失败"
+    },
+    {
+      "name": "stage_files_changed",
+      "value": "%d 个文件已变更"
     },
     {
       "name": "stage_interrupt_and_continue",
@@ -3405,6 +3445,30 @@
       "value": "正在重连主机…"
     },
     {
+      "name": "stage_resumed_background",
+      "value": "已从后台任务恢复"
+    },
+    {
+      "name": "stage_review_changes",
+      "value": "查看"
+    },
+    {
+      "name": "stage_show_earlier_step",
+      "value": "展开更早的 1 个步骤"
+    },
+    {
+      "name": "stage_show_earlier_steps",
+      "value": "展开更早的 %d 个步骤"
+    },
+    {
+      "name": "stage_show_less",
+      "value": "收起"
+    },
+    {
+      "name": "stage_show_more",
+      "value": "展开全部"
+    },
+    {
       "name": "stage_stalled_hint",
       "value": "超过 2 分钟无可见进展"
     },
@@ -3417,7 +3481,19 @@
       "value": "思考中"
     },
     {
+      "name": "stage_thought_about_it",
+      "value": "已思考"
+    },
+    {
+      "name": "stage_thought_for",
+      "value": "思考了 %s"
+    },
+    {
       "name": "stage_thought_label",
+      "value": "思考过程"
+    },
+    {
+      "name": "stage_thought_process",
       "value": "思考过程"
     },
     {
@@ -3425,8 +3501,32 @@
       "value": "思考"
     },
     {
+      "name": "stage_time_days_ago",
+      "value": "%d 天前"
+    },
+    {
+      "name": "stage_time_hours_ago",
+      "value": "%d 小时前"
+    },
+    {
+      "name": "stage_time_mins_ago",
+      "value": "%d 分钟前"
+    },
+    {
       "name": "stage_welcome_prompt",
       "value": "今天想构建什么？"
+    },
+    {
+      "name": "stage_worked",
+      "value": "已完成工作"
+    },
+    {
+      "name": "stage_worked_for",
+      "value": "已工作 %s"
+    },
+    {
+      "name": "stage_working",
+      "value": "处理中…"
     },
     {
       "name": "sync_device_link_qr",

@@ -187,7 +187,7 @@ export struct ContextOccupancyPill {
               orbitButtonMeta(this.store.palette.onAccent, this.store.palette.statusDanger)
             )
             .width('100%')
-            .height(34)
+            .height(OrbitTokens.CONTROL_SM)
             .onClick(() => {
               this.showBreakdownPopup = false;
               void this.store.compactActiveAgentContext(
@@ -204,7 +204,7 @@ export struct ContextOccupancyPill {
               orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
             )
             .width('100%')
-            .height(32)
+            .height(OrbitTokens.CONTROL_PILL_MD)
             .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
             .onClick(() => {
               this.showBreakdownPopup = false;
@@ -215,7 +215,7 @@ export struct ContextOccupancyPill {
             })
         }
       }
-      .width(248)
+      .width(228)
       .padding(OrbitTokens.SPACE_MD)
       .alignItems(HorizontalAlign.Start)
     }
@@ -240,16 +240,16 @@ export struct ContextOccupancyPill {
         }
         .alignItems(VerticalAlign.Center)
       }
-      .height(28)
-      .padding({ left: 8, right: 8 })
+      .height(OrbitTokens.CONTROL_PILL_SM)
+      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
       .backgroundColor(this.pillBgColor())
       .accessibilityText(`Context occupancy ${this.roundedPercent}%`)
       .bindPopup(this.showBreakdownPopup, {
         builder: this.buildBreakdownPopover(),
         placement: Placement.Top,
         enableArrow: true,
-        targetSpace: 8,
-        radius: 16,
+        targetSpace: OrbitTokens.SPACE_SM,
+        radius: 12,
         shadow: ShadowStyle.OUTER_DEFAULT_MD,
         popupColor: this.store.palette.listCard,
         autoCancel: true,

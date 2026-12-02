@@ -6,6 +6,7 @@ import {
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitPersonalAgentStore } from '../../model/stores/OrbitPersonalAgentStore';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
@@ -404,7 +405,8 @@ export struct PersonalRouterMeshSheet {
       .width('100%')
       .layoutWeight(1)
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     }
     .width('100%')
     .height('100%')

@@ -14,6 +14,7 @@ import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import { OrbitPersonalAgentStore } from '../../model/stores/OrbitPersonalAgentStore';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitTextMeta,
@@ -485,7 +486,7 @@ export struct PersonalAgentBriefingPanel {
   private renderDecisionFooter(decision: BriefingDecisionDto) {
     Column({ space: OrbitTokens.SPACE_SM }) {
       if (decision.risk_level !== null && decision.risk_level.trim().length > 0) {
-        Row({ space: 6 }) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
           Text(this.riskBadgeResource(decision.risk_level))
             .attributeModifier(
               orbitTextMeta(this.riskBadgeTextColor(decision.risk_level), FontWeight.Medium)
@@ -506,7 +507,7 @@ export struct PersonalAgentBriefingPanel {
       }
 
       if (decision.router_recommendation !== null) {
-        Row({ space: 6 }) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
           Image($r('app.media.orbit_agent_bot'))
             .width(12)
             .height(12)
@@ -554,14 +555,14 @@ export struct PersonalAgentBriefingPanel {
       Flex({
         wrap: FlexWrap.Wrap,
         justifyContent: FlexAlign.End,
-        space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(6) }
+        space: { main: LengthMetrics.vp(OrbitTokens.SPACE_SM), cross: LengthMetrics.vp(OrbitTokens.SPACE_SM) }
       }) {
         Button($r('app.string.briefing_openDiffPreview'), { type: ButtonType.Capsule, stateEffect: true })
           .attributeModifier(
             orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface)
           )
-          .constraintSize({ minHeight: 30 })
-          .padding({ left: 10, right: 10 })
+          .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
           .onClick(() => {
             this.openDecisionDiffPreview(decision);
           })
@@ -575,8 +576,8 @@ export struct PersonalAgentBriefingPanel {
             .attributeModifier(
               orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft)
             )
-            .constraintSize({ minHeight: 30 })
-            .padding({ left: 12, right: 12 })
+            .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
             .onClick(() => {
               this.store.resolveBriefingDecision(decision, 'deny');
             })
@@ -585,8 +586,8 @@ export struct PersonalAgentBriefingPanel {
             .attributeModifier(
               orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
             )
-            .constraintSize({ minHeight: 30 })
-            .padding({ left: 12, right: 12 })
+            .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
             .onClick(() => {
               this.store.resolveBriefingDecision(decision, 'allow');
             })
@@ -601,8 +602,8 @@ export struct PersonalAgentBriefingPanel {
           .attributeModifier(
             orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
           )
-          .constraintSize({ minHeight: 30 })
-          .padding({ left: 10, right: 10 })
+          .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
           .onClick(() => {
             this.openWorkerSession(
               decision.host_id,
@@ -622,7 +623,7 @@ export struct PersonalAgentBriefingPanel {
   private renderNeedsYouSection() {
     if (this.needsYouItems.length > 0) {
       Column({ space: OrbitTokens.SPACE_SM }) {
-        Row({ space: 6 }) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
           Row()
             .width(OrbitTokens.DOT_SIZE)
             .height(OrbitTokens.DOT_SIZE)
@@ -663,8 +664,8 @@ export struct PersonalAgentBriefingPanel {
               .fontSize(11)
               .fontColor([this.store.palette.fgMuted])
           }
-          .width(26)
-          .height(26)
+          .width(OrbitTokens.CONTROL_PILL_MD)
+          .height(OrbitTokens.CONTROL_PILL_MD)
           .padding(0)
           .backgroundColor(Color.Transparent)
           .accessibilityText(
@@ -687,6 +688,7 @@ export struct PersonalAgentBriefingPanel {
                 Column({ space: OrbitTokens.SPACE_SM }) {
                   OrbitAgentListItem({
                     variant: 'row',
+                    compactHeader: true,
                     title: decision.agent_title.trim().length > 0
                       ? decision.agent_title.trim()
                       : decision.agent_id,
@@ -784,7 +786,7 @@ export struct PersonalAgentBriefingPanel {
   private renderInProgressSection() {
     if (this.partitionedWorkers.inProgressCount > 0) {
       Column({ space: OrbitTokens.SPACE_XS }) {
-        Row({ space: 6 }) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
           LoadingProgress()
             .width(12)
             .height(12)
@@ -808,8 +810,8 @@ export struct PersonalAgentBriefingPanel {
               .fontSize(11)
               .fontColor([this.store.palette.fgMuted])
           }
-          .width(26)
-          .height(26)
+          .width(OrbitTokens.CONTROL_PILL_MD)
+          .height(OrbitTokens.CONTROL_PILL_MD)
           .padding(0)
           .backgroundColor(Color.Transparent)
           .accessibilityText(
@@ -876,7 +878,7 @@ export struct PersonalAgentBriefingPanel {
   private renderWaitingSection() {
     if (this.waitingItems.length > 0) {
       Column({ space: OrbitTokens.SPACE_XS }) {
-        Row({ space: 6 }) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
           SymbolGlyph($r('sys.symbol.clock'))
             .fontSize(12)
             .fontColor([this.store.palette.statusInfo])
@@ -899,8 +901,8 @@ export struct PersonalAgentBriefingPanel {
               .fontSize(11)
               .fontColor([this.store.palette.fgMuted])
           }
-          .width(26)
-          .height(26)
+          .width(OrbitTokens.CONTROL_PILL_MD)
+          .height(OrbitTokens.CONTROL_PILL_MD)
           .padding(0)
           .backgroundColor(Color.Transparent)
           .accessibilityText(
@@ -937,7 +939,7 @@ export struct PersonalAgentBriefingPanel {
                     .flexShrink(0)
 
                   Column({ space: 2 }) {
-                    Row({ space: 6 }) {
+                    Row({ space: OrbitTokens.SPACE_SM }) {
                       Text(item.title)
                         .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
                         .maxLines(1)
@@ -1011,7 +1013,7 @@ export struct PersonalAgentBriefingPanel {
   private renderCompletedSection() {
     if (this.partitionedWorkers.completedWorkers.length > 0) {
       Column({ space: OrbitTokens.SPACE_XS }) {
-        Row({ space: 6 }) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
           Text($r('app.string.briefing_completedTitle'))
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
             .maxLines(1)
@@ -1039,8 +1041,8 @@ export struct PersonalAgentBriefingPanel {
               .fontSize(11)
               .fontColor([this.store.palette.fgMuted])
           }
-          .width(26)
-          .height(26)
+          .width(OrbitTokens.CONTROL_PILL_MD)
+          .height(OrbitTokens.CONTROL_PILL_MD)
           .padding(0)
           .backgroundColor(Color.Transparent)
           .accessibilityText(
@@ -1097,7 +1099,7 @@ export struct PersonalAgentBriefingPanel {
   private renderHandledForYouSection() {
     if (this.filteredActivity.length > 0) {
       Column({ space: OrbitTokens.SPACE_XS }) {
-        Row({ space: 6 }) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
           Text($r('app.string.briefing_handledForYouTitle'))
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
             .maxLines(1)
@@ -1115,8 +1117,8 @@ export struct PersonalAgentBriefingPanel {
               .fontSize(11)
               .fontColor([this.store.palette.fgMuted])
           }
-          .width(26)
-          .height(26)
+          .width(OrbitTokens.CONTROL_PILL_MD)
+          .height(OrbitTokens.CONTROL_PILL_MD)
           .padding(0)
           .backgroundColor(Color.Transparent)
           .accessibilityText(
@@ -1154,7 +1156,7 @@ export struct PersonalAgentBriefingPanel {
                       .flexShrink(0)
 
                     Column({ space: 2 }) {
-                      Row({ space: 6 }) {
+                      Row({ space: OrbitTokens.SPACE_SM }) {
                         Text(entry.agent_title)
                           .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
                           .maxLines(1)
@@ -1281,7 +1283,7 @@ export struct PersonalAgentBriefingPanel {
   private renderHostsSection() {
     if (this.hostItems.length > 1) {
       Column({ space: OrbitTokens.SPACE_XS }) {
-        Row({ space: 6 }) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
           Text($r('app.string.briefing_hostsTitle'))
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
             .maxLines(1)
@@ -1305,8 +1307,8 @@ export struct PersonalAgentBriefingPanel {
               .fontSize(11)
               .fontColor([this.store.palette.fgMuted])
           }
-          .width(26)
-          .height(26)
+          .width(OrbitTokens.CONTROL_PILL_MD)
+          .height(OrbitTokens.CONTROL_PILL_MD)
           .padding(0)
           .backgroundColor(Color.Transparent)
           .accessibilityText(
@@ -1326,7 +1328,7 @@ export struct PersonalAgentBriefingPanel {
             ForEach(
               this.hostItems,
               (host: BriefingHostDto) => {
-                Row({ space: 6 }) {
+                Row({ space: OrbitTokens.SPACE_SM }) {
                   Row()
                     .width(6)
                     .height(6)
@@ -1491,8 +1493,10 @@ export struct PersonalAgentBriefingPanel {
         .width('100%')
         .height('100%')
         .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.Spring)
+        .edgeEffect(this.embedded ? EdgeEffect.Spring : EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       }
+      .pullToRefresh(this.embedded)
       .onRefreshing(() => {
         this.handleRefresh();
       })

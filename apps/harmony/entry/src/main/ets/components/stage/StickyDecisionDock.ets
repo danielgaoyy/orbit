@@ -429,7 +429,7 @@ export struct StickyDecisionDock {
       .width('100%')
       .alignItems(VerticalAlign.Center)
 
-      Column({ space: 1 }) {
+      Column({ space: OrbitTokens.SPACE_MICRO }) {
         ForEach(
           this.visiblePermissionDiffLines,
           (ln: PermissionDiffPreviewLine) => {
@@ -453,7 +453,7 @@ export struct StickyDecisionDock {
                     ? this.store.palette.diffRemovedBg
                     : Color.Transparent
               )
-              .padding({ left: 4, right: 4 })
+              .padding({ left: OrbitTokens.SPACE_XS, right: OrbitTokens.SPACE_XS })
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           },
@@ -469,7 +469,7 @@ export struct StickyDecisionDock {
             : `Show all ${diff.totalLines} diff lines`
         )
           .attributeModifier(orbitTextMeta(this.store.palette.accentPrimary, FontWeight.Medium))
-          .padding({ top: 2 })
+          .padding({ top: OrbitTokens.SPACE_XS })
           .onClick(() => {
             this.isDiffExpanded = !this.isDiffExpanded;
             this.store.triggerHapticPreset('selection');
@@ -509,7 +509,12 @@ export struct StickyDecisionDock {
         .layoutWeight(1)
       }
       .width('100%')
-      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 6, bottom: 6 })
+      .padding({
+        left: OrbitTokens.SPACE_MD,
+        right: OrbitTokens.SPACE_MD,
+        top: OrbitTokens.SPACE_SM,
+        bottom: OrbitTokens.SPACE_SM
+      })
       .backgroundColor(
         this.activeRouterRecommendation.decision.toLowerCase().indexOf('deny') >= 0
           ? this.store.palette.statusDangerSoft
@@ -529,7 +534,7 @@ export struct StickyDecisionDock {
                 ? this.store.palette.statusWarning
                 : this.store.palette.statusDirect
           ])
-        Column({ space: 2 }) {
+        Column({ space: OrbitTokens.SPACE_MICRO }) {
           Text(`Guardian · ${perm.guardianAssessment.risk_level} risk (${perm.guardianAssessment.decision})`)
             .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Medium))
           if (perm.guardianAssessment.reason.trim().length > 0) {
@@ -543,7 +548,12 @@ export struct StickyDecisionDock {
         .layoutWeight(1)
       }
       .width('100%')
-      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 6, bottom: 6 })
+      .padding({
+        left: OrbitTokens.SPACE_MD,
+        right: OrbitTokens.SPACE_MD,
+        top: OrbitTokens.SPACE_SM,
+        bottom: OrbitTokens.SPACE_SM
+      })
       .backgroundColor(this.store.palette.recessed)
       .borderRadius(OrbitTokens.RADIUS_SM)
       .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })

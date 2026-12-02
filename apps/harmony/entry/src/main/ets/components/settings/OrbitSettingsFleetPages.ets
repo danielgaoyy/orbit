@@ -11,6 +11,7 @@ import {
   formatRouteModeLabel
 } from '../../model/OrbitTypes';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
@@ -272,7 +273,7 @@ export struct OrbitSettingsHostsPage {
         .divider({
           strokeWidth: OrbitTokens.HAIRLINE,
           color: this.store.palette.hairline,
-          startMargin: 46,
+          startMargin: 48,
           endMargin: OrbitTokens.SPACE_LG
         })
 
@@ -379,7 +380,8 @@ export struct OrbitSettingsHostsPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       .onScrollStart(() => {
         dismissHarmonyKeyboard(this.getUIContext());
       })
@@ -583,6 +585,7 @@ export struct OrbitSettingsHostDetailPage {
         }
         .width('100%')
         .height('100%')
+        .padding(OrbitTokens.SPACE_XL)
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Center)
       } else {
@@ -631,7 +634,7 @@ export struct OrbitSettingsHostDetailPage {
               .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
               .padding({
                 left: OrbitTokens.SPACE_LG,
-                right: OrbitTokens.SPACE_MD,
+                right: OrbitTokens.SPACE_LG,
                 top: OrbitTokens.SPACE_SM,
                 bottom: OrbitTokens.SPACE_SM
               })
@@ -1153,7 +1156,8 @@ export struct OrbitSettingsHostDetailPage {
             : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
         })
         .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.Spring)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         .onScrollStart(() => {
           dismissHarmonyKeyboard(this.getUIContext());
         })
@@ -1297,6 +1301,8 @@ export struct OrbitSettingsPairHostPage {
                     buttonType: ButtonType.Capsule
                   })
                     .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+                    .fontSize(OrbitTokens.FONT_SUBHEAD)
+                    .iconSize(15)
                     .backgroundColor(this.store.palette.subtleSurface)
                     .fontColor(this.store.palette.fgPrimary)
                     .iconColor(this.store.palette.iconPrimary)
@@ -1367,7 +1373,8 @@ export struct OrbitSettingsPairHostPage {
           : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       .onScrollStart(() => {
         dismissHarmonyKeyboard(this.getUIContext());
       })
@@ -2083,7 +2090,8 @@ export struct OrbitSettingsCloudSyncPage {
           : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       .onScrollStart(() => {
         dismissHarmonyKeyboard(this.getUIContext());
       })

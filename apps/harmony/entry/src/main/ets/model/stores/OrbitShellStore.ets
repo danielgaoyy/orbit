@@ -594,6 +594,19 @@ export class OrbitShellStore {
   @Trace public titleButtonRightAvoidVp: number = 0;
 
   private widthStorage: OrbitShellWidthStorage | null = null;
+  private compactDrawerSwipeActive: boolean = false;
+  private suppressSidebarTapUntilMs: number = 0;
+
+  public setCompactDrawerSwipeActive(active: boolean): void {
+    this.compactDrawerSwipeActive = active;
+    if (!active) {
+      this.suppressSidebarTapUntilMs = Date.now() + 260;
+    }
+  }
+
+  public shouldSuppressSidebarTap(): boolean {
+    return this.compactDrawerSwipeActive || Date.now() < this.suppressSidebarTapUntilMs;
+  }
 
   public get isModalSheetPresented(): boolean {
     return this.isSheetModalPresented || this.isLightboxPresented || this.pendingModalRoute !== null;

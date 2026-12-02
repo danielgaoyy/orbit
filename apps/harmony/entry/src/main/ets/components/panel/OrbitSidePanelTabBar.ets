@@ -73,7 +73,7 @@ export struct OrbitSidePanelTabBar {
             ForEach(
               this.tabs,
               (tab: OrbitSidePanelTab) => {
-                Row({ space: 5 }) {
+                Row({ space: OrbitTokens.SPACE_XS }) {
                   SymbolGlyph(resolveSidePanelKindSymbol(tab.kind))
                     .fontSize(12)
                     .renderingStrategy(SymbolRenderingStrategy.SINGLE)
@@ -95,7 +95,7 @@ export struct OrbitSidePanelTabBar {
                     .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                     .maxLines(1)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .constraintSize({ maxWidth: 118 })
+                    .constraintSize({ maxWidth: 120 })
 
                   if (this.isTabUnseen(tab.tabId)) {
                     Row()
@@ -111,8 +111,8 @@ export struct OrbitSidePanelTabBar {
                         .fontSize(10)
                         .fontColor([this.store.palette.fgMuted])
                     }
-                    .width(20)
-                    .height(20)
+                    .width(24)
+                    .height(24)
                     .padding(0)
                     .backgroundColor(Color.Transparent)
                     .accessibilityText($r('app.string.a11y_close_tab', tab.title))
@@ -122,8 +122,13 @@ export struct OrbitSidePanelTabBar {
                     })
                   }
                 }
-                .constraintSize({ minHeight: 30 })
-                .padding({ left: 9, right: tab.closable ? 4 : 9, top: 4, bottom: 4 })
+                .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+                .padding({
+                  left: OrbitTokens.SPACE_SM,
+                  right: tab.closable ? OrbitTokens.SPACE_XS : OrbitTokens.SPACE_SM,
+                  top: OrbitTokens.SPACE_XS,
+                  bottom: OrbitTokens.SPACE_XS
+                })
                 .borderRadius(OrbitTokens.RADIUS_XL)
                 .backgroundColor(
                   this.activeTabId === tab.tabId
@@ -155,8 +160,8 @@ export struct OrbitSidePanelTabBar {
                     : this.store.palette.iconPrimary
                 ])
             }
-            .width(30)
-            .height(30)
+            .width(OrbitTokens.CONTROL_PILL_MD)
+            .height(OrbitTokens.CONTROL_PILL_MD)
             .padding(0)
             .backgroundColor(
               this.activeTabId.length === 0
@@ -169,13 +174,13 @@ export struct OrbitSidePanelTabBar {
               this.store.triggerHaptic('selection');
             })
           }
-          .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_XS })
+          .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_XS })
           .alignItems(VerticalAlign.Center)
         }
         .scrollable(ScrollDirection.Horizontal)
         .scrollBar(BarState.Off)
         .layoutWeight(1)
-        .constraintSize({ minHeight: 40 })
+        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
           SymbolGlyph($r('sys.symbol.xmark'))
@@ -183,11 +188,11 @@ export struct OrbitSidePanelTabBar {
             .renderingStrategy(SymbolRenderingStrategy.SINGLE)
             .fontColor([this.store.palette.iconPrimary])
         }
-        .width(32)
-        .height(32)
+        .width(OrbitTokens.CONTROL_PILL_MD)
+        .height(OrbitTokens.CONTROL_PILL_MD)
         .padding(0)
         .backgroundColor(this.store.palette.subtleSurface)
-        .margin({ right: OrbitTokens.SPACE_SM })
+        .margin({ right: OrbitTokens.SPACE_MD })
         .accessibilityText($r('app.string.a11y_close_side_panel'))
         .onClick(() => {
           this.onClosePanel();

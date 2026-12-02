@@ -7,6 +7,7 @@ import {
 } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
@@ -360,6 +361,8 @@ export struct FileExplorerSheet {
         .borderRadius(OrbitTokens.RADIUS_MD)
         .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
         .scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       }
     }
     .width('100%')
@@ -367,6 +370,7 @@ export struct FileExplorerSheet {
     .padding({
       left: OrbitTokens.SPACE_LG,
       right: OrbitTokens.SPACE_LG,
+      top: OrbitTokens.SPACE_MD,
       bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
     })
   }
@@ -381,6 +385,9 @@ export struct FileExplorerSheet {
           .backgroundColor(this.store.palette.listCard)
           .placeholderColor(this.store.palette.fgMuted)
           .fontColor(this.store.palette.fgPrimary)
+          .textFont({ size: OrbitTokens.FONT_SUBHEAD })
+          .placeholderFont({ size: OrbitTokens.FONT_SUBHEAD })
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
           .onChange((val: string) => {
             this.searchQuery = val;
           })
@@ -511,7 +518,8 @@ export struct FileExplorerSheet {
         .width('100%')
         .layoutWeight(1)
         .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.Spring)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       }
     }
     .width('100%')
@@ -519,6 +527,7 @@ export struct FileExplorerSheet {
     .padding({
       left: OrbitTokens.SPACE_LG,
       right: OrbitTokens.SPACE_LG,
+      top: OrbitTokens.SPACE_MD,
       bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
     })
   }

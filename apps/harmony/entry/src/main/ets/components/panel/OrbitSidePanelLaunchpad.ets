@@ -6,6 +6,7 @@ import {
   canonicalSideQuestionTabId
 } from '../../model/stores/OrbitSidePanelStore';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitTextMeta,
   orbitTextSubhead
@@ -113,46 +114,50 @@ export struct OrbitSidePanelLaunchpad {
         .width('100%')
         .alignItems(HorizontalAlign.Start)
 
-        Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
+        Grid() {
           ForEach(
             this.visibleTiles,
             (tile: OrbitLaunchpadTile) => {
-              Button({ type: ButtonType.Normal, stateEffect: true }) {
-                Column({ space: 6 }) {
-                  SymbolGlyph(resolveSidePanelKindSymbol(tile.kind))
-                    .fontSize(18)
-                    .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                    .fontColor([this.store.palette.iconPrimary])
+              GridItem() {
+                Button({ type: ButtonType.Normal, stateEffect: true }) {
+                  Column({ space: OrbitTokens.SPACE_SM }) {
+                    SymbolGlyph(resolveSidePanelKindSymbol(tile.kind))
+                      .fontSize(18)
+                      .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+                      .fontColor([this.store.palette.iconPrimary])
 
-                  Column({ space: 2 }) {
-                    Text(tile.title)
-                      .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Text(tile.subtitle)
-                      .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Column({ space: OrbitTokens.SPACE_MICRO }) {
+                      Text(tile.title)
+                        .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      Text(tile.subtitle)
+                        .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                    .width('100%')
+                    .alignItems(HorizontalAlign.Start)
                   }
                   .width('100%')
                   .alignItems(HorizontalAlign.Start)
                 }
                 .width('100%')
-                .alignItems(HorizontalAlign.Start)
+                .padding(OrbitTokens.SPACE_MD)
+                .borderRadius(OrbitTokens.RADIUS_MD)
+                .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+                .accessibilityText(`Open ${tile.title}`)
+                .onClick(() => {
+                  this.launchTile(tile);
+                })
               }
-              .width('48%')
-              .padding(OrbitTokens.SPACE_MD)
-              .margin({ bottom: OrbitTokens.SPACE_SM })
-              .borderRadius(OrbitTokens.RADIUS_MD)
-              .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
-              .accessibilityText(`Open ${tile.title}`)
-              .onClick(() => {
-                this.launchTile(tile);
-              })
             },
             (tile: OrbitLaunchpadTile): string => tile.kind
           )
         }
+        .columnsTemplate('1fr 1fr')
+        .columnsGap(OrbitTokens.SPACE_SM)
+        .rowsGap(OrbitTokens.SPACE_SM)
         .width('100%')
 
         if (this.canReopenClosed) {
@@ -190,7 +195,8 @@ export struct OrbitSidePanelLaunchpad {
     .width('100%')
     .layoutWeight(1)
     .scrollBar(BarState.Auto)
-    .edgeEffect(EdgeEffect.Spring)
+    .edgeEffect(EdgeEffect.None)
+    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     .backgroundColor(this.store.palette.canvas)
   }
 }

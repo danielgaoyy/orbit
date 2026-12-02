@@ -996,6 +996,7 @@ export class OrbitLiveSegmentModel {
   @Trace workOrdinal: number = 0;
   @Trace foldHint: TurnFoldHintDto | null = null;
   @Trace stepsExpanded: boolean = false;
+  @Trace userStepsExpandState: number = 0; // 0 = auto, 1 = user expanded, -1 = user collapsed
   @Trace earlierStepsRevealed: boolean = false;
   @Trace earlierStepsAnchorSeq: number = -1;
 
@@ -1243,6 +1244,7 @@ export class OrbitStageTurnModel {
   @Trace latestVisibleProgressMs: number = 0;
   @Trace foldHint: TurnFoldHintDto | null = null;
   @Trace stepsExpanded: boolean = false;
+  @Trace userStepsExpandState: number = 0; // 0 = auto, 1 = user expanded, -1 = user collapsed
   @Trace earlierStepsRevealed: boolean = false;
   @Trace earlierStepsAnchorSeq: number = -1;
   @Trace changesExpanded: boolean = false;
@@ -1404,6 +1406,7 @@ export class OrbitStageTurnModel {
           const liveModel = this.segmentByKey.get(k);
           if (liveModel !== undefined && liveModel !== dispModel) {
             liveModel.stepsExpanded = dispModel.stepsExpanded;
+            liveModel.userStepsExpandState = dispModel.userStepsExpandState;
             liveModel.earlierStepsRevealed = dispModel.earlierStepsRevealed;
             liveModel.earlierStepsAnchorSeq = dispModel.earlierStepsAnchorSeq;
           }
@@ -1542,6 +1545,7 @@ export class OrbitStageTurnModel {
           const prior = fallbackStateSource.get(key);
           if (prior !== undefined) {
             model.stepsExpanded = prior.stepsExpanded;
+            model.userStepsExpandState = prior.userStepsExpandState;
             model.earlierStepsRevealed = prior.earlierStepsRevealed;
             model.earlierStepsAnchorSeq = prior.earlierStepsAnchorSeq;
           }

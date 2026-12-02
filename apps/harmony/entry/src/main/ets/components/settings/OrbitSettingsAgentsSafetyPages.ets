@@ -31,6 +31,7 @@ import {
   normalizeModeSlug
 } from '../../model/OrbitTypes';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
@@ -651,7 +652,8 @@ export struct OrbitSettingsPersonalAgentPage {
       .width('100%')
       .height('100%')
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     }
     .title($r('app.string.nav_personal_router'))
     .backgroundColor(this.store.palette.drawer)
@@ -1133,7 +1135,7 @@ export struct OrbitSettingsAgentsModelsPage {
                         }
                         .width('100%')
                         .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                        .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
+                        .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
                         .backgroundColor(
                           this.targetDefaultModel === row.spec.id
                             ? this.store.palette.subtleSurface
@@ -1234,11 +1236,11 @@ export struct OrbitSettingsAgentsModelsPage {
                       (row: AgentsEffortOptionBinding) => `eff_${row.control.renderKey}_${row.effort}`
                     )
                   }
+                  .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG, bottom: OrbitTokens.SPACE_SM })
                 }
                 .scrollable(ScrollDirection.Horizontal)
                 .scrollBar(BarState.Off)
                 .width('100%')
-                .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG, bottom: OrbitTokens.SPACE_SM })
               }
             }
             .width('100%')
@@ -1256,9 +1258,11 @@ export struct OrbitSettingsAgentsModelsPage {
 
         // Installed Providers Catalog on Host
         ListItem() {
-          Row() {
-            OrbitSectionHeader({ title: $r('app.string.settings_agents_providers_section') })
-            Blank()
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            Column() {
+              OrbitSectionHeader({ title: $r('app.string.settings_agents_providers_section') })
+            }
+            .layoutWeight(1)
             if (this.resolvedHostId().length > 0) {
               ForEach(
                 [this.currentAgentsActionBinding('providers_refresh')],
@@ -1360,8 +1364,10 @@ export struct OrbitSettingsAgentsModelsPage {
         // ACP Registry
         ListItem() {
           Row({ space: OrbitTokens.SPACE_XS }) {
-            OrbitSectionHeader({ title: $r('app.string.settings_acp_registry_section') })
-            Blank()
+            Column() {
+              OrbitSectionHeader({ title: $r('app.string.settings_acp_registry_section') })
+            }
+            .layoutWeight(1)
             ForEach(
               [this.currentAgentsActionBinding('acp_refresh')],
               (ctrl: OrbitSettingsControlBinding) => {
@@ -1671,7 +1677,8 @@ export struct OrbitSettingsAgentsModelsPage {
           : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       .onScrollStart(() => {
         dismissHarmonyKeyboard(this.getUIContext());
       })
@@ -2142,9 +2149,11 @@ export struct OrbitSettingsPermissionsGuardianPage {
 
         // Guardian Policy
         ListItem() {
-          Row() {
-            OrbitSectionHeader({ title: $r('app.string.settings_guardian_section') })
-            Blank()
+          Row({ space: OrbitTokens.SPACE_SM }) {
+            Column() {
+              OrbitSectionHeader({ title: $r('app.string.settings_guardian_section') })
+            }
+            .layoutWeight(1)
             ForEach(
               [this.currentPermActionBinding('perm_refresh')],
               (ctrl: OrbitSettingsControlBinding) => {
@@ -2250,7 +2259,7 @@ export struct OrbitSettingsPermissionsGuardianPage {
                               )
                             )
                             .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                            .padding({ left: 10, right: 10 })
+                            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
                             .enabled(!this.savingGuardian)
                             .accessibilityText(
                               lvl === 'low'
@@ -2362,9 +2371,11 @@ export struct OrbitSettingsPermissionsGuardianPage {
 
           // Permission Rules
           ListItem() {
-            Row() {
-              OrbitSectionHeader({ title: $r('app.string.settings_rules_section') })
-              Blank()
+            Row({ space: OrbitTokens.SPACE_SM }) {
+              Column() {
+                OrbitSectionHeader({ title: $r('app.string.settings_rules_section') })
+              }
+              .layoutWeight(1)
               ForEach(
                 [this.currentPermActionBinding('rules_toggle_add')],
                 (ctrl: OrbitSettingsControlBinding) => {
@@ -2604,7 +2615,8 @@ export struct OrbitSettingsPermissionsGuardianPage {
           : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       .onScrollStart(() => {
         dismissHarmonyKeyboard(this.getUIContext());
       })
@@ -3262,7 +3274,8 @@ export struct OrbitSettingsUsageQuotasPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     }
     .title($r('app.string.settings_item_usage_quotas'))
     .backgroundColor(this.store.palette.drawer)

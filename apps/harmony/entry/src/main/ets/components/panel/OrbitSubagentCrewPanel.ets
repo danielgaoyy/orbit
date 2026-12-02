@@ -13,6 +13,7 @@ import {
   encodeSidePanelKeyTuple
 } from '../../model/stores/OrbitSidePanelStore';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitInputSubhead,
@@ -445,7 +446,8 @@ export struct OrbitSubagentCrewPanel {
           bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
         })
         .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.Spring)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       }
     }
     .width('100%')

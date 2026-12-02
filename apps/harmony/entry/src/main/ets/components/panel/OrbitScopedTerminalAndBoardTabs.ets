@@ -25,6 +25,7 @@ import {
   encodeSidePanelKeyTuple
 } from '../../model/stores/OrbitSidePanelStore';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
@@ -927,6 +928,8 @@ export struct OrbitScopedTerminalTabView {
           .height('100%')
           .cachedCount(8)
           .scrollBar(BarState.Off)
+          .edgeEffect(EdgeEffect.None)
+          .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
           .onScrollStart(() => {
             dismissHarmonyKeyboard(this.getUIContext());
           })
@@ -1607,7 +1610,6 @@ export struct OrbitScopedBoardTabView {
                 }
                 .width('100%')
               }
-              .width('100%')
               .padding(OrbitTokens.SPACE_SM)
               .margin({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
               .backgroundColor(this.store.palette.statusWarningSoft)
@@ -1631,15 +1633,15 @@ export struct OrbitScopedBoardTabView {
                 Row({ space: OrbitTokens.SPACE_XS }) {
                   Button($r('app.string.board_cas_reload_merge'), { type: ButtonType.Capsule, stateEffect: true })
                     .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.listCard))
-                    .height(30)
-                    .padding({ left: 10, right: 10 })
+                    .height(OrbitTokens.CONTROL_PILL_MD)
+                    .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
                     .onClick(() => {
                       this.resolveCasReloadAndMerge();
                     })
                   Button($r('app.string.board_cas_force_overwrite'), { type: ButtonType.Capsule, stateEffect: true })
                     .attributeModifier(orbitButtonMeta(this.store.palette.onAccent, this.store.palette.statusDanger))
-                    .height(30)
-                    .padding({ left: 10, right: 10 })
+                    .height(OrbitTokens.CONTROL_PILL_MD)
+                    .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
                     .enabled(!this.savingBoard)
                     .onClick(() => {
                       void this.saveBoard(true);
@@ -1647,7 +1649,6 @@ export struct OrbitScopedBoardTabView {
                 }
                 .width('100%')
               }
-              .width('100%')
               .padding(OrbitTokens.SPACE_SM)
               .margin({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
               .backgroundColor(this.store.palette.statusDangerSoft)
@@ -1704,6 +1705,8 @@ export struct OrbitScopedBoardTabView {
           .width('100%')
           .layoutWeight(1)
           .scrollBar(BarState.Auto)
+          .edgeEffect(EdgeEffect.None)
+          .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         }
       } else {
         List({ space: OrbitTokens.SPACE_SM }) {
@@ -1847,6 +1850,8 @@ export struct OrbitScopedBoardTabView {
           right: OrbitTokens.SPACE_MD,
           bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
         })
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       }
     }
     .width('100%')

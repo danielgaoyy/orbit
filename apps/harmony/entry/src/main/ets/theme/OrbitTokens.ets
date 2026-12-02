@@ -1,4 +1,4 @@
-import { ColorMetrics, CustomColors, CustomTheme } from '@kit.ArkUI';
+import { ColorMetrics, CustomColors, CustomTheme, LengthMetrics, SymbolGlyphModifier } from '@kit.ArkUI';
 import { common2D, drawing } from '@kit.ArkGraphics2D';
 import { orbitLogWarn } from '../model/OrbitLogger';
 
@@ -73,39 +73,57 @@ export function orbitTintColorFilter(hexColor: string): drawing.ColorFilter | un
 }
 
 export class OrbitTokens {
-  // HarmonyOS NEXT Typography Scale ($r('sys.float.*')) paired with Orbital Quiet Precision hierarchy
-  public static readonly FONT_TITLE_RES: Resource = $r('sys.float.Title_S');       // 20fp
-  public static readonly FONT_SUBTITLE_RES: Resource = $r('sys.float.Subtitle_M'); // 16fp
-  public static readonly FONT_BODY_RES: Resource = $r('sys.float.Body_L');         // 15-16fp reading
-  public static readonly FONT_SUBHEAD_RES: Resource = $r('sys.float.Body_M');      // 14fp interface
-  public static readonly FONT_META_RES: Resource = $r('sys.float.Body_S');         // 12fp meta
-  public static readonly FONT_CAPTION_RES: Resource = $r('sys.float.Caption_M');   // 10-11fp eyebrow
-
-  // Numeric equivalents strictly for Span / LengthMetrics APIs that require numeric fp
+  // Strict 4-size global typography scale (fp): 20 / 16 / 14 / 12
+  // Per-page budget (including popups/menus/sheets): at most 3 distinct sizes:
+  //   - Main Workspace, Settings, Personal Agent Setup: 20 / 14 / 12
+  //   - Modal Sheets: 16 / 14 / 12
+  //   - Sidebar, Briefing, Side Panel, Menus & Popovers: 14 / 12
   public static readonly FONT_TITLE: number = 20;
-  public static readonly FONT_BODY: number = 15;
-  public static readonly FONT_SUBHEAD: number = 13;
-  public static readonly FONT_META: number = 11;
+  public static readonly FONT_SHEET_TITLE: number = 16;
+  public static readonly FONT_BODY: number = 14;
+  public static readonly FONT_SUBHEAD: number = 14;
+  public static readonly FONT_META: number = 12;
+
+  // Aliases kept locked to the exact same 4 fp values so no OS/device float drift occurs
+  public static readonly FONT_TITLE_RES: number = OrbitTokens.FONT_TITLE;
+  public static readonly FONT_SUBTITLE_RES: number = OrbitTokens.FONT_SHEET_TITLE;
+  public static readonly FONT_BODY_RES: number = OrbitTokens.FONT_BODY;
+  public static readonly FONT_SUBHEAD_RES: number = OrbitTokens.FONT_SUBHEAD;
+  public static readonly FONT_META_RES: number = OrbitTokens.FONT_META;
+  public static readonly FONT_CAPTION_RES: number = OrbitTokens.FONT_META;
 
   public static readonly MAX_FONT_SCALE_CHROME: number = 1.45;
   public static readonly MAX_FONT_SCALE_BODY: number = 2.0;
 
   public static readonly FAMILY_MONO: string = 'HarmonyOS Sans Mono';
 
-  // Orbital Quiet Precision 4vp Spatial Grid
+  // Compact Popup / Menu / Popover Metrics (strictly on 4vp grid, proportional to 280vp sidebar)
+  public static readonly MENU_WIDTH_COMPACT: number = 184;
+  public static readonly MENU_WIDTH_STANDARD: number = 256;
+  public static readonly MENU_ITEM_HEIGHT: number = 36;
+  public static readonly MENU_ITEM_MIN_HEIGHT: number = 36;
+  public static readonly MENU_HEADER_FIRST_HEIGHT: number = 20;
+  public static readonly MENU_HEADER_HEIGHT: number = 24;
+  public static readonly MENU_ICON_SIZE: number = 15;
+  public static readonly MENU_END_ICON_SIZE: number = 13;
+
+  // Orbital Quiet Precision 4vp Spatial Grid (2vp micro strictly for 2-line optical stacks & dense code rows)
+  public static readonly SPACE_MICRO: number = 2;
   public static readonly SPACE_XS: number = 4;
   public static readonly SPACE_SM: number = 8;
   public static readonly SPACE_MD: number = 12;
   public static readonly SPACE_LG: number = 16;
+  public static readonly SPACE_SECTION: number = 20;
   public static readonly SPACE_XL: number = 24;
   public static readonly SPACE_XXL: number = 32;
 
-  // Canonical Motion Durations (ms) aligned with .interface-design/system.md
+  // Canonical Motion & Gesture Durations (ms) aligned with .interface-design/system.md
   public static readonly DUR_FAST: number = 110;
   public static readonly DUR_UI: number = 150;
   public static readonly DUR_OVERLAY: number = 190;
   public static readonly DUR_PANEL: number = 240;
   public static readonly DUR_EXIT: number = 130;
+  public static readonly LONG_PRESS_DURATION_MS: number = 300;
 
   // HarmonyOS Corner Radius Scale ($r('sys.float.corner_radius_level*'))
   public static readonly RADIUS_XS: Resource = $r('sys.float.corner_radius_level2');  // 4vp
@@ -115,11 +133,16 @@ export class OrbitTokens {
   public static readonly RADIUS_XL: Resource = $r('sys.float.corner_radius_level10'); // 20vp
   public static readonly RADIUS_XXL: Resource = $r('sys.float.corner_radius_level12'); // 24vp
 
-  // Touch Targets & Chrome Metrics (48vp primary / 40vp compact)
-  public static readonly HIT_MIN: number = 48;
+  // Touch Targets & Control Metrics (strictly on 4vp grid)
+  public static readonly CONTROL_PILL_SM: number = 28;
+  public static readonly CONTROL_PILL_MD: number = 32;
+  public static readonly CONTROL_SM: number = 36;
   public static readonly HIT_COMPACT: number = 40;
+  public static readonly HIT_MIN: number = 48;
+  public static readonly LIST_ROW_TWO_LINE_MIN: number = 56;
   public static readonly TOP_BAR_HEIGHT: number = 56;
   public static readonly DOT_SIZE: number = 6;
+  public static readonly DOT_SIZE_LG: number = 8;
   public static readonly HAIRLINE: number = 0.5;
 
   // Multi-Form-Factor & Foldable Breakpoints
@@ -307,20 +330,20 @@ export function resolveOrbitPalette(themeMode: string, systemIsDark: boolean): O
 // Centralized ArkUI V2 AttributeModifiers
 
 export class OrbitTextModifier implements AttributeModifier<TextAttribute> {
-  private readonly sizeRes: Resource;
+  private readonly sizeFp: number;
   private readonly color: ResourceColor;
   private readonly weight: FontWeight;
   private readonly mono: boolean;
   private readonly maxScale: number;
 
   constructor(
-    sizeRes: Resource,
+    sizeFp: number,
     color: ResourceColor,
     weight: FontWeight,
     mono: boolean = false,
     maxScale: number = OrbitTokens.MAX_FONT_SCALE_BODY
   ) {
-    this.sizeRes = sizeRes;
+    this.sizeFp = sizeFp;
     this.color = color;
     this.weight = weight;
     this.mono = mono;
@@ -328,7 +351,7 @@ export class OrbitTextModifier implements AttributeModifier<TextAttribute> {
   }
 
   applyNormalAttribute(instance: TextAttribute): void {
-    instance.fontSize(this.sizeRes);
+    instance.fontSize(this.sizeFp);
     instance.fontWeight(this.weight);
     instance.fontColor(this.color);
     instance.maxFontScale(this.maxScale);
@@ -339,18 +362,18 @@ export class OrbitTextModifier implements AttributeModifier<TextAttribute> {
 }
 
 export class OrbitButtonModifier implements AttributeModifier<ButtonAttribute> {
-  private readonly sizeRes: Resource;
+  private readonly sizeFp: number;
   private readonly fgColor: ResourceColor;
   private readonly bgColor: ResourceColor;
 
-  constructor(sizeRes: Resource, fgColor: ResourceColor, bgColor: ResourceColor) {
-    this.sizeRes = sizeRes;
+  constructor(sizeFp: number, fgColor: ResourceColor, bgColor: ResourceColor) {
+    this.sizeFp = sizeFp;
     this.fgColor = fgColor;
     this.bgColor = bgColor;
   }
 
   applyNormalAttribute(instance: ButtonAttribute): void {
-    instance.fontSize(this.sizeRes);
+    instance.fontSize(this.sizeFp);
     instance.fontWeight(FontWeight.Medium);
     instance.fontColor(this.fgColor);
     instance.backgroundColor(this.bgColor);
@@ -360,20 +383,20 @@ export class OrbitButtonModifier implements AttributeModifier<ButtonAttribute> {
 }
 
 export class OrbitInputModifier implements AttributeModifier<TextInputAttribute> {
-  private readonly sizeRes: Resource;
+  private readonly sizeFp: number;
   private readonly fgColor: ResourceColor;
   private readonly placeholderColor: ResourceColor;
   private readonly bgColor: ResourceColor;
   private readonly mono: boolean;
 
   constructor(
-    sizeRes: Resource,
+    sizeFp: number,
     fgColor: ResourceColor,
     placeholderColor: ResourceColor,
     bgColor: ResourceColor,
     mono: boolean = false
   ) {
-    this.sizeRes = sizeRes;
+    this.sizeFp = sizeFp;
     this.fgColor = fgColor;
     this.placeholderColor = placeholderColor;
     this.bgColor = bgColor;
@@ -381,10 +404,10 @@ export class OrbitInputModifier implements AttributeModifier<TextInputAttribute>
   }
 
   applyNormalAttribute(instance: TextInputAttribute): void {
-    instance.fontSize(this.sizeRes);
+    instance.fontSize(this.sizeFp);
     instance.fontColor(this.fgColor);
     instance.placeholderColor(this.placeholderColor);
-    instance.placeholderFont({ size: this.sizeRes });
+    instance.placeholderFont({ size: this.sizeFp });
     instance.backgroundColor(this.bgColor);
     instance.maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME);
     if (this.mono) {
@@ -403,13 +426,118 @@ export class OrbitComposerAreaModifier implements AttributeModifier<TextAreaAttr
   }
 
   applyNormalAttribute(instance: TextAreaAttribute): void {
-    instance.fontSize(OrbitTokens.FONT_BODY_RES);
+    instance.fontSize(OrbitTokens.FONT_BODY);
     instance.fontColor(this.fgColor);
     instance.placeholderColor(this.placeholderColor);
-    instance.placeholderFont({ size: OrbitTokens.FONT_BODY_RES });
+    instance.placeholderFont({ size: OrbitTokens.FONT_BODY });
     instance.backgroundColor(Color.Transparent);
     instance.maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY);
   }
+}
+
+export class OrbitMenuModifier implements AttributeModifier<MenuAttribute> {
+  private readonly menuWidth: number;
+  private readonly fgColor: ResourceColor;
+  private readonly dividerColor: ResourceColor;
+
+  constructor(menuWidth: number, fgColor: ResourceColor, dividerColor: ResourceColor) {
+    this.menuWidth = menuWidth;
+    this.fgColor = fgColor;
+    this.dividerColor = dividerColor;
+  }
+
+  applyNormalAttribute(instance: MenuAttribute): void {
+    instance.width(this.menuWidth);
+    instance.radius(OrbitTokens.RADIUS_MD);
+    instance.padding(OrbitTokens.SPACE_XS);
+    instance.font({ size: OrbitTokens.FONT_SUBHEAD, weight: FontWeight.Normal });
+    instance.fontColor(this.fgColor);
+    instance.menuItemGroupDivider({
+      strokeWidth: LengthMetrics.vp(OrbitTokens.HAIRLINE),
+      color: this.dividerColor,
+      startMargin: LengthMetrics.vp(OrbitTokens.SPACE_MD),
+      endMargin: LengthMetrics.vp(OrbitTokens.SPACE_MD)
+    });
+  }
+}
+
+export class OrbitMenuHeaderItemModifier implements AttributeModifier<MenuItemAttribute> {
+  private readonly isFirst: boolean;
+
+  constructor(isFirst: boolean = true) {
+    this.isFirst = isFirst;
+  }
+
+  applyNormalAttribute(instance: MenuItemAttribute): void {
+    instance.constraintSize({ minHeight: 0 });
+    instance.height(
+      this.isFirst ? OrbitTokens.MENU_HEADER_FIRST_HEIGHT : OrbitTokens.MENU_HEADER_HEIGHT
+    );
+    instance.padding(0);
+    instance.focusable(false);
+    instance.hitTestBehavior(HitTestMode.None);
+  }
+}
+
+export class OrbitMenuItemModifier implements AttributeModifier<MenuItemAttribute> {
+  private readonly contentColor: ResourceColor;
+  private readonly labelColor: ResourceColor;
+  private readonly fixedCompactHeight: boolean;
+
+  constructor(
+    contentColor: ResourceColor,
+    labelColor: ResourceColor,
+    fixedCompactHeight: boolean = true
+  ) {
+    this.contentColor = contentColor;
+    this.labelColor = labelColor;
+    this.fixedCompactHeight = fixedCompactHeight;
+  }
+
+  applyNormalAttribute(instance: MenuItemAttribute): void {
+    instance.contentFont({ size: OrbitTokens.FONT_SUBHEAD, weight: FontWeight.Normal });
+    instance.contentFontColor(this.contentColor);
+    instance.labelFont({ size: OrbitTokens.FONT_META, weight: FontWeight.Normal });
+    instance.labelFontColor(this.labelColor);
+    instance.constraintSize({ minHeight: OrbitTokens.MENU_ITEM_MIN_HEIGHT });
+    if (this.fixedCompactHeight) {
+      instance.height(OrbitTokens.MENU_ITEM_HEIGHT);
+    }
+  }
+}
+
+export function orbitCompactMenu(
+  palette: OrbitThemePalette,
+  menuWidth: number = OrbitTokens.MENU_WIDTH_COMPACT
+): OrbitMenuModifier {
+  return new OrbitMenuModifier(menuWidth, palette.fgPrimary, palette.hairline);
+}
+
+export function orbitMenuHeaderItem(isFirst: boolean = true): OrbitMenuHeaderItemModifier {
+  return new OrbitMenuHeaderItemModifier(isFirst);
+}
+
+export function orbitMenuItem(
+  palette: OrbitThemePalette,
+  contentColor?: ResourceColor,
+  fixedCompactHeight: boolean = true
+): OrbitMenuItemModifier {
+  return new OrbitMenuItemModifier(
+    contentColor ?? palette.fgPrimary,
+    palette.fgMuted,
+    fixedCompactHeight
+  );
+}
+
+export function orbitMenuSymbol(
+  symbol: Resource,
+  color: ResourceColor,
+  size: number = OrbitTokens.MENU_ICON_SIZE
+): SymbolGlyphModifier {
+  return new SymbolGlyphModifier(symbol)
+    .fontSize(size)
+    .renderingStrategy(SymbolRenderingStrategy.SINGLE)
+    .fontColor([color]);
 }
 
 export class OrbitSurfaceModifier implements AttributeModifier<CommonAttribute> {
@@ -445,7 +573,7 @@ const textModifierCache: Map<string, OrbitTextModifier> = new Map<string, OrbitT
 
 function cachedTextMod(
   tierKey: string,
-  sizeRes: Resource,
+  sizeFp: number,
   color: ResourceColor,
   weight: FontWeight,
   mono: boolean,
@@ -459,7 +587,7 @@ function cachedTextMod(
   if (existing !== undefined) {
     return existing;
   }
-  const mod = new OrbitTextModifier(sizeRes, color, weight, mono, maxScale);
+  const mod = new OrbitTextModifier(sizeFp, color, weight, mono, maxScale);
   textModifierCache.set(key, mod);
   return mod;
 }
@@ -468,53 +596,74 @@ export function orbitTextTitle(
   color: ResourceColor,
   weight: FontWeight = FontWeight.Bold
 ): OrbitTextModifier {
-  return cachedTextMod('title', OrbitTokens.FONT_TITLE_RES, color, weight, false, OrbitTokens.MAX_FONT_SCALE_CHROME);
+  return cachedTextMod('title', OrbitTokens.FONT_TITLE, color, weight, false, OrbitTokens.MAX_FONT_SCALE_CHROME);
+}
+
+export function orbitTextSheetTitle(
+  color: ResourceColor,
+  weight: FontWeight = FontWeight.Bold
+): OrbitTextModifier {
+  return cachedTextMod(
+    'sheet_title',
+    OrbitTokens.FONT_SHEET_TITLE,
+    color,
+    weight,
+    false,
+    OrbitTokens.MAX_FONT_SCALE_CHROME
+  );
 }
 
 export function orbitTextSubtitle(
   color: ResourceColor,
   weight: FontWeight = FontWeight.Medium
 ): OrbitTextModifier {
-  return cachedTextMod('subtitle', OrbitTokens.FONT_SUBTITLE_RES, color, weight, false, OrbitTokens.MAX_FONT_SCALE_CHROME);
+  return cachedTextMod(
+    'subtitle',
+    OrbitTokens.FONT_SHEET_TITLE,
+    color,
+    weight,
+    false,
+    OrbitTokens.MAX_FONT_SCALE_CHROME
+  );
 }
 
 export function orbitTextBody(
   color: ResourceColor,
   weight: FontWeight = FontWeight.Normal
 ): OrbitTextModifier {
-  return cachedTextMod('body', OrbitTokens.FONT_BODY_RES, color, weight, false, OrbitTokens.MAX_FONT_SCALE_BODY);
+  return cachedTextMod('body', OrbitTokens.FONT_BODY, color, weight, false, OrbitTokens.MAX_FONT_SCALE_BODY);
 }
 
 export function orbitTextSubhead(
   color: ResourceColor,
   weight: FontWeight = FontWeight.Normal
 ): OrbitTextModifier {
-  return cachedTextMod('subhead', OrbitTokens.FONT_SUBHEAD_RES, color, weight, false, OrbitTokens.MAX_FONT_SCALE_CHROME);
+  return cachedTextMod('subhead', OrbitTokens.FONT_SUBHEAD, color, weight, false, OrbitTokens.MAX_FONT_SCALE_CHROME);
 }
 
 export function orbitTextMeta(
   color: ResourceColor,
   weight: FontWeight = FontWeight.Normal
 ): OrbitTextModifier {
-  return cachedTextMod('meta', OrbitTokens.FONT_META_RES, color, weight, false, OrbitTokens.MAX_FONT_SCALE_CHROME);
+  return cachedTextMod('meta', OrbitTokens.FONT_META, color, weight, false, OrbitTokens.MAX_FONT_SCALE_CHROME);
 }
 
 export function orbitTextCaption(
   color: ResourceColor,
   weight: FontWeight = FontWeight.Normal
 ): OrbitTextModifier {
-  return cachedTextMod('caption', OrbitTokens.FONT_CAPTION_RES, color, weight, false, OrbitTokens.MAX_FONT_SCALE_CHROME);
+  return cachedTextMod('caption', OrbitTokens.FONT_META, color, weight, false, OrbitTokens.MAX_FONT_SCALE_CHROME);
 }
 
 export function orbitTextMono(
   color: ResourceColor,
   weight: FontWeight = FontWeight.Normal
 ): OrbitTextModifier {
-  return cachedTextMod('mono', OrbitTokens.FONT_META_RES, color, weight, true, OrbitTokens.MAX_FONT_SCALE_BODY);
+  return cachedTextMod('mono', OrbitTokens.FONT_META, color, weight, true, OrbitTokens.MAX_FONT_SCALE_BODY);
 }
 
 export function orbitSpanHeadingFont(level: number): Font {
-  const size = level <= 1 ? OrbitTokens.FONT_TITLE : (level === 2 ? 17 : OrbitTokens.FONT_BODY);
+  const size = level <= 1 ? OrbitTokens.FONT_TITLE : OrbitTokens.FONT_BODY;
   return {
     size: size,
     weight: FontWeight.Bold
@@ -570,14 +719,14 @@ export function orbitButtonSubhead(
   fgColor: ResourceColor,
   bgColor: ResourceColor
 ): OrbitButtonModifier {
-  return new OrbitButtonModifier(OrbitTokens.FONT_SUBHEAD_RES, fgColor, bgColor);
+  return new OrbitButtonModifier(OrbitTokens.FONT_SUBHEAD, fgColor, bgColor);
 }
 
 export function orbitButtonMeta(
   fgColor: ResourceColor,
   bgColor: ResourceColor
 ): OrbitButtonModifier {
-  return new OrbitButtonModifier(OrbitTokens.FONT_META_RES, fgColor, bgColor);
+  return new OrbitButtonModifier(OrbitTokens.FONT_META, fgColor, bgColor);
 }
 
 export function orbitInputSubhead(
@@ -585,7 +734,7 @@ export function orbitInputSubhead(
   placeholderColor: ResourceColor,
   bgColor: ResourceColor
 ): OrbitInputModifier {
-  return new OrbitInputModifier(OrbitTokens.FONT_SUBHEAD_RES, fgColor, placeholderColor, bgColor, false);
+  return new OrbitInputModifier(OrbitTokens.FONT_SUBHEAD, fgColor, placeholderColor, bgColor, false);
 }
 
 export function orbitInputMono(
@@ -593,7 +742,7 @@ export function orbitInputMono(
   placeholderColor: ResourceColor,
   bgColor: ResourceColor
 ): OrbitInputModifier {
-  return new OrbitInputModifier(OrbitTokens.FONT_META_RES, fgColor, placeholderColor, bgColor, true);
+  return new OrbitInputModifier(OrbitTokens.FONT_META, fgColor, placeholderColor, bgColor, true);
 }
 
 export function orbitComposerArea(
@@ -602,6 +751,11 @@ export function orbitComposerArea(
 ): OrbitComposerAreaModifier {
   return new OrbitComposerAreaModifier(fgColor, placeholderColor);
 }
+
+export const ORBIT_SHEET_NESTED_SCROLL: NestedScrollOptions = {
+  scrollForward: NestedScrollMode.PARENT_FIRST,
+  scrollBackward: NestedScrollMode.SELF_FIRST
+};
 
 export function orbitSurface(
   bg: ResourceColor,

@@ -18,6 +18,7 @@ import {
   OrbitTimelineItemModel
 } from '../../model/viewmodels/OrbitStageModels';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitInputSubhead,
@@ -253,7 +254,8 @@ struct OrbitScopedStageTurnList {
     .layoutWeight(1)
     .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
     .scrollBar(BarState.Auto)
-    .edgeEffect(EdgeEffect.Spring)
+    .edgeEffect(EdgeEffect.None)
+    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
   }
 }
 
@@ -528,7 +530,8 @@ export struct OrbitScopedSubagentTabView {
         .layoutWeight(1)
         .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
         .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.Spring)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       }
 
       if (this.effectiveChildAgentId !== null) {
@@ -541,7 +544,7 @@ export struct OrbitScopedSubagentTabView {
                 this.store.palette.recessed
               )
             )
-            .height(38)
+            .height(OrbitTokens.HIT_COMPACT)
             .borderRadius(OrbitTokens.RADIUS_XL)
             .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
             .layoutWeight(1)
@@ -560,8 +563,8 @@ export struct OrbitScopedSubagentTabView {
 
           Button('Steer', { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill))
-            .height(38)
-            .padding({ left: 12, right: 12 })
+            .height(OrbitTokens.HIT_COMPACT)
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
             .enabled(this.steerText.trim().length > 0)
             .onClick(() => {
               this.submitSteer();
@@ -907,6 +910,8 @@ export struct OrbitScopedBriefingTabView {
           right: OrbitTokens.SPACE_MD,
           bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
         })
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       }
     }
     .width('100%')

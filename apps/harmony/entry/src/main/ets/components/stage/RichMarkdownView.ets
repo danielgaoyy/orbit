@@ -729,8 +729,8 @@ export struct RichMarkdownView {
             }
             .alignItems(VerticalAlign.Center)
           }
-          .height(26)
-          .padding({ left: 8, right: 8 })
+          .height(OrbitTokens.CONTROL_PILL_SM)
+          .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
           .backgroundColor(this.store.palette.subtleSurface)
           .onClick(() => {
             this.store.openMathLightbox(
@@ -764,7 +764,12 @@ export struct RichMarkdownView {
         Row({ space: OrbitTokens.SPACE_SM }) {
           Text('公式')
             .attributeModifier(orbitTextMeta(this.store.palette.accentPrimary, FontWeight.Bold))
-            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+            .padding({
+              left: OrbitTokens.SPACE_SM,
+              right: OrbitTokens.SPACE_SM,
+              top: OrbitTokens.SPACE_XS,
+              bottom: OrbitTokens.SPACE_XS
+            })
             .backgroundColor(this.store.palette.accentPrimarySoft)
             .borderRadius(999)
 
@@ -838,7 +843,7 @@ export struct RichMarkdownView {
                         ? this.store.palette.statusDirect
                         : this.store.palette.fgMuted
                     ])
-                    .margin({ top: 3 })
+                    .margin({ top: OrbitTokens.SPACE_MICRO })
 
                   Column() {
                     OrbitQuotableSpanText({
@@ -856,7 +861,7 @@ export struct RichMarkdownView {
                   .layoutWeight(1)
                 }
                 .width('100%')
-                .padding({ left: Math.min(4, Math.max(0, blk.depth)) * 14 })
+                .padding({ left: Math.min(4, Math.max(0, blk.depth)) * OrbitTokens.SPACE_LG })
                 .alignItems(VerticalAlign.Top)
               } else {
                 Column() {
@@ -871,7 +876,7 @@ export struct RichMarkdownView {
                   })
                 }
                 .width('100%')
-                .padding({ left: Math.min(4, Math.max(0, blk.depth)) * 14 })
+                .padding({ left: Math.min(4, Math.max(0, blk.depth)) * OrbitTokens.SPACE_LG })
                 .alignItems(HorizontalAlign.Start)
               }
             } else if (blk.kind === 'block_quote') {
@@ -887,7 +892,7 @@ export struct RichMarkdownView {
                 })
               }
               .width('100%')
-              .padding({ left: OrbitTokens.SPACE_MD, top: 2, bottom: 2 })
+              .padding({ left: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
               .border({
                 width: { left: 3 },
                 color: this.store.palette.borderDefault

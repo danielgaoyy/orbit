@@ -1,13 +1,14 @@
 import { basenameOfPath } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitInputSubhead,
   orbitTextBody,
   orbitTextMeta,
-  orbitTextSubhead,
-  orbitTextTitle
+  orbitTextSheetTitle,
+  orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 
@@ -32,7 +33,7 @@ export struct SideQuestionSheet {
       Row({ space: OrbitTokens.SPACE_SM }) {
         Column({ space: 2 }) {
           Text('Side Question')
-            .attributeModifier(orbitTextTitle(this.store.palette.fgPrimary, FontWeight.Bold))
+            .attributeModifier(orbitTextSheetTitle(this.store.palette.fgPrimary, FontWeight.Bold))
           Text(`/btw · Ephemeral Q&A in ${basenameOfPath(this.store.activeCwd)}`)
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
             .maxLines(1)
@@ -145,7 +146,8 @@ export struct SideQuestionSheet {
       .width('100%')
       .layoutWeight(1)
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
 
       Row({ space: OrbitTokens.SPACE_SM }) {
         TextInput({ placeholder: 'Ask a quick side question…', text: this.questionDraft })

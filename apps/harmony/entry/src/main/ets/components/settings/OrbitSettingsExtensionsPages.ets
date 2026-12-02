@@ -8,6 +8,7 @@ import {
   nonBlankPath
 } from '../../model/OrbitTypes';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitTextMeta,
@@ -586,7 +587,8 @@ export struct OrbitSettingsMcpPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     }
     .title($r('app.string.settings_item_mcp'))
     .backgroundColor(this.store.palette.drawer)
@@ -946,7 +948,8 @@ export struct OrbitSettingsSkillsPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     }
     .title($r('app.string.settings_item_skills'))
     .backgroundColor(this.store.palette.drawer)
@@ -1609,7 +1612,8 @@ export struct OrbitSettingsMemoryPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     }
     .title($r('app.string.settings_item_memory'))
     .backgroundColor(this.store.palette.drawer)
@@ -2026,7 +2030,8 @@ export struct OrbitSettingsPluginsPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     }
     .title($r('app.string.settings_item_plugins'))
     .backgroundColor(this.store.palette.drawer)
@@ -2374,7 +2379,8 @@ export struct OrbitSettingsSandboxPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.None)
+      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     }
     .title($r('app.string.settings_item_sandbox'))
     .backgroundColor(this.store.palette.drawer)

@@ -22,6 +22,7 @@ import {
   encodeSidePanelKeyTuple
 } from '../../model/stores/OrbitSidePanelStore';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
@@ -936,6 +937,8 @@ export struct OrbitScopedAutomationsTabView {
     .width('100%')
     .layoutWeight(1)
     .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp) })
+    .edgeEffect(EdgeEffect.None)
+    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
   }
 
   @Builder
@@ -1100,6 +1103,8 @@ export struct OrbitScopedAutomationsTabView {
     .width('100%')
     .layoutWeight(1)
     .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp) })
+    .edgeEffect(EdgeEffect.None)
+    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
   }
 
   @Builder
@@ -1307,6 +1312,8 @@ export struct OrbitScopedAutomationsTabView {
     .width('100%')
     .layoutWeight(1)
     .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp) })
+    .edgeEffect(EdgeEffect.None)
+    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
   }
 
   @Builder
@@ -1516,6 +1523,8 @@ export struct OrbitScopedAutomationsTabView {
     .width('100%')
     .layoutWeight(1)
     .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp) })
+    .edgeEffect(EdgeEffect.None)
+    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
   }
 
   @Builder
@@ -1679,6 +1688,8 @@ export struct OrbitScopedAutomationsTabView {
     .width('100%')
     .layoutWeight(1)
     .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp) })
+    .edgeEffect(EdgeEffect.None)
+    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
   }
 
   build() {

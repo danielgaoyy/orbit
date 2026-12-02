@@ -31,6 +31,7 @@ import {
   isSameFileTarget
 } from '../../model/stores/OrbitSidePanelStore';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
@@ -44,7 +45,7 @@ import {
   resolveSemanticFileSymbol
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitDisclosureChevron, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 import { OrbitPullRefreshController } from '../settings/OrbitSettingsNavModel';
 import { RichMarkdownView } from '../stage/RichMarkdownView';
 
@@ -515,144 +516,177 @@ export struct OrbitScopedGitTabView {
   }
 
   @Builder
-  private renderFlatRow(row: FlatDiffRowDto) {
-    if (row.rowKind === 'file_header') {
-      Button({ type: ButtonType.Normal, stateEffect: true }) {
-        Row({ space: OrbitTokens.SPACE_XS }) {
-          SymbolGlyph(row.isCollapsed ? $r('sys.symbol.chevron_right') : $r('sys.symbol.chevron_down'))
-            .fontSize(12)
-            .fontColor([this.store.palette.fgMuted])
+  private renderScopedDiffList() {
+    List({ space: 0 }) {
+      Repeat<FlatDiffRowDto>(this.flatDiffRows)
+        .key((r: FlatDiffRowDto): string => r.key)
+        .templateId((r: FlatDiffRowDto): string => r.rowKind)
+        .template('file_header', (ri: RepeatItem<FlatDiffRowDto>) => {
+          ListItem() {
+            Button({ type: ButtonType.Normal, stateEffect: true }) {
+              Row({ space: OrbitTokens.SPACE_XS }) {
+                OrbitDisclosureChevron({
+                  expanded: !ri.item.isCollapsed,
+                  iconSize: 12,
+                  slotSize: 16,
+                  iconColor: this.store.palette.fgMuted
+                })
 
-          Text(row.filePath)
-            .attributeModifier(orbitTextMono(this.store.palette.fgPrimary, FontWeight.Bold))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
+                Text(ri.item.filePath)
+                  .attributeModifier(orbitTextMono(this.store.palette.fgPrimary, FontWeight.Bold))
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
 
-          if (row.additions > 0) {
-            Text(`+${row.additions}`)
-              .attributeModifier(orbitTextMeta(this.store.palette.statusDirect, FontWeight.Bold))
-          }
-          if (row.deletions > 0) {
-            Text(`-${row.deletions}`)
-              .attributeModifier(orbitTextMeta(this.store.palette.statusDanger, FontWeight.Bold))
-          }
+                if (ri.item.additions > 0) {
+                  Text(`+${ri.item.additions}`)
+                    .attributeModifier(orbitTextMeta(this.store.palette.statusDirect, FontWeight.Bold))
+                }
+                if (ri.item.deletions > 0) {
+                  Text(`-${ri.item.deletions}`)
+                    .attributeModifier(orbitTextMeta(this.store.palette.statusDanger, FontWeight.Bold))
+                }
 
-          if (!this.stagedMode) {
-            Button($r('app.string.git_discard'), { type: ButtonType.Capsule, stateEffect: true })
-              .attributeModifier(
-                orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft)
-              )
-              .height(26)
-              .padding({ left: 8, right: 8 })
-              .enabled(!this.writeBusy)
-              .onClick(() => {
-                const targetPath = this.resolveRowActionPath(row.filePath);
-                this.openDiscardConfirmForFile(targetPath);
-              })
-          }
+                if (!this.stagedMode) {
+                  Button($r('app.string.git_discard'), { type: ButtonType.Capsule, stateEffect: true })
+                    .attributeModifier(
+                      orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft)
+                    )
+                    .height(26)
+                    .padding({ left: 8, right: 8 })
+                    .enabled(!this.writeBusy)
+                    .onClick(() => {
+                      const targetPath = this.resolveRowActionPath(ri.item.filePath);
+                      this.openDiscardConfirmForFile(targetPath);
+                    })
+                }
 
-          Button(
-            this.stagedMode ? $r('app.string.git_unstage') : $r('app.string.git_stage'),
-            { type: ButtonType.Capsule, stateEffect: true }
-          )
-            .attributeModifier(
-              orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft)
-            )
-            .height(26)
-            .padding({ left: 8, right: 8 })
-            .enabled(!this.writeBusy)
-            .onClick(() => {
-              const targetPath = this.resolveRowActionPath(row.filePath);
-              if (this.stagedMode) {
-                void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
-                  this.store.gitUnstageScopedPaths(h, c, [targetPath], false)
-                );
-              } else {
-                void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
-                  this.store.gitStageScopedPaths(h, c, [targetPath], false)
-                );
+                Button(
+                  this.stagedMode ? $r('app.string.git_unstage') : $r('app.string.git_stage'),
+                  { type: ButtonType.Capsule, stateEffect: true }
+                )
+                  .attributeModifier(
+                    orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.accentPrimarySoft)
+                  )
+                  .height(26)
+                  .padding({ left: 8, right: 8 })
+                  .enabled(!this.writeBusy)
+                  .onClick(() => {
+                    const targetPath = this.resolveRowActionPath(ri.item.filePath);
+                    if (this.stagedMode) {
+                      void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
+                        this.store.gitUnstageScopedPaths(h, c, [targetPath], false)
+                      );
+                    } else {
+                      void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
+                        this.store.gitStageScopedPaths(h, c, [targetPath], false)
+                      );
+                    }
+                  })
               }
+              .width('100%')
+              .alignItems(VerticalAlign.Center)
+            }
+            .width('100%')
+            .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
+            .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+            .margin({ top: OrbitTokens.SPACE_XS })
+            .backgroundColor(this.store.palette.listCard)
+            .borderRadius(OrbitTokens.RADIUS_MD)
+            .onClick(() => {
+              dismissHarmonyKeyboard(this.getUIContext());
+              this.toggleFileCollapsed(ri.item.filePath);
             })
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-      }
-      .width('100%')
-      .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
-      .margin({ top: OrbitTokens.SPACE_XS })
-      .backgroundColor(this.store.palette.listCard)
-      .borderRadius(OrbitTokens.RADIUS_MD)
-      .onClick(() => {
-        dismissHarmonyKeyboard(this.getUIContext());
-        this.toggleFileCollapsed(row.filePath);
-      })
-    } else if (row.rowKind === 'show_more') {
-      Button({ type: ButtonType.Normal, stateEffect: true }) {
-        Row({ space: OrbitTokens.SPACE_XS }) {
-          Text(`Show all ${row.totalLineCount} lines`)
-            .attributeModifier(orbitTextMeta(this.store.palette.accentPrimary, FontWeight.Medium))
-          Text(`(+${row.hiddenLineCount} more)`)
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-        }
-      }
-      .width('100%')
-      .constraintSize({ minHeight: 36 })
-      .backgroundColor(this.store.palette.subtleSurface)
-      .borderRadius(OrbitTokens.RADIUS_MD)
-      .margin({ top: 2, bottom: OrbitTokens.SPACE_XS })
-      .onClick(() => {
-        this.expandAllLinesForFile(row.filePath);
-      })
-    } else if (row.line !== null) {
-      Row() {
-        Text() {
-          Span(this.formatLineGutter(row.line))
-            .font(orbitSpanMonoFont())
-            .fontColor(this.store.palette.fgMuted)
-          Span(
-            row.line.kind === 'added'
-              ? '+ '
-              : (row.line.kind === 'removed'
-                ? '- '
-                : (row.line.kind === 'hunk_header' || row.line.kind === 'meta' ? '' : '  '))
-          )
-            .font(orbitSpanMonoFont(FontWeight.Bold))
-            .fontColor(
-              row.line.kind === 'added'
-                ? this.store.palette.statusDirect
-                : (row.line.kind === 'removed' ? this.store.palette.statusDanger : this.store.palette.fgMuted)
-            )
-          Span(row.line.content)
-            .font(orbitSpanMonoFont())
-            .fontColor(
-              row.line.kind === 'added'
-                ? this.store.palette.statusDirect
-                : (row.line.kind === 'removed'
-                  ? this.store.palette.statusDanger
-                  : (row.line.kind === 'hunk_header' || row.line.kind === 'meta'
-                    ? this.store.palette.accentPrimary
-                    : this.store.palette.fgPrimary))
-            )
-        }
-        .copyOption(CopyOptions.LocalDevice)
-        .width('100%')
-      }
-      .width('100%')
-      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 2, bottom: 2 })
-      .backgroundColor(
-        row.line.kind === 'added'
-          ? this.store.palette.diffAddedBg
-          : (row.line.kind === 'removed' ? this.store.palette.diffRemovedBg : this.store.palette.code)
-      )
-      .onClick(() => {
-        const ln = row.line;
-        if (ln !== null && ln.kind !== 'meta' && ln.kind !== 'hunk_header') {
-          this.store.quoteDiffLineIntoComposer(this.resolveRowActionPath(row.filePath), ln);
-        }
-      })
+          }
+        })
+        .template('show_more', (ri: RepeatItem<FlatDiffRowDto>) => {
+          ListItem() {
+            Button({ type: ButtonType.Normal, stateEffect: true }) {
+              Row({ space: OrbitTokens.SPACE_XS }) {
+                Text(`Show all ${ri.item.totalLineCount} lines`)
+                  .attributeModifier(orbitTextMeta(this.store.palette.accentPrimary, FontWeight.Medium))
+                Text(`(+${ri.item.hiddenLineCount} more)`)
+                  .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+              }
+            }
+            .width('100%')
+            .constraintSize({ minHeight: 36 })
+            .backgroundColor(this.store.palette.subtleSurface)
+            .borderRadius(OrbitTokens.RADIUS_MD)
+            .margin({ top: 2, bottom: OrbitTokens.SPACE_XS })
+            .onClick(() => {
+              this.expandAllLinesForFile(ri.item.filePath);
+            })
+          }
+        })
+        .template('diff_line', (ri: RepeatItem<FlatDiffRowDto>) => {
+          ListItem() {
+            if (ri.item.line !== null) {
+              Row() {
+                Text() {
+                  Span(this.formatLineGutter(ri.item.line))
+                    .font(orbitSpanMonoFont())
+                    .fontColor(this.store.palette.fgMuted)
+                  Span(
+                    ri.item.line.kind === 'added'
+                      ? '+ '
+                      : (ri.item.line.kind === 'removed'
+                        ? '- '
+                        : (ri.item.line.kind === 'hunk_header' || ri.item.line.kind === 'meta' ? '' : '  '))
+                  )
+                    .font(orbitSpanMonoFont(FontWeight.Bold))
+                    .fontColor(
+                      ri.item.line.kind === 'added'
+                        ? this.store.palette.statusDirect
+                        : (ri.item.line.kind === 'removed' ? this.store.palette.statusDanger : this.store.palette.fgMuted)
+                    )
+                  Span(ri.item.line.content)
+                    .font(orbitSpanMonoFont())
+                    .fontColor(
+                      ri.item.line.kind === 'added'
+                        ? this.store.palette.statusDirect
+                        : (ri.item.line.kind === 'removed'
+                          ? this.store.palette.statusDanger
+                          : (ri.item.line.kind === 'hunk_header' || ri.item.line.kind === 'meta'
+                            ? this.store.palette.accentPrimary
+                            : this.store.palette.fgPrimary))
+                    )
+                }
+                .copyOption(CopyOptions.LocalDevice)
+                .width('100%')
+              }
+              .width('100%')
+              .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM, top: 2, bottom: 2 })
+              .backgroundColor(
+                ri.item.line.kind === 'added'
+                  ? this.store.palette.diffAddedBg
+                  : (ri.item.line.kind === 'removed' ? this.store.palette.diffRemovedBg : this.store.palette.code)
+              )
+              .onClick(() => {
+                const ln = ri.item.line;
+                if (ln !== null && ln.kind !== 'meta' && ln.kind !== 'hunk_header') {
+                  this.store.quoteDiffLineIntoComposer(this.resolveRowActionPath(ri.item.filePath), ln);
+                }
+              })
+            }
+          }
+        })
+        .each((_ri: RepeatItem<FlatDiffRowDto>) => {
+          ListItem() {}
+        })
+        .virtualScroll({ totalCount: this.flatDiffRows.length })
     }
+    .width('100%')
+    .height('100%')
+    .cachedCount(8)
+    .padding({
+      left: OrbitTokens.SPACE_MD,
+      right: OrbitTokens.SPACE_MD,
+      bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
+    })
+    .scrollBar(BarState.Auto)
+    .edgeEffect(EdgeEffect.None)
+    .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
   }
 
   build() {
@@ -879,8 +913,8 @@ export struct OrbitScopedGitTabView {
               })
             Button($r('app.string.git_rebase_abort'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.listCard))
-              .height(30)
-              .padding({ left: 10, right: 10 })
+              .height(OrbitTokens.CONTROL_PILL_MD)
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
               .enabled(!this.writeBusy)
               .onClick(() => {
                 void this.runScopedWrite((h: string, c: string): Promise<boolean> =>
@@ -890,7 +924,6 @@ export struct OrbitScopedGitTabView {
           }
           .width('100%')
         }
-        .width('100%')
         .padding(OrbitTokens.SPACE_SM)
         .margin({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
         .backgroundColor(this.store.palette.statusDangerSoft)
@@ -990,7 +1023,6 @@ export struct OrbitScopedGitTabView {
           .width('100%')
           .alignItems(VerticalAlign.Center)
         }
-        .width('100%')
         .padding(OrbitTokens.SPACE_SM)
         .margin({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
         .backgroundColor(this.store.palette.statusDangerSoft)
@@ -1405,23 +1437,28 @@ export struct OrbitScopedGitTabView {
         .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
       }
 
-      Search({ value: this.filterQuery, placeholder: $r('app.string.git_filter_changed_placeholder') })
-        .width('100%')
-        .constraintSize({ minHeight: 36 })
-        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-        .backgroundColor(this.store.palette.recessed)
-        .fontColor(this.store.palette.fgPrimary)
-        .placeholderColor(this.store.palette.fgMuted)
-        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-        .onFocus(() => {
-          this.store.shellStore.setTextInputFocused(true);
-        })
-        .onBlur(() => {
-          this.store.shellStore.setTextInputFocused(false);
-        })
-        .onChange((val: string) => {
-          this.filterQuery = val;
-        })
+      Row() {
+        Search({ value: this.filterQuery, placeholder: $r('app.string.git_filter_changed_placeholder') })
+          .width('100%')
+          .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
+          .backgroundColor(this.store.palette.recessed)
+          .fontColor(this.store.palette.fgPrimary)
+          .placeholderColor(this.store.palette.fgMuted)
+          .textFont({ size: OrbitTokens.FONT_SUBHEAD })
+          .placeholderFont({ size: OrbitTokens.FONT_SUBHEAD })
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .onFocus(() => {
+            this.store.shellStore.setTextInputFocused(true);
+          })
+          .onBlur(() => {
+            this.store.shellStore.setTextInputFocused(false);
+          })
+          .onChange((val: string) => {
+            this.filterQuery = val;
+          })
+      }
+      .width('100%')
+      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
 
       Refresh({ refreshing: $$this.isRefreshing }) {
         if (this.diffModeState === 'loading' && this.flatDiffRows.length === 0) {
@@ -1492,30 +1529,12 @@ export struct OrbitScopedGitTabView {
           .height('100%')
           .alignItems(HorizontalAlign.Center)
         } else {
-          List({ space: 0 }) {
-            Repeat<FlatDiffRowDto>(this.flatDiffRows)
-              .each((ri: RepeatItem<FlatDiffRowDto>) => {
-                ListItem() {
-                  this.renderFlatRow(ri.item)
-                }
-              })
-              .key((r: FlatDiffRowDto): string => r.key)
-              .virtualScroll()
-          }
-          .width('100%')
-          .height('100%')
-          .cachedCount(8)
-          .padding({
-            left: OrbitTokens.SPACE_MD,
-            right: OrbitTokens.SPACE_MD,
-            bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
-          })
-          .scrollBar(BarState.Auto)
-          .edgeEffect(EdgeEffect.Spring)
+          this.renderScopedDiffList()
         }
       }
       .width('100%')
       .layoutWeight(1)
+      .pullToRefresh(this.store.shellStore.breakpoint !== 'sm')
       .onRefreshing(() => {
         this.handlePullRefresh();
       })
@@ -1746,29 +1765,34 @@ export struct OrbitScopedFilesTabView {
           .width('100%')
           .alignItems(VerticalAlign.Center)
         }
-        .width('100%')
         .padding(OrbitTokens.SPACE_SM)
         .margin({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
         .borderRadius(OrbitTokens.RADIUS_MD)
         .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
       }
 
-      Search({ value: this.query, placeholder: $r('app.string.files_filter_placeholder') })
-        .width('100%')
-        .height(36)
-        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-        .backgroundColor(this.store.palette.recessed)
-        .fontColor(this.store.palette.fgPrimary)
-        .placeholderColor(this.store.palette.fgMuted)
-        .onFocus(() => {
-          this.store.shellStore.setTextInputFocused(true);
-        })
-        .onBlur(() => {
-          this.store.shellStore.setTextInputFocused(false);
-        })
-        .onChange((val: string) => {
-          this.query = val;
-        })
+      Row() {
+        Search({ value: this.query, placeholder: $r('app.string.files_filter_placeholder') })
+          .width('100%')
+          .height(OrbitTokens.CONTROL_SM)
+          .backgroundColor(this.store.palette.recessed)
+          .fontColor(this.store.palette.fgPrimary)
+          .placeholderColor(this.store.palette.fgMuted)
+          .textFont({ size: OrbitTokens.FONT_SUBHEAD })
+          .placeholderFont({ size: OrbitTokens.FONT_SUBHEAD })
+          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+          .onFocus(() => {
+            this.store.shellStore.setTextInputFocused(true);
+          })
+          .onBlur(() => {
+            this.store.shellStore.setTextInputFocused(false);
+          })
+          .onChange((val: string) => {
+            this.query = val;
+          })
+      }
+      .width('100%')
+      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
 
       if (this.filteredFiles.length === 0) {
         Column({ space: OrbitTokens.SPACE_SM }) {
@@ -1847,7 +1871,8 @@ export struct OrbitScopedFilesTabView {
           bottom: Math.max(OrbitTokens.SPACE_MD, this.store.safeBottomVp)
         })
         .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.Spring)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       }
     }
     .width('100%')
@@ -2487,7 +2512,6 @@ export struct OrbitScopedFileViewerTabView {
               void this.handleDelete();
             })
         }
-        .width('100%')
         .padding(OrbitTokens.SPACE_SM)
         .margin({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
         .backgroundColor(this.store.palette.statusDangerSoft)
@@ -2503,8 +2527,8 @@ export struct OrbitScopedFileViewerTabView {
           Row({ space: OrbitTokens.SPACE_XS }) {
             Button($r('app.string.files_reload_disk'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.listCard))
-              .height(28)
-              .padding({ left: 10, right: 10 })
+              .height(OrbitTokens.CONTROL_PILL_SM)
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
               .enabled(!this.saving)
               .onClick(() => {
                 this.editing = false;
@@ -2514,8 +2538,8 @@ export struct OrbitScopedFileViewerTabView {
               })
             Button($r('app.string.files_overwrite_anyway'), { type: ButtonType.Capsule, stateEffect: true })
               .attributeModifier(orbitButtonMeta(this.store.palette.onAccent, this.store.palette.statusDanger))
-              .height(28)
-              .padding({ left: 10, right: 10 })
+              .height(OrbitTokens.CONTROL_PILL_SM)
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
               .enabled(!this.saving)
               .onClick(() => {
                 void this.saveFile(true);
@@ -2523,7 +2547,6 @@ export struct OrbitScopedFileViewerTabView {
           }
           .width('100%')
         }
-        .width('100%')
         .padding(OrbitTokens.SPACE_SM)
         .margin({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
         .backgroundColor(this.store.palette.statusDangerSoft)
@@ -2626,6 +2649,8 @@ export struct OrbitScopedFileViewerTabView {
         .width('100%')
         .layoutWeight(1)
         .scrollBar(BarState.Auto)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       } else if (this.effectiveHighlightedLines().length > 0) {
         Column({ space: 0 }) {
           if (this.chunkConflictError) {
@@ -2795,6 +2820,8 @@ export struct OrbitScopedFileViewerTabView {
           })
           .backgroundColor(this.store.palette.code)
           .scrollBar(BarState.Auto)
+          .edgeEffect(EdgeEffect.None)
+          .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         }
         .width('100%')
         .layoutWeight(1)
@@ -2909,6 +2936,8 @@ export struct OrbitScopedFileViewerTabView {
           .layoutWeight(1)
           .backgroundColor(this.store.palette.code)
           .scrollBar(BarState.Auto)
+          .edgeEffect(EdgeEffect.None)
+          .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         }
         .width('100%')
         .layoutWeight(1)

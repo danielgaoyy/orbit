@@ -298,7 +298,7 @@ export struct ComposerGoalShelf {
                 this.store.palette.code
               )
             )
-            .height(36)
+            .height(OrbitTokens.CONTROL_SM)
             .borderRadius(OrbitTokens.RADIUS_SM)
             .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
             .onChange((val: string) => {
@@ -313,7 +313,7 @@ export struct ComposerGoalShelf {
             .backgroundColor(this.store.palette.code)
             .borderRadius(OrbitTokens.RADIUS_SM)
             .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .constraintSize({ minHeight: 60, maxHeight: 110 })
+            .constraintSize({ minHeight: 60, maxHeight: 112 })
             .padding(OrbitTokens.SPACE_XS)
             .onChange((val: string) => {
               this.editCriteriaText = val;
@@ -325,8 +325,8 @@ export struct ComposerGoalShelf {
               .attributeModifier(
                 orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface)
               )
-              .height(30)
-              .padding({ left: 10, right: 10 })
+              .height(OrbitTokens.CONTROL_PILL_MD)
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
               .onClick(() => {
                 this.cancelEditing();
               })
@@ -334,8 +334,8 @@ export struct ComposerGoalShelf {
               .attributeModifier(
                 orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
               )
-              .height(30)
-              .padding({ left: 12, right: 12 })
+              .height(OrbitTokens.CONTROL_PILL_MD)
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
               .enabled(!this.savingEdit && this.editObjective.trim().length > 0)
               .onClick(() => {
                 void this.saveGoalEdits(goal);
@@ -393,8 +393,8 @@ export struct ComposerGoalShelf {
                 .attributeModifier(
                   orbitButtonMeta(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
                 )
-                .height(30)
-                .padding({ left: 10, right: 10 })
+                .height(OrbitTokens.CONTROL_PILL_MD)
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
                 .onClick(() => {
                   void this.store.controlGoalRun(goal.goal_id, 'resume');
                 })
@@ -403,8 +403,8 @@ export struct ComposerGoalShelf {
                 .attributeModifier(
                   orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
                 )
-                .height(30)
-                .padding({ left: 10, right: 10 })
+                .height(OrbitTokens.CONTROL_PILL_MD)
+                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
                 .onClick(() => {
                   void this.store.controlGoalRun(goal.goal_id, 'pause');
                 })
@@ -414,8 +414,8 @@ export struct ComposerGoalShelf {
               .attributeModifier(
                 orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft)
               )
-              .height(30)
-              .padding({ left: 10, right: 10 })
+              .height(OrbitTokens.CONTROL_PILL_MD)
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
               .onClick(() => {
                 void this.store.controlGoalRun(goal.goal_id, 'cancel');
               })
@@ -424,8 +424,8 @@ export struct ComposerGoalShelf {
               .attributeModifier(
                 orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface)
               )
-              .height(30)
-              .padding({ left: 10, right: 10 })
+              .height(OrbitTokens.CONTROL_PILL_MD)
+              .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
               .onClick(() => {
                 this.beginEditing(goal);
               })
@@ -455,9 +455,9 @@ export struct ComposerGoalShelf {
         // Phone compact single-line capsule header
         Row({ space: OrbitTokens.SPACE_XS }) {
           Row()
-            .width(7)
-            .height(7)
-            .borderRadius(3.5)
+            .width(OrbitTokens.DOT_SIZE_LG)
+            .height(OrbitTokens.DOT_SIZE_LG)
+            .borderRadius(4)
             .backgroundColor(this.statusDotColor(this.shelfState.visibleGoal.status))
 
           Text(this.statusLabel(this.shelfState.visibleGoal.status))
@@ -504,8 +504,8 @@ export struct ComposerGoalShelf {
               .fontSize(11)
               .fontColor([this.store.palette.iconSecondary])
           }
-          .width(26)
-          .height(26)
+          .width(OrbitTokens.CONTROL_PILL_SM)
+          .height(OrbitTokens.CONTROL_PILL_SM)
           .padding(0)
           .backgroundColor(Color.Transparent)
           .accessibilityText('Dismiss goal shelf')
@@ -514,7 +514,7 @@ export struct ComposerGoalShelf {
           })
         }
         .width('100%')
-        .constraintSize({ minHeight: 36 })
+        .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
         .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_XS })
         .alignItems(VerticalAlign.Center)
         .onClick(() => {

@@ -6,6 +6,7 @@ import {
 import { OrbitStageTurnModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitTokens, orbitTextMeta, orbitTextMono } from '../../theme/OrbitTokens';
+import { OrbitDisclosureChevron } from '../common/OrbitCommonControls';
 
 @ComponentV2
 export struct StageChangesBar {
@@ -40,16 +41,22 @@ export struct StageChangesBar {
             .fontSize(13)
             .fontColor([this.store.palette.iconSecondary])
 
-          Text(
-            this.turn.turnDiffs.length === 1
-              ? (stripWorkspacePrefix(this.turn.turnDiffs[0].path, this.store.activeCwd) ||
-                basenameOfPath(this.turn.turnDiffs[0].path))
-              : `${this.turn.turnDiffs.length} files changed`
-          )
-            .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
+          if (this.turn.turnDiffs.length === 1) {
+            Text(
+              stripWorkspacePrefix(this.turn.turnDiffs[0].path, this.store.activeCwd) ||
+                basenameOfPath(this.turn.turnDiffs[0].path)
+            )
+              .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          } else {
+            Text($r('app.string.stage_files_changed', this.turn.turnDiffs.length))
+              .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
 
           if (this.totalAdditions > 0) {
             Text(`+${this.totalAdditions}`)
@@ -60,16 +67,21 @@ export struct StageChangesBar {
               .attributeModifier(orbitTextMono(this.store.palette.statusDanger, FontWeight.Medium))
           }
 
-          SymbolGlyph(
-            this.turn.turnDiffs.length > 1 && this.turn.changesExpanded
-              ? $r('sys.symbol.chevron_down')
-              : $r('sys.symbol.chevron_right')
-          )
-            .fontSize(12)
-            .fontColor([this.store.palette.fgMuted])
+          if (this.turn.turnDiffs.length === 1) {
+            Text($r('app.string.stage_review_changes'))
+              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+              .flexShrink(0)
+          }
+
+          OrbitDisclosureChevron({
+            expanded: this.turn.turnDiffs.length > 1 && this.turn.changesExpanded,
+            iconSize: 12,
+            slotSize: 16,
+            iconColor: this.store.palette.fgMuted
+          })
         }
         .width('100%')
-        .constraintSize({ minHeight: 36 })
+        .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
         .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
         .backgroundColor(this.store.palette.subtleSurface)
         .borderRadius(OrbitTokens.RADIUS_MD)
@@ -93,7 +105,7 @@ export struct StageChangesBar {
         })
 
         if (this.turn.turnDiffs.length > 1 && this.turn.changesExpanded) {
-          Column({ space: 4 }) {
+          Column({ space: OrbitTokens.SPACE_XS }) {
             ForEach(
               this.turn.turnDiffs,
               (diff: TurnFileDiffSummaryDto) => {
@@ -114,7 +126,7 @@ export struct StageChangesBar {
                   }
                 }
                 .width('100%')
-                .constraintSize({ minHeight: 34 })
+                .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
                 .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
                 .backgroundColor(this.store.palette.listCard)
                 .borderRadius(OrbitTokens.RADIUS_SM)

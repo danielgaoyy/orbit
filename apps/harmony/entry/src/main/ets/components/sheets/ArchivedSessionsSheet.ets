@@ -7,11 +7,12 @@ import {
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
+  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitTextMeta,
-  orbitTextSubhead,
-  orbitTextTitle
+  orbitTextSheetTitle,
+  orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import {
   OrbitAgentListItem,
@@ -87,7 +88,7 @@ export struct ArchivedSessionsSheet {
       Row({ space: OrbitTokens.SPACE_SM }) {
         Column({ space: 2 }) {
           Text('Archived Sessions')
-            .attributeModifier(orbitTextTitle(this.store.palette.fgPrimary, FontWeight.Bold))
+            .attributeModifier(orbitTextSheetTitle(this.store.palette.fgPrimary, FontWeight.Bold))
           Text(`${this.archivedList.length} archived on current host`)
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
         }
@@ -142,7 +143,8 @@ export struct ArchivedSessionsSheet {
         .width('100%')
         .layoutWeight(1)
         .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.Spring)
+        .edgeEffect(EdgeEffect.None)
+        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
       }
     }
     .width('100%')

@@ -9338,7 +9338,7 @@ impl OrbitStore {
             params![agent_id, queue_id, message_id],
         )?;
         let removed_rows = tx.execute(
-            "DELETE FROM agent_prompt_queue WHERE agent_id = ?1 AND queue_id = ?2",
+            "DELETE FROM agent_queued_prompts WHERE agent_id = ?1 AND queue_id = ?2",
             params![agent_id, queue_id],
         )?;
         tx.commit()?;
@@ -22636,5 +22636,162 @@ mod tests {
         assert_eq!(source_op_id, "op_legacy_fast");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_queued_prompt_and_cancel_unverified_dispatch_deletes_unsent_and_protects_delivered() {
+        let store = OrbitStore::open_in_memory().expect("mem");
+        let base = Utc::now();
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_qdel".into(),
+                title: "WS".into(),
+                cwd: "/tmp".into(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: base,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("ws");
+        store
+            .upsert_agent(
+                &AgentSummary {
+                    agent_id: "ag_qdel".into(),
+                    workspace_id: "ws_qdel".into(),
+                    cwd: "/tmp".into(),
+                    title: "QDel".into(),
+                    provider: ProviderKind::Codex,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::Default,
+                    status: AgentStatus::Running {
+                        turn_id: "t_cur".into(),
+                    },
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    latest_seq: 0,
+                    timeline_epoch: 0,
+                    created_at: base,
+                    updated_at: base,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: AttentionState::None,
+                    last_activity_at: Some(base),
+                    last_human_prompt_at: Some(base),
+                    queued_prompts: vec![],
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                },
+                None,
+            )
+            .expect("agent");
+
+        // 1. Plain unsent queued item (no pending_prompt_dispatches row): must delete cleanly.
+        store
+            .enqueue_agent_prompt("ag_qdel", "q_plain", "hello", "hello", &[])
+            .expect("enqueue plain");
+        let removed_plain = store
+            .remove_queued_prompt_and_cancel_unverified_dispatch(
+                "ag_qdel",
+                "q_plain",
+                "u_q_q_plain",
+            )
+            .expect("remove plain");
+        assert!(removed_plain);
+        assert!(
+            store
+                .peek_queued_prompt("ag_qdel", "q_plain")
+                .expect("peek plain")
+                .is_none()
+        );
+
+        // 2. Queued item with unverified `'prepared'` dispatch row: must delete both queue & pending row.
+        store
+            .enqueue_agent_prompt("ag_qdel", "q_prep", "prepared", "prepared", &[])
+            .expect("enqueue prep");
+        let prep_req = ProtectiveQueueCommitRequest {
+            agent_id: "ag_qdel",
+            queue_id: "q_prep",
+            message_id: "u_q_q_prep",
+            turn_id: "t_prep",
+            visible_text: "prepared",
+            badges: Vec::new(),
+            tree_oid: None,
+        };
+        store
+            .record_pending_prompt_dispatch(&prep_req, Some("q_prep"))
+            .expect("record prepared");
+        let removed_prep = store
+            .remove_queued_prompt_and_cancel_unverified_dispatch("ag_qdel", "q_prep", "u_q_q_prep")
+            .expect("remove prep");
+        assert!(removed_prep);
+        assert!(
+            store
+                .peek_queued_prompt("ag_qdel", "q_prep")
+                .expect("peek prep")
+                .is_none()
+        );
+        assert!(
+            store
+                .get_pending_prompt_dispatch("ag_qdel", "u_q_q_prep")
+                .expect("pending prep")
+                .is_none()
+        );
+
+        // 3. Queued item with confirmed `'delivered'` dispatch row: must refuse deletion and keep both.
+        store
+            .enqueue_agent_prompt("ag_qdel", "q_deliv", "delivered", "delivered", &[])
+            .expect("enqueue deliv");
+        let deliv_req = ProtectiveQueueCommitRequest {
+            agent_id: "ag_qdel",
+            queue_id: "q_deliv",
+            message_id: "u_q_q_deliv",
+            turn_id: "t_deliv",
+            visible_text: "delivered",
+            badges: Vec::new(),
+            tree_oid: None,
+        };
+        store
+            .record_pending_prompt_dispatch(&deliv_req, Some("q_deliv"))
+            .expect("record deliv");
+        store
+            .mark_pending_prompt_dispatch_delivered("ag_qdel", "u_q_q_deliv")
+            .expect("mark delivered");
+        let removed_deliv = store
+            .remove_queued_prompt_and_cancel_unverified_dispatch(
+                "ag_qdel",
+                "q_deliv",
+                "u_q_q_deliv",
+            )
+            .expect("refuse deliv");
+        assert!(!removed_deliv);
+        assert!(
+            store
+                .peek_queued_prompt("ag_qdel", "q_deliv")
+                .expect("peek deliv")
+                .is_some()
+        );
     }
 }

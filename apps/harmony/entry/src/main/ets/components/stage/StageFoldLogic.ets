@@ -188,7 +188,113 @@ export function formatElapsedDurationSec(totalSec: number): string {
   if (safe < 60) {
     return `${safe}s`;
   }
-  const mins = Math.floor(safe / 60);
-  const rem = safe % 60;
-  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+  if (safe < 3600) {
+    const mins = Math.floor(safe / 60);
+    const rem = safe % 60;
+    return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+  }
+  const hours = Math.floor(safe / 3600);
+  const remMins = Math.floor((safe % 3600) / 60);
+  return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`;
+}
+
+/**
+ * Desktop-parity step-group disclosure rule (`apps/desktop/src/components/stage/stage-step-group.tsx`):
+ * Groups default to collapsed (both live and settled) unless `autoOpenForError` is true;
+ * explicit user toggle (`userExpandState`: 1 = expanded, -1 = collapsed) always wins.
+ */
+export function resolveStepGroupEffectiveExpanded(
+  userExpandState: number,
+  autoOpenForError: boolean
+): boolean {
+  if (userExpandState > 0) {
+    return true;
+  }
+  if (userExpandState < 0) {
+    return false;
+  }
+  return autoOpenForError;
+}
+
+export function isThoughtOnlyStepGroup(items: OrbitTimelineItemModel[]): boolean {
+  if (items.length === 0) {
+    return false;
+  }
+  for (let i = 0; i < items.length; i++) {
+    if (items[i].itemType !== 'assistant_thinking') {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function countTrailingUnrecoveredFailures(items: OrbitTimelineItemModel[]): number {
+  const start = findTrailingUnrecoveredFailureStart(items);
+  if (start === null) {
+    return 0;
+  }
+  let count = 0;
+  for (let i = start; i < items.length; i++) {
+    const item = items[i];
+    if (item.itemType === 'tool_call' && (item.status === 'failed' || item.status === 'denied')) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function resolveEffectiveWorkDurationMs(
+  workDurationMs: number,
+  turnDurationMs: number,
+  startedAtMs: number,
+  completedAtMs: number
+): number {
+  if (workDurationMs >= 1000) {
+    return workDurationMs;
+  }
+  if (turnDurationMs >= 1000) {
+    return turnDurationMs;
+  }
+  if (startedAtMs > 0 && completedAtMs > startedAtMs) {
+    const span = completedAtMs - startedAtMs;
+    if (span >= 1000) {
+      return span;
+    }
+  }
+  return 0;
+}
+
+export interface RelativeTimestampParts {
+  kind: 'none' | 'just_now' | 'mins' | 'hours' | 'days' | 'date';
+  value: number;
+  dateText: string;
+}
+
+export function formatRelativeTimestampParts(
+  timestampMs: number,
+  nowSec: number
+): RelativeTimestampParts {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) {
+    return { kind: 'none', value: 0, dateText: '' };
+  }
+  const diffSec = Math.max(0, Math.floor(nowSec - timestampMs / 1000));
+  if (diffSec < 60) {
+    return { kind: 'just_now', value: 0, dateText: '' };
+  }
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) {
+    return { kind: 'mins', value: mins, dateText: '' };
+  }
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) {
+    return { kind: 'hours', value: hours, dateText: '' };
+  }
+  const days = Math.floor(hours / 24);
+  if (days < 7) {
+    return { kind: 'days', value: days, dateText: '' };
+  }
+  const d = new Date(timestampMs);
+  const month = d.getMonth() + 1;
+  const day = d.getDate();
+  return { kind: 'date', value: days, dateText: `${month}/${day}` };
 }

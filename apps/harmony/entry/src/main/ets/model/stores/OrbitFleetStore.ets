@@ -33,6 +33,7 @@ export interface OrbitSidebarRow {
   readonly hiddenCount: number;
   readonly isMoreExpanded: boolean;
   readonly isProjectCollapsed: boolean;
+  readonly topGapVp?: number;
 }
 
 function conversationCompositeKey(hostId: string, agentId: string): string {
@@ -170,9 +171,13 @@ export function buildOrbitSidebarRows(
   });
 
   const visibleProjects: SidebarProjectGroupDto[] = [];
+  const seenProjectIds: Set<string> = new Set<string>();
   const rawProjects = sidebar !== null ? sidebar.projects : [];
   for (let i = 0; i < rawProjects.length; i += 1) {
     const group = rawProjects[i];
+    if (group.id.length === 0 || seenProjectIds.has(group.id)) {
+      continue;
+    }
     if (selectedHostId.length > 0 && group.host_id !== selectedHostId) {
       continue;
     }
@@ -184,6 +189,7 @@ export function buildOrbitSidebarRows(
     if (group.is_home_workspace && filteredConvs.length === 0) {
       continue;
     }
+    seenProjectIds.add(group.id);
     if (filteredConvs.length === group.conversations.length) {
       visibleProjects.push(group);
     } else {
@@ -222,6 +228,8 @@ export function buildOrbitSidebarRows(
   for (let i = 0; i < visibleProjects.length; i += 1) {
     const group = visibleProjects[i];
     const isCollapsed = normalizedQuery.length === 0 && collapsedProjectIds.has(group.id);
+    const prevRow = rows.length > 0 ? rows[rows.length - 1] : null;
+    const needsGroupGap = i > 0 && prevRow !== null && (prevRow.kind === 'conv' || prevRow.kind === 'proj_more');
     rows.push({
       key: `proj:${group.id}`,
       kind: 'proj',
@@ -232,7 +240,8 @@ export function buildOrbitSidebarRows(
       indentLeft: 0,
       hiddenCount: 0,
       isMoreExpanded: false,
-      isProjectCollapsed: isCollapsed
+      isProjectCollapsed: isCollapsed,
+      topGapVp: needsGroupGap ? 8 : 0
     });
 
     if (!isCollapsed) {
@@ -519,6 +528,9 @@ export class OrbitFleetStore {
   }
 
   public toggleProjectCollapsed(projectId: string): void {
+    if (projectId.length === 0) {
+      return;
+    }
     if (this.collapsedProjectIds.has(projectId)) {
       this.collapsedProjectIds.delete(projectId);
     } else {
@@ -789,10 +801,11 @@ export class OrbitFleetStore {
     activeAgentId: string | null,
     activeCwd: string | null
   ): FleetSidebarRequestDto {
+    const resolvedSort = (this.sidebarProjectSort === 'name' || this.sidebarProjectSort === 'alphabetical')
+      ? 'alphabetical'
+      : (this.sidebarProjectSort === 'manual' ? 'manual' : 'recent');
     return {
-      sort: (this.sidebarProjectSort === 'name' || this.sidebarProjectSort === 'alphabetical')
-        ? 'alphabetical'
-        : 'recent',
+      sort: resolvedSort,
       filter: this.sidebarThreadFilter === 'active_unread' ? 'active_unread' : 'all',
       query: this.sidebarSearchQuery,
       active_host_id: this.selectedHostId.length > 0 ? this.selectedHostId : null,

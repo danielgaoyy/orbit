@@ -1869,7 +1869,7 @@ async fn pitfall_02_codex_no_off_by_one_on_multi_turn_steer_and_interrupt() {
     );
 
     // Slow turn -> steer active turn mid-flight
-    core.send_prompt(&host_id, &agent_id, "ECHO=CODEX_STEER_BASE SLEEP_MS=400");
+    core.send_prompt(&host_id, &agent_id, "ECHO=CODEX_STEER_BASE SLEEP_MS=2000");
     assert!(
         wait_until(Duration::from_secs(10), || {
             let c = Arc::clone(&core);

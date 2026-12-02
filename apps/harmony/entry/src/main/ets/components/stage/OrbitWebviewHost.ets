@@ -2,7 +2,7 @@ import { webview } from '@kit.ArkWeb';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitTokens, orbitTextMeta, orbitTextMono } from '../../theme/OrbitTokens';
-import { OrbitCopyIconButton } from '../common/OrbitCommonControls';
+import { OrbitCopyIconButton, OrbitIcon } from '../common/OrbitCommonControls';
 import { buildDiagramLightboxHtml, buildMathLightboxHtml } from './OrbitLightboxHtml';
 
 export { buildDiagramLightboxHtml, buildMathLightboxHtml };
@@ -80,9 +80,11 @@ export struct OrbitWebviewHost {
         }
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(16)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_x'),
+            iconSize: 16,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(OrbitTokens.HIT_COMPACT)
         .height(OrbitTokens.HIT_COMPACT)

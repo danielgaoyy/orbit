@@ -1,26 +1,29 @@
-import { FrameCallback } from '@kit.ArkUI';
+import { FrameCallback, LengthMetrics, curves } from '@kit.ArkUI';
 import {
   HostCardDto,
   LaunchpadProjectDto,
   basenameOfPath,
   cwdPathsEquivalent,
   formatCompactTopBarConnectionLabel,
+  isHostConnectionOnline,
   isSubagentActiveStatus
 } from '../../model/OrbitTypes';
-import { OrbitStageTurnModel } from '../../model/viewmodels/OrbitStageModels';
+import {
+  OrbitStageRow,
+  computeOlderPrefetchThresholdRows
+} from '../../model/viewmodels/OrbitStageRows';
 import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
 import { OrbitStageStore } from '../../model/stores/OrbitStageStore';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import {
+  ORBIT_COLOR,
   OrbitTokens,
-  orbitButtonMeta,
   orbitButtonSubhead,
   orbitCompactMenu,
   orbitInputMono,
+  orbitMenuCustomItem,
   orbitMenuHeaderItem,
-  orbitMenuItem,
-  orbitMenuSymbol,
   orbitSurface,
   orbitTextBody,
   orbitTextMeta,
@@ -28,13 +31,33 @@ import {
   orbitTextTitle
 } from '../../theme/OrbitTokens';
 import {
+  OrbitIcon,
+  OrbitMenuActionParams,
+  OrbitMenuActionRow,
   OrbitMenuSectionHeader,
+  OrbitSpinner,
   dismissHarmonyKeyboard,
+  isUserInitiatedScrollSource,
   resolveHostStatusColor,
   resolveSelectedHost
 } from '../common/OrbitCommonControls';
-import { StageTurnView } from './StageTurnView';
-import { OrbitPullRefreshController } from '../settings/OrbitSettingsNavModel';
+import {
+  ActiveTurnAgentStatusInput,
+  hasStreamingAssistantMessage,
+  resolveActiveTurnKeyFromState
+} from './StageFoldLogic';
+import {
+  StageAgentMessageRow,
+  StageMarkdownCodeRow,
+  StageMarkdownMediaRow,
+  StageMarkdownPlainRow,
+  StageMarkdownRichRow,
+  StageMarkdownTableRow,
+  StageNoticeDividerRow,
+  StagePromptRow,
+  StageStepGroupRow,
+  StageTurnMetaRow
+} from './StageRowViews';
 
 class OlderAnchorFrameCallback extends FrameCallback {
   private readonly runner: () => void;
@@ -58,30 +81,23 @@ interface StageActivityWaveSummary {
 
 @ComponentV2
 export struct StreamStage {
-  /**
-   * Measured height (vp) of the floating bottom Composer / Plan / Decision overlay
-   * hosted by `AdaptiveWorkspace`. Applied as trailing scroll cushion so conversation
-   * text glides smoothly behind the floating Composer (iOS parity) while the final turn
-   * settles cleanly above it when scrolled to the bottom.
-   */
   @Param bottomDockInsetVp: number = 0;
 
-  @Local firstVisibleIndex: number = 0;
-  @Local lastVisibleIndex: number = 0;
-  @Local atBottomEdge: boolean = true;
+  @Local private showJumpToLatestBtn: boolean = false;
   @Local manualPairUri: string = '';
-  @Local isRefreshing: boolean = false;
-  @Local private jumpRingAngle: number = 0;
-  @Local private jumpSpinnerRunning: boolean = false;
   @Local private waveShimmerOpacity: number = 0.95;
   @Local private waveShimmerRunning: boolean = false;
+
+  // Non-reactive scroll tracking fields — updated in scroll callbacks without triggering `build()`!
+  private firstVisibleIndex: number = 0;
+  private lastVisibleIndex: number = 0;
+  private atBottomEdge: boolean = true;
 
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   @Local private fleetStore: OrbitFleetStore = OrbitHarmonyStore.getInstance().fleetStore;
   @Local private stageStore: OrbitStageStore = OrbitHarmonyStore.getInstance().stageStore;
   @Local private shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
   private listScroller: Scroller = new Scroller();
-  private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
   private isAutoAnchoringResize: boolean = false;
   private pendingOlderHostId: string = '';
   private pendingOlderAgentId: string = '';
@@ -89,23 +105,15 @@ export struct StreamStage {
   private pendingOlderPrevFirstKey: string = '';
   private pendingOlderOffsetY: number = 0;
   private pendingOlderGen: number = 0;
-  private refreshTimerId: number = -1;
   private resizeTimerId: number = -1;
 
   aboutToAppear(): void {
-    this.syncJumpSpinnerAnimation();
     this.syncWaveShimmer();
+    this.syncActiveTurnKeyToSession();
   }
 
   aboutToDisappear(): void {
-    this.jumpSpinnerRunning = false;
     this.waveShimmerRunning = false;
-    this.pullRefreshCtrl.unmount();
-    this.isRefreshing = false;
-    if (this.refreshTimerId !== -1) {
-      clearTimeout(this.refreshTimerId);
-      this.refreshTimerId = -1;
-    }
     if (this.resizeTimerId !== -1) {
       clearTimeout(this.resizeTimerId);
       this.resizeTimerId = -1;
@@ -122,15 +130,22 @@ export struct StreamStage {
   }
 
   @Computed
-  get showJumpToLatest(): boolean {
-    const totalTurns = this.store.stageTurns.length;
-    if (totalTurns === 0) {
+  get canForkWorktreeSession(): boolean {
+    const _rev = this.fleetStore.hostDetailRevision;
+    if (_rev < 0 || this.store.isNewSessionDraft || this.store.selectedAgentId.length === 0) {
       return false;
     }
-    if (this.lastVisibleIndex < this.lastRealTurnListIndex()) {
-      return true;
+    return this.store.canForkCurrentSessionInWorktree();
+  }
+
+  private syncJumpToLatestVisibility(): void {
+    const rowCount = this.store.stageRows.length;
+    const nextShow = rowCount > 0 && (
+      this.lastVisibleIndex < this.lastRealRowListIndex() || !this.atBottomEdge
+    );
+    if (this.showJumpToLatestBtn !== nextShow) {
+      this.showJumpToLatestBtn = nextShow;
     }
-    return !this.atBottomEdge;
   }
 
   @Computed
@@ -212,26 +227,9 @@ export struct StreamStage {
     return { hasContent: false, isWarning: false, openSubagents: false, label: '' };
   }
 
-  @Monitor('showJumpToLatest', 'isGeneratingActive', 'shellStore.reducedMotion')
-  onJumpSpinnerStateChanged(_mon: IMonitor): void {
-    this.syncJumpSpinnerAnimation();
-  }
-
   @Monitor('activityWaveSummary', 'shellStore.reducedMotion')
   onWaveShimmerChanged(_mon: IMonitor): void {
     this.syncWaveShimmer();
-  }
-
-  private syncJumpSpinnerAnimation(): void {
-    const shouldSpin =
-      this.showJumpToLatest && this.isGeneratingActive && !this.shellStore.reducedMotion;
-    if (!shouldSpin) {
-      this.jumpSpinnerRunning = false;
-      this.jumpRingAngle = 0;
-    } else if (!this.jumpSpinnerRunning && this.jumpRingAngle === 0) {
-      // Only start when Progress is already mounted (e.g. reducedMotion toggled off while visible).
-      // Freshly mounted Progress triggers its own 0 -> 360 animation in `onAppear`.
-    }
   }
 
   private syncWaveShimmer(): void {
@@ -277,37 +275,137 @@ export struct StreamStage {
     return 'Orbit';
   }
 
-  private lastRealTurnListIndex(): number {
-    const headerOffset = this.store.stageHasOlderHistory ? 1 : 0;
-    return Math.max(0, this.store.stageTurns.length + headerOffset - 1);
+  private topLoaderOffset(): number {
+    return this.store.stageHasOlderHistory ? 1 : 0;
+  }
+
+  private olderPrefetchThresholdRows(): number {
+    // Prefetch ~1 screen of flattened rows ahead of the top edge so history loads cleanly
+    // just before reaching the top without triggering 3–4 screens early.
+    return computeOlderPrefetchThresholdRows(this.firstVisibleIndex, this.lastVisibleIndex);
+  }
+
+  private lastRealRowListIndex(): number {
+    const headerOffset = this.topLoaderOffset();
+    return Math.max(0, this.store.stageRows.length + headerOffset - 1);
   }
 
   private lastListItemIndex(): number {
-    // Trailing ActivityWave + floating-composer spacer ListItem sits directly after all turns.
-    return this.lastRealTurnListIndex() + 1;
+    // Trailing ActivityWave + resting bottom cushion ListItem sits directly after all stage rows.
+    return this.lastRealRowListIndex() + 1;
   }
 
   private effectiveFooterSpacerHeightVp(): number {
-    return Math.max(OrbitTokens.SPACE_XL, this.bottomDockInsetVp + OrbitTokens.SPACE_MD);
+    // Because List uses space=0 (exact per-row topMarginVp), add SPACE_SECTION (20vp) here
+    // to preserve the exact resting cushion directly above the floating Composer cards.
+    if (this.bottomDockInsetVp > 0) {
+      return Math.max(
+        OrbitTokens.SPACE_SECTION,
+        this.bottomDockInsetVp + OrbitTokens.SPACE_MD
+      );
+    }
+    return OrbitTokens.SPACE_SECTION;
   }
 
-  private handlePullRefresh(): void {
-    const scope = `${this.store.selectedHostId}::${this.store.selectedAgentId}`;
-    void this.pullRefreshCtrl.run(
-      scope,
-      (): Promise<void> => this.store.pullRefreshStageAsync(),
-      (refreshing: boolean): void => {
-        this.isRefreshing = refreshing;
+  private bottomFeatherHeightVp(): number {
+    return this.bottomDockInsetVp > 0 ? this.bottomDockInsetVp + OrbitTokens.SPACE_XL : 0;
+  }
+
+  private bottomFeatherColors(): Array<[ResourceColor, number]> {
+    const totalH = this.bottomFeatherHeightVp();
+    const dockTopStop = totalH > 0 ? Math.min(0.45, OrbitTokens.SPACE_XL / totalH) : 0.2;
+    const midCardStop = totalH > 0 ? Math.min(0.82, (OrbitTokens.SPACE_XL + 36) / totalH) : 0.65;
+    if (this.store.palette.isDark) {
+      // Exact `--surface-base` dark RGB (#17181E) across all alpha stops (zero muddy grey banding)
+      return [
+        ['#0017181E', 0.0],
+        ['#8C17181E', dockTopStop],
+        ['#EB17181E', midCardStop],
+        ['#FF17181E', 1.0]
+      ];
+    }
+    // Exact `--surface-base` light RGB (#FCFCFE) across all alpha stops (seamless with canvas)
+    return [
+      ['#00FCFCFE', 0.0],
+      ['#8CFCFCFE', dockTopStop],
+      ['#EBFCFCFE', midCardStop],
+      ['#FFFCFCFE', 1.0]
+    ];
+  }
+
+  @Monitor('bottomDockInsetVp')
+  onBottomDockInsetChanged(_mon: IMonitor): void {
+    if (this.atBottomEdge && this.store.stageRows.length > 0 && !this.isApplyingOlderAnchor) {
+      if (this.isAutoAnchoringResize) {
+        return;
       }
-    );
+      const lastIdx = this.lastListItemIndex();
+      this.isAutoAnchoringResize = true;
+      this.lastVisibleIndex = lastIdx;
+      this.listScroller.scrollToIndex(lastIdx, false, ScrollAlign.END);
+      this.listScroller.scrollEdge(Edge.Bottom);
+      if (this.resizeTimerId !== -1) {
+        clearTimeout(this.resizeTimerId);
+      }
+      this.resizeTimerId = setTimeout(() => {
+        if (this.atBottomEdge && this.store.stageRows.length > 0) {
+          this.listScroller.scrollEdge(Edge.Bottom);
+        }
+        this.isAutoAnchoringResize = false;
+        this.resizeTimerId = -1;
+      }, 60);
+    }
   }
 
   @Computed
   get resolvedActiveTurnKey(): string {
-    return this.stageStore.activeTurnKey;
+    const _rev = this.stageStore.activeRevision + this.fleetStore.hostDetailRevision;
+    if (_rev < 0 || this.store.isNewSessionDraft) {
+      return '';
+    }
+    const turns = this.store.stageTurns;
+    if (turns.length === 0) {
+      return '';
+    }
+    const lastTurn = turns[turns.length - 1];
+    const session = this.stageStore.activeSession;
+    const agent = this.store.currentAgent ?? (session !== null ? session.agent : null);
+    let agentInput: ActiveTurnAgentStatusInput | null = null;
+    if (agent !== null) {
+      agentInput = {
+        isRunning: agent.is_running,
+        statusState: agent.status.state,
+        statusLabel: agent.status_label,
+        hasBackgroundTasks: agent.has_background_tasks,
+        isAwaitingPermission: agent.is_awaiting_permission,
+        hasPendingPermissions: session !== null && session.pendingPermissions.length > 0,
+        hasPendingQuestions: session !== null && session.pendingQuestions.length > 0
+      };
+    }
+    return resolveActiveTurnKeyFromState(
+      lastTurn.turnKey,
+      agentInput,
+      lastTurn.hasActiveItem,
+      hasStreamingAssistantMessage(lastTurn)
+    );
+  }
+
+  @Monitor('resolvedActiveTurnKey')
+  onResolvedActiveTurnKeyChanged(_mon: IMonitor): void {
+    this.syncActiveTurnKeyToSession();
+  }
+
+  private syncActiveTurnKeyToSession(): void {
+    const session = this.stageStore.activeSession;
+    if (session !== null) {
+      session.updateActiveTurnKeyFromAgent(this.resolvedActiveTurnKey, !this.isDraftSession());
+    }
   }
 
   private isApplyingOlderAnchor: boolean = false;
+  private hasUserScrolledUp: boolean = false;
+  private lastOlderTriggerAtMs: number = 0;
+  private lastKnownRowCount: number = 0;
 
   private clearPendingOlderAnchor(): void {
     this.pendingOlderGen += 1;
@@ -319,21 +417,51 @@ export struct StreamStage {
   }
 
   private captureFirstVisibleAnchor(): void {
-    const turns = this.store.stageTurns;
-    if (turns.length === 0) {
+    const rows = this.store.stageRows;
+    if (rows.length === 0) {
       this.clearPendingOlderAnchor();
       return;
     }
-    const headerOffset = this.store.stageHasOlderHistory ? 1 : 0;
-    // Measure the first REAL turn item, never the "Load older" header ListItem at index 0.
+    const headerOffset = this.topLoaderOffset();
+    // Measure the first REAL stage row, never the transient loading spinner ListItem at index 0.
     const targetListIdx = Math.max(headerOffset, this.firstVisibleIndex);
-    const safeTurnIdx = Math.max(0, Math.min(targetListIdx - headerOffset, turns.length - 1));
-    const measuredListIdx = safeTurnIdx + headerOffset;
+    const safeRowIdx = Math.max(0, Math.min(targetListIdx - headerOffset, rows.length - 1));
+    const measuredListIdx = safeRowIdx + headerOffset;
     this.pendingOlderGen += 1;
     this.pendingOlderHostId = this.store.selectedHostId;
     this.pendingOlderAgentId = this.store.selectedAgentId;
-    this.pendingOlderAnchorKey = turns[safeTurnIdx].turnKey;
-    this.pendingOlderPrevFirstKey = turns[0].turnKey;
+    this.pendingOlderAnchorKey = rows[safeRowIdx].rowKey;
+    this.pendingOlderPrevFirstKey = rows[0].rowKey;
+    let offsetY = 0;
+    try {
+      const rect = this.listScroller.getItemRect(measuredListIdx);
+      if (rect !== undefined && Number.isFinite(rect.y)) {
+        offsetY = rect.y;
+      }
+    } catch (_err) {
+      offsetY = 0;
+    }
+    this.pendingOlderOffsetY = offsetY;
+  }
+
+  private refreshPendingOlderAnchorWhileLoading(): void {
+    if (
+      !this.store.stageLoadingOlder ||
+      this.pendingOlderAnchorKey.length === 0 ||
+      this.pendingOlderHostId !== this.store.selectedHostId ||
+      this.pendingOlderAgentId !== this.store.selectedAgentId
+    ) {
+      return;
+    }
+    const rows = this.store.stageRows;
+    if (rows.length === 0) {
+      return;
+    }
+    const headerOffset = this.topLoaderOffset();
+    const targetListIdx = Math.max(headerOffset, this.firstVisibleIndex);
+    const safeRowIdx = Math.max(0, Math.min(targetListIdx - headerOffset, rows.length - 1));
+    const measuredListIdx = safeRowIdx + headerOffset;
+    this.pendingOlderAnchorKey = rows[safeRowIdx].rowKey;
     let offsetY = 0;
     try {
       const rect = this.listScroller.getItemRect(measuredListIdx);
@@ -358,19 +486,18 @@ export struct StreamStage {
       this.clearPendingOlderAnchor();
       return false;
     }
-    const turns = this.store.stageTurns;
-    if (turns.length === 0) {
+    const rows = this.store.stageRows;
+    if (rows.length === 0) {
       this.clearPendingOlderAnchor();
       return false;
     }
-    const headChanged = turns[0].turnKey !== this.pendingOlderPrevFirstKey;
+    const headChanged = rows[0].rowKey !== this.pendingOlderPrevFirstKey;
     if (!forceApply && !headChanged) {
-      // Unrelated bottom streaming delta while older page is still in flight — keep anchor pending.
       return false;
     }
     let hasAnchor = false;
-    for (let i = 0; i < turns.length; i++) {
-      if (turns[i].turnKey === anchorKey) {
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].rowKey === anchorKey) {
         hasAnchor = true;
         break;
       }
@@ -396,27 +523,46 @@ export struct StreamStage {
       ) {
         return;
       }
-      const liveTurns = this.store.stageTurns;
-      let freshTurnIdx = -1;
-      for (let i = 0; i < liveTurns.length; i++) {
-        if (liveTurns[i].turnKey === anchorKey) {
-          freshTurnIdx = i;
+      const liveRows = this.store.stageRows;
+      let freshRowIdx = -1;
+      for (let i = 0; i < liveRows.length; i++) {
+        if (liveRows[i].rowKey === anchorKey) {
+          freshRowIdx = i;
           break;
         }
       }
-      if (freshTurnIdx < 0) {
+      if (freshRowIdx < 0) {
         return;
       }
-      const freshHeaderOffset = this.store.stageHasOlderHistory ? 1 : 0;
-      const freshListIdx = freshTurnIdx + freshHeaderOffset;
-      this.isApplyingOlderAnchor = true;
-      try {
-        this.listScroller.scrollToIndex(freshListIdx, false, ScrollAlign.START);
-        if (Math.abs(offsetY) > 0.5) {
-          this.listScroller.scrollBy(0, -offsetY);
+      const freshHeaderOffset = this.topLoaderOffset();
+      const freshListIdx = freshRowIdx + freshHeaderOffset;
+      // When `List.maintainVisibleContentPosition(true)` already shifted the viewport cleanly
+      // in C++ layout (items inserted strictly above the visible viewport), skip `scrollToIndex`
+      // completely so active fling momentum is NEVER interrupted and zero double-layout occurs.
+      const nativeHeldAnchor =
+        this.firstVisibleIndex > 0 &&
+        Math.abs(this.firstVisibleIndex - freshListIdx) <= 4;
+      if (!nativeHeldAnchor) {
+        this.isApplyingOlderAnchor = true;
+        try {
+          if (Math.abs(offsetY) > 0.5) {
+            this.listScroller.scrollToIndex(
+              freshListIdx,
+              false,
+              ScrollAlign.START,
+              { extraOffset: LengthMetrics.vp(-offsetY) }
+            );
+          } else {
+            this.listScroller.scrollToIndex(freshListIdx, false, ScrollAlign.START);
+          }
+        } finally {
+          this.isApplyingOlderAnchor = false;
         }
-      } finally {
-        this.isApplyingOlderAnchor = false;
+      }
+      // Only chain-load another page immediately if the user is literally sitting at the very top
+      // (e.g. a tiny 1-row page arrived while already at row 0), preventing multi-page cascades.
+      if (this.hasUserScrolledUp && this.store.stageHasOlderHistory && freshRowIdx <= 1) {
+        this.maybeAutoLoadOlder(freshListIdx);
       }
     };
     try {
@@ -431,12 +577,21 @@ export struct StreamStage {
     if (
       !this.store.stageHasOlderHistory ||
       this.store.stageLoadingOlder ||
-      this.store.stageTurns.length === 0
+      this.store.stageRows.length === 0
     ) {
       return;
     }
+    const nowMs = Date.now();
+    if (nowMs - this.lastOlderTriggerAtMs < 160) {
+      return;
+    }
+    this.lastOlderTriggerAtMs = nowMs;
     this.captureFirstVisibleAnchor();
-    const inserted = this.store.loadOlderHistory();
+    void this.runLoadOlderPreservingAnchorAsync();
+  }
+
+  private async runLoadOlderPreservingAnchorAsync(): Promise<void> {
+    const inserted = await this.store.loadOlderHistoryAsync();
     if (inserted > 0) {
       this.restoreCapturedOlderAnchor(true);
     } else if (!this.store.stageLoadingOlder) {
@@ -444,52 +599,75 @@ export struct StreamStage {
     }
   }
 
+  private maybeAutoLoadOlder(firstListIdx: number): void {
+    if (
+      !this.store.stageHasOlderHistory ||
+      this.store.stageLoadingOlder ||
+      this.isApplyingOlderAnchor ||
+      this.isAutoAnchoringResize ||
+      this.store.stageRows.length === 0
+    ) {
+      return;
+    }
+    if (!this.hasUserScrolledUp && this.atBottomEdge) {
+      return;
+    }
+    const firstRowIdx = Math.max(0, firstListIdx - this.topLoaderOffset());
+    if (firstRowIdx <= this.olderPrefetchThresholdRows()) {
+      this.triggerLoadOlderPreservingAnchor();
+    }
+  }
+
   @Monitor('stageStore.activeRevision')
   onStageUpdated(_mon: IMonitor): void {
     if (this.pendingOlderAnchorKey.length > 0 && !this.store.stageLoadingOlder) {
       if (this.restoreCapturedOlderAnchor(false)) {
+        this.lastKnownRowCount = this.store.stageRows.length;
+        this.syncJumpToLatestVisibility();
         return;
       }
     }
-    const totalItems = this.store.stageTurns.length;
-    if (this.atBottomEdge && totalItems > 0) {
-      this.lastVisibleIndex = this.lastListItemIndex();
-      this.listScroller.scrollEdge(Edge.Bottom);
+    const totalRows = this.store.stageRows.length;
+    const rowsAppended = totalRows > this.lastKnownRowCount && !this.store.stageLoadingOlder;
+    this.lastKnownRowCount = totalRows;
+    if (this.atBottomEdge && totalRows > 0) {
+      if (this.resolvedActiveTurnKey.length > 0 || rowsAppended || this.listScroller.isAtEnd()) {
+        this.lastVisibleIndex = this.lastListItemIndex();
+        this.listScroller.scrollEdge(Edge.Bottom);
+      } else {
+        this.atBottomEdge = false;
+      }
     }
-  }
-
-  @Monitor('bottomDockInsetVp')
-  onBottomDockInsetChanged(_mon: IMonitor): void {
-    if (this.atBottomEdge && this.store.stageTurns.length > 0) {
-      this.lastVisibleIndex = this.lastListItemIndex();
-      this.listScroller.scrollEdge(Edge.Bottom);
-    }
+    this.syncJumpToLatestVisibility();
   }
 
   @Monitor('store.selectedAgentId', 'fleetStore.selectedHostId')
   onSelectedAgentChanged(_mon: IMonitor): void {
     this.clearPendingOlderAnchor();
-    const scope = `${this.fleetStore.selectedHostId}::${this.store.selectedAgentId}`;
-    if (this.pullRefreshCtrl.onScopeChanged(scope)) {
-      this.isRefreshing = false;
-    }
+    this.hasUserScrolledUp = false;
+    this.lastOlderTriggerAtMs = 0;
+    this.lastKnownRowCount = this.store.stageRows.length;
     this.firstVisibleIndex = 0;
     this.lastVisibleIndex = this.lastListItemIndex();
     this.atBottomEdge = true;
+    this.syncJumpToLatestVisibility();
   }
 
   @Monitor('store.decisionFocusRevision')
   onDecisionFocusRequested(_mon: IMonitor): void {
+    this.clearPendingOlderAnchor();
+    this.hasUserScrolledUp = false;
     this.atBottomEdge = true;
-    const totalItems = this.store.stageTurns.length;
-    if (totalItems > 0) {
+    const totalRows = this.store.stageRows.length;
+    if (totalRows > 0) {
       this.lastVisibleIndex = this.lastListItemIndex();
       this.listScroller.scrollEdge(Edge.Bottom);
     }
+    this.syncJumpToLatestVisibility();
   }
 
   private isHostOnline(host: HostCardDto): boolean {
-    return host.connection_state === 'online_direct' || host.connection_state === 'online_relay';
+    return isHostConnectionOnline(host.connection_state);
   }
 
   private hostSubtitle(host: HostCardDto): string {
@@ -504,62 +682,65 @@ export struct StreamStage {
     return this.store.isNewSessionDraft || this.store.selectedAgentId.length === 0;
   }
 
-  @Builder
-  private renderOfflineBanner(host: HostCardDto) {
-    Row({ space: OrbitTokens.SPACE_SM }) {
-      Row()
-        .width(OrbitTokens.DOT_SIZE_LG)
-        .height(OrbitTokens.DOT_SIZE_LG)
-        .borderRadius(4)
-        .backgroundColor(resolveHostStatusColor(host, this.store))
-
-      Column({ space: OrbitTokens.SPACE_MICRO }) {
-        Text(
-          host.connection_state === 'connecting'
-            ? $r('app.string.stage_reconnecting_banner')
-            : $r('app.string.stage_offline_banner')
-        )
-          .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Medium))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-
-        if (host.last_error !== null && host.last_error.trim().length > 0) {
-          Text(host.last_error.trim())
-            .attributeModifier(orbitTextMeta(this.store.palette.statusDanger))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
-      }
-      .alignItems(HorizontalAlign.Start)
-      .layoutWeight(1)
-
-      Button($r('app.string.action_reconnect'), { type: ButtonType.Capsule, stateEffect: true })
-        .attributeModifier(
-          orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.listCard)
-        )
-        .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
-        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.borderDefault })
-        .onClick(() => {
-          this.store.reconnectHost(host.host_id);
-        })
+  private reconnectingPillTransition(): TransitionEffect {
+    if (this.shellStore.reducedMotion) {
+      return TransitionEffect.IDENTITY;
     }
-    .width('100%')
-    .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
+    return TransitionEffect.asymmetric(
+      TransitionEffect.OPACITY
+        .animation({ duration: 160, curve: Curve.EaseOut })
+        .combine(
+          TransitionEffect.translate({ y: -8 })
+            .animation({ duration: 200, curve: curves.springMotion(0.32, 0.86) })
+        ),
+      TransitionEffect.OPACITY
+        .animation({ duration: 130, curve: Curve.EaseIn })
+        .combine(
+          TransitionEffect.translate({ y: -6 })
+            .animation({ duration: 140, curve: Curve.EaseIn })
+        )
+    );
+  }
+
+  /**
+   * Floating neutral reconnecting pill overlaid above the conversation stream
+   * (zero layout shift, zero red alert styling, single loading spinner + concise title).
+   */
+  @Builder
+  private renderReconnectingPill(host: HostCardDto) {
+    Row({ space: OrbitTokens.SPACE_SM }) {
+      OrbitSpinner({
+        spinnerSize: 13,
+        tone: 'muted'
+      })
+      Text($r('app.string.stage_reconnecting_banner'))
+        .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
+    .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
     .padding({
       left: OrbitTokens.SPACE_MD,
       right: OrbitTokens.SPACE_MD,
-      top: OrbitTokens.SPACE_SM,
-      bottom: OrbitTokens.SPACE_SM
+      top: OrbitTokens.SPACE_XS,
+      bottom: OrbitTokens.SPACE_XS
     })
-    .backgroundColor(
-      host.connection_state === 'connecting'
-        ? this.store.palette.statusWarningSoft
-        : this.store.palette.statusDangerSoft
+    .borderRadius(999)
+    .attributeModifier(
+      orbitSurface(
+        this.store.palette.listCard,
+        this.store.palette.borderDefault,
+        OrbitTokens.HAIRLINE,
+        this.store.palette.isDark
+          ? { radius: 10, color: '#38000000', offsetX: 0, offsetY: 2 }
+          : { radius: 8, color: '#1214161D', offsetX: 0, offsetY: 2 }
+      )
     )
-    .borderRadius(OrbitTokens.RADIUS_MD)
-    .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
     .alignItems(VerticalAlign.Center)
+    .onClick(() => {
+      this.store.reconnectHost(host.host_id);
+      this.store.triggerHaptic('selection');
+    })
   }
 
   @Builder
@@ -655,9 +836,22 @@ export struct StreamStage {
     .padding({
       left: OrbitTokens.SPACE_XL,
       right: OrbitTokens.SPACE_XL,
-      bottom: this.bottomDockInsetVp
+      bottom: OrbitTokens.SPACE_XL
     })
     .alignItems(HorizontalAlign.Center)
+  }
+
+  @Builder
+  private renderMenuAction(params: OrbitMenuActionParams): void {
+    OrbitMenuActionRow({
+      icon: params.icon,
+      iconColor: params.iconColor,
+      label: params.label,
+      labelColor: params.labelColor,
+      labelInfo: params.labelInfo,
+      selected: params.selected ?? false,
+      iconSize: params.iconSize ?? OrbitTokens.MENU_ICON_SIZE
+    })
   }
 
   @Builder
@@ -677,19 +871,16 @@ export struct StreamStage {
         ForEach(
           this.launchpadProjects,
           (proj: LaunchpadProjectDto) => {
-            MenuItem({
-              symbolStartIcon: orbitMenuSymbol($r('sys.symbol.folder'), this.store.palette.iconPrimary),
-              content: proj.name,
-              labelInfo: (proj.branch ?? '').length > 0 ? (proj.branch ?? undefined) : undefined,
-              symbolEndIcon: cwdPathsEquivalent(proj.path, this.store.activeCwd)
-                ? orbitMenuSymbol(
-                  $r('sys.symbol.checkmark'),
-                  this.store.palette.accentPrimary,
-                  OrbitTokens.MENU_END_ICON_SIZE
-                )
-                : undefined
+            MenuItem(() => {
+              this.renderMenuAction({
+                icon: $r('app.media.ic_lucide_folder'),
+                iconColor: this.store.palette.iconPrimary,
+                label: proj.name,
+                labelInfo: (proj.branch ?? '').length > 0 ? (proj.branch ?? undefined) : undefined,
+                selected: cwdPathsEquivalent(proj.path, this.store.activeCwd)
+              });
             })
-              .attributeModifier(orbitMenuItem(this.store.palette, undefined, false))
+              .attributeModifier(orbitMenuCustomItem(false))
               .onClick(() => {
                 this.store.setActiveCwd(proj.path);
               })
@@ -699,11 +890,15 @@ export struct StreamStage {
       }
 
       MenuItemGroup() {
-        MenuItem({
-          symbolStartIcon: orbitMenuSymbol($r('sys.symbol.folder_badge_plus'), this.store.palette.accentPrimary),
-          content: 'Browse Directories…'
+        MenuItem(() => {
+          this.renderMenuAction({
+            icon: $r('app.media.ic_lucide_folder_plus'),
+            iconColor: this.store.palette.accentPrimary,
+            label: 'Browse Directories…',
+            labelColor: this.store.palette.accentPrimary
+          });
         })
-          .attributeModifier(orbitMenuItem(this.store.palette, this.store.palette.accentPrimary))
+          .attributeModifier(orbitMenuCustomItem())
           .onClick(() => {
             this.store.browseDirectory(
               this.store.activeCwd === '~' ? null : this.store.activeCwd
@@ -726,23 +921,17 @@ export struct StreamStage {
         ForEach(
           this.store.hosts,
           (host: HostCardDto) => {
-            MenuItem({
-              symbolStartIcon: orbitMenuSymbol(
-                $r('sys.symbol.dot_circle'),
-                resolveHostStatusColor(host, this.store),
-                OrbitTokens.MENU_END_ICON_SIZE
-              ),
-              content: host.display_name,
-              labelInfo: this.hostSubtitle(host),
-              symbolEndIcon: host.host_id === this.store.selectedHostId
-                ? orbitMenuSymbol(
-                  $r('sys.symbol.checkmark'),
-                  this.store.palette.accentPrimary,
-                  OrbitTokens.MENU_END_ICON_SIZE
-                )
-                : undefined
+            MenuItem(() => {
+              this.renderMenuAction({
+                icon: $r('app.media.ic_lucide_circle_dot'),
+                iconColor: resolveHostStatusColor(host, this.store),
+                iconSize: OrbitTokens.MENU_END_ICON_SIZE,
+                label: host.display_name,
+                labelInfo: this.hostSubtitle(host),
+                selected: host.host_id === this.store.selectedHostId
+              });
             })
-              .attributeModifier(orbitMenuItem(this.store.palette, undefined, false))
+              .attributeModifier(orbitMenuCustomItem(false))
               .onClick(() => {
                 this.store.selectHost(host.host_id);
                 this.store.triggerHapticPreset('selection');
@@ -764,36 +953,30 @@ export struct StreamStage {
         })
           .attributeModifier(orbitMenuHeaderItem(true))
 
-        MenuItem({
-          symbolStartIcon: orbitMenuSymbol($r('sys.symbol.pc'), this.store.palette.iconPrimary),
-          content: 'Local',
-          labelInfo: 'Current directory',
-          symbolEndIcon: !this.store.draftUseWorktree
-            ? orbitMenuSymbol(
-              $r('sys.symbol.checkmark'),
-              this.store.palette.accentPrimary,
-              OrbitTokens.MENU_END_ICON_SIZE
-            )
-            : undefined
+        MenuItem(() => {
+          this.renderMenuAction({
+            icon: $r('app.media.ic_lucide_laptop'),
+            iconColor: this.store.palette.iconPrimary,
+            label: 'Local',
+            labelInfo: 'Current directory',
+            selected: !this.store.draftUseWorktree
+          });
         })
-          .attributeModifier(orbitMenuItem(this.store.palette, undefined, false))
+          .attributeModifier(orbitMenuCustomItem(false))
           .onClick(() => {
             this.store.setDraftUseWorktree(false);
           })
 
-        MenuItem({
-          symbolStartIcon: orbitMenuSymbol($r('sys.symbol.arrow_triangle_divide'), this.store.palette.iconPrimary),
-          content: 'Worktree',
-          labelInfo: 'Isolated git worktree',
-          symbolEndIcon: this.store.draftUseWorktree
-            ? orbitMenuSymbol(
-              $r('sys.symbol.checkmark'),
-              this.store.palette.accentPrimary,
-              OrbitTokens.MENU_END_ICON_SIZE
-            )
-            : undefined
+        MenuItem(() => {
+          this.renderMenuAction({
+            icon: $r('app.media.ic_lucide_git_branch'),
+            iconColor: this.store.palette.iconPrimary,
+            label: 'Worktree',
+            labelInfo: 'Isolated git worktree',
+            selected: this.store.draftUseWorktree
+          });
         })
-          .attributeModifier(orbitMenuItem(this.store.palette, undefined, false))
+          .attributeModifier(orbitMenuCustomItem(false))
           .onClick(() => {
             this.store.setDraftUseWorktree(true);
           })
@@ -820,17 +1003,21 @@ export struct StreamStage {
       }) {
         Button({ type: ButtonType.Capsule, stateEffect: true }) {
           Row({ space: OrbitTokens.SPACE_SM }) {
-            SymbolGlyph($r('sys.symbol.folder'))
-              .fontSize(14)
-              .fontColor([this.store.palette.iconSecondary])
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_folder'),
+              iconSize: 14,
+              iconColor: this.store.palette.iconSecondary
+            })
             Text(this.activeProjectLabel)
               .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .constraintSize({ maxWidth: 160 })
-            SymbolGlyph($r('sys.symbol.chevron_down'))
-              .fontSize(11)
-              .fontColor([this.store.palette.fgMuted])
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_chevron_down'),
+              iconSize: 12,
+              iconColor: this.store.palette.fgMuted
+            })
           }
           .alignItems(VerticalAlign.Center)
         }
@@ -854,9 +1041,11 @@ export struct StreamStage {
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .constraintSize({ maxWidth: 140 })
-              SymbolGlyph($r('sys.symbol.chevron_down'))
-                .fontSize(11)
-                .fontColor([this.store.palette.fgMuted])
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_chevron_down'),
+                iconSize: 12,
+                iconColor: this.store.palette.fgMuted
+              })
             }
             .alignItems(VerticalAlign.Center)
           }
@@ -871,19 +1060,21 @@ export struct StreamStage {
         if (this.isDraftSession()) {
           Button({ type: ButtonType.Capsule, stateEffect: true }) {
             Row({ space: OrbitTokens.SPACE_SM }) {
-              SymbolGlyph(
-                this.store.draftUseWorktree
-                  ? $r('sys.symbol.arrow_triangle_divide')
-                  : $r('sys.symbol.pc')
-              )
-                .fontSize(14)
-                .fontColor([this.store.palette.iconSecondary])
+              OrbitIcon({
+                icon: this.store.draftUseWorktree
+                  ? $r('app.media.ic_lucide_git_branch')
+                  : $r('app.media.ic_lucide_laptop'),
+                iconSize: 14,
+                iconColor: this.store.palette.iconSecondary
+              })
               Text(this.store.draftUseWorktree ? 'Worktree' : 'Local')
                 .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
                 .maxLines(1)
-              SymbolGlyph($r('sys.symbol.chevron_down'))
-                .fontSize(11)
-                .fontColor([this.store.palette.fgMuted])
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_chevron_down'),
+                iconSize: 12,
+                iconColor: this.store.palette.fgMuted
+              })
             }
             .alignItems(VerticalAlign.Center)
           }
@@ -923,9 +1114,11 @@ export struct StreamStage {
         .alignItems(VerticalAlign.Center)
       } else if (this.store.activeGitBranch().length > 0) {
         Row({ space: 4 }) {
-          SymbolGlyph($r('sys.symbol.arrow_triangle_divide'))
-            .fontSize(12)
-            .fontColor([this.store.palette.fgMuted])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_git_branch'),
+            iconSize: 12,
+            iconColor: this.store.palette.fgMuted
+          })
           Text(
             this.store.draftUseWorktree
               ? `Worktree from ${this.store.activeGitBranch()}`
@@ -953,7 +1146,7 @@ export struct StreamStage {
     .padding({
       left: OrbitTokens.SPACE_LG,
       right: OrbitTokens.SPACE_LG,
-      bottom: OrbitTokens.SPACE_XL + this.bottomDockInsetVp
+      bottom: this.bottomDockInsetVp + OrbitTokens.SPACE_XL
     })
     .alignItems(HorizontalAlign.Center)
   }
@@ -969,40 +1162,24 @@ export struct StreamStage {
     Button({ type: ButtonType.Circle, stateEffect: true }) {
       Stack({ alignContent: Alignment.Center }) {
         if (this.isGeneratingActive) {
-          Progress({ value: 26, total: 100, type: ProgressType.Ring })
-            .width(32)
-            .height(32)
-            .color(this.store.palette.fgMuted)
-            .backgroundColor(this.store.palette.hairline)
-            .style({ strokeWidth: 1.8, shadow: false })
-            .rotate({ angle: this.jumpRingAngle })
-            .animation(
-              this.jumpSpinnerRunning && !this.shellStore.reducedMotion
-                ? {
-                    duration: 850,
-                    curve: Curve.Linear,
-                    iterations: -1,
-                    playMode: PlayMode.Normal
-                  }
-                : { duration: 0, curve: Curve.Linear }
+          OrbitSpinner({
+            spinnerSize: 32,
+            strokeWidth: 1.9,
+            tone: 'muted',
+            ringOpacity: 0.8
+          })
+            .transition(
+              this.shellStore.reducedMotion
+                ? TransitionEffect.IDENTITY
+                : TransitionEffect.OPACITY.animation({ duration: 160, curve: Curve.EaseOut })
             )
-            .onAppear(() => {
-              if (!this.shellStore.reducedMotion) {
-                this.jumpSpinnerRunning = true;
-                this.jumpRingAngle = 360;
-              }
-            })
-            .onDisAppear(() => {
-              this.jumpSpinnerRunning = false;
-              this.jumpRingAngle = 0;
-            })
-            .hitTestBehavior(HitTestMode.None)
         }
 
-        SymbolGlyph($r('sys.symbol.arrow_down'))
-          .fontSize(16)
-          .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-          .fontColor([this.store.palette.iconPrimary])
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_arrow_down'),
+          iconSize: 15,
+          iconColor: this.store.palette.iconPrimary
+        })
       }
       .width('100%')
       .height('100%')
@@ -1015,7 +1192,9 @@ export struct StreamStage {
         this.store.palette.listCard,
         this.store.palette.borderDefault,
         OrbitTokens.HAIRLINE,
-        ShadowStyle.OUTER_FLOATING_SM
+        this.store.palette.isDark
+          ? { radius: 10, color: '#38000000', offsetX: 0, offsetY: 2 }
+          : { radius: 8, color: '#1214161D', offsetX: 0, offsetY: 2 }
       )
     )
     .accessibilityText(
@@ -1024,9 +1203,12 @@ export struct StreamStage {
         : $r('app.string.a11y_scroll_latest_message')
     )
     .onClick(() => {
+      this.clearPendingOlderAnchor();
+      this.hasUserScrolledUp = false;
       const lastIdx = this.lastListItemIndex();
       this.atBottomEdge = true;
       this.lastVisibleIndex = lastIdx;
+      this.syncJumpToLatestVisibility();
       this.listScroller.scrollToIndex(lastIdx, true, ScrollAlign.END);
       this.listScroller.scrollEdge(Edge.Bottom);
       this.store.triggerHaptic('selection');
@@ -1039,13 +1221,13 @@ export struct StreamStage {
     }
     return TransitionEffect.asymmetric(
       TransitionEffect.OPACITY
-        .combine(TransitionEffect.translate({ y: 24 }))
-        .combine(TransitionEffect.scale({ x: 0.92, y: 0.92 }))
-        .animation({ duration: 220, curve: Curve.FastOutSlowIn }),
+        .combine(TransitionEffect.translate({ y: 12 }))
+        .combine(TransitionEffect.scale({ x: 0.94, y: 0.94 }))
+        .animation({ duration: 180, curve: curves.cubicBezierCurve(0.16, 1, 0.3, 1) }),
       TransitionEffect.OPACITY
-        .combine(TransitionEffect.translate({ y: 24 }))
-        .combine(TransitionEffect.scale({ x: 0.92, y: 0.92 }))
-        .animation({ duration: 160, curve: Curve.EaseIn })
+        .combine(TransitionEffect.translate({ y: 8 }))
+        .combine(TransitionEffect.scale({ x: 0.95, y: 0.95 }))
+        .animation({ duration: 130, curve: curves.cubicBezierCurve(0.2, 0, 0, 1) })
     );
   }
 
@@ -1053,12 +1235,6 @@ export struct StreamStage {
   private renderActivityWaveRow() {
     if (this.activityWaveSummary.hasContent) {
       Row({ space: OrbitTokens.SPACE_SM }) {
-        if (this.activityWaveSummary.isWarning) {
-          SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
-            .fontSize(13)
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-            .fontColor([this.store.palette.statusWarning])
-        }
         Text(this.activityWaveSummary.label)
           .attributeModifier(
             orbitTextMeta(
@@ -1117,162 +1293,224 @@ export struct StreamStage {
   build() {
     if (this.store.hosts.length === 0) {
       this.renderPairHostWelcome()
-    } else if (this.store.stageTurns.length === 0) {
-      Refresh({ refreshing: $$this.isRefreshing }) {
-        this.renderNewSessionWelcome()
-      }
-      .onRefreshing(() => {
-        this.handlePullRefresh();
-      })
-      .width('100%')
-      .height('100%')
+    } else if (this.store.stageRows.length === 0) {
+      this.renderNewSessionWelcome()
     } else {
       Stack({ alignContent: Alignment.Bottom }) {
         Column({ space: 0 }) {
-          if (this.activeHostCard !== null && !this.isHostOnline(this.activeHostCard)) {
-            Column() {
-              this.renderOfflineBanner(this.activeHostCard)
-            }
-            .width('100%')
-            .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG, top: OrbitTokens.SPACE_SM })
-            .alignItems(HorizontalAlign.Center)
-          }
-
-          Refresh({ refreshing: $$this.isRefreshing }) {
-            List({
-              space: OrbitTokens.SPACE_XL,
-              initialIndex: Math.max(0, this.store.stageTurns.length - 1),
-              scroller: this.listScroller
-            }) {
-              if (this.store.stageHasOlderHistory) {
-                ListItem() {
-                  Row() {
-                    if (this.store.stageLoadingOlder) {
-                      Row({ space: OrbitTokens.SPACE_SM }) {
-                        LoadingProgress()
-                          .width(14)
-                          .height(14)
-                          .color(this.store.palette.fgMuted)
-                        Text($r('app.string.stage_loading_older'))
-                          .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                      }
-                      .alignItems(VerticalAlign.Center)
-                    } else {
-                      Button($r('app.string.stage_load_older'), { type: ButtonType.Capsule, stateEffect: true })
-                        .attributeModifier(
-                          orbitButtonMeta(this.store.palette.fgSecondary, this.store.palette.subtleSurface)
-                        )
-                        .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                        .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
-                        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-                        .onClick(() => {
-                          this.triggerLoadOlderPreservingAnchor();
-                        })
-                    }
-                  }
-                  .width('100%')
-                  .justifyContent(FlexAlign.Center)
-                  .padding({ bottom: OrbitTokens.SPACE_XS })
-                }
-              }
-
-              Repeat<OrbitStageTurnModel>(this.store.stageTurns)
-                .each((ri: RepeatItem<OrbitStageTurnModel>) => {
-                  ListItem() {
-                    Column() {
-                      StageTurnView({
-                        turn: ri.item,
-                        isTurnActive:
-                          this.resolvedActiveTurnKey.length > 0 &&
-                          ri.item.turnKey === this.resolvedActiveTurnKey,
-                        isLastTurn: ri.index === this.store.stageTurns.length - 1
-                      })
-                        .constraintSize({ maxWidth: OrbitTokens.STAGE_MAX_READING_WIDTH })
-                    }
-                    .width('100%')
-                    .alignItems(HorizontalAlign.Center)
-                  }
-                })
-                .key((t: OrbitStageTurnModel): string => t.turnKey)
-                .virtualScroll()
-
-              // Trailing ActivityWave + floating-composer scroll clearance spacer (iOS overlay parity)
+          List({
+            space: 0,
+            initialIndex: Math.max(
+              0,
+              this.store.stageRows.length - 1 + this.topLoaderOffset()
+            ),
+            scroller: this.listScroller
+          }) {
+            if (this.store.stageHasOlderHistory) {
               ListItem() {
-                Column({ space: 0 }) {
-                  this.renderActivityWaveRow()
-                  Column()
-                    .width('100%')
-                    .height(this.effectiveFooterSpacerHeightVp())
-                    .hitTestBehavior(HitTestMode.None)
+                Row() {
+                  if (this.store.stageLoadingOlder) {
+                    OrbitSpinner({
+                      spinnerSize: 13,
+                      tone: 'muted'
+                    })
+                  }
                 }
                 .width('100%')
-                .alignItems(HorizontalAlign.Center)
+                .height(OrbitTokens.SPACE_XL)
+                .justifyContent(FlexAlign.Center)
+                .alignItems(VerticalAlign.Center)
               }
             }
-            .cachedCount(3)
-            .width('100%')
-            .height('100%')
-            .padding({
-              left: OrbitTokens.SPACE_LG,
-              right: OrbitTokens.SPACE_LG,
-              top: OrbitTokens.SPACE_MD,
-              bottom: 0
-            })
-            .scrollBar(BarState.Auto)
-            .edgeEffect(EdgeEffect.Spring)
-            .onReachStart(() => {
-              this.triggerLoadOlderPreservingAnchor();
-            })
-            .onScrollStart(() => {
-              if (!this.isApplyingOlderAnchor) {
-                this.clearPendingOlderAnchor();
-              }
-              if (this.store.keyboardHeightVp > 0) {
-                dismissHarmonyKeyboard(this.getUIContext());
-              }
-            })
-            .onScrollIndex((firstIndex: number, endIndex: number) => {
-              const lastTurnIdx = this.lastRealTurnListIndex();
-              this.firstVisibleIndex = firstIndex;
-              this.lastVisibleIndex = endIndex;
-              if (!this.isAutoAnchoringResize && this.store.stageTurns.length > 0) {
-                if (endIndex < lastTurnIdx) {
-                  this.atBottomEdge = false;
-                } else if (this.listScroller.isAtEnd()) {
-                  this.atBottomEdge = true;
+
+            Repeat<OrbitStageRow>(this.store.stageRows)
+              .each((ri: RepeatItem<OrbitStageRow>) => {
+                ListItem() {
+                  StageMarkdownPlainRow({ row: ri.item })
                 }
+              })
+              .key((r: OrbitStageRow): string => r.rowKey)
+              .templateId((r: OrbitStageRow): string => r.kind)
+              .template('user_prompt', (ri: RepeatItem<OrbitStageRow>) => {
+                ListItem() {
+                  StagePromptRow({ row: ri.item })
+                }
+              }, { cachedCount: 3 })
+              .template('agent_msg', (ri: RepeatItem<OrbitStageRow>) => {
+                ListItem() {
+                  StageAgentMessageRow({ row: ri.item })
+                }
+              }, { cachedCount: 2 })
+              .template('step_group', (ri: RepeatItem<OrbitStageRow>) => {
+                ListItem() {
+                  StageStepGroupRow({ row: ri.item })
+                }
+              }, { cachedCount: 5 })
+              .template('md_plain', (ri: RepeatItem<OrbitStageRow>) => {
+                ListItem() {
+                  StageMarkdownPlainRow({ row: ri.item })
+                }
+              }, { cachedCount: 8 })
+              .template('md_rich', (ri: RepeatItem<OrbitStageRow>) => {
+                ListItem() {
+                  StageMarkdownRichRow({ row: ri.item })
+                }
+              }, { cachedCount: 8 })
+              .template('md_code', (ri: RepeatItem<OrbitStageRow>) => {
+                ListItem() {
+                  StageMarkdownCodeRow({ row: ri.item })
+                }
+              }, { cachedCount: 3 })
+              .template('md_table', (ri: RepeatItem<OrbitStageRow>) => {
+                ListItem() {
+                  StageMarkdownTableRow({ row: ri.item })
+                }
+              }, { cachedCount: 2 })
+              .template('md_media', (ri: RepeatItem<OrbitStageRow>) => {
+                ListItem() {
+                  StageMarkdownMediaRow({ row: ri.item })
+                }
+              }, { cachedCount: 2 })
+              .template('notice_divider', (ri: RepeatItem<OrbitStageRow>) => {
+                ListItem() {
+                  StageNoticeDividerRow({ row: ri.item })
+                }
+              }, { cachedCount: 2 })
+              .template('turn_meta', (ri: RepeatItem<OrbitStageRow>) => {
+                ListItem() {
+                  StageTurnMetaRow({
+                    row: ri.item,
+                    canForkWorktree: this.canForkWorktreeSession
+                  })
+                }
+              }, { cachedCount: 3 })
+              .virtualScroll({ totalCount: this.store.stageRows.length })
+
+            // Trailing ActivityWave + resting bottom cushion above docked Composer
+            ListItem() {
+              Column({ space: 0 }) {
+                this.renderActivityWaveRow()
+                Column()
+                  .width('100%')
+                  .height(this.effectiveFooterSpacerHeightVp())
+                  .hitTestBehavior(HitTestMode.None)
               }
-            })
-            .onReachEnd(() => {
-              this.atBottomEdge = true;
-              this.lastVisibleIndex = this.lastListItemIndex();
-            })
-            .onScrollFrameBegin((offset: number, state: ScrollState) => {
-              if (!this.isApplyingOlderAnchor && state === ScrollState.Scroll && Math.abs(offset) > 0.5) {
-                this.clearPendingOlderAnchor();
-              }
-              if (offset < -2 && this.store.stageTurns.length > 0 && !this.listScroller.isAtEnd()) {
-                this.atBottomEdge = false;
-              }
-              return { offsetRemain: offset };
-            })
+              .width('100%')
+              .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
+              .alignItems(HorizontalAlign.Center)
+            }
           }
-          .onRefreshing(() => {
-            this.handlePullRefresh();
-          })
+          .cachedCount(6)
+          .maintainVisibleContentPosition(true)
+          .syncLoad(false)
           .width('100%')
           .layoutWeight(1)
+          .scrollBar(BarState.Off)
+          .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: false })
+          .onReachStart(() => {
+            if (!this.isApplyingOlderAnchor && (this.hasUserScrolledUp || !this.atBottomEdge)) {
+              this.triggerLoadOlderPreservingAnchor();
+            }
+          })
+          .onWillScroll(
+            (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+              if (
+                isUserInitiatedScrollSource(scrollSource) &&
+                Math.abs(scrollOffset) > 1
+              ) {
+                if (!this.isApplyingOlderAnchor && !this.store.stageLoadingOlder) {
+                  this.clearPendingOlderAnchor();
+                }
+                if (scrollOffset < -1) {
+                  this.hasUserScrolledUp = true;
+                  const firstRowIdx = Math.max(0, this.firstVisibleIndex - this.topLoaderOffset());
+                  if (firstRowIdx <= this.olderPrefetchThresholdRows()) {
+                    this.maybeAutoLoadOlder(this.firstVisibleIndex);
+                  }
+                }
+                if (this.store.keyboardHeightVp > 0) {
+                  dismissHarmonyKeyboard(this.getUIContext());
+                }
+              }
+            }
+          )
+          .onScrollIndex((firstIndex: number, endIndex: number) => {
+            const lastRowIdx = this.lastRealRowListIndex();
+            this.firstVisibleIndex = firstIndex;
+            this.lastVisibleIndex = endIndex;
+            if (!this.isAutoAnchoringResize && this.store.stageRows.length > 0) {
+              if (endIndex < lastRowIdx) {
+                this.atBottomEdge = false;
+              } else if (this.listScroller.isAtEnd()) {
+                this.atBottomEdge = true;
+              }
+            }
+            this.syncJumpToLatestVisibility();
+            if (this.store.stageLoadingOlder) {
+              this.refreshPendingOlderAnchorWhileLoading();
+            } else {
+              this.maybeAutoLoadOlder(firstIndex);
+            }
+          })
+          .onReachEnd(() => {
+            this.atBottomEdge = true;
+            this.lastVisibleIndex = this.lastListItemIndex();
+            this.syncJumpToLatestVisibility();
+          })
         }
         .width('100%')
         .height('100%')
+        .zIndex(0)
 
-        if (this.showJumpToLatest) {
+        // Seamless canvas-colored feather veil matching Desktop (`from-surface-base via-surface-base/75
+        // to-transparent`): exact same RGB as main canvas (`#FCFCFE` / `#17181E`) so resting state is
+        // 100% invisible (zero dark shadow bar / zero dock background seam) while scrolled messages
+        // dissolve softly behind the floating transparent Composer.
+        if (this.bottomDockInsetVp > 0) {
+          Column()
+            .width('100%')
+            .height(this.bottomFeatherHeightVp())
+            .hitTestBehavior(HitTestMode.None)
+            .linearGradient({
+              direction: GradientDirection.Bottom,
+              colors: this.bottomFeatherColors()
+            })
+            .zIndex(1)
+        }
+
+        if (this.activeHostCard !== null && !this.isHostOnline(this.activeHostCard)) {
+          Column() {
+            this.renderReconnectingPill(this.activeHostCard)
+          }
+          .align(Alignment.Top)
+          .position({ x: 0, y: 0 })
+          .width('100%')
+          .padding({ top: OrbitTokens.SPACE_SM, left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
+          .alignItems(HorizontalAlign.Center)
+          .hitTestBehavior(HitTestMode.Transparent)
+          .transition(this.reconnectingPillTransition())
+          .zIndex(2)
+        }
+
+        if (this.showJumpToLatestBtn) {
           Column() {
             this.renderJumpToLatestButton()
           }
-          .margin({ bottom: this.bottomDockInsetVp + OrbitTokens.SPACE_MD })
+          .margin({ bottom: this.bottomDockInsetVp + OrbitTokens.SPACE_SM })
           .transition(this.jumpToLatestTransition())
+          .zIndex(2)
         }
+
+        // Topmost native ScrollBar cleanly bounded above the floating Composer dock
+        ScrollBar({
+          scroller: this.listScroller,
+          direction: ScrollBarDirection.Vertical,
+          state: BarState.Auto
+        })
+          .height('100%')
+          .padding({ bottom: this.bottomDockInsetVp })
+          .position({ right: 0, top: 0 })
+          .zIndex(3)
       }
       .width('100%')
       .height('100%')
@@ -1284,23 +1522,22 @@ export struct StreamStage {
           nextH > 0 &&
           nextH < prevH - 4 &&
           this.atBottomEdge &&
-          this.store.stageTurns.length > 0
+          this.store.stageRows.length > 0
         ) {
           const lastIdx = this.lastListItemIndex();
           this.isAutoAnchoringResize = true;
           this.lastVisibleIndex = lastIdx;
-          this.listScroller.scrollToIndex(lastIdx, true, ScrollAlign.END);
-          this.listScroller.scrollEdge(Edge.Bottom);
+          this.listScroller.scrollToIndex(lastIdx, !this.shellStore.reducedMotion, ScrollAlign.END);
           if (this.resizeTimerId !== -1) {
             clearTimeout(this.resizeTimerId);
           }
           this.resizeTimerId = setTimeout(() => {
-            if (this.atBottomEdge && this.store.stageTurns.length > 0) {
+            if (this.atBottomEdge && this.store.stageRows.length > 0) {
               this.listScroller.scrollEdge(Edge.Bottom);
             }
             this.isAutoAnchoringResize = false;
             this.resizeTimerId = -1;
-          }, 80);
+          }, 260);
         }
       })
     }

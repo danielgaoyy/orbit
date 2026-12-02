@@ -87,9 +87,13 @@ pub enum RichBlockView {
     Heading {
         level: u8,
         spans: Vec<InlineSpanView>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content_hash: String,
     },
     Paragraph {
         spans: Vec<InlineSpanView>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content_hash: String,
     },
     CodeBlock {
         language: String,
@@ -97,6 +101,8 @@ pub enum RichBlockView {
         lines: Vec<HighlightedLineView>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diagram_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content_hash: String,
     },
     ListItem {
         ordered: bool,
@@ -105,20 +111,28 @@ pub enum RichBlockView {
         #[serde(default)]
         depth: u8,
         spans: Vec<InlineSpanView>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content_hash: String,
     },
     BlockQuote {
         spans: Vec<InlineSpanView>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content_hash: String,
     },
     Table {
         alignments: Vec<TableAlignmentView>,
         headers: Vec<TableCellView>,
         rows: Vec<TableRowView>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content_hash: String,
     },
     MathBlock {
         tex: String,
         math_ml: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unicode_fallback: Option<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        content_hash: String,
     },
     HorizontalRule,
 }
@@ -397,6 +411,199 @@ impl CodeHighlightLruCache {
                     self.entries.insert(old_key, bucket);
                 }
             }
+        }
+    }
+}
+
+struct Fnv1a64Hasher(u64);
+
+impl Fnv1a64Hasher {
+    const fn new() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x100000001b3);
+        }
+    }
+
+    #[inline]
+    fn sep(&mut self) {
+        self.write_bytes(&[0x1f]);
+    }
+
+    #[inline]
+    fn write_str(&mut self, s: &str) {
+        self.write_bytes(s.as_bytes());
+        self.sep();
+    }
+
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.write_bytes(&n.to_le_bytes());
+        self.sep();
+    }
+
+    fn write_spans(&mut self, spans: &[InlineSpanView]) {
+        self.write_u64(spans.len() as u64);
+        for sp in spans {
+            self.write_str(&sp.text);
+            let flags = (u8::from(sp.bold))
+                | (u8::from(sp.italic) << 1)
+                | (u8::from(sp.strikethrough) << 2)
+                | (u8::from(sp.inline_code) << 3)
+                | (u8::from(sp.math_complex) << 4);
+            self.write_bytes(&[flags]);
+            if let Some(url) = sp.link_url.as_deref() {
+                self.write_str(url);
+            } else {
+                self.sep();
+            }
+            if let Some(uni) = sp.math_unicode.as_deref() {
+                self.write_str(uni);
+            } else {
+                self.sep();
+            }
+            if let Some(ml) = sp.math_ml.as_deref() {
+                self.write_str(ml);
+            } else {
+                self.sep();
+            }
+        }
+    }
+
+    fn finish_hex(self) -> String {
+        format!("{:016x}", self.0)
+    }
+}
+
+/// Compute a deterministic 64-bit hex content signature for a `RichBlockView` so native clients
+/// can diff streaming blocks in O(1) without hashing tokens in JS/Swift/Kotlin.
+pub fn compute_rich_block_content_hash(block: &RichBlockView) -> String {
+    let mut h = Fnv1a64Hasher::new();
+    match block {
+        RichBlockView::Heading { level, spans, .. } => {
+            h.write_str("heading");
+            h.write_u64(u64::from(*level));
+            h.write_spans(spans);
+        }
+        RichBlockView::Paragraph { spans, .. } => {
+            h.write_str("paragraph");
+            h.write_spans(spans);
+        }
+        RichBlockView::CodeBlock {
+            language,
+            raw_code,
+            lines,
+            diagram_kind,
+            ..
+        } => {
+            h.write_str("code_block");
+            h.write_str(language);
+            h.write_str(raw_code);
+            if let Some(dk) = diagram_kind.as_deref() {
+                h.write_str(dk);
+            } else {
+                h.sep();
+            }
+            h.write_u64(lines.len() as u64);
+            for line in lines {
+                h.write_u64(u64::from(line.line_number));
+                h.write_u64(line.tokens.len() as u64);
+                for tok in &line.tokens {
+                    h.write_str(&tok.fg_hex);
+                    h.write_bytes(&[(u8::from(tok.bold)) | (u8::from(tok.italic) << 1)]);
+                }
+            }
+        }
+        RichBlockView::ListItem {
+            ordered,
+            index,
+            checked,
+            depth,
+            spans,
+            ..
+        } => {
+            h.write_str("list_item");
+            let chk_byte = match checked {
+                Some(true) => 2u8,
+                Some(false) => 1u8,
+                None => 0u8,
+            };
+            h.write_bytes(&[u8::from(*ordered), chk_byte, *depth]);
+            h.write_u64(u64::from(*index));
+            h.write_spans(spans);
+        }
+        RichBlockView::BlockQuote { spans, .. } => {
+            h.write_str("block_quote");
+            h.write_spans(spans);
+        }
+        RichBlockView::Table {
+            alignments,
+            headers,
+            rows,
+            ..
+        } => {
+            h.write_str("table");
+            h.write_u64(alignments.len() as u64);
+            for a in alignments {
+                let code = match a {
+                    TableAlignmentView::None => 0u8,
+                    TableAlignmentView::Left => 1u8,
+                    TableAlignmentView::Center => 2u8,
+                    TableAlignmentView::Right => 3u8,
+                };
+                h.write_bytes(&[code]);
+            }
+            h.write_u64(headers.len() as u64);
+            for cell in headers {
+                h.write_spans(&cell.spans);
+            }
+            h.write_u64(rows.len() as u64);
+            for row in rows {
+                h.write_u64(row.cells.len() as u64);
+                for cell in &row.cells {
+                    h.write_spans(&cell.spans);
+                }
+            }
+        }
+        RichBlockView::MathBlock {
+            tex,
+            math_ml,
+            unicode_fallback,
+            ..
+        } => {
+            h.write_str("math_block");
+            h.write_str(tex);
+            h.write_str(math_ml);
+            if let Some(uni) = unicode_fallback.as_deref() {
+                h.write_str(uni);
+            }
+        }
+        RichBlockView::HorizontalRule => {
+            h.write_str("horizontal_rule");
+        }
+    }
+    h.finish_hex()
+}
+
+fn populate_rich_block_hashes(blocks: &mut [RichBlockView]) {
+    for block in blocks.iter_mut() {
+        let hash = compute_rich_block_content_hash(block);
+        match block {
+            RichBlockView::Heading { content_hash, .. }
+            | RichBlockView::Paragraph { content_hash, .. }
+            | RichBlockView::CodeBlock { content_hash, .. }
+            | RichBlockView::ListItem { content_hash, .. }
+            | RichBlockView::BlockQuote { content_hash, .. }
+            | RichBlockView::Table { content_hash, .. }
+            | RichBlockView::MathBlock { content_hash, .. } => {
+                *content_hash = hash;
+            }
+            RichBlockView::HorizontalRule => {}
         }
     }
 }
@@ -1262,6 +1469,7 @@ fn flush_active_list_item_prefix(
             checked: checked.take(),
             depth,
             spans: std::mem::take(cur_spans),
+            content_hash: String::new(),
         });
         *already_flushed = true;
     }
@@ -1387,6 +1595,7 @@ pub fn parse_markdown_blocks_with_math(
                     if !cur_spans.is_empty() {
                         blocks.push(RichBlockView::Paragraph {
                             spans: std::mem::take(&mut cur_spans),
+                            content_hash: String::new(),
                         });
                     }
                     in_table = true;
@@ -1423,6 +1632,7 @@ pub fn parse_markdown_blocks_with_math(
                         blocks.push(RichBlockView::Heading {
                             level,
                             spans: std::mem::take(&mut cur_spans),
+                            content_hash: String::new(),
                         });
                     }
                 }
@@ -1432,6 +1642,7 @@ pub fn parse_markdown_blocks_with_math(
                         if spans_have_visible_content(&cur_spans) {
                             blocks.push(RichBlockView::Paragraph {
                                 spans: std::mem::take(&mut cur_spans),
+                                content_hash: String::new(),
                             });
                         } else {
                             cur_spans.clear();
@@ -1458,6 +1669,7 @@ pub fn parse_markdown_blocks_with_math(
                             tex,
                             math_ml,
                             unicode_fallback,
+                            content_hash: String::new(),
                         });
                     } else {
                         let lines = if is_streaming_tail {
@@ -1478,6 +1690,7 @@ pub fn parse_markdown_blocks_with_math(
                             raw_code,
                             lines,
                             diagram_kind,
+                            content_hash: String::new(),
                         });
                     }
                     code_buf.clear();
@@ -1502,11 +1715,13 @@ pub fn parse_markdown_blocks_with_math(
                                     checked,
                                     depth,
                                     spans: std::mem::take(&mut cur_spans),
+                                    content_hash: String::new(),
                                 });
                             }
                         } else if !cur_spans.is_empty() {
                             blocks.push(RichBlockView::Paragraph {
                                 spans: std::mem::take(&mut cur_spans),
+                                content_hash: String::new(),
                             });
                         }
                     }
@@ -1519,6 +1734,7 @@ pub fn parse_markdown_blocks_with_math(
                     if !cur_spans.is_empty() {
                         blocks.push(RichBlockView::BlockQuote {
                             spans: std::mem::take(&mut cur_spans),
+                            content_hash: String::new(),
                         });
                     }
                 }
@@ -1550,6 +1766,7 @@ pub fn parse_markdown_blocks_with_math(
                             alignments: std::mem::take(&mut table_alignments),
                             headers: std::mem::take(&mut table_headers),
                             rows: std::mem::take(&mut table_rows),
+                            content_hash: String::new(),
                         });
                     }
                 }
@@ -1607,6 +1824,7 @@ pub fn parse_markdown_blocks_with_math(
                             {
                                 blocks.push(RichBlockView::Paragraph {
                                     spans: std::mem::take(&mut cur_spans),
+                                    content_hash: String::new(),
                                 });
                             }
                             blocks.push(RichBlockView::HorizontalRule);
@@ -1697,6 +1915,7 @@ pub fn parse_markdown_blocks_with_math(
                     if spans_have_visible_content(&cur_spans) {
                         blocks.push(RichBlockView::Paragraph {
                             spans: std::mem::take(&mut cur_spans),
+                            content_hash: String::new(),
                         });
                     } else {
                         cur_spans.clear();
@@ -1714,6 +1933,7 @@ pub fn parse_markdown_blocks_with_math(
                             tex: trimmed.to_string(),
                             math_ml,
                             unicode_fallback,
+                            content_hash: String::new(),
                         });
                     }
                 }
@@ -1745,12 +1965,17 @@ pub fn parse_markdown_blocks_with_math(
                 alignments: table_alignments,
                 headers: table_headers,
                 rows: table_rows,
+                content_hash: String::new(),
             });
         }
     } else if !cur_spans.is_empty() {
-        blocks.push(RichBlockView::Paragraph { spans: cur_spans });
+        blocks.push(RichBlockView::Paragraph {
+            spans: cur_spans,
+            content_hash: String::new(),
+        });
     }
 
+    populate_rich_block_hashes(&mut blocks);
     blocks
 }
 
@@ -3175,6 +3400,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                 alignments,
                 headers,
                 rows,
+                ..
             } => {
                 assert_eq!(
                     alignments,
@@ -3225,7 +3451,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         let blocks = parse_markdown_blocks(md, true);
         assert!(blocks.len() >= 3);
         match &blocks[0] {
-            RichBlockView::Paragraph { spans } => {
+            RichBlockView::Paragraph { spans, .. } => {
                 let joined: String = spans.iter().map(|s| s.text.as_str()).collect();
                 assert_eq!(joined, "Line1\nLine2");
             }
@@ -3385,7 +3611,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(blocks.len(), 6, "blocks: {blocks:#?}");
 
         match &blocks[0] {
-            RichBlockView::Paragraph { spans } => {
+            RichBlockView::Paragraph { spans, .. } => {
                 let math_spans: Vec<_> = spans.iter().filter(|s| s.math_ml.is_some()).collect();
                 assert_eq!(math_spans.len(), 2);
                 assert_eq!(math_spans[0].text, "e^{i\\pi} + 1 = 0");
@@ -3422,7 +3648,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         }
 
         match &blocks[5] {
-            RichBlockView::Paragraph { spans } => {
+            RichBlockView::Paragraph { spans, .. } => {
                 assert!(spans.iter().all(|s| s.math_ml.is_none()));
                 assert!(
                     spans
@@ -3524,6 +3750,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                     checked,
                     depth,
                     spans,
+                    ..
                 } => (
                     ordered,
                     index,
@@ -3623,7 +3850,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         }
 
         match &blocks[6] {
-            RichBlockView::Paragraph { spans } => {
+            RichBlockView::Paragraph { spans, .. } => {
                 let math_spans: Vec<_> = spans.iter().filter(|s| s.math_ml.is_some()).collect();
                 assert_eq!(math_spans.len(), 2);
                 assert_eq!(math_spans[0].math_unicode.as_deref(), Some("E = mc²"));
@@ -3913,5 +4140,30 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert_eq!(mid_view.lines[1].tokens.len(), 1);
         assert_eq!(mid_view.lines[1].tokens[0].fg_hex, DARK_PLAIN_FG_HEX);
         assert!(mid_view.lines[2].tokens.len() >= 3);
+    }
+
+    #[test]
+    fn rich_blocks_emit_deterministic_content_hash_and_detect_streaming_highlight_transition() {
+        let streaming = parse_markdown_blocks("```rust\nlet x = 42;", true);
+        let settled = parse_markdown_blocks("```rust\nlet x = 42;\n```", false);
+        let settled_again = parse_markdown_blocks("```rust\nlet x = 42;\n```", false);
+
+        let extract_hash = |b: &RichBlockView| match b {
+            RichBlockView::CodeBlock { content_hash, .. }
+            | RichBlockView::Paragraph { content_hash, .. }
+            | RichBlockView::Heading { content_hash, .. } => content_hash.clone(),
+            _ => String::new(),
+        };
+
+        let h_stream = extract_hash(&streaming[0]);
+        let h_settled = extract_hash(&settled[0]);
+        let h_settled_2 = extract_hash(&settled_again[0]);
+        assert_eq!(h_stream.len(), 16);
+        assert_eq!(h_settled.len(), 16);
+        assert_eq!(h_settled, h_settled_2);
+        assert_ne!(
+            h_stream, h_settled,
+            "transition from plain streaming code to syntax-highlighted code must change content_hash"
+        );
     }
 }

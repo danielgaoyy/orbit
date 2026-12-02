@@ -23,7 +23,7 @@ import {
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitIcon, OrbitSpinner, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 
 /**
  * Bidirectional Git Worktree <-> Local Handoff Sheet (PR-5).
@@ -235,9 +235,11 @@ export struct WorktreeHandoffSheet {
         .layoutWeight(1)
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-            .fontSize(15)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_refresh_cw'),
+            iconSize: 15,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(OrbitTokens.HIT_COMPACT)
         .height(OrbitTokens.HIT_COMPACT)
@@ -250,9 +252,11 @@ export struct WorktreeHandoffSheet {
         })
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(15)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_x'),
+            iconSize: 15,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(OrbitTokens.HIT_COMPACT)
         .height(OrbitTokens.HIT_COMPACT)
@@ -408,10 +412,10 @@ export struct WorktreeHandoffSheet {
           // Dry-Run Preview Area
           if (this.loadingPreview) {
             Row({ space: OrbitTokens.SPACE_SM }) {
-              LoadingProgress()
-                .width(20)
-                .height(20)
-                .color(this.store.palette.accentPrimary)
+              OrbitSpinner({
+                spinnerSize: 15,
+                tone: 'secondary'
+              })
               Text($r('app.string.handoff_preview_refresh'))
                 .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
             }

@@ -1,6 +1,6 @@
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { accessibility } from '@kit.AccessibilityKit';
-import { display, FrameCallback, KeyboardAvoidMode, ThemeControl, window } from '@kit.ArkUI';
+import { curves, display, FrameCallback, KeyboardAvoidMode, ThemeControl, window } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { fileIo } from '@kit.CoreFileKit';
@@ -91,6 +91,77 @@ function extractAvoidInsetsPx(
   };
 }
 
+function resolveKeyboardAnimateParam(
+  info: window.KeyboardInfo | null,
+  reducedMotion: boolean
+): AnimateParam | null {
+  if (reducedMotion || (info !== null && info.animated === false)) {
+    return null;
+  }
+  const cfg = info !== null ? info.config : undefined;
+  if (cfg !== undefined) {
+    const p = cfg.param;
+    if (
+      cfg.curve === window.WindowAnimationCurve.INTERPOLATION_SPRING &&
+      p !== undefined &&
+      p.length >= 4 &&
+      p[1] > 0 &&
+      p[2] > 0 &&
+      p[3] > 0
+    ) {
+      return {
+        curve: curves.interpolatingSpring(p[0], p[1], p[2], p[3])
+      };
+    }
+    if (
+      cfg.curve === window.WindowAnimationCurve.CUBIC_BEZIER &&
+      p !== undefined &&
+      p.length >= 4
+    ) {
+      return {
+        duration: cfg.duration !== undefined && cfg.duration > 0 ? cfg.duration : 250,
+        curve: curves.cubicBezierCurve(p[0], p[1], p[2], p[3])
+      };
+    }
+    if (cfg.curve === window.WindowAnimationCurve.LINEAR) {
+      return {
+        duration: cfg.duration !== undefined && cfg.duration > 0 ? cfg.duration : 220,
+        curve: Curve.Linear
+      };
+    }
+  }
+  // Native HarmonyOS IME spring fallback (critically damped ~260ms)
+  return {
+    curve: curves.interpolatingSpring(0, 1, 228, 30)
+  };
+}
+
+function resolveKeyboardEndHeightPx(
+  info: window.KeyboardInfo,
+  windowTopPx: number,
+  windowHeightPx: number
+): number {
+  const rect = info.endRect;
+  if (rect.height <= 0) {
+    return 0;
+  }
+  if (windowHeightPx <= 0) {
+    return rect.height;
+  }
+  const winBottom = windowTopPx + windowHeightPx;
+  const kbBottom = rect.top + rect.height;
+  let raw = rect.height;
+  if (rect.top > 0 || windowTopPx > 0) {
+    const overlapTop = Math.max(windowTopPx, rect.top);
+    const overlapBottom = Math.min(winBottom, kbBottom);
+    if (overlapBottom <= overlapTop) {
+      return 0;
+    }
+    raw = Math.max(overlapBottom - overlapTop, winBottom - overlapTop);
+  }
+  return Math.min(raw, Math.round(windowHeightPx * 0.78));
+}
+
 function mapFoldStatusToSlug(status: display.FoldStatus): string {
   if (
     status === display.FoldStatus.FOLD_STATUS_EXPANDED ||
@@ -130,8 +201,11 @@ export default class EntryAbility extends UIAbility {
   private cutoutInsets: OrbitEdgeInsetsPx = zeroInsets();
   private floatNavInsets: OrbitEdgeInsetsPx = zeroInsets();
   private keyboardVp: number = 0;
+  private lastWillHideAtMs: number = 0;
 
   private avoidAreaHandler: ((opts: window.AvoidAreaOptions) => void) | null = null;
+  private keyboardWillShowHandler: ((info: window.KeyboardInfo) => void) | null = null;
+  private keyboardWillHideHandler: ((info: window.KeyboardInfo) => void) | null = null;
   private windowSizeHandler: ((size: window.Size) => void) | null = null;
   private titleButtonRectHandler: ((rect: window.TitleButtonRect) => void) | null = null;
   private foldStatusHandler: ((status: display.FoldStatus) => void) | null = null;
@@ -478,6 +552,20 @@ export default class EntryAbility extends UIAbility {
       orbitLogWarn('OrbitEntry', 'Failed to unregister avoidAreaChange', err as Object);
     }
     try {
+      if (this.keyboardWillShowHandler !== null && canIUse('SystemCapability.Window.SessionManager')) {
+        win.off('keyboardWillShow', this.keyboardWillShowHandler);
+      }
+    } catch (err) {
+      orbitLogWarn('OrbitEntry', 'Failed to unregister keyboardWillShow', err as Object);
+    }
+    try {
+      if (this.keyboardWillHideHandler !== null && canIUse('SystemCapability.Window.SessionManager')) {
+        win.off('keyboardWillHide', this.keyboardWillHideHandler);
+      }
+    } catch (err) {
+      orbitLogWarn('OrbitEntry', 'Failed to unregister keyboardWillHide', err as Object);
+    }
+    try {
       if (this.windowSizeHandler !== null) {
         win.off('windowSizeChange', this.windowSizeHandler);
       }
@@ -492,6 +580,8 @@ export default class EntryAbility extends UIAbility {
       orbitLogWarn('OrbitEntry', 'Failed to unregister windowTitleButtonRectChange', err as Object);
     }
     this.avoidAreaHandler = null;
+    this.keyboardWillShowHandler = null;
+    this.keyboardWillHideHandler = null;
     this.windowSizeHandler = null;
     this.titleButtonRectHandler = null;
     this.mainWin = null;
@@ -623,22 +713,27 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
-  private resolveWindowPixelBounds(mainWin: window.Window): [number, number] {
+  private resolveWindowPixelRect(mainWin: window.Window): [number, number, number] {
     try {
       const props = mainWin.getWindowProperties();
       if (props.windowRect.width > 0 && props.windowRect.height > 0) {
-        return [props.windowRect.width, props.windowRect.height];
+        return [props.windowRect.top, props.windowRect.width, props.windowRect.height];
       }
     } catch (_winErr) {
       // Fall back to default display bounds when window properties are unavailable
     }
     try {
       const disp = display.getDefaultDisplaySync();
-      return [disp.width, disp.height];
+      return [0, disp.width, disp.height];
     } catch (err) {
       orbitLogWarn('OrbitEntry', 'Failed to query display dimensions', err as Object);
-      return [0, 0];
+      return [0, 0, 0];
     }
+  }
+
+  private resolveWindowPixelBounds(mainWin: window.Window): [number, number] {
+    const rect = this.resolveWindowPixelRect(mainWin);
+    return [rect[1], rect[2]];
   }
 
   private queryAndPublishAllAvoidAreas(mainWin: window.Window, uiCtx: UIContext): void {
@@ -698,6 +793,119 @@ export default class EntryAbility extends UIAbility {
       const mainWin = windowStage.getMainWindowSync();
       this.mainWin = mainWin;
       orbitBindThemeWindow(mainWin);
+      const uiCtx = mainWin.getUIContext();
+      OrbitHarmonyStore.getInstance().bindUIContext(uiCtx);
+      // Use KeyboardAvoidMode.NONE + API 20+ keyboardWillShow/keyboardWillHide so BOTH keyboard
+      // rise AND dismiss glide at 120Hz locked to the exact system IME curve (fixing RESIZE's
+      // abrupt un-animated snap on show vs animated hide while keeping TopBar pinned at top).
+      // Modal bindSheets keep their own independent SheetKeyboardAvoidMode.
+      uiCtx.setKeyboardAvoidMode(KeyboardAvoidMode.NONE);
+
+      this.avoidAreaHandler = (opts: window.AvoidAreaOptions): void => {
+        try {
+          const bounds = this.resolveWindowPixelBounds(mainWin);
+          const windowW = bounds[0];
+          const windowH = bounds[1];
+
+          if (opts.type === window.AvoidAreaType.TYPE_SYSTEM) {
+            this.systemInsets = extractAvoidInsetsPx(opts.area, windowW, windowH);
+            this.publishMergedSafeArea(uiCtx);
+          } else if (opts.type === window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR) {
+            this.navIndicatorInsets = extractAvoidInsetsPx(opts.area, windowW, windowH);
+            this.publishMergedSafeArea(uiCtx);
+          } else if (opts.type === window.AvoidAreaType.TYPE_CUTOUT) {
+            this.cutoutInsets = extractAvoidInsetsPx(opts.area, windowW, windowH);
+            this.publishMergedSafeArea(uiCtx);
+          } else if (opts.type === window.AvoidAreaType.TYPE_FLOAT_NAVIGATION) {
+            this.floatNavInsets = extractAvoidInsetsPx(opts.area, windowW, windowH);
+            this.publishMergedSafeArea(uiCtx);
+          } else if (opts.type === window.AvoidAreaType.TYPE_KEYBOARD) {
+            const nextKbVp = opts.area.bottomRect.height > 0
+              ? Math.max(0, Math.round(uiCtx.px2vp(opts.area.bottomRect.height)))
+              : 0;
+            orbitLogInfo(
+              'OrbitEntry',
+              `avoidAreaChange(TYPE_KEYBOARD) bottomPx=${opts.area.bottomRect.height} nextKbVp=${nextKbVp} prevKbVp=${this.keyboardVp}`
+            );
+            // Ignore stale non-zero avoidArea notifications immediately after keyboardWillHide.
+            if (nextKbVp > 0 && this.keyboardVp === 0 && (Date.now() - this.lastWillHideAtMs) < 180) {
+              return;
+            }
+            // Only apply avoidAreaChange fallback when keyboardWillShow/Hide hasn't already
+            // scheduled the exact same target height (e.g. IME toolbar resize or fallback path).
+            if (Math.abs(nextKbVp - this.keyboardVp) > 2) {
+              this.keyboardVp = nextKbVp;
+              const store = OrbitHarmonyStore.getInstance();
+              store.updateKeyboardAvoidance(
+                nextKbVp,
+                resolveKeyboardAnimateParam(null, store.reducedMotion)
+              );
+            }
+          }
+        } catch (err) {
+          orbitLogWarn('OrbitEntry', 'avoidAreaChange handling failed', err as Object);
+        }
+      };
+      mainWin.on('avoidAreaChange', this.avoidAreaHandler);
+
+      if (canIUse('SystemCapability.Window.SessionManager')) {
+        try {
+          this.keyboardWillShowHandler = (info: window.KeyboardInfo): void => {
+            try {
+              this.lastWillHideAtMs = 0;
+              const winRect = this.resolveWindowPixelRect(mainWin);
+              const kbPx = resolveKeyboardEndHeightPx(info, winRect[0], winRect[2]);
+              const nextKbVp = kbPx > 0 ? Math.max(0, Math.round(uiCtx.px2vp(kbPx))) : 0;
+              orbitLogInfo(
+                'OrbitEntry',
+                `keyboardWillShow animated=${String(info.animated)} cfg=${JSON.stringify(info.config ?? null)} endRect=${JSON.stringify(info.endRect)} winTop=${winRect[0]} winH=${winRect[2]} nextKbVp=${nextKbVp}`
+              );
+              this.keyboardVp = nextKbVp;
+              const store = OrbitHarmonyStore.getInstance();
+              const animParam = resolveKeyboardAnimateParam(info, store.reducedMotion);
+              store.updateKeyboardAvoidance(nextKbVp, animParam);
+            } catch (err) {
+              orbitLogWarn('OrbitEntry', 'keyboardWillShow handling failed', err as Object);
+            }
+          };
+          mainWin.on('keyboardWillShow', this.keyboardWillShowHandler);
+
+          this.keyboardWillHideHandler = (info: window.KeyboardInfo): void => {
+            try {
+              this.lastWillHideAtMs = Date.now();
+              orbitLogInfo(
+                'OrbitEntry',
+                `keyboardWillHide animated=${String(info.animated)} cfg=${JSON.stringify(info.config ?? null)} endRect=${JSON.stringify(info.endRect)}`
+              );
+              this.keyboardVp = 0;
+              const store = OrbitHarmonyStore.getInstance();
+              const animParam = resolveKeyboardAnimateParam(info, store.reducedMotion);
+              store.updateKeyboardAvoidance(0, animParam);
+            } catch (err) {
+              orbitLogWarn('OrbitEntry', 'keyboardWillHide handling failed', err as Object);
+            }
+          };
+          mainWin.on('keyboardWillHide', this.keyboardWillHideHandler);
+        } catch (err) {
+          orbitLogWarn('OrbitEntry', 'keyboardWillShow/Hide registration unavailable', err as Object);
+          this.keyboardWillShowHandler = null;
+          this.keyboardWillHideHandler = null;
+        }
+      }
+
+      this.windowSizeHandler = (size: window.Size): void => {
+        try {
+          OrbitHarmonyStore.getInstance().updateWindowSize(
+            uiCtx.px2vp(size.width),
+            uiCtx.px2vp(size.height)
+          );
+          this.queryAndPublishAllAvoidAreas(mainWin, uiCtx);
+        } catch (err) {
+          orbitLogWarn('OrbitEntry', 'windowSizeChange handling failed', err as Object);
+        }
+      };
+      mainWin.on('windowSizeChange', this.windowSizeHandler);
+
       if (deviceInfo.deviceType !== '2in1') {
         try {
           await mainWin.setWindowLayoutFullScreen(true);
@@ -717,10 +925,6 @@ export default class EntryAbility extends UIAbility {
         }
       }
 
-      const uiCtx = mainWin.getUIContext();
-      OrbitHarmonyStore.getInstance().bindUIContext(uiCtx);
-      uiCtx.setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
-
       this.queryAndPublishAllAvoidAreas(mainWin, uiCtx);
 
       try {
@@ -734,45 +938,6 @@ export default class EntryAbility extends UIAbility {
       } catch (err) {
         orbitLogWarn('OrbitEntry', 'Initial windowRect query failed', err as Object);
       }
-
-      this.avoidAreaHandler = (opts: window.AvoidAreaOptions): void => {
-        try {
-          const bounds = this.resolveWindowPixelBounds(mainWin);
-          const windowW = bounds[0];
-          const windowH = bounds[1];
-
-          if (opts.type === window.AvoidAreaType.TYPE_SYSTEM) {
-            this.systemInsets = extractAvoidInsetsPx(opts.area, windowW, windowH);
-          } else if (opts.type === window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR) {
-            this.navIndicatorInsets = extractAvoidInsetsPx(opts.area, windowW, windowH);
-          } else if (opts.type === window.AvoidAreaType.TYPE_CUTOUT) {
-            this.cutoutInsets = extractAvoidInsetsPx(opts.area, windowW, windowH);
-          } else if (opts.type === window.AvoidAreaType.TYPE_FLOAT_NAVIGATION) {
-            this.floatNavInsets = extractAvoidInsetsPx(opts.area, windowW, windowH);
-          } else if (opts.type === window.AvoidAreaType.TYPE_KEYBOARD) {
-            this.keyboardVp = opts.area.bottomRect.height > 0
-              ? uiCtx.px2vp(opts.area.bottomRect.height)
-              : 0;
-          }
-          this.publishMergedSafeArea(uiCtx);
-        } catch (err) {
-          orbitLogWarn('OrbitEntry', 'avoidAreaChange handling failed', err as Object);
-        }
-      };
-      mainWin.on('avoidAreaChange', this.avoidAreaHandler);
-
-      this.windowSizeHandler = (size: window.Size): void => {
-        try {
-          OrbitHarmonyStore.getInstance().updateWindowSize(
-            uiCtx.px2vp(size.width),
-            uiCtx.px2vp(size.height)
-          );
-          this.queryAndPublishAllAvoidAreas(mainWin, uiCtx);
-        } catch (err) {
-          orbitLogWarn('OrbitEntry', 'windowSizeChange handling failed', err as Object);
-        }
-      };
-      mainWin.on('windowSizeChange', this.windowSizeHandler);
     } catch (err) {
       orbitLogWarn('OrbitEntry', 'Immersive window setup failed', err as Object);
     }

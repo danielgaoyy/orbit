@@ -2651,9 +2651,12 @@ public final class OrbitIosStore: ObservableObject {
             currentHostDetail = hostDetailsByHostId[hostId]
             restoreComposerDraftForCurrentScope()
         }
+        let shouldConnect = OrbitFormatters.shouldConnectHostOnRefresh(connectionState(forHostId: hostId))
         if let core {
             coreWriteQueue.async {
-                core.connectHost(hostId: hostId)
+                if shouldConnect {
+                    core.connectHost(hostId: hostId)
+                }
                 core.refreshHost(hostId: hostId)
                 core.refreshProviderModels(hostId: hostId, forceRefresh: false)
                 core.refreshQuotas(hostId: hostId)
@@ -2663,6 +2666,13 @@ public final class OrbitIosStore: ObservableObject {
         refreshSidebar()
         refreshGlobalPendingDecisions()
         scheduleRefreshResolvedModelSelection()
+    }
+
+    private func connectionState(forHostId hostId: String) -> FfiConnectionState? {
+        if let host = hosts.first(where: { $0.hostId == hostId }) {
+            return host.connectionState
+        }
+        return hostDetailsByHostId[hostId]?.host.connectionState
     }
 
     public func reloadHostDetail(_ hostId: String) {
@@ -2875,9 +2885,12 @@ public final class OrbitIosStore: ObservableObject {
             currentHostDetail = hostDetailsByHostId[hostId]
             gitReview = nil
             terminalScreen = nil
+            let shouldConnect = OrbitFormatters.shouldConnectHostOnRefresh(connectionState(forHostId: hostId))
             if let core {
                 coreWriteQueue.async {
-                    core.connectHost(hostId: hostId)
+                    if shouldConnect {
+                        core.connectHost(hostId: hostId)
+                    }
                     core.refreshHost(hostId: hostId)
                     core.refreshProviderModels(hostId: hostId, forceRefresh: false)
                     core.refreshQuotas(hostId: hostId)
@@ -5290,15 +5303,24 @@ public final class OrbitIosStore: ObservableObject {
         reloadFleet()
         if let hid = selectedHostId {
             let aid = selectedAgentId
+            let hostState = connectionState(forHostId: hid)
+            let shouldConnect = OrbitFormatters.shouldConnectHostOnRefresh(hostState)
+            let isOnline = hostState.map(OrbitFormatters.isHostOnline) ?? false
             if let core {
                 coreWriteQueue.async {
-                    core.refreshHost(hostId: hid)
-                    if let aid {
-                        core.openAgentTimeline(hostId: hid, agentId: aid)
+                    if shouldConnect {
+                        core.connectHost(hostId: hid)
+                    } else if isOnline {
+                        core.refreshHost(hostId: hid)
+                        if let aid {
+                            core.openAgentTimeline(hostId: hid, agentId: aid)
+                        }
                     }
                 }
             }
-            refreshGitReview()
+            if isOnline {
+                refreshGitReview()
+            }
             try? await Task.sleep(nanoseconds: 250_000_000)
             reloadHostDetail(hid)
             if let aid {
@@ -5413,6 +5435,22 @@ public final class OrbitIosStore: ObservableObject {
 
     public func pullToRefreshGitDiff() async {
         hapticLight()
+        if let hid = selectedHostId {
+            let hostState = connectionState(forHostId: hid)
+            if OrbitFormatters.shouldConnectHostOnRefresh(hostState) {
+                if let core {
+                    coreWriteQueue.async {
+                        core.connectHost(hostId: hid)
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                reloadHostDetail(hid)
+                return
+            }
+            if let hostState, !OrbitFormatters.isHostOnline(hostState) {
+                return
+            }
+        }
         refreshGitReview()
         try? await Task.sleep(nanoseconds: 250_000_000)
         if let hid = selectedHostId, let core {

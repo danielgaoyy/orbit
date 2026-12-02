@@ -2,6 +2,8 @@ import { describe, expect, it } from '@ohos/hypium';
 import {
   AgentStageDeltaDto,
   AgentStageDeltaRequestDto,
+  AgentStagePrependDeltaDto,
+  AgentStagePrependRequestDto,
   DiffFileDto,
   PendingPlanApprovalDto,
   PersistedDraftPayloadV1Dto,
@@ -27,6 +29,9 @@ import {
   OrbitStageSession,
   OrbitStageStore
 } from '../../../main/ets/model/stores/OrbitStageStore';
+import {
+  computeOlderPrefetchThresholdRows
+} from '../../../main/ets/model/viewmodels/OrbitStageRows';
 
 function emptyWorkCounts(): TurnWorkCountsDto {
   return {
@@ -257,6 +262,126 @@ class FakeStageBridge implements OrbitStageBridge {
 
   loadOlderAgentTimeline(_hostId: string, _agentId: string, _limitEvents: number): boolean {
     return false;
+  }
+}
+
+class OlderPaginationTestBridge implements OrbitStageBridge {
+  public remoteLoadCalls: number = 0;
+  public readonly recordedReqs: AgentStageDeltaRequestDto[] = [];
+
+  async agentStageDeltaByRequestJsonAsync(reqJson: string): Promise<string> {
+    const parsed = JSON.parse(reqJson) as AgentStageDeltaRequestDto;
+    this.recordedReqs.push(parsed);
+    const turns = [
+      makeTurn('turn-remote-0', 0, [], false),
+      makeTurn('turn-local-0', 1, [], false),
+      makeTurn('turn-tail-0', 2, [], false)
+    ];
+    const d: AgentStageDeltaDto = {
+      revision: 3,
+      host_id: 'host-1',
+      agent: null,
+      replace_from_turn_index: 0,
+      changed_turns: turns,
+      total_turn_count: 3,
+      pending_permissions: [],
+      pending_questions: [],
+      pending_plan_approval: null,
+      session_turn_diffs: [],
+      latest_seq: 30,
+      reset: true,
+      aux_revision: 1,
+      aux_unchanged: false,
+      window_start_turn_index: 0,
+      has_older_turns: false,
+      has_older_history: false,
+      oldest_loaded_seq: 1
+    };
+    return JSON.stringify(d);
+  }
+
+  agentStageTurnsSliceJson(
+    _hostId: string,
+    _agentId: string,
+    startTurnIndex: number,
+    count: number
+  ): string {
+    if (startTurnIndex === 0 && count === 1) {
+      return JSON.stringify([makeTurn('turn-local-0', 0, [], false)]);
+    }
+    return '[]';
+  }
+
+  loadOlderAgentTimeline(_hostId: string, _agentId: string, _limitEvents: number): boolean {
+    this.remoteLoadCalls += 1;
+    return true;
+  }
+}
+
+class PrependDeltaTestBridge implements OrbitStageBridge {
+  public asyncRemoteLoadCalls: number = 0;
+  public fullDeltaCalls: number = 0;
+  public readonly recordedPrependReqs: AgentStagePrependRequestDto[] = [];
+
+  async agentStageDeltaByRequestJsonAsync(_reqJson: string): Promise<string> {
+    this.fullDeltaCalls += 1;
+    return JSON.stringify(
+      makeDelta(99, 1, false, true, 0, [], 0, [], [], null, [], undefined)
+    );
+  }
+
+  async agentStagePrependDeltaJsonAsync(reqJson: string): Promise<string> {
+    const parsed = JSON.parse(reqJson) as AgentStagePrependRequestDto;
+    this.recordedPrependReqs.push(parsed);
+    const out: AgentStagePrependDeltaDto = {
+      revision: parsed.since_revision + 1,
+      host_id: parsed.host_id,
+      agent: null,
+      fallback_full: false,
+      replace_head_count: 1,
+      prepended_turns: [
+        makeTurn('turn-old-0', 0, [], false),
+        makeTurn('turn-old-1', 1, [], false),
+        makeTurn(parsed.known_first_turn_key, 2, [], false)
+      ],
+      tail_replace_from_turn_index: 4,
+      tail_changed_turns: [],
+      total_turn_count: 4,
+      window_start_turn_index: 0,
+      has_older_turns: false,
+      has_older_history: false,
+      oldest_loaded_seq: 1,
+      latest_seq: 40,
+      aux_revision: parsed.since_aux_revision ?? 1,
+      aux_unchanged: true,
+      pending_permissions: [],
+      pending_questions: [],
+      pending_plan_approval: null,
+      session_turn_diffs: []
+    };
+    return JSON.stringify(out);
+  }
+
+  agentStageTurnsSliceJson(
+    _hostId: string,
+    _agentId: string,
+    _startTurnIndex: number,
+    _count: number
+  ): string {
+    return '[]';
+  }
+
+  loadOlderAgentTimeline(_hostId: string, _agentId: string, _limitEvents: number): boolean {
+    return false;
+  }
+
+  async loadOlderAgentTimelineAsync(
+    _hostId: string,
+    _agentId: string,
+    _limitEvents: number
+  ): Promise<boolean> {
+    this.asyncRemoteLoadCalls += 1;
+    return true;
   }
 }
 
@@ -742,6 +867,236 @@ export default function orbitStatePr1Test(): void {
       expect(fakeBridge.requests[2].turn_limit).assertEqual(24);
 
       scheduler.dispose();
+    });
+
+    it('settledHistoricalTurnNeverActiveThinking', 0, () => {
+      const store = new OrbitStageStore();
+      const session = store.activateSession('host-1', 'agent-1') as OrbitStageSession;
+
+      const histThinkingItem: TimelineItemDto = {
+        item_type: 'assistant_thinking',
+        seq: 5,
+        item_id: 'think-old',
+        text: 'Historical thought from 28 minutes ago'
+      };
+      const liveThinkingItem: TimelineItemDto = {
+        item_type: 'assistant_thinking',
+        seq: 20,
+        item_id: 'think-live',
+        text: 'Currently reasoning'
+      };
+
+      const historicalTurn = makeTurn(
+        'turn-0',
+        0,
+        [
+          {
+            kind: 'step_group',
+            key: 'seg-old-0',
+            items: [histThinkingItem],
+            has_running_step: true,
+            has_following_content: false
+          }
+        ],
+        true
+      );
+      const latestTurn = makeTurn(
+        'turn-1',
+        1,
+        [
+          {
+            kind: 'step_group',
+            key: 'seg-live-1',
+            items: [liveThinkingItem],
+            has_running_step: true,
+            has_following_content: false
+          }
+        ],
+        true
+      );
+
+      const delta = makeDelta(
+        5,
+        1,
+        false,
+        true,
+        0,
+        [historicalTurn, latestTurn],
+        2,
+        [],
+        [],
+        null,
+        [],
+        undefined
+      );
+      expect(store.applyDelta(session, delta, session.generation)).assertTrue();
+
+      // Only the latest turn is active; earlier historical turns must NEVER tick as active thinking.
+      expect(session.activeTurnKey).assertEqual('turn-1');
+      expect(session.turns[0].displaySegments[0].items[0].isActiveThinking).assertFalse();
+      expect(session.turns[1].displaySegments[0].items[0].isActiveThinking).assertTrue();
+
+      // Once the latest turn settles, its thinking item must also stop ticking.
+      const settledTurn1 = makeTurn(
+        'turn-1',
+        1,
+        [
+          {
+            kind: 'step_group',
+            key: 'seg-live-1',
+            items: [liveThinkingItem],
+            has_running_step: false,
+            has_following_content: false
+          }
+        ],
+        false
+      );
+      const deltaSettled = makeDelta(
+        6,
+        1,
+        true,
+        false,
+        1,
+        [settledTurn1],
+        2,
+        [],
+        [],
+        null,
+        [],
+        undefined
+      );
+      expect(store.applyDelta(session, deltaSettled, session.generation)).assertTrue();
+      expect(session.activeTurnKey).assertEqual('');
+      expect(session.turns[1].displaySegments[0].items[0].isActiveThinking).assertFalse();
+    });
+
+    it('olderHistoryPaginationPreservesWindowAndFlags', 0, async (): Promise<void> => {
+      const store = new OrbitStageStore();
+      const customBridge = new OlderPaginationTestBridge();
+
+      store.bindBridge(customBridge);
+      store.setTailLimit(24);
+      const session = store.activateSession('host-1', 'agent-1') as OrbitStageSession;
+
+      // Case 1: Local-only older window (has_older_history = false, window_start = 1).
+      const initLocalOnly: AgentStageDeltaDto = {
+        revision: 1,
+        host_id: 'host-1',
+        agent: null,
+        replace_from_turn_index: 0,
+        changed_turns: [makeTurn('turn-tail-0', 1, [], false)],
+        total_turn_count: 2,
+        pending_permissions: [],
+        pending_questions: [],
+        pending_plan_approval: null,
+        session_turn_diffs: [],
+        latest_seq: 20,
+        reset: true,
+        aux_revision: 1,
+        aux_unchanged: false,
+        window_start_turn_index: 1,
+        has_older_turns: true,
+        has_older_history: false,
+        oldest_loaded_seq: 10
+      };
+      expect(store.applyDelta(session, initLocalOnly, session.generation)).assertTrue();
+      expect(session.hasOlderTurns).assertTrue();
+      expect(session.hasOlderRemoteHistory).assertFalse();
+      expect(session.hasOlderHistory).assertTrue();
+
+      const inserted = store.loadOlder(session);
+      expect(inserted).assertEqual(1);
+      expect(session.windowStartTurnIndex).assertEqual(0);
+      expect(session.hasOlderTurns).assertFalse();
+      expect(session.hasOlderHistory).assertFalse();
+      expect(customBridge.remoteLoadCalls).assertEqual(0);
+
+      // Case 2: Remote older history exists -> loadOlder triggers remote RPC, incremental delta
+      // passes turn_limit=null so prepend reset keeps all turns and reuses existing turn models.
+      const tailRef = session.turns[1];
+      tailRef.stepsExpanded = true;
+      session.hasOlderRemoteHistory = true;
+      session.hasOlderHistory = true;
+
+      const remoteInserted = store.loadOlder(session);
+      expect(remoteInserted).assertEqual(0);
+      expect(customBridge.remoteLoadCalls).assertEqual(1);
+      expect(session.loadingOlder).assertTrue();
+
+      expect(await store.fetchIncremental(session, 24)).assertTrue();
+      expect(customBridge.recordedReqs.length).assertEqual(1);
+      expect(customBridge.recordedReqs[0].turn_limit).assertEqual(null);
+      expect(session.turns.length).assertEqual(3);
+      expect(session.turns[2] === tailRef).assertTrue();
+      expect(session.turns[2].stepsExpanded).assertTrue();
+      expect(session.loadingOlder).assertFalse();
+      expect(session.hasOlderHistory).assertFalse();
+    });
+
+    it('olderPrefetchThresholdMatchesSingleScreenBounds', 0, () => {
+      // Very dense viewport -> capped at 14 rows (~1 screen).
+      expect(computeOlderPrefetchThresholdRows(20, 45)).assertEqual(14);
+      // Tall code blocks (3 rows visible) -> floored at 6 rows.
+      expect(computeOlderPrefetchThresholdRows(10, 12)).assertEqual(6);
+      // Typical 9-row viewport -> exact 1-screen threshold (9 rows).
+      expect(computeOlderPrefetchThresholdRows(10, 18)).assertEqual(9);
+      // Invalid / uninitialized range -> safe default (8 rows).
+      expect(computeOlderPrefetchThresholdRows(10, 5)).assertEqual(8);
+    });
+
+    it('prependDeltaPreservesSuffixIdentityWithoutFullReset', 0, async (): Promise<void> => {
+      const store = new OrbitStageStore();
+      const bridge = new PrependDeltaTestBridge();
+      store.bindBridge(bridge);
+      const session = store.activateSession('host-1', 'agent-1') as OrbitStageSession;
+
+      const initDelta: AgentStageDeltaDto = {
+        revision: 1,
+        host_id: 'host-1',
+        agent: null,
+        replace_from_turn_index: 0,
+        changed_turns: [
+          makeTurn('turn-cur-0', 0, [], false),
+          makeTurn('turn-cur-1', 1, [], false)
+        ],
+        total_turn_count: 2,
+        pending_permissions: [],
+        pending_questions: [],
+        pending_plan_approval: null,
+        session_turn_diffs: [],
+        latest_seq: 40,
+        reset: true,
+        aux_revision: 1,
+        aux_unchanged: false,
+        window_start_turn_index: 0,
+        has_older_turns: true,
+        has_older_history: true,
+        oldest_loaded_seq: 20
+      };
+      expect(store.applyDelta(session, initDelta, session.generation)).assertTrue();
+      const preservedTailTurn = session.turns[1];
+      preservedTailTurn.stepsExpanded = true;
+      const preservedTailRow = session.stageRows[session.stageRows.length - 1];
+
+      const localInserted = await store.loadOlderAsync(session);
+      expect(localInserted).assertEqual(0);
+      expect(bridge.asyncRemoteLoadCalls).assertEqual(1);
+      expect(session.loadingOlder).assertTrue();
+
+      expect(await store.fetchIncremental(session, 24)).assertTrue();
+      expect(bridge.fullDeltaCalls).assertEqual(0);
+      expect(bridge.recordedPrependReqs.length).assertEqual(1);
+      expect(bridge.recordedPrependReqs[0].known_first_turn_key).assertEqual('turn-cur-0');
+      expect(bridge.recordedPrependReqs[0].known_second_turn_key).assertEqual('turn-cur-1');
+      expect(session.turns.length).assertEqual(4);
+      expect(session.turns[0].turnKey).assertEqual('turn-old-0');
+      expect(session.turns[1].turnKey).assertEqual('turn-old-1');
+      expect(session.turns[3] === preservedTailTurn).assertTrue();
+      expect(session.turns[3].stepsExpanded).assertTrue();
+      expect(session.turns[3].plainTurnIndex).assertEqual(3);
+      expect(session.stageRows[session.stageRows.length - 1] === preservedTailRow).assertTrue();
+      expect(session.loadingOlder).assertFalse();
+      expect(session.hasOlderHistory).assertFalse();
     });
   });
 }

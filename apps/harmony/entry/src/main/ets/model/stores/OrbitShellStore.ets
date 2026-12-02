@@ -70,6 +70,10 @@ export function isLightboxModalKind(kind: OrbitModalRouteKind | undefined): bool
   return kind === 'image_viewer' || kind === 'diagram_viewer';
 }
 
+export function isFullScreenPageModalKind(kind: OrbitModalRouteKind | undefined): boolean {
+  return kind === 'host_settings';
+}
+
 export function syncCompactSidePanelSheetHost(
   host: OrbitSerializedSheetHost,
   useCompactSheetHost: boolean,
@@ -87,6 +91,8 @@ export function syncCompactSidePanelSheetHost(
   }
   return host.boundOpen;
 }
+
+export type OrbitSerializedHostKind = 'none' | 'sheet' | 'fullscreen';
 
 export type OrbitSheetLifecycleState = 'idle' | 'presenting' | 'dismissing';
 
@@ -568,12 +574,15 @@ export class OrbitShellStore {
   @Trace public sidePanelWidthVp: number = ORBIT_PANEL_DEFAULT_WIDTH_VP;
 
   // Single Modal Route (replaces 15 bindSheet booleans in AdaptiveWorkspace)
-  // Standard sheet modals bind to `isSheetModalPresented` through a serialized wait-for-disappear
-  // state machine (`idle -> presenting -> dismissing -> presenting`) so an exiting sheet A's delayed
-  // `onAppear` or `onDisappear` can NEVER race with or dismiss an incoming sheet B (R3-P1-8).
+  // Serialized modals bind to either `isStandardSheetPresented` (`bindSheet`) or
+  // `isFullScreenPagePresented` (`bindContentCover` for full-screen Settings) through one
+  // unified wait-for-disappear state machine (`idle -> presenting -> dismissing -> presenting`)
+  // so an exiting surface A's delayed `onAppear`/`onDisappear` can NEVER race with B (R3-P1-8).
   // Full-screen Lightbox modals (`image_viewer` / `diagram_viewer`) mount via `isLightboxPresented`.
   @Trace public modalRoute: OrbitModalRoute | null = null;
-  @Trace public isSheetModalPresented: boolean = false;
+  @Trace public isStandardSheetPresented: boolean = false;
+  @Trace public isFullScreenPagePresented: boolean = false;
+  @Trace public activeSerializedHostKind: OrbitSerializedHostKind = 'none';
   @Trace public isLightboxPresented: boolean = false;
   @Trace public modalPresentationId: number = 0;
   @Trace public activeSheetPresentationId: number = 0;
@@ -583,7 +592,53 @@ export class OrbitShellStore {
   @Trace public pendingModalRoute: OrbitModalRoute | null = null;
   private pendingPresentationId: number = 0;
   private activeSheetAppeared: boolean = false;
+  private fullScreenSubpageBackHandler: (() => boolean) | null = null;
   private readonly completedSheetDisappearIds: OrbitBoundedCompletedIdSet = new OrbitBoundedCompletedIdSet();
+
+  public get isSheetModalPresented(): boolean {
+    return this.isStandardSheetPresented || this.isFullScreenPagePresented;
+  }
+
+  private setSerializedModalSurface(open: boolean, route: OrbitModalRoute | null, clearHostKind: boolean = false): void {
+    if (!open || route === null) {
+      this.isStandardSheetPresented = false;
+      this.isFullScreenPagePresented = false;
+      if (clearHostKind) {
+        this.activeSerializedHostKind = 'none';
+      }
+      return;
+    }
+    if (isFullScreenPageModalKind(route.kind)) {
+      this.isStandardSheetPresented = false;
+      this.activeSerializedHostKind = 'fullscreen';
+      this.isFullScreenPagePresented = true;
+    } else {
+      this.isFullScreenPagePresented = false;
+      this.activeSerializedHostKind = 'sheet';
+      this.isStandardSheetPresented = true;
+    }
+  }
+
+  public setFullScreenSubpageBackHandler(handler: (() => boolean) | null): void {
+    this.fullScreenSubpageBackHandler = handler;
+  }
+
+  public clearFullScreenSubpageBackHandler(handler: () => boolean): void {
+    if (this.fullScreenSubpageBackHandler === handler) {
+      this.fullScreenSubpageBackHandler = null;
+    }
+  }
+
+  public tryConsumeFullScreenSubpageBack(): boolean {
+    if (!this.isFullScreenPagePresented || this.fullScreenSubpageBackHandler === null) {
+      return false;
+    }
+    try {
+      return this.fullScreenSubpageBackHandler();
+    } catch (_err) {
+      return false;
+    }
+  }
 
   public get completedSheetRecordCount(): number {
     return this.completedSheetDisappearIds.retainedCount;
@@ -680,20 +735,20 @@ export class OrbitShellStore {
       this.pendingPresentationId = 0;
       if (this.sheetLifecycleState === 'presenting') {
         if (this.mountedSheetPresentationId > 0 && this.mountedSheetPresentationId === this.activeSheetPresentationId) {
-          this.isSheetModalPresented = false;
+          this.setSerializedModalSurface(false, null);
           this.sheetLifecycleState = 'dismissing';
         } else {
           if (this.activeSheetPresentationId > 0) {
             this.completedSheetDisappearIds.add(this.activeSheetPresentationId);
           }
-          this.isSheetModalPresented = false;
+          this.setSerializedModalSurface(false, null, true);
           this.activeSheetPresentationId = 0;
           this.mountedSheetPresentationId = 0;
           this.activeSheetAppeared = false;
           this.sheetLifecycleState = 'idle';
         }
       } else {
-        this.isSheetModalPresented = false;
+        this.setSerializedModalSurface(false, null, this.sheetLifecycleState === 'idle');
       }
       this.modalRoute = route;
       this.activeLightboxPresentationId = presentationId;
@@ -712,7 +767,7 @@ export class OrbitShellStore {
       this.pendingModalRoute = null;
       this.pendingPresentationId = 0;
       this.sheetLifecycleState = 'presenting';
-      this.isSheetModalPresented = true;
+      this.setSerializedModalSurface(true, route);
       return presentationId;
     }
 
@@ -732,7 +787,7 @@ export class OrbitShellStore {
       this.pendingModalRoute = null;
       this.pendingPresentationId = 0;
       this.sheetLifecycleState = 'presenting';
-      this.isSheetModalPresented = true;
+      this.setSerializedModalSurface(true, route);
       return presentationId;
     }
 
@@ -741,7 +796,7 @@ export class OrbitShellStore {
     this.pendingModalRoute = route;
     this.pendingPresentationId = presentationId;
     this.sheetLifecycleState = 'dismissing';
-    this.isSheetModalPresented = false;
+    this.setSerializedModalSurface(false, null);
     return presentationId;
   }
 
@@ -754,17 +809,17 @@ export class OrbitShellStore {
     if (this.sheetLifecycleState === 'presenting') {
       if (this.mountedSheetPresentationId > 0 && this.mountedSheetPresentationId === this.activeSheetPresentationId) {
         this.sheetLifecycleState = 'dismissing';
-        this.isSheetModalPresented = false;
+        this.setSerializedModalSurface(false, null);
       } else {
         this.completedSheetDisappearIds.advanceIdleWatermark(this.modalPresentationId);
         this.activeSheetPresentationId = 0;
         this.mountedSheetPresentationId = 0;
         this.activeSheetAppeared = false;
         this.sheetLifecycleState = 'idle';
-        this.isSheetModalPresented = false;
+        this.setSerializedModalSurface(false, null, true);
       }
     } else {
-      this.isSheetModalPresented = false;
+      this.setSerializedModalSurface(false, null, this.sheetLifecycleState === 'idle');
     }
     this.modalRoute = null;
   }
@@ -824,14 +879,14 @@ export class OrbitShellStore {
         this.activeSheetPresentationId = nextId;
         this.activeSheetAppeared = false;
         this.sheetLifecycleState = 'presenting';
-        this.isSheetModalPresented = true;
+        this.setSerializedModalSurface(true, nextRoute);
         return false;
       }
       this.completedSheetDisappearIds.advanceIdleWatermark(this.modalPresentationId);
       this.activeSheetPresentationId = 0;
       this.activeSheetAppeared = false;
       this.sheetLifecycleState = 'idle';
-      this.isSheetModalPresented = false;
+      this.setSerializedModalSurface(false, null, true);
       if (!this.isLightboxPresented) {
         this.modalRoute = null;
       }
@@ -842,7 +897,7 @@ export class OrbitShellStore {
         return false;
       }
       this.completedSheetDisappearIds.advanceIdleWatermark(this.modalPresentationId);
-      this.isSheetModalPresented = false;
+      this.setSerializedModalSurface(false, null, true);
       this.activeSheetPresentationId = 0;
       this.mountedSheetPresentationId = 0;
       this.activeSheetAppeared = false;
@@ -860,10 +915,10 @@ export class OrbitShellStore {
    * `onDisappear` has already completed (R3-P1-8):
    * - For a Lightbox: ONLY matches `activeLightboxPresentationId` (an old Lightbox close callback can
    *   NEVER dismiss a newer standard Sheet).
-   * - For a mounted Sheet: transitions `presenting -> dismissing` (`isSheetModalPresented = false`)
+   * - For a mounted Sheet / Full-Screen Page: transitions `presenting -> dismissing`
    *   while retaining `activeSheetPresentationId` & `mountedSheetPresentationId` so a subsequent
    *   `openModal(B)` serializes properly until native `onModalSheetDisappear(idA)` completes!
-   * - For an unmounted Sheet: transitions directly to `idle` and marks the ID completed.
+   * - For an unmounted Sheet / Full-Screen Page: transitions directly to `idle` and marks the ID completed.
    */
   public closeModalByPresentationId(presentationId: number): boolean {
     if (presentationId <= 0) {
@@ -885,7 +940,7 @@ export class OrbitShellStore {
     }
     this.pendingModalRoute = null;
     this.pendingPresentationId = 0;
-    this.isSheetModalPresented = false;
+    this.setSerializedModalSurface(false, null);
     if (this.mountedSheetPresentationId > 0 && this.mountedSheetPresentationId === presentationId) {
       this.sheetLifecycleState = 'dismissing';
       this.modalRoute = null;
@@ -896,6 +951,7 @@ export class OrbitShellStore {
     this.mountedSheetPresentationId = 0;
     this.activeSheetAppeared = false;
     this.sheetLifecycleState = 'idle';
+    this.activeSerializedHostKind = 'none';
     this.modalRoute = null;
     return true;
   }

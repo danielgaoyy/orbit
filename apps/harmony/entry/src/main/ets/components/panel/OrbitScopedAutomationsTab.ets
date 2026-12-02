@@ -33,7 +33,7 @@ import {
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitIcon, OrbitSpinner, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 
 interface ScopedAutomationTabSpec {
   idx: number;
@@ -876,9 +876,11 @@ export struct OrbitScopedAutomationsTabView {
                     })
 
                   Button({ type: ButtonType.Circle, stateEffect: true }) {
-                    SymbolGlyph($r('sys.symbol.trash'))
-                      .fontSize(13)
-                      .fontColor([this.store.palette.statusDanger])
+                    OrbitIcon({
+                      icon: $r('app.media.ic_lucide_trash_2'),
+                      iconSize: 13,
+                      iconColor: this.store.palette.statusDanger
+                    })
                   }
                   .width(28)
                   .height(28)
@@ -1240,11 +1242,15 @@ export struct OrbitScopedAutomationsTabView {
                       goal.criteria,
                       (crit: GoalCriterionDto) => {
                         Row({ space: 6 }) {
-                          SymbolGlyph(
-                            crit.passed ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.circle')
-                          )
-                            .fontSize(12)
-                            .fontColor([crit.passed ? this.store.palette.statusDirect : this.store.palette.fgMuted])
+                          OrbitIcon({
+                            icon: crit.passed
+                              ? $r('app.media.ic_lucide_circle_check')
+                              : $r('app.media.ic_lucide_circle'),
+                            iconSize: 12,
+                            iconColor: crit.passed
+                              ? this.store.palette.statusDirect
+                              : this.store.palette.fgMuted
+                          })
                           Text(crit.label)
                             .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
                             .maxLines(1)
@@ -1709,16 +1715,18 @@ export struct OrbitScopedAutomationsTabView {
         .layoutWeight(1)
 
         if (this.loading) {
-          LoadingProgress()
-            .width(16)
-            .height(16)
-            .color(this.store.palette.accentPrimary)
+          OrbitSpinner({
+            spinnerSize: 14,
+            tone: 'secondary'
+          })
         }
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-            .fontSize(15)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_refresh_cw'),
+            iconSize: 15,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(30)
         .height(30)

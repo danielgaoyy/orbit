@@ -94,10 +94,10 @@ function StepOutput({
   viewportClassName?: string;
 }) {
   return (
-    <div className={cn("border-border-subtle flex min-w-0 items-start", className)}>
+    <div className={cn("border-border-subtle relative min-w-0 overflow-hidden", className)}>
       <ScrollArea
-        className="min-w-0 flex-1"
-        viewportClassName={cn("overscroll-contain [overflow-wrap:anywhere]", viewportClassName)}
+        className="w-full min-w-0"
+        viewportClassName={cn("overscroll-contain pr-9 [overflow-wrap:anywhere]", viewportClassName)}
       >
         {children ?? (
           <pre className="selectable-text text-ink-secondary font-mono text-[13px] leading-[1.5] whitespace-pre-wrap">
@@ -105,7 +105,7 @@ function StepOutput({
           </pre>
         )}
       </ScrollArea>
-      <StageCopyButton text={text} className="m-1 shrink-0" />
+      <StageCopyButton text={text} className="absolute top-1 right-1.5 z-10" />
     </div>
   );
 }

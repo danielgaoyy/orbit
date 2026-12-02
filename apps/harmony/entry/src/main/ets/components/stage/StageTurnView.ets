@@ -10,20 +10,26 @@ import {
   OrbitTokens,
   orbitButtonMeta,
   orbitCompactMenu,
-  orbitMenuItem,
-  orbitMenuSymbol,
+  orbitMenuCustomItem,
   orbitTextMeta
 } from '../../theme/OrbitTokens';
-import { OrbitCopyIconButton } from '../common/OrbitCommonControls';
+import {
+  OrbitCopyIconButton,
+  OrbitIcon,
+  OrbitMenuActionParams,
+  OrbitMenuActionRow
+} from '../common/OrbitCommonControls';
 import { RichMarkdownView } from './RichMarkdownView';
 import { StageAgentMessageCard } from './StageAgentMessageCard';
 import { StageChangesBar } from './StageChangesBar';
 import {
   RelativeTimestampParts,
+  ResolvedTurnFooterModel,
   countTrailingUnrecoveredFailures,
   formatRelativeTimestampParts,
   isTurnStalled,
-  resolveEffectiveWorkDurationMs
+  resolveEffectiveWorkDurationMs,
+  resolveTurnFooterModel
 } from './StageFoldLogic';
 import { StagePromptBubble } from './StagePromptBubble';
 import { StageStepGroup } from './StageStepGroup';
@@ -203,38 +209,6 @@ export struct StageTurnView {
   }
 
   @Computed
-  get footerReplyText(): string {
-    if (this.turn.terminalReply !== null && this.turn.terminalReply.rawText.trim().length > 0) {
-      return this.turn.terminalReply.rawText;
-    }
-    const segs = this.turn.displaySegments;
-    for (let i = segs.length - 1; i >= 0; i--) {
-      const seg = segs[i];
-      if (seg.kind === 'assistant_message' && seg.item !== null && seg.item.rawText.trim().length > 0) {
-        return seg.item.rawText;
-      }
-    }
-    return '';
-  }
-
-  @Computed
-  get footerTimestamp(): RelativeTimestampParts {
-    const ts = this.turn.completedAtMs > 0 ? this.turn.completedAtMs : this.turn.startedAtMs;
-    return formatRelativeTimestampParts(ts, this.store.liveClockSec);
-  }
-
-  @Computed
-  get canShowTurnFooter(): boolean {
-    if (this.isTurnActive || this.turn.isCompactionCommand) {
-      return false;
-    }
-    const hasReply = this.footerReplyText.trim().length > 0;
-    const hasTime = this.footerTimestamp.kind !== 'none';
-    const hasFork = this.canForkTurn;
-    return hasReply || hasTime || hasFork;
-  }
-
-  @Computed
   get canForkTurn(): boolean {
     if (
       this.isTurnActive ||
@@ -243,7 +217,35 @@ export struct StageTurnView {
     ) {
       return false;
     }
-    return this.isLastTurn || this.turn.anchorSeq > 0;
+    return true;
+  }
+
+  @Computed
+  get canForkWorktree(): boolean {
+    const _rev = this.store.fleetStore.hostDetailRevision;
+    if (_rev < 0 || !this.canForkTurn) {
+      return false;
+    }
+    return this.store.canForkCurrentSessionInWorktree();
+  }
+
+  @Computed
+  get resolvedFooter(): ResolvedTurnFooterModel | null {
+    return resolveTurnFooterModel(this.turn, {
+      isActive: this.isTurnActive,
+      isLastTurn: this.isLastTurn,
+      canFork: this.canForkTurn
+    });
+  }
+
+  @Computed
+  get footerTimestamp(): RelativeTimestampParts {
+    const footer = this.resolvedFooter;
+    if (footer === null || footer.completedAtMs <= 0) {
+      return { kind: 'none', value: 0, dateText: '' };
+    }
+    const nowSec = Math.max(Math.floor(Date.now() / 1000), this.store.liveClockMin * 60);
+    return formatRelativeTimestampParts(footer.completedAtMs, nowSec);
   }
 
   private setSegmentStepsExpanded(seg: OrbitLiveSegmentModel, nextExpanded: boolean): void {
@@ -287,26 +289,54 @@ export struct StageTurnView {
   }
 
   @Builder
+  private renderMenuAction(params: OrbitMenuActionParams): void {
+    OrbitMenuActionRow({
+      icon: params.icon,
+      iconColor: params.iconColor,
+      label: params.label,
+      labelColor: params.labelColor,
+      labelInfo: params.labelInfo,
+      selected: params.selected ?? false,
+      iconSize: params.iconSize ?? OrbitTokens.MENU_ICON_SIZE
+    })
+  }
+
+  private resolveEffectiveForkSeq(): number | null {
+    if (this.isLastTurn) {
+      return null;
+    }
+    const footer = this.resolvedFooter;
+    if (footer !== null && footer.forkUpToSeq !== null && footer.forkUpToSeq > 0) {
+      return footer.forkUpToSeq;
+    }
+    return this.turn.anchorSeq > 0 ? this.turn.anchorSeq : null;
+  }
+
+  @Builder
   private renderForkMenu() {
     Menu() {
-      MenuItem({
-        symbolStartIcon: orbitMenuSymbol($r('sys.symbol.arrow_triangle_divide'), this.store.palette.iconPrimary),
-        content: $r('app.string.topbar_forkConversation')
+      MenuItem(() => {
+        this.renderMenuAction({
+          icon: $r('app.media.ic_lucide_git_fork'),
+          iconColor: this.store.palette.iconPrimary,
+          label: $r('app.string.topbar_forkConversation')
+        });
       })
-        .attributeModifier(orbitMenuItem(this.store.palette))
+        .attributeModifier(orbitMenuCustomItem())
         .onClick(() => {
-          const seq = this.isLastTurn ? null : (this.turn.anchorSeq > 0 ? this.turn.anchorSeq : null);
-          void this.store.forkCurrentSessionAtSeq(seq, false);
+          void this.store.forkCurrentSessionAtSeq(this.resolveEffectiveForkSeq(), false);
         })
 
-      MenuItem({
-        symbolStartIcon: orbitMenuSymbol($r('sys.symbol.arrow_triangle_divide'), this.store.palette.iconPrimary),
-        content: $r('app.string.topbar_forkInWorktree')
+      MenuItem(() => {
+        this.renderMenuAction({
+          icon: $r('app.media.ic_lucide_git_branch'),
+          iconColor: this.store.palette.iconPrimary,
+          label: $r('app.string.topbar_forkInWorktree')
+        });
       })
-        .attributeModifier(orbitMenuItem(this.store.palette))
+        .attributeModifier(orbitMenuCustomItem())
         .onClick(() => {
-          const seq = this.isLastTurn ? null : (this.turn.anchorSeq > 0 ? this.turn.anchorSeq : null);
-          void this.store.forkCurrentSessionAtSeq(seq, true);
+          void this.store.forkCurrentSessionAtSeq(this.resolveEffectiveForkSeq(), true);
         })
     }
     .attributeModifier(orbitCompactMenu(this.store.palette, OrbitTokens.MENU_WIDTH_COMPACT))
@@ -334,40 +364,80 @@ export struct StageTurnView {
 
   @Builder
   private renderTurnFooter() {
-    if (this.canShowTurnFooter) {
-      Row({ space: OrbitTokens.SPACE_XS }) {
-        if (this.footerReplyText.trim().length > 0) {
-          OrbitCopyIconButton({
-            content: this.footerReplyText,
-            toastLabel: 'Copied reply',
-            accessibilityLabel: $r('app.string.action_copy'),
-            buttonSize: OrbitTokens.CONTROL_PILL_MD
-          })
-        }
+    if (this.resolvedFooter !== null) {
+      // Optical spacing parity: keep Copy/Fork icon buttons in a compact 24vp visual cluster
+      // (10vp glyph-to-glyph gap, expanded 32x36vp touch target) and separate the relative
+      // timestamp cleanly to the right (13vp glyph-to-text gap) so buttons never look farther
+      // apart from each other than from the timestamp text.
+      Row({ space: 0 }) {
+        if (this.resolvedFooter.replyText.length > 0 || this.resolvedFooter.showFork) {
+          Row({ space: 0 }) {
+            if (this.resolvedFooter.replyText.length > 0) {
+              OrbitCopyIconButton({
+                content: this.resolvedFooter.replyText,
+                toastLabel: 'Copied reply',
+                accessibilityLabel: $r('app.string.action_copy'),
+                buttonSize: 24,
+                iconSize: 14,
+                iconColor: this.store.palette.fgMuted
+              })
+                .responseRegion({ x: -4, y: -6, width: 32, height: 36 })
+            }
 
-        if (this.canForkTurn) {
-          Button({ type: ButtonType.Circle, stateEffect: true }) {
-            SymbolGlyph($r('sys.symbol.arrow_triangle_divide'))
-              .fontSize(14)
-              .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-              .fontColor([this.store.palette.fgMuted])
+            if (this.resolvedFooter.showFork) {
+              if (this.canForkWorktree) {
+                Button({ type: ButtonType.Circle, stateEffect: true }) {
+                  OrbitIcon({
+                    icon: $r('app.media.ic_lucide_git_fork'),
+                    iconSize: 14,
+                    iconColor: this.store.palette.fgMuted
+                  })
+                }
+                .width(24)
+                .height(24)
+                .responseRegion({ x: -4, y: -6, width: 32, height: 36 })
+                .padding(0)
+                .backgroundColor(Color.Transparent)
+                .accessibilityText($r('app.string.topbar_forkConversation'))
+                .bindMenu(this.renderForkMenu())
+              } else {
+                Button({ type: ButtonType.Circle, stateEffect: true }) {
+                  OrbitIcon({
+                    icon: $r('app.media.ic_lucide_git_fork'),
+                    iconSize: 14,
+                    iconColor: this.store.palette.fgMuted
+                  })
+                }
+                .width(24)
+                .height(24)
+                .responseRegion({ x: -4, y: -6, width: 32, height: 36 })
+                .padding(0)
+                .backgroundColor(Color.Transparent)
+                .accessibilityText($r('app.string.topbar_forkConversation'))
+                .onClick(() => {
+                  void this.store.forkCurrentSessionAtSeq(this.resolveEffectiveForkSeq(), false);
+                })
+              }
+            }
           }
-          .width(OrbitTokens.CONTROL_PILL_MD)
-          .height(OrbitTokens.CONTROL_PILL_MD)
-          .padding(0)
-          .backgroundColor(Color.Transparent)
-          .accessibilityText($r('app.string.topbar_forkConversation'))
-          .bindMenu(this.renderForkMenu())
+          .alignItems(VerticalAlign.Center)
         }
 
         if (this.footerTimestamp.kind !== 'none') {
           Row() {
             this.renderRelativeTimestamp(this.footerTimestamp)
           }
-          .padding({ left: OrbitTokens.SPACE_XS })
+          .padding({
+            left: this.resolvedFooter.replyText.length > 0 || this.resolvedFooter.showFork
+              ? OrbitTokens.SPACE_SM
+              : 0
+          })
         }
       }
-      .width('100%')
+      .margin({
+        left: this.resolvedFooter.replyText.length > 0 || this.resolvedFooter.showFork ? -5 : 0
+      })
+      .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
       .alignItems(VerticalAlign.Center)
     }
   }
@@ -375,21 +445,17 @@ export struct StageTurnView {
   @Builder
   private renderNoticeRow(notice: OrbitTimelineItemModel) {
     Row({ space: OrbitTokens.SPACE_SM }) {
-      SymbolGlyph(
-        notice.level === 'error'
-          ? $r('sys.symbol.exclamationmark_triangle_fill')
+      OrbitIcon({
+        icon: notice.level === 'error' || notice.level === 'warning'
+          ? $r('app.media.ic_lucide_triangle_alert')
+          : $r('app.media.ic_lucide_info'),
+        iconSize: 14,
+        iconColor: notice.level === 'error'
+          ? this.store.palette.statusDanger
           : notice.level === 'warning'
-            ? $r('sys.symbol.exclamationmark_triangle')
-            : $r('sys.symbol.info_circle')
-      )
-        .fontSize(13)
-        .fontColor([
-          notice.level === 'error'
-            ? this.store.palette.statusDanger
-            : notice.level === 'warning'
-              ? this.store.palette.statusWarning
-              : this.store.palette.fgMuted
-        ])
+            ? this.store.palette.statusWarning
+            : this.store.palette.fgMuted
+      })
         .margin({ top: 2 })
 
       Text(notice.rawText)
@@ -426,13 +492,21 @@ export struct StageTurnView {
   private renderCompactionDivider(label: string) {
     Row({ space: OrbitTokens.SPACE_SM }) {
       Divider().color(this.store.palette.hairline).strokeWidth(OrbitTokens.HAIRLINE).layoutWeight(1)
-      if (label.length > 0 && label.toLowerCase() !== 'context compacted automatically' && label.toLowerCase() !== 'context compacted') {
-        Text(label)
-          .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
-      } else {
-        Text($r('app.string.stage_context_compacted'))
-          .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
+      Row({ space: OrbitTokens.SPACE_XS }) {
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_fold_vertical'),
+          iconSize: 12,
+          iconColor: this.store.palette.fgMuted
+        })
+        if (label.length > 0 && label.toLowerCase() !== 'context compacted automatically' && label.toLowerCase() !== 'context compacted') {
+          Text(label)
+            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
+        } else {
+          Text($r('app.string.stage_context_compacted'))
+            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
+        }
       }
+      .alignItems(VerticalAlign.Center)
       Divider().color(this.store.palette.hairline).strokeWidth(OrbitTokens.HAIRLINE).layoutWeight(1)
     }
     .width('100%')
@@ -445,9 +519,11 @@ export struct StageTurnView {
     Row({ space: OrbitTokens.SPACE_SM }) {
       Divider().color(this.store.palette.hairline).strokeWidth(OrbitTokens.HAIRLINE).layoutWeight(1)
       Row({ space: OrbitTokens.SPACE_XS }) {
-        SymbolGlyph($r('sys.symbol.clock'))
-          .fontSize(11)
-          .fontColor([this.store.palette.accentPrimary])
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_rotate_cw'),
+          iconSize: 11,
+          iconColor: this.store.palette.accentPrimary
+        })
         if (label.length > 0 && label.toLowerCase() !== 'resumed from background task') {
           Text(label)
             .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
@@ -479,6 +555,15 @@ export struct StageTurnView {
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
+  }
+
+  private isSegmentGroupActive(seg: OrbitLiveSegmentModel, segIndex: number): boolean {
+    if (!this.isTurnActive || seg.hasFollowingContent) {
+      return false;
+    }
+    const isLastSeg = segIndex === this.turn.displaySegments.length - 1;
+    const isTrailingFailedGroup = !seg.isRunning && seg.unrecoveredFailureCount > 0;
+    return seg.isRunning || (isLastSeg && !isTrailingFailedGroup);
   }
 
   @Builder
@@ -516,7 +601,7 @@ export struct StageTurnView {
       } else {
         ForEach(
           this.turn.displaySegments,
-          (seg: OrbitLiveSegmentModel) => {
+          (seg: OrbitLiveSegmentModel, segIdx: number) => {
             if (seg.kind === 'step_group') {
               StageStepGroup({
                 items: seg.items,
@@ -525,11 +610,11 @@ export struct StageTurnView {
                 disclosureMode: 'activity',
                 userExpandState: seg.userStepsExpandState,
                 autoOpenForError:
-                  !(seg.isRunning || (this.isTurnActive && !seg.hasFollowingContent)) &&
+                  !this.isSegmentGroupActive(seg, segIdx) &&
                   !seg.hasFollowingContent &&
                   (seg.unrecoveredFailureCount > 0 || countTrailingUnrecoveredFailures(seg.items) > 0),
                 showSummaryHeader: true,
-                isActive: seg.isRunning || (this.isTurnActive && !seg.hasFollowingContent),
+                isActive: this.isSegmentGroupActive(seg, segIdx),
                 workSummaryLabel:
                   seg.summary.length > 0 ? seg.summary : this.turn.workSummaryLabel,
                 workSummaryLiveLabel:
@@ -576,12 +661,11 @@ export struct StageTurnView {
 
       if (this.turn.displaySegments.length === 0 && this.isTurnActive) {
         Row({ space: OrbitTokens.SPACE_SM }) {
-          Image($r('app.media.orbit_thinking'))
-            .width(14)
-            .height(14)
-            .objectFit(ImageFit.Contain)
-            .fillColor($r('app.color.icon_tertiary'))
-            .draggable(false)
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_brain'),
+            iconSize: 13,
+            iconColor: $r('app.color.icon_tertiary')
+          })
           if (this.turn.workSummaryLiveLabel.length > 0) {
             Text(this.turn.workSummaryLiveLabel)
               .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
@@ -590,15 +674,17 @@ export struct StageTurnView {
               .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
           }
         }
-        .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+        .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
         .alignItems(VerticalAlign.Center)
       }
 
       if (this.showTurnLevelStallBanner) {
         Row({ space: OrbitTokens.SPACE_SM }) {
-          SymbolGlyph($r('sys.symbol.exclamationmark_triangle'))
-            .fontSize(13)
-            .fontColor([this.store.palette.statusWarning])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_triangle_alert'),
+            iconSize: 13,
+            iconColor: this.store.palette.statusWarning
+          })
           Text($r('app.string.stage_stalled_hint'))
             .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
             .maxLines(2)
@@ -692,14 +778,18 @@ export struct StageTurnView {
   }
 
   build() {
-    Column({ space: OrbitTokens.SPACE_MD }) {
+    Column({ space: OrbitTokens.SPACE_SM }) {
       if (this.turn.userPrompt !== null) {
-        StagePromptBubble({
-          displayText: this.turn.userPrompt.displayText,
-          slashDirective: this.turn.userPrompt.slashDirective,
-          badges: this.turn.userPrompt.badges,
-          inferredBadges: this.turn.userPrompt.inferredBadges
-        })
+        Column() {
+          StagePromptBubble({
+            displayText: this.turn.userPrompt.displayText,
+            slashDirective: this.turn.userPrompt.slashDirective,
+            badges: this.turn.userPrompt.badges,
+            inferredBadges: this.turn.userPrompt.inferredBadges
+          })
+        }
+        .width('100%')
+        .margin({ bottom: OrbitTokens.SPACE_XS })
       } else if (this.turn.agentMessage !== null) {
         StageAgentMessageCard({
           item: this.turn.agentMessage,

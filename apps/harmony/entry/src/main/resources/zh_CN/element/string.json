@@ -1013,6 +1013,18 @@
       "value": "照片"
     },
     {
+      "name": "composer_editQueuedAria",
+      "value": "编辑排队消息"
+    },
+    {
+      "name": "composer_imageCountMany",
+      "value": "%d 张图片"
+    },
+    {
+      "name": "composer_imageCountOne",
+      "value": "1 张图片"
+    },
+    {
       "name": "composer_placeholder",
       "value": "输入指令，@ 引用上下文，/ 执行操作"
     },
@@ -1027,6 +1039,10 @@
     {
       "name": "composer_queue_waiting",
       "value": "等待中"
+    },
+    {
+      "name": "composer_steerAction",
+      "value": "引导"
     },
     {
       "name": "composer_voice_cancel",

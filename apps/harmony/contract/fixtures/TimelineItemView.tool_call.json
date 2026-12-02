@@ -18,6 +18,7 @@
     "deletions": 0,
     "exit_code": null,
     "has_expandable_detail": false,
+    "icon_kind": "file_read",
     "is_denied": false,
     "is_failed": false,
     "is_running": false,

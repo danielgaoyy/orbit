@@ -117,6 +117,9 @@ export interface AgentCardDto {
   status: AgentStatusDto;
   status_label: string;
   is_running: boolean;
+  is_foreground_running?: boolean;
+  is_background_waiting?: boolean;
+  supports_fast_mode?: boolean;
   has_background_tasks?: boolean;
   has_armed_timers?: boolean;
   has_running_subagents?: boolean;
@@ -855,6 +858,7 @@ export interface RichBlockDto {
   tex?: string;
   math_ml?: string;
   unicode_fallback?: string | null;
+  content_hash?: string;
 }
 
 export interface DiffLineDto {
@@ -892,6 +896,7 @@ export interface ToolCallDetailDto {
 
 export interface ToolStepDescriptorDto {
   kind: string;
+  icon_kind?: string;
   verb: string;
   target: string;
   secondary_meta: string | null;
@@ -1160,6 +1165,10 @@ export interface StageTurnDto {
   latest_activity_ms?: number | null;
   latest_visible_progress_ms?: number | null;
   fold_hint?: TurnFoldHintDto | null;
+  has_visible_body?: boolean;
+  fork_up_to_seq?: number | null;
+  footer_reply_text?: string | null;
+  effective_work_duration_ms?: number | null;
 }
 
 export interface SessionPlanStepDto {
@@ -1309,6 +1318,7 @@ export interface AgentStageDeltaDto {
   has_older_turns?: boolean;
   has_older_history?: boolean;
   oldest_loaded_seq?: number;
+  active_turn_key?: string | null;
 }
 
 export interface FleetSidebarRequestDto {
@@ -2047,6 +2057,32 @@ export function formatAgentStatusLabel(agent: AgentCardDto): string {
   return 'Ready';
 }
 
+export function isHostConnectionOnline(state: string | null | undefined): boolean {
+  if (typeof state !== 'string') {
+    return false;
+  }
+  const clean = state.trim().toLowerCase();
+  return clean === 'online_direct' || clean === 'online_relay';
+}
+
+export function isHostConnectionConnecting(state: string | null | undefined): boolean {
+  if (typeof state !== 'string') {
+    return false;
+  }
+  const clean = state.trim().toLowerCase();
+  return clean === 'connecting_direct' || clean === 'connecting_relay' || clean === 'connecting';
+}
+
+/**
+ * Passive refresh actions (pull-to-refresh, host switching) should only initiate
+ * `connectHost` when the host is disconnected/offline. Online or already-connecting
+ * hosts preserve their live session so in-band refresh requests run immediately
+ * without flashing offline or forcing a new Noise/Relay handshake.
+ */
+export function shouldConnectHostOnRefresh(state: string | null | undefined): boolean {
+  return !isHostConnectionOnline(state) && !isHostConnectionConnecting(state);
+}
+
 export function formatConnectionStateLabel(state: string, viaSsh: boolean): string {
   if (state === 'online_direct') {
     return viaSsh ? 'SSH Tunnel' : 'LAN Direct';
@@ -2422,36 +2458,75 @@ export function isAutoCollapsedDiffPath(rawPath: string): boolean {
 
 export function slashCommandSymbol(id: string): Resource {
   if (id === 'plan') {
-    return $r('sys.symbol.list_checkmark');
+    return $r('app.media.ic_lucide_list_todo');
   }
   if (id === 'review') {
-    return $r('sys.symbol.doc_text_badge_magnifyingglass');
+    return $r('app.media.ic_lucide_file_search');
   }
   if (id === 'diff') {
-    return $r('sys.symbol.arrow_left_arrow_right');
+    return $r('app.media.ic_lucide_git_compare_arrows');
   }
   if (id === 'compact') {
-    return $r('sys.symbol.cut');
+    return $r('app.media.ic_lucide_fold_vertical');
   }
   if (id === 'ask' || id === 'supervised') {
-    return $r('sys.symbol.security_shield');
+    return $r('app.media.ic_lucide_shield');
   }
-  if (id === 'edits' || id === 'auto') {
-    return $r('sys.symbol.checkmark_shield');
+  if (id === 'auto') {
+    return $r('app.media.ic_lucide_shield_check');
+  }
+  if (id === 'edits') {
+    return $r('app.media.ic_lucide_file_pen_line');
   }
   if (id === 'full') {
-    return $r('sys.symbol.key_shield_slash');
+    return $r('app.media.ic_lucide_shield_off');
   }
   if (id === 'terminal') {
-    return $r('sys.symbol.code');
+    return $r('app.media.ic_lucide_square_terminal');
+  }
+  if (id === 'fork') {
+    return $r('app.media.ic_lucide_git_fork');
+  }
+  if (id === 'btw') {
+    return $r('app.media.ic_lucide_message_circle_question');
+  }
+  if (id === 'goal') {
+    return $r('app.media.ic_lucide_target');
+  }
+  if (id === 'files') {
+    return $r('app.media.ic_lucide_folder_tree');
+  }
+  if (id === 'browser') {
+    return $r('app.media.ic_lucide_globe');
+  }
+  if (id === 'export') {
+    return $r('app.media.ic_lucide_download');
+  }
+  if (id === 'copy') {
+    return $r('app.media.ic_lucide_copy');
+  }
+  if (id === 'fast') {
+    return $r('app.media.ic_lucide_zap');
+  }
+  if (id === 'orbit') {
+    return $r('app.media.ic_lucide_layers');
+  }
+  if (id === 'orbit-handoff') {
+    return $r('app.media.ic_lucide_send');
+  }
+  if (id === 'orbit-committee') {
+    return $r('app.media.ic_lucide_users');
+  }
+  if (id === 'orbit-advisor' || id.startsWith('skill:')) {
+    return $r('app.media.ic_lucide_sparkles');
   }
   if (id === 'new') {
-    return $r('sys.symbol.square_and_pencil');
+    return $r('app.media.ic_lucide_square_pen');
   }
   if (id === 'settings') {
-    return $r('sys.symbol.gearshape');
+    return $r('app.media.ic_lucide_settings');
   }
-  return $r('sys.symbol.message');
+  return $r('app.media.ic_lucide_terminal');
 }
 
 export function formatRelativeTimeLabel(unixSecs: number): string {
@@ -3025,6 +3100,44 @@ export interface AgentStageDeltaRequestDto {
   since_aux_revision?: number | null;
   turn_limit?: number | null;
   since_window_start_turn_index?: number | null;
+}
+
+export interface AgentStagePrependRequestDto {
+  host_id: string;
+  agent_id: string;
+  since_revision: number;
+  since_aux_revision?: number | null;
+  known_first_turn_key: string;
+  known_second_turn_key: string;
+  known_tail_turn_key: string;
+  known_turn_count: number;
+  known_latest_seq?: number | null;
+  omit_session_diffs?: boolean;
+}
+
+export interface AgentStagePrependDeltaDto {
+  revision: number;
+  host_id: string;
+  agent: AgentCardDto | null;
+  fallback_full: boolean;
+  replace_head_count: number;
+  prepended_turns: StageTurnDto[];
+  tail_replace_from_turn_index: number;
+  tail_changed_turns: StageTurnDto[];
+  total_turn_count: number;
+  window_start_turn_index: number;
+  has_older_turns: boolean;
+  has_older_history: boolean;
+  oldest_loaded_seq: number;
+  latest_seq: number;
+  aux_revision: number;
+  aux_unchanged: boolean;
+  pending_permissions: TimelineItemDto[];
+  pending_questions: TimelineItemDto[];
+  pending_plan_approval?: PendingPlanApprovalDto | null;
+  session_turn_diffs: DiffFileDto[];
+  insights?: SessionInsightsDto;
+  active_turn_key?: string | null;
 }
 
 export interface PersonalAgentActivityEntryDto {

@@ -12,6 +12,7 @@ import {
   orbitTextMono,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
+import { OrbitIcon } from '../common/OrbitCommonControls';
 import {
   ContextOccupancyLevel,
   resolveContextOccupancyLevel
@@ -231,17 +232,19 @@ export struct ContextOccupancyPill {
       Button({ type: ButtonType.Capsule, stateEffect: true }) {
         Row({ space: 4 }) {
           if (this.level === 'critical') {
-            SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
-              .fontSize(11)
-              .fontColor([this.store.palette.statusDanger])
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_triangle_alert'),
+              iconSize: 11,
+              iconColor: this.store.palette.statusDanger
+            })
           }
           Text(`${this.roundedPercent}%`)
             .attributeModifier(orbitTextMono(this.pillFgColor(), FontWeight.Medium))
         }
         .alignItems(VerticalAlign.Center)
       }
-      .height(OrbitTokens.CONTROL_PILL_SM)
-      .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+      .height(24)
+      .padding({ left: 7, right: 7 })
       .backgroundColor(this.pillBgColor())
       .accessibilityText(`Context occupancy ${this.roundedPercent}%`)
       .bindPopup(this.showBreakdownPopup, {

@@ -3,6 +3,7 @@ import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { formatProviderLabel } from '../../model/OrbitTypes';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import { OrbitTokens } from '../../theme/OrbitTokens';
+import { OrbitIcon, OrbitSpinner } from './OrbitCommonControls';
 import { OrbitProviderBrandIcon } from '../composer/ModelPickerSheet';
 import { OrbitSubagentAvatar } from './OrbitSubagentAvatar';
 import {
@@ -173,18 +174,22 @@ export struct OrbitAgentListItem {
     if (this.leadingMode === 'signal') {
       Row() {
         if (this.status === 'awaiting_permission') {
-          SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
-            .fontSize(13)
-            .fontColor([this.store.palette.statusWarning])
+          Row()
+            .width(OrbitTokens.DOT_SIZE)
+            .height(OrbitTokens.DOT_SIZE)
+            .borderRadius(3)
+            .backgroundColor(this.store.palette.statusWarning)
         } else if (this.status === 'failed') {
-          SymbolGlyph($r('sys.symbol.exclamationmark_circle_fill'))
-            .fontSize(13)
-            .fontColor([this.store.palette.statusDanger])
+          Row()
+            .width(OrbitTokens.DOT_SIZE)
+            .height(OrbitTokens.DOT_SIZE)
+            .borderRadius(3)
+            .backgroundColor(this.store.palette.statusDanger)
         } else if (this.status === 'running') {
-          LoadingProgress()
-            .width(14)
-            .height(14)
-            .color(this.store.palette.iconSecondary)
+          OrbitSpinner({
+            spinnerSize: 13,
+            tone: 'secondary'
+          })
         } else if (this.isUnread) {
           Row()
             .width(OrbitTokens.DOT_SIZE)
@@ -192,13 +197,17 @@ export struct OrbitAgentListItem {
             .borderRadius(3)
             .backgroundColor(this.store.palette.unreadBadge)
         } else if (this.hasArmedTimers) {
-          SymbolGlyph($r('sys.symbol.clock'))
-            .fontSize(12)
-            .fontColor([this.store.palette.statusInfo])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_alarm_clock'),
+            iconSize: 12,
+            iconColor: this.store.palette.fgFaint
+          })
         } else if (this.isWorktree) {
-          SymbolGlyph($r('sys.symbol.arrow_triangle_divide'))
-            .fontSize(12)
-            .fontColor([this.store.palette.fgFaint])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_git_branch'),
+            iconSize: 12,
+            iconColor: this.store.palette.fgFaint
+          })
         }
       }
       .width(OrbitTokens.SPACE_LG)

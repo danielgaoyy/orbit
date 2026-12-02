@@ -901,22 +901,117 @@ struct StageDirtyState {
 
 #[derive(Clone)]
 struct CachedAgentStage {
-    rendered_by_event: Vec<Option<TimelineItemView>>,
-    items: Vec<TimelineItemView>,
+    rendered_by_event: Vec<Option<Arc<TimelineItemView>>>,
+    /// Immutable reuse fingerprints `(seq, payload_kind_tag, payload_len)` parallel to `rendered_by_event`.
+    /// Entries with `seq == 0` are never reused across full rebuilds.
+    event_reuse_keys: Vec<(u64, u8, usize)>,
+    items: Vec<Arc<TimelineItemView>>,
     event_to_item_idx: Vec<usize>,
-    turns: Vec<StageTurnView>,
+    turns: Vec<Arc<StageTurnView>>,
     turn_item_starts: Vec<usize>,
-    pending_permissions: Vec<TimelineItemView>,
-    pending_questions: Vec<TimelineItemView>,
-    pending_plan_approval: Option<crate::stage::PendingPlanApprovalView>,
-    session_turn_diffs: Vec<DiffFileView>,
-    insights: SessionInsightsView,
+    pending_permissions: Arc<Vec<TimelineItemView>>,
+    pending_questions: Arc<Vec<TimelineItemView>>,
+    pending_plan_approval: Arc<Option<crate::stage::PendingPlanApprovalView>>,
+    session_turn_diffs: Arc<Vec<DiffFileView>>,
+    insights: Arc<SessionInsightsView>,
     stage_revision: u64,
     aux_revision: u64,
     last_reset_revision: u64,
     history_floor_revision: u64,
     delta_history: VecDeque<(u64, usize)>,
     latest_seq: u64,
+}
+
+fn immutable_event_reuse_key(ev: &TimelineEvent) -> (u64, u8, usize) {
+    if ev.seq == 0 {
+        return (0, 0, 0);
+    }
+    match &ev.payload {
+        TimelinePayload::UserPrompt { text, .. } => (ev.seq, 1, text.len()),
+        TimelinePayload::AssistantThinking { text, .. } => (ev.seq, 2, text.len()),
+        TimelinePayload::AssistantMessage {
+            text,
+            streaming: false,
+            ..
+        } => (ev.seq, 3, text.len()),
+        TimelinePayload::ToolCall {
+            call_id, status, ..
+        } if *status != ToolCallStatus::Running => (ev.seq, 4, call_id.len()),
+        TimelinePayload::Notice { message, .. } => (ev.seq, 5, message.len()),
+        _ => (0, 0, 0),
+    }
+}
+
+fn pending_gate_items_equal(a: &[TimelineItemView], b: &[TimelineItemView]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    if a.is_empty() {
+        return true;
+    }
+    a.iter().zip(b.iter()).all(|(lhs, rhs)| match (lhs, rhs) {
+        (
+            TimelineItemView::PermissionRequest {
+                seq: s1,
+                request_id: r1,
+                title: t1,
+                allowed_decisions: d1,
+                resolved_decision: res1,
+                guardian_assessment: g1,
+                diff_files: df1,
+                ..
+            },
+            TimelineItemView::PermissionRequest {
+                seq: s2,
+                request_id: r2,
+                title: t2,
+                allowed_decisions: d2,
+                resolved_decision: res2,
+                guardian_assessment: g2,
+                diff_files: df2,
+                ..
+            },
+        ) => {
+            s1 == s2
+                && r1 == r2
+                && t1 == t2
+                && d1 == d2
+                && res1 == res2
+                && g1.as_ref().map(|g| {
+                    (
+                        g.risk_level,
+                        g.confidence.to_bits(),
+                        g.decision,
+                        g.reason.as_str(),
+                    )
+                }) == g2.as_ref().map(|g| {
+                    (
+                        g.risk_level,
+                        g.confidence.to_bits(),
+                        g.decision,
+                        g.reason.as_str(),
+                    )
+                })
+                && df1 == df2
+        }
+        (
+            TimelineItemView::QuestionRequest {
+                seq: s1,
+                request_id: r1,
+                questions: q1,
+                resolved_answers: res1,
+                ..
+            },
+            TimelineItemView::QuestionRequest {
+                seq: s2,
+                request_id: r2,
+                questions: q2,
+                resolved_answers: res2,
+                ..
+            },
+        ) => s1 == s2 && r1 == r2 && q1.len() == q2.len() && res1 == res2,
+        _ => false,
+    })
 }
 
 #[derive(Default)]
@@ -3070,36 +3165,73 @@ impl OrbitAppCore {
                 .map(|c| (c.stage_revision, c.aux_revision))
                 .unwrap_or((0, 0));
             let next_rev = prev_rev.saturating_add(1).max(1);
-            let next_aux_rev = prev_aux_rev.saturating_add(1).max(1);
 
-            let mut rendered_by_event = Vec::with_capacity(raw_events.len());
-            let mut items = Vec::with_capacity(raw_events.len());
+            let mut rendered_by_event: Vec<Option<Arc<TimelineItemView>>> =
+                Vec::with_capacity(raw_events.len());
+            let mut event_reuse_keys: Vec<(u64, u8, usize)> = Vec::with_capacity(raw_events.len());
+            let mut items: Vec<Arc<TimelineItemView>> = Vec::with_capacity(raw_events.len());
             let mut event_to_item_idx = Vec::with_capacity(raw_events.len());
             let highlight_floor = raw_events.len().saturating_sub(48);
+
+            // Detect pure head-prepend suffix alignment so older-history pages reuse
+            // settled suffix `Arc<TimelineItemView>` instances with O(1) refcount bumps.
+            let suffix_reuse_prefix: Option<(usize, &CachedAgentStage)> =
+                prev_cached.as_deref().and_then(|prev| {
+                    let prev_len = prev.event_reuse_keys.len();
+                    if prev_len > 0 && raw_events.len() >= prev_len {
+                        let prefix = raw_events.len() - prev_len;
+                        let prev_hl_floor = prev_len.saturating_sub(48);
+                        // Ensure highlight-floor offset matches (`raw_events.len() - 48 - prefix == prev_len - 48`).
+                        if highlight_floor.saturating_sub(prefix) == prev_hl_floor {
+                            return Some((prefix, prev));
+                        }
+                    }
+                    None
+                });
+
             {
                 let mut caches = markdown_caches.lock().unwrap_or_else(|p| p.into_inner());
                 let StageMarkdownCaches { settled, streaming } = &mut *caches;
                 for (ev_idx, ev) in raw_events.iter().enumerate() {
                     event_to_item_idx.push(items.len());
-                    let rendered = render_timeline_event_view(
-                        agent_id,
-                        cwd,
-                        ev,
-                        &all_resolved_perms,
-                        &all_resolved_questions,
-                        &delivery_updates,
-                        ev_idx >= highlight_floor,
-                        settled,
-                        streaming,
-                    );
+                    let reuse_key = immutable_event_reuse_key(ev);
+                    event_reuse_keys.push(reuse_key);
+                    let reused = if reuse_key.0 > 0
+                        && let Some((prefix, prev)) = suffix_reuse_prefix
+                        && ev_idx >= prefix
+                    {
+                        let prev_idx = ev_idx - prefix;
+                        if prev.event_reuse_keys.get(prev_idx) == Some(&reuse_key) {
+                            prev.rendered_by_event.get(prev_idx).cloned()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let rendered: Option<Arc<TimelineItemView>> = match reused {
+                        Some(cached_opt) => cached_opt,
+                        None => render_timeline_event_view(
+                            agent_id,
+                            cwd,
+                            ev,
+                            &all_resolved_perms,
+                            &all_resolved_questions,
+                            &delivery_updates,
+                            ev_idx >= highlight_floor,
+                            settled,
+                            streaming,
+                        )
+                        .map(Arc::new),
+                    };
                     if let Some(ref item) = rendered {
-                        items.push(item.clone());
+                        items.push(Arc::clone(item));
                     }
                     rendered_by_event.push(rendered);
                 }
             }
 
-            let sliced = stage::process_timeline_turns_slice_with_options(
+            let sliced = stage::process_timeline_turns_slice_borrowed(
                 &items,
                 0,
                 0,
@@ -3112,7 +3244,7 @@ impl OrbitAppCore {
                 pending_plan_approval,
                 session_turn_diffs,
                 mut insights,
-            ) = stage::collect_stage_auxiliary_state(
+            ) = stage::collect_stage_auxiliary_state_borrowed(
                 &items,
                 cwd,
                 current_agent_card.as_ref(),
@@ -3125,17 +3257,37 @@ impl OrbitAppCore {
                 .unwrap_or(agent_id);
             insights.apply_fleet_subagent_lineage(host_id, agent_id, root_title, &fleet_nodes);
             insights.merge_outline(&full_outline);
+            let next_aux_rev = match prev_cached.as_deref() {
+                Some(prev) => {
+                    let aux_changed =
+                        !pending_gate_items_equal(&prev.pending_permissions, &pending_permissions)
+                            || !pending_gate_items_equal(
+                                &prev.pending_questions,
+                                &pending_questions,
+                            )
+                            || *prev.pending_plan_approval != pending_plan_approval
+                            || *prev.session_turn_diffs != session_turn_diffs
+                            || *prev.insights != insights;
+                    if aux_changed {
+                        prev_aux_rev.saturating_add(1).max(1)
+                    } else {
+                        prev_aux_rev.max(1)
+                    }
+                }
+                None => 1,
+            };
             Arc::new(CachedAgentStage {
                 rendered_by_event,
+                event_reuse_keys,
                 items,
                 event_to_item_idx,
-                turns: sliced.turns,
+                turns: sliced.turns.into_iter().map(Arc::new).collect(),
                 turn_item_starts: sliced.turn_item_starts,
-                pending_permissions,
-                pending_questions,
-                pending_plan_approval,
-                session_turn_diffs,
-                insights,
+                pending_permissions: Arc::new(pending_permissions),
+                pending_questions: Arc::new(pending_questions),
+                pending_plan_approval: Arc::new(pending_plan_approval),
+                session_turn_diffs: Arc::new(session_turn_diffs),
+                insights: Arc::new(insights),
                 stage_revision: next_rev,
                 aux_revision: next_aux_rev,
                 last_reset_revision: next_rev,
@@ -3157,6 +3309,7 @@ impl OrbitAppCore {
                     cached.items.len()
                 };
                 cached.rendered_by_event.truncate(clamped_idx);
+                cached.event_reuse_keys.truncate(clamped_idx);
                 cached.event_to_item_idx.truncate(clamped_idx);
                 cached.items.truncate(base_item_idx);
 
@@ -3165,6 +3318,7 @@ impl OrbitAppCore {
                     let StageMarkdownCaches { settled, streaming } = &mut *caches;
                     for ev in raw_events.iter().skip(clamped_idx) {
                         cached.event_to_item_idx.push(cached.items.len());
+                        cached.event_reuse_keys.push(immutable_event_reuse_key(ev));
                         let rendered = render_timeline_event_view(
                             agent_id,
                             cwd,
@@ -3175,9 +3329,10 @@ impl OrbitAppCore {
                             true,
                             settled,
                             streaming,
-                        );
+                        )
+                        .map(Arc::new);
                         if let Some(ref item) = rendered {
-                            cached.items.push(item.clone());
+                            cached.items.push(Arc::clone(item));
                         }
                         cached.rendered_by_event.push(rendered);
                     }
@@ -3248,7 +3403,7 @@ impl OrbitAppCore {
                         if let Some(tid) = item.turn_id()
                             && let Some(earlier_idx) = cached.turns[..widened]
                                 .iter()
-                                .rposition(|t| stage_turn_matches_id(t, tid))
+                                .rposition(|t| stage_turn_matches_id(t.as_ref(), tid))
                         {
                             widened = earlier_idx;
                         }
@@ -3261,14 +3416,14 @@ impl OrbitAppCore {
                 cached.turns.truncate(replace_from_turn_idx);
                 cached.turn_item_starts.truncate(replace_from_turn_idx);
 
-                let sliced = stage::process_timeline_turns_slice_with_options(
+                let sliced = stage::process_timeline_turns_slice_borrowed(
                     &cached.items,
                     start_item_idx,
                     replace_from_turn_idx as u32,
                     cwd,
                     split_finish_reports,
                 );
-                cached.turns.extend(sliced.turns);
+                cached.turns.extend(sliced.turns.into_iter().map(Arc::new));
                 cached.turn_item_starts.extend(sliced.turn_item_starts);
             }
 
@@ -3279,7 +3434,7 @@ impl OrbitAppCore {
                     pending_plan_approval,
                     session_turn_diffs,
                     mut insights,
-                ) = stage::collect_stage_auxiliary_state(
+                ) = stage::collect_stage_auxiliary_state_borrowed(
                     &cached.items,
                     cwd,
                     current_agent_card.as_ref(),
@@ -3292,14 +3447,22 @@ impl OrbitAppCore {
                     .unwrap_or(agent_id);
                 insights.apply_fleet_subagent_lineage(host_id, agent_id, root_title, &fleet_nodes);
                 insights.merge_outline(&full_outline);
-                cached.pending_permissions = pending_permissions;
-                cached.pending_questions = pending_questions;
-                cached.pending_plan_approval = pending_plan_approval;
-                cached.session_turn_diffs = session_turn_diffs;
-                cached.insights = insights;
-                cached.aux_revision = cached.aux_revision.saturating_add(1);
+                let aux_changed =
+                    !pending_gate_items_equal(&cached.pending_permissions, &pending_permissions)
+                        || !pending_gate_items_equal(&cached.pending_questions, &pending_questions)
+                        || *cached.pending_plan_approval != pending_plan_approval
+                        || *cached.session_turn_diffs != session_turn_diffs
+                        || *cached.insights != insights;
+                if aux_changed {
+                    cached.pending_permissions = Arc::new(pending_permissions);
+                    cached.pending_questions = Arc::new(pending_questions);
+                    cached.pending_plan_approval = Arc::new(pending_plan_approval);
+                    cached.session_turn_diffs = Arc::new(session_turn_diffs);
+                    cached.insights = Arc::new(insights);
+                    cached.aux_revision = cached.aux_revision.saturating_add(1);
+                }
             } else if dirty_state.meta_dirty {
-                let mut next_insights = stage::derive_session_insights(
+                let mut next_insights = stage::derive_session_insights_borrowed(
                     &cached.items,
                     cwd,
                     current_agent_card.as_ref(),
@@ -3317,8 +3480,8 @@ impl OrbitAppCore {
                     &fleet_nodes,
                 );
                 next_insights.merge_outline(&full_outline);
-                if next_insights != cached.insights {
-                    cached.insights = next_insights;
+                if next_insights != *cached.insights {
+                    cached.insights = Arc::new(next_insights);
                     cached.aux_revision = cached.aux_revision.saturating_add(1);
                 }
             }
@@ -3396,12 +3559,12 @@ impl OrbitAppCore {
                 revision: c.stage_revision,
                 host_id: host_id.to_string(),
                 agent: agent.cloned(),
-                turns: c.turns.clone(),
-                pending_permissions: c.pending_permissions.clone(),
-                pending_questions: c.pending_questions.clone(),
-                pending_plan_approval: c.pending_plan_approval.clone(),
-                session_turn_diffs: c.session_turn_diffs.clone(),
-                insights: c.insights.clone(),
+                turns: c.turns.iter().map(|t| (**t).clone()).collect(),
+                pending_permissions: (*c.pending_permissions).clone(),
+                pending_questions: (*c.pending_questions).clone(),
+                pending_plan_approval: (*c.pending_plan_approval).clone(),
+                session_turn_diffs: (*c.session_turn_diffs).clone(),
+                insights: (*c.insights).clone(),
                 latest_seq: c.latest_seq,
             },
             None => crate::stage::AgentStageView {
@@ -3474,10 +3637,17 @@ impl OrbitAppCore {
                     has_older_turns: false,
                     has_older_history: false,
                     oldest_loaded_seq: 0,
+                    active_turn_key: None,
                 };
             };
 
             let total_turns = c.turns.len();
+            let active_turn_key = crate::stage::resolve_active_turn_key_borrowed(
+                &c.turns,
+                agent,
+                &c.pending_permissions,
+                &c.pending_questions,
+            );
             if since_revision == c.stage_revision {
                 let aux_unchanged =
                     matches!(since_aux_revision, Some(prev_aux) if prev_aux == c.aux_revision);
@@ -3492,27 +3662,27 @@ impl OrbitAppCore {
                     pending_permissions: if aux_unchanged {
                         Vec::new()
                     } else {
-                        c.pending_permissions.clone()
+                        (*c.pending_permissions).clone()
                     },
                     pending_questions: if aux_unchanged {
                         Vec::new()
                     } else {
-                        c.pending_questions.clone()
+                        (*c.pending_questions).clone()
                     },
                     pending_plan_approval: if aux_unchanged {
                         None
                     } else {
-                        c.pending_plan_approval.clone()
+                        (*c.pending_plan_approval).clone()
                     },
                     session_turn_diffs: if aux_unchanged {
                         Vec::new()
                     } else {
-                        c.session_turn_diffs.clone()
+                        (*c.session_turn_diffs).clone()
                     },
                     insights: if aux_unchanged {
                         crate::stage::SessionInsightsView::default()
                     } else {
-                        c.insights.clone()
+                        (*c.insights).clone()
                     },
                     latest_seq: c.latest_seq,
                     reset: false,
@@ -3521,6 +3691,7 @@ impl OrbitAppCore {
                     has_older_turns: false,
                     has_older_history: false,
                     oldest_loaded_seq: 0,
+                    active_turn_key,
                 };
             }
 
@@ -3556,32 +3727,35 @@ impl OrbitAppCore {
                 agent: agent.cloned(),
                 replace_from_turn_index: replace_from as u32,
                 window_start_turn_index: window_start as u32,
-                changed_turns: c.turns[replace_from..].to_vec(),
+                changed_turns: c.turns[replace_from..]
+                    .iter()
+                    .map(|t| (**t).clone())
+                    .collect(),
                 total_turn_count: total_turns as u32,
                 pending_permissions: if aux_unchanged {
                     Vec::new()
                 } else {
-                    c.pending_permissions.clone()
+                    (*c.pending_permissions).clone()
                 },
                 pending_questions: if aux_unchanged {
                     Vec::new()
                 } else {
-                    c.pending_questions.clone()
+                    (*c.pending_questions).clone()
                 },
                 pending_plan_approval: if aux_unchanged {
                     None
                 } else {
-                    c.pending_plan_approval.clone()
+                    (*c.pending_plan_approval).clone()
                 },
                 session_turn_diffs: if aux_unchanged {
                     Vec::new()
                 } else {
-                    c.session_turn_diffs.clone()
+                    (*c.session_turn_diffs).clone()
                 },
                 insights: if aux_unchanged {
                     crate::stage::SessionInsightsView::default()
                 } else {
-                    c.insights.clone()
+                    (*c.insights).clone()
                 },
                 latest_seq: c.latest_seq,
                 reset: needs_reset,
@@ -3590,6 +3764,7 @@ impl OrbitAppCore {
                 has_older_turns: window_start > 0,
                 has_older_history: false,
                 oldest_loaded_seq: 0,
+                active_turn_key,
             }
         });
         if delta.revision > 0
@@ -3641,12 +3816,19 @@ impl OrbitAppCore {
                         has_older_turns: false,
                         has_older_history: false,
                         oldest_loaded_seq: 0,
+                        active_turn_key: None,
                     },
                     None,
                 );
             };
 
             let total_turns = c.turns.len();
+            let active_turn_key = crate::stage::resolve_active_turn_key_borrowed(
+                &c.turns,
+                agent,
+                &c.pending_permissions,
+                &c.pending_questions,
+            );
             let capped_limit = turn_limit.filter(|&n| n > 0).map(|n| n as usize);
             let full_reset = since_revision == 0
                 || since_revision > c.stage_revision
@@ -3667,27 +3849,27 @@ impl OrbitAppCore {
                         pending_permissions: if aux_unchanged {
                             Vec::new()
                         } else {
-                            c.pending_permissions.clone()
+                            (*c.pending_permissions).clone()
                         },
                         pending_questions: if aux_unchanged {
                             Vec::new()
                         } else {
-                            c.pending_questions.clone()
+                            (*c.pending_questions).clone()
                         },
                         pending_plan_approval: if aux_unchanged {
                             None
                         } else {
-                            c.pending_plan_approval.clone()
+                            (*c.pending_plan_approval).clone()
                         },
                         session_turn_diffs: if aux_unchanged {
                             Vec::new()
                         } else {
-                            c.session_turn_diffs.clone()
+                            (*c.session_turn_diffs).clone()
                         },
                         insights: if aux_unchanged {
                             crate::stage::SessionInsightsView::default()
                         } else {
-                            c.insights.clone()
+                            (*c.insights).clone()
                         },
                         latest_seq: c.latest_seq,
                         reset: false,
@@ -3697,6 +3879,7 @@ impl OrbitAppCore {
                         has_older_turns: false,
                         has_older_history: false,
                         oldest_loaded_seq: 0,
+                        active_turn_key,
                     },
                     Some(0),
                 );
@@ -3750,32 +3933,35 @@ impl OrbitAppCore {
                     host_id: host_id.to_string(),
                     agent: agent.cloned(),
                     replace_from_turn_index: replace_from_window as u32,
-                    changed_turns: c.turns[slice_start..].to_vec(),
+                    changed_turns: c.turns[slice_start..]
+                        .iter()
+                        .map(|t| (**t).clone())
+                        .collect(),
                     total_turn_count: total_turns as u32,
                     pending_permissions: if aux_unchanged {
                         Vec::new()
                     } else {
-                        c.pending_permissions.clone()
+                        (*c.pending_permissions).clone()
                     },
                     pending_questions: if aux_unchanged {
                         Vec::new()
                     } else {
-                        c.pending_questions.clone()
+                        (*c.pending_questions).clone()
                     },
                     pending_plan_approval: if aux_unchanged {
                         None
                     } else {
-                        c.pending_plan_approval.clone()
+                        (*c.pending_plan_approval).clone()
                     },
                     session_turn_diffs: if aux_unchanged {
                         Vec::new()
                     } else {
-                        c.session_turn_diffs.clone()
+                        (*c.session_turn_diffs).clone()
                     },
                     insights: if aux_unchanged {
                         crate::stage::SessionInsightsView::default()
                     } else {
-                        c.insights.clone()
+                        (*c.insights).clone()
                     },
                     latest_seq: c.latest_seq,
                     reset: reset_out,
@@ -3785,6 +3971,7 @@ impl OrbitAppCore {
                     has_older_turns: window_start > 0,
                     has_older_history: false,
                     oldest_loaded_seq: 0,
+                    active_turn_key,
                 },
                 Some(window_start),
             )
@@ -3827,8 +4014,248 @@ impl OrbitAppCore {
                 return Vec::new();
             }
             let end = start_turn_index.saturating_add(count).min(total);
-            c.turns[start_turn_index..end].to_vec()
+            c.turns[start_turn_index..end]
+                .iter()
+                .map(|t| (**t).clone())
+                .collect()
         })
+    }
+
+    /// Prepend-only stage synchronization for clients that already hold `[0..known_turn_count]`
+    /// and loaded an older history page (`TimelineHistoryPage` / local SQLite replica).
+    /// Returns ONLY the newly prepended turns (plus the boundary turn if updated and any concurrent
+    /// live tail turns) instead of re-serializing all `0..total_turns` turns.
+    pub fn agent_stage_prepend_delta(
+        &self,
+        req: &crate::contract::AgentStagePrependRequest,
+    ) -> crate::stage::AgentStagePrependDeltaView {
+        let host_id = req.host_id.as_str();
+        let agent_id = req.agent_id.as_str();
+        let mut out = self.ensure_stage_fresh_and_read(host_id, agent_id, |agent, cached| {
+            let make_fallback =
+                |rev: u64, total: u32, latest: u64, aux_rev: u64, active_key: Option<String>| {
+                    crate::stage::AgentStagePrependDeltaView {
+                        revision: rev,
+                        host_id: host_id.to_string(),
+                        agent: agent.cloned(),
+                        fallback_full: true,
+                        replace_head_count: 0,
+                        prepended_turns: Vec::new(),
+                        tail_replace_from_turn_index: total,
+                        tail_changed_turns: Vec::new(),
+                        total_turn_count: total,
+                        window_start_turn_index: 0,
+                        has_older_turns: false,
+                        has_older_history: false,
+                        oldest_loaded_seq: 0,
+                        latest_seq: latest,
+                        aux_revision: aux_rev,
+                        aux_unchanged: true,
+                        pending_permissions: Vec::new(),
+                        pending_questions: Vec::new(),
+                        pending_plan_approval: None,
+                        session_turn_diffs: Vec::new(),
+                        insights: crate::stage::SessionInsightsView::default(),
+                        active_turn_key: active_key,
+                    }
+                };
+
+            let Some(c) = cached else {
+                return make_fallback(0, 0, agent.map(|a| a.latest_seq).unwrap_or(0), 0, None);
+            };
+            let total = c.turns.len();
+            let active_turn_key = crate::stage::resolve_active_turn_key_borrowed(
+                &c.turns,
+                agent,
+                &c.pending_permissions,
+                &c.pending_questions,
+            );
+            let known_count = req.known_turn_count as usize;
+            if req.known_first_turn_key.is_empty() || total == 0 || known_count == 0 {
+                return make_fallback(
+                    c.stage_revision,
+                    total as u32,
+                    c.latest_seq,
+                    c.aux_revision,
+                    active_turn_key,
+                );
+            }
+
+            let aux_unchanged =
+                matches!(req.since_aux_revision, Some(prev_aux) if prev_aux == c.aux_revision);
+            let full_reset = req.since_revision == 0
+                || req.since_revision > c.stage_revision
+                || req.since_revision < c.last_reset_revision
+                || req.since_revision < c.history_floor_revision;
+
+            // Locate the client's previous first (or second, if first merged across page boundary) turn.
+            let first_pos = c
+                .turns
+                .iter()
+                .position(|t| t.key == req.known_first_turn_key);
+
+            let resolved: Option<(u32, usize, usize)> = if let Some(idx) = first_pos {
+                // Verify second turn still aligns immediately after `idx` when client has >= 2 turns.
+                let second_ok = req.known_second_turn_key.is_empty()
+                    || c.turns
+                        .get(idx + 1)
+                        .is_some_and(|t| t.key == req.known_second_turn_key);
+                if !second_ok {
+                    None
+                } else if idx == 0 && !full_reset {
+                    // Pure tail update while waiting for remote history page (0 head turns changed).
+                    Some((0, 0, 0))
+                } else {
+                    // `idx` new turns prepended + refresh boundary turn at `idx` in place.
+                    Some((1, idx + 1, idx))
+                }
+            } else if !req.known_second_turn_key.is_empty() {
+                // Old first turn merged with newly loaded earlier events, changing its key.
+                c.turns
+                    .iter()
+                    .position(|t| t.key == req.known_second_turn_key)
+                    .and_then(|s_idx| {
+                        if s_idx >= 1 {
+                            Some((1, s_idx, s_idx - 1))
+                        } else {
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
+
+            let Some((replace_head_count, head_slice_end, shift)) = resolved else {
+                return make_fallback(
+                    c.stage_revision,
+                    total as u32,
+                    c.latest_seq,
+                    c.aux_revision,
+                    active_turn_key,
+                );
+            };
+
+            let expected_shifted_len = shift.saturating_add(known_count);
+            if total < expected_shifted_len {
+                // Timeline shrank (e.g. rewind/clear) — fall back to full delta.
+                return make_fallback(
+                    c.stage_revision,
+                    total as u32,
+                    c.latest_seq,
+                    c.aux_revision,
+                    active_turn_key,
+                );
+            }
+
+            let prepended_turns: Vec<StageTurnView> = c.turns[..head_slice_end]
+                .iter()
+                .map(|t| (**t).clone())
+                .collect();
+
+            let (tail_replace_from, tail_changed_turns) = if replace_head_count == 0 && !full_reset
+            {
+                let raw_from = if req.since_revision == c.stage_revision {
+                    total
+                } else {
+                    c.delta_history
+                        .iter()
+                        .filter(|(rev, _)| *rev > req.since_revision)
+                        .map(|(_, idx)| *idx)
+                        .min()
+                        .unwrap_or(total)
+                        .min(total)
+                };
+                (
+                    raw_from,
+                    c.turns[raw_from..].iter().map(|t| (**t).clone()).collect(),
+                )
+            } else {
+                let last_key_matches = c
+                    .turns
+                    .last()
+                    .is_some_and(|t| t.key == req.known_tail_turn_key);
+                let tail_seq_changed = req.known_latest_seq.is_none_or(|seq| c.latest_seq > seq);
+                let tail_dirty = total > expected_shifted_len
+                    || !last_key_matches
+                    || (active_turn_key.is_some() && tail_seq_changed);
+                if tail_dirty {
+                    let tail_start = expected_shifted_len
+                        .saturating_sub(1)
+                        .max(head_slice_end)
+                        .min(total);
+                    (
+                        tail_start,
+                        c.turns[tail_start..]
+                            .iter()
+                            .map(|t| (**t).clone())
+                            .collect(),
+                    )
+                } else {
+                    (total, Vec::new())
+                }
+            };
+
+            crate::stage::AgentStagePrependDeltaView {
+                revision: c.stage_revision,
+                host_id: host_id.to_string(),
+                agent: agent.cloned(),
+                fallback_full: false,
+                replace_head_count,
+                prepended_turns,
+                tail_replace_from_turn_index: tail_replace_from as u32,
+                tail_changed_turns,
+                total_turn_count: total as u32,
+                window_start_turn_index: 0,
+                has_older_turns: false,
+                has_older_history: false,
+                oldest_loaded_seq: 0,
+                latest_seq: c.latest_seq,
+                aux_revision: c.aux_revision,
+                aux_unchanged,
+                pending_permissions: if aux_unchanged {
+                    Vec::new()
+                } else {
+                    (*c.pending_permissions).clone()
+                },
+                pending_questions: if aux_unchanged {
+                    Vec::new()
+                } else {
+                    (*c.pending_questions).clone()
+                },
+                pending_plan_approval: if aux_unchanged {
+                    None
+                } else {
+                    (*c.pending_plan_approval).clone()
+                },
+                session_turn_diffs: if aux_unchanged || req.omit_session_diffs {
+                    Vec::new()
+                } else {
+                    (*c.session_turn_diffs).clone()
+                },
+                insights: if aux_unchanged {
+                    crate::stage::SessionInsightsView::default()
+                } else {
+                    (*c.insights).clone()
+                },
+                active_turn_key,
+            }
+        });
+
+        if out.revision > 0
+            && let Ok(guard) = self.hosts.read()
+            && let Some(h) = guard.get(host_id)
+        {
+            let oldest_seq = h
+                .timelines
+                .get(agent_id)
+                .and_then(|evs| evs.iter().filter(|e| e.seq > 0).map(|e| e.seq).min())
+                .unwrap_or(0);
+            let remote_has_older = h.timeline_has_older.get(agent_id).copied().unwrap_or(false);
+            out.oldest_loaded_seq = oldest_seq;
+            out.has_older_history = remote_has_older;
+            out.has_older_turns = remote_has_older;
+        }
+        out
     }
 
     pub fn agent_timeline(&self, host_id: &str, agent_id: &str) -> AgentTimelineView {
@@ -5198,7 +5625,7 @@ impl OrbitAppCore {
                 cwd = a.cwd.clone();
             }
             if let Some(c) = cached {
-                items = c.items.clone();
+                items = c.items.iter().map(|it| (**it).clone()).collect();
             }
         });
 
@@ -6266,7 +6693,16 @@ impl OrbitAppCore {
         let ids: Vec<String> = self
             .hosts
             .read()
-            .map(|g| g.keys().cloned().collect())
+            .map(|g| {
+                g.iter()
+                    .filter(|(_, h)| {
+                        !(h.session.is_some()
+                            && h.profile.state != HostConnectionState::Disconnected)
+                            && !h.connecting_in_flight
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
             .unwrap_or_default();
         for id in ids {
             self.connect_host_async(id);
@@ -40346,6 +40782,404 @@ mod tests {
     }
 
     #[test]
+    fn agent_stage_prepend_delta_sends_only_new_head_and_handles_boundary_merge_and_tail() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let now = Utc::now();
+        {
+            let mut guard = core.hosts.write().expect("lock");
+            let mut mem = HostMemoryState::new(SavedHostProfile {
+                host_id: "h_pre".into(),
+                hostname: "pre-host".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: "pk_pre".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: String::new(),
+                pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
+                state: HostConnectionState::Disconnected,
+            });
+            mem.agents.insert(
+                "ag_pre".into(),
+                AgentSummary {
+                    agent_id: "ag_pre".into(),
+                    workspace_id: "ws_pre".into(),
+                    cwd: "/tmp/pre".into(),
+                    title: "Prepend Agent".into(),
+                    provider: ProviderKind::Antigravity,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::Default,
+                    status: AgentStatus::Idle,
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    profile_id: None,
+                    background: false,
+                    auto_archive: false,
+                    attention: AttentionState::None,
+                    archived_at: None,
+                    last_activity_at: None,
+                    last_human_prompt_at: None,
+                    queued_prompts: Vec::new(),
+                    labels: HashMap::new(),
+                    latest_seq: 40,
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                    timeline_epoch: 1,
+                    created_at: now,
+                    updated_at: now,
+                },
+            );
+            guard.insert("h_pre".into(), mem);
+        }
+
+        // Seed 20 turns (seqs 1..=40); initial catchup loads turns 11..=20 (seqs 21..=40).
+        let make_pair = |turn_num: u64| -> Vec<TimelineEvent> {
+            vec![
+                TimelineEvent {
+                    seq: turn_num * 2 - 1,
+                    epoch: 1,
+                    agent_id: "ag_pre".into(),
+                    turn_id: Some(format!("t{turn_num}")),
+                    timestamp: now,
+                    payload: TimelinePayload::UserPrompt {
+                        message_id: format!("u{turn_num}"),
+                        text: format!("Prompt {turn_num}"),
+                        badges: Vec::new(),
+                    },
+                },
+                TimelineEvent {
+                    seq: turn_num * 2,
+                    epoch: 1,
+                    agent_id: "ag_pre".into(),
+                    turn_id: Some(format!("t{turn_num}")),
+                    timestamp: now,
+                    payload: TimelinePayload::AssistantMessage {
+                        item_id: format!("a{turn_num}"),
+                        text: format!("Reply {turn_num}"),
+                        streaming: false,
+                    },
+                },
+            ]
+        };
+        let initial_events: Vec<TimelineEvent> = (11..=20).flat_map(make_pair).collect();
+        core.handle_inbound_wire(
+            "h_pre",
+            WireMessage::TimelineCatchup {
+                request_id: Uuid::new_v4(),
+                agent_id: "ag_pre".into(),
+                has_more: false,
+                has_older_history: true,
+                outline_prompts: Vec::new(),
+                events: initial_events,
+            },
+        );
+        let d0 = core.agent_stage_delta_windowed("h_pre", "ag_pre", 0, None, Some(24), None);
+        assert_eq!(d0.total_turn_count, 10);
+        let first_key = d0.changed_turns[0].key.clone();
+        let second_key = d0.changed_turns[1].key.clone();
+        let tail_key = d0.changed_turns.last().expect("tail").key.clone();
+
+        // Prepend 4 older turns (turns 7..=10, seqs 13..=20) via TimelineHistoryPage.
+        let older_events: Vec<TimelineEvent> = (7..=10).flat_map(make_pair).collect();
+        core.handle_inbound_wire(
+            "h_pre",
+            WireMessage::TimelineHistoryPage {
+                request_id: Uuid::new_v4(),
+                agent_id: "ag_pre".into(),
+                events: older_events,
+                has_more_older: true,
+            },
+        );
+
+        let p1 = core.agent_stage_prepend_delta(&crate::contract::AgentStagePrependRequest {
+            host_id: "h_pre".into(),
+            agent_id: "ag_pre".into(),
+            since_revision: d0.revision,
+            since_aux_revision: Some(d0.aux_revision),
+            known_first_turn_key: first_key.clone(),
+            known_second_turn_key: second_key,
+            known_tail_turn_key: tail_key.clone(),
+            known_turn_count: 10,
+            known_latest_seq: Some(d0.latest_seq),
+            omit_session_diffs: true,
+        });
+        assert!(!p1.fallback_full);
+        assert_eq!(p1.total_turn_count, 14);
+        assert_eq!(p1.replace_head_count, 1);
+        // Only the 4 new older turns + 1 boundary turn (5 turns total), NOT all 14!
+        assert_eq!(p1.prepended_turns.len(), 5);
+        assert_eq!(p1.prepended_turns[4].key, first_key);
+        assert!(p1.tail_changed_turns.is_empty());
+        assert_eq!(p1.oldest_loaded_seq, 13);
+        assert!(p1.has_older_history);
+
+        // Next, prepend a split boundary: turn 6 reply (seq 12) arrives without its prompt, then
+        // turn 6 prompt (seq 11) arrives on the following page and merges into the boundary turn.
+        core.handle_inbound_wire(
+            "h_pre",
+            WireMessage::TimelineHistoryPage {
+                request_id: Uuid::new_v4(),
+                agent_id: "ag_pre".into(),
+                events: vec![TimelineEvent {
+                    seq: 12,
+                    epoch: 1,
+                    agent_id: "ag_pre".into(),
+                    turn_id: Some("t6".into()),
+                    timestamp: now,
+                    payload: TimelinePayload::AssistantMessage {
+                        item_id: "a6".into(),
+                        text: "Reply 6".into(),
+                        streaming: false,
+                    },
+                }],
+                has_more_older: true,
+            },
+        );
+        let p2 = core.agent_stage_prepend_delta(&crate::contract::AgentStagePrependRequest {
+            host_id: "h_pre".into(),
+            agent_id: "ag_pre".into(),
+            since_revision: p1.revision,
+            since_aux_revision: Some(p1.aux_revision),
+            known_first_turn_key: p1.prepended_turns[0].key.clone(),
+            known_second_turn_key: p1.prepended_turns[1].key.clone(),
+            known_tail_turn_key: tail_key.clone(),
+            known_turn_count: 14,
+            known_latest_seq: Some(p1.latest_seq),
+            omit_session_diffs: true,
+        });
+        assert!(!p2.fallback_full);
+        assert_eq!(p2.total_turn_count, 15);
+        let split_first_key = p2.prepended_turns[0].key.clone();
+        let split_second_key = p2.prepended_turns[1].key.clone();
+
+        // Now deliver turn 6's UserPrompt (seq 11) + a concurrent live tail turn (turn 21).
+        core.handle_inbound_wire(
+            "h_pre",
+            WireMessage::TimelineHistoryPage {
+                request_id: Uuid::new_v4(),
+                agent_id: "ag_pre".into(),
+                events: vec![TimelineEvent {
+                    seq: 11,
+                    epoch: 1,
+                    agent_id: "ag_pre".into(),
+                    turn_id: Some("t6".into()),
+                    timestamp: now,
+                    payload: TimelinePayload::UserPrompt {
+                        message_id: "u6".into(),
+                        text: "Prompt 6".into(),
+                        badges: Vec::new(),
+                    },
+                }],
+                has_more_older: false,
+            },
+        );
+        core.handle_inbound_wire(
+            "h_pre",
+            WireMessage::TimelineLive {
+                event: TimelineEvent {
+                    seq: 41,
+                    epoch: 1,
+                    agent_id: "ag_pre".into(),
+                    turn_id: Some("t21".into()),
+                    timestamp: now,
+                    payload: TimelinePayload::UserPrompt {
+                        message_id: "u21".into(),
+                        text: "Live tail prompt".into(),
+                        badges: Vec::new(),
+                    },
+                },
+            },
+        );
+        let p3 = core.agent_stage_prepend_delta(&crate::contract::AgentStagePrependRequest {
+            host_id: "h_pre".into(),
+            agent_id: "ag_pre".into(),
+            since_revision: p2.revision,
+            since_aux_revision: Some(p2.aux_revision),
+            known_first_turn_key: split_first_key,
+            known_second_turn_key: split_second_key,
+            known_tail_turn_key: tail_key,
+            known_turn_count: 15,
+            known_latest_seq: Some(p2.latest_seq),
+            omit_session_diffs: true,
+        });
+        assert!(!p3.fallback_full);
+        assert_eq!(p3.total_turn_count, 16);
+        assert_eq!(p3.replace_head_count, 1);
+        assert_eq!(p3.prepended_turns.len(), 1);
+        assert!(p3.prepended_turns[0].user_prompt.is_some());
+        assert!(!p3.tail_changed_turns.is_empty());
+        assert_eq!(
+            p3.tail_changed_turns
+                .last()
+                .and_then(|t| t.user_prompt.as_ref())
+                .map(|p| match p {
+                    TimelineItemView::UserPrompt { text, .. } => text.as_str(),
+                    _ => "",
+                }),
+            Some("Live tail prompt")
+        );
+        assert!(!p3.has_older_history);
+
+        // Non-matching anchor triggers safe fallback_full.
+        let fallback = core.agent_stage_prepend_delta(&crate::contract::AgentStagePrependRequest {
+            host_id: "h_pre".into(),
+            agent_id: "ag_pre".into(),
+            since_revision: p3.revision,
+            since_aux_revision: Some(p3.aux_revision),
+            known_first_turn_key: "nonexistent".into(),
+            known_second_turn_key: "also-missing".into(),
+            known_tail_turn_key: "tail".into(),
+            known_turn_count: 16,
+            known_latest_seq: Some(p3.latest_seq),
+            omit_session_diffs: true,
+        });
+        assert!(fallback.fallback_full);
+    }
+
+    #[test]
+    fn aux_revision_remains_stable_when_status_event_does_not_change_aux() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+        let now = Utc::now();
+        {
+            let mut guard = core.hosts.write().expect("lock");
+            let mut mem = HostMemoryState::new(SavedHostProfile {
+                host_id: "h_aux".into(),
+                hostname: "aux-host".into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::Auto,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: "pk_aux".into(),
+                direct_endpoints: vec![],
+                relay_url: None,
+                pairing_secret: String::new(),
+                pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
+                state: HostConnectionState::Disconnected,
+            });
+            mem.agents.insert(
+                "ag_aux".into(),
+                AgentSummary {
+                    agent_id: "ag_aux".into(),
+                    workspace_id: "ws_aux".into(),
+                    cwd: "/tmp/aux".into(),
+                    title: "Aux Agent".into(),
+                    provider: ProviderKind::Antigravity,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::Default,
+                    status: AgentStatus::Idle,
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    profile_id: None,
+                    background: false,
+                    auto_archive: false,
+                    attention: AttentionState::None,
+                    archived_at: None,
+                    last_activity_at: None,
+                    last_human_prompt_at: None,
+                    queued_prompts: Vec::new(),
+                    labels: HashMap::new(),
+                    latest_seq: 2,
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                    timeline_epoch: 1,
+                    created_at: now,
+                    updated_at: now,
+                },
+            );
+            guard.insert("h_aux".into(), mem);
+        }
+
+        core.handle_inbound_wire(
+            "h_aux",
+            WireMessage::TimelineCatchup {
+                request_id: Uuid::new_v4(),
+                agent_id: "ag_aux".into(),
+                has_more: false,
+                has_older_history: false,
+                outline_prompts: Vec::new(),
+                events: vec![
+                    TimelineEvent {
+                        seq: 1,
+                        epoch: 1,
+                        agent_id: "ag_aux".into(),
+                        turn_id: Some("t1".into()),
+                        timestamp: now,
+                        payload: TimelinePayload::UserPrompt {
+                            message_id: "u1".into(),
+                            text: "Hi".into(),
+                            badges: Vec::new(),
+                        },
+                    },
+                    TimelineEvent {
+                        seq: 2,
+                        epoch: 1,
+                        agent_id: "ag_aux".into(),
+                        turn_id: Some("t1".into()),
+                        timestamp: now,
+                        payload: TimelinePayload::AssistantMessage {
+                            item_id: "a1".into(),
+                            text: "Hello".into(),
+                            streaming: false,
+                        },
+                    },
+                ],
+            },
+        );
+        let d0 = core.agent_stage_delta_windowed("h_aux", "ag_aux", 0, None, Some(24), None);
+
+        // Emit a StatusChanged event that keeps status Idle (no change to diffs/gates/insights).
+        core.handle_inbound_wire(
+            "h_aux",
+            WireMessage::TimelineLive {
+                event: TimelineEvent {
+                    seq: 3,
+                    epoch: 1,
+                    agent_id: "ag_aux".into(),
+                    turn_id: Some("t1".into()),
+                    timestamp: now,
+                    payload: TimelinePayload::StatusChanged {
+                        status: AgentStatus::Idle,
+                    },
+                },
+            },
+        );
+        let d1 = core.agent_stage_delta_windowed(
+            "h_aux",
+            "ag_aux",
+            d0.revision,
+            Some(d0.aux_revision),
+            Some(24),
+            Some(d0.window_start_turn_index),
+        );
+        assert_eq!(d1.aux_revision, d0.aux_revision);
+        assert!(d1.aux_unchanged);
+    }
+
+    #[test]
     fn welcome_adopts_daemon_relay_and_apply_relay_to_fleet_updates_all_hosts() {
         let core = OrbitAppCore::open_in_memory().expect("open core");
         {
@@ -52503,6 +53337,98 @@ mod tests {
         core.remove_host(&host_id).expect("remove host");
         std::thread::sleep(Duration::from_millis(40));
         assert!(core.host_detail(&host_id).is_none());
+        bh_task.abort();
+    }
+
+    #[test]
+    fn connect_all_hosts_preserves_online_and_connecting_hosts_and_dials_disconnected() {
+        let core = OrbitAppCore::open_in_memory_with_discovery(false).expect("core");
+        let (bh_addr, bh_task) = core.runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind blackhole");
+            let addr = listener.local_addr().expect("addr");
+            let task = tokio::spawn(async move {
+                let mut kept = Vec::new();
+                while let Ok((sock, _)) = listener.accept().await {
+                    kept.push(sock);
+                }
+            });
+            (addr, task)
+        });
+
+        let add_host = |name: &str| -> String {
+            let kp = orbit_crypto::HostIdentityKeypair::generate().expect("kp");
+            let host_id = kp.host_id().expect("id");
+            let profile = SavedHostProfile {
+                host_id: host_id.clone(),
+                hostname: name.into(),
+                custom_name: None,
+                ssh_alias: None,
+                route_mode: HostRouteMode::RelayOnly,
+                remote_daemon_port: 6868,
+                custom_direct_endpoint: None,
+                daemon_pubkey_b64: kp.public_key_b64,
+                direct_endpoints: vec![],
+                relay_url: Some(format!("ws://{bh_addr}")),
+                pairing_secret: format!("secret-{name}"),
+                pairing_secret_updated_at_ms: 0,
+                mesh_participate: true,
+                state: HostConnectionState::Disconnected,
+            };
+            core.hosts
+                .write()
+                .expect("hosts")
+                .insert(host_id.clone(), HostMemoryState::new(profile));
+            host_id
+        };
+
+        let online_id = add_host("online-host");
+        let connecting_id = add_host("connecting-host");
+        let offline_id = add_host("offline-host");
+
+        let (online_session, _online_rx) = HostSessionHandle::new_test_channel();
+        {
+            let mut guard = core.hosts.write().expect("hosts");
+            let online = guard.get_mut(&online_id).expect("online");
+            online.profile.state = HostConnectionState::OnlineRelay;
+            online.session = Some(online_session);
+            online.session_gen = 7;
+            online.connect_attempt_gen = 3;
+
+            let connecting = guard.get_mut(&connecting_id).expect("connecting");
+            connecting.profile.state = HostConnectionState::ConnectingRelay;
+            connecting.connecting_in_flight = true;
+            connecting.connect_started_at = Some(std::time::Instant::now());
+            connecting.connect_attempt_gen = 5;
+        }
+
+        core.connect_all_hosts();
+
+        let guard = core.hosts.read().expect("hosts");
+        let online = guard.get(&online_id).expect("online");
+        assert_eq!(online.profile.state, HostConnectionState::OnlineRelay);
+        assert!(online.session.is_some());
+        assert_eq!(online.session_gen, 7);
+        assert_eq!(online.connect_attempt_gen, 3);
+
+        let connecting = guard.get(&connecting_id).expect("connecting");
+        assert_eq!(
+            connecting.profile.state,
+            HostConnectionState::ConnectingRelay
+        );
+        assert!(connecting.connecting_in_flight);
+        assert_eq!(connecting.connect_attempt_gen, 5);
+
+        let offline = guard.get(&offline_id).expect("offline");
+        assert_eq!(offline.profile.state, HostConnectionState::ConnectingRelay);
+        assert!(offline.connecting_in_flight);
+        assert_eq!(offline.connect_attempt_gen, 1);
+        drop(guard);
+
+        let _ = core.remove_host(&online_id);
+        let _ = core.remove_host(&connecting_id);
+        let _ = core.remove_host(&offline_id);
         bh_task.abort();
     }
 

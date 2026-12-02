@@ -13,11 +13,11 @@ import {
 } from '../../model/stores/OrbitSidePanelStore';
 import { OrbitStageSession } from '../../model/stores/OrbitStageStore';
 import {
-  OrbitLiveSegmentModel,
   OrbitStageTurnModel,
   OrbitTimelineItemModel
 } from '../../model/viewmodels/OrbitStageModels';
 import {
+  ORBIT_COLOR,
   ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
@@ -28,7 +28,7 @@ import {
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitIcon, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 import { RichMarkdownView } from '../stage/RichMarkdownView';
 
 function summarizeScopedItem(item: TimelineItemDto): string {
@@ -123,30 +123,28 @@ struct OrbitScopedTimelineModelCard {
   @Param @Require item: OrbitTimelineItemModel;
   @Param renderMarkdown: boolean = true;
 
-  @Local private store: OrbitHarmonyStore = orbitRuntime();
-
   build() {
     Column({ space: OrbitTokens.SPACE_XS }) {
       Row({ space: OrbitTokens.SPACE_XS }) {
         Text(this.item.itemType.replace(/_/g, ' '))
-          .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
         Blank()
         Text(`#${this.item.seq}`)
-          .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
+          .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
       }
       .width('100%')
 
       if (this.renderMarkdown && this.item.itemType === 'assistant_message') {
         RichMarkdownView({
-          blocks: this.item.rawBlocks,
+          modelBlocks: this.item.blocks,
           fallbackText: this.item.rawText
         })
       } else {
         Text(summarizeTimelineModel(this.item))
           .attributeModifier(
             this.item.itemType === 'tool_call'
-              ? orbitTextMono(this.store.palette.fgPrimary)
-              : orbitTextBody(this.store.palette.fgPrimary)
+              ? orbitTextMono(ORBIT_COLOR.fgPrimary)
+              : orbitTextBody(ORBIT_COLOR.fgPrimary)
           )
           .width('100%')
           .copyOption(CopyOptions.LocalDevice)
@@ -155,101 +153,74 @@ struct OrbitScopedTimelineModelCard {
     .width('100%')
     .padding(OrbitTokens.SPACE_MD)
     .borderRadius(OrbitTokens.RADIUS_MD)
-    .attributeModifier(OrbitTheme.raisedCard(this.store.palette))
+    .backgroundColor(ORBIT_COLOR.listCard)
+    .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
     .alignItems(HorizontalAlign.Start)
   }
 }
 
 /**
- * Incremental turn-level renderer for managed subagent & sibling peer timelines (P1-4).
- * Handles userPrompt, agentMessage, foldedSteps, liveSegments (both single-item `seg.item`
- * and array `seg.items`), terminalReply (deduplicated against liveSegments), and notices in order.
+ * Flattened virtualized renderer for managed subagent & sibling peer timelines (P1-4).
+ * Reuses `@ObservedV2 OrbitTimelineItemModel` instances with `Repeat.virtualScroll` and zero
+ * drop-shadow overdraw so side-panel timelines scroll at 120Hz alongside the main Stage.
  */
 @ComponentV2
 struct OrbitScopedStageTurnList {
   @Param @Require session: OrbitStageSession;
   @Param renderMarkdown: boolean = true;
 
+  @Computed
+  get flatItems(): OrbitTimelineItemModel[] {
+    const out: OrbitTimelineItemModel[] = [];
+    const turns = this.session.turns;
+    for (let i = 0; i < turns.length; i++) {
+      const turn = turns[i];
+      if (turn.userPrompt !== null) {
+        out.push(turn.userPrompt);
+      }
+      if (turn.agentMessage !== null) {
+        out.push(turn.agentMessage);
+      }
+      for (let j = 0; j < turn.foldedSteps.length; j++) {
+        out.push(turn.foldedSteps[j]);
+      }
+      for (let j = 0; j < turn.liveSegments.length; j++) {
+        const seg = turn.liveSegments[j];
+        if (seg.item !== null) {
+          out.push(seg.item);
+        }
+        for (let k = 0; k < seg.items.length; k++) {
+          out.push(seg.items[k]);
+        }
+      }
+      if (
+        turn.terminalReply !== null &&
+        !turnLiveSegmentsContainKey(turn, turn.terminalReply.itemKey)
+      ) {
+        out.push(turn.terminalReply);
+      }
+      for (let j = 0; j < turn.notices.length; j++) {
+        out.push(turn.notices[j]);
+      }
+    }
+    return out;
+  }
+
   build() {
     List({ space: OrbitTokens.SPACE_SM }) {
-      ForEach(
-        this.session.turns,
-        (turn: OrbitStageTurnModel) => {
+      Repeat<OrbitTimelineItemModel>(this.flatItems)
+        .each((ri: RepeatItem<OrbitTimelineItemModel>) => {
           ListItem() {
-            Column({ space: OrbitTokens.SPACE_SM }) {
-              if (turn.userPrompt !== null) {
-                OrbitScopedTimelineModelCard({
-                  item: turn.userPrompt,
-                  renderMarkdown: this.renderMarkdown
-                })
-              }
-              if (turn.agentMessage !== null) {
-                OrbitScopedTimelineModelCard({
-                  item: turn.agentMessage,
-                  renderMarkdown: this.renderMarkdown
-                })
-              }
-              ForEach(
-                turn.foldedSteps,
-                (stepItem: OrbitTimelineItemModel) => {
-                  OrbitScopedTimelineModelCard({
-                    item: stepItem,
-                    renderMarkdown: this.renderMarkdown
-                  })
-                },
-                (stepItem: OrbitTimelineItemModel): string => `fold_${turn.turnKey}_${stepItem.itemKey}`
-              )
-              ForEach(
-                turn.liveSegments,
-                (seg: OrbitLiveSegmentModel) => {
-                  Column({ space: OrbitTokens.SPACE_SM }) {
-                    if (seg.item !== null) {
-                      OrbitScopedTimelineModelCard({
-                        item: seg.item,
-                        renderMarkdown: this.renderMarkdown
-                      })
-                    }
-                    ForEach(
-                      seg.items,
-                      (segItem: OrbitTimelineItemModel) => {
-                        OrbitScopedTimelineModelCard({
-                          item: segItem,
-                          renderMarkdown: this.renderMarkdown
-                        })
-                      },
-                      (segItem: OrbitTimelineItemModel): string => `segi_${seg.segKey}_${segItem.itemKey}`
-                    )
-                  }
-                  .width('100%')
-                },
-                (seg: OrbitLiveSegmentModel): string => `seg_${turn.turnKey}_${seg.segKey}`
-              )
-              if (
-                turn.terminalReply !== null &&
-                !turnLiveSegmentsContainKey(turn, turn.terminalReply.itemKey)
-              ) {
-                OrbitScopedTimelineModelCard({
-                  item: turn.terminalReply,
-                  renderMarkdown: this.renderMarkdown
-                })
-              }
-              ForEach(
-                turn.notices,
-                (noticeItem: OrbitTimelineItemModel) => {
-                  OrbitScopedTimelineModelCard({
-                    item: noticeItem,
-                    renderMarkdown: this.renderMarkdown
-                  })
-                },
-                (noticeItem: OrbitTimelineItemModel): string => `ntc_${turn.turnKey}_${noticeItem.itemKey}`
-              )
-            }
-            .width('100%')
+            OrbitScopedTimelineModelCard({
+              item: ri.item,
+              renderMarkdown: this.renderMarkdown
+            })
           }
-        },
-        (turn: OrbitStageTurnModel): string => `turn_${turn.turnKey}`
-      )
+        })
+        .key((item: OrbitTimelineItemModel): string => item.itemKey)
+        .virtualScroll({ totalCount: this.flatItems.length })
     }
+    .cachedCount(6)
     .width('100%')
     .layoutWeight(1)
     .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
@@ -449,9 +420,11 @@ export struct OrbitScopedSubagentTabView {
         .layoutWeight(1)
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-            .fontSize(15)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_refresh_cw'),
+            iconSize: 15,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(32)
         .height(32)
@@ -469,9 +442,11 @@ export struct OrbitScopedSubagentTabView {
       if (this.displayedEventCount === 0) {
         Column({ space: OrbitTokens.SPACE_SM }) {
           Blank()
-          SymbolGlyph($r('sys.symbol.person_2'))
-            .fontSize(26)
-            .fontColor([this.store.palette.fgMuted])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_users'),
+            iconSize: 26,
+            iconColor: this.store.palette.fgMuted
+          })
           Text('No subagent timeline events loaded yet.')
             .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
           Blank()
@@ -838,9 +813,11 @@ export struct OrbitScopedBriefingTabView {
         .layoutWeight(1)
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-            .fontSize(15)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_refresh_cw'),
+            iconSize: 15,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(32)
         .height(32)
@@ -858,9 +835,11 @@ export struct OrbitScopedBriefingTabView {
       if (this.scopedDecisions.length === 0) {
         Column({ space: OrbitTokens.SPACE_SM }) {
           Blank()
-          SymbolGlyph($r('sys.symbol.checkmark_circle'))
-            .fontSize(26)
-            .fontColor([this.store.palette.statusDirect])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_circle_check'),
+            iconSize: 26,
+            iconColor: this.store.palette.statusDirect
+          })
           Text('All clear — no pending decisions on this host')
             .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
             .textAlign(TextAlign.Center)

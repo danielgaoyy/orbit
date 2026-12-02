@@ -12,6 +12,7 @@ import {
   orbitButtonMeta,
   orbitButtonSubhead,
   orbitInputMono,
+  orbitSearchIcons,
   orbitSpanMonoFont,
   orbitTextBody,
   orbitTextMeta,
@@ -20,7 +21,7 @@ import {
   resolveSemanticFileSymbol
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { OrbitSheetHeader, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitIcon, OrbitSheetHeader, OrbitSpinner, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 import { RichMarkdownView } from '../stage/RichMarkdownView';
 
 @ComponentV2
@@ -123,9 +124,11 @@ export struct FileExplorerSheet {
       // Viewer top action bar
       Row({ space: OrbitTokens.SPACE_XS }) {
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.chevron_left'))
-            .fontSize(16)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_chevron_left'),
+            iconSize: 16,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(36)
         .height(36)
@@ -334,6 +337,7 @@ export struct FileExplorerSheet {
                   .layoutWeight(1)
                 }
                 .width('100%')
+                .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
                 .alignItems(VerticalAlign.Top)
               }
             })
@@ -342,10 +346,12 @@ export struct FileExplorerSheet {
         }
         .width('100%')
         .layoutWeight(1)
-        .padding(OrbitTokens.SPACE_SM)
+        .contentStartOffset(OrbitTokens.SPACE_SM)
+        .contentEndOffset(OrbitTokens.SPACE_SM)
         .backgroundColor(this.store.palette.code)
         .borderRadius(OrbitTokens.RADIUS_MD)
         .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+        .clip(true)
         .scrollBar(BarState.Auto)
       } else {
         Scroll() {
@@ -380,6 +386,7 @@ export struct FileExplorerSheet {
     Column({ space: OrbitTokens.SPACE_SM }) {
       Row({ space: OrbitTokens.SPACE_SM }) {
         Search({ value: this.searchQuery, placeholder: $r('app.string.files_search_placeholder') })
+          .attributeModifier(orbitSearchIcons(this.store.palette))
           .layoutWeight(1)
           .height(OrbitTokens.HIT_COMPACT)
           .backgroundColor(this.store.palette.listCard)
@@ -448,10 +455,10 @@ export struct FileExplorerSheet {
       if (this.store.fileExplorerBusy && this.filteredFiles.length === 0) {
         Column({ space: OrbitTokens.SPACE_SM }) {
           Blank()
-          LoadingProgress()
-            .width(24)
-            .height(24)
-            .color(this.store.palette.accentPrimary)
+          OrbitSpinner({
+            spinnerSize: 18,
+            tone: 'secondary'
+          })
           Blank()
         }
         .width('100%')
@@ -460,9 +467,11 @@ export struct FileExplorerSheet {
       } else if (this.filteredFiles.length === 0) {
         Column({ space: OrbitTokens.SPACE_SM }) {
           Blank()
-          SymbolGlyph($r('sys.symbol.folder'))
-            .fontSize(26)
-            .fontColor([this.store.palette.fgMuted])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_folder'),
+            iconSize: 26,
+            iconColor: this.store.palette.fgMuted
+          })
           Text($r('app.string.files_empty'))
             .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
           Blank()
@@ -477,9 +486,11 @@ export struct FileExplorerSheet {
               ListItem() {
                 Button({ type: ButtonType.Normal, stateEffect: true }) {
                   Row({ space: OrbitTokens.SPACE_SM }) {
-                    SymbolGlyph(resolveSemanticFileSymbol(basenameOfPath(ri.item)))
-                      .fontSize(15)
-                      .fontColor([this.store.palette.iconSecondary])
+                    OrbitIcon({
+                      icon: resolveSemanticFileSymbol(basenameOfPath(ri.item)),
+                      iconSize: 15,
+                      iconColor: this.store.palette.iconSecondary
+                    })
                     Column({ space: 2 }) {
                       Text(basenameOfPath(ri.item))
                         .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
@@ -494,9 +505,11 @@ export struct FileExplorerSheet {
                     }
                     .alignItems(HorizontalAlign.Start)
                     .layoutWeight(1)
-                    SymbolGlyph($r('sys.symbol.chevron_right'))
-                      .fontSize(12)
-                      .fontColor([this.store.palette.fgMuted])
+                    OrbitIcon({
+                      icon: $r('app.media.ic_lucide_chevron_right'),
+                      iconSize: 12,
+                      iconColor: this.store.palette.fgMuted
+                    })
                   }
                   .width('100%')
                   .alignItems(VerticalAlign.Center)
@@ -550,6 +563,6 @@ export struct FileExplorerSheet {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(this.store.palette.canvas)
+    .backgroundColor(this.store.palette.groupedCanvas)
   }
 }

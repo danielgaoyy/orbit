@@ -130,7 +130,7 @@ function TraceCollapsibleContent({
         <div
           data-slot="trace-collapsible-content-inner"
           className={cn(
-            "ml-[calc(--spacing(2)-1px)] min-w-0 border-l pr-1 pl-4 text-[13px] leading-[1.5] wrap-break-word text-muted-foreground transition-transform duration-[200ms] ease-[var(--ease-panel)] group-data-[starting-style]/trace-panel:-translate-y-[4px] group-data-[ending-style]/trace-panel:-translate-y-[3px] group-data-[ending-style]/trace-panel:duration-[150ms] group-data-[ending-style]/trace-panel:ease-[var(--ease-exit)] motion-reduce:transition-none",
+            "ml-[calc(--spacing(2)-1px)] min-w-0 border-l pl-4 text-[13px] leading-[1.5] wrap-break-word text-muted-foreground transition-transform duration-[200ms] ease-[var(--ease-panel)] group-data-[starting-style]/trace-panel:-translate-y-[4px] group-data-[ending-style]/trace-panel:-translate-y-[3px] group-data-[ending-style]/trace-panel:duration-[150ms] group-data-[ending-style]/trace-panel:ease-[var(--ease-exit)] motion-reduce:transition-none",
             className,
           )}
         >

@@ -2,12 +2,15 @@ import {
   AgentCardDto,
   AgentStageDeltaDto,
   AgentStageDeltaRequestDto,
+  AgentStagePrependDeltaDto,
+  AgentStagePrependRequestDto,
   DiffFileDto,
   PendingPlanApprovalDto,
   SessionInsightsDto,
   StageTurnDto,
   TimelineItemDto
 } from '../OrbitTypes';
+import { OrbitTokens } from '../../theme/OrbitTokens';
 import { OrbitStageBridge } from '../OrbitCoreBridge';
 import { orbitLogWarn } from '../OrbitLogger';
 import { OrbitPerfProbe } from '../OrbitPerfProbe';
@@ -16,10 +19,21 @@ import {
   OrbitTimelineItemModel,
   deriveTimelineItemKey
 } from '../viewmodels/OrbitStageModels';
+import {
+  OrbitStageRow,
+  projectTurnToStageRows,
+  reconcileStageRowsInPlace
+} from '../viewmodels/OrbitStageRows';
+import {
+  ActiveTurnAgentStatusInput,
+  hasStreamingAssistantMessage,
+  resolveActiveTurnKeyFromState
+} from '../../components/stage/StageFoldLogic';
 
 export const ORBIT_STAGE_TAIL_LIMIT_COMPACT: number = 24;
 export const ORBIT_STAGE_TAIL_LIMIT_WIDE: number = 40;
-export const ORBIT_STAGE_OLDER_PAGE_SIZE: number = 20;
+export const ORBIT_STAGE_OLDER_PAGE_SIZE: number = 8;
+export const ORBIT_STAGE_REMOTE_OLDER_EVENTS: number = 48;
 const MAX_CACHED_STAGE_SESSIONS: number = 4;
 
 export interface OrbitStageReloadOptions {
@@ -36,6 +50,11 @@ export function stageSessionKey(hostId: string, agentId: string): string {
   return `${hostId}::${agentId}`;
 }
 
+interface CachedTurnRowsEntry {
+  sig: string;
+  rows: OrbitStageRow[];
+}
+
 @ObservedV2
 export class OrbitStageSession {
   readonly key: string;
@@ -45,10 +64,13 @@ export class OrbitStageSession {
   @Trace public commitRevision: number = 0;
   @Trace public auxRevision: number = 0;
   @Trace turns: OrbitStageTurnModel[] = [];
+  @Trace stageRows: OrbitStageRow[] = [];
   @Trace totalTurnCount: number = 0;
   @Trace windowStartTurnIndex: number = 0;
   @Trace hasOlderTurns: boolean = false;
+  @Trace hasOlderRemoteHistory: boolean = false;
   @Trace hasOlderHistory: boolean = false;
+  @Trace oldestLoadedSeq: number = 0;
   @Trace latestSeq: number = 0;
   @Trace agent: AgentCardDto | null = null;
   @Trace pendingPermissions: OrbitTimelineItemModel[] = [];
@@ -58,12 +80,16 @@ export class OrbitStageSession {
   @Trace insights: SessionInsightsDto | null = null;
   @Trace activeTurnKey: string = '';
   @Trace loadingOlder: boolean = false;
+  pendingOlderPrevOldestSeq: number = 0;
+  pendingOlderPrevFirstKey: string = '';
+  loadingOlderStartedAtMs: number = 0;
   generation: number = 0;
   lastAccessOrder: number = 0;
 
   private turnByKey: Map<string, OrbitStageTurnModel> = new Map<string, OrbitStageTurnModel>();
   private permByKey: Map<string, OrbitTimelineItemModel> = new Map<string, OrbitTimelineItemModel>();
   private questionByKey: Map<string, OrbitTimelineItemModel> = new Map<string, OrbitTimelineItemModel>();
+  private cachedTurnRows: Map<string, CachedTurnRowsEntry> = new Map<string, CachedTurnRowsEntry>();
 
   constructor(hostId: string, agentId: string) {
     this.hostId = hostId;
@@ -83,7 +109,177 @@ export class OrbitStageSession {
     if (this.turns.length > 0) {
       this.turns.splice(0, this.turns.length);
     }
+    if (this.stageRows.length > 0) {
+      this.stageRows.splice(0, this.stageRows.length);
+    }
     this.turnByKey.clear();
+    this.cachedTurnRows.clear();
+  }
+
+  /**
+   * Projects `turns` into flattened `stageRows` with O(1) per-turn caching so 40Hz streaming
+   * updates to the tail turn never re-project historical turns, and reconciles `stageRows`
+   * in-place to preserve `Repeat.virtualScroll` item identity.
+   */
+  public rebuildStageRows(canForkSession: boolean = true): void {
+    const turnCount = this.turns.length;
+    if (turnCount === 0) {
+      if (this.stageRows.length > 0) {
+        this.stageRows.splice(0, this.stageRows.length);
+      }
+      this.cachedTurnRows.clear();
+      return;
+    }
+
+    const activeKey = this.activeTurnKey;
+    const loadingTop = this.hasOlderHistory;
+    const flat: OrbitStageRow[] = [];
+    const liveKeys: Set<string> = new Set<string>();
+
+    for (let i = 0; i < turnCount; i++) {
+      const turn = this.turns[i];
+      turn.plainTurnIndex = i;
+      liveKeys.add(turn.turnKey);
+      const isTurnActive = activeKey.length > 0 && turn.turnKey === activeKey;
+      const isLastTurn = i === turnCount - 1;
+      const sig =
+        `${turn.patchRevision}|${i === 0 ? 1 : 0}|${isTurnActive ? 1 : 0}|${isLastTurn ? 1 : 0}|${canForkSession ? 1 : 0}|${i === 0 && loadingTop ? 1 : 0}`;
+      const cached = this.cachedTurnRows.get(turn.turnKey);
+      let rows: OrbitStageRow[];
+      if (cached !== undefined && cached.sig === sig) {
+        rows = cached.rows;
+      } else {
+        rows = projectTurnToStageRows(turn, {
+          turnListIndex: i,
+          isTurnActive: isTurnActive,
+          isLastTurn: isLastTurn,
+          canForkSession: canForkSession,
+          loadingOlderAtTop: loadingTop
+        });
+        this.cachedTurnRows.set(turn.turnKey, { sig: sig, rows: rows });
+      }
+      for (let r = 0; r < rows.length; r++) {
+        flat.push(rows[r]);
+      }
+    }
+
+    if (this.cachedTurnRows.size > liveKeys.size) {
+      const stale: string[] = [];
+      this.cachedTurnRows.forEach((_v: CachedTurnRowsEntry, k: string): void => {
+        if (!liveKeys.has(k)) {
+          stale.push(k);
+        }
+      });
+      for (let i = 0; i < stale.length; i++) {
+        this.cachedTurnRows.delete(stale[i]);
+      }
+    }
+
+    reconcileStageRowsInPlace(this.stageRows, flat);
+  }
+
+  /**
+   * O(page_size) incremental head-prepend row update: projects ONLY the newly prepended turns
+   * (plus the 1 former-first turn's top margin shift when `replacedOldHeadCount === 0`) and applies
+   * a single atomic `stageRows.splice(0, oldHeadRowCount, ...newHeadRows)` so ArkUI `List`
+   * `.maintainVisibleContentPosition(true)` holds the viewport steady in the same frame.
+   */
+  public applyIncrementalHeadPrependRows(
+    prependedTurnCount: number,
+    replacedOldHeadTurnKeys: string[],
+    canForkSession: boolean = true
+  ): void {
+    const turnCount = this.turns.length;
+    if (turnCount === 0 || prependedTurnCount <= 0 || this.stageRows.length === 0) {
+      this.rebuildStageRows(canForkSession);
+      return;
+    }
+
+    let oldHeadRowCount = 0;
+    for (let i = 0; i < replacedOldHeadTurnKeys.length; i++) {
+      const prevEntry = this.cachedTurnRows.get(replacedOldHeadTurnKeys[i]);
+      if (prevEntry === undefined) {
+        this.rebuildStageRows(canForkSession);
+        return;
+      }
+      oldHeadRowCount += prevEntry.rows.length;
+    }
+    if (oldHeadRowCount > this.stageRows.length) {
+      this.rebuildStageRows(canForkSession);
+      return;
+    }
+
+    const activeKey = this.activeTurnKey;
+    const loadingTop = this.hasOlderHistory;
+    const newHeadRows: OrbitStageRow[] = [];
+
+    // Keep non-reactive `plainTurnIndex` accurate across all turns (zero UI invalidation).
+    for (let i = 0; i < turnCount; i++) {
+      this.turns[i].plainTurnIndex = i;
+    }
+
+    for (let i = 0; i < prependedTurnCount; i++) {
+      const turn = this.turns[i];
+      const isTurnActive = activeKey.length > 0 && turn.turnKey === activeKey;
+      const isLastTurn = i === turnCount - 1;
+      const sig =
+        `${turn.patchRevision}|${i === 0 ? 1 : 0}|${isTurnActive ? 1 : 0}|${isLastTurn ? 1 : 0}|${canForkSession ? 1 : 0}|${i === 0 && loadingTop ? 1 : 0}`;
+      const rows = projectTurnToStageRows(turn, {
+        turnListIndex: i,
+        isTurnActive: isTurnActive,
+        isLastTurn: isLastTurn,
+        canForkSession: canForkSession,
+        loadingOlderAtTop: loadingTop
+      });
+      this.cachedTurnRows.set(turn.turnKey, { sig: sig, rows: rows });
+      for (let r = 0; r < rows.length; r++) {
+        newHeadRows.push(rows[r]);
+      }
+    }
+
+    // If `replacedOldHeadTurnKeys` was empty (pure prepend), the former index-0 turn is now at
+    // index `prependedTurnCount > 0`. Update its first row's `topMarginVp` to `SPACE_SECTION`
+    // in place and refresh its cache signature so future `rebuildStageRows` calls still hit cache.
+    if (replacedOldHeadTurnKeys.length === 0 && prependedTurnCount < turnCount) {
+      const formerFirst = this.turns[prependedTurnCount];
+      const prevCached = this.cachedTurnRows.get(formerFirst.turnKey);
+      if (prevCached !== undefined && prevCached.rows.length > 0) {
+        if (prevCached.rows[0].topMarginVp !== OrbitTokens.SPACE_SECTION) {
+          prevCached.rows[0].topMarginVp = OrbitTokens.SPACE_SECTION;
+        }
+        const isTurnActive = activeKey.length > 0 && formerFirst.turnKey === activeKey;
+        const isLastTurn = prependedTurnCount === turnCount - 1;
+        prevCached.sig =
+          `${formerFirst.patchRevision}|0|${isTurnActive ? 1 : 0}|${isLastTurn ? 1 : 0}|${canForkSession ? 1 : 0}|0`;
+      }
+    }
+
+    // Remove stale cache entries for replaced head turn keys that no longer exist in `turns`.
+    for (let i = 0; i < replacedOldHeadTurnKeys.length; i++) {
+      const oldKey = replacedOldHeadTurnKeys[i];
+      if (this.turnByKey.get(oldKey) === undefined) {
+        this.cachedTurnRows.delete(oldKey);
+      }
+    }
+
+    this.stageRows.splice(0, oldHeadRowCount, ...newHeadRows);
+  }
+
+  public updateActiveTurnKeyFromAgent(
+    nextActiveTurnKey: string,
+    canForkSession: boolean = true
+  ): void {
+    if (this.activeTurnKey === nextActiveTurnKey) {
+      return;
+    }
+    this.activeTurnKey = nextActiveTurnKey;
+    for (let i = 0; i < this.turns.length; i++) {
+      const turnModel = this.turns[i];
+      turnModel.syncActiveTurnFlags(
+        nextActiveTurnKey.length > 0 && turnModel.turnKey === nextActiveTurnKey
+      );
+    }
+    this.rebuildStageRows(canForkSession);
   }
 
   public pruneTurnIndexToCurrentTurns(): void {
@@ -319,9 +515,17 @@ export class OrbitStageStore {
         session.auxRevision = incomingAuxRev;
       }
 
-      // Step 4: On reset, clear turns & turn lookup index.
+      // Step 4: On reset, clear turn list while keeping `turnByKey` intact until Step 6
+      // prunes stale keys, so prepended history pages reuse existing turn models and preserve
+      // user-expanded step/tool disclosures in place.
+      const prevFirstTurnKey = session.turns.length > 0 ? session.turns[0].turnKey : '';
+      const prevActiveTurnKey = session.activeTurnKey;
+      const prevHasOlderHistory = session.hasOlderHistory;
+      const prevTurnCount = session.turns.length;
       if (delta.reset) {
-        session.clearTurnsAndIndex();
+        if (session.turns.length > 0) {
+          session.turns.splice(0, session.turns.length);
+        }
       }
 
       // Step 5: Gap guard — never attempt out-of-bounds local patch; do a bounded reloadFull.
@@ -362,25 +566,90 @@ export class OrbitStageStore {
       if (delta.window_start_turn_index !== undefined) {
         session.windowStartTurnIndex = delta.window_start_turn_index;
       }
+      if (delta.oldest_loaded_seq !== undefined) {
+        session.oldestLoadedSeq = delta.oldest_loaded_seq;
+      }
       session.revision = delta.revision;
       session.totalTurnCount = delta.total_turn_count;
-      session.hasOlderTurns = delta.has_older_turns === true || session.windowStartTurnIndex > 0;
-      session.hasOlderHistory = delta.has_older_history === true || session.hasOlderTurns;
+      session.hasOlderTurns = session.windowStartTurnIndex > 0;
+      session.hasOlderRemoteHistory = delta.has_older_history === true;
+      session.hasOlderHistory = session.hasOlderTurns || session.hasOlderRemoteHistory;
       session.latestSeq = delta.latest_seq;
-      session.loadingOlder = false;
+      if (session.loadingOlder) {
+        const nextFirstTurnKey = session.turns.length > 0 ? session.turns[0].turnKey : '';
+        const oldestAdvanced =
+          session.pendingOlderPrevOldestSeq > 0 &&
+          session.oldestLoadedSeq > 0 &&
+          session.oldestLoadedSeq < session.pendingOlderPrevOldestSeq;
+        const headPrepended =
+          session.pendingOlderPrevFirstKey.length > 0 &&
+          nextFirstTurnKey.length > 0 &&
+          nextFirstTurnKey !== session.pendingOlderPrevFirstKey;
+        const timedOut =
+          session.loadingOlderStartedAtMs > 0 &&
+          (Date.now() - session.loadingOlderStartedAtMs) >= 10000;
+        if (
+          delta.reset === true ||
+          !session.hasOlderRemoteHistory ||
+          oldestAdvanced ||
+          headPrepended ||
+          (prevFirstTurnKey.length > 0 && nextFirstTurnKey !== prevFirstTurnKey) ||
+          timedOut
+        ) {
+          session.loadingOlder = false;
+          session.pendingOlderPrevOldestSeq = 0;
+          session.pendingOlderPrevFirstKey = '';
+          session.loadingOlderStartedAtMs = 0;
+        }
+      }
       if (delta.agent !== null) {
         session.agent = delta.agent;
       }
 
-      // Step 8: activeTurnKey = last turn with hasActiveItem (or empty string).
-      let lastActiveKey = '';
-      for (let i = session.turns.length - 1; i >= 0; i--) {
-        if (session.turns[i].hasActiveItem) {
-          lastActiveKey = session.turns[i].turnKey;
-          break;
+      // Step 8: Authoritative activeTurnKey from Rust core (with fallback for synthetic/legacy DTOs).
+      const lastTurn = session.turns.length > 0 ? session.turns[session.turns.length - 1] : null;
+      if (delta.active_turn_key !== undefined) {
+        session.activeTurnKey = delta.active_turn_key ?? '';
+      } else {
+        let agentInput: ActiveTurnAgentStatusInput | null = null;
+        if (session.agent !== null) {
+          agentInput = {
+            isRunning: session.agent.is_running,
+            statusState: session.agent.status.state,
+            statusLabel: session.agent.status_label,
+            hasBackgroundTasks: session.agent.has_background_tasks,
+            isAwaitingPermission: session.agent.is_awaiting_permission,
+            hasPendingPermissions: session.pendingPermissions.length > 0,
+            hasPendingQuestions: session.pendingQuestions.length > 0
+          };
         }
+        session.activeTurnKey = lastTurn !== null
+          ? resolveActiveTurnKeyFromState(
+              lastTurn.turnKey,
+              agentInput,
+              lastTurn.hasActiveItem,
+              hasStreamingAssistantMessage(lastTurn)
+            )
+          : '';
       }
-      session.activeTurnKey = lastActiveKey;
+      for (let i = 0; i < session.turns.length; i++) {
+        const turnModel = session.turns[i];
+        turnModel.syncActiveTurnFlags(
+          session.activeTurnKey.length > 0 && turnModel.turnKey === session.activeTurnKey
+        );
+      }
+      const turnsChanged =
+        delta.reset === true ||
+        changedTurns.length > 0 ||
+        session.turns.length !== prevTurnCount;
+      if (
+        turnsChanged ||
+        prevActiveTurnKey !== session.activeTurnKey ||
+        prevHasOlderHistory !== session.hasOlderHistory ||
+        session.stageRows.length === 0
+      ) {
+        session.rebuildStageRows(true);
+      }
       session.commitRevision += 1;
 
       if (this.activeSession !== null && this.activeSession.key === session.key) {
@@ -421,9 +690,398 @@ export class OrbitStageStore {
     return await this.reloadFull(active, { limit: limit }, 'resync');
   }
 
-  public loadOlder(session: OrbitStageSession): number {
-    if (this.bridge === null || session.loadingOlder) {
+  private applyPrependedTurnSlice(
+    session: OrbitStageSession,
+    sliceDtos: StageTurnDto[],
+    start: number
+  ): number {
+    const startUs = OrbitPerfProbe.nowUs();
+    try {
+      const prepended: OrbitStageTurnModel[] = [];
+      for (let i = 0; i < sliceDtos.length; i++) {
+        const turnDto = sliceDtos[i];
+        let model = session.getTurnByKey(turnDto.key);
+        if (model !== undefined) {
+          model.patchFromDto(turnDto);
+        } else {
+          model = new OrbitStageTurnModel(turnDto);
+          session.registerTurn(model);
+        }
+        model.syncActiveTurnFlags(
+          session.activeTurnKey.length > 0 && model.turnKey === session.activeTurnKey
+        );
+        prepended.push(model);
+      }
+      if (prepended.length > 0) {
+        // Single atomic splice instead of N O(N) unshift() mutations.
+        session.turns.splice(0, 0, ...prepended);
+      }
+      session.windowStartTurnIndex = start;
+      session.hasOlderTurns = start > 0;
+      session.hasOlderHistory = session.hasOlderTurns || session.hasOlderRemoteHistory;
+      session.loadingOlder = false;
+      if (prepended.length > 0) {
+        session.applyIncrementalHeadPrependRows(prepended.length, [], true);
+      } else {
+        session.rebuildStageRows(true);
+      }
+      session.commitRevision += 1;
+      if (this.activeSession !== null && this.activeSession.key === session.key) {
+        this.syncActiveSessionMirrors(session);
+      }
+      return prepended.length;
+    } finally {
+      OrbitPerfProbe.tick('stage.prepend_slice', Math.max(0, OrbitPerfProbe.nowUs() - startUs));
+    }
+  }
+
+  /**
+   * Applies an incremental `AgentStagePrependDeltaDto` returned by `agentStagePrependDeltaJsonAsync`:
+   * only patches the newly prepended head turns (and optional live tail turns) without touching
+   * or re-projecting the unchanged suffix turns.
+   */
+  public applyPrependDelta(
+    session: OrbitStageSession,
+    delta: AgentStagePrependDeltaDto,
+    generation: number
+  ): boolean {
+    if (generation !== session.generation) {
+      return false;
+    }
+    const startUs = OrbitPerfProbe.nowUs();
+    try {
+      const incomingAuxRev = delta.aux_revision !== undefined ? delta.aux_revision : session.auxRevision;
+      const mustApplyAux: boolean =
+        !delta.aux_unchanged ||
+        incomingAuxRev !== session.auxRevision;
+      if (mustApplyAux) {
+        session.applyPendingPermissions(delta.pending_permissions ?? []);
+        session.applyPendingQuestions(delta.pending_questions ?? []);
+        session.pendingPlanApproval = delta.pending_plan_approval ?? null;
+        if (delta.session_turn_diffs !== undefined && delta.session_turn_diffs.length > 0) {
+          session.sessionDiffs = delta.session_turn_diffs;
+        }
+        session.insights = delta.insights ?? null;
+        session.auxRevision = incomingAuxRev;
+      }
+
+      const prevFirstTurnKey = session.turns.length > 0 ? session.turns[0].turnKey : '';
+      const prevActiveTurnKey = session.activeTurnKey;
+      const prevHasOlderHistory = session.hasOlderHistory;
+      const replaceHeadCount = Math.min(delta.replace_head_count, session.turns.length);
+      const replacedHeadKeys: string[] = [];
+      for (let i = 0; i < replaceHeadCount; i++) {
+        replacedHeadKeys.push(session.turns[i].turnKey);
+      }
+
+      const prependedDtos = delta.prepended_turns ?? [];
+      const prependedModels: OrbitStageTurnModel[] = [];
+      for (let i = 0; i < prependedDtos.length; i++) {
+        const turnDto = prependedDtos[i];
+        let model = session.getTurnByKey(turnDto.key);
+        if (model !== undefined) {
+          model.patchFromDto(turnDto);
+        } else {
+          model = new OrbitStageTurnModel(turnDto);
+          session.registerTurn(model);
+        }
+        prependedModels.push(model);
+      }
+
+      const shift = prependedModels.length - replaceHeadCount;
+      if (prependedModels.length > 0 || replaceHeadCount > 0) {
+        session.turns.splice(0, replaceHeadCount, ...prependedModels);
+        if (shift !== 0) {
+          // Shift non-reactive `plainTurnIndex` on preserved suffix turns with zero UI invalidation.
+          for (let i = prependedModels.length; i < session.turns.length; i++) {
+            session.turns[i].plainTurnIndex = i;
+          }
+        }
+      }
+
+      const tailDtos = delta.tail_changed_turns ?? [];
+      if (tailDtos.length > 0) {
+        const tailFrom = Math.min(delta.tail_replace_from_turn_index, session.turns.length);
+        for (let i = 0; i < tailDtos.length; i++) {
+          const turnDto = tailDtos[i];
+          const targetIdx = tailFrom + i;
+          let model = session.getTurnByKey(turnDto.key);
+          if (model !== undefined) {
+            model.patchFromDto(turnDto);
+          } else {
+            model = new OrbitStageTurnModel(turnDto);
+            session.registerTurn(model);
+          }
+          if (targetIdx < session.turns.length) {
+            if (session.turns[targetIdx] !== model) {
+              session.turns[targetIdx] = model;
+            }
+          } else {
+            session.turns.push(model);
+          }
+        }
+        const nextLen = tailFrom + tailDtos.length;
+        if (session.turns.length > nextLen) {
+          session.turns.splice(nextLen, session.turns.length - nextLen);
+        }
+      }
+      session.pruneTurnIndexToCurrentTurns();
+
+      session.windowStartTurnIndex = delta.window_start_turn_index;
+      session.oldestLoadedSeq = delta.oldest_loaded_seq;
+      session.revision = delta.revision;
+      session.totalTurnCount = delta.total_turn_count;
+      session.hasOlderTurns = session.windowStartTurnIndex > 0;
+      session.hasOlderRemoteHistory = delta.has_older_history === true;
+      session.hasOlderHistory = session.hasOlderTurns || session.hasOlderRemoteHistory;
+      session.latestSeq = delta.latest_seq;
+      if (session.loadingOlder) {
+        const nextFirstTurnKey = session.turns.length > 0 ? session.turns[0].turnKey : '';
+        const oldestAdvanced =
+          session.pendingOlderPrevOldestSeq > 0 &&
+          session.oldestLoadedSeq > 0 &&
+          session.oldestLoadedSeq < session.pendingOlderPrevOldestSeq;
+        const headPrepended =
+          session.pendingOlderPrevFirstKey.length > 0 &&
+          nextFirstTurnKey.length > 0 &&
+          nextFirstTurnKey !== session.pendingOlderPrevFirstKey;
+        const timedOut =
+          session.loadingOlderStartedAtMs > 0 &&
+          (Date.now() - session.loadingOlderStartedAtMs) >= 10000;
+        if (
+          !session.hasOlderRemoteHistory ||
+          oldestAdvanced ||
+          headPrepended ||
+          (prevFirstTurnKey.length > 0 && nextFirstTurnKey !== prevFirstTurnKey) ||
+          timedOut
+        ) {
+          session.loadingOlder = false;
+          session.pendingOlderPrevOldestSeq = 0;
+          session.pendingOlderPrevFirstKey = '';
+          session.loadingOlderStartedAtMs = 0;
+        }
+      }
+      if (delta.agent !== null) {
+        session.agent = delta.agent;
+      }
+
+      const lastTurn = session.turns.length > 0 ? session.turns[session.turns.length - 1] : null;
+      if (delta.active_turn_key !== undefined) {
+        session.activeTurnKey = delta.active_turn_key ?? '';
+      } else {
+        let agentInput: ActiveTurnAgentStatusInput | null = null;
+        if (session.agent !== null) {
+          agentInput = {
+            isRunning: session.agent.is_running,
+            statusState: session.agent.status.state,
+            statusLabel: session.agent.status_label,
+            hasBackgroundTasks: session.agent.has_background_tasks,
+            isAwaitingPermission: session.agent.is_awaiting_permission,
+            hasPendingPermissions: session.pendingPermissions.length > 0,
+            hasPendingQuestions: session.pendingQuestions.length > 0
+          };
+        }
+        session.activeTurnKey = lastTurn !== null
+          ? resolveActiveTurnKeyFromState(
+              lastTurn.turnKey,
+              agentInput,
+              lastTurn.hasActiveItem,
+              hasStreamingAssistantMessage(lastTurn)
+            )
+          : '';
+      }
+
+      for (let i = 0; i < session.turns.length; i++) {
+        const turnModel = session.turns[i];
+        turnModel.syncActiveTurnFlags(
+          session.activeTurnKey.length > 0 && turnModel.turnKey === session.activeTurnKey
+        );
+      }
+
+      const activeKeyChanged = prevActiveTurnKey !== session.activeTurnKey;
+      const olderFlagChanged = prevHasOlderHistory !== session.hasOlderHistory;
+      if (
+        prependedModels.length > 0 &&
+        tailDtos.length === 0 &&
+        !activeKeyChanged &&
+        session.stageRows.length > 0
+      ) {
+        session.applyIncrementalHeadPrependRows(prependedModels.length, replacedHeadKeys, true);
+      } else if (
+        prependedModels.length > 0 ||
+        replaceHeadCount > 0 ||
+        tailDtos.length > 0 ||
+        activeKeyChanged ||
+        olderFlagChanged ||
+        session.stageRows.length === 0
+      ) {
+        session.rebuildStageRows(true);
+      }
+      session.commitRevision += 1;
+
+      if (this.activeSession !== null && this.activeSession.key === session.key) {
+        this.syncActiveSessionMirrors(session);
+      }
+      if (this.appliedCallback !== null) {
+        const compatDelta: AgentStageDeltaDto = {
+          revision: delta.revision,
+          host_id: delta.host_id,
+          agent: delta.agent,
+          replace_from_turn_index: delta.tail_replace_from_turn_index,
+          changed_turns: delta.tail_changed_turns,
+          total_turn_count: delta.total_turn_count,
+          pending_permissions: delta.pending_permissions,
+          pending_questions: delta.pending_questions,
+          pending_plan_approval: delta.pending_plan_approval,
+          session_turn_diffs: delta.session_turn_diffs,
+          insights: delta.insights,
+          latest_seq: delta.latest_seq,
+          reset: false,
+          aux_revision: delta.aux_revision,
+          aux_unchanged: delta.aux_unchanged,
+          window_start_turn_index: delta.window_start_turn_index,
+          has_older_turns: delta.has_older_turns,
+          has_older_history: delta.has_older_history,
+          oldest_loaded_seq: delta.oldest_loaded_seq,
+          active_turn_key: delta.active_turn_key
+        };
+        this.appliedCallback.onDeltaApplied(session, compatDelta);
+      }
+      return true;
+    } finally {
+      OrbitPerfProbe.tick('stage.tick', Math.max(0, OrbitPerfProbe.nowUs() - startUs));
+    }
+  }
+
+  /**
+   * Non-blocking history pagination used by `StreamStage` during continuous scrolling:
+   * fetches cached turn slices or local-replica/remote older pages off the ArkTS UI thread
+   * via N-API `AsyncTask` when available.
+   */
+  public async loadOlderAsync(session: OrbitStageSession): Promise<number> {
+    if (this.bridge === null) {
       return 0;
+    }
+    if (session.loadingOlder) {
+      if (
+        session.loadingOlderStartedAtMs > 0 &&
+        (Date.now() - session.loadingOlderStartedAtMs) >= 10000
+      ) {
+        session.loadingOlder = false;
+        session.pendingOlderPrevOldestSeq = 0;
+        session.pendingOlderPrevFirstKey = '';
+        session.loadingOlderStartedAtMs = 0;
+      } else {
+        return 0;
+      }
+    }
+    if (session.windowStartTurnIndex > 0) {
+      const reqGen = session.generation;
+      session.loadingOlder = true;
+      session.loadingOlderStartedAtMs = Date.now();
+      try {
+        const start = Math.max(0, session.windowStartTurnIndex - ORBIT_STAGE_OLDER_PAGE_SIZE);
+        const count = session.windowStartTurnIndex - start;
+        if (count <= 0) {
+          session.loadingOlder = false;
+          session.loadingOlderStartedAtMs = 0;
+          session.hasOlderTurns = false;
+          session.hasOlderHistory = session.hasOlderRemoteHistory;
+          return 0;
+        }
+        const rawJson = this.bridge.agentStageTurnsSliceJsonAsync !== undefined
+          ? await this.bridge.agentStageTurnsSliceJsonAsync(
+              session.hostId,
+              session.agentId,
+              start,
+              count
+            )
+          : this.bridge.agentStageTurnsSliceJson(
+              session.hostId,
+              session.agentId,
+              start,
+              count
+            );
+        if (reqGen !== session.generation) {
+          session.loadingOlder = false;
+          session.loadingOlderStartedAtMs = 0;
+          return 0;
+        }
+        session.loadingOlderStartedAtMs = 0;
+        const sliceDtos = JSON.parse(rawJson) as StageTurnDto[];
+        return this.applyPrependedTurnSlice(session, sliceDtos, start);
+      } catch (err) {
+        session.loadingOlder = false;
+        session.loadingOlderStartedAtMs = 0;
+        orbitLogWarn('OrbitStageStore', 'agentStageTurnsSliceJsonAsync failed', err as Object);
+        return 0;
+      }
+    }
+
+    if (session.hasOlderRemoteHistory) {
+      const reqGen = session.generation;
+      session.loadingOlder = true;
+      session.pendingOlderPrevOldestSeq = session.oldestLoadedSeq;
+      session.pendingOlderPrevFirstKey = session.turns.length > 0 ? session.turns[0].turnKey : '';
+      session.loadingOlderStartedAtMs = Date.now();
+      try {
+        const requested = this.bridge.loadOlderAgentTimelineAsync !== undefined
+          ? await this.bridge.loadOlderAgentTimelineAsync(
+              session.hostId,
+              session.agentId,
+              ORBIT_STAGE_REMOTE_OLDER_EVENTS
+            )
+          : this.bridge.loadOlderAgentTimeline(
+              session.hostId,
+              session.agentId,
+              ORBIT_STAGE_REMOTE_OLDER_EVENTS
+            );
+        if (reqGen !== session.generation) {
+          session.loadingOlder = false;
+          session.pendingOlderPrevOldestSeq = 0;
+          session.pendingOlderPrevFirstKey = '';
+          session.loadingOlderStartedAtMs = 0;
+          return 0;
+        }
+        if (!requested) {
+          session.loadingOlder = false;
+          session.pendingOlderPrevOldestSeq = 0;
+          session.pendingOlderPrevFirstKey = '';
+          session.loadingOlderStartedAtMs = 0;
+          if (session.oldestLoadedSeq <= 1) {
+            session.hasOlderRemoteHistory = false;
+            session.hasOlderHistory = session.hasOlderTurns;
+          }
+        }
+      } catch (err) {
+        session.loadingOlder = false;
+        session.pendingOlderPrevOldestSeq = 0;
+        session.pendingOlderPrevFirstKey = '';
+        session.loadingOlderStartedAtMs = 0;
+        orbitLogWarn('OrbitStageStore', 'loadOlderAgentTimelineAsync failed', err as Object);
+      }
+    } else {
+      session.hasOlderHistory = session.hasOlderTurns;
+    }
+    return 0;
+  }
+
+  public loadOlder(session: OrbitStageSession): number {
+    if (this.bridge === null) {
+      return 0;
+    }
+    if (session.loadingOlder) {
+      if (
+        session.loadingOlderStartedAtMs > 0 &&
+        (Date.now() - session.loadingOlderStartedAtMs) >= 10000
+      ) {
+        session.loadingOlder = false;
+        session.pendingOlderPrevOldestSeq = 0;
+        session.pendingOlderPrevFirstKey = '';
+        session.loadingOlderStartedAtMs = 0;
+      } else {
+        return 0;
+      }
     }
     if (session.windowStartTurnIndex > 0) {
       session.loadingOlder = true;
@@ -433,6 +1091,7 @@ export class OrbitStageStore {
         if (count <= 0) {
           session.loadingOlder = false;
           session.hasOlderTurns = false;
+          session.hasOlderHistory = session.hasOlderRemoteHistory;
           return 0;
         }
         const rawJson = this.bridge.agentStageTurnsSliceJson(
@@ -442,32 +1101,7 @@ export class OrbitStageStore {
           count
         );
         const sliceDtos = JSON.parse(rawJson) as StageTurnDto[];
-        const prepended: OrbitStageTurnModel[] = [];
-        for (let i = 0; i < sliceDtos.length; i++) {
-          const turnDto = sliceDtos[i];
-          let model = session.getTurnByKey(turnDto.key);
-          if (model !== undefined) {
-            model.patchFromDto(turnDto);
-          } else {
-            model = new OrbitStageTurnModel(turnDto);
-            session.registerTurn(model);
-          }
-          prepended.push(model);
-        }
-        for (let i = prepended.length - 1; i >= 0; i--) {
-          session.turns.unshift(prepended[i]);
-        }
-        session.windowStartTurnIndex = start;
-        session.hasOlderTurns = start > 0;
-        if (!session.hasOlderTurns && !session.hasOlderHistory) {
-          session.hasOlderHistory = false;
-        }
-        session.loadingOlder = false;
-        session.commitRevision += 1;
-        if (this.activeSession !== null && this.activeSession.key === session.key) {
-          this.syncActiveSessionMirrors(session);
-        }
-        return prepended.length;
+        return this.applyPrependedTurnSlice(session, sliceDtos, start);
       } catch (err) {
         session.loadingOlder = false;
         orbitLogWarn('OrbitStageStore', 'agentStageTurnsSliceJson failed', err as Object);
@@ -475,18 +1109,36 @@ export class OrbitStageStore {
       }
     }
 
-    if (session.hasOlderHistory) {
+    if (session.hasOlderRemoteHistory) {
       session.loadingOlder = true;
+      session.pendingOlderPrevOldestSeq = session.oldestLoadedSeq;
+      session.pendingOlderPrevFirstKey = session.turns.length > 0 ? session.turns[0].turnKey : '';
+      session.loadingOlderStartedAtMs = Date.now();
       try {
-        const requested = this.bridge.loadOlderAgentTimeline(session.hostId, session.agentId, 120);
+        const requested = this.bridge.loadOlderAgentTimeline(
+          session.hostId,
+          session.agentId,
+          ORBIT_STAGE_REMOTE_OLDER_EVENTS
+        );
         if (!requested) {
           session.loadingOlder = false;
-          session.hasOlderHistory = false;
+          session.pendingOlderPrevOldestSeq = 0;
+          session.pendingOlderPrevFirstKey = '';
+          session.loadingOlderStartedAtMs = 0;
+          if (session.oldestLoadedSeq <= 1) {
+            session.hasOlderRemoteHistory = false;
+            session.hasOlderHistory = session.hasOlderTurns;
+          }
         }
       } catch (err) {
         session.loadingOlder = false;
+        session.pendingOlderPrevOldestSeq = 0;
+        session.pendingOlderPrevFirstKey = '';
+        session.loadingOlderStartedAtMs = 0;
         orbitLogWarn('OrbitStageStore', 'loadOlderAgentTimeline failed', err as Object);
       }
+    } else {
+      session.hasOlderHistory = session.hasOlderTurns;
     }
     return 0;
   }
@@ -512,15 +1164,34 @@ export class OrbitStageStore {
     const reqGeneration = session.generation;
     const sinceRevision = forceFull ? 0 : session.revision;
     const boundedLimit = limit > 0 ? limit : this.currentTailLimit;
+    // Desktop-parity window preservation:
+    // - On initial load (`sinceRevision === 0`) or explicit full reload, cap to the tail window.
+    // - Once the user has scrolled all the way to local index 0 (e.g. awaiting remote
+    //   `TimelineHistoryPage` or reading earlier turns), pass `turn_limit: null` so a prepend
+    //   reset returns all `[0..total]` turns without discarding the older turns the user is reading.
+    // - While reading an expanded local tail slice (`windowStartTurnIndex > 0`), grow `turn_limit`
+    //   to cover the currently expanded turn count so incremental deltas never shrink the window.
+    const preserveFullLoadedHistory =
+      !forceFull &&
+      session.revision > 0 &&
+      (session.windowStartTurnIndex === 0 || session.loadingOlder);
+    const effectiveTurnLimit: number | null = preserveFullLoadedHistory
+      ? null
+      : (
+          !forceFull && session.revision > 0 && session.turns.length > boundedLimit
+            ? session.turns.length
+            : boundedLimit
+        );
     const req: AgentStageDeltaRequestDto = {
       host_id: session.hostId,
       agent_id: session.agentId,
       since_revision: sinceRevision,
       since_aux_revision: (forceFull || session.revision === 0) ? null : session.auxRevision,
-      turn_limit: boundedLimit,
-      since_window_start_turn_index: (forceFull || session.revision === 0)
-        ? null
-        : session.windowStartTurnIndex
+      turn_limit: effectiveTurnLimit,
+      since_window_start_turn_index:
+        (forceFull || session.revision === 0 || preserveFullLoadedHistory)
+          ? null
+          : session.windowStartTurnIndex
     };
 
     if (sinceRevision === 0) {
@@ -532,10 +1203,43 @@ export class OrbitStageStore {
     }
 
     this.inFlightGenByKey.set(session.key, reqGeneration);
+    const canTryPrependDelta =
+      !forceFull &&
+      session.revision > 0 &&
+      session.windowStartTurnIndex === 0 &&
+      session.turns.length > 0 &&
+      this.bridge.agentStagePrependDeltaJsonAsync !== undefined;
     const runPromise = (async (): Promise<boolean> => {
       try {
         if (this.bridge === null) {
           return false;
+        }
+        if (canTryPrependDelta && this.bridge.agentStagePrependDeltaJsonAsync !== undefined) {
+          const prependReq: AgentStagePrependRequestDto = {
+            host_id: session.hostId,
+            agent_id: session.agentId,
+            since_revision: sinceRevision,
+            since_aux_revision: session.auxRevision,
+            known_first_turn_key: session.turns[0].turnKey,
+            known_second_turn_key: session.turns.length > 1 ? session.turns[1].turnKey : '',
+            known_tail_turn_key: session.turns[session.turns.length - 1].turnKey,
+            known_turn_count: session.turns.length,
+            known_latest_seq: session.latestSeq,
+            omit_session_diffs: true
+          };
+          const prependRaw = await this.bridge.agentStagePrependDeltaJsonAsync(
+            JSON.stringify(prependReq)
+          );
+          if (reqGeneration !== session.generation) {
+            return false;
+          }
+          const prependDelta = JSON.parse(prependRaw) as AgentStagePrependDeltaDto;
+          if (!prependDelta.fallback_full) {
+            if (prependDelta.aux_unchanged === true) {
+              OrbitPerfProbe.recordBytes('stage.delta.aux_unchanged', prependRaw.length);
+            }
+            return this.applyPrependDelta(session, prependDelta, reqGeneration);
+          }
         }
         const rawJson = await this.bridge.agentStageDeltaByRequestJsonAsync(JSON.stringify(req));
         if (reqGeneration !== session.generation) {

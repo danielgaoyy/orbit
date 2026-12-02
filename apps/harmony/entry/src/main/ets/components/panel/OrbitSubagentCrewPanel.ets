@@ -22,7 +22,7 @@ import {
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitIcon, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 
 function isRunningSubagentStatus(status: string): boolean {
   const s = status.trim().toLowerCase();
@@ -152,9 +152,11 @@ struct OrbitCrewMemberRow {
         }
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.archivebox'))
-            .fontSize(14)
-            .fontColor([this.store.palette.iconSecondary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_archive'),
+            iconSize: 14,
+            iconColor: this.store.palette.iconSecondary
+          })
         }
         .width(30)
         .height(30)
@@ -392,9 +394,11 @@ export struct OrbitSubagentCrewPanel {
       if (this.subagents.length === 0) {
         Column({ space: OrbitTokens.SPACE_SM }) {
           Blank()
-          SymbolGlyph($r('sys.symbol.person_2'))
-            .fontSize(26)
-            .fontColor([this.store.palette.fgMuted])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_users'),
+            iconSize: 26,
+            iconColor: this.store.palette.fgMuted
+          })
           Text('No active subagents in this session')
             .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
             .textAlign(TextAlign.Center)

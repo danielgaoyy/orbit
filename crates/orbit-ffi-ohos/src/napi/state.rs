@@ -92,4 +92,39 @@ impl OrbitHarmonyCore {
             .delete_composer_draft(&draft_key)
             .map_err(Error::from_reason)
     }
+
+    #[napi]
+    pub fn agent_stage_turns_slice_json_async(
+        &self,
+        host_id: String,
+        agent_id: String,
+        start_turn_index: u32,
+        count: u32,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.agent_stage_turns_slice_json(&host_id, &agent_id, start_turn_index, count)
+        })
+    }
+
+    #[napi]
+    pub fn agent_stage_prepend_delta_json_async(
+        &self,
+        req_json: String,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.agent_stage_prepend_delta_json(&req_json)
+        })
+    }
+
+    #[napi]
+    pub fn load_older_agent_timeline_async(
+        &self,
+        host_id: String,
+        agent_id: String,
+        limit_events: u32,
+    ) -> AsyncTask<MobileRpcTask<bool>> {
+        run_mobile_job(&self.facade, move |facade| {
+            Ok(facade.load_older_agent_timeline(&host_id, &agent_id, limit_events))
+        })
+    }
 }

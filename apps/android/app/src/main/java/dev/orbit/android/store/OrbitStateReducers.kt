@@ -261,6 +261,22 @@ data class OverviewCalmSummary(
     val offlineHostCount: Int,
 )
 
+object HostRefreshPolicy {
+    fun isOnline(state: FfiConnectionState?): Boolean =
+        state == FfiConnectionState.ONLINE_DIRECT || state == FfiConnectionState.ONLINE_RELAY
+
+    fun isConnecting(state: FfiConnectionState?): Boolean =
+        state == FfiConnectionState.CONNECTING_DIRECT || state == FfiConnectionState.CONNECTING_RELAY
+
+    /**
+     * Passive actions (pull-to-refresh, host switch, deep-link open) only initiate
+     * `connectHost` when the host is disconnected or unknown. Online and already-connecting
+     * hosts preserve their live encrypted session for immediate in-band refresh.
+     */
+    fun shouldConnectOnRefresh(state: FfiConnectionState?): Boolean =
+        !isOnline(state) && !isConnecting(state)
+}
+
 object OverviewSafetyReducer {
     fun isSafeLowRiskBatchCandidate(
         permission: FfiTimelineItem.PermissionRequest,
@@ -278,10 +294,7 @@ object OverviewSafetyReducer {
         runningAgentCount: Int,
         pendingDecisionCount: Int,
     ): OverviewCalmSummary {
-        val online = hosts.count {
-            it.connectionState == FfiConnectionState.ONLINE_DIRECT ||
-                it.connectionState == FfiConnectionState.ONLINE_RELAY
-        }
+        val online = hosts.count { HostRefreshPolicy.isOnline(it.connectionState) }
         val offline = hosts.count { it.connectionState == FfiConnectionState.DISCONNECTED }
         val tone = when {
             pendingDecisionCount > 0 -> OverviewHealthTone.ATTENTION

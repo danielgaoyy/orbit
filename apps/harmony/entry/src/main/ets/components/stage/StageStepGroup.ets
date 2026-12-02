@@ -2,8 +2,8 @@ import { ToolStepDescriptorDto, TurnFoldHintDto, stripWorkspacePrefix } from '..
 import { OrbitTimelineItemModel } from '../../model/viewmodels/OrbitStageModels';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitShellStore } from '../../model/stores/OrbitShellStore';
-import { OrbitTokens, orbitTextMeta, orbitTextMono } from '../../theme/OrbitTokens';
-import { OrbitDisclosureChevron } from '../common/OrbitCommonControls';
+import { ORBIT_COLOR, OrbitTokens, orbitTextMeta, orbitTextMono } from '../../theme/OrbitTokens';
+import { OrbitDisclosureChevron, OrbitIcon } from '../common/OrbitCommonControls';
 import { RichMarkdownView } from './RichMarkdownView';
 import { StageAgentMessageCard } from './StageAgentMessageCard';
 import {
@@ -15,32 +15,7 @@ import {
   resolveStepGroupEffectiveExpanded
 } from './StageFoldLogic';
 import { StageThinkingRow } from './StageThinkingRow';
-import { StageToolRow } from './StageToolRow';
-
-function resolveLiveToolSymbol(desc: ToolStepDescriptorDto | null): Resource {
-  if (desc === null) {
-    return $r('sys.symbol.wrench_and_screwdriver');
-  }
-  if (desc.kind === 'shell') {
-    return $r('sys.symbol.code');
-  }
-  if (desc.kind === 'edit' || desc.kind === 'create' || desc.kind === 'file_edit') {
-    return $r('sys.symbol.square_and_pencil');
-  }
-  if (desc.kind === 'read' || desc.kind === 'file_read') {
-    return $r('sys.symbol.doc_text');
-  }
-  if (desc.kind === 'search') {
-    return $r('sys.symbol.magnifyingglass');
-  }
-  if (desc.kind === 'subagent') {
-    return $r('sys.symbol.person_2');
-  }
-  if (desc.kind === 'timer') {
-    return $r('sys.symbol.clock');
-  }
-  return $r('sys.symbol.wrench_and_screwdriver');
-}
+import { StageToolRow, resolveToolStepSymbol } from './StageToolRow';
 
 /**
  * Desktop-parity unified step disclosure (`TurnWorkedDisclosure` + `TurnActivityDisclosure`
@@ -75,16 +50,30 @@ export struct StageStepGroup {
   @Param onRevealEarlier: () => void = () => {};
 
   @Local private shimmerOpacity: number = 1.0;
-  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   @Local private shellStore: OrbitShellStore = OrbitHarmonyStore.getInstance().shellStore;
 
   aboutToAppear(): void {
     this.syncShimmerAnimation();
   }
 
+  aboutToDisappear(): void {
+    this.stopShimmerAnimation();
+  }
+
   @Monitor('isActive', 'shellStore.reducedMotion')
   onShimmerInputChanged(_mon: IMonitor): void {
     this.syncShimmerAnimation();
+  }
+
+  private stopShimmerAnimation(): void {
+    try {
+      this.getUIContext().animateTo({ duration: 0, curve: Curve.Linear }, () => {
+        this.shimmerOpacity = 1.0;
+      });
+    } catch (_err) {
+      this.shimmerOpacity = 1.0;
+    }
   }
 
   private syncShimmerAnimation(): void {
@@ -102,7 +91,7 @@ export struct StageStepGroup {
         }
       );
     } else {
-      this.shimmerOpacity = 1.0;
+      this.stopShimmerAnimation();
     }
   }
 
@@ -122,6 +111,42 @@ export struct StageStepGroup {
   @Computed
   get isThoughtOnly(): boolean {
     return this.disclosureMode !== 'worked' && isThoughtOnlyStepGroup(this.items);
+  }
+
+  /**
+   * When a thought-only group contains a single thinking block with no hidden earlier steps,
+   * render its body directly under this header instead of nesting a second identical
+   * collapsible `StageThinkingRow` header (`思考了 7s >` inside `思考了 7s v`).
+   */
+  @Computed
+  get singleInlineThoughtText(): string {
+    if (
+      !this.showSummaryHeader ||
+      !this.isThoughtOnly ||
+      this.foldSlice.hiddenCount > 0 ||
+      this.visibleItems.length !== 1
+    ) {
+      return '';
+    }
+    return this.visibleItems[0].rawText.trim();
+  }
+
+  @Computed
+  get isSingleThoughtGroup(): boolean {
+    return (
+      this.showSummaryHeader &&
+      this.isThoughtOnly &&
+      this.foldSlice.hiddenCount === 0 &&
+      this.visibleItems.length === 1
+    );
+  }
+
+  @Computed
+  get canExpandHeader(): boolean {
+    if (this.isSingleThoughtGroup) {
+      return this.singleInlineThoughtText.length > 0;
+    }
+    return true;
   }
 
   @Computed
@@ -251,40 +276,43 @@ export struct StageStepGroup {
           Row({ space: OrbitTokens.SPACE_SM }) {
             if (this.isActive) {
               if (this.activeLiveToolItem !== null) {
-                SymbolGlyph(resolveLiveToolSymbol(this.activeLiveToolItem.stepDescriptor))
-                  .fontSize(13)
-                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                  .fontColor([this.store.palette.iconSecondary])
+                OrbitIcon({
+                  icon: resolveToolStepSymbol(
+                    this.activeLiveToolItem.stepDescriptor,
+                    this.activeLiveToolItem.title
+                  ),
+                  iconSize: 13,
+                  iconColor: ORBIT_COLOR.iconSecondary
+                })
                   .opacity(!this.shellStore.reducedMotion ? this.shimmerOpacity : 1.0)
               } else {
-                Image($r('app.media.orbit_thinking'))
-                  .width(14)
-                  .height(14)
-                  .objectFit(ImageFit.Contain)
-                  .fillColor($r('app.color.icon_tertiary'))
+                OrbitIcon({
+                  icon: $r('app.media.ic_lucide_brain'),
+                  iconSize: 14,
+                  iconColor: ORBIT_COLOR.fgMuted
+                })
                   .opacity(!this.shellStore.reducedMotion ? this.shimmerOpacity : 1.0)
-                  .draggable(false)
               }
             } else if (this.isThoughtOnly) {
-              Image($r('app.media.orbit_thinking'))
-                .width(14)
-                .height(14)
-                .objectFit(ImageFit.Contain)
-                .fillColor($r('app.color.icon_tertiary'))
-                .draggable(false)
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_brain'),
+                iconSize: 14,
+                iconColor: ORBIT_COLOR.fgMuted
+              })
             } else if (this.hasUnrecoveredFailure) {
-              SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
-                .fontSize(13)
-                .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                .fontColor([this.store.palette.statusDanger])
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_triangle_alert'),
+                iconSize: 13,
+                iconColor: ORBIT_COLOR.statusDanger
+              })
             }
 
             Text(this.isActive ? this.activeHeaderTitle : this.settledHeaderTitle)
               .attributeModifier(
                 orbitTextMeta(
                   this.hasUnrecoveredFailure
-                    ? this.store.palette.statusDanger
-                    : (this.isActive ? this.store.palette.fgPrimary : this.store.palette.fgMuted),
+                    ? ORBIT_COLOR.statusDanger
+                    : (this.isActive ? ORBIT_COLOR.fgPrimary : ORBIT_COLOR.fgMuted),
                   FontWeight.Medium
                 )
               )
@@ -295,106 +323,128 @@ export struct StageStepGroup {
 
             if (this.isActive && this.liveElapsedLabel.length > 0) {
               Text(this.liveElapsedLabel)
-                .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
+                .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted))
                 .flexShrink(0)
             }
 
             if (this.showFailureSuffix) {
               Text('·') // i18n-ignore
-                .attributeModifier(orbitTextMeta(this.store.palette.statusDanger))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger))
                 .flexShrink(0)
               Text($r('app.string.stage_failed_count_suffix', this.effectiveUnrecoveredCount))
-                .attributeModifier(orbitTextMeta(this.store.palette.statusDanger, FontWeight.Medium))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger, FontWeight.Medium))
                 .maxLines(1)
                 .flexShrink(0)
             }
 
-            OrbitDisclosureChevron({
-              expanded: this.effectiveExpanded,
-              iconSize: 12,
-              slotSize: 16,
-              iconColor: this.hasUnrecoveredFailure
-                ? this.store.palette.statusDanger
-                : this.store.palette.fgMuted
-            })
+            if (this.canExpandHeader) {
+              OrbitDisclosureChevron({
+                expanded: this.effectiveExpanded,
+                iconSize: 12,
+                slotSize: 16,
+                iconColor: this.hasUnrecoveredFailure
+                  ? ORBIT_COLOR.statusDanger
+                  : ORBIT_COLOR.fgMuted
+              })
+            }
           }
           .width('100%')
-          .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
-          .padding({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+          .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
+          .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
           .alignItems(VerticalAlign.Center)
           .onClick(() => {
-            this.onToggleStepsExpanded(!this.effectiveExpanded);
+            if (this.canExpandHeader) {
+              this.onToggleStepsExpanded(!this.effectiveExpanded);
+            }
           })
         }
 
-        if (this.effectiveExpanded) {
-          Column({ space: OrbitTokens.SPACE_MICRO }) {
-            if (this.foldSlice.hiddenCount > 0 && !this.earlierStepsRevealed) {
-              Row({ space: OrbitTokens.SPACE_XS }) {
-                SymbolGlyph($r('sys.symbol.chevron_up_2'))
-                  .fontSize(12)
-                  .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                  .fontColor([this.store.palette.fgMuted])
-                Text(
-                  this.foldSlice.hiddenCount === 1
-                    ? $r('app.string.stage_show_earlier_step')
-                    : $r('app.string.stage_show_earlier_steps', this.foldSlice.hiddenCount)
-                )
-                  .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
-                  .maxLines(1)
-              }
-              .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
-              .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_XS })
-              .alignItems(VerticalAlign.Center)
-              .onClick(() => {
-                this.onRevealEarlier();
-                this.store.triggerHapticPreset('selection');
-              })
-            }
-
-            ForEach(
-              this.visibleItems,
-              (item: OrbitTimelineItemModel) => {
-                if (item.itemType === 'assistant_thinking') {
-                  StageThinkingRow({
-                    item: item,
-                    thoughtDurationMs: this.thoughtDurationMs,
-                    startedAtMs: this.startedAtMs
-                  })
-                } else if (item.itemType === 'tool_call') {
-                  StageToolRow({
-                    item: item
-                  })
-                } else if (item.itemType === 'assistant_message') {
-                  if (item.blocks.length > 0 || item.rawText.trim().length > 0) {
-                    RichMarkdownView({
-                      modelBlocks: item.blocks,
-                      fallbackText: item.rawText,
-                      turnIndex: this.turnIndex
+        if (this.effectiveExpanded && this.canExpandHeader) {
+          // ArkUI layout invariant: NEVER combine `.width('100%')` with horizontal `.margin({ left })`
+          // on the same container (causes right-edge overflow clipping on child code boxes & icons).
+          // Indent via outer `.padding({ left: 6 })` so inner `.width('100%')` fits exact remaining width.
+          Column() {
+            Column({ space: OrbitTokens.SPACE_MICRO }) {
+              if (this.isSingleThoughtGroup && this.singleInlineThoughtText.length > 0) {
+                Text(this.singleInlineThoughtText)
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
+                  .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+                  .wordBreak(WordBreak.BREAK_WORD)
+                  .copyOption(CopyOptions.LocalDevice)
+                  .width('100%')
+              } else {
+                if (this.foldSlice.hiddenCount > 0 && !this.earlierStepsRevealed) {
+                  Row({ space: OrbitTokens.SPACE_XS }) {
+                    OrbitIcon({
+                      icon: $r('app.media.ic_lucide_chevrons_up_down'),
+                      iconSize: 12,
+                      iconColor: ORBIT_COLOR.fgMuted
                     })
+                    Text(
+                      this.foldSlice.hiddenCount === 1
+                        ? $r('app.string.stage_show_earlier_step')
+                        : $r('app.string.stage_show_earlier_steps', this.foldSlice.hiddenCount)
+                    )
+                      .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+                      .maxLines(1)
                   }
-                } else if (item.itemType === 'agent_message') {
-                  StageAgentMessageCard({
-                    item: item,
-                    turnIndex: this.turnIndex
+                  .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_SM })
+                  .padding({ top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_XS })
+                  .alignItems(VerticalAlign.Center)
+                  .onClick(() => {
+                    this.onRevealEarlier();
+                    this.store.triggerHapticPreset('selection');
                   })
                 }
-              },
-              (item: OrbitTimelineItemModel): string => item.itemKey
+
+                ForEach(
+                  this.visibleItems,
+                  (item: OrbitTimelineItemModel) => {
+                    if (item.itemType === 'assistant_thinking') {
+                      StageThinkingRow({
+                        item: item,
+                        isGroupActive: this.isActive,
+                        thoughtDurationMs: this.thoughtDurationMs,
+                        startedAtMs: this.startedAtMs
+                      })
+                    } else if (item.itemType === 'tool_call') {
+                      StageToolRow({
+                        item: item
+                      })
+                    } else if (item.itemType === 'assistant_message') {
+                      if (item.blocks.length > 0 || item.rawText.trim().length > 0) {
+                        RichMarkdownView({
+                          modelBlocks: item.blocks,
+                          fallbackText: item.rawText,
+                          turnIndex: this.turnIndex
+                        })
+                      }
+                    } else if (item.itemType === 'agent_message') {
+                      StageAgentMessageCard({
+                        item: item,
+                        turnIndex: this.turnIndex
+                      })
+                    }
+                  },
+                  (item: OrbitTimelineItemModel): string => item.itemKey
+                )
+              }
+            }
+            .width('100%')
+            .padding(
+              this.showSummaryHeader
+                ? { left: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS }
+                : { left: 0 }
             )
+            .border(
+              this.showSummaryHeader
+                ? { width: { left: 1 }, color: ORBIT_COLOR.hairline }
+                : { width: 0 }
+            )
+            .alignItems(HorizontalAlign.Start)
           }
           .width('100%')
-          .padding(
-            this.showSummaryHeader
-              ? { left: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS }
-              : { left: 0 }
-          )
-          .margin(this.showSummaryHeader ? { left: 6 } : { left: 0 })
-          .border(
-            this.showSummaryHeader
-              ? { width: { left: 1 }, color: this.store.palette.hairline }
-              : { width: 0 }
-          )
+          .padding(this.showSummaryHeader ? { left: 6 } : { left: 0 })
           .alignItems(HorizontalAlign.Start)
         }
       }

@@ -951,6 +951,29 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
 
         try checkEqual(OrbitMathFormatter.format("\\Delta t \\le 16.6\\text{ms}"), "Δ t ≤ 16.6 ms")
     }
+
+    func testHostConnectionRefreshGating() throws {
+        try checkTrue(OrbitHostConnectionLogic.isOnline(.onlineDirect))
+        try checkTrue(OrbitHostConnectionLogic.isOnline(.onlineRelay))
+        try checkFalse(OrbitHostConnectionLogic.isOnline(.connectingDirect))
+        try checkFalse(OrbitHostConnectionLogic.isOnline(.disconnected))
+        try checkFalse(OrbitHostConnectionLogic.isOnline(nil))
+
+        try checkTrue(OrbitHostConnectionLogic.isConnecting(.connectingDirect))
+        try checkTrue(OrbitHostConnectionLogic.isConnecting(.connectingRelay))
+        try checkFalse(OrbitHostConnectionLogic.isConnecting(.onlineRelay))
+        try checkFalse(OrbitHostConnectionLogic.isConnecting(.disconnected))
+
+        // Online and connecting hosts MUST NOT trigger connectHost on passive refresh / host switch
+        try checkFalse(OrbitHostConnectionLogic.shouldConnectOnRefresh(.onlineDirect))
+        try checkFalse(OrbitHostConnectionLogic.shouldConnectOnRefresh(.onlineRelay))
+        try checkFalse(OrbitHostConnectionLogic.shouldConnectOnRefresh(.connectingDirect))
+        try checkFalse(OrbitHostConnectionLogic.shouldConnectOnRefresh(.connectingRelay))
+
+        // Disconnected or unknown hosts SHOULD initiate connectHost
+        try checkTrue(OrbitHostConnectionLogic.shouldConnectOnRefresh(.disconnected))
+        try checkTrue(OrbitHostConnectionLogic.shouldConnectOnRefresh(nil))
+    }
 }
 
 #if ORBIT_CLI_TEST_RUNNER
@@ -1004,6 +1027,7 @@ enum OrbitLogicCliMain {
             ("testKeychainCsprngAndProtectedFallbackPersistence", suite.testKeychainCsprngAndProtectedFallbackPersistence),
             ("testAuditP1AndP2LogicHelpersAndTerminalScrollbackRingBuffer", suite.testAuditP1AndP2LogicHelpersAndTerminalScrollbackRingBuffer),
             ("testMathFormatterAndLatexUnicode", suite.testMathFormatterAndLatexUnicode),
+            ("testHostConnectionRefreshGating", suite.testHostConnectionRefreshGating),
         ]
 
         var passed = 0

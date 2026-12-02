@@ -8,12 +8,13 @@ import {
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
+  orbitSearchIcons,
   orbitTextBody,
   orbitTextMeta,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { OrbitSheetHeader, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitIcon, OrbitSheetHeader, OrbitSpinner, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 
 @ComponentV2
 export struct GlobalSearchSheet {
@@ -42,6 +43,7 @@ export struct GlobalSearchSheet {
 
       Column({ space: OrbitTokens.SPACE_SM }) {
         Search({ value: this.queryText, placeholder: $r('app.string.search_placeholder') })
+          .attributeModifier(orbitSearchIcons(this.store.palette))
           .width('100%')
           .height(OrbitTokens.HIT_MIN)
           .backgroundColor(this.store.palette.listCard)
@@ -74,10 +76,10 @@ export struct GlobalSearchSheet {
             })
 
           if (this.store.globalSearchBusy) {
-            LoadingProgress()
-              .width(16)
-              .height(16)
-              .color(this.store.palette.accentPrimary)
+            OrbitSpinner({
+              spinnerSize: 14,
+              tone: 'secondary'
+            })
           }
 
           Blank()
@@ -93,9 +95,11 @@ export struct GlobalSearchSheet {
         if (this.queryText.trim().length === 0) {
           Column({ space: OrbitTokens.SPACE_SM }) {
             Blank()
-            SymbolGlyph($r('sys.symbol.magnifyingglass'))
-              .fontSize(26)
-              .fontColor([this.store.palette.fgMuted])
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_search'),
+              iconSize: 26,
+              iconColor: this.store.palette.fgMuted
+            })
             Text($r('app.string.search_empty_hint'))
               .attributeModifier(orbitTextBody(this.store.palette.fgSecondary))
               .textAlign(TextAlign.Center)
@@ -208,6 +212,6 @@ export struct GlobalSearchSheet {
     }
     .width('100%')
     .height('100%')
-    .backgroundColor(this.store.palette.canvas)
+    .backgroundColor(this.store.palette.groupedCanvas)
   }
 }

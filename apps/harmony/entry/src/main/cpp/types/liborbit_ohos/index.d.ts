@@ -271,5 +271,8 @@ export class OrbitHarmonyCore {
   getComposerDraftJson(draftKey: string): string | null;
   setComposerDraft(draftKey: string, draftJson: string): void;
   deleteComposerDraft(draftKey: string): void;
+  agentStageTurnsSliceJsonAsync(hostId: string, agentId: string, startTurnIndex: number, count: number): Promise<string>;
+  agentStagePrependDeltaJsonAsync(reqJson: string): Promise<string>;
+  loadOlderAgentTimelineAsync(hostId: string, agentId: string, limitEvents: number): Promise<boolean>;
 }
 export { OrbitHarmonyCore as OhosOrbitCore };

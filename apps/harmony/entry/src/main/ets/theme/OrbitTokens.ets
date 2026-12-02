@@ -1,5 +1,4 @@
-import { ColorMetrics, CustomColors, CustomTheme, LengthMetrics, SymbolGlyphModifier } from '@kit.ArkUI';
-import { common2D, drawing } from '@kit.ArkGraphics2D';
+import { ColorMetrics, CustomColors, CustomTheme, LengthMetrics } from '@kit.ArkUI';
 import { orbitLogWarn } from '../model/OrbitLogger';
 
 class OrbitCustomColors implements CustomColors {
@@ -40,38 +39,6 @@ export function orbitSegmentSelectedFg(palette: OrbitThemePalette): ColorMetrics
   return orbitColorMetrics(palette.isDark ? '#14161D' : '#FCFCFE');
 }
 
-export function orbitTintColorFilter(hexColor: string): drawing.ColorFilter | undefined {
-  try {
-    const clean = hexColor.startsWith('#') ? hexColor.substring(1) : hexColor;
-    let alpha = 255;
-    let red = 0;
-    let green = 0;
-    let blue = 0;
-    if (clean.length === 8) {
-      alpha = parseInt(clean.substring(0, 2), 16);
-      red = parseInt(clean.substring(2, 4), 16);
-      green = parseInt(clean.substring(4, 6), 16);
-      blue = parseInt(clean.substring(6, 8), 16);
-    } else if (clean.length === 6) {
-      red = parseInt(clean.substring(0, 2), 16);
-      green = parseInt(clean.substring(2, 4), 16);
-      blue = parseInt(clean.substring(4, 6), 16);
-    } else {
-      return undefined;
-    }
-    const argb: common2D.Color = {
-      alpha: isNaN(alpha) ? 255 : alpha,
-      red: isNaN(red) ? 0 : red,
-      green: isNaN(green) ? 0 : green,
-      blue: isNaN(blue) ? 0 : blue,
-    };
-    return drawing.ColorFilter.createBlendModeColorFilter(argb, drawing.BlendMode.SRC_IN);
-  } catch (err) {
-    orbitLogWarn('OrbitTokens', 'Failed to create ColorFilter', err as Object);
-    return undefined;
-  }
-}
-
 export class OrbitTokens {
   // Strict 4-size global typography scale (fp): 20 / 16 / 14 / 12
   // Per-page budget (including popups/menus/sheets): at most 3 distinct sizes:
@@ -83,6 +50,14 @@ export class OrbitTokens {
   public static readonly FONT_BODY: number = 14;
   public static readonly FONT_SUBHEAD: number = 14;
   public static readonly FONT_META: number = 12;
+
+  // Calibrated Reading & Prose Line Heights (vp) — matches Desktop 1.6–1.65x reading cadence
+  public static readonly LINE_HEIGHT_PROSE: number = 24;
+  public static readonly LINE_HEIGHT_BUBBLE: number = 23;
+  public static readonly LINE_HEIGHT_HEADING: number = 24;
+  public static readonly LINE_HEIGHT_HEADING_SM: number = 22;
+  public static readonly LINE_HEIGHT_CODE: number = 20;
+  public static readonly LINE_HEIGHT_META: number = 18;
 
   // Aliases kept locked to the exact same 4 fp values so no OS/device float drift occurs
   public static readonly FONT_TITLE_RES: number = OrbitTokens.FONT_TITLE;
@@ -161,9 +136,10 @@ export class OrbitTokens {
 export interface OrbitThemePalette {
   id: string;
   isDark: boolean;
-  // 4-tier neutral surface elevation
+  // 4-tier neutral surface elevation + grouped inset page backdrop
   recessed: ResourceColor;
   canvas: ResourceColor;
+  groupedCanvas: ResourceColor;
   drawer: ResourceColor;
   elevated: ResourceColor;
   listCard: ResourceColor;
@@ -219,6 +195,7 @@ const SHARED_NATIVE_COLORS_LIGHT: OrbitThemePalette = {
   isDark: false,
   recessed: $r('app.color.orbit_surface_recessed'),
   canvas: $r('app.color.orbit_surface_base'),
+  groupedCanvas: $r('app.color.orbit_surface_grouped'),
   drawer: $r('app.color.orbit_surface_base'),
   elevated: $r('app.color.orbit_surface_raised'),
   listCard: $r('app.color.orbit_surface_raised'),
@@ -264,11 +241,19 @@ const SHARED_NATIVE_COLORS_LIGHT: OrbitThemePalette = {
   statusBarContentHex: '#14161D'
 };
 
+/**
+ * Static zero-@Trace semantic color map backed by native dual-mode `$r('app.color.*')` resources.
+ * Safe to read inside high-frequency `@ReusableV2` stage rows without registering thousands of
+ * ArkUI V2 observation links on `store.palette`.
+ */
+export const ORBIT_COLOR: OrbitThemePalette = SHARED_NATIVE_COLORS_LIGHT;
+
 const SHARED_NATIVE_COLORS_DARK: OrbitThemePalette = {
   id: 'dark',
   isDark: true,
   recessed: $r('app.color.orbit_surface_recessed'),
   canvas: $r('app.color.orbit_surface_base'),
+  groupedCanvas: $r('app.color.orbit_surface_grouped'),
   drawer: $r('app.color.orbit_surface_base'),
   elevated: $r('app.color.orbit_surface_raised'),
   listCard: $r('app.color.orbit_surface_raised'),
@@ -335,19 +320,22 @@ export class OrbitTextModifier implements AttributeModifier<TextAttribute> {
   private readonly weight: FontWeight;
   private readonly mono: boolean;
   private readonly maxScale: number;
+  private readonly lineHeightVp: number;
 
   constructor(
     sizeFp: number,
     color: ResourceColor,
     weight: FontWeight,
     mono: boolean = false,
-    maxScale: number = OrbitTokens.MAX_FONT_SCALE_BODY
+    maxScale: number = OrbitTokens.MAX_FONT_SCALE_BODY,
+    lineHeightVp: number = 0
   ) {
     this.sizeFp = sizeFp;
     this.color = color;
     this.weight = weight;
     this.mono = mono;
     this.maxScale = maxScale;
+    this.lineHeightVp = lineHeightVp;
   }
 
   applyNormalAttribute(instance: TextAttribute): void {
@@ -355,6 +343,9 @@ export class OrbitTextModifier implements AttributeModifier<TextAttribute> {
     instance.fontWeight(this.weight);
     instance.fontColor(this.color);
     instance.maxFontScale(this.maxScale);
+    if (this.lineHeightVp > 0) {
+      instance.lineHeight(this.lineHeightVp);
+    }
     if (this.mono) {
       instance.fontFamily(OrbitTokens.FAMILY_MONO);
     }
@@ -479,33 +470,6 @@ export class OrbitMenuHeaderItemModifier implements AttributeModifier<MenuItemAt
   }
 }
 
-export class OrbitMenuItemModifier implements AttributeModifier<MenuItemAttribute> {
-  private readonly contentColor: ResourceColor;
-  private readonly labelColor: ResourceColor;
-  private readonly fixedCompactHeight: boolean;
-
-  constructor(
-    contentColor: ResourceColor,
-    labelColor: ResourceColor,
-    fixedCompactHeight: boolean = true
-  ) {
-    this.contentColor = contentColor;
-    this.labelColor = labelColor;
-    this.fixedCompactHeight = fixedCompactHeight;
-  }
-
-  applyNormalAttribute(instance: MenuItemAttribute): void {
-    instance.contentFont({ size: OrbitTokens.FONT_SUBHEAD, weight: FontWeight.Normal });
-    instance.contentFontColor(this.contentColor);
-    instance.labelFont({ size: OrbitTokens.FONT_META, weight: FontWeight.Normal });
-    instance.labelFontColor(this.labelColor);
-    instance.constraintSize({ minHeight: OrbitTokens.MENU_ITEM_MIN_HEIGHT });
-    if (this.fixedCompactHeight) {
-      instance.height(OrbitTokens.MENU_ITEM_HEIGHT);
-    }
-  }
-}
-
 export function orbitCompactMenu(
   palette: OrbitThemePalette,
   menuWidth: number = OrbitTokens.MENU_WIDTH_COMPACT
@@ -517,40 +481,65 @@ export function orbitMenuHeaderItem(isFirst: boolean = true): OrbitMenuHeaderIte
   return new OrbitMenuHeaderItemModifier(isFirst);
 }
 
-export function orbitMenuItem(
-  palette: OrbitThemePalette,
-  contentColor?: ResourceColor,
-  fixedCompactHeight: boolean = true
-): OrbitMenuItemModifier {
-  return new OrbitMenuItemModifier(
-    contentColor ?? palette.fgPrimary,
-    palette.fgMuted,
-    fixedCompactHeight
-  );
+export class OrbitMenuCustomItemModifier implements AttributeModifier<MenuItemAttribute> {
+  private readonly fixedCompactHeight: boolean;
+
+  constructor(fixedCompactHeight: boolean = true) {
+    this.fixedCompactHeight = fixedCompactHeight;
+  }
+
+  applyNormalAttribute(instance: MenuItemAttribute): void {
+    instance.padding(0);
+    instance.constraintSize({ minHeight: OrbitTokens.MENU_ITEM_MIN_HEIGHT });
+    if (this.fixedCompactHeight) {
+      instance.height(OrbitTokens.MENU_ITEM_HEIGHT);
+    }
+  }
 }
 
-export function orbitMenuSymbol(
-  symbol: Resource,
-  color: ResourceColor,
-  size: number = OrbitTokens.MENU_ICON_SIZE
-): SymbolGlyphModifier {
-  return new SymbolGlyphModifier(symbol)
-    .fontSize(size)
-    .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-    .fontColor([color]);
+export function orbitMenuCustomItem(fixedCompactHeight: boolean = true): OrbitMenuCustomItemModifier {
+  return new OrbitMenuCustomItemModifier(fixedCompactHeight);
+}
+
+export class OrbitSearchIconModifier implements AttributeModifier<SearchAttribute> {
+  private readonly iconColor: ResourceColor;
+
+  constructor(iconColor: ResourceColor) {
+    this.iconColor = iconColor;
+  }
+
+  applyNormalAttribute(instance: SearchAttribute): void {
+    instance.searchIcon({
+      src: $r('app.media.ic_lucide_search'),
+      size: 15,
+      color: this.iconColor
+    });
+    instance.cancelButton({
+      style: CancelButtonStyle.INPUT,
+      icon: {
+        src: $r('app.media.ic_lucide_x'),
+        size: 14,
+        color: this.iconColor
+      }
+    });
+  }
+}
+
+export function orbitSearchIcons(palette: OrbitThemePalette): OrbitSearchIconModifier {
+  return new OrbitSearchIconModifier(palette.fgMuted);
 }
 
 export class OrbitSurfaceModifier implements AttributeModifier<CommonAttribute> {
   private readonly bg: ResourceColor;
   private readonly borderCol: ResourceColor;
   private readonly borderWidth: number;
-  private readonly shadowStyle?: ShadowStyle;
+  private readonly shadowStyle?: ShadowOptions | ShadowStyle;
 
   constructor(
     bg: ResourceColor,
     borderCol: ResourceColor,
     borderWidth: number = OrbitTokens.HAIRLINE,
-    shadowStyle?: ShadowStyle
+    shadowStyle?: ShadowOptions | ShadowStyle
   ) {
     this.bg = bg;
     this.borderCol = borderCol;
@@ -571,23 +560,33 @@ export class OrbitSurfaceModifier implements AttributeModifier<CommonAttribute> 
 
 const textModifierCache: Map<string, OrbitTextModifier> = new Map<string, OrbitTextModifier>();
 
+function colorCacheKey(color: ResourceColor): string {
+  if (typeof color === 'string') {
+    return color;
+  }
+  if (typeof color === 'number') {
+    return `n:${color}`;
+  }
+  const res = color as Resource;
+  return `r:${res.id ?? 0}_${res.bundleName ?? ''}_${res.moduleName ?? ''}`;
+}
+
 function cachedTextMod(
   tierKey: string,
   sizeFp: number,
   color: ResourceColor,
   weight: FontWeight,
   mono: boolean,
-  maxScale: number
+  maxScale: number,
+  lineHeightVp: number = 0
 ): OrbitTextModifier {
-  const colorKey = typeof color === 'string'
-    ? color
-    : `${(color as Resource).id ?? 0}_${(color as Resource).bundleName ?? ''}`;
-  const key = `${tierKey}|${colorKey}|${weight}|${mono ? 1 : 0}|${maxScale}`;
+  const colorKey = colorCacheKey(color);
+  const key = `${tierKey}|${colorKey}|${weight}|${mono ? 1 : 0}|${maxScale}|${lineHeightVp}`;
   const existing = textModifierCache.get(key);
   if (existing !== undefined) {
     return existing;
   }
-  const mod = new OrbitTextModifier(sizeFp, color, weight, mono, maxScale);
+  const mod = new OrbitTextModifier(sizeFp, color, weight, mono, maxScale, lineHeightVp);
   textModifierCache.set(key, mod);
   return mod;
 }
@@ -631,7 +630,15 @@ export function orbitTextBody(
   color: ResourceColor,
   weight: FontWeight = FontWeight.Normal
 ): OrbitTextModifier {
-  return cachedTextMod('body', OrbitTokens.FONT_BODY, color, weight, false, OrbitTokens.MAX_FONT_SCALE_BODY);
+  return cachedTextMod(
+    'body',
+    OrbitTokens.FONT_BODY,
+    color,
+    weight,
+    false,
+    OrbitTokens.MAX_FONT_SCALE_BODY,
+    OrbitTokens.LINE_HEIGHT_PROSE
+  );
 }
 
 export function orbitTextSubhead(
@@ -662,71 +669,101 @@ export function orbitTextMono(
   return cachedTextMod('mono', OrbitTokens.FONT_META, color, weight, true, OrbitTokens.MAX_FONT_SCALE_BODY);
 }
 
+const SPAN_FONT_CACHE: Map<string, Font> = new Map<string, Font>();
+const BUTTON_MOD_CACHE: Map<string, OrbitButtonModifier> = new Map<string, OrbitButtonModifier>();
+
+function cachedSpanFont(
+  bucket: string,
+  size: number,
+  weight: FontWeight,
+  italic: boolean,
+  mono: boolean
+): Font {
+  const key = `${bucket}_${size}_${weight}_${italic ? 1 : 0}_${mono ? 1 : 0}`;
+  const hit = SPAN_FONT_CACHE.get(key);
+  if (hit !== undefined) {
+    return hit;
+  }
+  const font: Font = mono
+    ? {
+        size: size,
+        weight: weight,
+        family: OrbitTokens.FAMILY_MONO,
+        style: italic ? FontStyle.Italic : FontStyle.Normal
+      }
+    : {
+        size: size,
+        weight: weight,
+        style: italic ? FontStyle.Italic : FontStyle.Normal
+      };
+  SPAN_FONT_CACHE.set(key, font);
+  return font;
+}
+
 export function orbitSpanHeadingFont(level: number): Font {
-  const size = level <= 1 ? OrbitTokens.FONT_TITLE : OrbitTokens.FONT_BODY;
-  return {
-    size: size,
-    weight: FontWeight.Bold
-  };
+  // Keeps active Conversation Stage strictly within 3 sizes: 16fp (H1/H2) / 14fp (H3+, body, UI) / 12fp (meta, code)
+  const size = level <= 2 ? OrbitTokens.FONT_SHEET_TITLE : OrbitTokens.FONT_BODY;
+  const weight = level <= 3 ? FontWeight.Bold : FontWeight.Medium;
+  return cachedSpanFont('heading', size, weight, false, false);
 }
 
 export function orbitSpanBodyFont(
   weight: FontWeight = FontWeight.Normal,
   italic: boolean = false
 ): Font {
-  return {
-    size: OrbitTokens.FONT_BODY,
-    weight: weight,
-    style: italic ? FontStyle.Italic : FontStyle.Normal
-  };
+  return cachedSpanFont('body', OrbitTokens.FONT_BODY, weight, italic, false);
 }
 
 export function orbitSpanSubheadFont(
   weight: FontWeight = FontWeight.Normal,
   italic: boolean = false
 ): Font {
-  return {
-    size: OrbitTokens.FONT_SUBHEAD,
-    weight: weight,
-    style: italic ? FontStyle.Italic : FontStyle.Normal
-  };
+  return cachedSpanFont('subhead', OrbitTokens.FONT_SUBHEAD, weight, italic, false);
 }
 
 export function orbitSpanMetaFont(
   weight: FontWeight = FontWeight.Normal,
   italic: boolean = false
 ): Font {
-  return {
-    size: OrbitTokens.FONT_META,
-    weight: weight,
-    style: italic ? FontStyle.Italic : FontStyle.Normal
-  };
+  return cachedSpanFont('meta', OrbitTokens.FONT_META, weight, italic, false);
 }
 
 export function orbitSpanMonoFont(
   weight: FontWeight = FontWeight.Normal,
   italic: boolean = false
 ): Font {
-  return {
-    size: OrbitTokens.FONT_META,
-    weight: weight,
-    family: OrbitTokens.FAMILY_MONO,
-    style: italic ? FontStyle.Italic : FontStyle.Normal
-  };
+  return cachedSpanFont('mono', OrbitTokens.FONT_META, weight, italic, true);
+}
+
+function cachedButtonMod(
+  size: number,
+  fgColor: ResourceColor,
+  bgColor: ResourceColor
+): OrbitButtonModifier {
+  const key = `${size}|${colorCacheKey(fgColor)}|${colorCacheKey(bgColor)}`;
+  const hit = BUTTON_MOD_CACHE.get(key);
+  if (hit !== undefined) {
+    return hit;
+  }
+  const mod = new OrbitButtonModifier(size, fgColor, bgColor);
+  if (BUTTON_MOD_CACHE.size < 256) {
+    BUTTON_MOD_CACHE.set(key, mod);
+  }
+  return mod;
 }
 
 export function orbitButtonSubhead(
   fgColor: ResourceColor,
   bgColor: ResourceColor
 ): OrbitButtonModifier {
-  return new OrbitButtonModifier(OrbitTokens.FONT_SUBHEAD, fgColor, bgColor);
+  return cachedButtonMod(OrbitTokens.FONT_SUBHEAD, fgColor, bgColor);
 }
 
 export function orbitButtonMeta(
   fgColor: ResourceColor,
   bgColor: ResourceColor
 ): OrbitButtonModifier {
-  return new OrbitButtonModifier(OrbitTokens.FONT_META, fgColor, bgColor);
+  return cachedButtonMod(OrbitTokens.FONT_META, fgColor, bgColor);
 }
 
 export function orbitInputSubhead(
@@ -761,7 +798,7 @@ export function orbitSurface(
   bg: ResourceColor,
   borderCol: ResourceColor = $r('app.color.orbit_border_subtle'),
   borderWidth: number = OrbitTokens.HAIRLINE,
-  shadowStyle?: ShadowStyle
+  shadowStyle?: ShadowOptions | ShadowStyle
 ): OrbitSurfaceModifier {
   return new OrbitSurfaceModifier(bg, borderCol, borderWidth, shadowStyle);
 }
@@ -780,7 +817,7 @@ const ORBIT_CODE_EXTS: string[] = [
 export function resolveSemanticFileSymbol(basename: string): Resource {
   const lower = basename.trim().toLowerCase();
   if (ORBIT_LOCKFILE_NAMES.includes(lower) || lower.endsWith('.lock')) {
-    return $r('sys.symbol.lock');
+    return $r('app.media.ic_lucide_file_lock_2');
   }
   if (
     lower === 'dockerfile' ||
@@ -788,36 +825,45 @@ export function resolveSemanticFileSymbol(basename: string): Resource {
     lower.startsWith('.env') ||
     lower.includes('.config.')
   ) {
-    return $r('sys.symbol.gearshape');
+    return $r('app.media.ic_lucide_file_cog');
   }
   if (lower === 'makefile' || lower === 'justfile') {
-    return $r('sys.symbol.code_square');
+    return $r('app.media.ic_lucide_file_terminal');
   }
   if (lower === 'license' || lower.startsWith('readme') || lower.startsWith('changelog')) {
-    return $r('sys.symbol.doc_text');
+    return $r('app.media.ic_lucide_file_text');
   }
   const dotIdx = lower.lastIndexOf('.');
   const ext = dotIdx >= 0 ? lower.substring(dotIdx + 1) : '';
   if (ext === 'toml' || ext === 'yaml' || ext === 'yml' || ext === 'ini' || ext === 'conf' || ext === 'json5') {
-    return $r('sys.symbol.gearshape');
+    return $r('app.media.ic_lucide_file_cog');
   }
   if (ext === 'sh' || ext === 'zsh' || ext === 'bash' || ext === 'fish' || ext === 'ps1') {
-    return $r('sys.symbol.code_square');
+    return $r('app.media.ic_lucide_file_terminal');
   }
-  if (ext === 'md' || ext === 'mdx' || ext === 'txt' || ext === 'rst' || ext === 'json' || ext === 'jsonc') {
-    return $r('sys.symbol.doc_text');
+  if (ext === 'json' || ext === 'jsonc' || ext === 'jsonl') {
+    return $r('app.media.ic_lucide_file_json_2');
+  }
+  if (ext === 'md' || ext === 'mdx' || ext === 'txt' || ext === 'rst') {
+    return $r('app.media.ic_lucide_file_text');
   }
   if (
     ext === 'png' || ext === 'jpg' || ext === 'jpeg' || ext === 'webp' ||
     ext === 'gif' || ext === 'svg' || ext === 'ico' || ext === 'bmp' || ext === 'heic'
   ) {
-    return $r('sys.symbol.picture');
+    return $r('app.media.ic_lucide_file_image');
+  }
+  if (ext === 'mp4' || ext === 'mov' || ext === 'webm' || ext === 'mkv' || ext === 'avi') {
+    return $r('app.media.ic_lucide_film');
+  }
+  if (ext === 'mp3' || ext === 'wav' || ext === 'm4a' || ext === 'flac' || ext === 'ogg' || ext === 'aac') {
+    return $r('app.media.ic_lucide_music');
   }
   if (ext === 'sql' || ext === 'sqlite' || ext === 'db') {
-    return $r('sys.symbol.archivebox');
+    return $r('app.media.ic_lucide_database');
   }
   if (ORBIT_CODE_EXTS.includes(ext)) {
-    return $r('sys.symbol.code');
+    return $r('app.media.ic_lucide_file_code_2');
   }
-  return $r('sys.symbol.doc');
+  return $r('app.media.ic_lucide_file');
 }

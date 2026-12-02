@@ -25,8 +25,10 @@ import {
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import {
+  OrbitIcon,
   OrbitSectionHeader,
-  dismissHarmonyKeyboard
+  dismissHarmonyKeyboard,
+  isUserInitiatedScrollSource
 } from '../common/OrbitCommonControls';
 import {
   OrbitAgentListItem,
@@ -354,9 +356,13 @@ export struct WorkspaceBoardSheet {
     .scrollBar(BarState.Auto)
     .edgeEffect(EdgeEffect.None)
     .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-    .onScrollStart(() => {
-      dismissHarmonyKeyboard(this.getUIContext());
-    })
+    .onWillScroll(
+      (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+        if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
+          dismissHarmonyKeyboard(this.getUIContext());
+        }
+      }
+    )
   }
 
   build() {
@@ -374,9 +380,11 @@ export struct WorkspaceBoardSheet {
         .layoutWeight(1)
 
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-            .fontSize(17)
-            .fontColor([this.store.palette.iconPrimary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_refresh_cw'),
+            iconSize: 17,
+            iconColor: this.store.palette.iconPrimary
+          })
         }
         .width(OrbitTokens.HIT_COMPACT)
         .height(OrbitTokens.HIT_COMPACT)
@@ -423,6 +431,6 @@ export struct WorkspaceBoardSheet {
         ? OrbitTokens.SPACE_MD
         : Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
     })
-    .backgroundColor(this.store.palette.drawer)
+    .backgroundColor(this.store.palette.groupedCanvas)
   }
 }

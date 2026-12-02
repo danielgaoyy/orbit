@@ -278,6 +278,12 @@ impl WasmHost {
             .get(agent)
             .and_then(|t| t.events.first_key_value())
             .map_or(0, |(seq, _)| *seq);
+        let active_turn_key = stage::resolve_active_turn_key(
+            &stage.turns,
+            stage.agent.as_ref(),
+            &stage.pending_permissions,
+            &stage.pending_questions,
+        );
         js(&stage::AgentStageDeltaView {
             revision: stage.revision,
             host_id: stage.host_id,
@@ -298,6 +304,7 @@ impl WasmHost {
             has_older_turns: start > 0 && !current,
             has_older_history: self.oldest(agent) > 0.,
             oldest_loaded_seq: oldest,
+            active_turn_key,
         })
     }
 

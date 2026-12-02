@@ -1153,7 +1153,6 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             if (kind in setOf(dev.orbit.android.notifications.OrbitPushEventKind.GOAL_FINISHED,
                     dev.orbit.android.notifications.OrbitPushEventKind.TIMER_FIRED)) requestSheet("automations")
             else openGlobalOverview()
-            runCatching { readyCore.connectHost(hostId) }
         }
     }
 
@@ -1183,7 +1182,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     lastError = null,
                 )
             }
-            runCatching { readyCore.connectHost(hostId) }
+            connectHostIfDisconnected(readyCore, hostId)
             reloadHostDetailInternal(hostId)
             // `reloadHostDetailInternal` already opens and loads the stage when the deep-link target matches.
             val stillPending = pendingDeepLink == (hostId to agentId)
@@ -1563,7 +1562,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { core?.connectHost(hostId) }
+            connectHostIfDisconnected(core, hostId)
             reloadHostDetailInternal(hostId)
             runCatching { core?.refreshProviderModels(hostId, false) }
             runCatching { core?.refreshQuotas(hostId) }
@@ -1572,6 +1571,22 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             runCatching { core?.fetchGitDiff(hostId, cwd, null, _state.value.gitStagedMode) }
             runCatching { core?.fetchWorkspaceFiles(hostId, cwd) }
         }
+    }
+
+    private fun resolveHostConnectionState(hostId: String): FfiConnectionState? {
+        val snapshot = _state.value
+        snapshot.hosts.firstOrNull { it.hostId == hostId }?.let { return it.connectionState }
+        snapshot.hostDetail?.takeIf { it.host.hostId == hostId }?.let { return it.host.connectionState }
+        return null
+    }
+
+    private fun connectHostIfDisconnected(targetCore: OrbitMobileCore?, hostId: String): Boolean {
+        val state = resolveHostConnectionState(hostId)
+        if (!HostRefreshPolicy.shouldConnectOnRefresh(state)) {
+            return false
+        }
+        runCatching { targetCore?.connectHost(hostId) }
+        return true
     }
 
     fun refreshSelectedHost() {
@@ -1619,21 +1634,35 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         viewModelScope.launch(Dispatchers.IO) {
             val startedAt = SystemClock.elapsedRealtime()
             try {
-                runCatching { core?.connectHost(hostId) }
-                runCatching { core?.refreshHost(hostId) }
+                reloadFleetInternal()
+                val hostState = resolveHostConnectionState(hostId)
+                if (HostRefreshPolicy.shouldConnectOnRefresh(hostState)) {
+                    runCatching { core?.connectHost(hostId) }
+                } else if (HostRefreshPolicy.isOnline(hostState)) {
+                    runCatching { core?.refreshHost(hostId) }
+                    val latest = _state.value
+                    val agentId = latest.selectedAgentId?.takeIf { !latest.isNewSessionMode }
+                    if (agentId != null) {
+                        runCatching { core?.openAgentTimeline(hostId, agentId) }
+                    }
+                    val cwd = _state.value.activeCwd
+                    val staged = _state.value.gitStagedMode
+                    runCatching { core?.fetchGitStatus(hostId, cwd) }
+                    runCatching { core?.fetchGitDiff(hostId, cwd, null, staged) }
+                    runCatching { core?.fetchWorkspaceFiles(hostId, cwd) }
+                }
+                val elapsed = SystemClock.elapsedRealtime() - startedAt
+                if (elapsed < 350L) {
+                    delay(350L - elapsed)
+                }
                 reloadFleetInternal()
                 reloadHostDetailInternal(hostId)
-                val latest = _state.value
-                val agentId = latest.selectedAgentId?.takeIf { !latest.isNewSessionMode }
-                if (agentId != null) {
-                    runCatching { core?.openAgentTimeline(hostId, agentId) }
-                    reloadStageInternal(hostId, agentId)
+                val settled = _state.value
+                val settledAgentId = settled.selectedAgentId?.takeIf { !settled.isNewSessionMode }
+                if (settledAgentId != null && settled.selectedHostId == hostId) {
+                    reloadStageInternal(hostId, settledAgentId)
                 }
                 val cwd = _state.value.activeCwd
-                val staged = _state.value.gitStagedMode
-                runCatching { core?.fetchGitStatus(hostId, cwd) }
-                runCatching { core?.fetchGitDiff(hostId, cwd, null, staged) }
-                runCatching { core?.fetchWorkspaceFiles(hostId, cwd) }
                 val review = runCatching { core?.gitReview(hostId, cwd, null) }.getOrNull()
                 val files = runCatching { core?.workspaceFiles(hostId, cwd) }.getOrNull()
                 _state.update { prev ->
@@ -1641,10 +1670,6 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                         gitReview = review ?: prev.gitReview,
                         workspaceFiles = files ?: prev.workspaceFiles,
                     )
-                }
-                val elapsed = SystemClock.elapsedRealtime() - startedAt
-                if (elapsed < 350L) {
-                    delay(350L - elapsed)
                 }
             } finally {
                 _state.update { it.copy(isRefreshingStage = false) }
@@ -3201,11 +3226,21 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         viewModelScope.launch(Dispatchers.IO) {
             val startedAt = SystemClock.elapsedRealtime()
             try {
+                reloadFleetInternal()
+                val hostState = resolveHostConnectionState(hostId)
                 val cwd = _state.value.activeCwd
                 val staged = _state.value.gitStagedMode
-                runCatching { core?.fetchGitStatus(hostId, cwd) }
-                runCatching { core?.fetchGitDiff(hostId, cwd, null, staged) }
-                runCatching { core?.fetchWorkspaceFiles(hostId, cwd) }
+                if (HostRefreshPolicy.shouldConnectOnRefresh(hostState)) {
+                    runCatching { core?.connectHost(hostId) }
+                } else if (HostRefreshPolicy.isOnline(hostState)) {
+                    runCatching { core?.fetchGitStatus(hostId, cwd) }
+                    runCatching { core?.fetchGitDiff(hostId, cwd, null, staged) }
+                    runCatching { core?.fetchWorkspaceFiles(hostId, cwd) }
+                }
+                val elapsed = SystemClock.elapsedRealtime() - startedAt
+                if (elapsed < 350L) {
+                    delay(350L - elapsed)
+                }
                 val review = runCatching { core?.gitReview(hostId, cwd, null) }.getOrNull()
                 val files = runCatching { core?.workspaceFiles(hostId, cwd) }.getOrNull()
                 _state.update { prev ->
@@ -3213,10 +3248,6 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                         gitReview = review ?: prev.gitReview,
                         workspaceFiles = files ?: prev.workspaceFiles,
                     )
-                }
-                val elapsed = SystemClock.elapsedRealtime() - startedAt
-                if (elapsed < 350L) {
-                    delay(350L - elapsed)
                 }
             } finally {
                 _state.update { it.copy(isRefreshingGitDiff = false) }

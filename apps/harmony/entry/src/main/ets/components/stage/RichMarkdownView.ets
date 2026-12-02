@@ -1,6 +1,5 @@
 import {
   HighlightedLineDto,
-  HighlightedTokenDto,
   RichBlockDto
 } from '../../model/OrbitTypes';
 import {
@@ -14,17 +13,19 @@ import {
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { openExternalWebUrl } from '../../model/OrbitDeviceBridge';
 import {
-  OrbitThemePalette,
+  ORBIT_COLOR,
   OrbitTokens,
-  orbitSpanBodyFont,
-  orbitSpanHeadingFont,
-  orbitSpanMonoFont,
+  orbitTextBody,
   orbitTextMeta,
-  orbitTextMono,
-  orbitTextSubhead
+  orbitTextMono
 } from '../../theme/OrbitTokens';
-import { OrbitCopyIconButton } from '../common/OrbitCommonControls';
+import { OrbitCopyIconButton, OrbitIcon } from '../common/OrbitCommonControls';
 import { DiagramBlockView } from './DiagramBlockView';
+import {
+  InlineDefaultColorKind,
+  buildOrGetCodeStyledString,
+  buildOrGetInlineStyledString
+} from './OrbitStyledTextCache';
 
 const QUOTE_MENU_ID: string = 'orbit_quote';
 const QUOTE_MENU_ITEM_ID: TextMenuItemId = TextMenuItemId.of(QUOTE_MENU_ID);
@@ -32,32 +33,6 @@ const QUOTE_TEXT_MENU_ITEM: TextMenuItem = {
   content: 'Quote',
   id: QUOTE_MENU_ITEM_ID
 };
-
-function adaptSyntaxColor(hex: string, palette: OrbitThemePalette): ResourceColor {
-  if (hex.length !== 7 || !hex.startsWith('#')) {
-    return palette.fgPrimary;
-  }
-  const upper = hex.toUpperCase();
-  if (upper === '#E2E8F0' || upper === '#C0C5CE' || upper === '#EFF1F5' || upper === '#DFE1E8') {
-    return palette.fgPrimary;
-  }
-  if (upper === '#A3BE8C') {
-    return $r('app.color.orbit_syntax_string');
-  }
-  if (upper === '#EBCB8B') {
-    return $r('app.color.orbit_syntax_number');
-  }
-  if (upper === '#8FA1B3' || upper === '#96B5B4') {
-    return $r('app.color.orbit_syntax_keyword');
-  }
-  if (upper === '#B48EAD') {
-    return $r('app.color.orbit_syntax_type');
-  }
-  if (upper === '#BF616A' || upper === '#D08770') {
-    return $r('app.color.orbit_syntax_error');
-  }
-  return hex;
-}
 
 function alignmentToTextAlign(align: string): TextAlign {
   if (align === 'right') {
@@ -79,25 +54,120 @@ function alignmentToFlexAlign(align: string): FlexAlign {
   return FlexAlign.Start;
 }
 
-function isInlineMathSpan(sp: OrbitInlineSpanModel): boolean {
-  return sp.mathMl.length > 0 || sp.mathUnicode.length > 0 || sp.mathComplex;
+function resolveBlockTopMargin(blocks: OrbitRichBlockModel[], index: number): number {
+  if (index <= 0 || index >= blocks.length) {
+    return 0;
+  }
+  const blk = blocks[index];
+  const prev = blocks[index - 1];
+  if (blk.kind === 'heading') {
+    return blk.level <= 2 ? OrbitTokens.SPACE_LG : OrbitTokens.SPACE_MD;
+  }
+  if (blk.kind === 'list_item') {
+    return prev.kind === 'list_item' ? 6 : OrbitTokens.SPACE_SM;
+  }
+  if (blk.kind === 'paragraph') {
+    return prev.kind === 'heading' ? OrbitTokens.SPACE_SM : OrbitTokens.SPACE_MD;
+  }
+  return OrbitTokens.SPACE_MD;
+}
+
+function resolveInlineColor(kind: InlineDefaultColorKind): ResourceColor {
+  if (kind === 'secondary') {
+    return ORBIT_COLOR.fgSecondary;
+  }
+  if (kind === 'muted') {
+    return ORBIT_COLOR.fgMuted;
+  }
+  return ORBIT_COLOR.fgPrimary;
 }
 
 /**
- * Reusable quotable span-text block that allocates its `EditMenuOptions` ONCE per instance
- * (never per `build()`) and slices strictly against the rendered character stream.
+ * Ultra-fast 1-node `Repeat`-recyclable text component for plain single-span paragraphs, headings,
+ * blockquotes, and list items (zero `ForEach`, zero `Span`, zero `StyledString` overhead).
  */
 @ComponentV2
-struct OrbitQuotableSpanText {
+export struct OrbitPlainQuotableText {
+  @Param text: string = '';
+  @Param colorKind: InlineDefaultColorKind = 'primary';
+  @Param headingLevel: number = 0;
+  @Param turnIndex: number = 0;
+
+  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+
+  private readonly quoteEditMenu: EditMenuOptions = {
+    onCreateMenu: (menuItems: Array<TextMenuItem>): Array<TextMenuItem> => {
+      const out: Array<TextMenuItem> = [];
+      for (let i = 0; i < menuItems.length; i++) {
+        out.push(menuItems[i]);
+      }
+      out.push(QUOTE_TEXT_MENU_ITEM);
+      return out;
+    },
+    onMenuItemClick: (menuItem: TextMenuItem, textRange: TextRange): boolean => {
+      if (menuItem.id.equals(QUOTE_MENU_ITEM_ID)) {
+        const rawStart = textRange.start ?? 0;
+        const rawEnd = textRange.end ?? 0;
+        const s = Math.max(0, Math.min(rawStart, rawEnd));
+        const e = Math.min(this.text.length, Math.max(rawStart, rawEnd));
+        const selected = (e > s ? this.text.substring(s, e) : this.text).trim();
+        if (selected.length > 0) {
+          this.store.quoteAssistantReplyIntoComposer(selected, this.turnIndex);
+        }
+        return true;
+      }
+      return false;
+    }
+  };
+
+  build() {
+    Text(this.text)
+      .width('100%')
+      .fontSize(
+        this.headingLevel > 0 && this.headingLevel <= 2
+          ? OrbitTokens.FONT_SHEET_TITLE
+          : OrbitTokens.FONT_BODY
+      )
+      .fontWeight(
+        this.headingLevel > 0
+          ? (this.headingLevel <= 3 ? FontWeight.Bold : FontWeight.Medium)
+          : FontWeight.Normal
+      )
+      .fontColor(resolveInlineColor(this.colorKind))
+      .lineHeight(
+        this.headingLevel > 0
+          ? (this.headingLevel <= 2 ? OrbitTokens.LINE_HEIGHT_HEADING : OrbitTokens.LINE_HEIGHT_HEADING_SM)
+          : OrbitTokens.LINE_HEIGHT_PROSE
+      )
+      .letterSpacing(this.headingLevel > 0 && this.headingLevel <= 2 ? -0.15 : 0.15)
+      .wordBreak(WordBreak.BREAK_WORD)
+      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
+      .copyOption(CopyOptions.LocalDevice)
+      .editMenuOptions(this.quoteEditMenu)
+  }
+}
+
+/**
+ * `Repeat`-recyclable single-node `StyledString` rich inline Markdown text block.
+ * Renders bold, italic, strikethrough, inline code pills, links, and math capsules inside
+ * ONE `Text` node (zero `ForEach` / zero `Span` node explosion) with full Quote menu support.
+ */
+@ComponentV2
+export struct OrbitQuotableSpanText {
+  @Param rowKey: string = '';
   @Param spans: OrbitInlineSpanModel[] = [];
+  @Param contentKey: string = '';
+  @Param blockVersion: number = 0;
   @Param renderedPlainText: string = '';
   @Param quoteMappings: RenderedQuoteRangeMapping[] = [];
-  @Param defaultColor: ResourceColor = Color.Black;
+  @Param colorKind: InlineDefaultColorKind = 'primary';
   @Param headingLevel: number = 0;
-  @Param listPrefix: string = '';
   @Param turnIndex: number = 0;
 
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  private readonly textController: TextController = new TextController();
+  private lastAppliedSig: string = '';
+  private isTextAttached: boolean = false;
 
   private readonly quoteEditMenu: EditMenuOptions = {
     onCreateMenu: (menuItems: Array<TextMenuItem>): Array<TextMenuItem> => {
@@ -127,100 +197,69 @@ struct OrbitQuotableSpanText {
     }
   };
 
-  build() {
-    Text() {
-      if (this.listPrefix.length > 0) {
-        Span(this.listPrefix)
-          .font(orbitSpanBodyFont(FontWeight.Bold, false))
-          .fontColor(this.store.palette.fgMuted)
-      }
-      ForEach(
-        this.spans,
-        (sp: OrbitInlineSpanModel) => {
-          if (isInlineMathSpan(sp)) {
-            if (sp.mathComplex) {
-              Span(' 公式 ')
-                .font(orbitSpanMonoFont(FontWeight.Medium, false))
-                .fontColor(this.store.palette.accentPrimary)
-                .textBackgroundStyle({
-                  color: this.store.palette.accentPrimarySoft,
-                  radius: OrbitTokens.RADIUS_XS
-                })
-                .onClick(() => {
-                  this.store.openMathLightbox(sp.text, sp.mathMl, this.store.palette.isDark);
-                })
-            } else {
-              Span(sp.mathUnicode.length > 0 ? sp.mathUnicode : sp.text)
-                .font(orbitSpanMonoFont(FontWeight.Normal, true))
-                .fontColor(this.defaultColor)
-                .onClick(() => {
-                  if (sp.mathMl.length > 0) {
-                    this.store.openMathLightbox(sp.text, sp.mathMl, this.store.palette.isDark);
-                  }
-                })
-            }
-          } else if (sp.inlineCode) {
-            Span(` ${sp.text} `)
-              .font(orbitSpanMonoFont(FontWeight.Medium))
-              .fontColor(this.store.palette.fgPrimary)
-              .textBackgroundStyle({
-                color: this.store.palette.subtleSurface,
-                radius: OrbitTokens.SPACE_XS
-              })
-          } else if (sp.href.length > 0) {
-            Span(sp.text)
-              .font(
-                this.headingLevel > 0
-                  ? orbitSpanHeadingFont(this.headingLevel)
-                  : orbitSpanBodyFont(FontWeight.Medium, sp.italic)
-              )
-              .fontColor(this.store.palette.accentPrimary)
-              .decoration({
-                type: TextDecorationType.Underline,
-                color: this.store.palette.accentPrimary
-              })
-              .onClick(() => {
-                if (!openExternalWebUrl(this.getUIContext().getHostContext(), sp.href)) {
-                  this.store.copyToClipboard(sp.href, 'Copied link');
-                }
-              })
-          } else if (sp.strikethrough) {
-            Span(sp.text)
-              .font(orbitSpanBodyFont(FontWeight.Normal, sp.italic))
-              .fontColor(this.store.palette.fgMuted)
-              .decoration({
-                type: TextDecorationType.LineThrough,
-                color: this.store.palette.fgMuted
-              })
-          } else {
-            Span(sp.text)
-              .font(
-                this.headingLevel > 0
-                  ? orbitSpanHeadingFont(this.headingLevel)
-                  : orbitSpanBodyFont(sp.bold ? FontWeight.Bold : FontWeight.Normal, sp.italic)
-              )
-              .fontColor(this.defaultColor)
-          }
-        },
-        (sp: OrbitInlineSpanModel): string => sp.spanKey
-      )
+  @Monitor('rowKey', 'contentKey', 'blockVersion', 'spans', 'renderedPlainText', 'headingLevel', 'colorKind', 'store.palette')
+  onRichTextInputsChanged(_mon: IMonitor): void {
+    if (this.isTextAttached) {
+      this.applyStyledString(false);
     }
-    .width('100%')
-    .copyOption(CopyOptions.LocalDevice)
-    .editMenuOptions(this.quoteEditMenu)
+  }
+
+  private applyStyledString(force: boolean): void {
+    const isDark = this.store.palette.isDark;
+    const sig = `${this.rowKey}|${this.contentKey}|v${this.blockVersion}|h${this.headingLevel}|${this.colorKind}|${isDark ? 1 : 0}|${this.spans.length}|${this.renderedPlainText.length}`;
+    if (!force && sig === this.lastAppliedSig) {
+      return;
+    }
+    this.lastAppliedSig = sig;
+    const styled = buildOrGetInlineStyledString(
+      this.contentKey,
+      this.spans,
+      this.headingLevel,
+      isDark,
+      this.colorKind,
+      (href: string) => {
+        if (!openExternalWebUrl(this.getUIContext().getHostContext(), href)) {
+          this.store.copyToClipboard(href, 'Copied link');
+        }
+      },
+      (tex: string, mathMl: string) => {
+        this.store.openMathLightbox(tex, mathMl, this.store.palette.isDark);
+      }
+    );
+    try {
+      this.textController.setStyledString(styled);
+    } catch (_err) {
+      // Ignore if controller is not yet attached; `Text.onAppear` re-applies cleanly.
+    }
+  }
+
+  build() {
+    Text(undefined, { controller: this.textController })
+      .width('100%')
+      .letterSpacing(this.headingLevel > 0 && this.headingLevel <= 2 ? -0.15 : 0.15)
+      .wordBreak(WordBreak.BREAK_WORD)
+      .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
+      .copyOption(CopyOptions.LocalDevice)
+      .editMenuOptions(this.quoteEditMenu)
+      .onAppear(() => {
+        this.isTextAttached = true;
+        this.applyStyledString(false);
+      })
+      .onDisAppear(() => {
+        this.isTextAttached = false;
+        this.lastAppliedSig = '';
+      })
   }
 }
 
 @ComponentV2
 struct MarkdownTableRowView {
-  @Param rowModel: OrbitTableRowModel = new OrbitTableRowModel('', []);
+  @Param @Require rowModel: OrbitTableRowModel;
   @Param rowIndex: number = 0;
   @Param totalRows: number = 0;
   @Param colIndices: number[] = [];
   @Param colWidths: number[] = [];
   @Param alignments: string[] = [];
-
-  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
   private colAlignAt(cIdx: number): string {
     return cIdx < this.alignments.length ? this.alignments[cIdx] : 'left';
@@ -234,10 +273,10 @@ struct MarkdownTableRowView {
           Row() {
             Text(cIdx < this.rowModel.cells.length ? this.rowModel.cells[cIdx] : '')
               .attributeModifier(
-                orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Normal)
+                orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Normal)
               )
+              .lineHeight(OrbitTokens.LINE_HEIGHT_META)
               .textAlign(alignmentToTextAlign(this.colAlignAt(cIdx)))
-              .copyOption(CopyOptions.LocalDevice)
           }
           .width(cIdx < this.colWidths.length ? this.colWidths[cIdx] : 112)
           .padding({
@@ -250,20 +289,20 @@ struct MarkdownTableRowView {
             width: {
               right: cIdx < this.colIndices.length - 1 ? OrbitTokens.HAIRLINE : 0
             },
-            color: this.store.palette.hairline
+            color: ORBIT_COLOR.hairline
           })
           .justifyContent(alignmentToFlexAlign(this.colAlignAt(cIdx)))
           .alignItems(VerticalAlign.Top)
         },
-        (cIdx: number): string => `td_${this.rowModel.rowKey}_v${this.rowModel.version}_${cIdx}`
+        (cIdx: number): string => `td_${cIdx}`
       )
     }
     .backgroundColor(
-      this.rowIndex % 2 === 1 ? this.store.palette.listCard : this.store.palette.canvas
+      this.rowIndex % 2 === 1 ? ORBIT_COLOR.listCard : ORBIT_COLOR.canvas
     )
     .border({
       width: { bottom: this.rowIndex < this.totalRows - 1 ? OrbitTokens.HAIRLINE : 0 },
-      color: this.store.palette.hairline
+      color: ORBIT_COLOR.hairline
     })
   }
 }
@@ -275,8 +314,6 @@ export struct MarkdownTableBox {
   @Param rowModels: OrbitTableRowModel[] = [];
   @Param contentVersion: number = 0;
   @Param alignments: string[] = [];
-
-  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
   @Computed
   get effectiveRowModels(): OrbitTableRowModel[] {
@@ -330,30 +367,21 @@ export struct MarkdownTableBox {
     return widths;
   }
 
-  private colAlignAt(cIdx: number): string {
-    return cIdx < this.alignments.length ? this.alignments[cIdx] : 'left';
+  @Computed
+  get copyableTsv(): string {
+    const lines: string[] = [];
+    if (this.headers.length > 0) {
+      lines.push(this.headers.join('\t'));
+    }
+    const rows = this.effectiveRowModels;
+    for (let r = 0; r < rows.length; r++) {
+      lines.push(rows[r].cells.join('\t'));
+    }
+    return lines.join('\n');
   }
 
-  @Builder
-  private renderBodyRows() {
-    Column() {
-      ForEach(
-        this.effectiveRowModels,
-        (rowModel: OrbitTableRowModel, rIdx: number) => {
-          MarkdownTableRowView({
-            rowModel: rowModel,
-            rowIndex: rIdx,
-            totalRows: this.effectiveRowModels.length,
-            colIndices: this.colIndices,
-            colWidths: this.colWidths,
-            alignments: this.alignments
-          })
-        },
-        (rowModel: OrbitTableRowModel, rIdx: number): string =>
-          `${rowModel.rowKey}_v${rowModel.version}_${rIdx}`
-      )
-    }
-    .alignItems(HorizontalAlign.Start)
+  private colAlignAt(cIdx: number): string {
+    return cIdx < this.alignments.length ? this.alignments[cIdx] : 'left';
   }
 
   build() {
@@ -368,10 +396,10 @@ export struct MarkdownTableBox {
                   Row() {
                     Text(cIdx < this.headers.length ? this.headers[cIdx] : '')
                       .attributeModifier(
-                        orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold)
+                        orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Bold)
                       )
+                      .lineHeight(OrbitTokens.LINE_HEIGHT_META)
                       .textAlign(alignmentToTextAlign(this.colAlignAt(cIdx)))
-                      .copyOption(CopyOptions.LocalDevice)
                   }
                   .width(cIdx < this.colWidths.length ? this.colWidths[cIdx] : 112)
                   .padding({
@@ -384,35 +412,38 @@ export struct MarkdownTableBox {
                     width: {
                       right: cIdx < this.colCount - 1 ? OrbitTokens.HAIRLINE : 0
                     },
-                    color: this.store.palette.hairline
+                    color: ORBIT_COLOR.hairline
                   })
                   .justifyContent(alignmentToFlexAlign(this.colAlignAt(cIdx)))
                   .alignItems(VerticalAlign.Center)
                 },
-                (cIdx: number): string => `th_v${this.contentVersion}_${cIdx}`
+                (cIdx: number): string => `th_${cIdx}`
               )
             }
-            .backgroundColor(this.store.palette.subtleSurface)
+            .backgroundColor(ORBIT_COLOR.subtleSurface)
             .border({
               width: { bottom: this.effectiveRowModels.length > 0 ? 1 : 0 },
-              color: this.store.palette.borderDefault
+              color: ORBIT_COLOR.borderDefault
             })
           }
 
-          if (this.effectiveRowModels.length > 6) {
-            Scroll() {
-              this.renderBodyRows()
-            }
-            .scrollable(ScrollDirection.Vertical)
-            .scrollBar(BarState.Auto)
-            .constraintSize({ maxHeight: 320 })
-            .nestedScroll({
-              scrollForward: NestedScrollMode.SELF_FIRST,
-              scrollBackward: NestedScrollMode.SELF_FIRST
-            })
-          } else {
-            this.renderBodyRows()
+          Column() {
+            ForEach(
+              this.effectiveRowModels,
+              (rowModel: OrbitTableRowModel, rIdx: number) => {
+                MarkdownTableRowView({
+                  rowModel: rowModel,
+                  rowIndex: rIdx,
+                  totalRows: this.effectiveRowModels.length,
+                  colIndices: this.colIndices,
+                  colWidths: this.colWidths,
+                  alignments: this.alignments
+                })
+              },
+              (rowModel: OrbitTableRowModel, rIdx: number): string => `${rowModel.rowKey}_${rIdx}`
+            )
           }
+          .alignItems(HorizontalAlign.Start)
         }
         .alignItems(HorizontalAlign.Start)
       }
@@ -424,53 +455,47 @@ export struct MarkdownTableBox {
     .borderRadius(OrbitTokens.RADIUS_MD)
     .border({
       width: OrbitTokens.HAIRLINE,
-      color: this.store.palette.hairline
+      color: ORBIT_COLOR.hairline
     })
     .clip(true)
   }
 }
 
-interface HighlightedRunSpan {
-  key: string;
-  text: string;
-  color: ResourceColor;
-  bold: boolean;
-  italic: boolean;
-}
-
+/**
+ * 120Hz `Repeat`-recyclable syntax-highlighted code block backed by a single cached `StyledString`
+ * + `TextController` (1 `Text` node instead of 1,000+ `Span` nodes in `ForEach`).
+ */
 @ComponentV2
 export struct CodeHighlightBox {
+  @Param blockId: string = '';
   @Param language: string = '';
   @Param rawCode: string = '';
   @Param rawCodeLines: string[] = [];
   @Param lines: HighlightedLineDto[] = [];
+  @Param contentKey: string = '';
+  @Param blockVersion: number = 0;
+
   @Local showLineNumbers: boolean = true;
-  @Local private fallbackRawLines: string[] = [];
-
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+  private readonly textController: TextController = new TextController();
+  private lastAppliedSig: string = '';
+  private isTextAttached: boolean = false;
 
-  aboutToAppear(): void {
-    this.syncFallbackLines();
-  }
-
-  @Monitor('rawCode', 'rawCodeLines', 'lines')
-  onCodeInputChanged(_mon: IMonitor): void {
-    this.syncFallbackLines();
-  }
-
-  private syncFallbackLines(): void {
-    if (this.lines.length > 0 || this.rawCodeLines.length > 0) {
-      if (this.fallbackRawLines.length > 0) {
-        this.fallbackRawLines = [];
-      }
-      return;
+  @Monitor('blockId')
+  onBlockIdChanged(_mon: IMonitor): void {
+    if (!this.showLineNumbers) {
+      this.showLineNumbers = true;
     }
-    this.fallbackRawLines = this.rawCode.length > 0 ? this.rawCode.split('\n') : [];
+    if (this.isTextAttached) {
+      this.applyCodeStyledString(false);
+    }
   }
 
-  @Computed
-  get effectiveRawLines(): string[] {
-    return this.rawCodeLines.length > 0 ? this.rawCodeLines : this.fallbackRawLines;
+  @Monitor('contentKey', 'blockVersion', 'rawCode', 'lines', 'showLineNumbers', 'store.palette')
+  onCodeInputChanged(_mon: IMonitor): void {
+    if (this.isTextAttached) {
+      this.applyCodeStyledString(false);
+    }
   }
 
   @Computed
@@ -478,88 +503,59 @@ export struct CodeHighlightBox {
     if (this.lines.length > 0) {
       return this.lines.length;
     }
-    return this.effectiveRawLines.length;
+    if (this.rawCodeLines.length > 0) {
+      return this.rawCodeLines.length;
+    }
+    if (this.rawCode.length === 0) {
+      return 0;
+    }
+    let count = 1;
+    for (let i = 0; i < this.rawCode.length; i++) {
+      if (this.rawCode.charCodeAt(i) === 10) {
+        count += 1;
+      }
+    }
+    return count;
   }
 
-  @Computed
-  get codeSpans(): HighlightedRunSpan[] {
-    const out: HighlightedRunSpan[] = [];
-    if (this.lines.length > 0) {
-      for (let lIdx = 0; lIdx < this.lines.length; lIdx++) {
-        const ln = this.lines[lIdx];
-        if (this.showLineNumbers) {
-          const lineNo = ln.line_number > 0 ? ln.line_number : lIdx + 1;
-          out.push({
-            key: `ln_${lIdx}`,
-            text: `${lineNo.toString().padStart(3, ' ')}  `,
-            color: this.store.palette.fgMuted,
-            bold: false,
-            italic: false
-          });
-        }
-        for (let tIdx = 0; tIdx < ln.tokens.length; tIdx++) {
-          const tok: HighlightedTokenDto = ln.tokens[tIdx];
-          out.push({
-            key: `tok_${lIdx}_${tIdx}`,
-            text: tok.text,
-            color: adaptSyntaxColor(tok.fg_hex, this.store.palette),
-            bold: tok.bold,
-            italic: tok.italic
-          });
-        }
-        if (lIdx < this.lines.length - 1) {
-          out.push({
-            key: `nl_${lIdx}`,
-            text: '\n',
-            color: this.store.palette.fgPrimary,
-            bold: false,
-            italic: false
-          });
-        }
-      }
-      return out;
+  private applyCodeStyledString(force: boolean): void {
+    const isDark = this.store.palette.isDark;
+    const effectiveKey = this.contentKey.length > 0
+      ? this.contentKey
+      : `${this.language}:${this.rawCode.length}:${this.lines.length}:${this.blockVersion}`;
+    const sig = `${effectiveKey}|${isDark ? 1 : 0}|${this.showLineNumbers ? 1 : 0}`;
+    if (!force && sig === this.lastAppliedSig) {
+      return;
     }
-
-    const rawLines = this.effectiveRawLines;
-    for (let lIdx = 0; lIdx < rawLines.length; lIdx++) {
-      if (this.showLineNumbers) {
-        out.push({
-          key: `rln_${lIdx}`,
-          text: `${(lIdx + 1).toString().padStart(3, ' ')}  `,
-          color: this.store.palette.fgMuted,
-          bold: false,
-          italic: false
-        });
-      }
-      out.push({
-        key: `raw_${lIdx}`,
-        text: rawLines[lIdx],
-        color: this.store.palette.fgPrimary,
-        bold: false,
-        italic: false
-      });
-      if (lIdx < rawLines.length - 1) {
-        out.push({
-          key: `rnl_${lIdx}`,
-          text: '\n',
-          color: this.store.palette.fgPrimary,
-          bold: false,
-          italic: false
-        });
-      }
+    this.lastAppliedSig = sig;
+    const rawLines = this.lines.length > 0
+      ? []
+      : (this.rawCodeLines.length > 0
+          ? this.rawCodeLines
+          : (this.rawCode.length > 0 ? this.rawCode.split('\n') : []));
+    const styled = buildOrGetCodeStyledString(
+      this.contentKey,
+      this.lines,
+      rawLines,
+      isDark,
+      this.showLineNumbers
+    );
+    try {
+      this.textController.setStyledString(styled);
+    } catch (_err) {
+      // Re-applied cleanly in `Text.onAppear`.
     }
-    return out;
   }
 
   build() {
     Column() {
       Row({ space: OrbitTokens.SPACE_XS }) {
         Text(this.language.trim().length > 0 ? this.language.trim() : 'text')
-          .attributeModifier(orbitTextMono(this.store.palette.fgMuted, FontWeight.Medium))
+          .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted, FontWeight.Medium))
 
         if (this.displayedLineCount >= 8) {
           Text(`${this.displayedLineCount} lines`)
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
         }
 
         Blank()
@@ -569,17 +565,17 @@ export struct CodeHighlightBox {
             .attributeModifier(
               orbitTextMono(
                 this.showLineNumbers
-                  ? this.store.palette.fgPrimary
-                  : this.store.palette.fgMuted,
+                  ? ORBIT_COLOR.fgPrimary
+                  : ORBIT_COLOR.fgMuted,
                 FontWeight.Medium
               )
             )
         }
-        .width(OrbitTokens.HIT_COMPACT)
-        .height(OrbitTokens.HIT_COMPACT)
+        .width(OrbitTokens.CONTROL_PILL_MD)
+        .height(OrbitTokens.CONTROL_PILL_MD)
         .borderRadius(OrbitTokens.RADIUS_XS)
         .backgroundColor(
-          this.showLineNumbers ? this.store.palette.subtleSurface : Color.Transparent
+          this.showLineNumbers ? ORBIT_COLOR.subtleSurface : Color.Transparent
         )
         .accessibilityText(this.showLineNumbers ? 'Hide line numbers' : 'Show line numbers')
         .onClick(() => {
@@ -590,37 +586,31 @@ export struct CodeHighlightBox {
         OrbitCopyIconButton({
           content: this.rawCode,
           accessibilityLabel: $r('app.string.action_copy'),
-          buttonSize: OrbitTokens.HIT_COMPACT
+          buttonSize: OrbitTokens.CONTROL_PILL_MD
         })
       }
       .width('100%')
-      .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+      .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
       .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_XS })
       .alignItems(VerticalAlign.Center)
       .border({
         width: { bottom: OrbitTokens.HAIRLINE },
-        color: this.store.palette.hairline
+        color: ORBIT_COLOR.hairline
       })
 
       Scroll() {
         Column() {
-          Text() {
-            ForEach(
-              this.codeSpans,
-              (sp: HighlightedRunSpan) => {
-                Span(sp.text)
-                  .font(
-                    orbitSpanMonoFont(
-                      sp.bold ? FontWeight.Bold : FontWeight.Normal,
-                      sp.italic
-                    )
-                  )
-                  .fontColor(sp.color)
-              },
-              (sp: HighlightedRunSpan): string => sp.key
-            )
-          }
-          .copyOption(CopyOptions.LocalDevice)
+          Text(undefined, { controller: this.textController })
+            .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
+            .copyOption(CopyOptions.LocalDevice)
+            .onAppear(() => {
+              this.isTextAttached = true;
+              this.applyCodeStyledString(false);
+            })
+            .onDisAppear(() => {
+              this.isTextAttached = false;
+              this.lastAppliedSig = '';
+            })
         }
         .alignItems(HorizontalAlign.Start)
         .padding(OrbitTokens.SPACE_MD)
@@ -630,22 +620,128 @@ export struct CodeHighlightBox {
       .width('100%')
     }
     .width('100%')
-    .backgroundColor(this.store.palette.code)
+    .backgroundColor(ORBIT_COLOR.code)
     .borderRadius(OrbitTokens.RADIUS_MD)
     .border({
       width: OrbitTokens.HAIRLINE,
-      color: this.store.palette.hairline
+      color: ORBIT_COLOR.hairline
     })
     .clip(true)
   }
 }
 
 /**
- * Pure core-driven rich Markdown renderer.
- * Consumes `OrbitRichBlockModel[]` directly (with off-build DTO bridge for sheet callers),
- * uses `blockKey` for stable identity, renders native tables with sticky header + alignments,
- * grades LaTeX into inline Unicode text or single Lightbox capsules, and NEVER runs regex
- * Markdown parsing, `.split('\n')`, or FFI calls inside `build()`.
+ * Reusable standalone MathBlock card (shared between flattened `StreamStage` rows and `RichMarkdownView`).
+ */
+@ComponentV2
+export struct OrbitMathBlockCard {
+  @Param @Require block: OrbitRichBlockModel;
+
+  private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
+
+  build() {
+    if (this.block.mathUnicode.length > 0) {
+      Column({ space: OrbitTokens.SPACE_XS }) {
+        Row({ space: OrbitTokens.SPACE_XS }) {
+          Text('公式')
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+          Blank()
+          Button({ type: ButtonType.Capsule, stateEffect: true }) {
+            Row({ space: 4 }) {
+              Text('展开')
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.accentPrimary, FontWeight.Medium))
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_maximize_2'),
+                iconSize: 11,
+                iconColor: ORBIT_COLOR.accentPrimary
+              })
+            }
+            .alignItems(VerticalAlign.Center)
+          }
+          .height(OrbitTokens.CONTROL_PILL_SM)
+          .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
+          .backgroundColor(ORBIT_COLOR.subtleSurface)
+          .onClick(() => {
+            this.store.openMathLightbox(
+              this.block.mathTex.length > 0 ? this.block.mathTex : this.block.plainText,
+              this.block.mathMl,
+              this.store.palette.isDark
+            );
+          })
+        }
+        .width('100%')
+        .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_SM })
+        .alignItems(VerticalAlign.Center)
+
+        Scroll() {
+          Text(this.block.mathUnicode)
+            .attributeModifier(orbitTextMono(ORBIT_COLOR.fgPrimary))
+            .lineHeight(OrbitTokens.LINE_HEIGHT_CODE)
+            .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, bottom: OrbitTokens.SPACE_MD })
+            .copyOption(CopyOptions.LocalDevice)
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Auto)
+        .width('100%')
+      }
+      .width('100%')
+      .backgroundColor(ORBIT_COLOR.code)
+      .borderRadius(OrbitTokens.RADIUS_MD)
+      .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+      .clip(true)
+      .alignItems(HorizontalAlign.Start)
+    } else {
+      Button({ type: ButtonType.Normal, stateEffect: true }) {
+        Row({ space: OrbitTokens.SPACE_SM }) {
+          Text('公式')
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.accentPrimary, FontWeight.Bold))
+            .padding({
+              left: OrbitTokens.SPACE_SM,
+              right: OrbitTokens.SPACE_SM,
+              top: OrbitTokens.SPACE_XS,
+              bottom: OrbitTokens.SPACE_XS
+            })
+            .backgroundColor(ORBIT_COLOR.accentPrimarySoft)
+            .borderRadius(999)
+
+          Text(this.block.mathTex.length > 0 ? this.block.mathTex : 'Complex formula')
+            .attributeModifier(orbitTextMono(ORBIT_COLOR.fgSecondary))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
+
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_maximize_2'),
+            iconSize: 13,
+            iconColor: ORBIT_COLOR.accentPrimary
+          })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+      }
+      .width('100%')
+      .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 8, bottom: 8 })
+      .backgroundColor(ORBIT_COLOR.code)
+      .borderRadius(OrbitTokens.RADIUS_MD)
+      .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+      .accessibilityText($r('app.string.a11y_open_formula_lightbox'))
+      .onClick(() => {
+        this.store.openMathLightbox(
+          this.block.mathTex.length > 0 ? this.block.mathTex : this.block.plainText,
+          this.block.mathMl,
+          this.store.palette.isDark
+        );
+      })
+    }
+  }
+}
+
+/**
+ * Pure core-driven rich Markdown renderer used by modal sheets, agent cards, and subagent views.
+ * Main `StreamStage` flattens blocks directly into virtualized `ListItem` rows while sharing
+ * the exact same `OrbitPlainQuotableText`, `OrbitQuotableSpanText`, `CodeHighlightBox`,
+ * `MarkdownTableBox`, `OrbitMathBlockCard`, and `DiagramBlockView` primitives.
  */
 @ComponentV2
 export struct RichMarkdownView {
@@ -655,33 +751,6 @@ export struct RichMarkdownView {
   @Param turnIndex: number = 0;
 
   @Local private convertedDtoBlocks: OrbitRichBlockModel[] = [];
-  @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
-
-  private readonly fallbackQuoteEditMenu: EditMenuOptions = {
-    onCreateMenu: (menuItems: Array<TextMenuItem>): Array<TextMenuItem> => {
-      const out: Array<TextMenuItem> = [];
-      for (let i = 0; i < menuItems.length; i++) {
-        out.push(menuItems[i]);
-      }
-      out.push(QUOTE_TEXT_MENU_ITEM);
-      return out;
-    },
-    onMenuItemClick: (menuItem: TextMenuItem, textRange: TextRange): boolean => {
-      if (menuItem.id.equals(QUOTE_MENU_ITEM_ID)) {
-        const fullText = this.fallbackText;
-        const rawStart = textRange.start ?? 0;
-        const rawEnd = textRange.end ?? 0;
-        const s = Math.max(0, Math.min(rawStart, rawEnd));
-        const e = Math.min(fullText.length, Math.max(rawStart, rawEnd));
-        const selected = (e > s ? fullText.substring(s, e) : fullText).trim();
-        if (selected.length > 0) {
-          this.store.quoteAssistantReplyIntoComposer(selected, this.turnIndex);
-        }
-        return true;
-      }
-      return false;
-    }
-  };
 
   aboutToAppear(): void {
     this.rebuildDtoBlocksIfNeeded();
@@ -712,190 +781,129 @@ export struct RichMarkdownView {
   }
 
   @Builder
-  private renderMathBlock(blk: OrbitRichBlockModel) {
-    if (blk.mathUnicode.length > 0) {
-      Column({ space: OrbitTokens.SPACE_XS }) {
-        Row({ space: OrbitTokens.SPACE_XS }) {
-          Text('公式')
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
-          Blank()
-          Button({ type: ButtonType.Capsule, stateEffect: true }) {
-            Row({ space: 4 }) {
-              Text('展开')
-                .attributeModifier(orbitTextMeta(this.store.palette.accentPrimary, FontWeight.Medium))
-              SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
-                .fontSize(11)
-                .fontColor([this.store.palette.accentPrimary])
-            }
-            .alignItems(VerticalAlign.Center)
-          }
-          .height(OrbitTokens.CONTROL_PILL_SM)
-          .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
-          .backgroundColor(this.store.palette.subtleSurface)
-          .onClick(() => {
-            this.store.openMathLightbox(
-              blk.mathTex.length > 0 ? blk.mathTex : blk.plainText,
-              blk.mathMl,
-              this.store.palette.isDark
-            );
-          })
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-
-        Scroll() {
-          Text(blk.mathUnicode)
-            .attributeModifier(orbitTextMono(this.store.palette.fgPrimary))
-            .copyOption(CopyOptions.LocalDevice)
-        }
-        .scrollable(ScrollDirection.Horizontal)
-        .scrollBar(BarState.Off)
-        .width('100%')
-      }
-      .width('100%')
-      .padding(OrbitTokens.SPACE_MD)
-      .backgroundColor(this.store.palette.code)
-      .borderRadius(OrbitTokens.RADIUS_MD)
-      .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-      .alignItems(HorizontalAlign.Start)
+  private renderInlineBlockContent(
+    blk: OrbitRichBlockModel,
+    colorKind: InlineDefaultColorKind,
+    headingLevel: number
+  ) {
+    if (blk.isPlainSingleSpan) {
+      OrbitPlainQuotableText({
+        text: blk.renderedPlainText,
+        colorKind: colorKind,
+        headingLevel: headingLevel,
+        turnIndex: this.turnIndex
+      })
     } else {
-      // Complex block math (matrices, aligned equations, nested fractions, >4 KB): capsule -> Lightbox
-      Button({ type: ButtonType.Normal, stateEffect: true }) {
-        Row({ space: OrbitTokens.SPACE_SM }) {
-          Text('公式')
-            .attributeModifier(orbitTextMeta(this.store.palette.accentPrimary, FontWeight.Bold))
-            .padding({
-              left: OrbitTokens.SPACE_SM,
-              right: OrbitTokens.SPACE_SM,
-              top: OrbitTokens.SPACE_XS,
-              bottom: OrbitTokens.SPACE_XS
-            })
-            .backgroundColor(this.store.palette.accentPrimarySoft)
-            .borderRadius(999)
-
-          Text(blk.mathTex.length > 0 ? blk.mathTex : 'Complex formula')
-            .attributeModifier(orbitTextMono(this.store.palette.fgSecondary))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
-
-          SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
-            .fontSize(13)
-            .fontColor([this.store.palette.accentPrimary])
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-      }
-      .width('100%')
-      .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-      .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD, top: 8, bottom: 8 })
-      .backgroundColor(this.store.palette.code)
-      .borderRadius(OrbitTokens.RADIUS_MD)
-      .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-      .accessibilityText($r('app.string.a11y_open_formula_lightbox'))
-      .onClick(() => {
-        this.store.openMathLightbox(
-          blk.mathTex.length > 0 ? blk.mathTex : blk.plainText,
-          blk.mathMl,
-          this.store.palette.isDark
-        );
+      OrbitQuotableSpanText({
+        spans: blk.spans,
+        contentKey: blk.contentSig,
+        blockVersion: blk.blockVersion,
+        renderedPlainText: blk.renderedPlainText,
+        quoteMappings: blk.renderedQuoteMappings,
+        colorKind: colorKind,
+        headingLevel: headingLevel,
+        turnIndex: this.turnIndex
       })
     }
   }
 
   build() {
-    Column({ space: OrbitTokens.SPACE_SM }) {
+    Column({ space: 0 }) {
       if (this.activeBlocks.length > 0) {
         ForEach(
           this.activeBlocks,
-          (blk: OrbitRichBlockModel) => {
+          (blk: OrbitRichBlockModel, idx: number) => {
             if (blk.kind === 'heading') {
-              OrbitQuotableSpanText({
-                spans: blk.spans,
-                renderedPlainText: blk.renderedPlainText,
-                quoteMappings: blk.renderedQuoteMappings,
-                defaultColor: this.store.palette.fgPrimary,
-                headingLevel: blk.level > 0 ? blk.level : 2,
-                listPrefix: '',
-                turnIndex: this.turnIndex
-              })
+              Column() {
+                this.renderInlineBlockContent(blk, 'primary', blk.level > 0 ? blk.level : 2)
+              }
+              .width('100%')
+              .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
             } else if (blk.kind === 'paragraph') {
-              OrbitQuotableSpanText({
-                spans: blk.spans,
-                renderedPlainText: blk.renderedPlainText,
-                quoteMappings: blk.renderedQuoteMappings,
-                defaultColor: this.store.palette.fgPrimary,
-                headingLevel: 0,
-                listPrefix: '',
-                turnIndex: this.turnIndex
-              })
+              Column() {
+                this.renderInlineBlockContent(blk, 'primary', 0)
+              }
+              .width('100%')
+              .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
             } else if (blk.kind === 'list_item') {
               if (blk.checked !== null) {
                 Row({ space: OrbitTokens.SPACE_SM }) {
-                  SymbolGlyph(
-                    blk.checked === true
-                      ? $r('sys.symbol.checkmark_square_fill')
-                      : $r('sys.symbol.square')
-                  )
-                    .fontSize(15)
-                    .fontColor([
-                      blk.checked === true
-                        ? this.store.palette.statusDirect
-                        : this.store.palette.fgMuted
-                    ])
-                    .margin({ top: OrbitTokens.SPACE_MICRO })
+                  OrbitIcon({
+                    icon: blk.checked === true
+                      ? $r('app.media.ic_lucide_square_check')
+                      : $r('app.media.ic_lucide_square'),
+                    iconSize: 15,
+                    iconColor: blk.checked === true
+                      ? ORBIT_COLOR.statusDirect
+                      : ORBIT_COLOR.fgMuted
+                  })
+                    .margin({ top: 4 })
 
                   Column() {
-                    OrbitQuotableSpanText({
-                      spans: blk.spans,
-                      renderedPlainText: blk.renderedPlainText,
-                      quoteMappings: blk.renderedQuoteMappings,
-                      defaultColor: blk.checked === true
-                        ? this.store.palette.fgMuted
-                        : this.store.palette.fgPrimary,
-                      headingLevel: 0,
-                      listPrefix: '',
-                      turnIndex: this.turnIndex
-                    })
+                    this.renderInlineBlockContent(blk, blk.checked === true ? 'muted' : 'primary', 0)
                   }
                   .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
                 }
                 .width('100%')
+                .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
+                .padding({ left: Math.min(4, Math.max(0, blk.depth)) * OrbitTokens.SPACE_LG })
+                .alignItems(VerticalAlign.Top)
+              } else if (blk.ordered) {
+                Row({ space: 6 }) {
+                  Text(`${blk.listIndex}.`)
+                    .fontSize(OrbitTokens.FONT_BODY)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(ORBIT_COLOR.fgMuted)
+                    .lineHeight(OrbitTokens.LINE_HEIGHT_PROSE)
+                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
+                    .constraintSize({ minWidth: 18 })
+                    .textAlign(TextAlign.End)
+                    .flexShrink(0)
+
+                  Column() {
+                    this.renderInlineBlockContent(blk, 'primary', 0)
+                  }
+                  .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
+                }
+                .width('100%')
+                .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
                 .padding({ left: Math.min(4, Math.max(0, blk.depth)) * OrbitTokens.SPACE_LG })
                 .alignItems(VerticalAlign.Top)
               } else {
-                Column() {
-                  OrbitQuotableSpanText({
-                    spans: blk.spans,
-                    renderedPlainText: blk.renderedPlainText,
-                    quoteMappings: blk.renderedQuoteMappings,
-                    defaultColor: this.store.palette.fgPrimary,
-                    headingLevel: 0,
-                    listPrefix: blk.ordered ? `${blk.listIndex}.  ` : '•  ',
-                    turnIndex: this.turnIndex
-                  })
+                Row({ space: 6 }) {
+                  Text('•') // i18n-ignore
+                    .fontSize(OrbitTokens.FONT_BODY)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(ORBIT_COLOR.fgMuted)
+                    .lineHeight(OrbitTokens.LINE_HEIGHT_PROSE)
+                    .maxFontScale(OrbitTokens.MAX_FONT_SCALE_BODY)
+                    .width(12)
+                    .textAlign(TextAlign.Center)
+                    .flexShrink(0)
+
+                  Column() {
+                    this.renderInlineBlockContent(blk, 'primary', 0)
+                  }
+                  .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
                 }
                 .width('100%')
+                .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
                 .padding({ left: Math.min(4, Math.max(0, blk.depth)) * OrbitTokens.SPACE_LG })
-                .alignItems(HorizontalAlign.Start)
+                .alignItems(VerticalAlign.Top)
               }
             } else if (blk.kind === 'block_quote') {
               Row() {
-                OrbitQuotableSpanText({
-                  spans: blk.spans,
-                  renderedPlainText: blk.renderedPlainText,
-                  quoteMappings: blk.renderedQuoteMappings,
-                  defaultColor: this.store.palette.fgSecondary,
-                  headingLevel: 0,
-                  listPrefix: '',
-                  turnIndex: this.turnIndex
-                })
+                this.renderInlineBlockContent(blk, 'secondary', 0)
               }
               .width('100%')
-              .padding({ left: OrbitTokens.SPACE_MD, top: OrbitTokens.SPACE_MICRO, bottom: OrbitTokens.SPACE_MICRO })
+              .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
+              .padding({ left: OrbitTokens.SPACE_MD, top: 2, bottom: 2 })
               .border({
-                width: { left: 3 },
-                color: this.store.palette.borderDefault
+                width: { left: 2.5 },
+                color: ORBIT_COLOR.borderStrong
               })
             } else if (blk.kind === 'code_block') {
               if (blk.diagramKind.length > 0) {
@@ -904,15 +912,20 @@ export struct RichMarkdownView {
                   diagramLanguage: blk.language,
                   diagramSource: blk.rawCode,
                   diagramRawCodeLines: blk.rawCodeLines,
-                  diagramLines: blk.codeLines
+                  diagramLines: blk.codeLines,
+                  diagramContentKey: blk.contentSig
                 })
+                  .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
               } else {
                 CodeHighlightBox({
                   language: blk.language,
                   rawCode: blk.rawCode,
                   rawCodeLines: blk.rawCodeLines,
-                  lines: blk.codeLines
+                  lines: blk.codeLines,
+                  contentKey: blk.contentSig,
+                  blockVersion: blk.blockVersion
                 })
+                  .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
               }
             } else if (blk.kind === 'table') {
               MarkdownTableBox({
@@ -922,23 +935,26 @@ export struct RichMarkdownView {
                 contentVersion: blk.tableContentVersion,
                 alignments: blk.tableAlignments
               })
+                .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
             } else if (blk.kind === 'math_block') {
-              this.renderMathBlock(blk)
+              OrbitMathBlockCard({ block: blk })
+                .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
             } else if (blk.kind === 'horizontal_rule') {
               Divider()
-                .color(this.store.palette.hairline)
+                .color(ORBIT_COLOR.hairline)
                 .strokeWidth(OrbitTokens.HAIRLINE)
-                .margin({ top: OrbitTokens.SPACE_XS, bottom: OrbitTokens.SPACE_XS })
+                .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx), bottom: OrbitTokens.SPACE_XS })
             }
           },
           (blk: OrbitRichBlockModel): string => blk.blockKey
         )
       } else if (this.fallbackText.trim().length > 0) {
-        Text(this.fallbackText)
-          .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
-          .width('100%')
-          .copyOption(CopyOptions.LocalDevice)
-          .editMenuOptions(this.fallbackQuoteEditMenu)
+        OrbitPlainQuotableText({
+          text: this.fallbackText,
+          colorKind: 'primary',
+          headingLevel: 0,
+          turnIndex: this.turnIndex
+        })
       }
     }
     .width('100%')

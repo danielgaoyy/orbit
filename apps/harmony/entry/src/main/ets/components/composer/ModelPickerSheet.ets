@@ -19,6 +19,7 @@ import {
   orbitTextMeta,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
+import { OrbitIcon } from '../common/OrbitCommonControls';
 
 @ComponentV2
 export struct OrbitProviderBrandIcon {
@@ -265,10 +266,11 @@ export struct ModelPickerSheet {
           .maxLines(1)
         Blank()
         Button({ type: ButtonType.Circle, stateEffect: true }) {
-          SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-            .fontSize(14)
-            .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-            .fontColor([this.store.palette.iconSecondary])
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_refresh_cw'),
+            iconSize: 14,
+            iconColor: this.store.palette.iconSecondary
+          })
         }
         .width(OrbitTokens.CONTROL_PILL_MD)
         .height(OrbitTokens.CONTROL_PILL_MD)
@@ -315,10 +317,11 @@ export struct ModelPickerSheet {
                   .alignItems(VerticalAlign.Center)
 
                   if (this.isSelectedModel(spec)) {
-                    SymbolGlyph($r('sys.symbol.checkmark'))
-                      .fontSize(15)
-                      .renderingStrategy(SymbolRenderingStrategy.SINGLE)
-                      .fontColor([this.store.palette.accentPrimary])
+                    OrbitIcon({
+                      icon: $r('app.media.ic_lucide_check'),
+                      iconSize: 15,
+                      iconColor: this.store.palette.accentPrimary
+                    })
                   }
                 }
                 .width('100%')

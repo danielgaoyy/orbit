@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { UIContext } from '@kit.ArkUI';
+import { UIContext, UIUtils } from '@kit.ArkUI';
 import { util } from '@kit.ArkTS';
 import {
   AcpAgentAvailabilityDto,
@@ -147,6 +147,7 @@ import {
   formatModeLabel,
   gitStatusMayHaveDiffForSlot,
   hasBoardCasConflict,
+  isHostConnectionOnline,
   isSubagentSettledStatus,
   isWorkspaceFileEditable,
   modelSupportsFastMode,
@@ -158,7 +159,8 @@ import {
   resolveAuthoritativeProjectWorkspaces,
   resolveSubagentActualHostId,
   resolveSubagentDirectParentAgentId,
-  resolveSubagentDirectParentHostId
+  resolveSubagentDirectParentHostId,
+  shouldConnectHostOnRefresh
 } from './OrbitTypes';
 import {
   LIGHT_PALETTE,
@@ -176,6 +178,8 @@ import {
   ServerQueueItemSyncState,
   buildCrossDeviceUniqueQueueId,
   generateRandomHexNonce,
+  isAgentBackgroundWaiting,
+  isAgentForegroundRunning,
   reconcileServerQueueMirrorItem,
   resolvePromptDispatchMode,
   rollbackQueueOrderPreservingNewItems,
@@ -221,6 +225,7 @@ import {
   OrbitStageTurnModel,
   OrbitTimelineItemModel
 } from './viewmodels/OrbitStageModels';
+import { OrbitStageRow } from './viewmodels/OrbitStageRows';
 import { OrbitFleetStore } from './stores/OrbitFleetStore';
 import {
   OrbitBriefingAppliedCallback,
@@ -306,6 +311,38 @@ import {
 } from './OrbitDeviceBridge';
 
 const EMPTY_STAGE_TURNS: OrbitStageTurnModel[] = [];
+const EMPTY_STAGE_ROWS: OrbitStageRow[] = [];
+
+function agentCardsEquivalent(a: AgentCardDto | null, b: AgentCardDto | null): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a === null || b === null) {
+    return false;
+  }
+  return (
+    a.agent_id === b.agent_id &&
+    a.workspace_id === b.workspace_id &&
+    a.cwd === b.cwd &&
+    a.title === b.title &&
+    a.provider === b.provider &&
+    a.model === b.model &&
+    a.effort === b.effort &&
+    a.fast_mode === b.fast_mode &&
+    a.mode === b.mode &&
+    a.status.state === b.status.state &&
+    a.status_label === b.status_label &&
+    a.is_running === b.is_running &&
+    a.has_background_tasks === b.has_background_tasks &&
+    a.has_armed_timers === b.has_armed_timers &&
+    a.has_running_subagents === b.has_running_subagents &&
+    a.is_awaiting_permission === b.is_awaiting_permission &&
+    a.archived_at_rfc3339 === b.archived_at_rfc3339 &&
+    a.is_pinned === b.is_pinned &&
+    a.is_unread === b.is_unread &&
+    (a.queued_prompts?.length ?? 0) === (b.queued_prompts?.length ?? 0)
+  );
+}
 const EMPTY_TIMELINE_MODELS: OrbitTimelineItemModel[] = [];
 const EMPTY_DIFF_FILES: DiffFileDto[] = [];
 const EMPTY_PLAN_STEPS: SessionPlanStepDto[] = [];
@@ -761,6 +798,7 @@ export class OrbitHarmonyStore {
   private briefingDismissedByUserForPaKey: string = '';
   private automationsRefreshSeq: number = 0;
   private sideQuestionGen: number = 0;
+  private readonly lastMarkedSeenSeqByScope: Map<string, number> = new Map<string, number>();
 
   // Domain Stores (composition root)
   public readonly stageStore: OrbitStageStore = new OrbitStageStore();
@@ -823,6 +861,8 @@ export class OrbitHarmonyStore {
   @Trace public safeLeftVp: number = 0;
   @Trace public safeRightVp: number = 0;
   @Trace public keyboardHeightVp: number = 0;
+  private boundUiContext: UIContext | null = null;
+  private lastKeyboardShowAtMs: number = 0;
 
   // Composer model popover visibility (non-sheet popup anchored to OmniComposer)
   private diffInspectorOpenedByUser: boolean = false;
@@ -876,6 +916,7 @@ export class OrbitHarmonyStore {
 
   // PR-3 Stage & Composer State (Clock, Occupancy, Goal Shelf)
   @Trace public liveClockSec: number = Math.floor(Date.now() / 1000);
+  @Trace public liveClockMin: number = Math.floor(Date.now() / 60000);
   @Trace public dismissedGoalIds: string[] = [];
   @Trace public contextOccupancy: ContextOccupancyBreakdownDto | null = null;
   @Trace public contextOccupancyHostId: string = '';
@@ -1728,6 +1769,12 @@ export class OrbitHarmonyStore {
       : EMPTY_STAGE_TURNS;
   }
 
+  public get stageRows(): OrbitStageRow[] {
+    return this.stageStore.activeSession !== null
+      ? this.stageStore.activeSession.stageRows
+      : EMPTY_STAGE_ROWS;
+  }
+
   public get pendingPermissions(): OrbitTimelineItemModel[] {
     return this.stageStore.activeSession !== null
       ? this.stageStore.activeSession.pendingPermissions
@@ -1850,6 +1897,7 @@ export class OrbitHarmonyStore {
   }
 
   public bindUIContext(ctx: UIContext | null): void {
+    this.boundUiContext = ctx;
     this.eventScheduler.bindUIContext(ctx);
   }
 
@@ -2501,10 +2549,59 @@ export class OrbitHarmonyStore {
   ): void {
     this.safeTopVp = Math.max(0, Math.round(topVp));
     this.safeBottomVp = Math.max(0, Math.round(bottomVp));
-    this.keyboardHeightVp = Math.max(0, Math.round(keyboardVp));
+    const nextKeyboardVp = Math.max(0, Math.round(keyboardVp));
+    if (this.keyboardHeightVp === 0 && nextKeyboardVp > 0) {
+      this.lastKeyboardShowAtMs = Date.now();
+    } else if (nextKeyboardVp === 0) {
+      this.lastKeyboardShowAtMs = 0;
+    }
+    this.keyboardHeightVp = nextKeyboardVp;
     this.safeLeftVp = Math.max(0, Math.round(leftVp));
     this.safeRightVp = Math.max(0, Math.round(rightVp));
     this.shellStore.updateHorizontalInsets(this.safeLeftVp, this.safeRightVp);
+  }
+
+  public updateKeyboardAvoidance(keyboardVp: number, animParam: AnimateParam | null): void {
+    const nextHeight = Math.max(0, Math.round(keyboardVp));
+    if (nextHeight === this.keyboardHeightVp) {
+      return;
+    }
+    if (this.keyboardHeightVp === 0 && nextHeight > 0) {
+      this.lastKeyboardShowAtMs = Date.now();
+    } else if (nextHeight === 0) {
+      this.lastKeyboardShowAtMs = 0;
+    }
+    const shouldAnimate =
+      !this.reducedMotion &&
+      animParam !== null &&
+      this.boundUiContext !== null &&
+      !(animParam.duration === 0 && animParam.curve === Curve.Linear);
+    if (shouldAnimate && this.boundUiContext !== null && animParam !== null) {
+      // Flush any queued ArkUI V2 updates before entering animateTo so the start geometry is
+      // settled, then apply keyboardHeightVp synchronously inside animateTo via UIUtils.applySync
+      // so the entire layout subtree (Stage, Composer dock, Sidebar, Briefing, SidePanel) animates
+      // together in one 120Hz RenderService transaction.
+      try {
+        UIUtils.flushUIUpdates();
+      } catch (_flushErr) {
+        // Fallback when called outside normal flush context
+      }
+      this.boundUiContext.animateTo(animParam, () => {
+        try {
+          UIUtils.applySync(() => {
+            this.keyboardHeightVp = nextHeight;
+          });
+        } catch (_syncErr) {
+          this.keyboardHeightVp = nextHeight;
+        }
+      });
+      return;
+    }
+    this.keyboardHeightVp = nextHeight;
+  }
+
+  public canDismissKeyboardOnTap(): boolean {
+    return this.keyboardHeightVp > 0 && (Date.now() - this.lastKeyboardShowAtMs) >= 320;
   }
 
   public setReducedMotion(enabled: boolean): void {
@@ -2864,6 +2961,9 @@ export class OrbitHarmonyStore {
   }
 
   public handlePageBackPress(): boolean {
+    if (this.shellStore.tryConsumeFullScreenSubpageBack()) {
+      return true;
+    }
     if (this.shellStore.isModalSheetPresented) {
       this.shellStore.closeModal();
       return true;
@@ -3542,7 +3642,10 @@ export class OrbitHarmonyStore {
     this.reloadHostAsync(hostId, autoSelectFirstAgent);
     this.refreshSidebarAsync();
     if (this.bridge !== null) {
-      this.bridge.connectHost(hostId);
+      const hostState = this.resolveHostConnectionState(hostId);
+      if (shouldConnectHostOnRefresh(hostState)) {
+        this.bridge.connectHost(hostId);
+      }
       this.bridge.refreshHost(hostId);
       this.bridge.refreshQuotas(hostId);
       this.bridge.refreshProviderModels(hostId, false);
@@ -4359,7 +4462,26 @@ export class OrbitHarmonyStore {
       if (!sameSession) {
         this.loadDraftExtrasForScope(hostId, agentId);
       }
-      this.stageStore.activateSession(hostId, agentId);
+      const activatedSession = this.stageStore.activateSession(hostId, agentId);
+      const eagerAgent =
+        this.findAgentCardOnHost(hostId, agentId) ??
+        (activatedSession !== null ? activatedSession.agent : null);
+      if (eagerAgent !== null) {
+        this.currentAgent = eagerAgent;
+        if (
+          eagerAgent.cwd.trim().length > 0 &&
+          (this.activeCwd !== eagerAgent.cwd || this.activeCwdHostId !== hostId.trim())
+        ) {
+          this.activeCwd = eagerAgent.cwd;
+          const activeHost = hostId.trim();
+          if (activeHost.length > 0) {
+            this.hostActiveCwdMap.set(activeHost, eagerAgent.cwd);
+            this.activeCwdHostId = activeHost;
+          }
+        }
+      } else if (this.currentAgent !== null && this.currentAgent.agent_id !== agentId) {
+        this.currentAgent = null;
+      }
       this.sidePanelStore.switchScope(hostId, agentId);
     }
     // Unified PA visit & Briefing presentation lifecycle across ALL session navigation entries
@@ -4474,7 +4596,10 @@ export class OrbitHarmonyStore {
         prevAgent.provider !== delta.agent.provider ||
         prevAgent.model !== delta.agent.model ||
         prevAgent.effort !== delta.agent.effort;
-      this.currentAgent = delta.agent;
+      const agentCardChanged = !agentCardsEquivalent(prevAgent, delta.agent);
+      if (agentCardChanged) {
+        this.currentAgent = delta.agent;
+      }
       if (this.activeCwd !== delta.agent.cwd || this.activeCwdHostId !== this.selectedHostId.trim()) {
         this.activeCwd = delta.agent.cwd;
         const activeHost = this.selectedHostId.trim();
@@ -4517,12 +4642,18 @@ export class OrbitHarmonyStore {
         this.composerFastMode = nextFast;
       }
       if (!this.isNewSessionDraft && this.selectedAgentId === delta.agent.agent_id) {
-        this.bridge.markAgentSeen(
-          this.selectedHostId,
-          delta.agent.agent_id,
-          Math.max(delta.agent.latest_seq, delta.latest_seq)
-        );
-        if (!delta.agent.is_running) {
+        const seenScope = `${this.selectedHostId}::${delta.agent.agent_id}`;
+        const nextSeenSeq = Math.max(delta.agent.latest_seq, delta.latest_seq);
+        const prevSeenSeq = this.lastMarkedSeenSeqByScope.get(seenScope) ?? -1;
+        if (nextSeenSeq > prevSeenSeq) {
+          this.lastMarkedSeenSeqByScope.set(seenScope, nextSeenSeq);
+          this.bridge.markAgentSeen(
+            this.selectedHostId,
+            delta.agent.agent_id,
+            nextSeenSeq
+          );
+        }
+        if (!delta.agent.is_running && (agentCardChanged || nextSeenSeq > prevSeenSeq)) {
           this.refreshSidebarAsync();
           void this.refreshContextOccupancy();
         }
@@ -4544,7 +4675,12 @@ export class OrbitHarmonyStore {
       this.dispatchLocalNotificationPayloads(stagePayloads);
       this.drainQueuedPromptsForAgentIfIdle(this.selectedHostId, delta.agent);
     } else if (!this.isNewSessionDraft && this.selectedAgentId.length > 0) {
-      this.bridge.markAgentSeen(this.selectedHostId, this.selectedAgentId, delta.latest_seq);
+      const seenScope = `${this.selectedHostId}::${this.selectedAgentId}`;
+      const prevSeenSeq = this.lastMarkedSeenSeqByScope.get(seenScope) ?? -1;
+      if (delta.latest_seq > prevSeenSeq) {
+        this.lastMarkedSeenSeqByScope.set(seenScope, delta.latest_seq);
+        this.bridge.markAgentSeen(this.selectedHostId, this.selectedAgentId, delta.latest_seq);
+      }
     }
     this.syncLiveClockState();
   }
@@ -6248,20 +6384,24 @@ export class OrbitHarmonyStore {
     if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
       return false;
     }
-    if (this.currentAgent !== null) {
+    const agent = this.currentAgent ?? this.stageStore.activeSession?.agent ?? null;
+    if (agent !== null) {
       if (
-        this.currentAgent.is_awaiting_permission ||
-        this.currentAgent.status.state === 'awaiting_permission'
+        agent.is_awaiting_permission ||
+        agent.status.state === 'awaiting_permission'
       ) {
         return false;
       }
       if (
-        this.currentAgent.is_running ||
-        this.currentAgent.status.state === 'running' ||
-        this.currentAgent.status.state === 'initializing'
+        isAgentForegroundRunning(agent.is_running, agent.has_background_tasks, agent.status_label) ||
+        agent.status.state === 'initializing'
       ) {
         return true;
       }
+      if (isAgentBackgroundWaiting(agent.has_background_tasks, agent.status_label)) {
+        return false;
+      }
+      return false;
     }
     if (this.stageStore.activeTurnKey.length > 0) {
       return !this.isActiveAgentAwaitingPermission();
@@ -6270,6 +6410,64 @@ export class OrbitHarmonyStore {
     for (let i = 0; i < turns.length; i++) {
       if (turns[i].hasActiveItem) {
         return !this.isActiveAgentAwaitingPermission();
+      }
+    }
+    return false;
+  }
+
+  public canForkCurrentSessionInWorktree(): boolean {
+    if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
+      return false;
+    }
+    const agent = this.currentAgent ?? this.stageStore.activeSession?.agent ?? null;
+    const detail = this.currentHostDetail;
+    let activeWs: WorkspaceDto | null = null;
+    if (detail !== null && agent !== null && agent.workspace_id.length > 0) {
+      for (let i = 0; i < detail.workspaces.length; i++) {
+        if (detail.workspaces[i].workspace_id === agent.workspace_id) {
+          activeWs = detail.workspaces[i];
+          break;
+        }
+      }
+    }
+    if (
+      activeWs !== null &&
+      ((activeWs.git_branch !== null && activeWs.git_branch.trim().length > 0) ||
+        activeWs.is_worktree === true)
+    ) {
+      return true;
+    }
+    const targetCwd =
+      activeWs !== null && activeWs.cwd.trim().length > 0
+        ? activeWs.cwd
+        : (agent !== null && agent.cwd.trim().length > 0 ? agent.cwd : this.activeCwd);
+    if (this.resolveWorkspaceBranch(targetCwd).length > 0) {
+      return true;
+    }
+    if (detail !== null && targetCwd.trim().length > 0) {
+      for (let i = 0; i < detail.discovered_projects.length; i++) {
+        const dp = detail.discovered_projects[i];
+        if (dp.is_git_repo && cwdPathsEquivalent(dp.path, targetCwd)) {
+          return true;
+        }
+      }
+    }
+    const sidebar = this.fleetStore.sidebarView;
+    if (sidebar !== null) {
+      for (let i = 0; i < sidebar.projects.length; i++) {
+        const proj = sidebar.projects[i];
+        if (
+          proj.host_id !== this.selectedHostId ||
+          proj.git_branch === null ||
+          proj.git_branch.trim().length === 0
+        ) {
+          continue;
+        }
+        for (let j = 0; j < proj.conversations.length; j++) {
+          if (proj.conversations[j].agent.agent_id === this.selectedAgentId) {
+            return true;
+          }
+        }
       }
     }
     return false;
@@ -7303,23 +7501,153 @@ export class OrbitHarmonyStore {
 
   // Native Pull-to-Refresh Actions
 
+  public pullRefreshSettleMs: number = 220;
+
+  private resolveHostConnectionState(hostId: string): string {
+    const clean = hostId.trim();
+    if (clean.length === 0) {
+      return '';
+    }
+    for (let i = 0; i < this.hosts.length; i++) {
+      if (this.hosts[i].host_id === clean) {
+        return typeof this.hosts[i].connection_state === 'string'
+          ? this.hosts[i].connection_state
+          : '';
+      }
+    }
+    const cachedDetail = this.fleetStore.getCachedHostDetail(clean);
+    if (cachedDetail !== null) {
+      return typeof cachedDetail.host.connection_state === 'string'
+        ? cachedDetail.host.connection_state
+        : '';
+    }
+    if (this.currentHostDetail !== null && this.currentHostDetail.host.host_id === clean) {
+      return typeof this.currentHostDetail.host.connection_state === 'string'
+        ? this.currentHostDetail.host.connection_state
+        : '';
+    }
+    return '';
+  }
+
+  private async reloadFleetAndApplyAsync(): Promise<void> {
+    if (this.bridge === null) {
+      return;
+    }
+    try {
+      const snap = await this.fleetStore.reloadFleetAsync();
+      if (snap !== null) {
+        this.onFleetOverviewLoaded(snap);
+      }
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'reloadFleetAndApplyAsync failed', err as Object);
+    }
+  }
+
+  private async reloadHostAndApplyAsync(
+    hostId: string,
+    autoSelectFirstAgent: boolean = true
+  ): Promise<void> {
+    if (this.bridge === null || hostId.length === 0) {
+      return;
+    }
+    const goalReadStart = this.snapshotGoalReadStartForHost(hostId);
+    try {
+      const detail = await this.fleetStore.reloadHostAsync(hostId);
+      if (detail === null) {
+        return;
+      }
+      this.applyReplacedOptimisticMappings(hostId, detail);
+      if (hostId === this.selectedHostId) {
+        this.onHostDetailLoaded(hostId, detail, autoSelectFirstAgent, goalReadStart);
+      }
+      if (this.isHostVisibleInSidePanel(hostId)) {
+        this.panelDataRevision += 1;
+      }
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'reloadHostAndApplyAsync failed', err as Object);
+    }
+  }
+
+  private async waitPullRefreshSettleAsync(): Promise<void> {
+    const delayMs = this.pullRefreshSettleMs;
+    if (delayMs <= 0) {
+      return;
+    }
+    await new Promise<void>((resolve: () => void): void => {
+      setTimeout((): void => {
+        resolve();
+      }, delayMs);
+    });
+  }
+
+  private dispatchStagePullRefresh(hostId: string, agentId: string, hostState: string): void {
+    if (this.bridge === null || hostId.length === 0) {
+      return;
+    }
+    if (shouldConnectHostOnRefresh(hostState)) {
+      try {
+        this.bridge.connectHost(hostId);
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'pullRefreshStage connectHost failed', err as Object);
+      }
+      return;
+    }
+    if (!isHostConnectionOnline(hostState)) {
+      // Host is already connecting; let the in-flight handshake finish undisturbed.
+      return;
+    }
+    try {
+      this.bridge.refreshHost(hostId);
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'pullRefreshStage host refresh failed', err as Object);
+    }
+    if (agentId.length > 0 && !this.isNewSessionDraft) {
+      try {
+        this.bridge.openAgentTimeline(hostId, agentId);
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'pullRefreshStage timeline open failed', err as Object);
+      }
+    }
+    this.refreshGitReview(
+      this.gitStagedMode,
+      this.gitSelectedPath.length > 0 ? this.gitSelectedPath : null
+    );
+    try {
+      this.bridge.fetchWorkspaceFiles(hostId, this.activeCwd);
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'pullRefreshStage workspace files failed', err as Object);
+    }
+  }
+
   public async pullRefreshFleetAsync(): Promise<void> {
     this.triggerHaptic('selection');
     if (this.bridge === null) {
       return;
     }
     try {
-      this.bridge.connectAllHosts();
-      for (let i = 0; i < this.hosts.length; i++) {
+      await this.reloadFleetAndApplyAsync();
+      const snapshotHosts = this.hosts.slice();
+      let dispatchedAny = false;
+      for (let i = 0; i < snapshotHosts.length; i++) {
+        const host = snapshotHosts[i];
         try {
-          this.bridge.refreshHost(this.hosts[i].host_id);
+          if (shouldConnectHostOnRefresh(host.connection_state)) {
+            this.bridge.connectHost(host.host_id);
+            dispatchedAny = true;
+          } else if (isHostConnectionOnline(host.connection_state)) {
+            this.bridge.refreshHost(host.host_id);
+            dispatchedAny = true;
+          }
         } catch (err) {
-          orbitLogWarn('OrbitStore', 'pullRefreshFleetAsync refreshHost failed', err as Object);
+          orbitLogWarn('OrbitStore', 'pullRefreshFleetAsync host sync failed', err as Object);
         }
       }
-      await this.reloadFleetAsync();
+      if (dispatchedAny) {
+        await this.waitPullRefreshSettleAsync();
+      }
+      await this.reloadFleetAndApplyAsync();
       if (this.selectedHostId.length > 0) {
-        await this.reloadHostAsync(this.selectedHostId);
+        await this.reloadHostAndApplyAsync(this.selectedHostId);
       }
     } catch (err) {
       orbitLogWarn('OrbitStore', 'pullRefreshFleetAsync failed', err as Object);
@@ -7327,14 +7655,31 @@ export class OrbitHarmonyStore {
   }
 
   public async pullRefreshStageAsync(): Promise<void> {
-    this.pullRefreshStage();
+    this.triggerHaptic('selection');
     if (this.bridge === null) {
       return;
     }
     try {
-      await this.reloadFleetAsync();
-      if (this.selectedHostId.length > 0) {
-        await this.reloadHostAsync(this.selectedHostId);
+      await this.reloadFleetAndApplyAsync();
+      const targetHostId = this.selectedHostId;
+      const targetAgentId = this.selectedAgentId;
+      if (targetHostId.length === 0) {
+        return;
+      }
+      const hostState = this.resolveHostConnectionState(targetHostId);
+      this.dispatchStagePullRefresh(targetHostId, targetAgentId, hostState);
+      await this.waitPullRefreshSettleAsync();
+      await this.reloadFleetAndApplyAsync();
+      if (this.selectedHostId === targetHostId) {
+        await this.reloadHostAndApplyAsync(targetHostId);
+        if (
+          targetAgentId.length > 0 &&
+          !this.isNewSessionDraft &&
+          this.selectedAgentId === targetAgentId
+        ) {
+          this.reloadStage();
+        }
+        this.reloadWorkspaceFiles();
       }
     } catch (err) {
       orbitLogWarn('OrbitStore', 'pullRefreshStageAsync failed', err as Object);
@@ -7348,29 +7693,11 @@ export class OrbitHarmonyStore {
     }
     this.reloadFleet();
     if (this.selectedHostId.length > 0) {
-      try {
-        this.bridge.connectHost(this.selectedHostId);
-        this.bridge.refreshHost(this.selectedHostId);
-      } catch (err) {
-        orbitLogWarn('OrbitStore', 'pullRefreshStage host refresh failed', err as Object);
-      }
+      const hostState = this.resolveHostConnectionState(this.selectedHostId);
+      this.dispatchStagePullRefresh(this.selectedHostId, this.selectedAgentId, hostState);
       this.reloadHost(this.selectedHostId);
-      if (this.selectedAgentId.length > 0) {
-        try {
-          this.bridge.openAgentTimeline(this.selectedHostId, this.selectedAgentId);
-        } catch (err) {
-          orbitLogWarn('OrbitStore', 'pullRefreshStage timeline open failed', err as Object);
-        }
+      if (this.selectedAgentId.length > 0 && !this.isNewSessionDraft) {
         this.reloadStage();
-      }
-      this.refreshGitReview(
-        this.gitStagedMode,
-        this.gitSelectedPath.length > 0 ? this.gitSelectedPath : null
-      );
-      try {
-        this.bridge.fetchWorkspaceFiles(this.selectedHostId, this.activeCwd);
-      } catch (err) {
-        orbitLogWarn('OrbitStore', 'pullRefreshStage workspace files failed', err as Object);
       }
       this.reloadWorkspaceFiles();
     }
@@ -7381,6 +7708,18 @@ export class OrbitHarmonyStore {
     const targetHost = this.resolvedDiffHostId();
     const targetCwd = this.resolvedDiffCwd();
     if (this.bridge === null || targetHost.length === 0) {
+      return;
+    }
+    const hostState = this.resolveHostConnectionState(targetHost);
+    if (shouldConnectHostOnRefresh(hostState)) {
+      try {
+        this.bridge.connectHost(targetHost);
+      } catch (err) {
+        orbitLogWarn('OrbitStore', 'pullRefreshGitReview connectHost failed', err as Object);
+      }
+      return;
+    }
+    if (!isHostConnectionOnline(hostState)) {
       return;
     }
     try {
@@ -9615,14 +9954,18 @@ export class OrbitHarmonyStore {
 
   public loadOlderHistory(): number {
     const active = this.stageStore.activeSession;
-    if (active === null || active.loadingOlder) {
+    if (active === null) {
       return 0;
     }
-    const inserted = this.stageStore.loadOlder(active);
-    if (inserted > 0) {
-      this.triggerHapticPreset('selection');
+    return this.stageStore.loadOlder(active);
+  }
+
+  public async loadOlderHistoryAsync(): Promise<number> {
+    const active = this.stageStore.activeSession;
+    if (active === null) {
+      return 0;
     }
-    return inserted;
+    return await this.stageStore.loadOlderAsync(active);
   }
 
   public async resolvePlanApproval(
@@ -15561,10 +15904,20 @@ export class OrbitHarmonyStore {
   public syncLiveClockState(): void {
     const shouldTick = this.isActiveAgentRunning();
     if (shouldTick) {
-      this.liveClockSec = Math.floor(Date.now() / 1000);
+      const nowSec = Math.floor(Date.now() / 1000);
+      this.liveClockSec = nowSec;
+      const nowMin = Math.floor(nowSec / 60);
+      if (this.liveClockMin !== nowMin) {
+        this.liveClockMin = nowMin;
+      }
       if (this.liveClockTimerId === -1) {
         this.liveClockTimerId = setInterval(() => {
-          this.liveClockSec = Math.floor(Date.now() / 1000);
+          const tickSec = Math.floor(Date.now() / 1000);
+          this.liveClockSec = tickSec;
+          const tickMin = Math.floor(tickSec / 60);
+          if (this.liveClockMin !== tickMin) {
+            this.liveClockMin = tickMin;
+          }
         }, 1000);
       }
     } else {
@@ -15885,6 +16238,32 @@ export class OrbitHarmonyStore {
     this.triggerHapticPreset('selection');
   }
 
+  public reorderQueuedPromptByIndex(fromIndex: number, toIndex: number): void {
+    const items = this.activeQueuedPrompts;
+    if (
+      fromIndex === toIndex ||
+      fromIndex < 0 ||
+      toIndex < 0 ||
+      fromIndex >= items.length ||
+      toIndex >= items.length
+    ) {
+      return;
+    }
+    if (this.isActiveQueueItemBusy(items[fromIndex].id)) {
+      return;
+    }
+    const ids: string[] = [];
+    for (let i = 0; i < items.length; i++) {
+      ids.push(items[i].id);
+    }
+    const removed = ids.splice(fromIndex, 1);
+    if (removed.length === 0) {
+      return;
+    }
+    ids.splice(toIndex, 0, removed[0]);
+    void this.reorderQueuedPrompts(ids);
+  }
+
   public moveQueuedPrompt(itemId: string, delta: number): void {
     if (this.isActiveQueueItemBusy(itemId)) {
       return;
@@ -15900,18 +16279,7 @@ export class OrbitHarmonyStore {
     if (idx < 0) {
       return;
     }
-    const nextIdx = idx + delta;
-    if (nextIdx < 0 || nextIdx >= items.length) {
-      return;
-    }
-    const ids: string[] = [];
-    for (let i = 0; i < items.length; i++) {
-      ids.push(items[i].id);
-    }
-    const moved = ids[idx];
-    ids[idx] = ids[nextIdx];
-    ids[nextIdx] = moved;
-    void this.reorderQueuedPrompts(ids);
+    this.reorderQueuedPromptByIndex(idx, idx + delta);
   }
 
   public async steerQueuedPromptNow(itemId: string): Promise<void> {

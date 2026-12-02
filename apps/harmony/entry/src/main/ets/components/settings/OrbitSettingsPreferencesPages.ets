@@ -7,7 +7,6 @@ import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { orbitRuntime } from '../../model/OrbitRuntime';
 import { PushPreferencesDto, normalizeModeSlug } from '../../model/OrbitTypes';
 import {
-  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonSubhead,
   orbitSegmentSelectedBg,
@@ -16,7 +15,7 @@ import {
   orbitTextMono,
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
-import { OrbitSectionHeader } from '../common/OrbitCommonControls';
+import { OrbitIcon, OrbitSectionHeader } from '../common/OrbitCommonControls';
 import {
   ORBIT_ACTIVE_TURN_SEND_MODES,
   ORBIT_APPEARANCE_MODES,
@@ -183,9 +182,11 @@ export struct OrbitSettingsGeneralPage {
                       .textAlign(TextAlign.Start)
 
                     if (this.store.appLanguage === row.value) {
-                      SymbolGlyph($r('sys.symbol.checkmark'))
-                        .fontSize(15)
-                        .fontColor([this.store.palette.accentPrimary])
+                      OrbitIcon({
+                        icon: $r('app.media.ic_lucide_check'),
+                        iconSize: 15,
+                        iconColor: this.store.palette.accentPrimary
+                      })
                     }
                   }
                   .width('100%')
@@ -262,9 +263,11 @@ export struct OrbitSettingsGeneralPage {
                     .layoutWeight(1)
 
                     if (this.store.activeTurnSendBehavior === row.value) {
-                      SymbolGlyph($r('sys.symbol.checkmark'))
-                        .fontSize(15)
-                        .fontColor([this.store.palette.accentPrimary])
+                      OrbitIcon({
+                        icon: $r('app.media.ic_lucide_check'),
+                        iconSize: 15,
+                        iconColor: this.store.palette.accentPrimary
+                      })
                     }
                   }
                   .width('100%')
@@ -328,9 +331,11 @@ export struct OrbitSettingsGeneralPage {
                       .textAlign(TextAlign.Start)
 
                     if (normalizeModeSlug(this.store.composerMode) === row.value) {
-                      SymbolGlyph($r('sys.symbol.checkmark'))
-                        .fontSize(15)
-                        .fontColor([this.store.palette.accentPrimary])
+                      OrbitIcon({
+                        icon: $r('app.media.ic_lucide_check'),
+                        iconSize: 15,
+                        iconColor: this.store.palette.accentPrimary
+                      })
                     }
                   }
                   .width('100%')
@@ -401,11 +406,11 @@ export struct OrbitSettingsGeneralPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.None)
-      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+      .edgeEffect(EdgeEffect.Spring)
     }
     .title($r('app.string.settings_item_general'))
-    .backgroundColor(this.store.palette.drawer)
+    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
+    .backgroundColor(this.store.palette.groupedCanvas)
     .onShown(() => {
       const wasHidden = !this.pageVisible;
       this.pageVisible = true;
@@ -599,11 +604,11 @@ export struct OrbitSettingsAppearancePage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.None)
-      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+      .edgeEffect(EdgeEffect.Spring)
     }
     .title($r('app.string.settings_item_appearance'))
-    .backgroundColor(this.store.palette.drawer)
+    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
+    .backgroundColor(this.store.palette.groupedCanvas)
     .onShown(() => {
       const wasHidden = !this.pageVisible;
       this.pageVisible = true;
@@ -1081,11 +1086,11 @@ export struct OrbitSettingsNotificationsPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.None)
-      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
+      .edgeEffect(EdgeEffect.Spring)
     }
     .title($r('app.string.settings_item_notifications'))
-    .backgroundColor(this.store.palette.drawer)
+    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
+    .backgroundColor(this.store.palette.groupedCanvas)
     .onShown(() => {
       const wasHidden = !this.pageVisible || !this.guard.isVisible;
       this.pageVisible = true;

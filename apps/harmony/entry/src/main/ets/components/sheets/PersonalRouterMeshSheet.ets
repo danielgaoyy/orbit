@@ -1,7 +1,8 @@
 import {
   OrbitMeshPeerRow,
   PersonalRouterConfigDto,
-  RouterHostCapabilitiesDto
+  RouterHostCapabilitiesDto,
+  isHostConnectionConnecting
 } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitPersonalAgentStore } from '../../model/stores/OrbitPersonalAgentStore';
@@ -15,7 +16,7 @@ import {
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import { OrbitTheme } from '../../theme/OrbitTheme';
-import { OrbitSectionHeader, OrbitSheetHeader } from '../common/OrbitCommonControls';
+import { OrbitIcon, OrbitSectionHeader, OrbitSheetHeader } from '../common/OrbitCommonControls';
 
 @ComponentV2
 export struct PersonalRouterMeshSheet {
@@ -79,7 +80,7 @@ export struct PersonalRouterMeshSheet {
     if (s === 'online_relay' || s === 'relay') {
       return this.store.palette.statusRelay;
     }
-    if (s === 'connecting') {
+    if (isHostConnectionConnecting(s)) {
       return this.store.palette.statusWarning;
     }
     return this.store.palette.fgMuted;
@@ -158,9 +159,11 @@ export struct PersonalRouterMeshSheet {
                       .layoutWeight(1)
 
                       if (this.selectedRouterHostId === cand.host_id) {
-                        SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
-                          .fontSize(16)
-                          .fontColor([this.store.palette.accentPrimary])
+                        OrbitIcon({
+                          icon: $r('app.media.ic_lucide_circle_check'),
+                          iconSize: 16,
+                          iconColor: this.store.palette.accentPrimary
+                        })
                       }
                     }
                     .width('100%')

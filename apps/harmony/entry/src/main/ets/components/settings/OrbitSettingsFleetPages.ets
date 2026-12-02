@@ -11,7 +11,6 @@ import {
   formatRouteModeLabel
 } from '../../model/OrbitTypes';
 import {
-  ORBIT_SHEET_NESTED_SCROLL,
   OrbitTokens,
   orbitButtonMeta,
   orbitButtonSubhead,
@@ -24,8 +23,10 @@ import {
   orbitTextSubhead
 } from '../../theme/OrbitTokens';
 import {
+  OrbitIcon,
   OrbitSectionHeader,
   dismissHarmonyKeyboard,
+  isUserInitiatedScrollSource,
   resolveHostStatusColor
 } from '../common/OrbitCommonControls';
 import {
@@ -186,9 +187,11 @@ export struct OrbitSettingsHostsPage {
                       .alignItems(HorizontalAlign.Start)
                       .layoutWeight(1)
 
-                      SymbolGlyph($r('sys.symbol.chevron_right'))
-                        .fontSize(13)
-                        .fontColor([this.store.palette.fgMuted])
+                      OrbitIcon({
+                        icon: $r('app.media.ic_lucide_chevron_right'),
+                        iconSize: 13,
+                        iconColor: this.store.palette.fgMuted
+                      })
                     }
                     .width('100%')
                     .alignItems(VerticalAlign.Center)
@@ -223,9 +226,11 @@ export struct OrbitSettingsHostsPage {
                 Button({ type: ButtonType.Normal, stateEffect: true }) {
                   Row({ space: 10 }) {
                     Row() {
-                      SymbolGlyph($r('sys.symbol.qrcode'))
-                        .fontSize(16)
-                        .fontColor([this.store.palette.accentPrimary])
+                      OrbitIcon({
+                        icon: $r('app.media.ic_lucide_qr_code'),
+                        iconSize: 16,
+                        iconColor: this.store.palette.accentPrimary
+                      })
                     }
                     .width(20)
                     .justifyContent(FlexAlign.Center)
@@ -238,9 +243,11 @@ export struct OrbitSettingsHostsPage {
                       .layoutWeight(1)
                       .textAlign(TextAlign.Start)
 
-                    SymbolGlyph($r('sys.symbol.chevron_right'))
-                      .fontSize(13)
-                      .fontColor([this.store.palette.fgMuted])
+                    OrbitIcon({
+                      icon: $r('app.media.ic_lucide_chevron_right'),
+                      iconSize: 13,
+                      iconColor: this.store.palette.fgMuted
+                    })
                   }
                   .width('100%')
                   .alignItems(VerticalAlign.Center)
@@ -380,14 +387,18 @@ export struct OrbitSettingsHostsPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.None)
-      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-      .onScrollStart(() => {
-        dismissHarmonyKeyboard(this.getUIContext());
-      })
+      .edgeEffect(EdgeEffect.Spring)
+      .onWillScroll(
+        (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+          if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
+            dismissHarmonyKeyboard(this.getUIContext());
+          }
+        }
+      )
     }
     .title($r('app.string.settings_item_hosts'))
-    .backgroundColor(this.store.palette.drawer)
+    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
+    .backgroundColor(this.store.palette.groupedCanvas)
     .onShown(() => {
       const wasHidden = !this.pageVisible;
       this.pageVisible = true;
@@ -689,9 +700,11 @@ export struct OrbitSettingsHostDetailPage {
                         .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
                         .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                         .maxLines(1)
-                      SymbolGlyph($r('sys.symbol.square_and_square'))
-                        .fontSize(14)
-                        .fontColor([this.store.palette.iconSecondary])
+                      OrbitIcon({
+                        icon: $r('app.media.ic_lucide_copy'),
+                        iconSize: 14,
+                        iconColor: this.store.palette.iconSecondary
+                      })
                     }
                     .width('100%')
                     .alignItems(VerticalAlign.Center)
@@ -1156,15 +1169,19 @@ export struct OrbitSettingsHostDetailPage {
             : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
         })
         .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.None)
-        .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-        .onScrollStart(() => {
-          dismissHarmonyKeyboard(this.getUIContext());
-        })
+        .edgeEffect(EdgeEffect.Spring)
+        .onWillScroll(
+          (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+            if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
+              dismissHarmonyKeyboard(this.getUIContext());
+            }
+          }
+        )
       }
     }
     .title(this.host !== null ? this.host.display_name : $r('app.string.settings_item_hosts'))
-    .backgroundColor(this.store.palette.drawer)
+    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
+    .backgroundColor(this.store.palette.groupedCanvas)
     .onShown(() => {
       const wasHidden = !this.pageVisible;
       this.pageVisible = true;
@@ -1373,14 +1390,18 @@ export struct OrbitSettingsPairHostPage {
           : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.None)
-      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-      .onScrollStart(() => {
-        dismissHarmonyKeyboard(this.getUIContext());
-      })
+      .edgeEffect(EdgeEffect.Spring)
+      .onWillScroll(
+        (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+          if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
+            dismissHarmonyKeyboard(this.getUIContext());
+          }
+        }
+      )
     }
     .title($r('app.string.settings_pair_new_host'))
-    .backgroundColor(this.store.palette.drawer)
+    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
+    .backgroundColor(this.store.palette.groupedCanvas)
     .onShown(() => {
       const wasHidden = !this.pageVisible;
       this.pageVisible = true;
@@ -2090,14 +2111,18 @@ export struct OrbitSettingsCloudSyncPage {
           : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.None)
-      .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
-      .onScrollStart(() => {
-        dismissHarmonyKeyboard(this.getUIContext());
-      })
+      .edgeEffect(EdgeEffect.Spring)
+      .onWillScroll(
+        (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
+          if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
+            dismissHarmonyKeyboard(this.getUIContext());
+          }
+        }
+      )
     }
     .title($r('app.string.settings_item_cloud_sync'))
-    .backgroundColor(this.store.palette.drawer)
+    .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
+    .backgroundColor(this.store.palette.groupedCanvas)
     .onShown(() => {
       const wasHidden = !this.pageVisible;
       this.pageVisible = true;

@@ -4093,10 +4093,11 @@ impl ShimClient {
         let mut dispatched_control_ids: Vec<String> = Vec::new();
         let mut control_tracking = false;
         // R17-03: Handshake wait MUST strictly exceed the server's 150ms `SyncDispatched` barrier
-        // so modern shims under stdin backpressure can always deliver their `AttachAck {
-        // prompt_tracking: false }` response instead of the client timing out prematurely.
-        let handshake_deadline = tokio::time::Instant::now() + Duration::from_millis(800);
-        let mut quiet_window = Duration::from_millis(650);
+        // and leave headroom for large `AttachAck` payloads (up to 65,536 control IDs under debug
+        // CI load) so modern shims never time out mid-handshake. Legacy unsequenced shims still
+        // drop `quiet_window` to 25ms as soon as their first ring frame arrives.
+        let handshake_deadline = tokio::time::Instant::now() + Duration::from_millis(3000);
+        let mut quiet_window = Duration::from_millis(2500);
         let mut legacy_drained: usize = 0;
 
         loop {

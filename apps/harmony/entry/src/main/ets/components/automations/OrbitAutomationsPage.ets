@@ -162,7 +162,7 @@ export struct OrbitAutomationsPage {
   @Local private createKind: OrbitAutomationFormKind = 'schedule';
   @Local private data: OrbitScopedAutomationsData = emptyAutomationsData();
   @Local private loading: boolean = false;
-  @Local private manualRefreshing: boolean = false;
+  @Local private pullRefreshing: boolean = false;
   @Local private historyExpanded: boolean = false;
   @Local private historyVisibleLimit: number = HISTORY_PAGE_SIZE;
   @Local private detailScheduleRuns: ScheduleRunRecordDto[] = [];
@@ -387,6 +387,7 @@ export struct OrbitAutomationsPage {
     this.loadSeq += 1;
     this.data = emptyAutomationsData();
     this.loading = false;
+    this.pullRefreshing = false;
     this.viewMode = 'list';
     this.detailRef = null;
     this.detailScheduleRuns = [];
@@ -485,23 +486,30 @@ export struct OrbitAutomationsPage {
     if (host.length === 0) {
       this.data = emptyAutomationsData();
       this.loading = false;
-      this.manualRefreshing = false;
+      this.pullRefreshing = false;
       this.syncCountdownClock();
       return;
     }
     this.loading = true;
     if (isManual) {
-      this.manualRefreshing = true;
+      this.pullRefreshing = true;
     }
-    const loaded = await this.store.loadScopedAutomations(host, isManual);
-    if (!this.disposed && seq === this.loadSeq && targetKey === this.currentTargetKey()) {
-      this.data = loaded;
-      this.loading = false;
-      this.manualRefreshing = false;
-      this.clockNowMs = Date.now();
-      this.syncCountdownClock();
-      if (this.viewMode === 'detail' && this.detailRef !== null && this.detailRef.kind === 'schedule') {
-        this.detailScheduleRuns = this.store.loadScopedScheduleRuns(this.resolvedHostId, this.detailRef.id);
+    try {
+      const loaded = await this.store.loadScopedAutomations(host, isManual);
+      if (!this.disposed && seq === this.loadSeq && targetKey === this.currentTargetKey()) {
+        this.data = loaded;
+        this.loading = false;
+        this.pullRefreshing = false;
+        this.clockNowMs = Date.now();
+        this.syncCountdownClock();
+        if (this.viewMode === 'detail' && this.detailRef !== null && this.detailRef.kind === 'schedule') {
+          this.detailScheduleRuns = this.store.loadScopedScheduleRuns(this.resolvedHostId, this.detailRef.id);
+        }
+      }
+    } catch (_err) {
+      if (!this.disposed && seq === this.loadSeq) {
+        this.loading = false;
+        this.pullRefreshing = false;
       }
     }
   }
@@ -1144,71 +1152,12 @@ export struct OrbitAutomationsPage {
         this.onClose();
       })
 
-      Column({ space: 2 }) {
-        Text($r('app.string.automations_title'))
-          .attributeModifier(orbitTextTitle(this.store.palette.fgPrimary))
-          .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-
-        Row({ space: 6 }) {
-          Row()
-            .width(OrbitTokens.DOT_SIZE)
-            .height(OrbitTokens.DOT_SIZE)
-            .borderRadius(3)
-            .backgroundColor(
-              this.projection.totalActiveCount > 0
-                ? this.store.palette.statusDirect
-                : (this.projection.activeScheduleCount > 0
-                  ? this.store.palette.fgSecondary
-                  : this.store.palette.fgFaint)
-            )
-
-          if (this.projection.totalActiveCount > 0) {
-            Text($r('app.string.automations_live_summary', this.projection.totalActiveCount))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Medium))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          } else if (this.projection.activeScheduleCount > 0) {
-            Text($r('app.string.automations_idle_with_schedules', this.projection.activeScheduleCount))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          } else {
-            Text($r('app.string.automations_idle_summary'))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-        }
-        .alignItems(VerticalAlign.Center)
-      }
-      .alignItems(HorizontalAlign.Start)
-      .layoutWeight(1)
-
-      if (this.manualRefreshing || (this.loading && this.projection.totalConfiguredCount === 0)) {
-        OrbitSpinner({
-          spinnerSize: 14,
-          tone: 'muted'
-        })
-      }
-
-      Button({ type: ButtonType.Circle, stateEffect: true }) {
-        OrbitIcon({
-          icon: $r('app.media.ic_lucide_refresh_cw'),
-          iconSize: 15,
-          iconColor: this.store.palette.iconSecondary
-        })
-      }
-      .width(OrbitTokens.HIT_COMPACT)
-      .height(OrbitTokens.HIT_COMPACT)
-      .padding(0)
-      .backgroundColor(Color.Transparent)
-      .accessibilityText($r('app.string.automations_refresh_a11y'))
-      .onClick(() => {
-        this.store.triggerHapticPreset('selection');
-        void this.refresh(true);
-      })
+      Text($r('app.string.automations_title'))
+        .attributeModifier(orbitTextTitle(this.store.palette.fgPrimary))
+        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
 
       Button({ type: ButtonType.Capsule, stateEffect: true }) {
         Row({ space: 5 }) {
@@ -2153,7 +2102,7 @@ export struct OrbitAutomationsPage {
       }
     }
     .width('100%')
-    .layoutWeight(1)
+    .height('100%')
     .padding({
       left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
       right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
@@ -3933,7 +3882,17 @@ export struct OrbitAutomationsPage {
           this.renderFullScreenHeader()
           this.renderHostScopeSelector()
           this.renderFilterStrip()
-          this.renderListBody()
+          Refresh({ refreshing: $$this.pullRefreshing }) {
+            this.renderListBody()
+          }
+          .pullToRefresh(true)
+          .onRefreshing(() => {
+            this.store.triggerHapticPreset('selection');
+            this.pullRefreshing = true;
+            void this.refresh(true);
+          })
+          .width('100%')
+          .layoutWeight(1)
         }
       }
       .width('100%')

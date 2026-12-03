@@ -1,0 +1,187 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Wave 2 ツール：ファイルブラウザ＆読み取り専用仮想コードプレビュー (H-34, H-35, H-37..H-40) -->
+    <string name="w2_tools_files_header_summary">%1$s · %2$d 件</string>
+    <string name="w2_tools_files_filter_placeholder">ファイルを検索…</string>
+    <string name="w2_tools_files_show_hidden">隠し (%1$d)</string>
+    <string name="w2_tools_files_hide_hidden">隠しを非表示</string>
+    <string name="w2_tools_files_search_count">%1$d 件一致</string>
+    <string name="w2_tools_files_no_matches">一致するファイルがありません</string>
+    <string name="w2_tools_files_empty_dir">このディレクトリにファイルがありません</string>
+    <string name="w2_tools_files_back_a11y">ファイル一覧に戻る</string>
+    <string name="w2_tools_files_preview_tab">プレビュー</string>
+    <string name="w2_tools_files_source_tab">ソース</string>
+    <string name="w2_tools_files_lines_count">%1$d 行</string>
+    <string name="w2_tools_files_unavailable">ホストからファイルを読み込めませんでした</string>
+    <string name="w2_tools_files_image_too_large">画像がプレビュー上限サイズを超えています</string>
+    <string name="w2_tools_files_binary_notice">モバイルではバイナリファイルのプレビューに対応していません</string>
+    <string name="w2_tools_files_clear_search_a11y">検索をクリア</string>
+
+    <!-- Wave 2 ツール：ディレクトリブラウザ (H-34, H-40, H-59) -->
+    <string name="w2_tools_dir_title">ワークスペースを選択</string>
+    <string name="w2_tools_dir_path_placeholder">/path/to/workspace</string>
+    <string name="w2_tools_dir_go">移動</string>
+    <string name="w2_tools_dir_edit_path_a11y">パスを手入力</string>
+    <string name="w2_tools_dir_cancel_path_a11y">パス編集をキャンセル</string>
+    <string name="w2_tools_dir_filter_placeholder">フォルダやリポジトリを絞り込み…</string>
+    <string name="w2_tools_dir_folders_section">フォルダ</string>
+    <string name="w2_tools_dir_repos_section">リポジトリ</string>
+    <string name="w2_tools_dir_loading">ディレクトリを読み込み中…</string>
+    <string name="w2_tools_dir_no_subfolders">サブフォルダがありません</string>
+    <string name="w2_tools_dir_no_matching_folders">一致するフォルダがありません</string>
+    <string name="w2_tools_dir_git_badge">git</string>
+    <string name="w2_tools_dir_pin">ピン留め</string>
+    <string name="w2_tools_dir_pinned">ピン留め済み</string>
+    <string name="w2_tools_dir_open_folder">%1$s を開く</string>
+
+    <!-- Wave 2 ツール：Git 差分・プッシュ・スタッシュ・ファイル名確認破棄 (H-41, H-47) -->
+    <string name="w2_tools_git_quote_hint">差分行をタップして入力欄へ引用</string>
+    <string name="w2_tools_git_filter_placeholder">変更ファイルを絞り込み…</string>
+    <string name="w2_tools_git_collapse_all">すべて折りたたむ</string>
+    <string name="w2_tools_git_expand_code">コードを展開</string>
+    <string name="w2_tools_git_all_files">すべて (%1$d)</string>
+    <string name="w2_tools_git_working_tree_clean">作業ツリーはクリーンです</string>
+    <string name="w2_tools_git_no_matching_files">一致する変更ファイルがありません</string>
+    <string name="w2_tools_git_loading_staged">ステージ済み差分を読み込み中…</string>
+    <string name="w2_tools_git_loading_unstaged">未ステージ差分を読み込み中…</string>
+    <string name="w2_tools_git_diff_unverified">差分スナップショットを確認できませんでした</string>
+    <string name="w2_tools_git_retry">再試行</string>
+    <string name="w2_tools_git_collapsed_generated">生成/ロックファイルを折りたたみ済み · %1$d 行</string>
+    <string name="w2_tools_git_collapsed_lines">折りたたみ済み · %1$d 行</string>
+    <string name="w2_tools_git_show_all_lines">全 %1$d 行を表示</string>
+    <string name="w2_tools_git_push">プッシュ</string>
+    <string name="w2_tools_git_push_section">リモートへプッシュ</string>
+    <string name="w2_tools_git_push_remote_placeholder">リモート（既定：origin）</string>
+    <string name="w2_tools_git_push_branch_placeholder">ブランチ（既定：現在）</string>
+    <string name="w2_tools_git_push_set_upstream">上流を設定 (-u)</string>
+    <string name="w2_tools_git_push_pushing">プッシュ中…</string>
+    <string name="w2_tools_git_push_success">%1$s を %2$s にプッシュしました</string>
+    <string name="w2_tools_git_push_failed">変更のプッシュに失敗しました</string>
+    <string name="w2_tools_git_discard">破棄</string>
+    <string name="w2_tools_git_discard_title">変更を破棄しますか？</string>
+    <string name="w2_tools_git_discard_warning">%1$s の未コミット変更を完全に破棄します。確認のため正確なファイル名またはパスを入力してください。</string>
+    <string name="w2_tools_git_discard_input_placeholder">正確なファイル名を入力</string>
+    <string name="w2_tools_git_discard_include_untracked">未追跡ファイルも削除</string>
+    <string name="w2_tools_git_discard_confirm">ファイルを破棄</string>
+    <string name="w2_tools_git_discard_success">%1$s の変更を破棄しました</string>
+    <string name="w2_tools_git_stash_apply">適用</string>
+    <string name="w2_tools_git_stash_applied">%1$s を適用しました</string>
+    <string name="w2_tools_git_stash_confirm_title">作業ツリーをスタッシュしますか？</string>
+    <string name="w2_tools_git_stash_confirm_body">未コミットおよび未追跡の変更を新しいスタッシュに保存し、作業ツリーをクリーンにします。</string>
+    <string name="w2_tools_git_stash_empty">保存されたスタッシュはありません</string>
+    <string name="w2_tools_git_commit_section">コミット</string>
+    <string name="w2_tools_git_changed_files_section">変更ファイル (%1$d)</string>
+    <string name="w2_tools_git_rebase_in_progress">リベース進行中</string>
+    <string name="w2_tools_git_rebase_continue">リベース続行</string>
+    <string name="w2_tools_git_rebase_abort">リベース中止</string>
+    <string name="w2_tools_git_pr_checks_summary">成功 %1$d · 失敗 %2$d</string>
+    <string name="w2_tools_git_pr_copied">PR URL をコピーしました</string>
+
+    <!-- Wave 2 ツール：マルチスロット PTY ターミナル (H-34, H-35, H-42) -->
+    <string name="w2_tools_term_slot_label">S%1$d</string>
+    <string name="w2_tools_term_new_shell_a11y">新しいターミナルセッション</string>
+    <string name="w2_tools_term_kill_title">ターミナルを終了しますか？</string>
+    <string name="w2_tools_term_kill_body">リモートホスト上の %1$s を終了しますか？実行中のフォアグラウンドプロセスは停止します。</string>
+    <string name="w2_tools_term_kill_confirm">終了する</string>
+    <string name="w2_tools_term_jump_bottom">最下部へ</string>
+    <string name="w2_tools_term_spawn_shell">シェルを起動</string>
+    <string name="w2_tools_term_empty">スロット S%1$d にアクティブなバッファがありません</string>
+    <string name="w2_tools_term_copy">コピー</string>
+    <string name="w2_tools_term_copied">コピー済み</string>
+    <string name="w2_tools_term_quote">引用</string>
+    <string name="w2_tools_term_send_a11y">コマンド送信</string>
+    <string name="w2_tools_term_ctrl_hint">CTRL + キー…</string>
+    <string name="w2_tools_term_alt_hint">ALT + キー…</string>
+    <string name="w2_tools_term_ctrl_alt_hint">CTRL+ALT + キー…</string>
+    <string name="w2_tools_term_cmd_hint">シェルコマンドを入力…</string>
+
+    <!-- Wave 2 ツール：共有ボード楽観的ロック CAS (H-34, H-43) -->
+    <string name="w2_tools_board_title">ミッションボード＆ピア</string>
+    <string name="w2_tools_board_no_workspace_title">アクティブなワークスペースがありません</string>
+    <string name="w2_tools_board_no_workspace_body">会話を開始すると、共有 BOARD.md とピア一覧を持つワークスペースが作成されます。</string>
+    <string name="w2_tools_board_goal_section">ミッション目標</string>
+    <string name="w2_tools_board_goal_placeholder">共有ミッションの目標を設定…</string>
+    <string name="w2_tools_board_goal_empty">目標は未設定です。編集をタップしてピアと認識を揃えましょう。</string>
+    <string name="w2_tools_board_conflict_radar">ファイル競合レーダー (%1$d)</string>
+    <string name="w2_tools_board_peers_section">ピア (%1$d)</string>
+    <string name="w2_tools_board_add_peer">ピアを追加</string>
+    <string name="w2_tools_board_peer_handle_hint">\@ハンドル（例：reviewer, tester）</string>
+    <string name="w2_tools_board_peer_prompt_hint">このピアの初期タスク…</string>
+    <string name="w2_tools_board_peer_worktree">分離 Git Worktree</string>
+    <string name="w2_tools_board_spawn_peer">ピアを起動</string>
+    <string name="w2_tools_board_peers_empty">このワークスペースにアクティブなピアはまだいません。</string>
+    <string name="w2_tools_board_peer_current">現在</string>
+    <string name="w2_tools_board_shared_title">共有ボード (BOARD.md)</string>
+    <string name="w2_tools_board_edit">編集</string>
+    <string name="w2_tools_board_saving">保存中…</string>
+    <string name="w2_tools_board_unsaved_draft">未保存の下書き</string>
+    <string name="w2_tools_board_saved_toast">BOARD.md を保存しました</string>
+    <string name="w2_tools_board_empty">共有メモはまだありません。決定事項や仕様、調査結果をここに記録できます。</string>
+    <string name="w2_tools_board_cas_unsupported">このホストデーモンは楽観的ロック (CAS) に未対応です。保存するには「強制上書き」を使用してください。</string>
+    <string name="w2_tools_board_cas_conflict_title">リモートでボードが更新されました</string>
+    <string name="w2_tools_board_cas_conflict_body">v%2$d の編集中に、リモート BOARD.md が v%1$d に更新されました。</string>
+    <string name="w2_tools_board_cas_reload_merge">再読込してマージ</string>
+    <string name="w2_tools_board_cas_force_overwrite">強制上書き</string>
+    <string name="w2_tools_board_timeline_section">アクティビティ (%1$d)</string>
+    <string name="w2_tools_board_timeline_empty">ワークスペースイベントはまだありません。</string>
+    <string name="w2_tools_board_show">表示</string>
+    <string name="w2_tools_board_hide">隠す</string>
+
+    <!-- Wave 2 ツール：Worktree ハンドオフシート (H-44, H-47) -->
+    <string name="w2_tools_handoff_title">Worktree ハンドオフ</string>
+    <string name="w2_tools_handoff_dir_to_local">Worktree → ローカル</string>
+    <string name="w2_tools_handoff_dir_to_worktree">ローカル → Worktree</string>
+    <string name="w2_tools_handoff_mode_apply">適用（元を保持）</string>
+    <string name="w2_tools_handoff_mode_move">移動（元を整理）</string>
+    <string name="w2_tools_handoff_include_committed">コミット済み変更を含める</string>
+    <string name="w2_tools_handoff_branch_placeholder">新しい Worktree ブランチ名（任意）</string>
+    <string name="w2_tools_handoff_preview_loading">ドライラン差分を計算中…</string>
+    <string name="w2_tools_handoff_no_workspace">Worktree ハンドオフを実行するにはアクティブなワークスペースを選択してください。</string>
+    <string name="w2_tools_handoff_hard_blocker">クリーンに適用できません。先に対象リポジトリの状態を解消してください。</string>
+    <string name="w2_tools_handoff_conflicts_warning">%1$d 件の競合ファイルがあります</string>
+    <string name="w2_tools_handoff_untracked_conflict">未追跡ファイルの競合は --3way で自動マージできません。</string>
+    <string name="w2_tools_handoff_allow_three_way">3-way 競合マーカーを許可 (--3way)</string>
+    <string name="w2_tools_handoff_clean_preview">%1$d 件のファイルをクリーンに転送できます</string>
+    <string name="w2_tools_handoff_empty_preview">転送可能な変更はありません。</string>
+    <string name="w2_tools_handoff_commits_stat">%1$d コミット · +%2$d -%3$d</string>
+    <string name="w2_tools_handoff_target_dirty">対象チェックアウトに未コミット変更があります</string>
+    <string name="w2_tools_handoff_files_section">変更ファイル (%1$d)</string>
+    <string name="w2_tools_handoff_backup_ref">バックアップ参照: %1$s</string>
+    <string name="w2_tools_handoff_backup_copied">バックアップ参照をコピーしました</string>
+    <string name="w2_tools_handoff_execute_apply">変更を適用</string>
+    <string name="w2_tools_handoff_execute_move">変更を移動</string>
+    <string name="w2_tools_handoff_executing">ハンドオフを実行中…</string>
+    <string name="w2_tools_handoff_success_apply">%1$d 件のファイルを適用しました</string>
+    <string name="w2_tools_handoff_success_move">%1$d 件のファイルを移動しました</string>
+
+    <!-- Wave 2 ツール：開発スクリプトシート (H-45, H-47) -->
+    <string name="w2_tools_scripts_title">開発スクリプト</string>
+    <string name="w2_tools_scripts_empty">このワークスペースに開発スクリプトは設定されていません。</string>
+    <string name="w2_tools_scripts_no_workspace">開発スクリプトを表示するにはワークスペースを開いてください。</string>
+    <string name="w2_tools_scripts_status_running">実行中</string>
+    <string name="w2_tools_scripts_status_failed">失敗</string>
+    <string name="w2_tools_scripts_status_stopped">停止中</string>
+    <string name="w2_tools_scripts_kind_service">サービス</string>
+    <string name="w2_tools_scripts_kind_command">コマンド</string>
+    <string name="w2_tools_scripts_start">開始</string>
+    <string name="w2_tools_scripts_stop">停止</string>
+    <string name="w2_tools_scripts_proxy_copied">プロキシ URL をコピーしました</string>
+
+    <!-- Wave 2 ツール：Workspace v2 作成 (H-46) -->
+    <string name="w2_tools_ws_v2_title">新規ワークスペース</string>
+    <string name="w2_tools_ws_v2_name_placeholder">ワークスペース名（任意）</string>
+    <string name="w2_tools_ws_v2_isolation_section">分離モード</string>
+    <string name="w2_tools_ws_v2_isolation_worktree">Git Worktree</string>
+    <string name="w2_tools_ws_v2_isolation_local">ローカルディレクトリ</string>
+    <string name="w2_tools_ws_v2_mode_section">Worktree モード</string>
+    <string name="w2_tools_ws_v2_mode_branch_off">新規ブランチ</string>
+    <string name="w2_tools_ws_v2_mode_checkout_branch">ブランチ取得</string>
+    <string name="w2_tools_ws_v2_mode_checkout_pr">PR を取得</string>
+    <string name="w2_tools_ws_v2_branch_placeholder">ブランチ名（任意）</string>
+    <string name="w2_tools_ws_v2_branch_required_placeholder">既存のブランチ名</string>
+    <string name="w2_tools_ws_v2_base_ref_placeholder">ベース参照（例：origin/main）</string>
+    <string name="w2_tools_ws_v2_pr_number_placeholder">Pull Request 番号（例：142）</string>
+    <string name="w2_tools_ws_v2_create">ワークスペースを作成</string>
+    <string name="w2_tools_ws_v2_creating">作成中…</string>
+    <string name="w2_tools_ws_v2_created_toast">ワークスペースを作成しました</string>
+</resources>

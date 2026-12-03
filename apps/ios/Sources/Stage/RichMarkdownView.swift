@@ -1,25 +1,114 @@
 import SwiftUI
 import UIKit
 
-// MARK: - Bounded Caches for Attributed Strings, Text Heights & Syntax Colors
+// MARK: - Thread-Safe LRU Styled Text Cache (H-21)
 
-private enum MarkdownRenderCache {
-    static let attributedStrings: NSCache<NSString, NSAttributedString> = {
+/// Thread-safe `NSCache`-backed cache for pre-styled `NSAttributedString` prose/code
+/// and SwiftUI `AttributedString` table cells, keyed by `(rowKey, blockVersion, headingLevel, isDark)`
+/// so virtualized Stage cell reuse performs zero redundant Markdown styling work.
+final class OrbitStyledTextCache: @unchecked Sendable {
+    static let shared = OrbitStyledTextCache()
+
+    private final class SwiftAttributedBox: NSObject {
+        let value: AttributedString
+        init(_ value: AttributedString) { self.value = value }
+    }
+
+    private let attributedStrings: NSCache<NSString, NSAttributedString> = {
         let cache = NSCache<NSString, NSAttributedString>()
         cache.countLimit = 2048
         return cache
     }()
 
-    static let textMeasurements: NSCache<NSString, NSValue> = {
+    private let swiftAttributedStrings: NSCache<NSString, SwiftAttributedBox> = {
+        let cache = NSCache<NSString, SwiftAttributedBox>()
+        cache.countLimit = 1024
+        return cache
+    }()
+
+    private let textMeasurements: NSCache<NSString, NSValue> = {
         let cache = NSCache<NSString, NSValue>()
         cache.countLimit = 4096
         return cache
     }()
 
-    private static let colorLock = NSLock()
-    private static var hexColorMap: [String: Color] = [:]
+    private let colorLock = NSLock()
+    private var hexColorMap: [String: Color] = [:]
+    private var memoryWarningObserver: NSObjectProtocol?
 
-    static func attributedString(forKey key: String, build: () -> NSAttributedString) -> NSAttributedString {
+    private init() {
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.evictAll()
+        }
+    }
+
+    func evictAll() {
+        attributedStrings.removeAllObjects()
+        swiftAttributedStrings.removeAllObjects()
+        textMeasurements.removeAllObjects()
+        colorLock.lock()
+        hexColorMap.removeAll(keepingCapacity: false)
+        colorLock.unlock()
+    }
+
+    static func proseKey(
+        rowKey: String,
+        blockVersion: String,
+        headingLevel: UInt8,
+        isDark: Bool
+    ) -> String {
+        "p|\(rowKey)|\(blockVersion)|h\(headingLevel)|\(isDark ? 1 : 0)"
+    }
+
+    static func codeKey(
+        rowKey: String,
+        blockVersion: String,
+        showLineNumbers: Bool,
+        visibleLineCount: Int,
+        isDark: Bool
+    ) -> String {
+        "c|\(rowKey)|\(blockVersion)|ln\(showLineNumbers ? 1 : 0)|v\(visibleLineCount)|\(isDark ? 1 : 0)"
+    }
+
+    func styledProse(
+        rowKey: String,
+        blockVersion: String,
+        headingLevel: UInt8,
+        isDark: Bool,
+        build: () -> NSAttributedString
+    ) -> NSAttributedString {
+        let key = Self.proseKey(
+            rowKey: rowKey,
+            blockVersion: blockVersion,
+            headingLevel: headingLevel,
+            isDark: isDark
+        )
+        return attributedString(forKey: key, build: build)
+    }
+
+    func styledCode(
+        rowKey: String,
+        blockVersion: String,
+        showLineNumbers: Bool,
+        visibleLineCount: Int,
+        isDark: Bool,
+        build: () -> NSAttributedString
+    ) -> NSAttributedString {
+        let key = Self.codeKey(
+            rowKey: rowKey,
+            blockVersion: blockVersion,
+            showLineNumbers: showLineNumbers,
+            visibleLineCount: visibleLineCount,
+            isDark: isDark
+        )
+        return attributedString(forKey: key, build: build)
+    }
+
+    func attributedString(forKey key: String, build: () -> NSAttributedString) -> NSAttributedString {
         let nsKey = key as NSString
         if let hit = attributedStrings.object(forKey: nsKey) {
             return hit
@@ -29,7 +118,27 @@ private enum MarkdownRenderCache {
         return built
     }
 
-    static func cachedColor(hex: String, isDark: Bool, fallback: Color) -> Color {
+    func swiftAttributedString(forKey key: String, build: () -> AttributedString) -> AttributedString {
+        let nsKey = key as NSString
+        if let hit = swiftAttributedStrings.object(forKey: nsKey) {
+            return hit.value
+        }
+        let built = build()
+        swiftAttributedStrings.setObject(SwiftAttributedBox(built), forKey: nsKey)
+        return built
+    }
+
+    func measuredSize(forKey key: String, build: () -> CGSize) -> CGSize {
+        let nsKey = key as NSString
+        if let hit = textMeasurements.object(forKey: nsKey) {
+            return hit.cgSizeValue
+        }
+        let size = build()
+        textMeasurements.setObject(NSValue(cgSize: size), forKey: nsKey)
+        return size
+    }
+
+    func cachedColor(hex: String, isDark: Bool, fallback: Color) -> Color {
         let key = "\(isDark ? "d" : "l"):\(hex)"
         colorLock.lock()
         if let hit = hexColorMap[key] {
@@ -59,6 +168,412 @@ private enum MarkdownRenderCache {
         hexColorMap[key] = resolved
         colorLock.unlock()
         return resolved
+    }
+}
+
+// MARK: - Stage File & Editor Link Logic (H-14 Parity)
+
+enum OrbitStageLinkAction: Equatable {
+    case openFile(OrbitPathLogic.FileTarget)
+    case openExternalWeb(URL)
+    case openMailto(URL)
+    case openMathLightbox(title: String, tex: String, mathMl: String?)
+    case blocked
+    case ignored
+}
+
+enum OrbitStageLinkLogic {
+    private static let disallowedSchemes: [String] = [
+        "javascript:",
+        "data:",
+        "vbscript:",
+        "blob:",
+        "about:"
+    ]
+
+    private static let editorFilePrefixes: [String] = [
+        "vscode://file/",
+        "vscode-insiders://file/",
+        "cursor://file/",
+        "zed://file/"
+    ]
+
+    private static let editorDirectPrefixes: [String] = [
+        "vscode://",
+        "vscode-insiders://",
+        "cursor://",
+        "zed://"
+    ]
+
+    /// Safely encodes any raw Markdown link href (including relative workspace paths,
+    /// spaces, `#L12-L40`, `:12:5`, and editor URLs) into a `URL` suitable for
+    /// `NSAttributedString.Key.link` / `AttributedString.link`. Returns `nil` for disallowed schemes.
+    static func encodeLinkAttributeURL(rawUrl: String) -> URL? {
+        let trimmed = stripLeadingControlChars(rawUrl)
+        guard !trimmed.isEmpty else { return nil }
+        if isDisallowedScheme(trimmed) {
+            return nil
+        }
+        if let direct = URL(string: trimmed),
+           let scheme = direct.scheme?.lowercased(),
+           ["http", "https", "mailto", "file", "vscode", "vscode-insiders", "cursor", "zed"].contains(scheme) {
+            return direct
+        }
+        // Wrap arbitrary relative/local paths or unescaped editor URLs so neither
+        // UITextView nor SwiftUI Text drops them or mangles `#L12-L40` / `:12:5`.
+        let encoded = Data(trimmed.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return URL(string: "orbit-link://open?raw=\(encoded)")
+    }
+
+    static func encodeMathLightboxURL(tex: String, mathMl: String?) -> URL? {
+        let texB64 = Data(tex.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        var urlStr = "orbit-math://open?tex=\(texB64)"
+        if let mathMl, !mathMl.isEmpty {
+            let mlB64 = Data(mathMl.utf8).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+            urlStr += "&ml=\(mlB64)"
+        }
+        return URL(string: urlStr)
+    }
+
+    static func isDisallowedScheme(_ raw: String) -> Bool {
+        let normalized = stripLeadingControlChars(raw).lowercased()
+        return disallowedSchemes.contains { normalized.hasPrefix($0) }
+    }
+
+    static func parse(url: URL, workspaceCwd: String? = nil) -> OrbitStageLinkAction {
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "orbit-math" {
+            if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+               let texEncoded = comps.queryItems?.first(where: { $0.name == "tex" })?.value,
+               let tex = decodeBase64Url(texEncoded), !tex.isEmpty {
+                let mlEncoded = comps.queryItems?.first(where: { $0.name == "ml" })?.value
+                let mathMl = mlEncoded.flatMap(decodeBase64Url)
+                return .openMathLightbox(title: OrbitL10n.tr("Math Formula"), tex: tex, mathMl: mathMl)
+            }
+            return .ignored
+        }
+        if scheme == "orbit-link" {
+            if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+               let rawEncoded = comps.queryItems?.first(where: { $0.name == "raw" })?.value,
+               let raw = decodeBase64Url(rawEncoded) {
+                return parse(rawLink: raw, workspaceCwd: workspaceCwd)
+            }
+            return .ignored
+        }
+        return parse(rawLink: url.absoluteString, workspaceCwd: workspaceCwd)
+    }
+
+    static func parse(rawLink: String, workspaceCwd: String? = nil) -> OrbitStageLinkAction {
+        let trimmed = stripLeadingControlChars(rawLink)
+        guard !trimmed.isEmpty else { return .ignored }
+
+        // 1. Strict dangerous scheme rejection
+        if isDisallowedScheme(trimmed) {
+            return .blocked
+        }
+
+        let lower = trimmed.lowercased()
+
+        // 2. Pure in-document fragment (`#section`)
+        if trimmed.hasPrefix("#") {
+            return .ignored
+        }
+
+        // 3. External web links
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            if let url = URL(string: trimmed) {
+                return .openExternalWeb(url)
+            }
+            return .ignored
+        }
+
+        // 4. Mailto links
+        if lower.hasPrefix("mailto:") {
+            if let url = URL(string: trimmed) {
+                return .openMailto(url)
+            }
+            return .ignored
+        }
+
+        // 5. Editor & `file://` deep links (`vscode://file/`, `vscode-insiders://`, `cursor://file/`, `zed://file/`, `file://`)
+        if lower.hasPrefix("file://") {
+            let stripped = extractFileUrlBody(trimmed)
+            if let target = parseFilePathAndLocation(stripped, workspaceCwd: workspaceCwd) {
+                return .openFile(target)
+            }
+            return .ignored
+        }
+
+        for prefix in editorFilePrefixes {
+            if lower.hasPrefix(prefix) {
+                let rest = String(trimmed.dropFirst(prefix.count))
+                let decoded = rest.removingPercentEncoding ?? rest
+                let normalized = ensureLeadingSlashIfUnixAbsolute(decoded)
+                if let target = parseFilePathAndLocation(normalized, workspaceCwd: workspaceCwd) {
+                    return .openFile(target)
+                }
+                return .ignored
+            }
+        }
+
+        for prefix in editorDirectPrefixes {
+            if lower.hasPrefix(prefix) {
+                var rest = String(trimmed.dropFirst(prefix.count))
+                if rest.lowercased().hasPrefix("file/") {
+                    rest = String(rest.dropFirst("file/".count))
+                } else if rest.lowercased().hasPrefix("/file/") {
+                    rest = String(rest.dropFirst("/file/".count))
+                }
+                let decoded = rest.removingPercentEncoding ?? rest
+                let normalized = ensureLeadingSlashIfUnixAbsolute(decoded)
+                if let target = parseFilePathAndLocation(normalized, workspaceCwd: workspaceCwd) {
+                    return .openFile(target)
+                }
+                return .ignored
+            }
+        }
+
+        // 6. Reject any other unknown URI schemes (e.g. `tel:`, `sms:`, `custom://`),
+        // while keeping Windows drive letters (`C:\...`) and `path:12` colon suffixes.
+        if hasUnrecognizedScheme(trimmed) {
+            return .ignored
+        }
+
+        // 7. Bare absolute or workspace-relative file paths (`src/foo.rs#L12-L40`, `foo.swift:12:5`, `./README.md#12`)
+        let decoded = trimmed.removingPercentEncoding ?? trimmed
+        if looksLikeFilePath(decoded), let target = parseFilePathAndLocation(decoded, workspaceCwd: workspaceCwd) {
+            return .openFile(target)
+        }
+
+        // Fallback to existing core link logic
+        switch OrbitMarkdownLinkLogic.parseLink(trimmed, workspaceCwd: workspaceCwd) {
+        case let .filePath(target):
+            return .openFile(target)
+        case let .externalWeb(url):
+            return .openExternalWeb(url)
+        case let .mailto(url):
+            return .openMailto(url)
+        case .anchor, .unknown:
+            return .ignored
+        }
+    }
+
+    /// Parses `#L12-L40`, `#L12-40`, `#L12C5`, `#L12`, `#12-40`, `#12`, `:12-20`, `:12:5`, `:12`
+    /// and resolves relative to `workspaceCwd` when applicable.
+    static func parseFilePathAndLocation(_ rawInput: String, workspaceCwd: String? = nil) -> OrbitPathLogic.FileTarget? {
+        var working = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !working.isEmpty else { return nil }
+
+        // Drop query string if present (unless part of filename)
+        if let qIdx = working.firstIndex(of: "?"), !working.contains("#") {
+            working = String(working[..<qIdx])
+        }
+
+        var line: Int? = nil
+        var endLine: Int? = nil
+
+        // Fragment-based locations: `#L12-L40`, `#L12-40`, `#L12C5`, `#L12`, `#12-40`, `#12`
+        if let hashIdx = working.lastIndex(of: "#") {
+            let fragment = String(working[working.index(after: hashIdx)...])
+            let base = String(working[..<hashIdx])
+            let parsed = parseLineFragment(fragment)
+            if parsed.line != nil {
+                line = parsed.line
+                endLine = parsed.endLine
+                working = base
+            }
+        }
+
+        // Colon-based locations: `:12-20`, `:12:5`, `:12`
+        if line == nil {
+            let parsed = stripTrailingColonLocation(working)
+            if parsed.line != nil {
+                working = parsed.path
+                line = parsed.line
+                endLine = parsed.endLine
+            }
+        }
+
+        working = working.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !working.isEmpty else { return nil }
+
+        // Normalize leading `./`
+        while working.hasPrefix("./") {
+            working = String(working.dropFirst(2))
+        }
+
+        // Strip workspaceCwd prefix if matching so workspace file viewer resolves cleanly
+        if let cwd = workspaceCwd?.trimmingCharacters(in: .whitespacesAndNewlines), !cwd.isEmpty {
+            let cleanCwd = cwd.hasSuffix("/") ? String(cwd.dropLast()) : cwd
+            if working.hasPrefix(cleanCwd + "/") {
+                working = String(working.dropFirst(cleanCwd.count + 1))
+            }
+        }
+
+        guard !working.isEmpty else { return nil }
+        return OrbitPathLogic.FileTarget(path: working, line: line, endLine: endLine)
+    }
+
+    private static func parseLineFragment(_ fragment: String) -> (line: Int?, endLine: Int?) {
+        let trimmed = fragment.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (nil, nil) }
+
+        // Strip optional leading `L` / `l`
+        let upper = trimmed.uppercased()
+        let cleaned = upper.hasPrefix("L") ? String(upper.dropFirst()) : upper
+
+        // Handle range `12-L40`, `12-40`, `12C5-L40C2`
+        if let dashIdx = cleaned.firstIndex(of: "-") {
+            let leftPart = String(cleaned[..<dashIdx])
+            var rightPart = String(cleaned[cleaned.index(after: dashIdx)...])
+            if rightPart.hasPrefix("L") {
+                rightPart = String(rightPart.dropFirst())
+            }
+            let startNum = leadingPositiveInt(leftPart)
+            let endNum = leadingPositiveInt(rightPart)
+            if let startNum {
+                return (startNum, endNum)
+            }
+            return (nil, nil)
+        }
+
+        // Handle `12C5` or `12:5` or `12`
+        if let num = leadingPositiveInt(cleaned) {
+            return (num, nil)
+        }
+        return (nil, nil)
+    }
+
+    private static func leadingPositiveInt(_ raw: String) -> Int? {
+        var digits = ""
+        for ch in raw {
+            if ch.isNumber {
+                digits.append(ch)
+            } else if ch == "C" || ch == ":" {
+                break
+            } else {
+                return nil
+            }
+        }
+        guard !digits.isEmpty, let value = Int(digits), value > 0 else { return nil }
+        return value
+    }
+
+    private static func stripTrailingColonLocation(_ path: String) -> (path: String, line: Int?, endLine: Int?) {
+        // Handle `:12-20` at end
+        if let lastColon = path.lastIndex(of: ":") {
+            let suffix = String(path[path.index(after: lastColon)...])
+            let base = String(path[..<lastColon])
+            if !base.isEmpty && base.count > 1 {
+                if let dashIdx = suffix.firstIndex(of: "-") {
+                    let s1 = String(suffix[..<dashIdx])
+                    let s2 = String(suffix[suffix.index(after: dashIdx)...])
+                    if let l1 = Int(s1), l1 > 0, let l2 = Int(s2), l2 > 0 {
+                        return (base, l1, l2)
+                    }
+                }
+                if let lastNum = Int(suffix), lastNum > 0 {
+                    // Check for `:line:col`
+                    if let prevColon = base.lastIndex(of: ":") {
+                        let prevSuffix = String(base[base.index(after: prevColon)...])
+                        let prevBase = String(base[..<prevColon])
+                        if !prevBase.isEmpty && prevBase.count > 1, let lineNum = Int(prevSuffix), lineNum > 0 {
+                            return (prevBase, lineNum, nil)
+                        }
+                    }
+                    return (base, lastNum, nil)
+                }
+            }
+        }
+        return (path, nil, nil)
+    }
+
+    private static func extractFileUrlBody(_ raw: String) -> String {
+        if let url = URL(string: raw), url.isFileURL {
+            let p = url.path
+            if let frag = url.fragment, !frag.isEmpty {
+                return "\(p)#\(frag)"
+            }
+            return p
+        }
+        var rest = String(raw.dropFirst("file://".count))
+        if rest.lowercased().hasPrefix("localhost/") {
+            rest = String(rest.dropFirst("localhost".count))
+        }
+        return rest.removingPercentEncoding ?? rest
+    }
+
+    private static func ensureLeadingSlashIfUnixAbsolute(_ path: String) -> String {
+        if path.hasPrefix("/") { return path }
+        // Keep Windows paths (`C:/...` or `C:\...`) untouched
+        if path.count >= 2 {
+            let idx1 = path.index(after: path.startIndex)
+            if path[path.startIndex].isLetter && path[idx1] == ":" {
+                return path
+            }
+        }
+        let firstSeg = path.split(separator: "/").first.map(String.init) ?? ""
+        if ["Users", "home", "var", "tmp", "opt", "etc", "Volumes", "Workspace", "root"].contains(firstSeg) {
+            return "/" + path
+        }
+        return path
+    }
+
+    private static func hasUnrecognizedScheme(_ raw: String) -> Bool {
+        guard let colonIdx = raw.firstIndex(of: ":") else { return false }
+        let prefix = String(raw[..<colonIdx])
+        // Windows drive letter (`C:\...`) or single char is not a scheme
+        if prefix.count <= 1 { return false }
+        // File paths with line numbers (`src/foo.rs:12`) have `/` or `.` before `:`
+        if prefix.contains("/") || prefix.contains(".") || prefix.contains("\\") { return false }
+        let afterColon = raw[raw.index(after: colonIdx)...]
+        // `README:12` where after colon is purely digits/range is a line suffix, not a scheme
+        if let first = afterColon.first, first.isNumber { return false }
+        return prefix.allSatisfy { $0.isLetter || $0.isNumber || $0 == "+" || $0 == "-" }
+    }
+
+    private static func looksLikeFilePath(_ raw: String) -> Bool {
+        if raw.hasPrefix("/") || raw.hasPrefix("./") || raw.hasPrefix("../") || raw.hasPrefix("~/") {
+            return true
+        }
+        if raw.contains("/") {
+            return true
+        }
+        // Single filename with extension or line anchor (e.g. `Cargo.toml#L12`, `Package.swift:8`)
+        let basePart = raw
+            .split(separator: "#", maxSplits: 1).first.map(String.init) ?? raw
+        let namePart = basePart
+            .split(separator: ":", maxSplits: 1).first.map(String.init) ?? basePart
+        if let dotIdx = namePart.lastIndex(of: "."), dotIdx > namePart.startIndex, dotIdx < namePart.index(before: namePart.endIndex) {
+            let ext = namePart[namePart.index(after: dotIdx)...]
+            return ext.count <= 12 && ext.allSatisfy { $0.isLetter || $0.isNumber }
+        }
+        return false
+    }
+
+    private static func stripLeadingControlChars(_ raw: String) -> String {
+        raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.controlCharacters))
+    }
+
+    private static func decodeBase64Url(_ encoded: String) -> String? {
+        var b64 = encoded
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = b64.count % 4
+        if rem > 0 {
+            b64 += String(repeating: "=", count: 4 - rem)
+        }
+        guard let data = Data(base64Encoded: b64) else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 }
 
@@ -114,6 +629,7 @@ struct OrbitSelectableTextView: UIViewRepresentable {
     var workspaceCwd: String? = nil
     var onQuoteSelection: ((String) -> Void)? = nil
     var onOpenFileLink: ((OrbitPathLogic.FileTarget) -> Void)? = nil
+    var onOpenMathLightbox: ((OrbitLightboxContent) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -150,41 +666,36 @@ struct OrbitSelectableTextView: UIViewRepresentable {
         context.coordinator.parent = self
 
         let widthBucket = proposal.width.flatMap { $0.isFinite && $0 > 1 ? Int(($0 / 4.0).rounded()) * 4 : nil } ?? -1
-        let measureKey = "\(attributedText.length):\(attributedText.string.hashValue):\(isDarkAppearance ? 1 : 0):\(maxLines):\(stretchesToProposedWidth ? 1 : 0):\(widthBucket)" as NSString
-        if let cachedVal = MarkdownRenderCache.textMeasurements.object(forKey: measureKey) {
-            return cachedVal.cgSizeValue
-        }
-
-        let result: CGSize
-        if let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth > 1 {
-            let safeProposed = proposedWidth
-            let measured = attributedText.boundingRect(
-                with: CGSize(width: safeProposed, height: .greatestFiniteMagnitude),
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
-                context: nil
-            )
-            let cappedHeight = maxLines > 0
-                ? min(ceil(measured.height) + 4, ceil(CGFloat(maxLines) * 24.0) + 8)
-                : ceil(measured.height) + 4
-            if stretchesToProposedWidth {
-                result = CGSize(width: safeProposed, height: max(1, cappedHeight))
+        let measureKey = "\(attributedText.length):\(attributedText.string.hashValue):\(isDarkAppearance ? 1 : 0):\(maxLines):\(stretchesToProposedWidth ? 1 : 0):\(widthBucket)"
+        return OrbitStyledTextCache.shared.measuredSize(forKey: measureKey) {
+            if let proposedWidth = proposal.width, proposedWidth.isFinite, proposedWidth > 1 {
+                let safeProposed = proposedWidth
+                let measured = attributedText.boundingRect(
+                    with: CGSize(width: safeProposed, height: .greatestFiniteMagnitude),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    context: nil
+                )
+                let cappedHeight = maxLines > 0
+                    ? min(ceil(measured.height) + 4, ceil(CGFloat(maxLines) * 24.0) + 8)
+                    : ceil(measured.height) + 4
+                if stretchesToProposedWidth {
+                    return CGSize(width: safeProposed, height: max(1, cappedHeight))
+                } else {
+                    let tightWidth = min(safeProposed, max(1, ceil(measured.width) + 2))
+                    return CGSize(width: tightWidth, height: max(1, cappedHeight))
+                }
             } else {
-                let tightWidth = min(safeProposed, max(1, ceil(measured.width) + 2))
-                result = CGSize(width: tightWidth, height: max(1, cappedHeight))
+                let measured = attributedText.boundingRect(
+                    with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
+                    options: [.usesLineFragmentOrigin, .usesFontLeading],
+                    context: nil
+                )
+                let cappedHeight = maxLines > 0
+                    ? min(ceil(measured.height) + 4, ceil(CGFloat(maxLines) * 24.0) + 8)
+                    : ceil(measured.height) + 4
+                return CGSize(width: max(1, ceil(measured.width) + 2), height: max(1, cappedHeight))
             }
-        } else {
-            let measured = attributedText.boundingRect(
-                with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude),
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
-                context: nil
-            )
-            let cappedHeight = maxLines > 0
-                ? min(ceil(measured.height) + 4, ceil(CGFloat(maxLines) * 24.0) + 8)
-                : ceil(measured.height) + 4
-            result = CGSize(width: max(1, ceil(measured.width) + 2), height: max(1, cappedHeight))
         }
-        MarkdownRenderCache.textMeasurements.setObject(NSValue(cgSize: result), forKey: measureKey)
-        return result
     }
 
     private func syncContentIfNeeded(on uiView: UITextView, coordinator: Coordinator) {
@@ -239,7 +750,7 @@ struct OrbitSelectableTextView: UIViewRepresentable {
             guard !selected.isEmpty else { return nil }
 
             let quoteAction = UIAction(
-                title: "Quote",
+                title: OrbitL10n.tr("Quote"),
                 image: UIImage(systemName: "text.quote")
             ) { _ in
                 onQuote(selected)
@@ -256,18 +767,21 @@ struct OrbitSelectableTextView: UIViewRepresentable {
             in characterRange: NSRange,
             interaction: UITextItemInteraction
         ) -> Bool {
-            switch OrbitMarkdownLinkLogic.parseLink(URL.absoluteString, workspaceCwd: parent.workspaceCwd) {
-            case let .filePath(target):
+            switch OrbitStageLinkLogic.parse(url: URL, workspaceCwd: parent.workspaceCwd) {
+            case let .openFile(target):
                 parent.onOpenFileLink?(target)
                 return false
-            case let .externalWeb(externalUrl):
+            case let .openExternalWeb(externalUrl):
                 UIApplication.shared.open(externalUrl)
                 return false
-            case let .mailto(mailtoUrl):
+            case let .openMailto(mailtoUrl):
                 UIApplication.shared.open(mailtoUrl)
                 return false
-            case .anchor, .unknown:
-                return true
+            case let .openMathLightbox(title, tex, mathMl):
+                parent.onOpenMathLightbox?(.math(title: title, tex: tex, mathMl: mathMl))
+                return false
+            case .blocked, .ignored:
+                return false
             }
         }
     }
@@ -275,12 +789,28 @@ struct OrbitSelectableTextView: UIViewRepresentable {
 
 // MARK: - Markdown Models & RichMarkdownView
 
-private struct MarkdownTableModel: Equatable {
+struct MarkdownTableModel: Equatable {
+    let alignments: [FfiTableAlignment]
     let headers: [[FfiInlineSpan]]
     let rows: [[[FfiInlineSpan]]]
 
+    init(
+        alignments: [FfiTableAlignment] = [],
+        headers: [[FfiInlineSpan]],
+        rows: [[[FfiInlineSpan]]]
+    ) {
+        self.alignments = alignments
+        self.headers = headers
+        self.rows = rows
+    }
+
     var columnCount: Int {
         max(headers.count, rows.map(\.count).max() ?? 0)
+    }
+
+    func alignment(forColumn col: Int) -> FfiTableAlignment {
+        guard col < alignments.count else { return .none }
+        return alignments[col]
     }
 }
 
@@ -289,7 +819,7 @@ private enum MarkdownRenderSegment {
     case checkListItem(checked: Bool, depth: UInt8, spans: [FfiInlineSpan])
     case blockQuote([FfiInlineSpan])
     case horizontalRule
-    case mathBlock(tex: String)
+    case mathBlock(tex: String, mathMl: String)
     case codeBlock(language: String, rawCode: String, lines: [FfiHighlightedLine])
     case table(MarkdownTableModel)
 }
@@ -299,10 +829,13 @@ struct RichMarkdownView: View {
     var fallbackText: String = ""
     var isStreaming: Bool = false
     var workspaceCwd: String? = nil
+    var rowKey: String? = nil
+    var blockVersion: String? = nil
     var onQuoteSelection: ((String) -> Void)? = nil
     var onOpenFileLink: ((OrbitPathLogic.FileTarget) -> Void)? = nil
 
     @Environment(\.orbitPalette) private var palette
+    @State private var mathLightboxContent: OrbitLightboxContent? = nil
 
     private var segments: [MarkdownRenderSegment] {
         guard !blocks.isEmpty else {
@@ -319,9 +852,10 @@ struct RichMarkdownView: View {
 
         var idx = 0
         while idx < blocks.count {
-            if case let .table(_, headers, rows) = blocks[idx] {
+            if case let .table(alignments, headers, rows) = blocks[idx] {
                 flushProseBuffer()
                 let model = MarkdownTableModel(
+                    alignments: alignments,
                     headers: headers.map(\.spans),
                     rows: rows.map { $0.cells.map(\.spans) }
                 )
@@ -371,13 +905,13 @@ struct RichMarkdownView: View {
                 flushProseBuffer()
                 let lowerLang = language.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if lowerLang == "math" || lowerLang == "latex" || lowerLang == "tex" {
-                    out.append(.mathBlock(tex: rawCode))
+                    out.append(.mathBlock(tex: rawCode, mathMl: ""))
                 } else {
                     out.append(.codeBlock(language: language, rawCode: rawCode, lines: lines))
                 }
-            case let .mathBlock(tex, _):
+            case let .mathBlock(tex, mathMl):
                 flushProseBuffer()
-                out.append(.mathBlock(tex: tex))
+                out.append(.mathBlock(tex: tex, mathMl: mathMl))
             case .table:
                 break
             }
@@ -388,38 +922,51 @@ struct RichMarkdownView: View {
     }
 
     var body: some View {
-        if segments.isEmpty {
-            if !fallbackText.isEmpty {
-                OrbitSelectableTextView(
-                    attributedText: buildPlainNSAttributed(fallbackText, color: UIColor(palette.fgPrimary)),
-                    stretchesToProposedWidth: true,
-                    isDarkAppearance: palette.isDark,
-                    linkColor: UIColor(palette.primary),
-                    onQuoteSelection: onQuoteSelection
-                )
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
-                    segmentView(segment)
+        Group {
+            if segments.isEmpty {
+                if !fallbackText.isEmpty {
+                    OrbitSelectableTextView(
+                        attributedText: buildPlainNSAttributed(fallbackText, color: UIColor(palette.fgPrimary)),
+                        stretchesToProposedWidth: true,
+                        isDarkAppearance: palette.isDark,
+                        linkColor: UIColor(palette.primary),
+                        workspaceCwd: workspaceCwd,
+                        onQuoteSelection: onQuoteSelection,
+                        onOpenFileLink: onOpenFileLink,
+                        onOpenMathLightbox: { mathLightboxContent = $0 }
+                    )
                 }
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(Array(segments.enumerated()), id: \.offset) { segIdx, segment in
+                        segmentView(segment, segmentIndex: segIdx)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .fullScreenCover(item: $mathLightboxContent) { content in
+            OrbitMediaLightboxView(content: content) {
+                mathLightboxContent = nil
+            }
+            .environment(\.orbitPalette, palette)
         }
     }
 
     @ViewBuilder
-    private func segmentView(_ segment: MarkdownRenderSegment) -> some View {
+    private func segmentView(_ segment: MarkdownRenderSegment, segmentIndex: Int) -> some View {
+        let segRowKey = rowKey.map { "\($0)#s\(segmentIndex)" }
         switch segment {
         case let .prose(proseBlocks):
             OrbitSelectableTextView(
-                attributedText: buildMergedProseNSAttributed(proseBlocks),
+                attributedText: buildMergedProseNSAttributed(proseBlocks, cacheRowKey: segRowKey),
                 stretchesToProposedWidth: true,
                 isDarkAppearance: palette.isDark,
                 linkColor: UIColor(palette.primary),
                 workspaceCwd: workspaceCwd,
                 onQuoteSelection: onQuoteSelection,
-                onOpenFileLink: onOpenFileLink
+                onOpenFileLink: onOpenFileLink,
+                onOpenMathLightbox: { mathLightboxContent = $0 }
             )
 
         case let .checkListItem(checked, depth, spans):
@@ -429,8 +976,10 @@ struct RichMarkdownView: View {
                     .foregroundStyle(checked ? palette.primary : palette.fgMuted)
 
                 OrbitSelectableTextView(
-                    attributedText: buildInlineNSAttributed(
+                    attributedText: buildCachedSingleInlineNSAttributed(
                         spans,
+                        cacheRowKey: segRowKey,
+                        headingLevel: 0,
                         baseColor: UIColor(palette.fgPrimary),
                         paragraphStyle: bodyParagraphStyle(spacingAfter: 0)
                     ),
@@ -439,7 +988,8 @@ struct RichMarkdownView: View {
                     linkColor: UIColor(palette.primary),
                     workspaceCwd: workspaceCwd,
                     onQuoteSelection: onQuoteSelection,
-                    onOpenFileLink: onOpenFileLink
+                    onOpenFileLink: onOpenFileLink,
+                    onOpenMathLightbox: { mathLightboxContent = $0 }
                 )
             }
             .padding(.leading, CGFloat(min(depth, 6)) * 16)
@@ -451,8 +1001,10 @@ struct RichMarkdownView: View {
                     .frame(width: 2.5)
 
                 OrbitSelectableTextView(
-                    attributedText: buildInlineNSAttributed(
+                    attributedText: buildCachedSingleInlineNSAttributed(
                         spans,
+                        cacheRowKey: segRowKey,
+                        headingLevel: 254,
                         baseColor: UIColor(palette.fgSecondary),
                         paragraphStyle: bodyParagraphStyle(spacingAfter: 0)
                     ),
@@ -461,7 +1013,8 @@ struct RichMarkdownView: View {
                     linkColor: UIColor(palette.primary),
                     workspaceCwd: workspaceCwd,
                     onQuoteSelection: onQuoteSelection,
-                    onOpenFileLink: onOpenFileLink
+                    onOpenFileLink: onOpenFileLink,
+                    onOpenMathLightbox: { mathLightboxContent = $0 }
                 )
             }
             .padding(.vertical, 2)
@@ -470,8 +1023,14 @@ struct RichMarkdownView: View {
             OrbitHairline()
                 .padding(.vertical, OrbitSpacing.xs)
 
-        case let .mathBlock(tex):
-            MathFormulaBlockView(tex: tex)
+        case let .mathBlock(tex, mathMl):
+            MathFormulaBlockView(
+                tex: tex,
+                mathMl: mathMl.isEmpty ? nil : mathMl,
+                onExpandLightbox: { content in
+                    mathLightboxContent = content
+                }
+            )
 
         case let .codeBlock(language, rawCode, lines):
             if let diagramKind = detectDiagramKind(language: language, source: rawCode) {
@@ -483,14 +1042,28 @@ struct RichMarkdownView: View {
                     isStreaming: isStreaming
                 )
             } else {
-                CodeBlockView(language: language, rawCode: rawCode, lines: lines)
+                CodeBlockView(
+                    language: language,
+                    rawCode: rawCode,
+                    lines: lines,
+                    rowKey: segRowKey,
+                    blockVersion: blockVersion
+                )
             }
 
         case let .table(tableModel):
             MarkdownTableView(
                 model: tableModel,
-                buildAttributed: { spans, baseColor, isHeader in
-                    buildTableCellAttributed(spans, baseColor: baseColor, isHeader: isHeader)
+                workspaceCwd: workspaceCwd,
+                onOpenFileLink: onOpenFileLink,
+                onOpenMathLightbox: { mathLightboxContent = $0 },
+                buildAttributed: { spans, baseColor, isHeader, cellKey in
+                    buildTableCellAttributed(
+                        spans,
+                        baseColor: baseColor,
+                        isHeader: isHeader,
+                        cacheKey: segRowKey.map { "\($0)|\(blockVersion ?? "")|\(cellKey)|\(isHeader ? 1 : 0)|\(palette.isDark ? 1 : 0)" }
+                    )
                 }
             )
         }
@@ -528,7 +1101,9 @@ struct RichMarkdownView: View {
                                 strikethrough: span.strikethrough,
                                 inlineCode: span.inlineCode,
                                 linkUrl: span.linkUrl,
-                                mathMl: span.mathMl
+                                mathMl: span.mathMl,
+                                mathUnicode: span.mathUnicode,
+                                mathComplex: span.mathComplex
                             )
                         )
                     }
@@ -607,6 +1182,7 @@ struct RichMarkdownView: View {
                isPipeSeparatorRow(lines[i + 1]) {
                 flushTextBuffer()
                 let headers = splitPipeRow(lines[i])
+                let alignments = parsePipeAlignments(lines[i + 1])
                 i += 2
                 var rows: [[[FfiInlineSpan]]] = []
                 while i < lines.count && lines[i].contains("|") {
@@ -617,7 +1193,7 @@ struct RichMarkdownView: View {
                     i += 1
                 }
                 if !headers.isEmpty {
-                    segments.append(.table(MarkdownTableModel(headers: headers, rows: rows)))
+                    segments.append(.table(MarkdownTableModel(alignments: alignments, headers: headers, rows: rows)))
                     continue
                 }
             }
@@ -633,6 +1209,21 @@ struct RichMarkdownView: View {
         guard trimmed.contains("|") && trimmed.contains("-") else { return false }
         let allowed = CharacterSet(charactersIn: "|-: ")
         return trimmed.unicodeScalars.allSatisfy { allowed.contains($0) }
+    }
+
+    private func parsePipeAlignments(_ line: String) -> [FfiTableAlignment] {
+        var clean = line.trimmingCharacters(in: .whitespaces)
+        if clean.hasPrefix("|") { clean.removeFirst() }
+        if clean.hasSuffix("|") { clean.removeLast() }
+        return clean.components(separatedBy: "|").map { cell in
+            let t = cell.trimmingCharacters(in: .whitespaces)
+            let left = t.hasPrefix(":")
+            let right = t.hasSuffix(":")
+            if left && right { return .center }
+            if right { return .right }
+            if left { return .left }
+            return .none
+        }
     }
 
     private func splitPipeRow(_ line: String) -> [[FfiInlineSpan]] {
@@ -679,8 +1270,25 @@ struct RichMarkdownView: View {
     }
 
     private func buildPlainNSAttributed(_ text: String, color: UIColor) -> NSAttributedString {
+        if let rk = rowKey, let bv = blockVersion, !isStreaming {
+            return OrbitStyledTextCache.shared.styledProse(
+                rowKey: rk,
+                blockVersion: bv,
+                headingLevel: 255,
+                isDark: palette.isDark
+            ) {
+                NSAttributedString(
+                    string: text,
+                    attributes: [
+                        .font: uiFont(size: 15, weight: .regular),
+                        .foregroundColor: color,
+                        .paragraphStyle: bodyParagraphStyle(spacingAfter: 0)
+                    ]
+                )
+            }
+        }
         let key = "plain:\(palette.isDark ? 1 : 0):\(text.hashValue):\(text.utf8.count)"
-        return MarkdownRenderCache.attributedString(forKey: key) {
+        return OrbitStyledTextCache.shared.attributedString(forKey: key) {
             NSAttributedString(
                 string: text,
                 attributes: [
@@ -692,15 +1300,49 @@ struct RichMarkdownView: View {
         }
     }
 
-    private func buildMergedProseNSAttributed(_ proseBlocks: [FfiRichBlock]) -> NSAttributedString {
+    private func buildCachedSingleInlineNSAttributed(
+        _ spans: [FfiInlineSpan],
+        cacheRowKey: String?,
+        headingLevel: UInt8,
+        baseColor: UIColor,
+        paragraphStyle: NSParagraphStyle
+    ) -> NSAttributedString {
+        if let rk = cacheRowKey, let bv = blockVersion, !isStreaming {
+            return OrbitStyledTextCache.shared.styledProse(
+                rowKey: rk,
+                blockVersion: bv,
+                headingLevel: headingLevel,
+                isDark: palette.isDark
+            ) {
+                buildInlineNSAttributed(spans, baseColor: baseColor, paragraphStyle: paragraphStyle)
+            }
+        }
+        return buildInlineNSAttributed(spans, baseColor: baseColor, paragraphStyle: paragraphStyle)
+    }
+
+    private func buildMergedProseNSAttributed(_ proseBlocks: [FfiRichBlock], cacheRowKey: String?) -> NSAttributedString {
         if isStreaming {
             return buildMergedProseNSAttributedUncached(proseBlocks)
+        }
+        if let rk = cacheRowKey, let bv = blockVersion {
+            let leadingHeading: UInt8 = {
+                if case let .heading(lvl, _)? = proseBlocks.first { return lvl }
+                return 0
+            }()
+            return OrbitStyledTextCache.shared.styledProse(
+                rowKey: rk,
+                blockVersion: bv,
+                headingLevel: leadingHeading,
+                isDark: palette.isDark
+            ) {
+                buildMergedProseNSAttributedUncached(proseBlocks)
+            }
         }
         var hasher = Hasher()
         hasher.combine(palette.isDark)
         hasher.combine(proseBlocks)
         let key = "prose:\(proseBlocks.count):\(hasher.finalize())"
-        return MarkdownRenderCache.attributedString(forKey: key) {
+        return OrbitStyledTextCache.shared.attributedString(forKey: key) {
             buildMergedProseNSAttributedUncached(proseBlocks)
         }
     }
@@ -804,10 +1446,15 @@ struct RichMarkdownView: View {
             var attrs: [NSAttributedString.Key: Any] = [
                 .paragraphStyle: paragraphStyle
             ]
-            if span.mathMl != nil {
+            let isMathSpan = !span.inlineCode && (span.mathMl != nil || span.mathUnicode != nil || span.mathComplex)
+            if isMathSpan {
                 attrs[.font] = uiFont(size: max(13, baseSize - 0.5), weight: .regular, italic: true)
                 attrs[.foregroundColor] = UIColor(palette.accentSky)
                 attrs[.backgroundColor] = UIColor(palette.accentSky.opacity(0.10))
+                if span.mathComplex,
+                   let mathUrl = OrbitStageLinkLogic.encodeMathLightboxURL(tex: span.text, mathMl: span.mathMl) {
+                    attrs[.link] = mathUrl
+                }
             } else if span.inlineCode {
                 attrs[.font] = uiFont(size: 13, weight: .regular, monospaced: true)
                 attrs[.foregroundColor] = uiPrimary
@@ -827,17 +1474,23 @@ struct RichMarkdownView: View {
             if span.strikethrough {
                 attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
             }
-            if let rawUrl = span.linkUrl, let url = URL(string: rawUrl) {
-                attrs[.link] = url
+            if let rawUrl = span.linkUrl,
+               let safeUrl = OrbitStageLinkLogic.encodeLinkAttributeURL(rawUrl: rawUrl) {
+                attrs[.link] = safeUrl
                 attrs[.foregroundColor] = uiLink
                 attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
             }
+
             let renderedText: String
-            if span.mathMl != nil && !span.inlineCode {
-                let formatted = OrbitMathFormatter.format(span.text)
-                let leading = span.text.hasPrefix(" ") ? " " : ""
-                let trailing = (span.text.hasSuffix(" ") && span.text.count > 1) ? " " : ""
-                renderedText = formatted.isEmpty ? span.text : "\(leading)\(formatted)\(trailing)"
+            if isMathSpan {
+                if let unicode = span.mathUnicode, !unicode.isEmpty {
+                    renderedText = unicode
+                } else {
+                    let formatted = OrbitMathFormatter.format(span.text)
+                    let leading = span.text.hasPrefix(" ") ? " " : ""
+                    let trailing = (span.text.hasSuffix(" ") && span.text.count > 1) ? " " : ""
+                    renderedText = formatted.isEmpty ? span.text : "\(leading)\(formatted)\(trailing)"
+                }
             } else {
                 renderedText = span.text
             }
@@ -849,7 +1502,7 @@ struct RichMarkdownView: View {
     private func splitInlineMathSpans(_ spans: [FfiInlineSpan]) -> [FfiInlineSpan] {
         var result: [FfiInlineSpan] = []
         for span in spans {
-            if span.inlineCode || span.linkUrl != nil || !span.text.contains("$") {
+            if span.inlineCode || span.linkUrl != nil || span.mathMl != nil || span.mathUnicode != nil || !span.text.contains("$") {
                 result.append(span)
                 continue
             }
@@ -875,7 +1528,18 @@ struct RichMarkdownView: View {
                             if !prefix.isEmpty {
                                 result.append(FfiInlineSpan(text: prefix, bold: span.bold, italic: span.italic, strikethrough: span.strikethrough, inlineCode: false, linkUrl: nil, mathMl: span.mathMl))
                             }
-                            result.append(FfiInlineSpan(text: " \(OrbitMathFormatter.format(inner)) ", bold: false, italic: true, strikethrough: false, inlineCode: false, linkUrl: nil, mathMl: inner))
+                            let isComplex = inner.contains("\\frac") || inner.contains("\\sum") || inner.contains("\\int") || inner.contains("\\begin{")
+                            result.append(FfiInlineSpan(
+                                text: inner,
+                                bold: false,
+                                italic: true,
+                                strikethrough: false,
+                                inlineCode: false,
+                                linkUrl: nil,
+                                mathMl: inner,
+                                mathUnicode: " \(OrbitMathFormatter.format(inner)) ",
+                                mathComplex: isComplex
+                            ))
                             cursor = closeDoubleRange.upperBound
                             continue
                         }
@@ -894,7 +1558,18 @@ struct RichMarkdownView: View {
                         if !prefix.isEmpty {
                             result.append(FfiInlineSpan(text: prefix, bold: span.bold, italic: span.italic, strikethrough: span.strikethrough, inlineCode: false, linkUrl: nil, mathMl: span.mathMl))
                         }
-                        result.append(FfiInlineSpan(text: " \(OrbitMathFormatter.format(inner)) ", bold: false, italic: true, strikethrough: false, inlineCode: false, linkUrl: nil, mathMl: inner))
+                        let isComplex = inner.contains("\\frac") || inner.contains("\\sum") || inner.contains("\\int") || inner.contains("\\begin{")
+                        result.append(FfiInlineSpan(
+                            text: inner,
+                            bold: false,
+                            italic: true,
+                            strikethrough: false,
+                            inlineCode: false,
+                            linkUrl: nil,
+                            mathMl: inner,
+                            mathUnicode: " \(OrbitMathFormatter.format(inner)) ",
+                            mathComplex: isComplex
+                        ))
                         cursor = text.index(after: closeIdx)
                         continue
                     }
@@ -908,57 +1583,85 @@ struct RichMarkdownView: View {
         return result
     }
 
-    // MARK: - SwiftUI AttributedString Builder for Tables
+    // MARK: - SwiftUI AttributedString Builder for Tables (H-13 & H-14)
 
     private func buildTableCellAttributed(
         _ spans: [FfiInlineSpan],
         baseColor: Color,
-        isHeader: Bool
+        isHeader: Bool,
+        cacheKey: String?
     ) -> AttributedString {
-        var result = AttributedString()
-        for span in spans {
-            let cellText = (span.mathMl != nil && !span.inlineCode) ? OrbitMathFormatter.format(span.text) : span.text
-            var part = AttributedString(cellText)
-            if span.inlineCode {
-                part.font = .system(size: 13, weight: .regular, design: .monospaced)
-                part.foregroundColor = palette.fgPrimary
-                part.backgroundColor = inlineCodeFill
-            } else if isHeader {
-                part.font = OrbitTypography.subhead(.semibold)
-                part.foregroundColor = baseColor
-            } else if span.bold && span.italic {
-                part.font = OrbitTypography.subheadItalic(.semibold)
-                part.foregroundColor = baseColor
-            } else if span.bold {
-                part.font = OrbitTypography.subhead(.semibold)
-                part.foregroundColor = baseColor
-            } else if span.italic {
-                part.font = OrbitTypography.subheadItalic(.regular)
-                part.foregroundColor = baseColor
-            } else {
-                part.font = OrbitTypography.subhead(.regular)
-                part.foregroundColor = baseColor
-            }
+        let builder: () -> AttributedString = {
+            var result = AttributedString()
+            for span in spans {
+                let isMath = !span.inlineCode && (span.mathMl != nil || span.mathUnicode != nil || span.mathComplex)
+                let cellText: String
+                if isMath {
+                    if let uni = span.mathUnicode, !uni.isEmpty {
+                        cellText = uni
+                    } else {
+                        cellText = OrbitMathFormatter.format(span.text)
+                    }
+                } else {
+                    cellText = span.text
+                }
+                var part = AttributedString(cellText)
+                if isMath {
+                    part.font = OrbitTypography.subheadItalic(.regular)
+                    part.foregroundColor = palette.accentSky
+                    if span.mathComplex,
+                       let mathUrl = OrbitStageLinkLogic.encodeMathLightboxURL(tex: span.text, mathMl: span.mathMl) {
+                        part.link = mathUrl
+                    }
+                } else if span.inlineCode {
+                    part.font = .system(size: 13, weight: .regular, design: .monospaced)
+                    part.foregroundColor = palette.fgPrimary
+                    part.backgroundColor = inlineCodeFill
+                } else if isHeader {
+                    part.font = OrbitTypography.subhead(.semibold)
+                    part.foregroundColor = baseColor
+                } else if span.bold && span.italic {
+                    part.font = OrbitTypography.subheadItalic(.semibold)
+                    part.foregroundColor = baseColor
+                } else if span.bold {
+                    part.font = OrbitTypography.subhead(.semibold)
+                    part.foregroundColor = baseColor
+                } else if span.italic {
+                    part.font = OrbitTypography.subheadItalic(.regular)
+                    part.foregroundColor = baseColor
+                } else {
+                    part.font = OrbitTypography.subhead(.regular)
+                    part.foregroundColor = baseColor
+                }
 
-            if span.strikethrough {
-                part.strikethroughStyle = .single
+                if span.strikethrough {
+                    part.strikethroughStyle = .single
+                }
+                if let rawUrl = span.linkUrl,
+                   let safeUrl = OrbitStageLinkLogic.encodeLinkAttributeURL(rawUrl: rawUrl) {
+                    part.link = safeUrl
+                    part.foregroundColor = palette.primary
+                    part.underlineStyle = .single
+                }
+                result.append(part)
             }
-            if let rawUrl = span.linkUrl, let url = URL(string: rawUrl) {
-                part.link = url
-                part.foregroundColor = palette.primary
-                part.underlineStyle = .single
-            }
-            result.append(part)
+            return result
         }
-        return result
+        if let cacheKey, !isStreaming {
+            return OrbitStyledTextCache.shared.swiftAttributedString(forKey: cacheKey, build: builder)
+        }
+        return builder()
     }
 }
 
-// MARK: - Horizontal-Scrolling GFM Markdown Table View
+// MARK: - Horizontal-Scrolling GFM Markdown Table View (H-13 + H-14 File Link Routing)
 
-private struct MarkdownTableView: View {
+struct MarkdownTableView: View {
     let model: MarkdownTableModel
-    let buildAttributed: ([FfiInlineSpan], Color, Bool) -> AttributedString
+    var workspaceCwd: String? = nil
+    var onOpenFileLink: ((OrbitPathLogic.FileTarget) -> Void)? = nil
+    var onOpenMathLightbox: ((OrbitLightboxContent) -> Void)? = nil
+    let buildAttributed: ([FfiInlineSpan], Color, Bool, String) -> AttributedString
 
     @Environment(\.orbitPalette) private var palette
     @State private var availableWidth: CGFloat = 0
@@ -966,6 +1669,22 @@ private struct MarkdownTableView: View {
     private func cellSpans(in row: [[FfiInlineSpan]], at col: Int) -> [FfiInlineSpan] {
         guard col < row.count else { return [] }
         return row[col]
+    }
+
+    private func frameAlignment(for alignment: FfiTableAlignment) -> Alignment {
+        switch alignment {
+        case .center: return .center
+        case .right: return .trailing
+        case .left, .none: return .leading
+        }
+    }
+
+    private func textAlignment(for alignment: FfiTableAlignment) -> TextAlignment {
+        switch alignment {
+        case .center: return .center
+        case .right: return .trailing
+        case .left, .none: return .leading
+        }
     }
 
     var body: some View {
@@ -976,13 +1695,14 @@ private struct MarkdownTableView: View {
                 Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
                     GridRow {
                         ForEach(0..<colCount, id: \.self) { col in
-                            Text(buildAttributed(cellSpans(in: model.headers, at: col), palette.fgPrimary, true))
+                            let colAlign = model.alignment(forColumn: col)
+                            Text(buildAttributed(cellSpans(in: model.headers, at: col), palette.fgPrimary, true, "h:\(col)"))
                                 .font(OrbitTypography.subhead(.semibold))
                                 .foregroundStyle(palette.fgPrimary)
-                                .multilineTextAlignment(.leading)
+                                .multilineTextAlignment(textAlignment(for: colAlign))
                                 .padding(.horizontal, OrbitSpacing.md)
                                 .padding(.vertical, OrbitSpacing.sm)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .frame(maxWidth: .infinity, alignment: frameAlignment(for: colAlign))
                                 .overlay(alignment: .leading) {
                                     if col > 0 { OrbitHairline(axis: .vertical) }
                                 }
@@ -996,13 +1716,14 @@ private struct MarkdownTableView: View {
 
                         GridRow {
                             ForEach(0..<colCount, id: \.self) { col in
-                                Text(buildAttributed(cellSpans(in: row, at: col), palette.fgPrimary, false))
+                                let colAlign = model.alignment(forColumn: col)
+                                Text(buildAttributed(cellSpans(in: row, at: col), palette.fgPrimary, false, "r\(rowIdx):\(col)"))
                                     .font(OrbitTypography.subhead(.regular))
                                     .foregroundStyle(palette.fgPrimary)
-                                    .multilineTextAlignment(.leading)
+                                    .multilineTextAlignment(textAlignment(for: colAlign))
                                     .padding(.horizontal, OrbitSpacing.md)
                                     .padding(.vertical, OrbitSpacing.sm)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .frame(maxWidth: .infinity, alignment: frameAlignment(for: colAlign))
                                     .overlay(alignment: .leading) {
                                         if col > 0 { OrbitHairline(axis: .vertical) }
                                     }
@@ -1013,15 +1734,33 @@ private struct MarkdownTableView: View {
                 }
                 .frame(minWidth: availableWidth > 1 ? availableWidth : nil, alignment: .leading)
                 .textSelection(.enabled)
+                .environment(\.openURL, OpenURLAction { url in
+                    switch OrbitStageLinkLogic.parse(url: url, workspaceCwd: workspaceCwd) {
+                    case let .openFile(target):
+                        onOpenFileLink?(target)
+                        return .handled
+                    case let .openExternalWeb(externalUrl):
+                        UIApplication.shared.open(externalUrl)
+                        return .handled
+                    case let .openMailto(mailtoUrl):
+                        UIApplication.shared.open(mailtoUrl)
+                        return .handled
+                    case let .openMathLightbox(title, tex, mathMl):
+                        onOpenMathLightbox?(.math(title: title, tex: tex, mathMl: mathMl))
+                        return .handled
+                    case .blocked, .ignored:
+                        return .handled
+                    }
+                })
             }
 
-            if colCount > 3 {
+            if colCount >= 3 {
                 LinearGradient(
-                    colors: [Color.clear, palette.code.opacity(0.85)],
+                    colors: [Color.clear, palette.code.opacity(0.88)],
                     startPoint: .leading,
                     endPoint: .trailing
                 )
-                .frame(width: 18)
+                .frame(width: 20)
                 .allowsHitTesting(false)
             }
         }
@@ -1049,12 +1788,17 @@ private struct MarkdownTableView: View {
     }
 }
 
-private struct MathFormulaBlockView: View {
+// MARK: - Math Formula Block View (H-18 Unified Lightbox Support)
+
+struct MathFormulaBlockView: View {
     let tex: String
+    var mathMl: String? = nil
+    var onExpandLightbox: ((OrbitLightboxContent) -> Void)? = nil
 
     @Environment(\.orbitPalette) private var palette
     @State private var copied = false
     @State private var showSourceTex = false
+    @State private var localLightbox: OrbitLightboxContent? = nil
 
     private var cleanedTex: String {
         tex.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1066,7 +1810,7 @@ private struct MathFormulaBlockView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
+            HStack(spacing: OrbitSpacing.xs) {
                 HStack(spacing: 5) {
                     Image(systemName: "function")
                         .font(.system(size: 11.5, weight: .semibold))
@@ -1087,6 +1831,19 @@ private struct MathFormulaBlockView: View {
                         .background(palette.subtleFill, in: Capsule())
                 }
                 .buttonStyle(.plain)
+
+                Button {
+                    openMathLightbox()
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.fgMuted)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(OrbitL10n.tr("Expand Math Formula"))
+
                 Button {
                     UIPasteboard.general.string = cleanedTex
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -1103,7 +1860,7 @@ private struct MathFormulaBlockView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Copy Math Formula")
+                .accessibilityLabel(OrbitL10n.tr("Copy Math Formula"))
             }
             .padding(.leading, OrbitSpacing.md)
             .padding(.trailing, OrbitSpacing.xs)
@@ -1121,6 +1878,10 @@ private struct MathFormulaBlockView: View {
                     .padding(.horizontal, OrbitSpacing.lg)
                     .padding(.vertical, OrbitSpacing.md)
             }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                openMathLightbox()
+            }
         }
         .background(palette.code)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1128,6 +1889,26 @@ private struct MathFormulaBlockView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(palette.hairline, lineWidth: 0.5)
         )
+        .fullScreenCover(item: $localLightbox) { content in
+            OrbitMediaLightboxView(content: content) {
+                localLightbox = nil
+            }
+            .environment(\.orbitPalette, palette)
+        }
+    }
+
+    private func openMathLightbox() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        let content = OrbitLightboxContent.math(
+            title: OrbitL10n.tr("Math Formula"),
+            tex: cleanedTex,
+            mathMl: mathMl
+        )
+        if let onExpandLightbox {
+            onExpandLightbox(content)
+        } else {
+            localLightbox = content
+        }
     }
 }
 
@@ -1137,6 +1918,8 @@ struct CodeBlockView: View {
     let language: String
     let rawCode: String
     let lines: [FfiHighlightedLine]
+    var rowKey: String? = nil
+    var blockVersion: String? = nil
 
     @Environment(\.orbitPalette) private var palette
     @State private var copied = false
@@ -1161,10 +1944,6 @@ struct CodeBlockView: View {
 
     private var effectiveLineCount: Int {
         lines.isEmpty ? fallbackLines.count : lines.count
-    }
-
-    private var lineNumberGutterWidth: CGFloat {
-        effectiveLineCount >= 100 ? 28 : 20
     }
 
     var body: some View {
@@ -1262,7 +2041,7 @@ struct CodeBlockView: View {
                     HStack(spacing: 6) {
                         Image(systemName: showAllLines ? "chevron.up" : "chevron.down")
                             .font(.system(size: 11, weight: .semibold))
-                        Text(showAllLines ? "Show fewer lines" : "Show all \(effectiveLineCount) lines")
+                        Text(showAllLines ? OrbitL10n.tr("Show fewer lines") : OrbitL10n.fmt("Show all %d lines", effectiveLineCount))
                             .font(OrbitTypography.meta(.medium))
                     }
                     .foregroundStyle(palette.primary)
@@ -1315,10 +2094,30 @@ struct CodeBlockView: View {
         return String(repeating: " ", count: pad) + num + "  "
     }
 
+    private func cachedCode(
+        kindTag: String,
+        visibleCount: Int,
+        includeLineNumbers: Bool,
+        fallbackKey: String,
+        build: () -> NSAttributedString
+    ) -> NSAttributedString {
+        if let rk = rowKey, let bv = blockVersion {
+            return OrbitStyledTextCache.shared.styledCode(
+                rowKey: "\(kindTag):\(rk)",
+                blockVersion: bv,
+                showLineNumbers: includeLineNumbers,
+                visibleLineCount: visibleCount,
+                isDark: palette.isDark,
+                build: build
+            )
+        }
+        return OrbitStyledTextCache.shared.attributedString(forKey: fallbackKey, build: build)
+    }
+
     private func buildDiffCodeNSAttributed(maxLinesCount: Int, includeLineNumbers: Bool) -> NSAttributedString {
         let visibleCount = min(fallbackLines.count, maxLinesCount)
         let key = "codediff:\(palette.isDark ? 1 : 0):\(includeLineNumbers ? 1 : 0):\(visibleCount):\(rawCode.hashValue):\(rawCode.utf8.count)"
-        return MarkdownRenderCache.attributedString(forKey: key) {
+        return cachedCode(kindTag: "diff", visibleCount: visibleCount, includeLineNumbers: includeLineNumbers, fallbackKey: key) {
             let out = NSMutableAttributedString()
             let p = codeParagraphStyle()
             let baseFont = codeUIFont(bold: false, italic: false)
@@ -1366,7 +2165,7 @@ struct CodeBlockView: View {
     private func buildFallbackCodeNSAttributed(maxLinesCount: Int, includeLineNumbers: Bool) -> NSAttributedString {
         let visibleCount = min(fallbackLines.count, maxLinesCount)
         let key = "codefb:\(palette.isDark ? 1 : 0):\(includeLineNumbers ? 1 : 0):\(visibleCount):\(rawCode.hashValue):\(rawCode.utf8.count)"
-        return MarkdownRenderCache.attributedString(forKey: key) {
+        return cachedCode(kindTag: "fb", visibleCount: visibleCount, includeLineNumbers: includeLineNumbers, fallbackKey: key) {
             if !includeLineNumbers && visibleCount >= fallbackLines.count {
                 return NSAttributedString(
                     string: rawCode.hasSuffix("\n") ? String(rawCode.dropLast()) : rawCode,
@@ -1412,7 +2211,7 @@ struct CodeBlockView: View {
         if let first = lines.first { hasher.combine(first) }
         if let last = lines.last { hasher.combine(last) }
         let key = "codehl:\(lines.count):\(visibleCount):\(hasher.finalize())"
-        return MarkdownRenderCache.attributedString(forKey: key) {
+        return cachedCode(kindTag: "hl", visibleCount: visibleCount, includeLineNumbers: includeLineNumbers, fallbackKey: key) {
             let out = NSMutableAttributedString()
             let p = codeParagraphStyle()
             let baseFont = codeUIFont(bold: false, italic: false)
@@ -1448,6 +2247,6 @@ struct CodeBlockView: View {
     }
 
     private func adjustedTokenColor(hex: String) -> Color {
-        MarkdownRenderCache.cachedColor(hex: hex, isDark: palette.isDark, fallback: palette.fgPrimary)
+        OrbitStyledTextCache.shared.cachedColor(hex: hex, isDark: palette.isDark, fallback: palette.fgPrimary)
     }
 }

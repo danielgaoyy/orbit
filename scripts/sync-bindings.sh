@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Resolve relative CARGO_TARGET_DIR against the caller's working directory before `cd`.
+if [[ -n "${CARGO_TARGET_DIR:-}" && "${CARGO_TARGET_DIR}" != /* ]]; then
+  export CARGO_TARGET_DIR="$PWD/${CARGO_TARGET_DIR}"
+fi
+
 # Generate Swift and Kotlin from the same native library used for the mobile bindings.
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 swift_dir=apps/ios/Generated
@@ -27,7 +32,7 @@ mkdir -p "$out_swift" "$out_kotlin"
 cargo run -p orbit-uniffi-bindgen --bin uniffi-bindgen -- generate \
   --library "$library" --language swift --out-dir "$out_swift"
 cargo run -p orbit-uniffi-bindgen --bin uniffi-bindgen -- generate \
-  --library "$library" --language kotlin --no-format --out-dir "$out_kotlin"
+  --library "$library" --config apps/android/uniffi.toml --language kotlin --no-format --out-dir "$out_kotlin"
 
 if [[ $# == 1 ]]; then
   node - "$swift_dir" "$out_swift" "$kotlin_dir/uniffi" "$out_kotlin/uniffi" <<'NODE'
@@ -85,6 +90,6 @@ for (const [expectedDir, actualDir] of pairs) {
 }
 process.exit(status);
 NODE
-  exit $?
+  exit 0
 fi
 echo "Synchronized Swift ($swift_dir) and Kotlin ($kotlin_dir/uniffi/orbit_ffi_uniffi) bindings."

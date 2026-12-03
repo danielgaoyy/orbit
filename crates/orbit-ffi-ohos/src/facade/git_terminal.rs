@@ -1,58 +1,9 @@
 use super::OhosCoreFacade;
 use crate::dto::{OhosGitDiscardFilesPayload, OhosGitPushPayload};
-use std::path::{Component, Path};
+use orbit_client_core::contract::{MAX_GIT_DISCARD_PATHS, validate_git_discard_path};
 
 pub(crate) fn validate_ohos_git_discard_path(raw_path: &str) -> Result<(), String> {
-    if raw_path.is_empty() {
-        return Err("git discard path cannot be empty".into());
-    }
-    if raw_path.len() > 4096 {
-        return Err("git discard path exceeds maximum length".into());
-    }
-    if raw_path.chars().any(|c| c == '\0' || c.is_control()) {
-        return Err("git discard path contains NUL or control characters".into());
-    }
-    if raw_path.contains('\\') {
-        return Err("git discard path must use forward slashes (`/`)".into());
-    }
-    if raw_path.starts_with('-') {
-        return Err("git discard path must not start with `-`".into());
-    }
-    if raw_path.starts_with('/') || raw_path == "~" || raw_path.starts_with("~/") {
-        return Err("git discard path must be repository-relative".into());
-    }
-    let path = Path::new(raw_path);
-    if path.is_absolute() {
-        return Err("git discard path must not be absolute".into());
-    }
-    let mut normal_count = 0usize;
-    for comp in path.components() {
-        match comp {
-            Component::Normal(os) => {
-                let Some(seg) = os.to_str() else {
-                    return Err("git discard path contains non-UTF-8 characters".into());
-                };
-                if seg.is_empty() || seg == "." || seg == ".." {
-                    return Err("git discard path contains invalid segment".into());
-                }
-                if seg.eq_ignore_ascii_case(".git") {
-                    return Err("modifying `.git` internals is forbidden".into());
-                }
-                normal_count += 1;
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                return Err("git discard path traversal (`..`) is forbidden".into());
-            }
-            Component::RootDir | Component::Prefix(_) => {
-                return Err("git discard path must not be absolute".into());
-            }
-        }
-    }
-    if normal_count == 0 {
-        return Err("git discard path must target a file inside the repository".into());
-    }
-    Ok(())
+    validate_git_discard_path(raw_path)
 }
 
 impl OhosCoreFacade {
@@ -474,6 +425,11 @@ impl OhosCoreFacade {
         }
         if req.paths.is_empty() {
             return Err("git_discard_files requires at least one path".into());
+        }
+        if req.paths.len() > MAX_GIT_DISCARD_PATHS {
+            return Err(format!(
+                "git_discard_files accepts at most {MAX_GIT_DISCARD_PATHS} paths"
+            ));
         }
         for path in &req.paths {
             validate_ohos_git_discard_path(path)?;

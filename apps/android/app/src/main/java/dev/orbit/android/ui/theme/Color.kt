@@ -15,6 +15,7 @@ import androidx.compose.ui.graphics.Color
 object OrbitPalette {
     // --- Light Mode · Alabaster Paper (OKLCH 258°) ---
     val LightSurfaceRecessed = Color(0xFFF5F6F8)
+    val LightSurfaceGrouped = Color(0xFFF1F3F6)
     val LightSurfaceBase = Color(0xFFFCFCFE)
     val LightSurfaceRaised = Color(0xFFFFFFFF)
     val LightSurfaceOverlay = Color(0xFFFFFFFF)
@@ -39,6 +40,7 @@ object OrbitPalette {
 
     // --- Dark Mode · Obsidian Graphite (OKLCH 258°) ---
     val DarkSurfaceRecessed = Color(0xFF121318)
+    val DarkSurfaceGrouped = Color(0xFF111217)
     val DarkSurfaceBase = Color(0xFF17181E)
     val DarkSurfaceRaised = Color(0xFF20222B)
     val DarkSurfaceOverlay = Color(0xFF272A35)
@@ -67,6 +69,7 @@ data class OrbitColors(
     val isDark: Boolean,
     // 4-step neutral surface hierarchy
     val surfaceRecessed: Color,
+    val groupedCanvas: Color,   // grouped inset settings/automations/sheet backdrop (#F1F3F6 / #111217)
     val canvas: Color,          // surface-base
     val drawer: Color,          // aligned with canvas/recessed rail per system.md
     val elevated: Color,        // surface-raised
@@ -101,6 +104,7 @@ data class OrbitColors(
 val LightOrbitColors = OrbitColors(
     isDark = false,
     surfaceRecessed = OrbitPalette.LightSurfaceRecessed,
+    groupedCanvas = OrbitPalette.LightSurfaceGrouped,
     canvas = OrbitPalette.LightSurfaceBase,
     drawer = OrbitPalette.LightSurfaceBase,
     elevated = OrbitPalette.LightSurfaceRaised,
@@ -130,6 +134,7 @@ val LightOrbitColors = OrbitColors(
 val GraphiteDarkOrbitColors = OrbitColors(
     isDark = true,
     surfaceRecessed = OrbitPalette.DarkSurfaceRecessed,
+    groupedCanvas = OrbitPalette.DarkSurfaceGrouped,
     canvas = OrbitPalette.DarkSurfaceBase,
     drawer = OrbitPalette.DarkSurfaceBase,
     elevated = OrbitPalette.DarkSurfaceRaised,

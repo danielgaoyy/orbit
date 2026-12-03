@@ -8,8 +8,15 @@ license.workspace = true
 name = "orbit_ffi_uniffi"
 crate-type = ["lib", "cdylib", "staticlib"]
 
-# UniFFI's `setup_scaffolding!()` macro emits C-ABI `unsafe extern "C"` shims at the FFI boundary.
-[lints]
+# UniFFI's `setup_scaffolding!()` macro emits C-ABI `unsafe extern "C"` shims at the FFI boundary,
+# so `rust.unsafe_code` is allowed here while retaining workspace Clippy red lines.
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"
 
 [dependencies]
 orbit-client-core.workspace = true
@@ -22,3 +29,4 @@ zeroize.workspace = true
 
 [dev-dependencies]
 orbit-crypto.workspace = true
+tokio.workspace = true

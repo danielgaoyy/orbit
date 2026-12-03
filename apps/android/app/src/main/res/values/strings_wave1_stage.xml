@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Wave 1 Stage: Rewind, Step Folding, File Links, Gallery, Math & Activity Wave -->
+    <string name="stage_w1_undo_to_here">Undo to this message</string>
+    <string name="stage_w1_rewind_title">Undo to this message?</string>
+    <string name="stage_w1_rewind_message">Rewind the conversation to right before this message and restore your prompt into the composer.</string>
+    <string name="stage_w1_rewind_preview_loading">Checking affected workspace files…</string>
+    <string name="stage_w1_rewind_files_header">%1$d workspace files will be restored:</string>
+    <string name="stage_w1_rewind_no_file_changes">No recorded workspace file changes after this message.</string>
+    <string name="stage_w1_rewind_external_conflict">External edits detected on %1$d file(s)</string>
+    <string name="stage_w1_rewind_messages_only">Undo messages</string>
+    <string name="stage_w1_rewind_restore_files">Undo &amp; restore files</string>
+    <string name="stage_w1_rewind_done">Rewound conversation</string>
+    <string name="stage_w1_rewind_done_files">Rewound and restored %1$d file(s)</string>
+
+    <string name="stage_w1_from_source">From %1$s</string>
+    <string name="stage_w1_show_more">Show more</string>
+    <string name="stage_w1_show_less">Show less</string>
+    <string name="stage_w1_copied_prompt">Copied prompt</string>
+    <string name="stage_w1_copied_link">Copied link</string>
+    <string name="stage_w1_preview_image">Preview image %1$s</string>
+    <string name="stage_w1_gallery_counter">%1$d / %2$d</string>
+    <string name="stage_w1_gallery_loading">Loading image…</string>
+    <string name="stage_w1_gallery_failed">Unable to load image</string>
+
+    <string name="stage_w1_worked">Worked</string>
+    <string name="stage_w1_worked_for">Worked for %1$s</string>
+    <string name="stage_w1_working">Working…</string>
+    <string name="stage_w1_thinking_active">Thinking…</string>
+    <string name="stage_w1_thought_about_it">Thought about it</string>
+    <string name="stage_w1_thought_process">Thought process</string>
+    <string name="stage_w1_thought_for">Thought for %1$s</string>
+    <string name="stage_w1_failed_count_suffix">%1$d failed</string>
+    <string name="stage_w1_show_earlier_step">Show 1 earlier step</string>
+    <string name="stage_w1_show_earlier_steps">Show %1$d earlier steps</string>
+    <string name="stage_w1_context_compacted">Context compacted</string>
+    <string name="stage_w1_files_changed">%1$d files changed</string>
+    <string name="stage_w1_review">Review</string>
+
+    <string name="stage_w1_activity_awaiting_subagents">%1$d subagent(s) awaiting approval</string>
+    <string name="stage_w1_activity_running_subagents">%1$d subagent(s) running</string>
+    <string name="stage_w1_activity_timers">%1$d timer(s) armed</string>
+    <string name="stage_w1_activity_goal">Goal running</string>
+    <string name="stage_w1_subagent_needs_approval">Needs approval</string>
+    <string name="stage_w1_scroll_latest_streaming">Jump to latest (streaming)</string>
+
+    <string name="stage_w1_math_label">Math</string>
+    <string name="stage_w1_math_formula_pill">Formula</string>
+    <string name="stage_w1_math_expand">Expand</string>
+    <string name="stage_w1_diagram_tab_preview">Diagram</string>
+    <string name="stage_w1_diagram_tab_code">Code</string>
+    <string name="stage_w1_diagram_retry">Retry</string>
+    <string name="stage_w1_diagram_unavailable">Diagram preview unavailable</string>
+    <string name="stage_w1_code_lines_count">%1$d lines</string>
+    <string name="stage_w1_code_toggle_line_numbers">Toggle line numbers</string>
+    <string name="stage_w1_file_preview_line_single">L%1$d</string>
+    <string name="stage_w1_file_preview_line_range">L%1$d–L%2$d</string>
+    <string name="stage_w1_file_preview_binary">Binary or non-text file (%1$s)</string>
+</resources>

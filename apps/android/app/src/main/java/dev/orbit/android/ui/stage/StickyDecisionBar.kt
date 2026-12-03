@@ -17,14 +17,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowLeft
-import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
-import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -39,12 +35,19 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.orbit.android.R
+import dev.orbit.android.ui.theme.OrbitLucideIcon
+import dev.orbit.android.ui.theme.OrbitLucideIcons
 import dev.orbit.android.ui.theme.OrbitSpacing
+import dev.orbit.android.ui.theme.OrbitSubagentAvatar
 import dev.orbit.android.ui.theme.OrbitTheme
+import uniffi.orbit_ffi_uniffi.FfiAgentCard
 import uniffi.orbit_ffi_uniffi.FfiQuestionItem
 import uniffi.orbit_ffi_uniffi.FfiTimelineItem
+import uniffi.orbit_ffi_uniffi.FfiToolCallDetail
 
 private sealed interface QueuedDecisionItem {
     val seq: ULong
@@ -62,10 +65,12 @@ private sealed interface QueuedDecisionItem {
 }
 
 /**
- * Unclipped Single-Focus Decision Queue:
- * Combines pending permissions and pending questions into a unified `seq`-sorted queue
- * and renders ONLY ONE active card at a time at its full natural unclipped height,
- * with a subtle `1 of N` + `<` `>` stepper when `N > 1`.
+ * Unclipped Single-Focus Decision Queue (`H-20`):
+ * - Combines pending permissions and pending questions into a unified `seq`-sorted queue
+ *   and renders ONLY ONE active card at a time at its full natural unclipped height,
+ *   with a subtle `1 of N` + `<` `>` stepper when `N > 1`.
+ * - Immediate awaiting-permission override: any subagent awaiting approval surfaces immediately
+ *   with its deterministic `OrbitSubagentAvatar` even while the foreground parent agent is running.
  */
 @Composable
 fun StickyDecisionBar(
@@ -74,6 +79,10 @@ fun StickyDecisionBar(
     onResolvePermission: (requestId: String, decision: String) -> Unit,
     onAnswerQuestion: (requestId: String, answers: List<List<String>>) -> Unit,
     modifier: Modifier = Modifier,
+    awaitingSubagents: List<FfiAgentCard> = emptyList(),
+    onOpenSubagent: ((hostId: String, agentId: String) -> Unit)? = null,
+    hostId: String? = null,
+    isForegroundRunning: Boolean = false,
 ) {
     val queue = remember(pendingPermissions, pendingQuestions) {
         buildList {
@@ -91,70 +100,149 @@ fun StickyDecisionBar(
             .sortedBy { it.seq }
     }
 
-    if (queue.isEmpty()) return
-
-    var focusedRequestId by rememberSaveable { mutableStateOf<String?>(null) }
-    var fallbackSlotIndex by rememberSaveable { mutableIntStateOf(0) }
-
-    val activeIndex = remember(queue, focusedRequestId, fallbackSlotIndex) {
-        val byId = focusedRequestId?.let { targetId ->
-            queue.indexOfFirst { it.requestId == targetId }
-        } ?: -1
-        if (byId >= 0) {
-            byId
-        } else {
-            fallbackSlotIndex.coerceIn(0, queue.lastIndex)
-        }
+    val effectiveAwaitingSubagents = remember(awaitingSubagents, isForegroundRunning) {
+        awaitingSubagents.filter { it.isAwaitingPermission }
     }
 
-    val activeEntry = queue[activeIndex]
-    if (focusedRequestId != activeEntry.requestId) {
-        focusedRequestId = activeEntry.requestId
-        fallbackSlotIndex = activeIndex
-    }
+    if (queue.isEmpty() && effectiveAwaitingSubagents.isEmpty()) return
 
-    val onStepPrev: () -> Unit = {
-        if (activeIndex > 0) {
-            val prevIdx = activeIndex - 1
-            fallbackSlotIndex = prevIdx
-            focusedRequestId = queue[prevIdx].requestId
-        }
-    }
-    val onStepNext: () -> Unit = {
-        if (activeIndex < queue.lastIndex) {
-            val nextIdx = activeIndex + 1
-            fallbackSlotIndex = nextIdx
-            focusedRequestId = queue[nextIdx].requestId
-        }
-    }
-
-    Box(
+    Column(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = OrbitSpacing.lg, vertical = OrbitSpacing.xs),
+        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
     ) {
-        when (activeEntry) {
-            is QueuedDecisionItem.Permission -> {
-                PermissionDecisionCard(
-                    permission = activeEntry.item,
-                    activeIndex = activeIndex,
-                    totalCount = queue.size,
-                    onStepPrev = onStepPrev,
-                    onStepNext = onStepNext,
-                    onResolve = onResolvePermission,
-                )
+        // Immediate awaiting-permission subagent override (bypasses foreground suppression!)
+        if (effectiveAwaitingSubagents.isNotEmpty() && onOpenSubagent != null && !hostId.isNullOrBlank()) {
+            AwaitingSubagentsStrip(
+                subagents = effectiveAwaitingSubagents,
+                onOpenSubagent = { subId -> onOpenSubagent(hostId, subId) },
+            )
+        }
+
+        if (queue.isNotEmpty()) {
+            var focusedRequestId by rememberSaveable { mutableStateOf<String?>(null) }
+            var fallbackSlotIndex by rememberSaveable { mutableIntStateOf(0) }
+
+            val activeIndex = remember(queue, focusedRequestId, fallbackSlotIndex) {
+                val byId = focusedRequestId?.let { targetId ->
+                    queue.indexOfFirst { it.requestId == targetId }
+                } ?: -1
+                if (byId >= 0) {
+                    byId
+                } else {
+                    fallbackSlotIndex.coerceIn(0, queue.lastIndex)
+                }
             }
-            is QueuedDecisionItem.Question -> {
-                QuestionDecisionCard(
-                    request = activeEntry.item,
-                    activeIndex = activeIndex,
-                    totalCount = queue.size,
-                    onStepPrev = onStepPrev,
-                    onStepNext = onStepNext,
-                    onSubmit = onAnswerQuestion,
-                )
+
+            val activeEntry = queue[activeIndex]
+            LaunchedEffect(activeEntry.requestId, activeIndex) {
+                if (focusedRequestId != activeEntry.requestId) {
+                    focusedRequestId = activeEntry.requestId
+                }
+                if (fallbackSlotIndex != activeIndex) {
+                    fallbackSlotIndex = activeIndex
+                }
+            }
+
+            val onStepPrev: () -> Unit = {
+                if (activeIndex > 0) {
+                    val prevIdx = activeIndex - 1
+                    fallbackSlotIndex = prevIdx
+                    focusedRequestId = queue[prevIdx].requestId
+                }
+            }
+            val onStepNext: () -> Unit = {
+                if (activeIndex < queue.lastIndex) {
+                    val nextIdx = activeIndex + 1
+                    fallbackSlotIndex = nextIdx
+                    focusedRequestId = queue[nextIdx].requestId
+                }
+            }
+
+            when (activeEntry) {
+                is QueuedDecisionItem.Permission -> {
+                    PermissionDecisionCard(
+                        permission = activeEntry.item,
+                        activeIndex = activeIndex,
+                        totalCount = queue.size,
+                        onStepPrev = onStepPrev,
+                        onStepNext = onStepNext,
+                        onResolve = onResolvePermission,
+                    )
+                }
+                is QueuedDecisionItem.Question -> {
+                    QuestionDecisionCard(
+                        request = activeEntry.item,
+                        activeIndex = activeIndex,
+                        totalCount = queue.size,
+                        onStepPrev = onStepPrev,
+                        onStepNext = onStepNext,
+                        onSubmit = onAnswerQuestion,
+                    )
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun AwaitingSubagentsStrip(
+    subagents: List<FfiAgentCard>,
+    onOpenSubagent: (agentId: String) -> Unit,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val haptics = LocalHapticFeedback.current
+    val first = subagents.first()
+    val shape = RoundedCornerShape(OrbitSpacing.md)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 44.dp)
+            .clip(shape)
+            .background(colors.elevated, shape)
+            .border(OrbitSpacing.hairline, colors.warning.copy(alpha = 0.55f), shape)
+            .clickable {
+                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onOpenSubagent(first.agentId)
+            }
+            .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+    ) {
+        OrbitSubagentAvatar(
+            seed = first.agentId,
+            size = 24.dp,
+            statusDotColor = colors.warning,
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = if (subagents.size == 1) {
+                    first.title.ifBlank { first.providerLabel }
+                } else {
+                    stringResource(R.string.stage_w1_activity_awaiting_subagents, subagents.size)
+                },
+                style = typography.subheadSemiBold,
+                color = colors.fgPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = stringResource(R.string.stage_w1_subagent_needs_approval),
+                style = typography.meta,
+                color = colors.warning,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        OrbitLucideIcon(
+            iconRes = OrbitLucideIcons.ChevronRight,
+            contentDescription = null,
+            tint = colors.fgMuted,
+            size = 16.dp,
+        )
     }
 }
 
@@ -192,11 +280,11 @@ private fun DecisionQueueStepperPill(
                 },
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowLeft,
+            OrbitLucideIcon(
+                iconRes = OrbitLucideIcons.ChevronLeft,
                 contentDescription = "Previous decision",
                 tint = if (canPrev) colors.fgPrimary else colors.fgMuted,
-                modifier = Modifier.size(OrbitSpacing.iconSm),
+                size = OrbitSpacing.iconSm,
             )
         }
         Text(
@@ -216,14 +304,23 @@ private fun DecisionQueueStepperPill(
                 },
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+            OrbitLucideIcon(
+                iconRes = OrbitLucideIcons.ChevronRight,
                 contentDescription = "Next decision",
                 tint = if (canNext) colors.fgPrimary else colors.fgMuted,
-                modifier = Modifier.size(OrbitSpacing.iconSm),
+                size = OrbitSpacing.iconSm,
             )
         }
     }
+}
+
+private fun permissionSemanticIcon(detail: FfiToolCallDetail): Int = when (detail) {
+    is FfiToolCallDetail.Shell -> OrbitLucideIcons.Terminal
+    is FfiToolCallDetail.FileEdit -> OrbitLucideIcons.FilePenLine
+    is FfiToolCallDetail.FileRead -> OrbitLucideIcons.FileText
+    is FfiToolCallDetail.Search -> OrbitLucideIcons.Search
+    is FfiToolCallDetail.Subagent -> OrbitLucideIcons.Bot
+    is FfiToolCallDetail.Generic -> OrbitLucideIcons.ShieldAlert
 }
 
 @Composable
@@ -239,6 +336,7 @@ private fun PermissionDecisionCard(
     val typography = OrbitTheme.typography
     val haptics = LocalHapticFeedback.current
     val shape = RoundedCornerShape(OrbitSpacing.lg)
+    var commandExpanded by remember(permission.requestId) { mutableStateOf(false) }
 
     val decisions = permission.allowedDecisions.ifEmpty {
         listOf("allow", "allow_session", "deny")
@@ -263,10 +361,11 @@ private fun PermissionDecisionCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .background(colors.warning, CircleShape)
+                OrbitLucideIcon(
+                    iconRes = permissionSemanticIcon(permission.detail),
+                    contentDescription = null,
+                    tint = colors.warning,
+                    size = 15.dp,
                 )
                 Text(
                     text = permission.title.ifBlank { "Approval Required" },
@@ -286,19 +385,22 @@ private fun PermissionDecisionCard(
         }
 
         if (permission.commandOrPath.isNotBlank()) {
+            val codeShape = RoundedCornerShape(OrbitSpacing.sm)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(colors.code, RoundedCornerShape(OrbitSpacing.sm))
-                    .border(OrbitSpacing.hairline, colors.hairline, RoundedCornerShape(OrbitSpacing.sm))
+                    .clip(codeShape)
+                    .background(colors.code, codeShape)
+                    .border(OrbitSpacing.hairline, colors.hairline, codeShape)
+                    .clickable { commandExpanded = !commandExpanded }
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = OrbitSpacing.sm, vertical = OrbitSpacing.xs)
+                    .padding(horizontal = OrbitSpacing.sm, vertical = OrbitSpacing.xs),
             ) {
                 Text(
                     text = permission.commandOrPath,
                     style = typography.code,
                     color = colors.fgPrimary,
-                    maxLines = 3,
+                    maxLines = if (commandExpanded) 24 else 3,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -407,10 +509,11 @@ private fun QuestionDecisionCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .background(colors.primary, CircleShape)
+                OrbitLucideIcon(
+                    iconRes = OrbitLucideIcons.MessageCircleQuestion,
+                    contentDescription = null,
+                    tint = colors.primary,
+                    size = 15.dp,
                 )
                 Text(
                     text = topHeaderLabel,
@@ -510,11 +613,11 @@ private fun QuestionDecisionCard(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 if (isSelected) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Check,
+                                    OrbitLucideIcon(
+                                        iconRes = OrbitLucideIcons.Check,
                                         contentDescription = null,
                                         tint = colors.onPrimary,
-                                        modifier = Modifier.size(OrbitSpacing.md),
+                                        size = OrbitSpacing.md,
                                     )
                                 }
                             }

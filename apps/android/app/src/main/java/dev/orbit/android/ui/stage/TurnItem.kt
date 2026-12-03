@@ -3,7 +3,7 @@ package dev.orbit.android.ui.stage
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.os.SystemClock
+import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -39,32 +39,23 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.AutoAwesome
-import androidx.compose.material.icons.outlined.Build
-import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.ChevronRight
-import androidx.compose.material.icons.outlined.ContentCut
-import androidx.compose.material.icons.outlined.Description
-import androidx.compose.material.icons.outlined.Difference
-import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material.icons.outlined.FormatQuote
-import androidx.compose.material.icons.outlined.Hub
-import androidx.compose.material.icons.outlined.Image
-import androidx.compose.material.icons.outlined.Language
-import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -74,121 +65,38 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.orbit.android.R
+import dev.orbit.android.store.OrbitAndroidStore
 import dev.orbit.android.store.OrbitFormatters
-import dev.orbit.android.ui.theme.OrbitCopyIcon
+import dev.orbit.android.store.OrbitScopedOutcome
+import dev.orbit.android.store.previewRewindAgentParity
+import dev.orbit.android.store.rewindAgentParity
+import dev.orbit.android.ui.theme.OrbitLucideIcon
+import dev.orbit.android.ui.theme.OrbitLucideIcons
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
-import dev.orbit.android.ui.theme.orbitSemanticFileIcon
+import dev.orbit.android.ui.theme.rememberReducedMotion
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import uniffi.orbit_ffi_uniffi.FfiAgentMessageDeliveryStatus
 import uniffi.orbit_ffi_uniffi.FfiDiffFile
 import uniffi.orbit_ffi_uniffi.FfiDiffLineKind
 import uniffi.orbit_ffi_uniffi.FfiPromptBadge
-import uniffi.orbit_ffi_uniffi.FfiRichBlock
-import uniffi.orbit_ffi_uniffi.FfiStageTurn
+import uniffi.orbit_ffi_uniffi.FfiRewindPreview
 import uniffi.orbit_ffi_uniffi.FfiTimelineItem
 import uniffi.orbit_ffi_uniffi.FfiToolCallDetail
 import uniffi.orbit_ffi_uniffi.FfiToolStatus
 import uniffi.orbit_ffi_uniffi.FfiToolStepDescriptor
 import uniffi.orbit_ffi_uniffi.FfiToolStepKind
 import uniffi.orbit_ffi_uniffi.FfiTurnFileDiffSummary
-import uniffi.orbit_ffi_uniffi.FfiTurnLiveSegment
 
-@Composable
-fun TurnItem(
-    turn: FfiStageTurn,
-    isTurnActive: Boolean,
-    activeCwd: String,
-    describeStep: suspend (FfiTimelineItem) -> FfiToolStepDescriptor?,
-    onOpenDiffFile: (String) -> Unit,
-    onQuoteDiffLine: (path: String, lineLabel: String, content: String) -> Unit,
-    onCopyAssistantReply: (String) -> Unit,
-    onQuoteAssistantReply: (String) -> Unit = {},
-    onInterruptDeliver: (() -> Unit)? = null,
-    modifier: Modifier = Modifier,
-) {
-    val active = isTurnActive
-    val userPrompt = turn.userPrompt as? FfiTimelineItem.UserPrompt
-    val isCompactionOnly = turn.isCompactionCommand ||
-        (userPrompt != null && isBareCompactionPrompt(userPrompt))
-
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
-    ) {
-        (turn.agentMessage as? FfiTimelineItem.AgentMessage)?.let {
-            AgentMessageBody(it, onInterruptDeliver = onInterruptDeliver)
-        }
-        // 1. User Prompt Bubble (or compact-only divider suppression)
-        if (isCompactionOnly) {
-            CompactionDividerRow(label = "Context compacted")
-        } else if (userPrompt != null) {
-            UserPromptBubble(prompt = userPrompt)
-        }
-
-        // 2. Live Running Trajectory OR Settled Collapsible Trajectory
-        if (active || (turn.liveSegments.isNotEmpty() && turn.foldedSteps.isEmpty())) {
-            LiveTurnSegments(
-                turn = turn,
-                isTurnActive = active,
-                activeCwd = activeCwd,
-                describeStep = describeStep,
-                onOpenDiffFile = onOpenDiffFile,
-                onQuoteDiffLine = onQuoteDiffLine,
-                onInterruptDeliver = onInterruptDeliver,
-            )
-        } else {
-            if (turn.foldedSteps.isNotEmpty()) {
-                SettledWorkTrajectory(
-                    turn = turn,
-                    activeCwd = activeCwd,
-                    describeStep = describeStep,
-                    onOpenDiffFile = onOpenDiffFile,
-                    onQuoteDiffLine = onQuoteDiffLine,
-                    onInterruptDeliver = onInterruptDeliver,
-                )
-            }
-
-            turn.notices.filterIsInstance<FfiTimelineItem.Notice>().forEach { notice ->
-                NoticeBannerRow(notice = notice)
-            }
-
-            (turn.terminalReply as? FfiTimelineItem.AssistantMessage)?.let { reply ->
-                MarkdownBlocks(
-                    blocks = reply.blocks,
-                    fallbackText = reply.text,
-                )
-            }
-        }
-
-        // 3. Single TurnChangesBar (per-turn changed file summary)
-        if (!active && turn.turnDiffs.isNotEmpty()) {
-            TurnChangesBar(
-                diffs = turn.turnDiffs,
-                activeCwd = activeCwd,
-                onOpenDiffFile = onOpenDiffFile,
-            )
-        }
-
-        // 4. Restrained TurnFooter (Hidden while active; icon-only Copy + relative time when settled)
-        val terminalReply = (turn.terminalReply ?: turn.lastAssistantReply) as? FfiTimelineItem.AssistantMessage
-        if (!active && !isCompactionOnly && (terminalReply != null || turn.foldedSteps.isNotEmpty() || turn.completedAtMs != null)) {
-            AssistantTurnFooter(
-                turn = turn,
-                replyText = terminalReply?.let { extractAssistantReplyText(it) },
-                onCopy = onCopyAssistantReply,
-            )
-        }
-    }
-}
-
-private fun isBareCompactionPrompt(prompt: FfiTimelineItem.UserPrompt): Boolean {
+internal fun isBareCompactionPrompt(prompt: FfiTimelineItem.UserPrompt): Boolean {
     val cleaned = cleanLegacyPromptText(prompt.text).first
     val hasCompactBadge = prompt.badges.any { it.kind == "slash" && it.label.equals("/compact", ignoreCase = true) }
     if (hasCompactBadge && cleaned.isEmpty()) return true
@@ -201,7 +109,7 @@ private val LEGACY_WORKFLOW_BLOCK_REGEX = Regex(
 )
 private val LEADING_SLASH_REGEX = Regex("""^/(plan|review|compact)(?:\s+([\s\S]*))?$""", RegexOption.IGNORE_CASE)
 
-private fun cleanLegacyPromptText(rawText: String): Pair<String, String?> {
+internal fun cleanLegacyPromptText(rawText: String): Pair<String, String?> {
     var working = rawText.replace(LEGACY_WORKFLOW_BLOCK_REGEX, "").trim()
 
     val markers = listOf(
@@ -215,7 +123,6 @@ private fun cleanLegacyPromptText(rawText: String): Pair<String, String?> {
         "Quoted assistant context:",
     )
     if (markers.any { working.startsWith(it) } && working.contains("\n\n")) {
-        // Legacy serialized wrappers placed metadata blocks before the final user message
         val userTagStart = working.indexOf("<USER_REQUEST>")
         working = if (userTagStart >= 0) {
             working.substring(userTagStart)
@@ -241,12 +148,59 @@ private fun cleanLegacyPromptText(rawText: String): Pair<String, String?> {
     }
 }
 
+@DrawableRes
+internal fun semanticLucideFileIcon(fileNameOrPath: String): Int {
+    val lower = fileNameOrPath.substringAfterLast('/').lowercase()
+    return when {
+        lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
+            lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".svg") -> OrbitLucideIcons.FileImage
+        lower.endsWith(".json") || lower.endsWith(".jsonc") -> OrbitLucideIcons.FileJson2
+        lower.endsWith(".lock") || lower.endsWith(".env") || lower.startsWith(".env") -> OrbitLucideIcons.FileLock2
+        lower.endsWith(".sh") || lower.endsWith(".bash") || lower.endsWith(".zsh") -> OrbitLucideIcons.FileTerminal
+        lower.endsWith(".toml") || lower.endsWith(".yaml") || lower.endsWith(".yml") ||
+            lower.endsWith(".ini") || lower.endsWith(".gradle") || lower.endsWith(".kts") -> OrbitLucideIcons.FileCog
+        lower.endsWith(".diff") || lower.endsWith(".patch") -> OrbitLucideIcons.FileDiff
+        lower.endsWith(".md") || lower.endsWith(".txt") || lower.endsWith(".rst") -> OrbitLucideIcons.FileText
+        lower.endsWith(".rs") || lower.endsWith(".kt") || lower.endsWith(".java") ||
+            lower.endsWith(".swift") || lower.endsWith(".ts") || lower.endsWith(".tsx") ||
+            lower.endsWith(".js") || lower.endsWith(".jsx") || lower.endsWith(".ets") ||
+            lower.endsWith(".py") || lower.endsWith(".go") || lower.endsWith(".c") ||
+            lower.endsWith(".cpp") || lower.endsWith(".h") || lower.endsWith(".xml") ||
+            lower.endsWith(".html") || lower.endsWith(".css") -> OrbitLucideIcons.FileCode2
+        else -> OrbitLucideIcons.File
+    }
+}
+
+@DrawableRes
+private fun semanticLucideStepIcon(
+    kind: FfiToolStepKind?,
+    target: String,
+): Int = when (kind) {
+    FfiToolStepKind.FILE_READ -> semanticLucideFileIcon(OrbitFormatters.shortPath(target))
+    FfiToolStepKind.FILE_CREATE -> OrbitLucideIcons.FilePlus2
+    FfiToolStepKind.FILE_EDIT -> OrbitLucideIcons.FilePenLine
+    FfiToolStepKind.SHELL -> OrbitLucideIcons.Terminal
+    FfiToolStepKind.SEARCH -> {
+        val lower = target.lowercase()
+        if (lower.startsWith("http://") || lower.startsWith("https://") || lower.contains("web")) {
+            OrbitLucideIcons.Globe
+        } else {
+            OrbitLucideIcons.Search
+        }
+    }
+    FfiToolStepKind.SUBAGENT -> OrbitLucideIcons.Bot
+    FfiToolStepKind.GENERIC, null -> OrbitLucideIcons.Wrench
+}
+
 @Composable
-private fun CompactionDividerRow(label: String) {
+internal fun StageCompactionDividerRow(
+    label: String,
+    modifier: Modifier = Modifier,
+) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .padding(vertical = OrbitSpacing.xs),
         verticalAlignment = Alignment.CenterVertically,
@@ -261,14 +215,14 @@ private fun CompactionDividerRow(label: String) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            Icon(
-                imageVector = Icons.Outlined.ContentCut,
+            OrbitLucideIcon(
+                iconRes = OrbitLucideIcons.FoldVertical,
                 contentDescription = null,
                 tint = colors.fgMuted,
-                modifier = Modifier.size(13.dp),
+                size = 13.dp,
             )
             Text(
-                text = label,
+                text = label.ifBlank { stringResource(R.string.stage_w1_context_compacted) },
                 style = typography.meta,
                 color = colors.fgMuted,
             )
@@ -281,23 +235,136 @@ private fun CompactionDividerRow(label: String) {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun UserPromptBubble(prompt: FfiTimelineItem.UserPrompt) {
+internal fun StageWakeupDividerRow(
+    label: String,
+    modifier: Modifier = Modifier,
+) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = OrbitSpacing.xs),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+    ) {
+        HorizontalDivider(
+            modifier = Modifier.weight(1f),
+            thickness = OrbitSpacing.hairline,
+            color = colors.hairline,
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            OrbitLucideIcon(
+                iconRes = OrbitLucideIcons.RotateCw,
+                contentDescription = null,
+                tint = colors.fgMuted,
+                size = 12.dp,
+            )
+            Text(
+                text = label,
+                style = typography.meta,
+                color = colors.fgMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        HorizontalDivider(
+            modifier = Modifier.weight(1f),
+            thickness = OrbitSpacing.hairline,
+            color = colors.hairline,
+        )
+    }
+}
+
+@Composable
+internal fun StageWorkingRow(
+    label: String,
+    modifier: Modifier = Modifier,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        BreathingDot(color = colors.primary)
+        Text(
+            text = label.ifBlank { stringResource(R.string.stage_w1_working) },
+            style = typography.subheadMedium,
+            color = colors.fgSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
+ * User prompt bubble with:
+ * - Right-aligned 56dp thumbnail gallery strip ABOVE the bubble (`H-16`)
+ * - Clickable file context badges (`H-14`)
+ * - 8-line fold + bottom fade + Show more / Show less
+ * - Quiet right-aligned action bar BELOW the bubble: Timestamp + Copy + Undo/Rewind (`H-15`)
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun StagePromptBubbleRow(
+    prompt: FfiTimelineItem.UserPrompt,
+    anchorSeq: ULong,
+    hostId: String,
+    activeCwd: String,
+    store: OrbitAndroidStore?,
+    showRewindAction: Boolean,
+    onOpenImageGallery: ((items: List<PromptGalleryItem>, initialIndex: Int) -> Unit)? = null,
+    onOpenFileBadge: ((path: String) -> Unit)? = null,
+    onCopyPrompt: ((String) -> Unit)? = null,
+    onRequestRewind: ((seq: ULong, promptText: String) -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
+    val stageLinkHandler = LocalStageLinkHandler.current
 
     val (cleanBody, inferredSlash) = remember(prompt.text) { cleanLegacyPromptText(prompt.text) }
     val slashLabel = remember(prompt.badges, inferredSlash) {
         prompt.badges.firstOrNull { it.kind == "slash" }?.label ?: inferredSlash
     }
+    val imageBadges = remember(prompt.badges) {
+        prompt.badges.filter { it.kind == "image" && !it.path.isNullOrBlank() }
+    }
     val contextBadges = remember(prompt.badges) {
-        prompt.badges.filterNot { it.kind == "slash" }
+        prompt.badges.filterNot {
+            it.kind == "slash" || (it.kind == "image" && !it.path.isNullOrBlank())
+        }
+    }
+    val galleryItems = remember(imageBadges) {
+        imageBadges.map { badge ->
+            PromptGalleryItem(
+                label = badge.label,
+                path = badge.path.orEmpty().trim(),
+            )
+        }
     }
 
     var expanded by rememberSaveable(prompt.messageId) { mutableStateOf(false) }
     var exceedsMaxLines by remember(prompt.messageId, cleanBody) {
         mutableStateOf(cleanBody.lines().size > 8)
+    }
+    var copied by remember(prompt.messageId) { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500L)
+            copied = false
+        }
     }
 
     val bubbleShape = RoundedCornerShape(20.dp)
@@ -306,11 +373,300 @@ private fun UserPromptBubble(prompt: FfiTimelineItem.UserPrompt) {
     } else {
         Color.Black.copy(alpha = 0.075f)
     }
+    val timestampSecs = (prompt.timestampMs ?: 0L) / 1000L
+    val relTime = remember(timestampSecs) {
+        if (timestampSecs > 0L) OrbitFormatters.relativeTimeLabel(timestampSecs) else ""
+    }
+    val copyPayload = remember(slashLabel, cleanBody) {
+        listOfNotNull(slashLabel, cleanBody.takeIf { it.isNotEmpty() }).joinToString(" ").trim()
+    }
 
-    Box(
-        modifier = Modifier.fillMaxWidth(),
-        contentAlignment = Alignment.CenterEnd,
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
     ) {
+        // 1. Prompt image thumbnails ABOVE bubble (`H-16`)
+        if (imageBadges.isNotEmpty()) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                modifier = Modifier.widthIn(max = 320.dp),
+            ) {
+                imageBadges.forEachIndexed { idx, badge ->
+                    OrbitPromptImageThumb(
+                        badge = badge,
+                        hostId = hostId,
+                        cwd = activeCwd,
+                        store = store,
+                        onClick = {
+                            onOpenImageGallery?.invoke(galleryItems, idx)
+                        },
+                    )
+                }
+            }
+        }
+
+        // 2. Prompt Bubble Surface
+        if (cleanBody.isNotEmpty() || slashLabel != null || contextBadges.isNotEmpty()) {
+            Surface(
+                shape = bubbleShape,
+                color = colors.elevated,
+                tonalElevation = 0.dp,
+                shadowElevation = 1.dp,
+                modifier = Modifier
+                    .widthIn(max = 320.dp)
+                    .border(OrbitSpacing.hairline, hairlineColor, bubbleShape),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                ) {
+                    if (contextBadges.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                            verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                        ) {
+                            contextBadges.forEach { badge ->
+                                val fileTarget = if (badge.kind == "file") {
+                                    badge.path?.takeIf { it.isNotBlank() }
+                                        ?: badge.label.removePrefix("@").trim().takeIf { it.isNotEmpty() }
+                                } else {
+                                    null
+                                }
+                                PromptBadgePill(
+                                    badge = badge,
+                                    onClick = fileTarget?.let { targetPath ->
+                                        {
+                                            if (onOpenFileBadge != null) {
+                                                onOpenFileBadge(targetPath)
+                                            } else {
+                                                stageLinkHandler?.invoke(targetPath)
+                                            }
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    if (cleanBody.isNotEmpty() || slashLabel != null) {
+                        Box {
+                            SelectionContainer {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.Top,
+                                ) {
+                                    if (slashLabel != null) {
+                                        Text(
+                                            text = slashLabel,
+                                            style = typography.codeMedium,
+                                            color = colors.fgPrimary,
+                                            modifier = Modifier
+                                                .padding(top = 1.dp)
+                                                .background(colors.subtleFill, RoundedCornerShape(6.dp))
+                                                .border(OrbitSpacing.hairline, colors.hairline, RoundedCornerShape(6.dp))
+                                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                                        )
+                                    }
+                                    if (cleanBody.isNotEmpty()) {
+                                        Text(
+                                            text = cleanBody,
+                                            style = typography.body,
+                                            color = colors.fgPrimary,
+                                            maxLines = if (expanded) Int.MAX_VALUE else 8,
+                                            overflow = TextOverflow.Clip,
+                                            onTextLayout = { result ->
+                                                if (!expanded && (result.hasVisualOverflow || result.lineCount > 8)) {
+                                                    exceedsMaxLines = true
+                                                }
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (exceedsMaxLines && !expanded) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .fillMaxWidth()
+                                        .height(22.dp)
+                                        .background(
+                                            Brush.verticalGradient(
+                                                listOf(Color.Transparent, colors.elevated)
+                                            )
+                                        )
+                                )
+                            }
+                        }
+                    }
+
+                    if (exceedsMaxLines) {
+                        Text(
+                            text = stringResource(
+                                if (expanded) R.string.stage_w1_show_less else R.string.stage_w1_show_more
+                            ),
+                            style = typography.metaMedium,
+                            color = colors.fgSecondary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { expanded = !expanded }
+                                .padding(vertical = 2.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        // 3. Quiet right-aligned metadata & action bar BELOW bubble: Timestamp + Copy + Undo (`H-15`)
+        val canCopy = copyPayload.isNotEmpty()
+        val canRewind = showRewindAction && anchorSeq > 0uL && onRequestRewind != null
+        if (relTime.isNotEmpty() || canCopy || canRewind) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(end = 4.dp),
+            ) {
+                if (relTime.isNotEmpty()) {
+                    Text(
+                        text = relTime,
+                        style = typography.meta,
+                        color = colors.fgMuted,
+                        modifier = Modifier.padding(end = 4.dp),
+                    )
+                }
+                if (canCopy) {
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (onCopyPrompt != null) {
+                                    onCopyPrompt(copyPayload)
+                                } else {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("user_prompt", copyPayload))
+                                }
+                                copied = true
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        OrbitLucideIcon(
+                            iconRes = if (copied) OrbitLucideIcons.Check else OrbitLucideIcons.Copy,
+                            contentDescription = stringResource(R.string.nav_copy),
+                            tint = if (copied) colors.directAdded else colors.fgMuted,
+                            size = 13.dp,
+                        )
+                    }
+                }
+                if (canRewind) {
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onRequestRewind?.invoke(anchorSeq, copyPayload)
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        OrbitLucideIcon(
+                            iconRes = OrbitLucideIcons.Undo2,
+                            contentDescription = stringResource(R.string.stage_w1_undo_to_here),
+                            tint = colors.fgMuted,
+                            size = 13.dp,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Delegated incoming agent dispatch rendered as a right-aligned prompt bubble with a calm
+ * `"From <source>"` provenance pill (`H-12`).
+ */
+@Composable
+internal fun DelegatedPromptBubbleRow(
+    message: FfiTimelineItem.AgentMessage,
+    onOpenSourceAgent: ((hostId: String, agentId: String) -> Unit)? = null,
+    currentHostId: String? = null,
+    onInterruptDeliver: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
+    val sourceTitle = message.sourceTitle?.trim().orEmpty()
+    val sourceAgentId = message.sourceAgentId?.takeIf { it.isNotBlank() }
+    val targetHostId = message.sourceHostId?.takeIf { it.isNotBlank() } ?: currentHostId
+    var copied by remember(message.messageId) { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500L)
+            copied = false
+        }
+    }
+
+    val bubbleShape = RoundedCornerShape(20.dp)
+    val hairlineColor = if (colors.isDark) {
+        Color.White.copy(alpha = 0.09f)
+    } else {
+        Color.Black.copy(alpha = 0.075f)
+    }
+    val timestampSecs = (message.timestampMs ?: 0L) / 1000L
+    val relTime = remember(timestampSecs) {
+        if (timestampSecs > 0L) OrbitFormatters.relativeTimeLabel(timestampSecs) else ""
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+    ) {
+        // Delegated "From <source>" badge
+        if (sourceTitle.isNotEmpty()) {
+            val pillShape = CircleShape
+            Row(
+                modifier = Modifier
+                    .clip(pillShape)
+                    .background(colors.subtleFill, pillShape)
+                    .border(OrbitSpacing.hairline, colors.hairline, pillShape)
+                    .then(
+                        if (sourceAgentId != null && !targetHostId.isNullOrBlank() && onOpenSourceAgent != null) {
+                            Modifier.clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onOpenSourceAgent(targetHostId, sourceAgentId)
+                            }
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OrbitLucideIcon(
+                    iconRes = OrbitLucideIcons.Bot,
+                    contentDescription = null,
+                    tint = colors.fgSecondary,
+                    size = 11.dp,
+                )
+                Text(
+                    text = stringResource(R.string.stage_w1_from_source, sourceTitle),
+                    style = typography.metaMedium,
+                    color = colors.fgSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
         Surface(
             shape = bubbleShape,
             color = colors.elevated,
@@ -320,82 +676,69 @@ private fun UserPromptBubble(prompt: FfiTimelineItem.UserPrompt) {
                 .widthIn(max = 320.dp)
                 .border(OrbitSpacing.hairline, hairlineColor, bubbleShape),
         ) {
-            Column(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-            ) {
-                if (contextBadges.isNotEmpty()) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-                        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-                    ) {
-                        contextBadges.forEach { badge ->
-                            PromptBadgePill(badge = badge)
-                        }
-                    }
+            Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                MarkdownBlocks(
+                    blocks = message.blocks,
+                    fallbackText = message.text,
+                    textColor = colors.fgPrimary,
+                )
+            }
+        }
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(end = 4.dp),
+        ) {
+            message.deliveryStatus?.let { status ->
+                val statusLabel = when (status) {
+                    FfiAgentMessageDeliveryStatus.QUEUED -> R.string.stage_delivery_queued
+                    FfiAgentMessageDeliveryStatus.DISPATCHED -> R.string.stage_delivery_dispatched
+                    FfiAgentMessageDeliveryStatus.SETTLED -> R.string.stage_delivery_settled
+                    FfiAgentMessageDeliveryStatus.DROPPED -> R.string.stage_delivery_dropped
                 }
-
-                if (cleanBody.isNotEmpty() || slashLabel != null) {
-                    Box {
-                        SelectionContainer {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.Top,
-                            ) {
-                                if (slashLabel != null) {
-                                    Text(
-                                        text = slashLabel,
-                                        style = typography.codeMedium,
-                                        color = colors.fgPrimary,
-                                        modifier = Modifier
-                                            .padding(top = 1.dp)
-                                            .background(colors.subtleFill, RoundedCornerShape(6.dp))
-                                            .border(OrbitSpacing.hairline, colors.hairline, RoundedCornerShape(6.dp))
-                                            .padding(horizontal = 6.dp, vertical = 1.dp),
-                                    )
-                                }
-                                if (cleanBody.isNotEmpty()) {
-                                    Text(
-                                        text = cleanBody,
-                                        style = typography.body,
-                                        color = colors.fgPrimary,
-                                        maxLines = if (expanded) Int.MAX_VALUE else 8,
-                                        overflow = TextOverflow.Clip,
-                                        onTextLayout = { result ->
-                                            if (!expanded && (result.hasVisualOverflow || result.lineCount > 8)) {
-                                                exceedsMaxLines = true
-                                            }
-                                        },
-                                    )
-                                }
-                            }
-                        }
-
-                        if (exceedsMaxLines && !expanded) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .fillMaxWidth()
-                                    .height(22.dp)
-                                    .background(
-                                        Brush.verticalGradient(
-                                            listOf(Color.Transparent, colors.elevated)
-                                        )
-                                    )
-                            )
-                        }
-                    }
-                }
-
-                if (exceedsMaxLines) {
+                Text(
+                    text = stringResource(statusLabel),
+                    style = typography.meta,
+                    color = if (status == FfiAgentMessageDeliveryStatus.DROPPED) colors.dangerRemoved else colors.fgMuted,
+                )
+                if (status == FfiAgentMessageDeliveryStatus.QUEUED && onInterruptDeliver != null) {
                     Text(
-                        text = if (expanded) "Show less" else "Show more",
+                        text = stringResource(R.string.stage_interrupt_deliver),
                         style = typography.metaMedium,
-                        color = colors.fgSecondary,
+                        color = colors.primary,
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .clickable { expanded = !expanded }
-                            .padding(vertical = 2.dp),
+                            .clickable(onClick = onInterruptDeliver)
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                }
+            }
+            if (relTime.isNotEmpty()) {
+                Text(
+                    text = relTime,
+                    style = typography.meta,
+                    color = colors.fgMuted,
+                )
+            }
+            if (message.text.isNotBlank()) {
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("delegated_prompt", message.text))
+                            copied = true
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    OrbitLucideIcon(
+                        iconRes = if (copied) OrbitLucideIcons.Check else OrbitLucideIcons.Copy,
+                        contentDescription = stringResource(R.string.nav_copy),
+                        tint = if (copied) colors.directAdded else colors.fgMuted,
+                        size = 13.dp,
                     )
                 }
             }
@@ -403,37 +746,312 @@ private fun UserPromptBubble(prompt: FfiTimelineItem.UserPrompt) {
     }
 }
 
+/**
+ * Confirmation dialog for Prompt Undo/Rewind (`H-15`):
+ * fetches `store.previewRewindAgentParity`, shows affected workspace files + conflict warnings,
+ * and lets the user choose `Undo messages` or `Undo & restore files`, restoring the original
+ * prompt text into Composer.
+ */
 @Composable
-private fun PromptBadgePill(badge: FfiPromptBadge) {
+internal fun RewindConfirmationDialog(
+    hostId: String,
+    agentId: String,
+    toSeq: ULong,
+    promptText: String,
+    activeCwd: String,
+    store: OrbitAndroidStore,
+    onDismiss: () -> Unit,
+    onRewound: (restoredPrompt: String, restoredFilesCount: UInt) -> Unit,
+) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
-    val icon: ImageVector = when (badge.kind) {
-        "image" -> Icons.Outlined.Image
-        "git_diff", "git" -> Icons.Outlined.Difference
-        "terminal" -> Icons.Outlined.Terminal
-        "quote" -> Icons.Outlined.FormatQuote
-        "file" -> orbitSemanticFileIcon(badge.label.removePrefix("@"))
-        else -> Icons.Outlined.Description
+    val scope = rememberCoroutineScope()
+
+    var preview by remember(hostId, agentId, toSeq) { mutableStateOf<FfiRewindPreview?>(null) }
+    var loadingPreview by remember(hostId, agentId, toSeq) { mutableStateOf(true) }
+    var previewError by remember(hostId, agentId, toSeq) { mutableStateOf<String?>(null) }
+    var executing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(hostId, agentId, toSeq) {
+        loadingPreview = true
+        previewError = null
+        when (val res = store.previewRewindAgentParity(hostId = hostId, agentId = agentId, toSeq = toSeq)) {
+            is OrbitScopedOutcome.Success -> {
+                preview = res.value
+                loadingPreview = false
+            }
+            is OrbitScopedOutcome.Failure -> {
+                previewError = res.message
+                loadingPreview = false
+            }
+            OrbitScopedOutcome.Stale -> {
+                loadingPreview = false
+                onDismiss()
+            }
+        }
+    }
+
+    fun executeRewind(restoreFiles: Boolean) {
+        if (executing) return
+        executing = true
+        scope.launch {
+            when (
+                val res = store.rewindAgentParity(
+                    hostId = hostId,
+                    agentId = agentId,
+                    toBeforeSeq = toSeq,
+                    restoreFiles = restoreFiles,
+                )
+            ) {
+                is OrbitScopedOutcome.Success -> {
+                    val restoredPrompt = res.value.restoredPrompt?.takeIf { it.isNotBlank() } ?: promptText
+                    onRewound(restoredPrompt, res.value.restoredFiles)
+                }
+                is OrbitScopedOutcome.Failure -> {
+                    previewError = res.message
+                    executing = false
+                }
+                OrbitScopedOutcome.Stale -> {
+                    onDismiss()
+                }
+            }
+        }
+    }
+
+    val affectedFiles = preview?.files.orEmpty()
+    val externalConflicts = preview?.externalConflicts.orEmpty()
+
+    AlertDialog(
+        onDismissRequest = { if (!executing) onDismiss() },
+        containerColor = colors.elevated,
+        titleContentColor = colors.fgPrimary,
+        textContentColor = colors.fgSecondary,
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+            ) {
+                OrbitLucideIcon(
+                    iconRes = OrbitLucideIcons.Undo2,
+                    contentDescription = null,
+                    tint = colors.fgPrimary,
+                    size = 18.dp,
+                )
+                Text(
+                    text = stringResource(R.string.stage_w1_rewind_title),
+                    style = typography.bodySemiBold,
+                    color = colors.fgPrimary,
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 320.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+            ) {
+                Text(
+                    text = stringResource(R.string.stage_w1_rewind_message),
+                    style = typography.subhead,
+                    color = colors.fgSecondary,
+                )
+
+                if (loadingPreview) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                        modifier = Modifier.padding(vertical = OrbitSpacing.xs),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = colors.primary,
+                        )
+                        Text(
+                            text = stringResource(R.string.stage_w1_rewind_preview_loading),
+                            style = typography.meta,
+                            color = colors.fgMuted,
+                        )
+                    }
+                } else {
+                    previewError?.let { err ->
+                        Text(
+                            text = err,
+                            style = typography.meta,
+                            color = colors.dangerRemoved,
+                        )
+                    }
+
+                    if (affectedFiles.isNotEmpty()) {
+                        Text(
+                            text = stringResource(R.string.stage_w1_rewind_files_header, affectedFiles.size),
+                            style = typography.metaMedium,
+                            color = colors.fgPrimary,
+                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.code)
+                                .border(OrbitSpacing.hairline, colors.hairline, RoundedCornerShape(10.dp))
+                                .padding(OrbitSpacing.sm),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            affectedFiles.take(12).forEach { file ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    OrbitLucideIcon(
+                                        iconRes = semanticLucideFileIcon(file.path),
+                                        contentDescription = null,
+                                        tint = if (file.hasExternalConflict) colors.warning else colors.fgMuted,
+                                        size = 13.dp,
+                                    )
+                                    Text(
+                                        text = OrbitFormatters.stripWorkspacePrefix(file.path, activeCwd),
+                                        style = typography.code,
+                                        color = colors.fgPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (file.additions > 0u) {
+                                        Text(
+                                            text = "+${file.additions}",
+                                            style = typography.meta,
+                                            color = colors.directAdded,
+                                        )
+                                    }
+                                    if (file.deletions > 0u) {
+                                        Text(
+                                            text = "-${file.deletions}",
+                                            style = typography.meta,
+                                            color = colors.dangerRemoved,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (externalConflicts.isNotEmpty()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                OrbitLucideIcon(
+                                    iconRes = OrbitLucideIcons.TriangleAlert,
+                                    contentDescription = null,
+                                    tint = colors.warning,
+                                    size = 14.dp,
+                                )
+                                Text(
+                                    text = stringResource(
+                                        R.string.stage_w1_rewind_external_conflict,
+                                        externalConflicts.size,
+                                    ),
+                                    style = typography.metaMedium,
+                                    color = colors.warning,
+                                )
+                            }
+                        }
+                    } else if (previewError == null) {
+                        Text(
+                            text = stringResource(R.string.stage_w1_rewind_no_file_changes),
+                            style = typography.meta,
+                            color = colors.fgMuted,
+                        )
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                enabled = !executing,
+                onClick = onDismiss,
+            ) {
+                Text(
+                    text = stringResource(R.string.nav_cancel),
+                    color = colors.fgSecondary,
+                )
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs)) {
+                TextButton(
+                    enabled = !executing,
+                    onClick = { executeRewind(restoreFiles = false) },
+                ) {
+                    Text(
+                        text = stringResource(R.string.stage_w1_rewind_messages_only),
+                        color = if (affectedFiles.isNotEmpty()) colors.fgPrimary else colors.primary,
+                    )
+                }
+                if (affectedFiles.isNotEmpty()) {
+                    TextButton(
+                        enabled = !executing && !loadingPreview,
+                        onClick = { executeRewind(restoreFiles = true) },
+                    ) {
+                        Text(
+                            text = stringResource(R.string.stage_w1_rewind_restore_files),
+                            color = colors.dangerRemoved,
+                        )
+                    }
+                }
+            }
+        },
+    )
+}
+
+@Composable
+private fun PromptBadgePill(
+    badge: FfiPromptBadge,
+    onClick: (() -> Unit)? = null,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val haptics = LocalHapticFeedback.current
+    val iconRes: Int = when (badge.kind) {
+        "image" -> OrbitLucideIcons.Image
+        "git_diff", "git" -> OrbitLucideIcons.FileDiff
+        "terminal" -> OrbitLucideIcons.Terminal
+        "quote" -> OrbitLucideIcons.Quote
+        "file" -> semanticLucideFileIcon(badge.label.removePrefix("@"))
+        else -> OrbitLucideIcons.FileText
     }
     val shape = RoundedCornerShape(7.dp)
     Row(
         modifier = Modifier
+            .clip(shape)
             .background(colors.subtleFill, shape)
             .border(OrbitSpacing.hairline, colors.hairline, shape)
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onClick()
+                    }
+                } else {
+                    Modifier
+                }
+            )
             .padding(horizontal = 6.dp, vertical = 2.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(
-            imageVector = icon,
+        OrbitLucideIcon(
+            iconRes = iconRes,
             contentDescription = null,
-            tint = colors.fgSecondary,
-            modifier = Modifier.size(12.dp),
+            tint = if (onClick != null) colors.primary else colors.fgSecondary,
+            size = 12.dp,
         )
         Text(
             text = badge.label,
             style = typography.metaMedium,
-            color = colors.fgSecondary,
+            color = if (onClick != null) colors.primary else colors.fgSecondary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -441,15 +1059,15 @@ private fun PromptBadgePill(badge: FfiPromptBadge) {
 }
 
 @Composable
-private fun AssistantTurnFooter(
-    turn: FfiStageTurn,
-    replyText: String?,
+internal fun StageTurnFooterRow(
+    row: StageDisplayRow.TurnFooter,
     onCopy: (String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val haptics = LocalHapticFeedback.current
-    var copied by remember(turn.key) { mutableStateOf(false) }
+    var copied by remember(row.stableKey) { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -458,35 +1076,35 @@ private fun AssistantTurnFooter(
         }
     }
 
-    val timestampSecs = ((turn.completedAtMs ?: turn.startedAtMs ?: 0L) / 1000L)
+    val timestampSecs = row.completedAtMs / 1000L
     val relTime = remember(timestampSecs) {
         if (timestampSecs > 0L) OrbitFormatters.relativeTimeLabel(timestampSecs) else ""
     }
 
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .padding(top = 2.dp),
         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (!replyText.isNullOrBlank()) {
+        if (row.replyText.isNotBlank()) {
             Box(
                 modifier = Modifier
                     .size(28.dp)
                     .clip(CircleShape)
                     .clickable {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onCopy(replyText)
+                        onCopy(row.replyText)
                         copied = true
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(
-                    imageVector = if (copied) Icons.Outlined.Check else OrbitCopyIcon,
-                    contentDescription = "Copy response",
+                OrbitLucideIcon(
+                    iconRes = if (copied) OrbitLucideIcons.Check else OrbitLucideIcons.Copy,
+                    contentDescription = stringResource(R.string.nav_copy),
                     tint = if (copied) colors.directAdded else colors.fgMuted,
-                    modifier = Modifier.size(14.dp),
+                    size = 14.dp,
                 )
             }
         }
@@ -500,82 +1118,62 @@ private fun AssistantTurnFooter(
     }
 }
 
-private fun extractAssistantReplyText(reply: FfiTimelineItem.AssistantMessage): String {
-    if (reply.text.isNotBlank()) return reply.text.trim()
-    return buildString {
-        reply.blocks.forEach { block ->
-            when (block) {
-                is FfiRichBlock.Heading -> appendLine(block.spans.joinToString("") { it.text })
-                is FfiRichBlock.Paragraph -> appendLine(block.spans.joinToString("") { it.text })
-                is FfiRichBlock.ListItem -> appendLine("• " + block.spans.joinToString("") { it.text })
-                is FfiRichBlock.BlockQuote -> appendLine("> " + block.spans.joinToString("") { it.text })
-                is FfiRichBlock.CodeBlock -> {
-                    appendLine("```${block.language}")
-                    appendLine(block.rawCode)
-                    appendLine("```")
-                }
-                is FfiRichBlock.Table -> {
-                    if (block.headers.isNotEmpty()) {
-                        appendLine(block.headers.joinToString(" | ") { cell -> cell.spans.joinToString("") { it.text } })
-                    }
-                    block.rows.forEach { row ->
-                        appendLine(row.cells.joinToString(" | ") { cell -> cell.spans.joinToString("") { it.text } })
-                    }
-                }
-                is FfiRichBlock.MathBlock -> {
-                    appendLine("$$")
-                    appendLine(block.tex)
-                    appendLine("$$")
-                }
-                FfiRichBlock.HorizontalRule -> appendLine("---")
-            }
-        }
-    }.trim()
-}
-
-private fun stepStableKey(item: FfiTimelineItem): String = when (item) {
-    is FfiTimelineItem.UserPrompt -> "user:${item.messageId}"
-    is FfiTimelineItem.AssistantThinking -> "think:${item.itemId}:${item.seq}"
-    is FfiTimelineItem.AssistantMessage -> "msg:${item.itemId}:${item.seq}"
-    is FfiTimelineItem.ToolCall -> "tool:${item.callId}:${item.seq}"
-    is FfiTimelineItem.PermissionRequest -> "perm:${item.requestId}"
-    is FfiTimelineItem.QuestionRequest -> "q:${item.requestId}"
-    is FfiTimelineItem.Notice -> "notice:${item.seq}"
-    is FfiTimelineItem.AgentMessage -> "agent-msg:${item.messageId}:${item.seq}"
-}
-
+/**
+ * Single-thought 1-tap direct expand row (`H-17`): skips any redundant outer wrapper and reveals
+ * the thought text directly on tap, with a live elapsed timer while streaming.
+ */
 @Composable
-private fun SettledWorkTrajectory(
-    turn: FfiStageTurn,
-    activeCwd: String,
-    describeStep: suspend (FfiTimelineItem) -> FfiToolStepDescriptor?,
-    onOpenDiffFile: (String) -> Unit,
-    onQuoteDiffLine: (path: String, lineLabel: String, content: String) -> Unit,
-    onInterruptDeliver: (() -> Unit)? = null,
+internal fun StageThinkingRow(
+    row: StageDisplayRow.Thinking,
+    modifier: Modifier = Modifier,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val haptics = LocalHapticFeedback.current
-    var expanded by rememberSaveable(turn.key) { mutableStateOf(false) }
+    var expanded by rememberSaveable(row.stableKey) { mutableStateOf(false) }
+    val hasBody = row.item.text.isNotBlank()
 
-    val chevronRotation by animateFloatAsState(
-        targetValue = if (expanded) 90f else 0f,
-        animationSpec = tween(durationMillis = 180),
-        label = "settled_chevron",
-    )
-
-    val summaryText = buildString {
-        append(turn.workSummaryLabel.ifBlank { "${turn.foldedSteps.size} steps" })
-        turn.thoughtDurationMs?.takeIf { it >= 1000L }?.let { ms ->
-            append(" · Thought ${ms / 1000L}s")
+    var liveElapsedSec by remember(row.stableKey, row.isActive, row.startedAtMs) {
+        val initial = if (row.isActive && row.startedAtMs > 0L) {
+            ((System.currentTimeMillis() - row.startedAtMs) / 1000L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        mutableLongStateOf(initial)
+    }
+    LaunchedEffect(row.stableKey, row.isActive, row.startedAtMs) {
+        if (!row.isActive) return@LaunchedEffect
+        val baseStart = if (row.startedAtMs > 0L) row.startedAtMs else System.currentTimeMillis()
+        while (true) {
+            liveElapsedSec = ((System.currentTimeMillis() - baseStart) / 1000L).coerceAtLeast(0L)
+            delay(1000L)
         }
     }
 
-    Column(modifier = Modifier.fillMaxWidth()) {
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 90f else 0f,
+        animationSpec = tween(durationMillis = 160),
+        label = "single_think_chevron",
+    )
+
+    val label = when {
+        row.isActive -> {
+            val base = stringResource(R.string.stage_w1_thinking_active)
+            if (liveElapsedSec > 0L) "$base ${formatElapsedDurationSec(liveElapsedSec)}" else base
+        }
+        row.thoughtDurationMs >= 1000L -> stringResource(
+            R.string.stage_w1_thought_for,
+            formatElapsedDurationSec(row.thoughtDurationMs / 1000L),
+        )
+        row.item.headline.isNotBlank() -> row.item.headline
+        else -> stringResource(R.string.stage_w1_thought_about_it)
+    }
+
+    Column(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .clip(RoundedCornerShape(8.dp))
-                .clickable {
+                .clickable(enabled = hasBody) {
                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     expanded = !expanded
                 }
@@ -583,31 +1181,240 @@ private fun SettledWorkTrajectory(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
         ) {
-            Icon(
-                imageVector = Icons.Outlined.ChevronRight,
-                contentDescription = if (expanded) "Collapse steps" else "Expand steps",
-                tint = if (turn.workSummaryIncludesFailure) colors.dangerRemoved else colors.fgMuted,
-                modifier = Modifier
-                    .size(OrbitSpacing.iconSm)
-                    .rotate(chevronRotation),
-            )
+            if (row.isActive) {
+                BreathingDot(color = colors.primary)
+            } else {
+                OrbitLucideIcon(
+                    iconRes = OrbitLucideIcons.Brain,
+                    contentDescription = null,
+                    tint = colors.fgMuted,
+                    size = 14.dp,
+                )
+            }
             Text(
-                text = summaryText,
+                text = label,
                 style = typography.subheadMedium,
-                color = if (turn.workSummaryIncludesFailure) colors.dangerRemoved else colors.fgSecondary,
+                color = colors.fgSecondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (hasBody) {
+                OrbitLucideIcon(
+                    iconRes = OrbitLucideIcons.ChevronRight,
+                    contentDescription = null,
+                    tint = colors.fgMuted,
+                    size = 14.dp,
+                    modifier = Modifier.rotate(chevronRotation),
+                )
+            }
+        }
+
+        if (hasBody) {
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(tween(150)),
+                exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(tween(120)),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = OrbitSpacing.xs)
+                        .height(IntrinsicSize.Min),
+                ) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .fillMaxHeight()
+                            .background(colors.hairline),
+                    )
+                    Spacer(modifier = Modifier.width(OrbitSpacing.md))
+                    SelectionContainer(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = row.item.text.trim(),
+                            style = typography.meta,
+                            color = colors.fgSecondary,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Collapsible step-group disclosure row (`H-17`):
+ * - `Worked for X` / `Thought for X` / natural summary
+ * - Appends `%d failed` ONLY for `countTrailingUnrecoveredFailures` (`row.unrecoveredFailureCount`)
+ * - Never auto-expands old folded steps on streaming updates (`userExpandState` keyed by `row.stableKey`)
+ * - `Show N earlier steps` fold toggle when steps exceed `threshold` (12 -> show recent 8)
+ */
+@Composable
+internal fun StageStepGroupRow(
+    row: StageDisplayRow.StepGroup,
+    activeCwd: String,
+    describeStep: suspend (FfiTimelineItem) -> FfiToolStepDescriptor?,
+    onOpenDiffFile: (String) -> Unit,
+    onQuoteDiffLine: (path: String, lineLabel: String, content: String) -> Unit,
+    onInterruptDeliver: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val haptics = LocalHapticFeedback.current
+
+    // 0 = untouched, 1 = user expanded, -1 = user collapsed; keyed by globally stable row key.
+    var userExpandState by rememberSaveable(row.stableKey) { mutableIntStateOf(0) }
+    var earlierStepsRevealed by rememberSaveable("${row.stableKey}:earlier") { mutableStateOf(false) }
+
+    val effectiveExpanded = resolveStepGroupEffectiveExpanded(
+        userExpandState = userExpandState,
+        autoOpenForError = row.autoOpenForError,
+    )
+
+    var liveElapsedSec by remember(row.stableKey, row.isActive, row.startedAtMs) {
+        val initial = if (row.isActive && row.startedAtMs > 0L) {
+            ((System.currentTimeMillis() - row.startedAtMs) / 1000L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        mutableLongStateOf(initial)
+    }
+    LaunchedEffect(row.stableKey, row.isActive, row.startedAtMs) {
+        if (!row.isActive) return@LaunchedEffect
+        val baseStart = if (row.startedAtMs > 0L) row.startedAtMs else System.currentTimeMillis()
+        while (true) {
+            liveElapsedSec = ((System.currentTimeMillis() - baseStart) / 1000L).coerceAtLeast(0L)
+            delay(1000L)
+        }
+    }
+
+    val thoughtOnly = remember(row.items) { isThoughtOnlyStepGroup(row.items) }
+    val baseLabel = when {
+        row.isActive -> {
+            val raw = if (thoughtOnly) {
+                stringResource(R.string.stage_w1_thinking_active)
+            } else {
+                row.workSummaryLiveLabel.ifBlank { stringResource(R.string.stage_w1_working) }
+            }
+            if (liveElapsedSec > 0L) "$raw · ${formatElapsedDurationSec(liveElapsedSec)}" else raw
+        }
+        thoughtOnly -> {
+            if (row.thoughtDurationMs >= 1000L) {
+                stringResource(
+                    R.string.stage_w1_thought_for,
+                    formatElapsedDurationSec(row.thoughtDurationMs / 1000L),
+                )
+            } else {
+                stringResource(R.string.stage_w1_thought_process)
+            }
+        }
+        row.disclosureMode == StepDisclosureMode.WORKED -> {
+            if (row.workDurationMs >= 1000L) {
+                stringResource(
+                    R.string.stage_w1_worked_for,
+                    formatElapsedDurationSec(row.workDurationMs / 1000L),
+                )
+            } else {
+                stringResource(R.string.stage_w1_worked)
+            }
+        }
+        else -> {
+            row.workSummaryLabel.ifBlank {
+                if (row.workDurationMs >= 1000L) {
+                    stringResource(
+                        R.string.stage_w1_worked_for,
+                        formatElapsedDurationSec(row.workDurationMs / 1000L),
+                    )
+                } else {
+                    "${row.items.size} steps"
+                }
+            }
+        }
+    }
+
+    val hasUnrecoveredFailure = row.unrecoveredFailureCount > 0
+    val failedSuffix = if (hasUnrecoveredFailure && !row.workSummaryIncludesFailure) {
+        " · ${stringResource(R.string.stage_w1_failed_count_suffix, row.unrecoveredFailureCount)}"
+    } else {
+        ""
+    }
+    val headerLabel = "$baseLabel$failedSuffix"
+
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (effectiveExpanded) 90f else 0f,
+        animationSpec = tween(durationMillis = 170),
+        label = "step_group_chevron",
+    )
+
+    val foldSlice = remember(row.items, row.foldHint, earlierStepsRevealed) {
+        resolveStepFoldSlice(
+            items = row.items,
+            foldHint = row.foldHint,
+            earlierStepsRevealed = earlierStepsRevealed,
+        )
+    }
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    userExpandState = if (effectiveExpanded) -1 else 1
+                }
+                .padding(vertical = 4.dp, horizontal = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+        ) {
+            if (row.isActive) {
+                BreathingDot(color = colors.primary)
+            } else {
+                OrbitLucideIcon(
+                    iconRes = OrbitLucideIcons.ChevronRight,
+                    contentDescription = null,
+                    tint = if (hasUnrecoveredFailure) colors.dangerRemoved else colors.fgMuted,
+                    size = 14.dp,
+                    modifier = Modifier.rotate(chevronRotation),
+                )
+            }
+            Text(
+                text = headerLabel,
+                style = typography.subheadMedium,
+                color = if (hasUnrecoveredFailure) colors.dangerRemoved else colors.fgSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (row.isActive) {
+                OrbitLucideIcon(
+                    iconRes = OrbitLucideIcons.ChevronRight,
+                    contentDescription = null,
+                    tint = colors.fgMuted,
+                    size = 13.dp,
+                    modifier = Modifier.rotate(chevronRotation),
+                )
+            }
         }
 
         AnimatedVisibility(
-            visible = expanded,
+            visible = effectiveExpanded,
             enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(tween(150)),
             exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(tween(120)),
         ) {
+            val visibleItems = remember(row.items, foldSlice.startIndex) {
+                if (foldSlice.startIndex > 0 && foldSlice.startIndex < row.items.size) {
+                    row.items.subList(foldSlice.startIndex, row.items.size)
+                } else {
+                    row.items
+                }
+            }
             HairlineStepRail(
-                steps = turn.foldedSteps,
-                isTurnActive = false,
+                steps = visibleItems,
+                startIndexOffset = foldSlice.startIndex,
+                hiddenEarlierCount = foldSlice.hiddenCount,
+                trailingFailureStart = foldSlice.trailingFailureStart,
+                onRevealEarlier = { earlierStepsRevealed = true },
+                isTurnActive = row.isActive,
                 activeCwd = activeCwd,
                 describeStep = describeStep,
                 onOpenDiffFile = onOpenDiffFile,
@@ -619,172 +1426,13 @@ private fun SettledWorkTrajectory(
     }
 }
 
-private fun isHiddenWakeupLabel(label: String): Boolean {
-    val lower = label.trim().lowercase()
-    return lower.isEmpty()
-        || lower.startsWith("waiting for ")
-        || lower.startsWith("resumed from background task")
-}
-
-@Composable
-private fun LiveTurnSegments(
-    turn: FfiStageTurn,
-    isTurnActive: Boolean,
-    activeCwd: String,
-    describeStep: suspend (FfiTimelineItem) -> FfiToolStepDescriptor?,
-    onOpenDiffFile: (String) -> Unit,
-    onQuoteDiffLine: (path: String, lineLabel: String, content: String) -> Unit,
-    onInterruptDeliver: (() -> Unit)? = null,
-) {
-    val colors = OrbitTheme.colors
-    val typography = OrbitTheme.typography
-    val haptics = LocalHapticFeedback.current
-    val visibleSegments = remember(turn.liveSegments) {
-        buildList {
-            for (seg in turn.liveSegments) {
-                if (seg is FfiTurnLiveSegment.Wakeup) {
-                    val trimmed = seg.label.trim()
-                    if (isHiddenWakeupLabel(trimmed)) continue
-                    val prev = lastOrNull() as? FfiTurnLiveSegment.Wakeup
-                    if (prev != null && prev.label.trim().equals(trimmed, ignoreCase = true)) continue
-                }
-                add(seg)
-            }
-        }
-    }
-
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
-    ) {
-        visibleSegments.forEachIndexed { segIdx, seg ->
-            when (seg) {
-                is FfiTurnLiveSegment.StepGroup -> {
-                    val isLastVisible = segIdx == visibleSegments.lastIndex
-                    val isTrailingFailed = !seg.hasRunningStep && seg.summary.counts.unrecoveredFailureCount > 0u
-                    val isSegLiveActive = isTurnActive && !seg.hasFollowingContent && (seg.hasRunningStep || (isLastVisible && !isTrailingFailed))
-                    val rollUpThreshold = 5
-                    val shouldRollUp = isSegLiveActive && seg.items.size >= rollUpThreshold
-                    var groupExpanded by rememberSaveable("${turn.key}:${seg.key}:${isSegLiveActive}") {
-                        mutableStateOf(isSegLiveActive && !shouldRollUp)
-                    }
-                    val chevronRotation by animateFloatAsState(
-                        targetValue = if (groupExpanded) 90f else 0f,
-                        animationSpec = tween(durationMillis = 180),
-                        label = "live_chevron",
-                    )
-
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    groupExpanded = !groupExpanded
-                                }
-                                .padding(vertical = 4.dp, horizontal = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-                        ) {
-                            if (isSegLiveActive) {
-                                BreathingDot(color = colors.primary)
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Outlined.ChevronRight,
-                                    contentDescription = null,
-                                    tint = colors.fgMuted,
-                                    modifier = Modifier
-                                        .size(OrbitSpacing.iconSm)
-                                        .rotate(chevronRotation),
-                                )
-                            }
-                            Text(
-                                text = if (isSegLiveActive) {
-                                    seg.summary.liveLabel.ifBlank { seg.summary.label }
-                                } else {
-                                    seg.summary.label.ifBlank { "Completed ${seg.items.size} ${if (seg.items.size == 1) "step" else "steps"}" }
-                                },
-                                style = typography.subheadMedium,
-                                color = if (seg.summary.labelIncludesFailure) colors.dangerRemoved else colors.fgSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-
-                        AnimatedVisibility(
-                            visible = groupExpanded,
-                            enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(tween(150)),
-                            exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(tween(120)),
-                        ) {
-                            val displayedItems = if (!groupExpanded && shouldRollUp) {
-                                seg.items.takeLast(2)
-                            } else {
-                                seg.items
-                            }
-                            HairlineStepRail(
-                                steps = displayedItems,
-                                isTurnActive = isSegLiveActive,
-                                activeCwd = activeCwd,
-                                describeStep = describeStep,
-                                onOpenDiffFile = onOpenDiffFile,
-                                onQuoteDiffLine = onQuoteDiffLine,
-                                onInterruptDeliver = onInterruptDeliver,
-                                modifier = Modifier.padding(top = OrbitSpacing.xs),
-                            )
-                        }
-
-                        // When rolled up on >= 5 steps and collapsed while live, keep newest step visible below header
-                        if (shouldRollUp && !groupExpanded && seg.items.isNotEmpty()) {
-                            HairlineStepRail(
-                                steps = listOf(seg.items.last()),
-                                isTurnActive = isSegLiveActive,
-                                activeCwd = activeCwd,
-                                describeStep = describeStep,
-                                onOpenDiffFile = onOpenDiffFile,
-                                onQuoteDiffLine = onQuoteDiffLine,
-                                onInterruptDeliver = onInterruptDeliver,
-                                modifier = Modifier.padding(top = OrbitSpacing.xs),
-                            )
-                        }
-                    }
-                }
-
-                is FfiTurnLiveSegment.AssistantMessage -> {
-                    (seg.item as? FfiTimelineItem.AssistantMessage)?.let { msg ->
-                        MarkdownBlocks(
-                            blocks = msg.blocks,
-                            fallbackText = msg.text,
-                        )
-                    }
-                }
-
-                is FfiTurnLiveSegment.AgentMessage -> {
-                    (seg.item as? FfiTimelineItem.AgentMessage)?.let { msg ->
-                        AgentMessageBody(msg, onInterruptDeliver = onInterruptDeliver)
-                    }
-                }
-
-                is FfiTurnLiveSegment.Notice -> {
-                    (seg.item as? FfiTimelineItem.Notice)?.let { notice ->
-                        NoticeBannerRow(notice = notice)
-                    }
-                }
-
-                is FfiTurnLiveSegment.Compaction -> {
-                    CompactionDividerRow(label = seg.label.ifBlank { "Context compacted" })
-                }
-
-                is FfiTurnLiveSegment.Wakeup -> {
-                    CompactionDividerRow(label = seg.label.ifBlank { "Resumed" })
-                }
-            }
-        }
-    }
-}
-
 @Composable
 private fun HairlineStepRail(
     steps: List<FfiTimelineItem>,
+    startIndexOffset: Int,
+    hiddenEarlierCount: Int,
+    trailingFailureStart: Int?,
+    onRevealEarlier: () -> Unit,
     isTurnActive: Boolean,
     activeCwd: String,
     describeStep: suspend (FfiTimelineItem) -> FfiToolStepDescriptor?,
@@ -794,6 +1442,9 @@ private fun HairlineStepRail(
     modifier: Modifier = Modifier,
 ) {
     val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val haptics = LocalHapticFeedback.current
+
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -811,12 +1462,48 @@ private fun HairlineStepRail(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
         ) {
-            steps.forEach { step ->
-                val stableKey = stepStableKey(step)
-                androidx.compose.runtime.key(stableKey) {
+            if (hiddenEarlierCount > 0) {
+                val revealShape = RoundedCornerShape(7.dp)
+                Row(
+                    modifier = Modifier
+                        .clip(revealShape)
+                        .background(colors.subtleFill, revealShape)
+                        .border(OrbitSpacing.hairline, colors.hairline, revealShape)
+                        .clickable {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onRevealEarlier()
+                        }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OrbitLucideIcon(
+                        iconRes = OrbitLucideIcons.ChevronsUpDown,
+                        contentDescription = null,
+                        tint = colors.fgMuted,
+                        size = 12.dp,
+                    )
+                    Text(
+                        text = if (hiddenEarlierCount == 1) {
+                            stringResource(R.string.stage_w1_show_earlier_step)
+                        } else {
+                            stringResource(R.string.stage_w1_show_earlier_steps, hiddenEarlierCount)
+                        },
+                        style = typography.metaMedium,
+                        color = colors.fgSecondary,
+                    )
+                }
+            }
+
+            steps.forEachIndexed { localIdx, step ->
+                val originalIndex = startIndexOffset + localIdx
+                val stableKey = stableTimelineItemKey(step)
+                val autoExpand = shouldAutoExpandToolStep(originalIndex, step, trailingFailureStart)
+                key(stableKey) {
                     StepRow(
                         item = step,
                         stableKey = stableKey,
+                        autoExpandForError = autoExpand,
                         isTurnActive = isTurnActive,
                         activeCwd = activeCwd,
                         describeStep = describeStep,
@@ -830,30 +1517,11 @@ private fun HairlineStepRail(
     }
 }
 
-private fun semanticStepIcon(
-    kind: FfiToolStepKind?,
-    target: String,
-): ImageVector = when (kind) {
-    FfiToolStepKind.FILE_READ -> orbitSemanticFileIcon(OrbitFormatters.shortPath(target))
-    FfiToolStepKind.FILE_CREATE,
-    FfiToolStepKind.FILE_EDIT -> Icons.Outlined.Edit
-    FfiToolStepKind.SHELL -> Icons.Outlined.Terminal
-    FfiToolStepKind.SEARCH -> {
-        val lower = target.lowercase()
-        if (lower.startsWith("http://") || lower.startsWith("https://") || lower.contains("web")) {
-            Icons.Outlined.Language
-        } else {
-            Icons.Outlined.Search
-        }
-    }
-    FfiToolStepKind.SUBAGENT -> Icons.Outlined.Hub
-    FfiToolStepKind.GENERIC, null -> Icons.Outlined.Build
-}
-
 @Composable
 private fun StepRow(
     item: FfiTimelineItem,
     stableKey: String,
+    autoExpandForError: Boolean,
     isTurnActive: Boolean,
     activeCwd: String,
     describeStep: suspend (FfiTimelineItem) -> FfiToolStepDescriptor?,
@@ -882,14 +1550,14 @@ private fun StepRow(
                     horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = Icons.Outlined.AutoAwesome,
+                    OrbitLucideIcon(
+                        iconRes = OrbitLucideIcons.Brain,
                         contentDescription = null,
                         tint = colors.fgMuted,
-                        modifier = Modifier.size(14.dp),
+                        size = 13.dp,
                     )
                     Text(
-                        text = item.headline.ifBlank { "Thought" },
+                        text = item.headline.ifBlank { stringResource(R.string.stage_w1_thought_about_it) },
                         style = typography.metaMedium,
                         color = colors.fgSecondary,
                         maxLines = 1,
@@ -902,13 +1570,12 @@ private fun StepRow(
                             animationSpec = tween(160),
                             label = "think_chevron",
                         )
-                        Icon(
-                            imageVector = Icons.Outlined.ChevronRight,
+                        OrbitLucideIcon(
+                            iconRes = OrbitLucideIcons.ChevronRight,
                             contentDescription = null,
                             tint = colors.fgMuted,
-                            modifier = Modifier
-                                .size(14.dp)
-                                .rotate(rot),
+                            size = 13.dp,
+                            modifier = Modifier.rotate(rot),
                         )
                     }
                 }
@@ -935,132 +1602,19 @@ private fun StepRow(
         }
 
         is FfiTimelineItem.ToolCall -> {
-            val descriptorState by produceState<FfiToolStepDescriptor?>(
-                initialValue = item.stepDescriptor,
-                key1 = item,
-                key2 = activeCwd,
-            ) {
-                if (value == null) {
-                    value = describeStep(item)
-                }
-            }
-            val descriptor = descriptorState
-            val stepKind = descriptor?.kind
-            val verb = descriptor?.verb?.takeIf { it.isNotBlank() } ?: "Run"
-            val targetRaw = descriptor?.target?.takeIf { it.isNotBlank() } ?: item.summaryTitle
-            val targetDisplay = remember(targetRaw, activeCwd) {
-                OrbitFormatters.stripWorkspacePrefix(targetRaw, activeCwd)
-            }
-            val failed = item.status == FfiToolStatus.FAILED || item.status == FfiToolStatus.DENIED
-            val running = isTurnActive && item.status == FfiToolStatus.RUNNING
-
-            var expanded by rememberSaveable(stableKey) { mutableStateOf(false) }
-            val hasDetails = item.diffFiles.isNotEmpty() ||
-                !item.previewBody.isNullOrBlank() ||
-                item.detail !is FfiToolCallDetail.FileRead
-
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable(enabled = hasDetails) {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            expanded = !expanded
-                        }
-                        .padding(vertical = 3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (running) {
-                        BreathingDot(color = colors.fgSecondary)
-                    } else {
-                        Icon(
-                            imageVector = semanticStepIcon(stepKind, targetDisplay),
-                            contentDescription = null,
-                            tint = if (failed) colors.dangerRemoved else colors.fgMuted,
-                            modifier = Modifier.size(14.dp),
-                        )
-                    }
-
-                    Text(
-                        text = verb,
-                        style = typography.metaMedium,
-                        color = if (failed) colors.dangerRemoved else colors.fgSecondary,
-                        maxLines = 1,
-                    )
-
-                    Text(
-                        text = targetDisplay,
-                        style = typography.code,
-                        color = if (failed) colors.dangerRemoved else colors.fgPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-
-                    if (descriptor != null && (descriptor.additions > 0u || descriptor.deletions > 0u)) {
-                        if (descriptor.additions > 0u) {
-                            Text(
-                                text = "+${descriptor.additions}",
-                                style = typography.meta,
-                                color = colors.directAdded,
-                            )
-                        }
-                        if (descriptor.deletions > 0u) {
-                            Text(
-                                text = "-${descriptor.deletions}",
-                                style = typography.meta,
-                                color = colors.dangerRemoved,
-                            )
-                        }
-                    }
-
-                    descriptor?.secondaryMeta?.takeIf { it.isNotBlank() }?.let { meta ->
-                        Text(
-                            text = meta,
-                            style = typography.meta,
-                            color = colors.fgMuted,
-                            maxLines = 1,
-                        )
-                    }
-
-                    if (hasDetails) {
-                        val rot by animateFloatAsState(
-                            targetValue = if (expanded) 90f else 0f,
-                            animationSpec = tween(160),
-                            label = "tool_chevron",
-                        )
-                        Icon(
-                            imageVector = Icons.Outlined.ChevronRight,
-                            contentDescription = null,
-                            tint = colors.fgMuted,
-                            modifier = Modifier
-                                .size(14.dp)
-                                .rotate(rot),
-                        )
-                    }
-                }
-
-                if (hasDetails) {
-                    AnimatedVisibility(
-                        visible = expanded,
-                        enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(tween(150)),
-                        exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(tween(120)),
-                    ) {
-                        ToolStepDetailPanel(
-                            item = item,
-                            descriptor = descriptor,
-                            onOpenDiffFile = onOpenDiffFile,
-                            onQuoteDiffLine = onQuoteDiffLine,
-                            modifier = Modifier.padding(top = OrbitSpacing.xs, bottom = OrbitSpacing.xs),
-                        )
-                    }
-                }
-            }
+            StageToolStepRow(
+                item = item,
+                stableKey = stableKey,
+                activeCwd = activeCwd,
+                autoExpandForError = autoExpandForError,
+                isTurnActive = isTurnActive,
+                describeStep = describeStep,
+                onOpenDiffFile = onOpenDiffFile,
+                onQuoteDiffLine = onQuoteDiffLine,
+            )
         }
 
-        is FfiTimelineItem.Notice -> NoticeBannerRow(notice = item)
+        is FfiTimelineItem.Notice -> StageNoticeBannerRow(notice = item)
         is FfiTimelineItem.AssistantMessage -> {
             MarkdownBlocks(
                 blocks = item.blocks,
@@ -1073,6 +1627,151 @@ private fun StepRow(
         is FfiTimelineItem.PermissionRequest,
         is FfiTimelineItem.QuestionRequest,
         is FfiTimelineItem.UserPrompt -> Unit
+    }
+}
+
+@Composable
+internal fun StageToolStepRow(
+    item: FfiTimelineItem.ToolCall,
+    stableKey: String,
+    activeCwd: String,
+    autoExpandForError: Boolean,
+    describeStep: suspend (FfiTimelineItem) -> FfiToolStepDescriptor?,
+    onOpenDiffFile: (String) -> Unit,
+    onQuoteDiffLine: (path: String, lineLabel: String, content: String) -> Unit,
+    modifier: Modifier = Modifier,
+    isTurnActive: Boolean = true,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val haptics = LocalHapticFeedback.current
+
+    val descriptorState by produceState<FfiToolStepDescriptor?>(
+        initialValue = item.stepDescriptor,
+        key1 = item,
+        key2 = activeCwd,
+    ) {
+        if (value == null) {
+            value = describeStep(item)
+        }
+    }
+    val descriptor = descriptorState
+    val stepKind = descriptor?.kind
+    val verb = descriptor?.verb?.takeIf { it.isNotBlank() } ?: "Run"
+    val targetRaw = descriptor?.target?.takeIf { it.isNotBlank() } ?: item.summaryTitle
+    val targetDisplay = remember(targetRaw, activeCwd) {
+        OrbitFormatters.stripWorkspacePrefix(targetRaw, activeCwd)
+    }
+    val failed = item.status == FfiToolStatus.FAILED || item.status == FfiToolStatus.DENIED
+    val running = isTurnActive && item.status == FfiToolStatus.RUNNING
+
+    var userToggle by rememberSaveable(stableKey) { mutableIntStateOf(0) }
+    val expanded = when {
+        userToggle > 0 -> true
+        userToggle < 0 -> false
+        else -> autoExpandForError
+    }
+    val hasDetails = item.diffFiles.isNotEmpty() ||
+        !item.previewBody.isNullOrBlank() ||
+        item.detail !is FfiToolCallDetail.FileRead
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(enabled = hasDetails) {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    userToggle = if (expanded) -1 else 1
+                }
+                .padding(vertical = 3.dp),
+            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (running) {
+                BreathingDot(color = colors.fgSecondary)
+            } else {
+                OrbitLucideIcon(
+                    iconRes = semanticLucideStepIcon(stepKind, targetDisplay),
+                    contentDescription = null,
+                    tint = if (failed) colors.dangerRemoved else colors.fgMuted,
+                    size = 13.dp,
+                )
+            }
+
+            Text(
+                text = verb,
+                style = typography.metaMedium,
+                color = if (failed) colors.dangerRemoved else colors.fgSecondary,
+                maxLines = 1,
+            )
+
+            Text(
+                text = targetDisplay,
+                style = typography.code,
+                color = if (failed) colors.dangerRemoved else colors.fgPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+
+            if (descriptor != null && (descriptor.additions > 0u || descriptor.deletions > 0u)) {
+                if (descriptor.additions > 0u) {
+                    Text(
+                        text = "+${descriptor.additions}",
+                        style = typography.meta,
+                        color = colors.directAdded,
+                    )
+                }
+                if (descriptor.deletions > 0u) {
+                    Text(
+                        text = "-${descriptor.deletions}",
+                        style = typography.meta,
+                        color = colors.dangerRemoved,
+                    )
+                }
+            }
+
+            descriptor?.secondaryMeta?.takeIf { it.isNotBlank() }?.let { meta ->
+                Text(
+                    text = meta,
+                    style = typography.meta,
+                    color = colors.fgMuted,
+                    maxLines = 1,
+                )
+            }
+
+            if (hasDetails) {
+                val rot by animateFloatAsState(
+                    targetValue = if (expanded) 90f else 0f,
+                    animationSpec = tween(160),
+                    label = "tool_chevron",
+                )
+                OrbitLucideIcon(
+                    iconRes = OrbitLucideIcons.ChevronRight,
+                    contentDescription = null,
+                    tint = colors.fgMuted,
+                    size = 13.dp,
+                    modifier = Modifier.rotate(rot),
+                )
+            }
+        }
+
+        if (hasDetails) {
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(expandFrom = Alignment.Top) + fadeIn(tween(150)),
+                exit = shrinkVertically(shrinkTowards = Alignment.Top) + fadeOut(tween(120)),
+            ) {
+                ToolStepDetailPanel(
+                    item = item,
+                    descriptor = descriptor,
+                    onOpenDiffFile = onOpenDiffFile,
+                    onQuoteDiffLine = onQuoteDiffLine,
+                    modifier = Modifier.padding(top = OrbitSpacing.xs, bottom = OrbitSpacing.xs),
+                )
+            }
+        }
     }
 }
 
@@ -1188,11 +1887,11 @@ private fun ToolStepDetailPanel(
                             },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(
-                            imageVector = if (copied) Icons.Outlined.Check else OrbitCopyIcon,
-                            contentDescription = "Copy output",
+                        OrbitLucideIcon(
+                            iconRes = if (copied) OrbitLucideIcons.Check else OrbitLucideIcons.Copy,
+                            contentDescription = stringResource(R.string.nav_copy),
                             tint = if (copied) colors.directAdded else colors.fgMuted,
-                            modifier = Modifier.size(13.dp),
+                            size = 13.dp,
                         )
                     }
                 }
@@ -1234,11 +1933,11 @@ private fun InlineDiffFileBlock(
             horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                imageVector = orbitSemanticFileIcon(OrbitFormatters.shortPath(diffFile.path)),
+            OrbitLucideIcon(
+                iconRes = semanticLucideFileIcon(OrbitFormatters.shortPath(diffFile.path)),
                 contentDescription = null,
                 tint = colors.fgSecondary,
-                modifier = Modifier.size(13.dp),
+                size = 13.dp,
             )
             Text(
                 text = OrbitFormatters.shortPath(diffFile.path),
@@ -1324,10 +2023,11 @@ private fun InlineDiffFileBlock(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun TurnChangesBar(
+internal fun StageChangesBarRow(
     diffs: List<FfiTurnFileDiffSummary>,
     activeCwd: String,
     onOpenDiffFile: (String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
@@ -1339,7 +2039,7 @@ private fun TurnChangesBar(
     val shape = RoundedCornerShape(10.dp)
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(shape)
             .background(colors.subtleFill, shape)
@@ -1361,17 +2061,17 @@ private fun TurnChangesBar(
             horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                imageVector = Icons.Outlined.Difference,
+            OrbitLucideIcon(
+                iconRes = OrbitLucideIcons.FileDiff,
                 contentDescription = null,
                 tint = colors.fgSecondary,
-                modifier = Modifier.size(14.dp),
+                size = 14.dp,
             )
             Text(
                 text = if (diffs.size == 1) {
                     OrbitFormatters.stripWorkspacePrefix(diffs.first().path, activeCwd)
                 } else {
-                    "${diffs.size} files changed"
+                    stringResource(R.string.stage_w1_files_changed, diffs.size)
                 },
                 style = typography.metaMedium,
                 color = colors.fgPrimary,
@@ -1399,13 +2099,12 @@ private fun TurnChangesBar(
                     animationSpec = tween(160),
                     label = "changes_chevron",
                 )
-                Icon(
-                    imageVector = Icons.Outlined.ChevronRight,
+                OrbitLucideIcon(
+                    iconRes = OrbitLucideIcons.ChevronRight,
                     contentDescription = null,
                     tint = colors.fgMuted,
-                    modifier = Modifier
-                        .size(14.dp)
-                        .rotate(rot),
+                    size = 14.dp,
+                    modifier = Modifier.rotate(rot),
                 )
             }
         }
@@ -1461,13 +2160,16 @@ private fun TurnChangesBar(
 }
 
 @Composable
-private fun NoticeBannerRow(notice: FfiTimelineItem.Notice) {
+internal fun StageNoticeBannerRow(
+    notice: FfiTimelineItem.Notice,
+    modifier: Modifier = Modifier,
+) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val isErr = notice.level.equals("error", ignoreCase = true)
     val shape = RoundedCornerShape(10.dp)
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(shape)
             .background(if (isErr) colors.diffRemovedBg else colors.subtleFill, shape)
@@ -1480,11 +2182,11 @@ private fun NoticeBannerRow(notice: FfiTimelineItem.Notice) {
         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(
-            imageVector = Icons.Outlined.ErrorOutline,
+        OrbitLucideIcon(
+            iconRes = if (isErr) OrbitLucideIcons.TriangleAlert else OrbitLucideIcons.Info,
             contentDescription = null,
             tint = if (isErr) colors.dangerRemoved else colors.fgSecondary,
-            modifier = Modifier.size(15.dp),
+            size = 14.dp,
         )
         SelectionContainer {
             Text(
@@ -1501,16 +2203,22 @@ fun BreathingDot(
     color: Color,
     modifier: Modifier = Modifier,
 ) {
-    val transition = rememberInfiniteTransition(label = "orbit_breathing")
-    val alpha by transition.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 850),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "dot_alpha",
-    )
+    val reducedMotion = rememberReducedMotion()
+    val alpha = if (reducedMotion) {
+        0.85f
+    } else {
+        val transition = rememberInfiniteTransition(label = "orbit_breathing")
+        val animated by transition.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 850),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "dot_alpha",
+        )
+        animated
+    }
     Box(
         modifier = modifier
             .size(6.dp)

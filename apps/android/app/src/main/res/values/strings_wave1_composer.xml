@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Wave 1 Composer Delivery & 300ms Long-Press Menu -->
+    <string name="composer_delivery_header">Delivery Mode</string>
+    <string name="composer_delivery_waiting_queue">Queued</string>
+    <string name="composer_delivery_queue_title">Queue</string>
+    <string name="composer_delivery_queue_hint">Send automatically after current turn finishes</string>
+    <string name="composer_delivery_steer_title">Steer</string>
+    <string name="composer_delivery_steer_hint">Guide the active run without interrupting</string>
+    <string name="composer_delivery_interrupt_title">Interrupt &amp; Send</string>
+    <string name="composer_delivery_interrupt_hint">Stop current output and apply immediately</string>
+    <string name="composer_delivery_stop_only">Stop generation</string>
+    <string name="composer_delivery_stop_only_hint">Stop the active run and keep your draft</string>
+    <string name="composer_delivery_long_press_a11y">Choose delivery mode or stop generation</string>
+    <string name="composer_delivery_steering_toast">Steering active run</string>
+    <string name="composer_delivery_interrupting_toast">Interrupted &amp; sending</string>
+
+    <!-- Composer Attachments, Fast Mode & Access Permissions -->
+    <string name="composer_attach_header">Attach</string>
+    <string name="composer_perm_header">Access Permissions</string>
+    <string name="composer_perm_always_ask">Always Ask</string>
+    <string name="composer_perm_always_ask_hint">Ask for approval before edits or commands</string>
+    <string name="composer_perm_auto">Auto (Guardian)</string>
+    <string name="composer_perm_auto_hint">Follow workspace rules and Guardian policy</string>
+    <string name="composer_perm_accept_edits">Accept Edits</string>
+    <string name="composer_perm_accept_edits_hint">Auto-approve file edits; ask before commands</string>
+    <string name="composer_perm_full_access">Full Access</string>
+    <string name="composer_perm_full_access_hint">Allow edits and commands without prompting</string>
+    <string name="composer_fast_mode_on_a11y">Fast mode on</string>
+    <string name="composer_fast_mode_off_a11y">Fast mode off</string>
+    <string name="composer_fast_mode_label">Fast Mode</string>
+
+    <!-- Queued Prompts Strip -->
+    <string name="composer_queue_header">Queued (%1$d)</string>
+    <string name="composer_queue_waiting">Waiting</string>
+    <string name="composer_queue_steer">Steer</string>
+    <string name="composer_queue_send">Send</string>
+    <string name="composer_queue_edit">Edit</string>
+    <string name="composer_queue_edit_a11y">Edit queued prompt</string>
+    <string name="composer_queue_remove_a11y">Remove queued prompt</string>
+    <string name="composer_mentions_empty">No matching workspace files</string>
+
+    <!-- Model Picker & Reasoning Effort -->
+    <string name="model_picker_refresh_a11y">Refresh model catalog</string>
+    <string name="model_picker_default_badge">Default</string>
+    <string name="model_picker_selected_a11y">Selected</string>
+    <string name="model_picker_thinking">Thinking</string>
+    <string name="model_picker_reasoning_effort">Reasoning Effort</string>
+    <string name="model_picker_auto">Auto</string>
+    <string name="model_picker_effort_off">Off</string>
+    <string name="model_picker_effort_low">Low</string>
+    <string name="model_picker_effort_medium">Medium</string>
+    <string name="model_picker_effort_medium_short">Med</string>
+    <string name="model_picker_effort_high">High</string>
+    <string name="model_picker_effort_xhigh">Extra High</string>
+    <string name="model_picker_effort_xhigh_short">XHigh</string>
+    <string name="model_picker_effort_max">Max</string>
+    <string name="model_picker_effort_ultra">Ultra</string>
+    <string name="model_picker_effort_desc_off">Direct reply with thinking disabled</string>
+    <string name="model_picker_effort_desc_low">Fast responses with light reasoning</string>
+    <string name="model_picker_effort_desc_medium">Balanced speed and reasoning depth</string>
+    <string name="model_picker_effort_desc_high">Deep multi-step reasoning for complex tasks</string>
+    <string name="model_picker_effort_desc_xhigh">Extra high reasoning depth</string>
+    <string name="model_picker_effort_desc_max">Maximum reasoning budget available</string>
+    <string name="model_picker_effort_desc_ultra">Extended ultra-deep reasoning</string>
+
+    <!-- Composer Goal Shelf -->
+    <string name="goal_shelf_status_active">Goal</string>
+    <string name="goal_shelf_status_verifying">Verifying</string>
+    <string name="goal_shelf_status_paused">Paused</string>
+    <string name="goal_shelf_status_complete">Goal Complete</string>
+    <string name="goal_shelf_action_pause">Pause</string>
+    <string name="goal_shelf_action_resume">Resume</string>
+    <string name="goal_shelf_action_stop">Stop</string>
+    <string name="goal_shelf_expand_a11y">Expand goal details</string>
+    <string name="goal_shelf_collapse_a11y">Collapse goal details</string>
+    <string name="goal_shelf_dismiss_a11y">Dismiss goal shelf</string>
+    <string name="goal_shelf_iteration_badge">#%1$d/%2$d</string>
+
+    <!-- Context Occupancy Pill & Breakdown Sheet -->
+    <string name="context_occupancy_a11y">Context occupancy %1$d%%</string>
+    <string name="context_occupancy_sheet_title">Context Window</string>
+    <string name="context_occupancy_tokens_summary">%1$s / %2$s tokens</string>
+    <string name="context_occupancy_segment_value">%1$s (%2$d%%)</string>
+    <string name="context_occupancy_compact_cta">Compact Context</string>
+    <string name="context_occupancy_compact_urgent_cta">Compact Context Now</string>
+    <string name="context_occupancy_compacting">Compacting…</string>
+    <string name="context_occupancy_compact_started_toast">Compacting context…</string>
+    <string name="context_occupancy_breakdown_empty">No segment breakdown available yet.</string>
+</resources>

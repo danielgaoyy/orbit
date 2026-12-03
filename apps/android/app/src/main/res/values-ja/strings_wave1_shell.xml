@@ -1,0 +1,127 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Wave 1 Shell, TopBar, Overflow Menu & Haptics -->
+    <string name="wave1_shell_menu_workspace_tools">ワークスペースツール</string>
+    <string name="wave1_shell_menu_conversation_actions">会話</string>
+    <string name="wave1_shell_menu_subagents">サブエージェント</string>
+    <string name="wave1_shell_menu_worktree_handoff">Worktree ハンドオフ</string>
+    <string name="wave1_shell_menu_dev_scripts">開発スクリプト</string>
+    <string name="wave1_shell_menu_compact_context">コンテキストを圧縮</string>
+    <string name="wave1_shell_toast_compacted">コンテキストの圧縮をリクエストしました</string>
+    <string name="wave1_shell_toast_compact_failed">コンテキストの圧縮に失敗しました</string>
+    <string name="wave1_shell_toast_copied_path">パスをコピーしました</string>
+    <string name="wave1_shell_toast_copied_terminal">ターミナル出力をコピーしました</string>
+    <string name="wave1_shell_toast_copied_answer">回答をコピーしました</string>
+    <string name="wave1_shell_topbar_no_host_paired">ペアリング済みホストなし</string>
+    <string name="wave1_shell_topbar_collapse_sidebar">サイドバーを折りたたむ</string>
+    <string name="wave1_shell_topbar_expand_sidebar">サイドバーを展開</string>
+    <string name="wave1_shell_topbar_show_briefing">パーソナルエージェント概要を表示</string>
+    <string name="wave1_shell_topbar_hide_briefing">パーソナルエージェント概要を非表示</string>
+    <string name="wave1_shell_files_count_one">1 件のファイル</string>
+    <string name="wave1_shell_files_count_many">%1$d 件のファイル</string>
+    <string name="wave1_shell_active_count">%1$d 件稼働中</string>
+
+    <!-- Wave 1 Sidebar Tree, Global Nav, Project Menus & Bottom Dock -->
+    <string name="wave1_shell_sidebar_projects">プロジェクト</string>
+    <string name="wave1_shell_sidebar_needs_attention">要確認</string>
+    <string name="wave1_shell_sidebar_pinned">ピン留め</string>
+    <string name="wave1_shell_sidebar_sort_by">並び替え</string>
+    <string name="wave1_shell_sidebar_show">表示</string>
+    <string name="wave1_shell_sidebar_sort_filter_a11y">会話の並び替えとフィルタ</string>
+    <string name="wave1_shell_sidebar_add_workspace_a11y">ワークスペースフォルダを追加</string>
+    <string name="wave1_shell_sidebar_clear_search">検索をクリア</string>
+    <string name="wave1_shell_sidebar_show_all">すべての会話を表示</string>
+    <string name="wave1_shell_sidebar_no_matching">一致するプロジェクトまたは会話がありません。</string>
+    <string name="wave1_shell_sidebar_no_active_unread">稼働中または未読の会話はありません。</string>
+    <string name="wave1_shell_sidebar_no_projects">リポジトリがまだ見つかりません。</string>
+    <string name="wave1_shell_sidebar_show_less">折りたたむ</string>
+    <string name="wave1_shell_sidebar_show_more">他 %1$d 件を表示…</string>
+    <string name="wave1_shell_sidebar_no_hosts_title">ホスト未接続</string>
+    <string name="wave1_shell_sidebar_no_hosts_body">QR コードでリモート Orbit デーモンとペアリングするか、ローカルデーモンに接続してリポジトリとセッションを参照してください。</string>
+    <string name="wave1_shell_sidebar_pair_remote">リモートホストをペアリング (QR / URI)</string>
+    <string name="wave1_shell_sidebar_hosts">ホスト</string>
+    <string name="wave1_shell_sidebar_no_host_short">ホストなし</string>
+    <string name="wave1_shell_sidebar_tap_to_pair">タップしてペアリング</string>
+    <string name="wave1_shell_sidebar_switch_host_a11y">ホストを切り替え</string>
+    <string name="wave1_shell_sidebar_pair_new_host">新しいホストをペアリング</string>
+    <string name="wave1_shell_sidebar_connect_local_host">ローカルホストに接続</string>
+    <string name="wave1_shell_sidebar_new_session_here">ここで新規セッション</string>
+    <string name="wave1_shell_sidebar_select_workspace">ワークスペースを選択</string>
+    <string name="wave1_shell_sidebar_create_workspace">ワークスペースを作成</string>
+    <string name="wave1_shell_sidebar_rename_project">プロジェクト名を変更</string>
+    <string name="wave1_shell_sidebar_workspaces_section">ワークスペース</string>
+    <string name="wave1_shell_sidebar_archived_workspaces_section">アーカイブ済みワークスペース</string>
+    <string name="wave1_shell_sidebar_archive_workspace">%1$s をアーカイブ</string>
+    <string name="wave1_shell_sidebar_restore_workspace">%1$s を復元</string>
+    <string name="wave1_shell_sidebar_pin_project">プロジェクトをピン留め</string>
+    <string name="wave1_shell_sidebar_unpin_project">ピン留めを解除</string>
+    <string name="wave1_shell_sidebar_remove_project">プロジェクトを削除</string>
+    <string name="wave1_shell_sidebar_remove_project_title">プロジェクトを削除しますか？</string>
+    <string name="wave1_shell_sidebar_remove_project_body">「%1$s」をサイドバーから削除しますか？ディスク上のファイルは削除されません。</string>
+    <string name="wave1_shell_sidebar_remove_project_running_body">「%1$s」をサイドバーから削除しますか？このプロジェクトには %2$d 件の稼働中セッションがあります。ディスク上のファイルは削除されません。</string>
+    <string name="wave1_shell_sidebar_rename_placeholder">プロジェクト名</string>
+    <string name="wave1_shell_sidebar_rename_action">名前変更</string>
+    <string name="wave1_shell_sidebar_renamed_toast">「%1$s」に変更しました</string>
+    <string name="wave1_shell_sidebar_create_ws_title">ワークスペースを作成</string>
+    <string name="wave1_shell_sidebar_create_ws_name_hint">ワークスペース名（任意）</string>
+    <string name="wave1_shell_sidebar_create_ws_worktree">Git Worktree で分離</string>
+    <string name="wave1_shell_sidebar_create_ws_branch_hint">ブランチ名（任意）</string>
+    <string name="wave1_shell_sidebar_create_ws_action">作成</string>
+    <string name="wave1_shell_sidebar_ws_created_toast">ワークスペースを作成しました</string>
+    <string name="wave1_shell_sidebar_ws_archived_toast">ワークスペースをアーカイブしました</string>
+    <string name="wave1_shell_sidebar_ws_restored_toast">ワークスペースを復元しました</string>
+    <string name="wave1_shell_sidebar_pin_conv">会話をピン留め</string>
+    <string name="wave1_shell_sidebar_unpin_conv">ピン留めを解除</string>
+    <string name="wave1_shell_sidebar_mark_read">既読にする</string>
+    <string name="wave1_shell_sidebar_mark_unread">未読にする</string>
+    <string name="wave1_shell_sidebar_archive_session">セッションをアーカイブ</string>
+    <string name="wave1_shell_sidebar_status_approval">承認待ち</string>
+    <string name="wave1_shell_sidebar_status_running">実行中</string>
+    <string name="wave1_shell_sidebar_status_error">エラー</string>
+    <string name="wave1_shell_sidebar_status_stopped">停止</string>
+
+    <!-- Wave 1 Wide Personal Agent Briefing Rail -->
+    <string name="wave1_shell_briefing_title">ブリーフィング</string>
+    <string name="wave1_shell_briefing_needs_you">確認が必要</string>
+    <string name="wave1_shell_briefing_in_progress">進行中</string>
+    <string name="wave1_shell_briefing_waiting">待機中</string>
+    <string name="wave1_shell_briefing_completed">完了</string>
+    <string name="wave1_shell_briefing_hosts">ホスト</string>
+    <string name="wave1_shell_briefing_all_quiet">すべてのホストは静穏です。</string>
+    <string name="wave1_shell_briefing_while_away">離席中: %1$d 件完了 · %2$d 件自動処理</string>
+    <string name="wave1_shell_briefing_allow">許可</string>
+    <string name="wave1_shell_briefing_deny">拒否</string>
+    <string name="wave1_shell_briefing_open">開く</string>
+    <string name="wave1_shell_briefing_pa_recommends_allow">パーソナルエージェントは許可を推奨</string>
+    <string name="wave1_shell_briefing_pa_recommends_deny">パーソナルエージェントは拒否を推奨</string>
+    <string name="wave1_shell_briefing_online">オンライン</string>
+    <string name="wave1_shell_briefing_offline">オフライン</string>
+
+    <!-- Wave 1 Archived Sessions Sheet -->
+    <string name="wave1_shell_archived_subtitle_count">アーカイブ済み %1$d 件</string>
+    <string name="wave1_shell_archived_search_placeholder">アーカイブ済みセッションを検索…</string>
+    <string name="wave1_shell_archived_empty_title">アーカイブ済みセッションはありません</string>
+    <string name="wave1_shell_archived_empty_hint">アーカイブした会話がここに表示され、復元または完全削除できます。</string>
+    <string name="wave1_shell_archived_no_matches">一致するセッションがありません</string>
+    <string name="wave1_shell_archived_restore">復元</string>
+    <string name="wave1_shell_archived_delete_title">完全に削除しますか？</string>
+    <string name="wave1_shell_archived_delete_body">「%1$s」をホストデーモンから完全に削除します。この操作は取り消せません。</string>
+    <string name="wave1_shell_archived_delete_forever">完全に削除</string>
+    <string name="wave1_shell_untitled_session">無題のセッション</string>
+
+    <!-- Wave 1 Workspace Dev Scripts, Worktree Handoff & Subagents Hooks -->
+    <string name="wave1_shell_scripts_empty">このワークスペースには開発スクリプトがありません。</string>
+    <string name="wave1_shell_scripts_start">開始</string>
+    <string name="wave1_shell_scripts_stop">停止</string>
+    <string name="wave1_shell_scripts_running">実行中</string>
+    <string name="wave1_shell_scripts_failed">失敗</string>
+    <string name="wave1_shell_scripts_stopped">停止</string>
+    <string name="wave1_shell_handoff_loading">Worktree の変更を確認中…</string>
+    <string name="wave1_shell_handoff_no_workspace">ハンドオフ可能なワークスペースがありません。</string>
+    <string name="wave1_shell_handoff_apply">ローカルに適用</string>
+    <string name="wave1_shell_handoff_move">ローカルへ移動</string>
+    <string name="wave1_shell_handoff_summary_stats">%1$d ファイル · +%2$d -%3$d</string>
+    <string name="wave1_shell_handoff_no_changes">ハンドオフする変更はありません。</string>
+    <string name="wave1_shell_handoff_done">ハンドオフが完了しました</string>
+    <string name="wave1_shell_subagents_empty">このセッションにはまだサブエージェントがありません。</string>
+</resources>

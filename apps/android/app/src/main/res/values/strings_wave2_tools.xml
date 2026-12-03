@@ -1,0 +1,187 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Wave 2 Tools: Files Explorer & Read-Only Virtualized Code Preview (H-34, H-35, H-37..H-40) -->
+    <string name="w2_tools_files_header_summary">%1$s · %2$d files</string>
+    <string name="w2_tools_files_filter_placeholder">Search files…</string>
+    <string name="w2_tools_files_show_hidden">Hidden (%1$d)</string>
+    <string name="w2_tools_files_hide_hidden">Hide dot</string>
+    <string name="w2_tools_files_search_count">%1$d matches</string>
+    <string name="w2_tools_files_no_matches">No matching files</string>
+    <string name="w2_tools_files_empty_dir">No files in this directory</string>
+    <string name="w2_tools_files_back_a11y">Back to files</string>
+    <string name="w2_tools_files_preview_tab">Preview</string>
+    <string name="w2_tools_files_source_tab">Source</string>
+    <string name="w2_tools_files_lines_count">%1$d lines</string>
+    <string name="w2_tools_files_unavailable">Unable to load file from host</string>
+    <string name="w2_tools_files_image_too_large">Image exceeds preview size limit</string>
+    <string name="w2_tools_files_binary_notice">Binary file preview is not supported on mobile</string>
+    <string name="w2_tools_files_clear_search_a11y">Clear search</string>
+
+    <!-- Wave 2 Tools: Directory Browser (H-34, H-40, H-59) -->
+    <string name="w2_tools_dir_title">Choose Workspace</string>
+    <string name="w2_tools_dir_path_placeholder">/path/to/workspace</string>
+    <string name="w2_tools_dir_go">Go</string>
+    <string name="w2_tools_dir_edit_path_a11y">Enter path manually</string>
+    <string name="w2_tools_dir_cancel_path_a11y">Cancel path editing</string>
+    <string name="w2_tools_dir_filter_placeholder">Filter folders or repositories…</string>
+    <string name="w2_tools_dir_folders_section">Folders</string>
+    <string name="w2_tools_dir_repos_section">Repositories</string>
+    <string name="w2_tools_dir_loading">Loading directory…</string>
+    <string name="w2_tools_dir_no_subfolders">No subfolders in this directory</string>
+    <string name="w2_tools_dir_no_matching_folders">No matching folders</string>
+    <string name="w2_tools_dir_git_badge">git</string>
+    <string name="w2_tools_dir_pin">Pin</string>
+    <string name="w2_tools_dir_pinned">Pinned</string>
+    <string name="w2_tools_dir_open_folder">Open %1$s</string>
+
+    <!-- Wave 2 Tools: Git Diff, Push, Stash Apply/Pop & Typed-Filename Discard (H-41, H-47) -->
+    <string name="w2_tools_git_quote_hint">Tap any diff line to quote into composer</string>
+    <string name="w2_tools_git_filter_placeholder">Filter modified files…</string>
+    <string name="w2_tools_git_collapse_all">Collapse All</string>
+    <string name="w2_tools_git_expand_code">Expand Code</string>
+    <string name="w2_tools_git_all_files">All (%1$d)</string>
+    <string name="w2_tools_git_working_tree_clean">Working tree clean</string>
+    <string name="w2_tools_git_no_matching_files">No matching modified files</string>
+    <string name="w2_tools_git_loading_staged">Loading staged diff…</string>
+    <string name="w2_tools_git_loading_unstaged">Loading unstaged diff…</string>
+    <string name="w2_tools_git_diff_unverified">Diff snapshot could not be verified</string>
+    <string name="w2_tools_git_retry">Retry</string>
+    <string name="w2_tools_git_collapsed_generated">Generated / lockfile collapsed · %1$d lines</string>
+    <string name="w2_tools_git_collapsed_lines">Collapsed · %1$d lines</string>
+    <string name="w2_tools_git_show_all_lines">Show all %1$d lines</string>
+    <string name="w2_tools_git_push">Push</string>
+    <string name="w2_tools_git_push_section">Push to Remote</string>
+    <string name="w2_tools_git_push_remote_placeholder">Remote (default: origin)</string>
+    <string name="w2_tools_git_push_branch_placeholder">Branch (default: current)</string>
+    <string name="w2_tools_git_push_set_upstream">Set upstream (-u)</string>
+    <string name="w2_tools_git_push_pushing">Pushing…</string>
+    <string name="w2_tools_git_push_success">Pushed %1$s to %2$s</string>
+    <string name="w2_tools_git_push_failed">Failed to push changes</string>
+    <string name="w2_tools_git_discard">Discard</string>
+    <string name="w2_tools_git_discard_title">Discard Changes?</string>
+    <string name="w2_tools_git_discard_warning">This permanently discards uncommitted changes in %1$s. Type the exact file name or path to confirm.</string>
+    <string name="w2_tools_git_discard_input_placeholder">Type exact filename to confirm</string>
+    <string name="w2_tools_git_discard_include_untracked">Delete untracked file</string>
+    <string name="w2_tools_git_discard_confirm">Discard File</string>
+    <string name="w2_tools_git_discard_success">Discarded changes in %1$s</string>
+    <string name="w2_tools_git_stash_apply">Apply</string>
+    <string name="w2_tools_git_stash_applied">Applied %1$s</string>
+    <string name="w2_tools_git_stash_confirm_title">Stash Working Tree?</string>
+    <string name="w2_tools_git_stash_confirm_body">Save uncommitted and untracked changes into a new stash entry and clean the working tree.</string>
+    <string name="w2_tools_git_stash_empty">No stashes saved</string>
+    <string name="w2_tools_git_commit_section">Commit</string>
+    <string name="w2_tools_git_changed_files_section">Changed Files (%1$d)</string>
+    <string name="w2_tools_git_rebase_in_progress">Rebase in progress</string>
+    <string name="w2_tools_git_rebase_continue">Continue Rebase</string>
+    <string name="w2_tools_git_rebase_abort">Abort Rebase</string>
+    <string name="w2_tools_git_pr_checks_summary">%1$d passing · %2$d failing</string>
+    <string name="w2_tools_git_pr_copied">Copied PR URL</string>
+
+    <!-- Wave 2 Tools: Multi-Slot PTY Terminal (H-34, H-35, H-42) -->
+    <string name="w2_tools_term_slot_label">S%1$d</string>
+    <string name="w2_tools_term_new_shell_a11y">New terminal session</string>
+    <string name="w2_tools_term_kill_title">Close Terminal Session?</string>
+    <string name="w2_tools_term_kill_body">Terminate %1$s on the remote host? Any running foreground process will be stopped.</string>
+    <string name="w2_tools_term_kill_confirm">Terminate</string>
+    <string name="w2_tools_term_jump_bottom">Bottom</string>
+    <string name="w2_tools_term_spawn_shell">Start Shell</string>
+    <string name="w2_tools_term_empty">No active terminal buffer in slot S%1$d</string>
+    <string name="w2_tools_term_copy">Copy</string>
+    <string name="w2_tools_term_copied">Copied</string>
+    <string name="w2_tools_term_quote">Quote</string>
+    <string name="w2_tools_term_send_a11y">Send command</string>
+    <string name="w2_tools_term_ctrl_hint">CTRL + key…</string>
+    <string name="w2_tools_term_alt_hint">ALT + key…</string>
+    <string name="w2_tools_term_ctrl_alt_hint">CTRL+ALT + key…</string>
+    <string name="w2_tools_term_cmd_hint">Type shell command…</string>
+
+    <!-- Wave 2 Tools: Shared Board Optimistic CAS (H-34, H-43) -->
+    <string name="w2_tools_board_title">Mission Board &amp; Peers</string>
+    <string name="w2_tools_board_no_workspace_title">No Active Mission Workspace</string>
+    <string name="w2_tools_board_no_workspace_body">Start a conversation to create a workspace with a shared BOARD.md and sibling peer roster.</string>
+    <string name="w2_tools_board_goal_section">Mission Goal</string>
+    <string name="w2_tools_board_goal_placeholder">Define the shared mission objective…</string>
+    <string name="w2_tools_board_goal_empty">No mission goal set yet. Tap Edit to align all peers.</string>
+    <string name="w2_tools_board_conflict_radar">File Conflict Radar (%1$d)</string>
+    <string name="w2_tools_board_peers_section">Peers (%1$d)</string>
+    <string name="w2_tools_board_add_peer">Add Peer</string>
+    <string name="w2_tools_board_peer_handle_hint">\@handle (e.g. reviewer, tester)</string>
+    <string name="w2_tools_board_peer_prompt_hint">Initial task for this peer…</string>
+    <string name="w2_tools_board_peer_worktree">Isolated Git Worktree</string>
+    <string name="w2_tools_board_spawn_peer">Spawn Peer</string>
+    <string name="w2_tools_board_peers_empty">No active peers in this workspace yet.</string>
+    <string name="w2_tools_board_peer_current">Current</string>
+    <string name="w2_tools_board_shared_title">Shared Board (BOARD.md)</string>
+    <string name="w2_tools_board_edit">Edit</string>
+    <string name="w2_tools_board_saving">Saving…</string>
+    <string name="w2_tools_board_unsaved_draft">Unsaved draft</string>
+    <string name="w2_tools_board_saved_toast">Saved BOARD.md</string>
+    <string name="w2_tools_board_empty">No shared notes recorded yet. Agents and users can post decisions, contracts, and findings here.</string>
+    <string name="w2_tools_board_cas_unsupported">This host daemon does not support optimistic concurrency (CAS). Use Force Overwrite to save.</string>
+    <string name="w2_tools_board_cas_conflict_title">Board Updated Remotely</string>
+    <string name="w2_tools_board_cas_conflict_body">Remote BOARD.md advanced to v%1$d while you were editing v%2$d.</string>
+    <string name="w2_tools_board_cas_reload_merge">Reload &amp; Merge</string>
+    <string name="w2_tools_board_cas_force_overwrite">Force Overwrite</string>
+    <string name="w2_tools_board_timeline_section">Activity Timeline (%1$d)</string>
+    <string name="w2_tools_board_timeline_empty">No workspace events recorded yet.</string>
+    <string name="w2_tools_board_show">Show</string>
+    <string name="w2_tools_board_hide">Hide</string>
+
+    <!-- Wave 2 Tools: Worktree Handoff Sheet (H-44, H-47) -->
+    <string name="w2_tools_handoff_title">Worktree Handoff</string>
+    <string name="w2_tools_handoff_dir_to_local">Worktree → Local</string>
+    <string name="w2_tools_handoff_dir_to_worktree">Local → Worktree</string>
+    <string name="w2_tools_handoff_mode_apply">Apply (Keep Source)</string>
+    <string name="w2_tools_handoff_mode_move">Move (Clean Source)</string>
+    <string name="w2_tools_handoff_include_committed">Include committed changes</string>
+    <string name="w2_tools_handoff_branch_placeholder">New worktree branch (optional)</string>
+    <string name="w2_tools_handoff_preview_loading">Calculating dry-run diff…</string>
+    <string name="w2_tools_handoff_no_workspace">Select an active workspace to run Worktree Handoff.</string>
+    <string name="w2_tools_handoff_hard_blocker">Cannot apply cleanly. Resolve target repository state first.</string>
+    <string name="w2_tools_handoff_conflicts_warning">%1$d conflicting file(s) detected</string>
+    <string name="w2_tools_handoff_untracked_conflict">Untracked file conflicts cannot be merged automatically with --3way.</string>
+    <string name="w2_tools_handoff_allow_three_way">Allow 3-way conflict markers (--3way)</string>
+    <string name="w2_tools_handoff_clean_preview">Ready to transfer %1$d file(s) cleanly</string>
+    <string name="w2_tools_handoff_empty_preview">No transferable changes between source and target.</string>
+    <string name="w2_tools_handoff_commits_stat">%1$d commits · +%2$d -%3$d</string>
+    <string name="w2_tools_handoff_target_dirty">Target checkout has uncommitted changes</string>
+    <string name="w2_tools_handoff_files_section">Changed Files (%1$d)</string>
+    <string name="w2_tools_handoff_backup_ref">Backup ref: %1$s</string>
+    <string name="w2_tools_handoff_backup_copied">Copied backup ref</string>
+    <string name="w2_tools_handoff_execute_apply">Apply Changes</string>
+    <string name="w2_tools_handoff_execute_move">Move Changes</string>
+    <string name="w2_tools_handoff_executing">Applying handoff…</string>
+    <string name="w2_tools_handoff_success_apply">Applied %1$d file(s)</string>
+    <string name="w2_tools_handoff_success_move">Moved %1$d file(s)</string>
+
+    <!-- Wave 2 Tools: Workspace Dev Scripts Sheet (H-45, H-47) -->
+    <string name="w2_tools_scripts_title">Dev Scripts</string>
+    <string name="w2_tools_scripts_empty">No dev scripts configured in this workspace.</string>
+    <string name="w2_tools_scripts_no_workspace">Open a workspace to view its dev scripts.</string>
+    <string name="w2_tools_scripts_status_running">Running</string>
+    <string name="w2_tools_scripts_status_failed">Failed</string>
+    <string name="w2_tools_scripts_status_stopped">Stopped</string>
+    <string name="w2_tools_scripts_kind_service">Service</string>
+    <string name="w2_tools_scripts_kind_command">Command</string>
+    <string name="w2_tools_scripts_start">Start</string>
+    <string name="w2_tools_scripts_stop">Stop</string>
+    <string name="w2_tools_scripts_proxy_copied">Copied proxy URL</string>
+
+    <!-- Wave 2 Tools: Workspace v2 Creation & Fleet Tools (H-46) -->
+    <string name="w2_tools_ws_v2_title">New Workspace</string>
+    <string name="w2_tools_ws_v2_name_placeholder">Workspace title (optional)</string>
+    <string name="w2_tools_ws_v2_isolation_section">Isolation</string>
+    <string name="w2_tools_ws_v2_isolation_worktree">Git Worktree</string>
+    <string name="w2_tools_ws_v2_isolation_local">Local Directory</string>
+    <string name="w2_tools_ws_v2_mode_section">Worktree Mode</string>
+    <string name="w2_tools_ws_v2_mode_branch_off">Branch Off</string>
+    <string name="w2_tools_ws_v2_mode_checkout_branch">Checkout Branch</string>
+    <string name="w2_tools_ws_v2_mode_checkout_pr">Checkout PR</string>
+    <string name="w2_tools_ws_v2_branch_placeholder">Branch name (optional)</string>
+    <string name="w2_tools_ws_v2_branch_required_placeholder">Existing branch name</string>
+    <string name="w2_tools_ws_v2_base_ref_placeholder">Base ref (e.g. origin/main)</string>
+    <string name="w2_tools_ws_v2_pr_number_placeholder">Pull Request number (e.g. 142)</string>
+    <string name="w2_tools_ws_v2_create">Create Workspace</string>
+    <string name="w2_tools_ws_v2_creating">Creating…</string>
+    <string name="w2_tools_ws_v2_created_toast">Workspace created</string>
+</resources>

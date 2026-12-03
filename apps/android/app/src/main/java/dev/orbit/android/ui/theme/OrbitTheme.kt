@@ -1,9 +1,23 @@
 package dev.orbit.android.ui.theme
 
 import android.app.Activity
+import android.os.Build
+import android.view.HapticFeedbackConstants
+import android.view.View
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.Code
@@ -15,6 +29,7 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -22,8 +37,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -38,10 +56,14 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.hapticfeedback.HapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -605,6 +627,144 @@ fun OrbitProviderIcon(
                 }
             }
         }
+    }
+}
+
+/**
+ * 4-tier semantic haptics aligned with HarmonyOS & iOS (`H-36`).
+ */
+enum class OrbitHapticTier {
+    SELECTION,
+    ACTION,
+    SUCCESS,
+    WARNING,
+}
+
+class OrbitHapticPerformer(
+    private val view: View,
+    private val composeHaptics: HapticFeedback,
+) {
+    fun perform(tier: OrbitHapticTier) {
+        val performed = when (tier) {
+            OrbitHapticTier.SELECTION ->
+                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            OrbitHapticTier.ACTION ->
+                view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+            OrbitHapticTier.SUCCESS ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                } else {
+                    view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+                }
+            OrbitHapticTier.WARNING ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    view.performHapticFeedback(HapticFeedbackConstants.REJECT)
+                } else {
+                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                }
+        }
+        if (!performed) {
+            val fallback = when (tier) {
+                OrbitHapticTier.WARNING -> HapticFeedbackType.LongPress
+                else -> HapticFeedbackType.TextHandleMove
+            }
+            composeHaptics.performHapticFeedback(fallback)
+        }
+    }
+}
+
+@Composable
+fun rememberOrbitHaptics(): OrbitHapticPerformer {
+    val view = LocalView.current
+    val composeHaptics = LocalHapticFeedback.current
+    return remember(view, composeHaptics) {
+        OrbitHapticPerformer(view = view, composeHaptics = composeHaptics)
+    }
+}
+
+/**
+ * Canonical grouped inset card designed to sit on `OrbitTheme.colors.groupedCanvas` (`H-59`).
+ * Light: `#FFFFFF` card with subtle hairline over `#F1F3F6` grouped canvas.
+ * Dark:  `#20222B` card with subtle hairline over `#111217` grouped canvas.
+ */
+@Composable
+fun OrbitGroupedInsetCard(
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 14.dp,
+    contentPadding: PaddingValues = PaddingValues(0.dp),
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val colors = OrbitTheme.colors
+    val shape = RoundedCornerShape(cornerRadius)
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(colors.elevated, shape)
+            .border(OrbitSpacing.hairline, colors.hairline, shape)
+            .padding(contentPadding),
+        content = content,
+    )
+}
+
+@Composable
+fun OrbitGroupedSectionHeader(
+    title: String,
+    modifier: Modifier = Modifier,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = OrbitSpacing.xs, vertical = OrbitSpacing.xs),
+        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            style = typography.metaMedium,
+            color = colors.fgMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (trailing != null) {
+            trailing()
+        }
+    }
+}
+
+/**
+ * Lucide vector semantic file icon aligned 1:1 with Desktop & HarmonyOS (`H-60`).
+ */
+@DrawableRes
+fun orbitSemanticFileLucideIcon(basename: String): Int {
+    val lower = basename.lowercase()
+    if (lower in OrbitLockfileNames || lower.endsWith(".lock")) {
+        return OrbitLucideIcons.FileLock2
+    }
+    if (lower == "dockerfile" || lower.startsWith("dockerfile.") ||
+        lower.startsWith(".env") || ".config." in lower
+    ) {
+        return OrbitLucideIcons.FileCog
+    }
+    if (lower == "makefile" || lower == "justfile") {
+        return OrbitLucideIcons.FileTerminal
+    }
+    if (lower == "license" || lower.startsWith("readme") || lower.startsWith("changelog")) {
+        return OrbitLucideIcons.FileText
+    }
+    return when (lower.substringAfterLast('.', "")) {
+        "json", "jsonc", "jsonl" -> OrbitLucideIcons.FileJson2
+        "toml", "yaml", "yml", "ini", "conf", "plist" -> OrbitLucideIcons.FileCog
+        "sh", "zsh", "bash", "fish", "ps1" -> OrbitLucideIcons.FileTerminal
+        "md", "mdx", "txt", "rst", "adoc" -> OrbitLucideIcons.FileText
+        "png", "jpg", "jpeg", "webp", "gif", "svg", "ico", "icns", "bmp", "heic" -> OrbitLucideIcons.FileImage
+        "sql", "sqlite", "db", "prisma" -> OrbitLucideIcons.Database
+        in OrbitCodeExtensions -> OrbitLucideIcons.FileCode2
+        else -> OrbitLucideIcons.File
     }
 }
 

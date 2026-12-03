@@ -4,20 +4,26 @@ import UIKit
 import UniformTypeIdentifiers
 
 struct OmniComposerView: View {
-    private static let controlBarHeight: CGFloat = 36
+    private static let controlVisualSize: CGFloat = 32
+    private static let controlHitHeight: CGFloat = 44
+    private static let rightActionHitSize: CGFloat = 48
 
     @ObservedObject var store: OrbitIosStore
     @ObservedObject private var composer: OrbitComposerState
 
     @Environment(\.orbitPalette) private var palette
     @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var cursorOffset: Int = 0
     @State private var isPhotosPickerPresented: Bool = false
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var isCameraPickerPresented: Bool = false
     @State private var isFileImporterPresented: Bool = false
     @State private var isPermissionPickerPresented: Bool = false
-    @State private var isContextOccupancyPresented: Bool = false
+    @State private var isSendBehaviorMenuPresented: Bool = false
+    @GestureState private var isSendBusyPressing: Bool = false
+    @State private var lastSendLongPressAt: CFTimeInterval = 0
     @State private var isExtraDirsSheetPresented: Bool = false
     @State private var extraDirDraft: String = ""
     @State private var cachedSlashCommands: [FfiSlashCommand] = []
@@ -33,22 +39,27 @@ struct OmniComposerView: View {
         !composer.attachedContexts.isEmpty || !composer.quotedDiffSnippets.isEmpty
     }
 
-    private var isRunningWithDraft: Bool {
-        !store.isActiveAgentPersonalAgent && store.isActiveAgentTurnBusy && store.hasComposerPayload && store.selectedAgentId != nil
+    private var isAgentBusyForRightAction: Bool {
+        !store.isActiveAgentPersonalAgent && store.isActiveAgentTurnBusy && store.selectedAgentId != nil
     }
 
-    private var showPrimaryStopButton: Bool {
-        !store.isActiveAgentPersonalAgent && store.isActiveAgentTurnBusy && !store.hasComposerPayload
+    private var rightAction: OrbitComposerRightAction {
+        OrbitComposerRightAction.resolve(
+            isVoiceRecording: voiceController.isRecording,
+            isAgentBusy: isAgentBusyForRightAction,
+            canSend: store.canSubmitComposer
+        )
     }
 
-    private var isSteerDisabled: Bool {
-        store.isActiveAgentAwaitingDecision
-            || composer.slashDirective == .compact
-            || OrbitComposerLogic.matchesLeadingSlashCommand(composer.text, command: "/compact")
+    private var effectiveBusyDeliveryBehavior: OrbitComposerDeliveryBehavior {
+        OrbitComposerDeliveryBehavior.resolveEffective(
+            requested: composer.deliveryBehavior,
+            isAwaitingDecision: store.isActiveAgentAwaitingDecision
+        )
     }
 
-    private var effectiveBusyMode: OrbitBusySubmitMode {
-        isSteerDisabled ? .queue : composer.busySubmitMode
+    private var sqliteScopeFingerprint: String {
+        "\(store.selectedHostId ?? "")::\(store.selectedAgentId ?? "")::\(store.isCoreReady ? "1" : "0")"
     }
 
     private var placeholderText: String {
@@ -174,6 +185,10 @@ struct OmniComposerView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
+            if !store.isActiveAgentPersonalAgent {
+                ComposerGoalShelfView(store: store)
+            }
+
             if !store.activeQueuedPrompts.isEmpty {
                 queuedPromptsTray
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -252,6 +267,8 @@ struct OmniComposerView: View {
                 }
             }
             .environment(\.orbitPalette, palette)
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .padding(.top, OrbitSpacing.sm)
@@ -261,6 +278,17 @@ struct OmniComposerView: View {
                 handleCapturedPhoto(image)
             }
             .ignoresSafeArea()
+        }
+        .onChange(of: isExtraDirsSheetPresented) { presented in
+            store.isComposerModalPresented = presented || isCameraPickerPresented
+        }
+        .onChange(of: isCameraPickerPresented) { presented in
+            store.isComposerModalPresented = presented || isExtraDirsSheetPresented
+        }
+        .onDisappear {
+            if store.isComposerModalPresented {
+                store.isComposerModalPresented = false
+            }
         }
         #if DEBUG
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
@@ -276,12 +304,33 @@ struct OmniComposerView: View {
         }
         #endif
         .onAppear {
+            composer.syncDefaultDeliveryBehaviorFromDefaults()
+            composer.bindSqliteStore(store)
+            composer.activateSqliteDraftScope(
+                hostId: store.selectedHostId,
+                agentId: store.selectedAgentId,
+                store: store
+            )
             cursorOffset = composer.text.count
             refreshAutocompleteCache()
         }
         .onDisappear {
+            composer.flushSqliteDraftNow(store: store)
             if voiceController.isRecording {
                 voiceController.stopRecording(discard: false)
+            }
+        }
+        .onChange(of: sqliteScopeFingerprint) { _ in
+            isSendBehaviorMenuPresented = false
+            composer.activateSqliteDraftScope(
+                hostId: store.selectedHostId,
+                agentId: store.selectedAgentId,
+                store: store
+            )
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background || phase == .inactive {
+                composer.flushSqliteDraftNow(store: store)
             }
         }
         .onChange(of: composer.text) { newText in
@@ -377,7 +426,12 @@ struct OmniComposerView: View {
         case "edits":
             store.applySessionMode(.acceptEdits)
         case "fast":
-            store.setFastMode(!store.fastModeEnabled)
+            if store.currentComposerSupportsFastMode {
+                store.setFastMode(!store.fastModeEnabled)
+            } else {
+                store.hapticWarning()
+                store.showToast(OrbitL10n.tr("Fast Mode is not supported by this model"), isWarning: true)
+            }
         case "full":
             store.applySessionMode(.fullAccess)
         case "diff":
@@ -459,29 +513,35 @@ struct OmniComposerView: View {
         }
     }
 
-    // MARK: - Queued Prompts Tray
+    // MARK: - Queued Prompts Tray (H-30: Flat Desktop Actions + Safe Flush Gate)
 
     private var queuedPromptsTray: some View {
         let queuedList = store.activeQueuedPrompts
+        let awaitingDecision = store.isActiveAgentAwaitingDecision
+        let canSafelyFlush = store.canSafelyFlushActiveQueuedPrompts
+        let isPersonalAgent = store.isActiveAgentPersonalAgent
+
         return VStack(alignment: .leading, spacing: 0) {
             if queuedList.count > 1 {
                 HStack {
-                    Text("Queued (\(queuedList.count))")
+                    Text("\(OrbitL10n.tr("Queued")) (\(queuedList.count))")
                         .font(OrbitTypography.meta(.semibold))
                         .foregroundStyle(palette.fgMuted)
                     Spacer()
-                    Button {
-                        store.flushAllQueuedPrompts()
-                    } label: {
-                        Text(OrbitL10n.tr("Flush All"))
-                            .font(OrbitTypography.meta(.semibold))
-                            .foregroundStyle(palette.danger)
-                            .padding(.horizontal, OrbitSpacing.sm)
-                            .frame(minHeight: 30)
-                            .contentShape(Rectangle())
+                    if !isPersonalAgent && canSafelyFlush {
+                        Button {
+                            store.flushAllQueuedPrompts()
+                        } label: {
+                            Text(OrbitL10n.tr("Flush All"))
+                                .font(OrbitTypography.meta(.semibold))
+                                .foregroundStyle(palette.danger)
+                                .padding(.horizontal, OrbitSpacing.sm)
+                                .frame(minHeight: 30)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Flush All Queued Prompts")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Flush All Queued Prompts")
                 }
                 .padding(.horizontal, OrbitSpacing.md)
                 .padding(.vertical, 6)
@@ -492,26 +552,47 @@ struct OmniComposerView: View {
                     OrbitHairline()
                 }
                 HStack(spacing: OrbitSpacing.xs) {
-                    Image(systemName: "text.append")
-                        .font(OrbitTypography.iconMicro)
-                        .foregroundStyle(palette.primary)
+                    Image(systemName: queuedList.count > 1 ? "line.3.horizontal" : "arrow.turn.down.right")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(queuedList.count > 1 ? palette.fgMuted : palette.fgFaint)
 
-                    Text(item.summaryPreview)
-                        .font(OrbitTypography.subhead(.regular))
-                        .foregroundStyle(palette.fgPrimary)
-                        .lineLimit(1)
+                    queuedImageThumbsStrip(for: item)
 
-                    if item.attachmentCount > 0 && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text("+\(item.attachmentCount)")
-                            .font(OrbitTypography.meta(.medium))
-                            .foregroundStyle(palette.fgMuted)
-                            .padding(.horizontal, OrbitSpacing.xs + 2)
-                            .padding(.vertical, 1)
-                            .background(palette.subtleFill)
-                            .clipShape(Capsule())
+                    if let directive = item.slashDirective {
+                        Text(directive.badgeLabel)
+                            .font(OrbitTypography.code(.medium))
+                            .foregroundStyle(palette.primary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .fixedSize()
+                    } else if let slashBadge = item.badges.first(where: { $0.kind == "slash" }) {
+                        Text(slashBadge.label)
+                            .font(OrbitTypography.code(.medium))
+                            .foregroundStyle(palette.primary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .fixedSize()
                     }
 
-                    Spacer(minLength: OrbitSpacing.xs)
+                    Text(item.summaryPreview)
+                        .font(OrbitTypography.meta(.regular))
+                        .foregroundStyle(palette.fgPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(minWidth: 36, maxWidth: .infinity, alignment: .leading)
+
+                    let nonImageAttachments = queuedNonImageAttachmentCount(for: item)
+                    if nonImageAttachments > 0 && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text("+\(nonImageAttachments)")
+                            .font(OrbitTypography.code(.medium))
+                            .foregroundStyle(palette.fgMuted)
+                            .padding(.horizontal, OrbitSpacing.xs + 2)
+                            .padding(.vertical, 1.5)
+                            .background(palette.recessed, in: Capsule())
+                            .fixedSize()
+                    }
 
                     if queuedList.count > 1 {
                         Menu {
@@ -544,32 +625,50 @@ struct OmniComposerView: View {
                         .accessibilityLabel("Queue Options")
                     }
 
+                    // Flat Desktop-parity right-side actions: Steer/Send + Edit + Remove
+                    if !isPersonalAgent {
+                        if awaitingDecision {
+                            Text(OrbitL10n.tr("Waiting"))
+                                .font(OrbitTypography.meta(.medium))
+                                .foregroundStyle(palette.fgMuted)
+                                .padding(.horizontal, OrbitSpacing.xs + 2)
+                                .fixedSize()
+                        } else if !canSafelyFlush {
+                            Text(OrbitL10n.tr("Queued"))
+                                .font(OrbitTypography.meta(.medium))
+                                .foregroundStyle(palette.fgMuted)
+                                .padding(.horizontal, OrbitSpacing.xs + 2)
+                                .fixedSize()
+                        } else {
+                            let isSteerAction = store.isActiveAgentTurnBusy
+                            Button {
+                                store.steerOrSendQueuedPrompt(item)
+                            } label: {
+                                Text(isSteerAction ? OrbitL10n.tr("Steer") : OrbitL10n.tr("Send"))
+                                    .font(OrbitTypography.meta(.medium))
+                                    .foregroundStyle(palette.fgSecondary)
+                                    .padding(.horizontal, OrbitSpacing.xs + 2)
+                                    .frame(minWidth: 38, minHeight: OrbitSpacing.hitTarget)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(isSteerAction ? OrbitL10n.tr("Steer") : OrbitL10n.tr("Send"))
+                        }
+                    }
+
                     Button {
                         store.editQueuedPrompt(item)
                         composer.requestFocus()
                     } label: {
-                        Text("Edit")
+                        Text(OrbitL10n.tr("Edit"))
                             .font(OrbitTypography.meta(.medium))
-                            .foregroundStyle(palette.fgSecondary)
-                            .padding(.horizontal, OrbitSpacing.sm)
-                            .frame(minWidth: 40, minHeight: OrbitSpacing.hitTarget)
+                            .foregroundStyle(palette.fgMuted)
+                            .padding(.horizontal, OrbitSpacing.xs + 2)
+                            .frame(minWidth: 36, minHeight: OrbitSpacing.hitTarget)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Edit Queued Prompt")
-
-                    Button {
-                        store.sendQueuedPromptNow(item)
-                    } label: {
-                        Text("Send Now")
-                            .font(OrbitTypography.meta(.semibold))
-                            .foregroundStyle(palette.primary)
-                            .padding(.horizontal, OrbitSpacing.xs + 2)
-                            .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Send Queued Prompt Now")
 
                     Button {
                         store.removeQueuedPrompt(item)
@@ -577,13 +676,14 @@ struct OmniComposerView: View {
                         Image(systemName: "xmark")
                             .font(OrbitTypography.iconMicro)
                             .foregroundStyle(palette.fgMuted)
-                            .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                            .frame(width: 36, height: OrbitSpacing.hitTarget)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Remove Queued Prompt")
                 }
                 .padding(.leading, OrbitSpacing.md)
+                .padding(.trailing, OrbitSpacing.xs)
                 .frame(minHeight: OrbitSpacing.hitTarget)
             }
         }
@@ -593,6 +693,74 @@ struct OmniComposerView: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(palette.hairline, lineWidth: 0.75)
         )
+        .shadow(
+            color: palette.isDark
+                ? Color.black.opacity(0.18)
+                : Color(hex: "#14161D").opacity(0.043),
+            radius: 8,
+            y: 2
+        )
+    }
+
+    @ViewBuilder
+    private func queuedImageThumbsStrip(for item: QueuedPromptItem) -> some View {
+        let localImagePreviews: [(id: String, data: Data?)] = item.attachedContexts.compactMap { ctx in
+            if case let .stagedImage(id, _, _, previewData, _, _) = ctx {
+                return (id: id, data: previewData)
+            }
+            return nil
+        }
+        let serverImageBadges = item.badges.filter { $0.kind == "image" }
+        let totalImages = max(localImagePreviews.count, serverImageBadges.count)
+        if totalImages > 0 {
+            let maxThumbs = 3
+            let visibleCount = min(totalImages, maxThumbs)
+            let overflowCount = max(0, totalImages - maxThumbs)
+            HStack(spacing: 3) {
+                ForEach(0..<visibleCount, id: \.self) { idx in
+                    let localPreview: (id: String, data: Data?)? = idx < localImagePreviews.count ? localImagePreviews[idx] : nil
+                    let isLastWithOverflow = idx == visibleCount - 1 && overflowCount > 0
+                    ZStack {
+                        if let localPreview, let previewData = localPreview.data {
+                            ComposerDataImageThumbnailView(
+                                cacheKey: "q::\(localPreview.id)::\(previewData.count)",
+                                data: previewData,
+                                placeholderIconSize: 10,
+                                placeholderFill: palette.recessed
+                            )
+                        } else {
+                            Image(systemName: "photo")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(palette.fgMuted)
+                        }
+                        if isLastWithOverflow {
+                            Color.black.opacity(0.55)
+                            Text("+\(overflowCount)")
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(Color.white)
+                        }
+                    }
+                    .frame(width: 20, height: 20)
+                    .background(palette.recessed)
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .strokeBorder(palette.borderDefault, lineWidth: 0.5)
+                    )
+                }
+            }
+            .fixedSize()
+        }
+    }
+
+    private func queuedNonImageAttachmentCount(for item: QueuedPromptItem) -> Int {
+        let nonImageContexts = item.attachedContexts.filter { ctx in
+            if case .stagedImage = ctx { return false }
+            return true
+        }.count
+        let localCount = nonImageContexts + item.quotedDiffSnippets.count
+        let badgeCount = item.badges.filter { $0.kind != "image" && $0.kind != "slash" }.count
+        return max(localCount, badgeCount)
     }
 
     // MARK: - Main Composer Pill
@@ -701,8 +869,8 @@ struct OmniComposerView: View {
             .padding(.top, (hasTrayItems || composer.slashDirective != nil) ? OrbitSpacing.xs : OrbitSpacing.md)
             .padding(.bottom, 2)
 
-            // Bottom Control Bar — balanced optical spacing (~12pt paired gaps, concentric 10pt Send inset)
-            HStack(spacing: 0) {
+            // Bottom Control Bar — unified 32pt visual controls inside 44–48pt touch targets (H-22, H-27, H-29, H-31)
+            HStack(alignment: .center, spacing: 0) {
                 // [+] Native Attachment Menu (Photos / Camera / Files)
                 if store.selectedHostId == nil && !store.hasDemoStageOverlay {
                     Button {
@@ -760,11 +928,11 @@ struct OmniComposerView: View {
                     .accessibilityLabel("Attach Photos, Camera, or Files")
                 }
 
-                // [Agent Icon + Model + Effort ⌄] anchored native Liquid Glass Popover (aligned 1:1 with Desktop)
+                // [Agent Icon + Model + Effort ⌄] anchored native Popover (stationary, never jumps on busy)
                 ComposerModelTriggerButton(
                     provider: store.selectedProvider,
                     modelDisplayName: store.composerModelDisplayName,
-                    effortDisplayLabel: isRunningWithDraft ? nil : store.composerEffortDisplayLabel,
+                    effortDisplayLabel: store.composerEffortDisplayLabel,
                     isPresented: $store.isModelPickerPresented,
                     onTap: {
                         UIApplication.shared.sendAction(
@@ -784,36 +952,31 @@ struct OmniComposerView: View {
                 )
                 .accessibilityIdentifier("orbit.composer.modelButton")
 
-                if store.fastModeEnabled {
-                    Button {
-                        store.hapticLight()
-                        store.setFastMode(false)
-                    } label: {
-                        HStack(spacing: 2) {
-                            Image(systemName: "bolt.fill")
-                                .font(.system(size: 9.5, weight: .bold))
-                            if !isRunningWithDraft {
-                                Text("Fast")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .lineLimit(1)
-                            }
-                        }
-                        .foregroundStyle(palette.warning)
-                        .padding(.horizontal, isRunningWithDraft ? 6 : 7)
-                        .frame(height: 22)
-                        .background(palette.warning.opacity(0.14), in: Capsule())
-                        .fixedSize(horizontal: true, vertical: false)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Fast Mode Active")
-                }
-
                 Spacer(minLength: OrbitSpacing.xs)
 
-                // [Context Occupancy Ring + Access Permissions] Compact Popovers (hidden on minimalist Personal Agent chat)
-                if !store.isDraftNewSession && !store.isActiveAgentPersonalAgent && store.selectedAgentId != nil {
-                    contextOccupancyTriggerButton
+                // [Fast Mode ⚡] toggle — strictly gated on `supportsFastMode` (hidden for Gemini/Antigravity, H-27)
+                if !store.isActiveAgentPersonalAgent && store.currentComposerSupportsFastMode {
+                    Button {
+                        store.hapticLight()
+                        store.setFastMode(!store.fastModeEnabled)
+                    } label: {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(store.fastModeEnabled ? palette.warning : palette.fgSecondary)
+                            .frame(width: Self.controlVisualSize, height: Self.controlVisualSize)
+                            .background(
+                                store.fastModeEnabled ? palette.warning.opacity(0.14) : Color.clear,
+                                in: Circle()
+                            )
+                            .frame(width: 38, height: Self.controlHitHeight)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(store.fastModeEnabled ? OrbitL10n.tr("Fast mode on") : OrbitL10n.tr("Fast mode off"))
                 }
+
+                // [Context Occupancy Ring + % Pill] (H-29, hidden on new drafts & Personal Agent)
+                ContextOccupancyPillView(store: store)
 
                 if !store.isActiveAgentPersonalAgent {
                     Button {
@@ -823,8 +986,11 @@ struct OmniComposerView: View {
                     } label: {
                         Image(systemName: OrbitFormatters.sessionModeIcon(normalizedPermissionMode))
                             .font(OrbitTypography.iconSmall)
-                            .foregroundStyle(palette.fgSecondary)
-                            .frame(width: 36, height: Self.controlBarHeight)
+                            .foregroundStyle(
+                                normalizedPermissionMode == .fullAccess ? palette.warning : palette.fgSecondary
+                            )
+                            .frame(width: Self.controlVisualSize, height: Self.controlVisualSize)
+                            .frame(width: 38, height: Self.controlHitHeight)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -902,194 +1068,327 @@ struct OmniComposerView: View {
                             Image(systemName: "stop.fill")
                                 .font(.system(size: 8.5, weight: .semibold))
                                 .foregroundStyle(palette.fgMuted)
-                                .frame(width: 22, height: 22)
+                                .frame(width: 24, height: 24)
                                 .background(palette.subtleFill, in: Circle())
+                                .frame(width: 36, height: Self.controlHitHeight)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("Stop Generation")
+                        .accessibilityLabel(OrbitL10n.tr("Stop Generation"))
                     }
-                    .frame(minHeight: Self.controlBarHeight)
+                    .frame(minHeight: Self.controlHitHeight)
                 }
 
-                // Borderless Steer/Queue toggle + Stop action when typing during active run
-                if isRunningWithDraft {
-                    Button {
-                        guard !isSteerDisabled else { return }
-                        store.hapticLight()
-                        composer.busySubmitMode = (composer.busySubmitMode == .queue) ? .steer : .queue
-                    } label: {
-                        Text(effectiveBusyMode == .steer ? "Steer" : "Queue")
-                            .font(OrbitTypography.meta(.semibold))
-                            .lineLimit(1)
-                            .foregroundStyle(effectiveBusyMode == .steer ? palette.warning : palette.fgSecondary)
-                            .padding(.horizontal, 8)
-                            .frame(height: 26)
-                            .background(
-                                effectiveBusyMode == .steer ? palette.warning.opacity(0.14) : palette.subtleFill,
-                                in: Capsule()
-                            )
-                            .opacity(isSteerDisabled ? 0.65 : 1.0)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(isSteerDisabled)
-                    .accessibilityLabel("Toggle Queue or Steer Mode")
-
-                    Button {
-                        store.interruptActiveAgent()
-                    } label: {
-                        HStack(spacing: OrbitSpacing.xs) {
-                            Image(systemName: "stop.circle.fill")
-                                .font(OrbitTypography.iconSmall)
-                            Text("Stop")
-                                .font(OrbitTypography.meta(.semibold))
-                                .lineLimit(1)
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(palette.danger)
-                        .padding(.horizontal, OrbitSpacing.xs + 2)
-                        .frame(minHeight: Self.controlBarHeight)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Stop Generation")
-                }
-
-                // Primary Right Circle Action (Codex-Style Single Stationary Circle):
-                // Recording -> Stop Mic | Running empty -> Stop ■ | Running+draft -> Queue ⤒ | Empty+idle -> Voice Mic | Text/Attachments -> Send ↑
-                if voiceController.isRecording {
-                    Button {
-                        store.hapticMedium()
-                        voiceController.stopRecording(discard: false)
-                    } label: {
-                        ZStack {
-                            Circle()
-                                .fill(palette.danger)
-                                .frame(width: 32, height: 32)
-                            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                                .fill(Color.white)
-                                .frame(width: 10, height: 10)
-                        }
-                        .frame(width: 36, height: Self.controlBarHeight)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(OrbitL10n.tr("Stop Recording"))
-                    .accessibilityIdentifier("orbit.composer.primaryAction")
-                } else if showPrimaryStopButton {
-                    Button {
-                        store.interruptActiveAgent()
-                    } label: {
-                        ZStack {
-                            Circle()
-                                .fill(palette.subtleFill)
-                                .frame(width: 32, height: 32)
-                            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                                .fill(palette.danger)
-                                .frame(width: 11, height: 11)
-                        }
-                        .frame(width: 36, height: Self.controlBarHeight)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(OrbitL10n.tr("Stop Generation"))
-                    .accessibilityIdentifier("orbit.composer.primaryAction")
-                } else if isRunningWithDraft {
-                    Button {
-                        if effectiveBusyMode == .steer {
-                            store.submitComposer()
-                        } else {
-                            store.enqueueComposerPrompt()
-                        }
-                    } label: {
-                        ZStack {
-                            Circle()
-                                .fill(effectiveBusyMode == .steer ? palette.warning : palette.primary)
-                                .frame(width: 32, height: 32)
-                            Image(systemName: effectiveBusyMode == .steer ? "arrow.up.right" : "arrow.up.to.line")
-                                .font(OrbitTypography.iconSmall)
-                                .foregroundStyle(palette.onPrimary)
-                        }
-                        .opacity(store.canSubmitComposer ? 1.0 : 0.45)
-                        .frame(width: 36, height: Self.controlBarHeight)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!store.canSubmitComposer)
-                    .accessibilityLabel(effectiveBusyMode == .steer ? OrbitL10n.tr("Steer Now") : OrbitL10n.tr("Queue Next Prompt"))
-                    .accessibilityIdentifier("orbit.composer.primaryAction")
-                } else if store.canSubmitComposer {
-                    Button {
-                        store.submitComposer()
-                    } label: {
-                        ZStack {
-                            Circle()
-                                .fill(palette.primary)
-                                .frame(width: 32, height: 32)
-                            Image(systemName: "arrow.up")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(palette.onPrimary)
-                        }
-                        .frame(width: 36, height: Self.controlBarHeight)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(OrbitL10n.tr("Send Prompt"))
-                    .accessibilityIdentifier("orbit.composer.primaryAction")
-                } else {
-                    Button {
-                        if store.selectedHostId == nil && !store.hasDemoStageOverlay && !store.isDemoChatMode {
-                            store.activeSheet = .qrPair
-                        } else {
-                            composer.requestBlur()
-                            store.hapticLight()
-                            voiceController.toggleRecording(
-                                currentDraft: composer.text,
-                                onTranscriptChanged: { updated in
-                                    composer.text = updated
-                                },
-                                onPermissionDenied: { msg in
-                                    store.showToast(msg, isWarning: true)
-                                }
-                            )
-                        }
-                    } label: {
-                        ZStack {
-                            Circle()
-                                .fill(palette.subtleFill)
-                                .frame(width: 32, height: 32)
-                            Image(systemName: "mic.fill")
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundStyle(palette.fgPrimary)
-                        }
-                        .frame(width: 36, height: Self.controlBarHeight)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(OrbitL10n.tr("Voice Input"))
-                    .accessibilityIdentifier("orbit.composer.primaryAction")
-                }
+                // Single-Slot Stationary Circular Right Action (H-22):
+                // Strictly ONE 32x32pt circle inside a 48x48pt touch target.
+                singleSlotRightActionButton
             }
-            .padding(.leading, 6)
-            .padding(.trailing, 6)
-            .padding(.bottom, 6)
+            .padding(.leading, 4)
+            .padding(.trailing, 2)
+            .padding(.bottom, 2)
         }
         .background(palette.elevated)
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: 0.75)
+                .strokeBorder(palette.borderDefault, lineWidth: palette.isDark ? 0.75 : 0.5)
         )
-        .shadow(color: Color.black.opacity(palette.isDark ? 0.22 : 0.06), radius: 8, y: 2)
+        .shadow(
+            color: palette.isDark
+                ? Color.black.opacity(0.20)
+                : Color(hex: "#14161D").opacity(0.043),
+            radius: 10,
+            y: 2
+        )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("orbit.composer.card")
+    }
+
+    // MARK: - Single-Slot Right Action Circle + 300ms Long-Press Delivery & Stop Menu (H-22)
+
+    @ViewBuilder
+    private var singleSlotRightActionButton: some View {
+        switch rightAction {
+        case .voiceStop:
+            Button {
+                store.hapticMedium()
+                voiceController.stopRecording(discard: false)
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(palette.danger)
+                        .frame(width: Self.controlVisualSize, height: Self.controlVisualSize)
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .fill(Color.white)
+                        .frame(width: 10, height: 10)
+                }
+                .frame(width: Self.rightActionHitSize, height: Self.rightActionHitSize)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(OrbitL10n.tr("Stop Recording"))
+            .accessibilityIdentifier("orbit.composer.primaryAction")
+
+        case .stop:
+            Button {
+                store.interruptActiveAgent()
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(palette.subtleFill)
+                        .frame(width: Self.controlVisualSize, height: Self.controlVisualSize)
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .fill(palette.danger)
+                        .frame(width: 11, height: 11)
+                }
+                .frame(width: Self.rightActionHitSize, height: Self.rightActionHitSize)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(OrbitL10n.tr("Stop Generation"))
+            .accessibilityIdentifier("orbit.composer.primaryAction")
+
+        case .sendBusy:
+            let behavior = effectiveBusyDeliveryBehavior
+            let isInterrupt = behavior == .interrupt
+            let isSteer = behavior == .steer
+            Button {
+                guard !isSendBehaviorMenuPresented,
+                      CFAbsoluteTimeGetCurrent() - lastSendLongPressAt > 0.35 else {
+                    return
+                }
+                store.submitComposerWithDeliveryBehavior(behavior)
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(isInterrupt ? palette.warning : palette.primary)
+                        .frame(width: Self.controlVisualSize, height: Self.controlVisualSize)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(
+                                    isSteer ? palette.accentSky : Color.clear,
+                                    lineWidth: isSteer ? 1.75 : 0
+                                )
+                        )
+
+                    Image(systemName: isInterrupt ? "bolt.fill" : "arrow.up")
+                        .font(.system(size: isInterrupt ? 13 : 14, weight: .semibold))
+                        .foregroundStyle(palette.onPrimary)
+
+                    if isSteer {
+                        Circle()
+                            .fill(palette.accentSky)
+                            .frame(width: 7, height: 7)
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(palette.elevated, lineWidth: 1.5)
+                            )
+                            .offset(x: 11, y: -11)
+                    }
+                }
+                .scaleEffect(isSendBusyPressing ? 0.94 : 1.0)
+                .animation(reduceMotion ? nil : OrbitMotion.fast, value: isSendBusyPressing)
+                .frame(width: Self.rightActionHitSize, height: Self.rightActionHitSize)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .highPriorityGesture(
+                LongPressGesture(minimumDuration: 0.3, maximumDistance: 18)
+                    .updating($isSendBusyPressing) { current, state, _ in
+                        state = current
+                    }
+                    .onEnded { _ in
+                        lastSendLongPressAt = CFAbsoluteTimeGetCurrent()
+                        composer.requestBlur()
+                        store.hapticMedium()
+                        isSendBehaviorMenuPresented = true
+                    }
+            )
+            .accessibilityLabel(
+                isInterrupt
+                    ? OrbitL10n.tr("Interrupt & Send")
+                    : (isSteer ? OrbitL10n.tr("Steer Active Turn") : OrbitL10n.tr("Send Prompt"))
+            )
+            .accessibilityHint(OrbitL10n.tr("Hold to choose Queue, Steer, Interrupt, or Stop"))
+            .accessibilityAction(named: OrbitL10n.tr("Delivery Options")) {
+                isSendBehaviorMenuPresented = true
+            }
+            .accessibilityIdentifier("orbit.composer.primaryAction")
+            .orbitCompactPopover(
+                isPresented: $isSendBehaviorMenuPresented,
+                arrowEdge: .bottom,
+                palette: palette
+            ) {
+                sendBehaviorPopoverContent
+            }
+
+        case .sendIdle:
+            Button {
+                store.submitComposer()
+                composer.clearSqliteDraftNow(store: store)
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(palette.primary)
+                        .frame(width: Self.controlVisualSize, height: Self.controlVisualSize)
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(palette.onPrimary)
+                }
+                .frame(width: Self.rightActionHitSize, height: Self.rightActionHitSize)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(OrbitL10n.tr("Send Prompt"))
+            .accessibilityIdentifier("orbit.composer.primaryAction")
+
+        case .voiceIdle:
+            Button {
+                if store.selectedHostId == nil && !store.hasDemoStageOverlay && !store.isDemoChatMode {
+                    store.activeSheet = .qrPair
+                } else {
+                    composer.requestBlur()
+                    store.hapticLight()
+                    voiceController.toggleRecording(
+                        currentDraft: composer.text,
+                        onTranscriptChanged: { updated in
+                            composer.text = updated
+                        },
+                        onPermissionDenied: { msg in
+                            store.showToast(msg, isWarning: true)
+                        }
+                    )
+                }
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(palette.subtleFill)
+                        .frame(width: Self.controlVisualSize, height: Self.controlVisualSize)
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(palette.fgPrimary)
+                }
+                .frame(width: Self.rightActionHitSize, height: Self.rightActionHitSize)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(OrbitL10n.tr("Voice Input"))
+            .accessibilityIdentifier("orbit.composer.primaryAction")
+        }
+    }
+
+    private var sendBehaviorPopoverContent: some View {
+        let awaitingDecision = store.isActiveAgentAwaitingDecision
+        let activeBehavior = effectiveBusyDeliveryBehavior
+
+        return VStack(alignment: .leading, spacing: 6) {
+            OrbitPopoverSectionHeader(
+                title: awaitingDecision ? OrbitL10n.tr("Queued") : OrbitL10n.tr("Delivery Mode")
+            )
+
+            VStack(alignment: .leading, spacing: 2) {
+                OrbitPopoverOptionRow(
+                    title: OrbitL10n.tr("Queue"),
+                    subtitle: OrbitL10n.tr("Send automatically after current turn finishes"),
+                    systemImage: "arrow.up.to.line",
+                    iconColor: palette.fgPrimary,
+                    isSelected: activeBehavior == .queue
+                ) {
+                    composer.deliveryBehavior = .queue
+                    UserDefaults.standard.set(
+                        OrbitComposerDeliveryBehavior.queue.rawValue,
+                        forKey: OrbitComposerState.defaultSendBehaviorDefaultsKey
+                    )
+                    isSendBehaviorMenuPresented = false
+                    store.submitComposerWithDeliveryBehavior(.queue)
+                }
+
+                if !awaitingDecision {
+                    OrbitPopoverOptionRow(
+                        title: OrbitL10n.tr("Steer"),
+                        subtitle: OrbitL10n.tr("Guide the active run without interrupting"),
+                        systemImage: "arrow.right",
+                        iconColor: palette.accentSky,
+                        isSelected: activeBehavior == .steer
+                    ) {
+                        composer.deliveryBehavior = .steer
+                        UserDefaults.standard.set(
+                            OrbitComposerDeliveryBehavior.steer.rawValue,
+                            forKey: OrbitComposerState.defaultSendBehaviorDefaultsKey
+                        )
+                        isSendBehaviorMenuPresented = false
+                        store.submitComposerWithDeliveryBehavior(.steer)
+                    }
+
+                    OrbitPopoverOptionRow(
+                        title: OrbitL10n.tr("Interrupt & Send"),
+                        subtitle: OrbitL10n.tr("Stop current output and apply immediately"),
+                        systemImage: "bolt.fill",
+                        iconColor: palette.warning,
+                        isSelected: activeBehavior == .interrupt
+                    ) {
+                        composer.deliveryBehavior = .interrupt
+                        UserDefaults.standard.set(
+                            OrbitComposerDeliveryBehavior.interrupt.rawValue,
+                            forKey: OrbitComposerState.defaultSendBehaviorDefaultsKey
+                        )
+                        isSendBehaviorMenuPresented = false
+                        store.submitComposerWithDeliveryBehavior(.interrupt)
+                    }
+                } else {
+                    Text(OrbitL10n.tr("Pending approval — follow-ups queue safely"))
+                        .font(OrbitTypography.meta(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                }
+            }
+
+            OrbitHairline()
+                .padding(.horizontal, 6)
+
+            Button {
+                isSendBehaviorMenuPresented = false
+                store.interruptActiveAgent()
+            } label: {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "stop.circle")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(palette.danger)
+                        .frame(width: 16, alignment: .center)
+                        .padding(.top, 2)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(OrbitL10n.tr("Stop generation"))
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(palette.danger)
+                            .lineLimit(1)
+
+                        Text(OrbitL10n.tr("Stop the active run and keep your draft"))
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundStyle(palette.fgMuted)
+                            .lineLimit(2)
+                    }
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(minHeight: 46)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 10)
+        .frame(width: 288)
     }
 
     private var plusButtonLabel: some View {
         Image(systemName: "plus")
             .font(OrbitTypography.icon)
             .foregroundStyle(palette.fgSecondary)
-            .frame(width: 34, height: Self.controlBarHeight)
+            .frame(width: Self.controlVisualSize, height: Self.controlVisualSize)
+            .frame(width: 40, height: Self.controlHitHeight)
             .contentShape(Rectangle())
     }
 
@@ -1191,8 +1490,9 @@ struct OmniComposerView: View {
                         return nil
                     }()
                     switch ctx {
-                    case let .stagedImage(_, filename, _, previewData, _, isUploading):
+                    case let .stagedImage(imageId, filename, _, previewData, _, isUploading):
                         imageThumbnailChip(
+                            cacheKey: "att::\(imageId)::\(previewData.count)",
                             filename: filename,
                             previewData: previewData,
                             isUploading: isUploading,
@@ -1265,6 +1565,7 @@ struct OmniComposerView: View {
     }
 
     private func imageThumbnailChip(
+        cacheKey: String,
         filename: String,
         previewData: Data,
         isUploading: Bool,
@@ -1273,19 +1574,12 @@ struct OmniComposerView: View {
         onRemove: @escaping () -> Void
     ) -> some View {
         ZStack(alignment: .topTrailing) {
-            Group {
-                if let uiImage = UIImage(data: previewData) {
-                    Image(uiImage: uiImage)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    Image(systemName: "photo")
-                        .font(OrbitTypography.icon)
-                        .foregroundStyle(palette.fgMuted)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(palette.subtleFill)
-                }
-            }
+            ComposerDataImageThumbnailView(
+                cacheKey: cacheKey,
+                data: previewData,
+                placeholderIconSize: 16,
+                placeholderFill: palette.subtleFill
+            )
             .frame(width: 56, height: 56)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay {
@@ -1329,225 +1623,6 @@ struct OmniComposerView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Remove \(filename)")
         }
-    }
-
-    // MARK: - Context Occupancy Ring & Popover
-
-    private var contextOccupancyTriggerButton: some View {
-        let occupancy = store.activeContextOccupancy
-        let pct = min(100.0, max(0.0, occupancy?.occupancyPercent ?? 0.0))
-        let ringColor = occupancyToneColor(percent: pct)
-        let fraction = CGFloat(pct / 100.0)
-
-        return Button {
-            composer.requestBlur()
-            store.hapticLight()
-            store.refreshContextOccupancy(force: true)
-            isContextOccupancyPresented.toggle()
-        } label: {
-            HStack(spacing: 5) {
-                ZStack {
-                    Circle()
-                        .stroke(palette.hairline, lineWidth: 2)
-                    Circle()
-                        .trim(from: 0, to: max(pct > 0 ? 0.04 : 0.0, fraction))
-                        .stroke(
-                            ringColor,
-                            style: StrokeStyle(lineWidth: 2, lineCap: .round)
-                        )
-                        .rotationEffect(.degrees(-90))
-                }
-                .frame(width: 14, height: 14)
-
-                if !isRunningWithDraft, occupancy != nil {
-                    Text("\(Int(pct.rounded()))%")
-                        .font(OrbitTypography.code(.medium))
-                        .foregroundStyle(pct >= 75 ? ringColor : palette.fgSecondary)
-                        .lineLimit(1)
-                        .fixedSize()
-                }
-            }
-            .padding(.horizontal, isRunningWithDraft ? 6 : 8)
-            .frame(minHeight: Self.controlBarHeight)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Context Occupancy: \(Int(pct.rounded())) percent")
-        .accessibilityIdentifier("orbit.composer.contextOccupancy")
-        .onAppear {
-            if store.activeContextOccupancy == nil {
-                store.refreshContextOccupancy()
-            }
-        }
-        .orbitCompactPopover(
-            isPresented: $isContextOccupancyPresented,
-            arrowEdge: .bottom,
-            palette: palette
-        ) {
-            contextOccupancyPopoverContent(occupancy: occupancy, pct: pct, ringColor: ringColor)
-        }
-    }
-
-    @ViewBuilder
-    private func contextOccupancyPopoverContent(
-        occupancy: FfiContextOccupancyBreakdown?,
-        pct: Double,
-        ringColor: Color
-    ) -> some View {
-        let nonFreeSegments = (occupancy?.segments ?? []).filter {
-            $0.category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "free" && $0.tokens > 0
-        }
-
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Text("Context Window")
-                    .font(OrbitTypography.meta(.semibold))
-                    .foregroundStyle(palette.fgMuted)
-
-                Spacer()
-
-                if occupancy != nil {
-                    Text(String(format: "%.1f%%", pct))
-                        .font(OrbitTypography.code(.semibold))
-                        .foregroundStyle(ringColor)
-                }
-            }
-
-            if let occupancy, occupancy.contextWindowTokens > 0 {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Text(Self.formatCompactTokens(occupancy.totalUsedTokens))
-                            .font(.system(size: 16, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(palette.fgPrimary)
-                        Text("/ \(Self.formatCompactTokens(occupancy.contextWindowTokens)) tokens")
-                            .font(OrbitTypography.code(.regular))
-                            .foregroundStyle(palette.fgMuted)
-                        Spacer(minLength: 4)
-                    }
-
-                    if !occupancy.model.isEmpty {
-                        Text(occupancy.model)
-                            .font(OrbitTypography.meta(.regular))
-                            .foregroundStyle(palette.fgMuted)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-
-                    GeometryReader { geo in
-                        let totalWidth = max(1, geo.size.width)
-                        let windowTokens = Double(max(1, occupancy.contextWindowTokens))
-                        HStack(spacing: 1) {
-                            ForEach(Array(nonFreeSegments.enumerated()), id: \.offset) { idx, seg in
-                                let segFraction = min(1.0, max(0.0, Double(seg.tokens) / windowTokens))
-                                Rectangle()
-                                    .fill(segmentColor(category: seg.category, index: idx))
-                                    .frame(width: max(2, totalWidth * segFraction))
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                        .background(palette.subtleFill)
-                        .clipShape(Capsule())
-                    }
-                    .frame(height: 6)
-                }
-
-                if !nonFreeSegments.isEmpty {
-                    OrbitHairline()
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(nonFreeSegments.enumerated()), id: \.offset) { idx, seg in
-                            HStack(spacing: 7) {
-                                Circle()
-                                    .fill(segmentColor(category: seg.category, index: idx))
-                                    .frame(width: 6.5, height: 6.5)
-
-                                Text(seg.label.isEmpty ? seg.category.capitalized : seg.label)
-                                    .font(OrbitTypography.meta(.regular))
-                                    .foregroundStyle(palette.fgSecondary)
-                                    .lineLimit(1)
-
-                                Spacer(minLength: 6)
-
-                                Text(Self.formatCompactTokens(seg.tokens))
-                                    .font(OrbitTypography.code(.medium))
-                                    .foregroundStyle(palette.fgPrimary)
-
-                                Text(seg.percent < 1.0 ? "<1%" : String(format: "%.0f%%", seg.percent))
-                                    .font(OrbitTypography.code(.regular))
-                                    .foregroundStyle(palette.fgMuted)
-                                    .frame(width: 34, alignment: .trailing)
-                            }
-                        }
-                    }
-                }
-            } else {
-                Text("Estimating context window usage…")
-                    .font(OrbitTypography.meta(.regular))
-                    .foregroundStyle(palette.fgMuted)
-                    .padding(.vertical, 4)
-            }
-
-            OrbitHairline()
-
-            Button {
-                isContextOccupancyPresented = false
-                store.compactActiveSessionContext()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.down.right.and.arrow.up.left")
-                        .font(.system(size: 11.5, weight: .semibold))
-                    Text("Compact Context")
-                        .font(OrbitTypography.subhead(.medium))
-                    Spacer()
-                    Text("/compact")
-                        .font(OrbitTypography.code(.regular))
-                        .foregroundStyle(palette.fgMuted)
-                }
-                .foregroundStyle(palette.fgPrimary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(store.selectedAgentId?.hasPrefix("opt_") == true)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 12)
-        .frame(width: 288)
-    }
-
-    private func occupancyToneColor(percent: Double) -> Color {
-        if percent >= 90 { return palette.danger }
-        if percent >= 75 { return palette.warning }
-        return palette.fgSecondary
-    }
-
-    private func segmentColor(category: String, index: Int) -> Color {
-        switch category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "system", "instructions":
-            return palette.accentViolet
-        case "user", "messages", "conversation", "history":
-            return palette.accentSky
-        case "tools", "tool_results", "mcp":
-            return palette.direct
-        case "thinking", "reasoning":
-            return palette.warning
-        default:
-            let fallbacks = [palette.accentSky, palette.accentViolet, palette.direct, palette.fgSecondary]
-            return fallbacks[index % fallbacks.count]
-        }
-    }
-
-    private static func formatCompactTokens(_ tokens: UInt64) -> String {
-        if tokens >= 1_000_000 {
-            return String(format: "%.1fM", Double(tokens) / 1_000_000.0)
-        }
-        if tokens >= 1_000 {
-            return String(format: "%.1fk", Double(tokens) / 1_000.0)
-        }
-        return "\(tokens)"
     }
 
     private func removableChip(
@@ -1627,7 +1702,8 @@ private struct ComposerModelTriggerLabel: View, Equatable {
         }
         .padding(.leading, 2)
         .padding(.trailing, OrbitSpacing.sm)
-        .frame(minHeight: 36)
+        .frame(height: 32)
+        .frame(minHeight: 44)
         .contentShape(Rectangle())
     }
 }
@@ -1662,6 +1738,118 @@ private struct ComposerModelTriggerButton<PopoverContent: View>: View {
         ) {
             popoverContent()
                 .presentationCompactAdaptation(.popover)
+        }
+    }
+}
+
+// MARK: - Off-Main-Thread Cached Thumbnail Decoder for Composer & Queue Previews
+
+@MainActor
+private final class OrbitComposerThumbnailCache {
+    static let shared = OrbitComposerThumbnailCache()
+
+    private let memoryCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 48
+        cache.totalCostLimit = 16 * 1024 * 1024
+        return cache
+    }()
+
+    private var inflightTasks: [String: Task<UIImage?, Never>] = [:]
+    private var memoryWarningObserver: NSObjectProtocol?
+
+    private init() {
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.memoryCache.removeAllObjects()
+            }
+        }
+    }
+
+    func cachedImage(forKey key: String) -> UIImage? {
+        memoryCache.object(forKey: key as NSString)
+    }
+
+    func decodeIfNeeded(key: String, data: Data) async -> UIImage? {
+        let nsKey = key as NSString
+        if let hit = memoryCache.object(forKey: nsKey) {
+            return hit
+        }
+        if let existing = inflightTasks[key] {
+            return await existing.value
+        }
+        let task = Task<UIImage?, Never> {
+            await Task.detached(priority: .userInitiated) {
+                UIImage(data: data)
+            }.value
+        }
+        inflightTasks[key] = task
+        let decoded = await task.value
+        inflightTasks.removeValue(forKey: key)
+        if let decoded {
+            let cost: Int = {
+                if let cg = decoded.cgImage {
+                    return max(1, cg.bytesPerRow * cg.height)
+                }
+                return max(1, Int(decoded.size.width * decoded.size.height * 4))
+            }()
+            memoryCache.setObject(decoded, forKey: nsKey, cost: cost)
+        }
+        return decoded
+    }
+}
+
+private struct ComposerDataImageThumbnailView: View {
+    let cacheKey: String
+    let data: Data
+    let placeholderIconSize: CGFloat
+    let placeholderFill: Color
+
+    @Environment(\.orbitPalette) private var palette
+    @State private var decodedImage: UIImage?
+
+    @MainActor
+    init(
+        cacheKey: String,
+        data: Data,
+        placeholderIconSize: CGFloat,
+        placeholderFill: Color
+    ) {
+        self.cacheKey = cacheKey
+        self.data = data
+        self.placeholderIconSize = placeholderIconSize
+        self.placeholderFill = placeholderFill
+        self._decodedImage = State(initialValue: OrbitComposerThumbnailCache.shared.cachedImage(forKey: cacheKey))
+    }
+
+    var body: some View {
+        Group {
+            if let decodedImage {
+                Image(uiImage: decodedImage)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: "photo")
+                    .font(.system(size: placeholderIconSize, weight: .medium))
+                    .foregroundStyle(palette.fgMuted)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(placeholderFill)
+            }
+        }
+        .task(id: cacheKey) {
+            if let hit = OrbitComposerThumbnailCache.shared.cachedImage(forKey: cacheKey) {
+                if decodedImage !== hit {
+                    decodedImage = hit
+                }
+                return
+            }
+            let image = await OrbitComposerThumbnailCache.shared.decodeIfNeeded(key: cacheKey, data: data)
+            guard !Task.isCancelled else { return }
+            decodedImage = image
         }
     }
 }

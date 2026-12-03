@@ -15,18 +15,11 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.Code
-import androidx.compose.material.icons.outlined.Description
-import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -45,8 +38,11 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.orbit.android.ui.theme.OrbitLucideIcon
+import dev.orbit.android.ui.theme.OrbitLucideIcons
 import dev.orbit.android.ui.theme.OrbitSpacing
 import dev.orbit.android.ui.theme.OrbitTheme
+import dev.orbit.android.ui.theme.orbitSemanticFileLucideIcon
 
 import uniffi.orbit_ffi_uniffi.FfiSlashCommand
 
@@ -71,8 +67,8 @@ fun ContextMentionSheet(
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
     val haptics = LocalHapticFeedback.current
-    // Keep ContextMentionSheet compact/adaptive
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+    // Single-detent LARGE modal sheet parity (`H-34`)
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var query by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
@@ -81,15 +77,18 @@ fun ContextMentionSheet(
 
     val filteredFiles = remember(workspaceFiles, query) {
         val q = query.trim().removePrefix("@").lowercase()
+        val uniqueFiles = workspaceFiles.distinct()
         if (q.isEmpty()) {
-            workspaceFiles.take(40)
+            uniqueFiles.take(40)
         } else {
-            workspaceFiles.filter { it.lowercase().contains(q) }.take(60)
+            uniqueFiles.filter { it.lowercase().contains(q) }.take(60)
         }
     }
 
     val workflowCommands = remember(slashCommands) {
-        slashCommands.filter { it.id == "plan" || it.id == "review" || it.id == "compact" }
+        slashCommands
+            .filter { it.id == "plan" || it.id == "review" || it.id == "compact" }
+            .distinctBy { it.command }
     }
 
     ModalBottomSheet(
@@ -123,11 +122,11 @@ fun ContextMentionSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.Search,
+                OrbitLucideIcon(
+                    iconRes = OrbitLucideIcons.Search,
                     contentDescription = null,
                     tint = colors.fgMuted,
-                    modifier = Modifier.size(OrbitSpacing.iconMd),
+                    size = OrbitSpacing.iconMd,
                 )
                 Box(modifier = Modifier.weight(1f)) {
                     if (query.isEmpty()) {
@@ -182,11 +181,11 @@ fun ContextMentionSheet(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
                             ) {
-                                Icon(
-                                    imageVector = if (isTerm) Icons.Outlined.Terminal else Icons.Outlined.Code,
+                                OrbitLucideIcon(
+                                    iconRes = if (isTerm) OrbitLucideIcons.SquareTerminal else OrbitLucideIcons.FileDiff,
                                     contentDescription = null,
                                     tint = accentColor,
-                                    modifier = Modifier.size(OrbitSpacing.iconMd),
+                                    size = OrbitSpacing.iconMd,
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
@@ -202,11 +201,11 @@ fun ContextMentionSheet(
                                     )
                                 }
                                 if (isIncluded) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Check,
+                                    OrbitLucideIcon(
+                                        iconRes = OrbitLucideIcons.Check,
                                         contentDescription = "Included",
                                         tint = accentColor,
-                                        modifier = Modifier.size(OrbitSpacing.iconMd),
+                                        size = OrbitSpacing.iconMd,
                                     )
                                 }
                             }
@@ -225,7 +224,10 @@ fun ContextMentionSheet(
                     )
                 }
 
-                items(workflowCommands, key = { it.command }) { wf ->
+                itemsIndexed(
+                    items = workflowCommands,
+                    key = { idx, wf -> "wf:${wf.command}:$idx" },
+                ) { _, wf ->
                     val isSelected = activeSlashCommand == wf.command
                     val rowShape = RoundedCornerShape(OrbitSpacing.md)
                     Row(
@@ -243,11 +245,11 @@ fun ContextMentionSheet(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Terminal,
+                        OrbitLucideIcon(
+                            iconRes = OrbitLucideIcons.Terminal,
                             contentDescription = null,
                             tint = colors.primary,
-                            modifier = Modifier.size(OrbitSpacing.iconMd),
+                            size = OrbitSpacing.iconMd,
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -266,11 +268,11 @@ fun ContextMentionSheet(
                             )
                         }
                         if (isSelected) {
-                            Icon(
-                                imageVector = Icons.Outlined.Check,
+                            OrbitLucideIcon(
+                                iconRes = OrbitLucideIcons.Check,
                                 contentDescription = "Selected",
                                 tint = colors.primary,
-                                modifier = Modifier.size(OrbitSpacing.iconSm),
+                                size = OrbitSpacing.iconSm,
                             )
                         }
                     }
@@ -301,7 +303,10 @@ fun ContextMentionSheet(
                         )
                     }
                 } else {
-                    items(filteredFiles, key = { it }) { path ->
+                    itemsIndexed(
+                        items = filteredFiles,
+                        key = { idx, path -> "file:$path:$idx" },
+                    ) { _, path ->
                         val added = path in mentionedFiles
                         val rowShape = RoundedCornerShape(OrbitSpacing.sm)
                         Row(
@@ -318,11 +323,11 @@ fun ContextMentionSheet(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
                         ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Description,
+                            OrbitLucideIcon(
+                                iconRes = orbitSemanticFileLucideIcon(path.substringAfterLast('/')),
                                 contentDescription = null,
                                 tint = colors.fgMuted,
-                                modifier = Modifier.size(OrbitSpacing.iconSm),
+                                size = OrbitSpacing.iconSm,
                             )
                             Text(
                                 text = path,
@@ -333,11 +338,11 @@ fun ContextMentionSheet(
                                 modifier = Modifier.weight(1f),
                             )
                             if (added) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Check,
+                                OrbitLucideIcon(
+                                    iconRes = OrbitLucideIcons.Check,
                                     contentDescription = "Referenced",
                                     tint = colors.primary,
-                                    modifier = Modifier.size(OrbitSpacing.iconSm),
+                                    size = OrbitSpacing.iconSm,
                                 )
                             }
                         }

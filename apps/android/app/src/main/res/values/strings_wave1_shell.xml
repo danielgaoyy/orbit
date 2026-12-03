@@ -1,0 +1,127 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Wave 1 Shell, TopBar, Overflow Menu & Haptics -->
+    <string name="wave1_shell_menu_workspace_tools">Workspace Tools</string>
+    <string name="wave1_shell_menu_conversation_actions">Conversation</string>
+    <string name="wave1_shell_menu_subagents">Subagents</string>
+    <string name="wave1_shell_menu_worktree_handoff">Worktree Handoff</string>
+    <string name="wave1_shell_menu_dev_scripts">Dev Scripts</string>
+    <string name="wave1_shell_menu_compact_context">Compact Context</string>
+    <string name="wave1_shell_toast_compacted">Context compaction requested</string>
+    <string name="wave1_shell_toast_compact_failed">Failed to compact context</string>
+    <string name="wave1_shell_toast_copied_path">Copied path</string>
+    <string name="wave1_shell_toast_copied_terminal">Copied terminal output</string>
+    <string name="wave1_shell_toast_copied_answer">Copied answer</string>
+    <string name="wave1_shell_topbar_no_host_paired">No Host Paired</string>
+    <string name="wave1_shell_topbar_collapse_sidebar">Collapse fleet sidebar</string>
+    <string name="wave1_shell_topbar_expand_sidebar">Expand fleet sidebar</string>
+    <string name="wave1_shell_topbar_show_briefing">Show Personal Agent Briefing</string>
+    <string name="wave1_shell_topbar_hide_briefing">Hide Personal Agent Briefing</string>
+    <string name="wave1_shell_files_count_one">1 file</string>
+    <string name="wave1_shell_files_count_many">%1$d files</string>
+    <string name="wave1_shell_active_count">%1$d active</string>
+
+    <!-- Wave 1 Sidebar Tree, Global Nav, Project Menus & Bottom Dock -->
+    <string name="wave1_shell_sidebar_projects">Projects</string>
+    <string name="wave1_shell_sidebar_needs_attention">Needs Attention</string>
+    <string name="wave1_shell_sidebar_pinned">Pinned</string>
+    <string name="wave1_shell_sidebar_sort_by">Sort by</string>
+    <string name="wave1_shell_sidebar_show">Show</string>
+    <string name="wave1_shell_sidebar_sort_filter_a11y">Sort and filter conversations</string>
+    <string name="wave1_shell_sidebar_add_workspace_a11y">Add workspace folder</string>
+    <string name="wave1_shell_sidebar_clear_search">Clear search</string>
+    <string name="wave1_shell_sidebar_show_all">Show all conversations</string>
+    <string name="wave1_shell_sidebar_no_matching">No matching projects or conversations.</string>
+    <string name="wave1_shell_sidebar_no_active_unread">No active or unread conversations.</string>
+    <string name="wave1_shell_sidebar_no_projects">No repositories discovered yet.</string>
+    <string name="wave1_shell_sidebar_show_less">Show less</string>
+    <string name="wave1_shell_sidebar_show_more">Show %1$d more…</string>
+    <string name="wave1_shell_sidebar_no_hosts_title">No Hosts Paired</string>
+    <string name="wave1_shell_sidebar_no_hosts_body">Pair a remote Orbit daemon via QR code or connect a local daemon to browse repositories and sessions.</string>
+    <string name="wave1_shell_sidebar_pair_remote">Pair Remote Host (QR / URI)</string>
+    <string name="wave1_shell_sidebar_hosts">Hosts</string>
+    <string name="wave1_shell_sidebar_no_host_short">No Host</string>
+    <string name="wave1_shell_sidebar_tap_to_pair">Tap to pair host</string>
+    <string name="wave1_shell_sidebar_switch_host_a11y">Switch host</string>
+    <string name="wave1_shell_sidebar_pair_new_host">Pair New Host</string>
+    <string name="wave1_shell_sidebar_connect_local_host">Connect Local Host</string>
+    <string name="wave1_shell_sidebar_new_session_here">New Session Here</string>
+    <string name="wave1_shell_sidebar_select_workspace">Select Workspace</string>
+    <string name="wave1_shell_sidebar_create_workspace">Create Workspace</string>
+    <string name="wave1_shell_sidebar_rename_project">Rename Project</string>
+    <string name="wave1_shell_sidebar_workspaces_section">Workspaces</string>
+    <string name="wave1_shell_sidebar_archived_workspaces_section">Archived Workspaces</string>
+    <string name="wave1_shell_sidebar_archive_workspace">Archive %1$s</string>
+    <string name="wave1_shell_sidebar_restore_workspace">Restore %1$s</string>
+    <string name="wave1_shell_sidebar_pin_project">Pin Project</string>
+    <string name="wave1_shell_sidebar_unpin_project">Unpin Project</string>
+    <string name="wave1_shell_sidebar_remove_project">Remove Project</string>
+    <string name="wave1_shell_sidebar_remove_project_title">Remove project?</string>
+    <string name="wave1_shell_sidebar_remove_project_body">Remove \"%1$s\" from Orbit\'s sidebar? Files on disk will remain untouched.</string>
+    <string name="wave1_shell_sidebar_remove_project_running_body">Remove \"%1$s\" from Orbit\'s sidebar? %2$d active session(s) exist in this project. Files on disk remain untouched.</string>
+    <string name="wave1_shell_sidebar_rename_placeholder">Project name</string>
+    <string name="wave1_shell_sidebar_rename_action">Rename</string>
+    <string name="wave1_shell_sidebar_renamed_toast">Renamed to %1$s</string>
+    <string name="wave1_shell_sidebar_create_ws_title">Create Workspace</string>
+    <string name="wave1_shell_sidebar_create_ws_name_hint">Workspace title (optional)</string>
+    <string name="wave1_shell_sidebar_create_ws_worktree">Isolate in Git Worktree</string>
+    <string name="wave1_shell_sidebar_create_ws_branch_hint">Branch name (optional)</string>
+    <string name="wave1_shell_sidebar_create_ws_action">Create</string>
+    <string name="wave1_shell_sidebar_ws_created_toast">Workspace created</string>
+    <string name="wave1_shell_sidebar_ws_archived_toast">Workspace archived</string>
+    <string name="wave1_shell_sidebar_ws_restored_toast">Workspace restored</string>
+    <string name="wave1_shell_sidebar_pin_conv">Pin Conversation</string>
+    <string name="wave1_shell_sidebar_unpin_conv">Unpin Conversation</string>
+    <string name="wave1_shell_sidebar_mark_read">Mark Read</string>
+    <string name="wave1_shell_sidebar_mark_unread">Mark Unread</string>
+    <string name="wave1_shell_sidebar_archive_session">Archive Session</string>
+    <string name="wave1_shell_sidebar_status_approval">Needs approval</string>
+    <string name="wave1_shell_sidebar_status_running">Working</string>
+    <string name="wave1_shell_sidebar_status_error">Error</string>
+    <string name="wave1_shell_sidebar_status_stopped">Stopped</string>
+
+    <!-- Wave 1 Wide Personal Agent Briefing Rail -->
+    <string name="wave1_shell_briefing_title">Briefing</string>
+    <string name="wave1_shell_briefing_needs_you">Needs You</string>
+    <string name="wave1_shell_briefing_in_progress">In Progress</string>
+    <string name="wave1_shell_briefing_waiting">Waiting</string>
+    <string name="wave1_shell_briefing_completed">Completed</string>
+    <string name="wave1_shell_briefing_hosts">Hosts</string>
+    <string name="wave1_shell_briefing_all_quiet">All quiet across your fleet.</string>
+    <string name="wave1_shell_briefing_while_away">While away: %1$d completed · %2$d auto-handled</string>
+    <string name="wave1_shell_briefing_allow">Allow</string>
+    <string name="wave1_shell_briefing_deny">Deny</string>
+    <string name="wave1_shell_briefing_open">Open</string>
+    <string name="wave1_shell_briefing_pa_recommends_allow">Personal Agent recommends Allow</string>
+    <string name="wave1_shell_briefing_pa_recommends_deny">Personal Agent recommends Deny</string>
+    <string name="wave1_shell_briefing_online">Online</string>
+    <string name="wave1_shell_briefing_offline">Offline</string>
+
+    <!-- Wave 1 Archived Sessions Sheet -->
+    <string name="wave1_shell_archived_subtitle_count">%1$d archived</string>
+    <string name="wave1_shell_archived_search_placeholder">Search archived sessions…</string>
+    <string name="wave1_shell_archived_empty_title">No Archived Sessions</string>
+    <string name="wave1_shell_archived_empty_hint">Archived conversations appear here so you can restore or permanently remove them.</string>
+    <string name="wave1_shell_archived_no_matches">No Matching Sessions</string>
+    <string name="wave1_shell_archived_restore">Restore</string>
+    <string name="wave1_shell_archived_delete_title">Delete permanently?</string>
+    <string name="wave1_shell_archived_delete_body">This permanently removes \"%1$s\" from the host daemon and cannot be undone.</string>
+    <string name="wave1_shell_archived_delete_forever">Delete Forever</string>
+    <string name="wave1_shell_untitled_session">Untitled Session</string>
+
+    <!-- Wave 1 Workspace Dev Scripts, Worktree Handoff & Subagents Hooks -->
+    <string name="wave1_shell_scripts_empty">No dev scripts configured for this workspace.</string>
+    <string name="wave1_shell_scripts_start">Start</string>
+    <string name="wave1_shell_scripts_stop">Stop</string>
+    <string name="wave1_shell_scripts_running">Running</string>
+    <string name="wave1_shell_scripts_failed">Failed</string>
+    <string name="wave1_shell_scripts_stopped">Stopped</string>
+    <string name="wave1_shell_handoff_loading">Inspecting worktree changes…</string>
+    <string name="wave1_shell_handoff_no_workspace">No active workspace available for handoff.</string>
+    <string name="wave1_shell_handoff_apply">Apply to Local</string>
+    <string name="wave1_shell_handoff_move">Move to Local</string>
+    <string name="wave1_shell_handoff_summary_stats">%1$d files · +%2$d -%3$d</string>
+    <string name="wave1_shell_handoff_no_changes">No pending worktree changes to hand off.</string>
+    <string name="wave1_shell_handoff_done">Handoff completed</string>
+    <string name="wave1_shell_subagents_empty">No subagents spawned in this session yet.</string>
+</resources>

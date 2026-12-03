@@ -15,7 +15,7 @@ struct ModelPickerPopoverView: View {
     @Environment(\.orbitPalette) private var palette
     @State private var browsedProvider: FfiProviderKind = .claudeCode
 
-    private static let allProviders: [FfiProviderKind] = [.claudeCode, .codex, .antigravity]
+    private static let preferredProviderOrder: [FfiProviderKind] = [.claudeCode, .codex, .antigravity]
 
     private static let defaultCustomThinkingOptions: [FfiThinkingOptionSpec] = [
         .low, .medium, .high, .xhigh, .max
@@ -28,10 +28,35 @@ struct ModelPickerPopoverView: View {
         )
     }
 
+    /// Dynamically includes ALL installed/available providers reported by the active host
+    /// (`hostDetail.providerCatalogs` and `activeHost.availableProviders`) rather than
+    /// hardcoding a 3-provider allowlist (`H-25`).
     private var detectedProviders: [FfiProviderKind] {
-        let installed = Set(store.activeHost?.availableProviders ?? [])
-        let filtered = Self.allProviders.filter { installed.contains($0) }
-        return filtered.isEmpty ? [store.selectedProvider] : filtered
+        let hostAvailable = store.activeHost?.availableProviders ?? []
+        let catalogProviders = (store.currentHostDetail?.providerCatalogs ?? []).map(\.provider)
+        let allKnown = Set(hostAvailable).union(catalogProviders)
+
+        var ordered: [FfiProviderKind] = []
+        var seen: Set<FfiProviderKind> = []
+
+        for preferred in Self.preferredProviderOrder where allKnown.contains(preferred) {
+            if seen.insert(preferred).inserted {
+                ordered.append(preferred)
+            }
+        }
+        for provider in hostAvailable where seen.insert(provider).inserted {
+            ordered.append(provider)
+        }
+        for provider in catalogProviders where seen.insert(provider).inserted {
+            ordered.append(provider)
+        }
+        if ordered.isEmpty {
+            return [store.selectedProvider]
+        }
+        if !seen.contains(store.selectedProvider) {
+            ordered.append(store.selectedProvider)
+        }
+        return ordered
     }
 
     private var canSwitchAgentEngine: Bool {
@@ -135,6 +160,17 @@ struct ModelPickerPopoverView: View {
         return catalog.models.first(where: { $0.id.caseInsensitiveCompare(targetId) == .orderedSame })
     }
 
+    private var browsedModelSupportsFastMode: Bool {
+        let resolved: FfiResolvedModelSelection? = (effectiveBrowsedProvider == store.selectedProvider)
+            ? store.cachedResolvedModelSelection
+            : nil
+        return OrbitComposerFastModePolicy.supportsFastMode(
+            provider: effectiveBrowsedProvider,
+            spec: activeSpecForThinking,
+            resolved: resolved
+        )
+    }
+
     private func resolvedEffort(for row: ModelPickerRowData) -> FfiReasoningEffort? {
         guard !row.thinkingOptions.isEmpty else { return nil }
         let isActiveOnProvider = (effectiveBrowsedProvider == store.selectedProvider)
@@ -176,15 +212,52 @@ struct ModelPickerPopoverView: View {
 
         return VStack(alignment: .leading, spacing: isCompactHeight ? 7 : 10) {
             if showAgentSwitcher {
-                Picker("Agent", selection: providerSelectionBinding) {
-                    ForEach(detectedProviders, id: \.self) { provider in
-                        Image(uiImage: OrbitProviderIcon.uiImage(for: provider, size: 17))
-                            .accessibilityLabel(OrbitFormatters.providerLabel(provider))
-                            .tag(provider)
+                if detectedProviders.count <= 5 {
+                    Picker(OrbitL10n.tr("Provider"), selection: providerSelectionBinding) {
+                        ForEach(detectedProviders, id: \.self) { provider in
+                            Image(uiImage: OrbitProviderIcon.uiImage(for: provider, size: 17))
+                                .accessibilityLabel(OrbitFormatters.providerLabel(provider))
+                                .tag(provider)
+                        }
                     }
+                    .pickerStyle(.segmented)
+                    .accessibilityLabel(OrbitL10n.tr("Provider"))
+                    .padding(.horizontal, 12)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 4) {
+                            ForEach(detectedProviders, id: \.self) { provider in
+                                let isSelected = effectiveBrowsedProvider == provider
+                                Button {
+                                    OrbitHaptics.trigger(.selection)
+                                    browsedProvider = provider
+                                    store.switchDraftProvider(provider)
+                                } label: {
+                                    OrbitProviderIcon(provider: provider, size: 17)
+                                        .frame(width: 40, height: 30)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                .fill(isSelected ? palette.activeRowFill : Color.clear)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                .strokeBorder(isSelected ? palette.hairline : Color.clear, lineWidth: 0.75)
+                                        )
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(OrbitFormatters.providerLabel(provider))
+                                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                            }
+                        }
+                        .padding(3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(palette.subtleFill.opacity(0.8))
+                        )
+                    }
+                    .padding(.horizontal, 12)
                 }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 12)
             }
 
             providerHeaderRow
@@ -195,25 +268,27 @@ struct ModelPickerPopoverView: View {
             }
             .frame(height: listHeight)
 
-            OrbitHairline()
-                .padding(.horizontal, 12)
+            if browsedModelSupportsFastMode {
+                OrbitHairline()
+                    .padding(.horizontal, 12)
 
-            Toggle(isOn: Binding(
-                get: { store.fastModeEnabled },
-                set: { store.setFastMode($0) }
-            )) {
-                HStack(spacing: 6) {
-                    Image(systemName: "bolt.fill")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(store.fastModeEnabled ? palette.warning : palette.fgMuted)
-                    Text(OrbitL10n.tr("Fast Mode"))
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(palette.fgPrimary)
+                Toggle(isOn: Binding(
+                    get: { store.fastModeEnabled },
+                    set: { store.setFastMode($0) }
+                )) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(store.fastModeEnabled ? palette.warning : palette.fgMuted)
+                        Text(OrbitL10n.tr("Fast Mode"))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(palette.fgPrimary)
+                    }
                 }
+                .toggleStyle(.switch)
+                .tint(palette.warning)
+                .padding(.horizontal, 16)
             }
-            .toggleStyle(.switch)
-            .tint(palette.warning)
-            .padding(.horizontal, 16)
 
             if let row = activeRowForThinking, !row.thinkingOptions.isEmpty {
                 OrbitHairline()
@@ -235,9 +310,7 @@ struct ModelPickerPopoverView: View {
 
     private var providerHeaderRow: some View {
         HStack(spacing: 6) {
-            if !showAgentSwitcher {
-                OrbitProviderIcon(provider: effectiveBrowsedProvider, size: 14)
-            }
+            OrbitProviderIcon(provider: effectiveBrowsedProvider, size: 14)
 
             Text(OrbitFormatters.providerLabel(effectiveBrowsedProvider))
                 .font(.system(size: 12, weight: .medium))
@@ -257,7 +330,7 @@ struct ModelPickerPopoverView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Refresh Model Catalog")
+            .accessibilityLabel(OrbitL10n.tr("Refresh Model Catalog"))
         }
         .frame(height: 24)
         .padding(.horizontal, 10)
@@ -345,7 +418,7 @@ struct ModelPickerPopoverView: View {
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Text("Thinking")
+                Text(OrbitL10n.tr("Thinking"))
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(palette.fgMuted)
 
@@ -361,16 +434,18 @@ struct ModelPickerPopoverView: View {
             .padding(.horizontal, 10)
 
             if options.count <= 5 {
-                Picker("Thinking", selection: effortBinding) {
+                Picker(OrbitL10n.tr("Thinking"), selection: effortBinding) {
                     ForEach(options, id: \.effort) { opt in
                         Text(thinkingSegmentTitle(for: opt, compact: useCompactSegmentLabel))
+                            .accessibilityLabel(formatEffortLabel(effort: opt.effort))
                             .tag(opt.effort)
                     }
                 }
                 .pickerStyle(.segmented)
+                .accessibilityLabel(OrbitL10n.tr("Thinking"))
             } else {
                 Menu {
-                    Picker("Thinking", selection: effortBinding) {
+                    Picker(OrbitL10n.tr("Thinking"), selection: effortBinding) {
                         ForEach(options, id: \.effort) { opt in
                             Text(thinkingSegmentTitle(for: opt, compact: false))
                                 .tag(opt.effort)

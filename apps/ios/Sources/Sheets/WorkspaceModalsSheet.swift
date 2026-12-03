@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Modal sheets for spawning a Mission Workspace Peer (`+ Peer`) and creating a Curated Mission Workspace.
+/// Modal sheets for spawning a Mission Workspace Peer (`+ Peer`), creating a Workspace v2
+/// (local or git worktree: branchOff / checkoutBranch / checkoutPr), and Worktree Handoff.
 struct SpawnPeerSheet: View {
     @ObservedObject var store: OrbitIosStore
     let workspaceId: String
@@ -21,7 +22,7 @@ struct SpawnPeerSheet: View {
 
     private var workspaceTitle: String {
         store.currentHostDetail?.workspaces.first(where: { $0.workspaceId == workspaceId })?.title
-            ?? "Mission Workspace"
+            ?? OrbitL10n.tr("Mission Workspace")
     }
 
     private var workspaceCwd: String? {
@@ -43,15 +44,15 @@ struct SpawnPeerSheet: View {
                 VStack(alignment: .leading, spacing: OrbitSpacing.lg) {
                     // Quick 1-Tap Presets
                     VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-                        Text("Quick Presets")
+                        Text(OrbitL10n.tr("Quick Presets"))
                             .font(OrbitTypography.meta(.semibold))
                             .foregroundStyle(palette.fgMuted)
                             .padding(.horizontal, 4)
 
                         HStack(spacing: OrbitSpacing.sm) {
                             presetCard(
-                                title: "Code Reviewer",
-                                subtitle: "Read-only second opinion",
+                                title: OrbitL10n.tr("Code Reviewer"),
+                                subtitle: OrbitL10n.tr("Read-only second opinion"),
                                 icon: "doc.text.magnifyingglass",
                                 tint: palette.accentViolet
                             ) {
@@ -62,14 +63,14 @@ struct SpawnPeerSheet: View {
                             }
 
                             presetCard(
-                                title: "Worktree Worker",
-                                subtitle: "Parallel isolated branch",
+                                title: OrbitL10n.tr("Worktree Worker"),
+                                subtitle: OrbitL10n.tr("Parallel isolated branch"),
                                 icon: "arrow.triangle.branch",
                                 tint: palette.accentSky
                             ) {
                                 handle = "worker"
                                 mode = inheritedPeerMode
-                                useWorktree = true
+                                useWorktree = isWorkspaceGitRepo
                                 prompt = "Read BOARD.md and pick up the next independent task on an isolated git worktree."
                             }
                         }
@@ -78,10 +79,10 @@ struct SpawnPeerSheet: View {
                     // Configuration Form
                     VStack(spacing: 0) {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("Peer Handle (optional)")
+                            Text(OrbitL10n.tr("Peer Handle (optional)"))
                                 .font(OrbitTypography.meta(.medium))
                                 .foregroundStyle(palette.fgSecondary)
-                            TextField("e.g. reviewer, backend, tester", text: $handle)
+                            TextField(OrbitL10n.tr("e.g. reviewer, backend, tester"), text: $handle)
                                 .font(OrbitTypography.subhead(.regular))
                                 .foregroundStyle(palette.fgPrimary)
                                 .textInputAutocapitalization(.never)
@@ -92,14 +93,14 @@ struct SpawnPeerSheet: View {
                         OrbitHairline().padding(.leading, OrbitSpacing.md)
 
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Provider")
+                            Text(OrbitL10n.tr("Provider"))
                                 .font(OrbitTypography.meta(.medium))
                                 .foregroundStyle(palette.fgSecondary)
                             HStack(spacing: 6) {
                                 ForEach(availableProviders, id: \.self) { prov in
                                     let selected = provider == prov
                                     Button {
-                                        store.hapticLight()
+                                        OrbitHaptics.trigger(.selection)
                                         provider = prov
                                     } label: {
                                         HStack(spacing: 5) {
@@ -128,13 +129,13 @@ struct SpawnPeerSheet: View {
                         OrbitHairline().padding(.leading, OrbitSpacing.md)
 
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Access Permissions")
+                            Text(OrbitL10n.tr("Access Permissions"))
                                 .font(OrbitTypography.meta(.medium))
                                 .foregroundStyle(palette.fgSecondary)
                             HStack(spacing: 6) {
-                                modeChip(.default, label: "Always Ask")
-                                modeChip(.acceptEdits, label: "Accept Edits")
-                                modeChip(.fullAccess, label: "Full Access")
+                                modeChip(.default, label: OrbitL10n.tr("Always Ask"))
+                                modeChip(.acceptEdits, label: OrbitL10n.tr("Accept Edits"))
+                                modeChip(.fullAccess, label: OrbitL10n.tr("Full Access"))
                             }
                         }
                         .padding(OrbitSpacing.md)
@@ -143,13 +144,13 @@ struct SpawnPeerSheet: View {
 
                         Toggle(isOn: $useWorktree) {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Isolated Git Worktree")
+                                Text(OrbitL10n.tr("Isolated Git Worktree"))
                                     .font(OrbitTypography.subhead(.medium))
                                     .foregroundStyle(isWorkspaceGitRepo ? palette.fgPrimary : palette.fgMuted)
                                 Text(
                                     isWorkspaceGitRepo
-                                        ? "Run peer on its own branch to avoid file conflicts"
-                                        : "Git repository required for isolated worktrees"
+                                        ? OrbitL10n.tr("Run peer on its own branch to avoid file conflicts")
+                                        : OrbitL10n.tr("Git repository required for isolated worktrees")
                                 )
                                 .font(OrbitTypography.meta(.regular))
                                 .foregroundStyle(palette.fgMuted)
@@ -162,7 +163,7 @@ struct SpawnPeerSheet: View {
                         OrbitHairline().padding(.leading, OrbitSpacing.md)
 
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("Initial Task Prompt")
+                            Text(OrbitL10n.tr("Initial Task Prompt"))
                                 .font(OrbitTypography.meta(.medium))
                                 .foregroundStyle(palette.fgSecondary)
                             TextEditor(text: $prompt)
@@ -176,12 +177,7 @@ struct SpawnPeerSheet: View {
                         }
                         .padding(OrbitSpacing.md)
                     }
-                    .background(palette.elevated)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(palette.hairline, lineWidth: 0.5)
-                    )
+                    .orbitGroupedInsetCard(cornerRadius: 14)
 
                     Button {
                         let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -202,7 +198,7 @@ struct SpawnPeerSheet: View {
                         )
                         dismiss()
                     } label: {
-                        Text("Spawn Peer in \(workspaceTitle)")
+                        Text(OrbitL10n.fmt("Spawn Peer in %@", workspaceTitle))
                             .font(OrbitTypography.subhead(.semibold))
                             .foregroundStyle(palette.onPrimary)
                             .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
@@ -210,7 +206,7 @@ struct SpawnPeerSheet: View {
                                 prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                     ? palette.fgMuted.opacity(0.35)
                                     : palette.primary,
-                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                in: Capsule()
                             )
                     }
                     .buttonStyle(.plain)
@@ -219,12 +215,13 @@ struct SpawnPeerSheet: View {
                 .padding(.horizontal, OrbitSpacing.lg)
                 .padding(.vertical, OrbitSpacing.md)
             }
-            .background((palette.isDark ? palette.canvas : palette.drawer).ignoresSafeArea())
-            .navigationTitle("Add Workspace Peer")
+            .scrollDismissesKeyboard(.interactively)
+            .background(palette.groupedCanvas.ignoresSafeArea())
+            .navigationTitle(OrbitL10n.tr("Add Workspace Peer"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel") { dismiss() }
+                    Button(OrbitL10n.tr("Cancel")) { dismiss() }
                         .foregroundStyle(palette.fgSecondary)
                 }
             }
@@ -246,7 +243,7 @@ struct SpawnPeerSheet: View {
         action: @escaping () -> Void
     ) -> some View {
         Button {
-            store.hapticLight()
+            OrbitHaptics.trigger(.selection)
             action()
         } label: {
             VStack(alignment: .leading, spacing: 6) {
@@ -264,12 +261,7 @@ struct SpawnPeerSheet: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(OrbitSpacing.md)
-            .background(palette.elevated)
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(palette.hairline, lineWidth: 0.5)
-            )
+            .orbitGroupedInsetCard(cornerRadius: 14)
         }
         .buttonStyle(.plain)
     }
@@ -277,7 +269,7 @@ struct SpawnPeerSheet: View {
     private func modeChip(_ target: FfiSessionMode, label: String) -> some View {
         let selected = OrbitFormatters.normalizePermissionMode(mode) == target
         return Button {
-            store.hapticLight()
+            OrbitHaptics.trigger(.selection)
             mode = target
         } label: {
             Text(label)
@@ -293,6 +285,8 @@ struct SpawnPeerSheet: View {
     }
 }
 
+// MARK: - Workspace v2 Creation Sheet (Local & Worktree: branchOff / checkoutBranch / checkoutPr, H-46)
+
 struct CreateWorkspaceSheet: View {
     @ObservedObject var store: OrbitIosStore
     let projectRoot: String
@@ -305,116 +299,338 @@ struct CreateWorkspaceSheet: View {
 
     @State private var title: String = ""
     @State private var missionGoal: String = ""
-    @State private var useWorktree: Bool = false
+    @State private var isolation: FfiWorkspaceIsolation = .local
+    @State private var worktreeMode: FfiWorktreeCreateMode = .branchOff
+    @State private var branchInput: String = ""
+    @State private var baseRefInput: String = ""
+    @State private var prNumberInput: String = ""
+    @State private var isCreating: Bool = false
+    @State private var errorMessage: String? = nil
+
+    private var parsedPrNumber: UInt32? {
+        let clean = prNumberInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, let num = UInt32(clean), num > 0 else { return nil }
+        return num
+    }
+
+    private var canSubmit: Bool {
+        guard !isCreating else { return false }
+        if moveAgentId != nil {
+            return !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if isolation == .worktree {
+            switch worktreeMode {
+            case .branchOff:
+                return true
+            case .checkoutBranch:
+                return !branchInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            case .checkoutPr:
+                return parsedPrNumber != nil
+            }
+        }
+        return !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: OrbitSpacing.lg) {
+                    if let err = errorMessage, !err.isEmpty {
+                        HStack(spacing: OrbitSpacing.sm) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(palette.danger)
+                            Text(err)
+                                .font(OrbitTypography.meta(.medium))
+                                .foregroundStyle(palette.danger)
+                            Spacer()
+                        }
+                        .padding(OrbitSpacing.md)
+                        .background(palette.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+
                     VStack(spacing: 0) {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("Workspace Title")
+                            Text(moveAgentId != nil ? OrbitL10n.tr("Workspace Title") : OrbitL10n.tr("Workspace Title (optional for worktrees)"))
                                 .font(OrbitTypography.meta(.medium))
                                 .foregroundStyle(palette.fgSecondary)
-                            TextField("e.g. iOS UI Parity & v0.7.3 Release", text: $title)
+                            TextField(OrbitL10n.tr("e.g. iOS UI Parity & Release"), text: $title)
                                 .font(OrbitTypography.subhead(.regular))
                                 .foregroundStyle(palette.fgPrimary)
                         }
                         .padding(OrbitSpacing.md)
 
-                        OrbitHairline().padding(.leading, OrbitSpacing.md)
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Mission Goal (optional)")
-                                .font(OrbitTypography.meta(.medium))
-                                .foregroundStyle(palette.fgSecondary)
-                            TextField("Shared objective visible on BOARD.md", text: $missionGoal, axis: .vertical)
-                                .lineLimit(2...4)
-                                .font(OrbitTypography.subhead(.regular))
-                                .foregroundStyle(palette.fgPrimary)
-                        }
-                        .padding(OrbitSpacing.md)
-
-                        if moveAgentId == nil {
+                        if moveAgentId != nil {
                             OrbitHairline().padding(.leading, OrbitSpacing.md)
-                            Toggle(isOn: $useWorktree) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Create Git Worktree")
-                                        .font(OrbitTypography.subhead(.medium))
-                                        .foregroundStyle(isGitRepo ? palette.fgPrimary : palette.fgMuted)
-                                    Text(
-                                        isGitRepo
-                                            ? "Isolate workspace files on a dedicated branch"
-                                            : "Git repository required to create a worktree"
-                                    )
-                                    .font(OrbitTypography.meta(.regular))
-                                    .foregroundStyle(palette.fgMuted)
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(OrbitL10n.tr("Mission Goal (optional)"))
+                                    .font(OrbitTypography.meta(.medium))
+                                    .foregroundStyle(palette.fgSecondary)
+                                TextField(OrbitL10n.tr("Shared objective visible on BOARD.md"), text: $missionGoal, axis: .vertical)
+                                    .lineLimit(2...4)
+                                    .font(OrbitTypography.subhead(.regular))
+                                    .foregroundStyle(palette.fgPrimary)
+                            }
+                            .padding(OrbitSpacing.md)
+                        } else {
+                            OrbitHairline().padding(.leading, OrbitSpacing.md)
+
+                            VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+                                Text(OrbitL10n.tr("Workspace Mode"))
+                                    .font(OrbitTypography.meta(.medium))
+                                    .foregroundStyle(palette.fgSecondary)
+
+                                Picker(OrbitL10n.tr("Isolation"), selection: $isolation) {
+                                    Text(OrbitL10n.tr("Local")).tag(FfiWorkspaceIsolation.local)
+                                    Text(OrbitL10n.tr("Git Worktree")).tag(FfiWorkspaceIsolation.worktree)
+                                }
+                                .pickerStyle(.segmented)
+                                .disabled(!isGitRepo)
+
+                                if !isGitRepo {
+                                    Text(OrbitL10n.tr("Git repository required to create an isolated worktree."))
+                                        .font(OrbitTypography.meta(.regular))
+                                        .foregroundStyle(palette.fgMuted)
                                 }
                             }
-                            .tint(palette.direct)
-                            .disabled(!isGitRepo)
                             .padding(OrbitSpacing.md)
+
+                            if isolation == .worktree && isGitRepo {
+                                OrbitHairline().padding(.leading, OrbitSpacing.md)
+
+                                VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+                                    Text(OrbitL10n.tr("Worktree Source"))
+                                        .font(OrbitTypography.meta(.medium))
+                                        .foregroundStyle(palette.fgSecondary)
+
+                                    Picker(OrbitL10n.tr("Worktree Mode"), selection: $worktreeMode) {
+                                        Text(OrbitL10n.tr("New Branch")).tag(FfiWorktreeCreateMode.branchOff)
+                                        Text(OrbitL10n.tr("Branch")).tag(FfiWorktreeCreateMode.checkoutBranch)
+                                        Text(OrbitL10n.tr("PR")).tag(FfiWorktreeCreateMode.checkoutPr)
+                                    }
+                                    .pickerStyle(.segmented)
+
+                                    if worktreeMode == .checkoutPr {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(OrbitL10n.tr("Pull Request Number"))
+                                                .font(OrbitTypography.meta(.medium))
+                                                .foregroundStyle(palette.fgSecondary)
+                                            TextField("e.g. 142", text: $prNumberInput)
+                                                .font(OrbitTypography.code(.regular))
+                                                .foregroundStyle(palette.fgPrimary)
+                                                .keyboardType(.numberPad)
+                                                .padding(.horizontal, 10)
+                                                .frame(height: 38)
+                                                .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        }
+                                    } else {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(
+                                                worktreeMode == .checkoutBranch
+                                                    ? OrbitL10n.tr("Existing Branch Name")
+                                                    : OrbitL10n.tr("Branch Name (optional)")
+                                            )
+                                            .font(OrbitTypography.meta(.medium))
+                                            .foregroundStyle(palette.fgSecondary)
+                                            TextField("feat/my-branch", text: $branchInput)
+                                                .font(OrbitTypography.code(.regular))
+                                                .foregroundStyle(palette.fgPrimary)
+                                                .textInputAutocapitalization(.never)
+                                                .autocorrectionDisabled()
+                                                .padding(.horizontal, 10)
+                                                .frame(height: 38)
+                                                .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        }
+
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(OrbitL10n.tr("Base Ref (optional)"))
+                                                .font(OrbitTypography.meta(.medium))
+                                                .foregroundStyle(palette.fgSecondary)
+                                            TextField("main", text: $baseRefInput)
+                                                .font(OrbitTypography.code(.regular))
+                                                .foregroundStyle(palette.fgPrimary)
+                                                .textInputAutocapitalization(.never)
+                                                .autocorrectionDisabled()
+                                                .padding(.horizontal, 10)
+                                                .frame(height: 38)
+                                                .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        }
+                                    }
+                                }
+                                .padding(OrbitSpacing.md)
+                            }
                         }
                     }
-                    .background(palette.elevated)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(palette.hairline, lineWidth: 0.5)
-                    )
+                    .orbitGroupedInsetCard(cornerRadius: 14)
 
-                    Text("Project: \(projectName) (\(OrbitFormatters.compactPath(projectRoot)))")
+                    Text("\(OrbitL10n.tr("Project")): \(projectName) (\(OrbitFormatters.compactPath(projectRoot)))")
                         .font(OrbitTypography.meta(.regular))
                         .foregroundStyle(palette.fgMuted)
                         .padding(.horizontal, 4)
 
                     Button {
-                        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !clean.isEmpty else { return }
-                        let allowWorktree = moveAgentId == nil
-                            && OrbitComposerLogic.canCreateWorktreeSession(
-                                isWorktreeMode: useWorktree,
-                                isGitRepo: isGitRepo
-                            )
-                            && useWorktree
-                        store.createMissionWorkspace(
-                            sourceCwd: projectRoot,
-                            title: clean,
-                            missionGoal: missionGoal,
-                            useWorktree: allowWorktree,
-                            moveAgentId: moveAgentId
-                        )
-                        dismiss()
+                        submitCreate()
                     } label: {
-                        Text(moveAgentId != nil ? "Create & Move Session" : "Create Mission Workspace")
-                            .font(OrbitTypography.subhead(.semibold))
-                            .foregroundStyle(palette.onPrimary)
-                            .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
-                            .background(
-                                title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                    ? palette.fgMuted.opacity(0.35)
-                                    : palette.primary,
-                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        HStack(spacing: OrbitSpacing.xs) {
+                            if isCreating {
+                                OrbitSpinnerRingView(color: palette.onPrimary, size: 14)
+                            }
+                            Text(
+                                moveAgentId != nil
+                                    ? OrbitL10n.tr("Create & Move Session")
+                                    : OrbitL10n.tr("Create Workspace")
                             )
+                            .font(OrbitTypography.subhead(.semibold))
+                        }
+                        .foregroundStyle(palette.onPrimary)
+                        .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
+                        .background(
+                            canSubmit ? palette.primary : palette.fgMuted.opacity(0.35),
+                            in: Capsule()
+                        )
                     }
                     .buttonStyle(.plain)
-                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!canSubmit)
                 }
                 .padding(.horizontal, OrbitSpacing.lg)
                 .padding(.vertical, OrbitSpacing.md)
             }
-        .scrollDismissesKeyboard(.interactively)
-        .background((palette.isDark ? palette.canvas : palette.drawer).ignoresSafeArea())
-        .navigationTitle("New Workspace")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                Button("Cancel") { dismiss() }
-                    .foregroundStyle(palette.fgSecondary)
+            .scrollDismissesKeyboard(.interactively)
+            .background(palette.groupedCanvas.ignoresSafeArea())
+            .navigationTitle(OrbitL10n.tr("New Workspace"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(OrbitL10n.tr("Cancel")) { dismiss() }
+                        .foregroundStyle(palette.fgSecondary)
+                }
+            }
+            .onAppear {
+                if !isGitRepo {
+                    isolation = .local
+                }
             }
         }
+    }
+
+    private func submitCreate() {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Preserve existing create-and-move session flow when `moveAgentId != nil`
+        if let moveId = moveAgentId {
+            guard !cleanTitle.isEmpty else { return }
+            store.createMissionWorkspace(
+                sourceCwd: projectRoot,
+                title: cleanTitle,
+                missionGoal: missionGoal,
+                useWorktree: false,
+                moveAgentId: moveId
+            )
+            dismiss()
+            return
+        }
+
+        guard let scope = store.captureHostScope() else {
+            errorMessage = OrbitL10n.tr("No host connected")
+            return
+        }
+
+        let effectiveIsolation: FfiWorkspaceIsolation = isGitRepo ? isolation : .local
+        let effectiveMode: FfiWorktreeCreateMode = (effectiveIsolation == .worktree) ? worktreeMode : .branchOff
+        let cleanBranch = branchInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanBaseRef = baseRefInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prNum = (effectiveIsolation == .worktree && effectiveMode == .checkoutPr) ? parsedPrNumber : nil
+
+        isCreating = true
+        errorMessage = nil
+
+        Task {
+            defer { isCreating = false }
+            let outcome = await store.createWorkspaceV2(
+                hostId: scope.hostId,
+                sourceCwd: projectRoot,
+                title: cleanTitle.isEmpty ? nil : cleanTitle,
+                isolation: effectiveIsolation,
+                worktreeMode: effectiveMode,
+                worktreeBranch: (effectiveIsolation == .worktree && !cleanBranch.isEmpty) ? cleanBranch : nil,
+                baseRef: (effectiveIsolation == .worktree && !cleanBaseRef.isEmpty) ? cleanBaseRef : nil,
+                prNumber: prNum
+            )
+            guard store.isScopeCurrent(scope) else { return }
+
+            switch outcome {
+            case .stale:
+                return
+            case let .failure(err):
+                errorMessage = err
+                OrbitHaptics.trigger(.warning)
+            case .success:
+                OrbitHaptics.trigger(.success)
+                store.reloadHostDetail(scope.hostId)
+                let label = cleanTitle.isEmpty ? projectName : cleanTitle
+                store.showToast(OrbitL10n.fmt("Created workspace \"%@\"", label))
+                dismiss()
+            }
         }
     }
+}
+
+// MARK: - Worktree Handoff Preview & Execute Sheet (H-44, H-47, H-59)
+
+private struct WorktreeHandoffGuardState: Equatable {
+    let hasConflicts: Bool
+    let hasHardBlocker: Bool
+    let hasUntrackedConflict: Bool
+    let canOfferThreeWay: Bool
+    let hasTransferableWork: Bool
+    let canExecute: Bool
+}
+
+/// Exact parity with HarmonyOS `evaluateWorktreeHandoffGuards` & Android `WorktreeHandoffSheet.kt`:
+/// - Hard blocker (`!canApplyCleanly && conflicts.isEmpty`) always blocks execution.
+/// - Untracked file conflicts cannot be resolved by `--3way`.
+/// - Tracked conflicts with no hard blocker require explicit user opt-in to `--3way`.
+private func evaluateWorktreeHandoffGuards(
+    preview: FfiWorktreeHandoffPreview?,
+    direction: FfiWorktreeHandoffDirection,
+    includeCommitted: Bool,
+    allowThreeWayConflicts: Bool,
+    isLoading: Bool,
+    isExecuting: Bool
+) -> WorktreeHandoffGuardState {
+    guard let preview else {
+        return WorktreeHandoffGuardState(
+            hasConflicts: false,
+            hasHardBlocker: false,
+            hasUntrackedConflict: false,
+            canOfferThreeWay: false,
+            hasTransferableWork: false,
+            canExecute: false
+        )
+    }
+    let hasConflicts = !preview.conflicts.isEmpty
+    let hasHardBlocker = !preview.canApplyCleanly && preview.conflicts.isEmpty
+    let hasUntrackedConflict = preview.files.contains { $0.isUntracked && $0.hasConflict }
+    let canOfferThreeWay = hasConflicts && !hasUntrackedConflict && !hasHardBlocker
+    let creatingNewWorktree = direction == .localToWorktree
+    let hasTransferableWork = !preview.files.isEmpty
+        || (includeCommitted && preview.commitCount > 0)
+        || creatingNewWorktree
+    let canExecute = !isLoading
+        && !isExecuting
+        && !hasHardBlocker
+        && !hasUntrackedConflict
+        && hasTransferableWork
+        && (!hasConflicts || (canOfferThreeWay && allowThreeWayConflicts))
+    return WorktreeHandoffGuardState(
+        hasConflicts: hasConflicts,
+        hasHardBlocker: hasHardBlocker,
+        hasUntrackedConflict: hasUntrackedConflict,
+        canOfferThreeWay: canOfferThreeWay,
+        hasTransferableWork: hasTransferableWork,
+        canExecute: canExecute
+    )
 }
 
 struct WorktreeHandoffSheet: View {
@@ -427,11 +643,15 @@ struct WorktreeHandoffSheet: View {
     @State private var direction: FfiWorktreeHandoffDirection = .worktreeToLocal
     @State private var mode: FfiWorktreeHandoffMode = .apply
     @State private var includeCommitted: Bool = true
+    @State private var allowThreeWayConflicts: Bool = false
+    @State private var branchInput: String = ""
     @State private var selectedSourceAgentId: String? = nil
     @State private var preview: FfiWorktreeHandoffPreview? = nil
     @State private var isLoading: Bool = false
     @State private var isExecuting: Bool = false
     @State private var errorMessage: String? = nil
+    @State private var previewGeneration: UInt64 = 0
+    @State private var hasInitializedDefaults: Bool = false
 
     private var workspace: FfiWorkspaceSummary? {
         store.currentHostDetail?.workspaces.first(where: { $0.workspaceId == workspaceId })
@@ -456,16 +676,50 @@ struct WorktreeHandoffSheet: View {
         return nil
     }
 
+    private var guards: WorktreeHandoffGuardState {
+        evaluateWorktreeHandoffGuards(
+            preview: preview,
+            direction: direction,
+            includeCommitted: includeCommitted,
+            allowThreeWayConflicts: allowThreeWayConflicts,
+            isLoading: isLoading,
+            isExecuting: isExecuting
+        )
+    }
+
+    private struct PreviewRequestKey: Equatable {
+        let initialized: Bool
+        let hostId: String
+        let hostEpoch: UInt64
+        let workspaceId: String
+        let sourceAgentId: String
+        let direction: FfiWorktreeHandoffDirection
+        let includeCommitted: Bool
+    }
+
+    private var previewRequestKey: PreviewRequestKey {
+        PreviewRequestKey(
+            initialized: hasInitializedDefaults,
+            hostId: store.selectedHostId ?? "",
+            hostEpoch: store.hostSelectionEpoch,
+            workspaceId: workspaceId,
+            sourceAgentId: effectiveSourceAgentId ?? "",
+            direction: direction,
+            includeCommitted: includeCommitted
+        )
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: OrbitSpacing.lg) {
                     VStack(spacing: 0) {
-                        Picker("Direction", selection: $direction) {
-                            Text("Worktree → Local").tag(FfiWorktreeHandoffDirection.worktreeToLocal)
-                            Text("Local → Worktree").tag(FfiWorktreeHandoffDirection.localToWorktree)
+                        Picker(OrbitL10n.tr("Direction"), selection: $direction) {
+                            Text(OrbitL10n.tr("Worktree → Local")).tag(FfiWorktreeHandoffDirection.worktreeToLocal)
+                            Text(OrbitL10n.tr("Local → Worktree")).tag(FfiWorktreeHandoffDirection.localToWorktree)
                         }
                         .pickerStyle(.segmented)
+                        .disabled(isExecuting)
                         .padding(OrbitSpacing.md)
 
                         if direction == .worktreeToLocal,
@@ -476,144 +730,270 @@ struct WorktreeHandoffSheet: View {
 
                         OrbitHairline().padding(.leading, OrbitSpacing.md)
 
-                        Picker("Mode", selection: $mode) {
-                            Text("Apply Copy").tag(FfiWorktreeHandoffMode.apply)
-                            Text("Move & Clean").tag(FfiWorktreeHandoffMode.move)
+                        Picker(OrbitL10n.tr("Mode"), selection: $mode) {
+                            Text(OrbitL10n.tr("Apply Copy")).tag(FfiWorktreeHandoffMode.apply)
+                            Text(OrbitL10n.tr("Move & Clean")).tag(FfiWorktreeHandoffMode.move)
                         }
                         .pickerStyle(.segmented)
+                        .disabled(isExecuting)
                         .padding(OrbitSpacing.md)
 
                         OrbitHairline().padding(.leading, OrbitSpacing.md)
 
-                        Toggle("Include Committed Branch Changes", isOn: $includeCommitted)
+                        Toggle(OrbitL10n.tr("Include Committed Branch Changes"), isOn: $includeCommitted)
                             .font(OrbitTypography.subhead(.regular))
                             .tint(palette.direct)
+                            .disabled(isExecuting)
                             .padding(OrbitSpacing.md)
+
+                        if direction == .localToWorktree {
+                            OrbitHairline().padding(.leading, OrbitSpacing.md)
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(OrbitL10n.tr("Target Branch (optional)"))
+                                    .font(OrbitTypography.meta(.medium))
+                                    .foregroundStyle(palette.fgSecondary)
+                                TextField(OrbitL10n.tr("e.g. feat/handoff-branch"), text: $branchInput)
+                                    .font(OrbitTypography.code(.regular))
+                                    .foregroundStyle(palette.fgPrimary)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .disabled(isExecuting)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .background(palette.code, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            .strokeBorder(palette.hairline, lineWidth: 0.5)
+                                    )
+                            }
+                            .padding(OrbitSpacing.md)
+                        }
                     }
-                    .background(palette.elevated)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(palette.hairline, lineWidth: 0.5))
+                    .orbitGroupedInsetCard(cornerRadius: 14)
 
                     if let err = errorMessage {
-                        Text(err)
-                            .font(OrbitTypography.meta(.medium))
-                            .foregroundStyle(palette.danger)
-                            .padding(OrbitSpacing.md)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(palette.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        HStack(alignment: .top, spacing: OrbitSpacing.xs) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(palette.danger)
+                                .padding(.top, 1)
+                            Text(err)
+                                .font(OrbitTypography.meta(.medium))
+                                .foregroundStyle(palette.danger)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .padding(OrbitSpacing.md)
+                        .background(palette.danger.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
 
                     if isLoading {
                         HStack(spacing: OrbitSpacing.sm) {
                             OrbitSpinnerRingView(color: palette.primary, size: 15)
-                            Text("Analyzing git worktree changes…")
+                            Text(OrbitL10n.tr("Analyzing git worktree changes…"))
                                 .font(OrbitTypography.subhead(.regular))
                                 .foregroundStyle(palette.fgMuted)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, OrbitSpacing.lg)
                     } else if let preview {
-                        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-                            HStack {
-                                let count = preview.files.count
-                                Text("\(count) \(count == 1 ? "file" : "files") · +\(preview.totalInsertions) -\(preview.totalDeletions)")
-                                    .font(OrbitTypography.subhead(.semibold))
-                                    .foregroundStyle(palette.fgPrimary)
-                                Spacer()
-                                if let srcBr = preview.sourceBranch, let dstBr = preview.targetBranch {
-                                    Text("\(srcBr) → \(dstBr)")
-                                        .font(OrbitTypography.code(.regular))
-                                        .foregroundStyle(palette.fgMuted)
-                                }
-                            }
-
-                            if let warn = preview.warning, !warn.isEmpty {
-                                Text(warn)
-                                    .font(OrbitTypography.meta(.medium))
-                                    .foregroundStyle(palette.warning)
-                            }
-
-                            if !preview.conflicts.isEmpty {
-                                Text("Potential conflicts: \(preview.conflicts.joined(separator: ", "))")
-                                    .font(OrbitTypography.meta(.medium))
-                                    .foregroundStyle(palette.danger)
-                            }
-
-                            ForEach(preview.files.prefix(30), id: \.path) { file in
-                                HStack {
-                                    Text(file.path)
-                                        .font(OrbitTypography.code(.regular))
-                                        .foregroundStyle(palette.fgPrimary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    Spacer()
-                                    Text("+\(file.insertions) -\(file.deletions)")
-                                        .font(OrbitTypography.meta(.regular))
-                                        .foregroundStyle(palette.fgMuted)
-                                }
-                                .padding(.vertical, 2)
-                            }
-                        }
-                        .padding(OrbitSpacing.md)
-                        .background(palette.elevated)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(palette.hairline, lineWidth: 0.5))
+                        previewCard(preview)
                     }
 
                     Button {
                         runExecute()
                     } label: {
-                        HStack {
-                            if isExecuting { ProgressView().tint(palette.onPrimary) }
-                            Text(mode == .move ? "Move Changes & Handoff" : "Apply Changes")
+                        HStack(spacing: OrbitSpacing.xs) {
+                            if isExecuting {
+                                OrbitSpinnerRingView(color: palette.onPrimary, size: 14)
+                            }
+                            Text(mode == .move ? OrbitL10n.tr("Move Changes & Handoff") : OrbitL10n.tr("Apply Changes"))
                                 .font(OrbitTypography.subhead(.semibold))
                         }
                         .foregroundStyle(palette.onPrimary)
                         .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
                         .background(
-                            (isExecuting || isLoading || (preview?.files.isEmpty ?? true))
-                                ? palette.fgMuted.opacity(0.4)
-                                : palette.primary,
-                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            guards.canExecute
+                                ? palette.primary
+                                : palette.fgMuted.opacity(0.4),
+                            in: Capsule()
                         )
                     }
                     .buttonStyle(.plain)
-                    .disabled(isExecuting || isLoading || (preview?.files.isEmpty ?? true))
+                    .disabled(!guards.canExecute)
                 }
                 .padding(.horizontal, OrbitSpacing.lg)
                 .padding(.vertical, OrbitSpacing.md)
             }
-            .background((palette.isDark ? palette.canvas : palette.drawer).ignoresSafeArea())
-            .navigationTitle("Worktree Handoff")
+            .refreshable {
+                OrbitHaptics.trigger(.selection)
+                await OrbitSettingsRefreshHelper.settle {
+                    await loadPreviewAsync()
+                }
+            }
+            .background(palette.groupedCanvas.ignoresSafeArea())
+            .navigationTitle(OrbitL10n.tr("Worktree Handoff"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button(OrbitL10n.tr("Cancel")) { dismiss() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        loadPreview()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
+                        .foregroundStyle(palette.fgSecondary)
+                        .disabled(isExecuting)
                 }
             }
             .onAppear {
-                if selectedSourceAgentId == nil {
+                if !hasInitializedDefaults {
                     if let active = store.activeAgent,
                        active.workspaceId == workspaceId,
                        worktreePeers.contains(where: { $0.agentId == active.agentId }) {
                         selectedSourceAgentId = active.agentId
                     } else if workspace?.isWorktree != true {
-                        selectedSourceAgentId = worktreePeers.first?.agentId
+                        if let firstPeer = worktreePeers.first {
+                            selectedSourceAgentId = firstPeer.agentId
+                        } else {
+                            direction = .localToWorktree
+                        }
+                    }
+                    hasInitializedDefaults = true
+                }
+            }
+            .onChange(of: store.hostSelectionEpoch) { _ in
+                previewGeneration &+= 1
+                preview = nil
+                errorMessage = nil
+                allowThreeWayConflicts = false
+            }
+            .task(id: previewRequestKey) {
+                guard hasInitializedDefaults else { return }
+                await loadPreviewAsync()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func previewCard(_ preview: FfiWorktreeHandoffPreview) -> some View {
+        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+            HStack(spacing: OrbitSpacing.xs) {
+                let count = preview.files.count
+                let commitPart = preview.commitCount > 0 ? "\(preview.commitCount) \(preview.commitCount == 1 ? OrbitL10n.tr("commit") : OrbitL10n.tr("commits")) · " : ""
+                Text("\(commitPart)\(count) \(count == 1 ? OrbitL10n.tr("file") : OrbitL10n.tr("files")) · +\(preview.totalInsertions) -\(preview.totalDeletions)")
+                    .font(OrbitTypography.subhead(.semibold))
+                    .foregroundStyle(palette.fgPrimary)
+                Spacer(minLength: 4)
+                if let srcBr = preview.sourceBranch, let dstBr = preview.targetBranch {
+                    Text("\(srcBr) → \(dstBr)")
+                        .font(OrbitTypography.code(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            if guards.hasHardBlocker {
+                handoffStatusBanner(
+                    icon: "xmark.octagon.fill",
+                    text: OrbitL10n.tr("Cannot apply cleanly to target workspace. Resolve target blocker before handoff."),
+                    tint: palette.danger
+                )
+            } else if guards.hasUntrackedConflict {
+                handoffStatusBanner(
+                    icon: "exclamationmark.triangle.fill",
+                    text: "\(OrbitL10n.tr("Untracked file conflicts cannot be merged with --3way")): \(preview.conflicts.joined(separator: ", "))",
+                    tint: palette.danger
+                )
+            } else if guards.hasConflicts {
+                VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+                    Text("\(OrbitL10n.tr("Potential conflicts")) (\(preview.conflicts.count)): \(preview.conflicts.joined(separator: ", "))")
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.danger)
+
+                    if guards.canOfferThreeWay {
+                        Toggle(isOn: $allowThreeWayConflicts) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(OrbitL10n.tr("Allow 3-way conflict markers (--3way)"))
+                                    .font(OrbitTypography.meta(.semibold))
+                                    .foregroundStyle(palette.fgPrimary)
+                                Text(OrbitL10n.tr("Write git conflict markers into conflicting tracked files instead of aborting."))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(palette.fgMuted)
+                            }
+                        }
+                        .tint(palette.danger)
+                        .disabled(isExecuting)
                     }
                 }
-                loadPreview()
+                .padding(OrbitSpacing.sm)
+                .background(palette.danger.opacity(palette.isDark ? 0.16 : 0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else if preview.canApplyCleanly && guards.hasTransferableWork {
+                handoffStatusBanner(
+                    icon: "checkmark.circle.fill",
+                    text: OrbitL10n.tr("Ready to apply cleanly with automatic backup ref."),
+                    tint: palette.direct
+                )
+            } else {
+                Text(OrbitL10n.tr("No transferable changes found for the selected options."))
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(palette.fgMuted)
             }
-            .onChange(of: direction) { _ in loadPreview() }
-            .onChange(of: includeCommitted) { _ in loadPreview() }
-            .onChange(of: selectedSourceAgentId) { _ in loadPreview() }
+
+            if preview.targetDirty {
+                Text(OrbitL10n.tr("Target workspace has uncommitted changes; a safety backup ref will be recorded before applying."))
+                    .font(OrbitTypography.meta(.medium))
+                    .foregroundStyle(palette.warning)
+            }
+
+            if let warn = preview.warning, !warn.isEmpty {
+                Text(warn)
+                    .font(OrbitTypography.meta(.medium))
+                    .foregroundStyle(palette.warning)
+            }
+
+            if !preview.files.isEmpty {
+                OrbitHairline()
+                ForEach(preview.files.prefix(30), id: \.path) { file in
+                    HStack(spacing: 6) {
+                        Text(file.status)
+                            .font(OrbitTypography.code(.semibold))
+                            .foregroundStyle(file.hasConflict ? palette.danger : palette.primary)
+                            .frame(width: 20, alignment: .leading)
+                        Text(file.path)
+                            .font(OrbitTypography.code(.regular))
+                            .foregroundStyle(file.hasConflict ? palette.danger : palette.fgPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        if file.insertions > 0 {
+                            Text("+\(file.insertions)")
+                                .font(OrbitTypography.meta(.medium))
+                                .foregroundStyle(palette.added)
+                        }
+                        if file.deletions > 0 {
+                            Text("-\(file.deletions)")
+                                .font(OrbitTypography.meta(.medium))
+                                .foregroundStyle(palette.removed)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
         }
+        .padding(OrbitSpacing.md)
+        .orbitGroupedInsetCard(cornerRadius: 14)
+    }
+
+    private func handoffStatusBanner(icon: String, text: String, tint: Color) -> some View {
+        HStack(alignment: .top, spacing: 7) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(tint)
+                .padding(.top, 1)
+            Text(text)
+                .font(OrbitTypography.meta(.medium))
+                .foregroundStyle(tint)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(OrbitSpacing.sm)
+        .background(tint.opacity(palette.isDark ? 0.16 : 0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     @ViewBuilder
@@ -622,20 +1002,20 @@ struct WorktreeHandoffSheet: View {
         OrbitHairline().padding(.leading, OrbitSpacing.md)
 
         HStack(spacing: OrbitSpacing.md) {
-            Text("Source Worktree")
+            Text(OrbitL10n.tr("Source Worktree"))
                 .font(OrbitTypography.subhead(.regular))
                 .foregroundStyle(palette.fgPrimary)
                 .fixedSize(horizontal: true, vertical: false)
             Spacer(minLength: OrbitSpacing.sm)
             Menu {
-                Picker("Source Worktree", selection: sourceAgentBinding) {
+                Picker(OrbitL10n.tr("Source Worktree"), selection: sourceAgentBinding) {
                     ForEach(worktreePeers, id: \.agentId) { peer in
                         Text(peerSourceLabel(peer)).tag(peer.agentId)
                     }
                 }
             } label: {
                 HStack(spacing: 4) {
-                    Text(activePeer.map(peerSourceLabel) ?? "Select worktree")
+                    Text(activePeer.map(peerSourceLabel) ?? OrbitL10n.tr("Select worktree"))
                         .font(OrbitTypography.subhead(.regular))
                         .foregroundStyle(palette.primary)
                         .lineLimit(1)
@@ -647,6 +1027,7 @@ struct WorktreeHandoffSheet: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .contentShape(Rectangle())
             }
+            .disabled(isExecuting)
         }
         .padding(.horizontal, OrbitSpacing.md)
         .padding(.vertical, 10)
@@ -668,45 +1049,79 @@ struct WorktreeHandoffSheet: View {
         return "\(prefix) · \(branch)"
     }
 
-    private func loadPreview() {
+    @MainActor
+    private func loadPreviewAsync() async {
+        guard let scope = store.captureHostScope(), !isExecuting else { return }
+        previewGeneration &+= 1
+        let expectedGen = previewGeneration
         isLoading = true
         errorMessage = nil
+        allowThreeWayConflicts = false
         let agentId = effectiveSourceAgentId
-        Task {
-            do {
-                let res = try await store.previewWorktreeHandoff(
-                    workspaceId: workspaceId,
-                    sourceAgentId: agentId,
-                    direction: direction,
-                    includeCommitted: includeCommitted
-                )
-                preview = res
-                isLoading = false
-            } catch {
-                errorMessage = OrbitErrorFormatter.humanize(error)
+        let currentDirection = direction
+        let currentIncludeCommitted = includeCommitted
+
+        defer {
+            if expectedGen == previewGeneration {
                 isLoading = false
             }
+        }
+
+        let outcome = await store.previewWorktreeHandoffScoped(
+            hostId: scope.hostId,
+            workspaceId: workspaceId,
+            sourceAgentId: agentId,
+            direction: currentDirection,
+            includeCommitted: currentIncludeCommitted
+        )
+        guard expectedGen == previewGeneration, !Task.isCancelled, store.isScopeCurrent(scope) else { return }
+        switch outcome {
+        case let .success(res):
+            preview = res
+        case let .failure(msg):
+            preview = nil
+            errorMessage = msg
+        case .stale:
+            break
         }
     }
 
     private func runExecute() {
+        guard let scope = store.captureHostScope(), guards.canExecute else { return }
+        // Invalidate any in-flight preview and freeze execution parameters
+        previewGeneration &+= 1
+        isLoading = false
         isExecuting = true
         errorMessage = nil
         let agentId = effectiveSourceAgentId
-        Task {
-            do {
-                _ = try await store.executeWorktreeHandoff(
-                    workspaceId: workspaceId,
-                    sourceAgentId: agentId,
-                    direction: direction,
-                    mode: mode,
-                    includeCommitted: includeCommitted
-                )
-                isExecuting = false
+        let currentDirection = direction
+        let currentMode = mode
+        let currentIncludeCommitted = includeCommitted
+        let cleanBranch = branchInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let frozenBranch = (currentDirection == .localToWorktree && !cleanBranch.isEmpty) ? cleanBranch : nil
+        let frozenAllowThreeWay = guards.canOfferThreeWay && allowThreeWayConflicts
+
+        Task { @MainActor in
+            defer { isExecuting = false }
+            let outcome = await store.executeWorktreeHandoffScoped(
+                hostId: scope.hostId,
+                workspaceId: workspaceId,
+                sourceAgentId: agentId,
+                direction: currentDirection,
+                mode: currentMode,
+                includeCommitted: currentIncludeCommitted,
+                branch: frozenBranch,
+                allowThreeWayConflicts: frozenAllowThreeWay
+            )
+            guard store.isScopeCurrent(scope) else { return }
+            switch outcome {
+            case .success:
                 dismiss()
-            } catch {
-                errorMessage = OrbitErrorFormatter.humanize(error)
-                isExecuting = false
+            case let .failure(msg):
+                errorMessage = msg
+                OrbitHaptics.trigger(.warning)
+            case .stale:
+                break
             }
         }
     }

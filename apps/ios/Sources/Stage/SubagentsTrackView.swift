@@ -11,12 +11,16 @@ struct SubagentApprovalBanner: View {
 
     var body: some View {
         if !pendingChildren.isEmpty && !store.isDraftNewSession {
+            let childAvatars = OrbitSubagentAvatarRoster.assign(seeds: pendingChildren.map(\.agentId))
             VStack(spacing: 6) {
                 ForEach(pendingChildren, id: \.agentId) { child in
                     HStack(spacing: OrbitSpacing.sm) {
-                        Circle()
-                            .fill(palette.warning)
-                            .frame(width: 7, height: 7)
+                        OrbitSubagentAvatarView(
+                            seed: child.agentId,
+                            size: 26,
+                            assetOverride: childAvatars[child.agentId],
+                            statusDotColor: palette.warning
+                        )
 
                         VStack(alignment: .leading, spacing: 1) {
                             Text(child.title.isEmpty ? "Subagent awaiting approval" : child.title)
@@ -102,8 +106,15 @@ struct SubagentInspectorSheet: View {
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(alignment: .leading, spacing: OrbitSpacing.md) {
                     if let child = managedChild {
+                        let childDot: Color? = child.isAwaitingPermission
+                            ? palette.warning
+                            : (child.isForegroundRunning ? palette.direct : nil)
                         HStack(spacing: OrbitSpacing.sm) {
-                            OrbitProviderIcon(provider: child.provider, size: 16)
+                            OrbitSubagentAvatarView(
+                                seed: child.agentId,
+                                size: 28,
+                                statusDotColor: childDot
+                            )
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(child.title.isEmpty ? "Subagent" : child.title)
                                     .font(OrbitTypography.subhead(.semibold))
@@ -149,7 +160,7 @@ struct SubagentInspectorSheet: View {
                 }
                 .padding(OrbitSpacing.lg)
             }
-            .background((palette.isDark ? palette.canvas : palette.drawer).ignoresSafeArea())
+            .background(palette.groupedCanvas.ignoresSafeArea())
             .navigationTitle(target.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -249,7 +260,7 @@ struct SubagentsTrackPill: View {
             .sheet(isPresented: $isSheetPresented) {
                 SubagentsListSheet(store: store)
                     .environment(\.orbitPalette, palette)
-                    .presentationDetents([.medium, .large])
+                    .presentationDetents([.large])
                     .presentationDragIndicator(.visible)
             }
         }
@@ -274,6 +285,12 @@ struct SubagentsListSheet: View {
 
     private var managed: [FfiAgentCard] { store.visibleManagedSubagents }
     private var native: [FfiProviderSubagentDescriptor] { store.visibleProviderSubagents }
+
+    private var avatarAssignments: [String: OrbitSubagentAvatarAsset] {
+        OrbitSubagentAvatarRoster.assign(
+            seeds: managed.map(\.agentId) + native.map(\.subagentId)
+        )
+    }
 
     private var hasFinished: Bool {
         managed.contains { !$0.isForegroundRunning && !$0.isAwaitingPermission }
@@ -316,7 +333,7 @@ struct SubagentsListSheet: View {
                 .padding(.horizontal, OrbitSpacing.lg)
                 .padding(.vertical, OrbitSpacing.md)
             }
-            .background((palette.isDark ? palette.canvas : palette.drawer).ignoresSafeArea())
+            .background(palette.groupedCanvas.ignoresSafeArea())
             .navigationTitle("Subagents")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -338,7 +355,7 @@ struct SubagentsListSheet: View {
             .sheet(item: $localInspectorTarget) { target in
                 SubagentInspectorSheet(store: store, target: target)
                     .environment(\.orbitPalette, palette)
-                    .presentationDetents([.medium, .large])
+                    .presentationDetents([.large])
                     .presentationDragIndicator(.visible)
             }
         }
@@ -358,15 +375,19 @@ struct SubagentsListSheet: View {
     }
 
     private func managedSubagentCard(_ child: FfiAgentCard) -> some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+        let dotColor: Color? = {
+            if child.isAwaitingPermission { return palette.warning }
+            if child.isForegroundRunning { return palette.direct }
+            return nil
+        }()
+        return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
             HStack(spacing: OrbitSpacing.sm) {
-                if child.isAwaitingPermission {
-                    Circle().fill(palette.warning).frame(width: 7, height: 7)
-                } else if child.isForegroundRunning {
-                    OrbitSpinnerRingView(color: palette.primary, size: 12.5)
-                } else {
-                    OrbitProviderIcon(provider: child.provider, size: 14)
-                }
+                OrbitSubagentAvatarView(
+                    seed: child.agentId,
+                    size: 28,
+                    assetOverride: avatarAssignments[child.agentId],
+                    statusDotColor: dotColor
+                )
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(child.title.isEmpty ? "Subagent" : child.title)
@@ -468,9 +489,23 @@ struct SubagentsListSheet: View {
             subagentId: sub.subagentId
         )
 
+        let nativeDotColor: Color? = {
+            switch sub.status {
+            case .running: return palette.primary
+            case .completed: return palette.direct
+            case .failed: return palette.danger
+            case .canceled: return nil
+            }
+        }()
+
         return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
             HStack(spacing: OrbitSpacing.sm) {
-                statusBadge(sub.status)
+                OrbitSubagentAvatarView(
+                    seed: sub.subagentId,
+                    size: 26,
+                    assetOverride: avatarAssignments[sub.subagentId],
+                    statusDotColor: nativeDotColor
+                )
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(sub.title.isEmpty ? sub.subagentId : sub.title)
@@ -687,7 +722,13 @@ struct SubagentLineageStripView: View {
                                     .foregroundStyle(palette.fgMuted)
                             }
 
+                            let childAvatars = OrbitSubagentAvatarRoster.assign(seeds: childSubagents.map(\.agentId))
                             ForEach(childSubagents.prefix(6), id: \.agentId) { child in
+                                let pillDotColor: Color? = {
+                                    if child.isAwaitingPermission { return palette.warning }
+                                    if child.isForegroundRunning { return palette.direct }
+                                    return nil
+                                }()
                                 Button {
                                     store.hapticLight()
                                     if let pid = store.selectedAgentId {
@@ -701,13 +742,12 @@ struct SubagentLineageStripView: View {
                                     }
                                 } label: {
                                     HStack(spacing: 5) {
-                                        if child.isAwaitingPermission {
-                                            Circle().fill(palette.warning).frame(width: 6, height: 6)
-                                        } else if child.isForegroundRunning {
-                                            OrbitSpinnerRingView(color: palette.direct, size: 10)
-                                        } else {
-                                            Circle().fill(palette.fgFaint).frame(width: 5, height: 5)
-                                        }
+                                        OrbitSubagentAvatarView(
+                                            seed: child.agentId,
+                                            size: 18,
+                                            assetOverride: childAvatars[child.agentId],
+                                            statusDotColor: pillDotColor
+                                        )
                                         Text(OrbitFormatters.semanticAgentTabLabel(
                                             handle: child.handle,
                                             title: child.title,

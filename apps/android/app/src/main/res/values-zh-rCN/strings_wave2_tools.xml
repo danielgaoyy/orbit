@@ -1,0 +1,187 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Wave 2 工具：文件浏览与只读虚拟化代码预览 (H-34, H-35, H-37..H-40) -->
+    <string name="w2_tools_files_header_summary">%1$s · %2$d 个文件</string>
+    <string name="w2_tools_files_filter_placeholder">搜索文件…</string>
+    <string name="w2_tools_files_show_hidden">隐藏项 (%1$d)</string>
+    <string name="w2_tools_files_hide_hidden">隐藏点目录</string>
+    <string name="w2_tools_files_search_count">找到 %1$d 项</string>
+    <string name="w2_tools_files_no_matches">没有匹配的文件</string>
+    <string name="w2_tools_files_empty_dir">当前目录下没有文件</string>
+    <string name="w2_tools_files_back_a11y">返回文件列表</string>
+    <string name="w2_tools_files_preview_tab">预览</string>
+    <string name="w2_tools_files_source_tab">源码</string>
+    <string name="w2_tools_files_lines_count">%1$d 行</string>
+    <string name="w2_tools_files_unavailable">无法从主机加载该文件</string>
+    <string name="w2_tools_files_image_too_large">图片超过预览大小限制</string>
+    <string name="w2_tools_files_binary_notice">移动端暂不支持二进制文件预览</string>
+    <string name="w2_tools_files_clear_search_a11y">清空搜索</string>
+
+    <!-- Wave 2 工具：目录选择器 (H-34, H-40, H-59) -->
+    <string name="w2_tools_dir_title">选择工作区</string>
+    <string name="w2_tools_dir_path_placeholder">/path/to/workspace</string>
+    <string name="w2_tools_dir_go">前往</string>
+    <string name="w2_tools_dir_edit_path_a11y">手动输入路径</string>
+    <string name="w2_tools_dir_cancel_path_a11y">取消编辑路径</string>
+    <string name="w2_tools_dir_filter_placeholder">筛选文件夹或代码仓库…</string>
+    <string name="w2_tools_dir_folders_section">文件夹</string>
+    <string name="w2_tools_dir_repos_section">代码仓库</string>
+    <string name="w2_tools_dir_loading">正在加载目录…</string>
+    <string name="w2_tools_dir_no_subfolders">当前目录下没有子文件夹</string>
+    <string name="w2_tools_dir_no_matching_folders">没有匹配的文件夹</string>
+    <string name="w2_tools_dir_git_badge">git</string>
+    <string name="w2_tools_dir_pin">置顶</string>
+    <string name="w2_tools_dir_pinned">已置顶</string>
+    <string name="w2_tools_dir_open_folder">打开 %1$s</string>
+
+    <!-- Wave 2 工具：Git 差异审查、推送、贮藏与文件名确认丢弃 (H-41, H-47) -->
+    <string name="w2_tools_git_quote_hint">点击任意差异行即可引用到输入框</string>
+    <string name="w2_tools_git_filter_placeholder">筛选变更文件…</string>
+    <string name="w2_tools_git_collapse_all">全部折叠</string>
+    <string name="w2_tools_git_expand_code">展开代码</string>
+    <string name="w2_tools_git_all_files">全部 (%1$d)</string>
+    <string name="w2_tools_git_working_tree_clean">工作区干净</string>
+    <string name="w2_tools_git_no_matching_files">没有匹配的变更文件</string>
+    <string name="w2_tools_git_loading_staged">正在加载已暂存差异…</string>
+    <string name="w2_tools_git_loading_unstaged">正在加载未暂存差异…</string>
+    <string name="w2_tools_git_diff_unverified">差异快照未能确认</string>
+    <string name="w2_tools_git_retry">重试</string>
+    <string name="w2_tools_git_collapsed_generated">已自动折叠生成/锁文件 · %1$d 行</string>
+    <string name="w2_tools_git_collapsed_lines">已折叠 · %1$d 行</string>
+    <string name="w2_tools_git_show_all_lines">展开全部 %1$d 行</string>
+    <string name="w2_tools_git_push">推送</string>
+    <string name="w2_tools_git_push_section">推送到远端</string>
+    <string name="w2_tools_git_push_remote_placeholder">远端名称（默认：origin）</string>
+    <string name="w2_tools_git_push_branch_placeholder">分支名称（默认：当前分支）</string>
+    <string name="w2_tools_git_push_set_upstream">设置上游跟踪 (-u)</string>
+    <string name="w2_tools_git_push_pushing">正在推送…</string>
+    <string name="w2_tools_git_push_success">已推送 %1$s 到 %2$s</string>
+    <string name="w2_tools_git_push_failed">推送变更失败</string>
+    <string name="w2_tools_git_discard">丢弃</string>
+    <string name="w2_tools_git_discard_title">丢弃变更？</string>
+    <string name="w2_tools_git_discard_warning">此操作将永久丢弃 %1$s 中的未提交修改。请输入完整文件名或路径以确认。</string>
+    <string name="w2_tools_git_discard_input_placeholder">输入准确文件名以确认</string>
+    <string name="w2_tools_git_discard_include_untracked">同时删除未跟踪文件</string>
+    <string name="w2_tools_git_discard_confirm">确认丢弃</string>
+    <string name="w2_tools_git_discard_success">已丢弃 %1$s 的更改</string>
+    <string name="w2_tools_git_stash_apply">应用</string>
+    <string name="w2_tools_git_stash_applied">已应用 %1$s</string>
+    <string name="w2_tools_git_stash_confirm_title">贮藏工作区？</string>
+    <string name="w2_tools_git_stash_confirm_body">将未提交和未跟踪的修改保存到新的贮藏条目，并清理工作区。</string>
+    <string name="w2_tools_git_stash_empty">暂无已保存的贮藏</string>
+    <string name="w2_tools_git_commit_section">提交</string>
+    <string name="w2_tools_git_changed_files_section">变更文件 (%1$d)</string>
+    <string name="w2_tools_git_rebase_in_progress">正在变基 (Rebase)</string>
+    <string name="w2_tools_git_rebase_continue">继续变基</string>
+    <string name="w2_tools_git_rebase_abort">中止变基</string>
+    <string name="w2_tools_git_pr_checks_summary">%1$d 项通过 · %2$d 项失败</string>
+    <string name="w2_tools_git_pr_copied">已复制 PR 链接</string>
+
+    <!-- Wave 2 工具：多槽位 PTY 终端 (H-34, H-35, H-42) -->
+    <string name="w2_tools_term_slot_label">S%1$d</string>
+    <string name="w2_tools_term_new_shell_a11y">新建终端会话</string>
+    <string name="w2_tools_term_kill_title">关闭终端会话？</string>
+    <string name="w2_tools_term_kill_body">确定要在远端主机终止 %1$s 吗？正在运行的前台进程将被停止。</string>
+    <string name="w2_tools_term_kill_confirm">终止会话</string>
+    <string name="w2_tools_term_jump_bottom">回到底部</string>
+    <string name="w2_tools_term_spawn_shell">启动终端</string>
+    <string name="w2_tools_term_empty">槽位 S%1$d 暂无活跃终端缓冲区</string>
+    <string name="w2_tools_term_copy">复制</string>
+    <string name="w2_tools_term_copied">已复制</string>
+    <string name="w2_tools_term_quote">引用</string>
+    <string name="w2_tools_term_send_a11y">发送命令</string>
+    <string name="w2_tools_term_ctrl_hint">CTRL + 按键…</string>
+    <string name="w2_tools_term_alt_hint">ALT + 按键…</string>
+    <string name="w2_tools_term_ctrl_alt_hint">CTRL+ALT + 按键…</string>
+    <string name="w2_tools_term_cmd_hint">输入终端命令…</string>
+
+    <!-- Wave 2 工具：共享黑板乐观锁 CAS (H-34, H-43) -->
+    <string name="w2_tools_board_title">任务看板与协作者</string>
+    <string name="w2_tools_board_no_workspace_title">暂无活跃任务工作区</string>
+    <string name="w2_tools_board_no_workspace_body">发起对话后会自动创建带有共享 BOARD.md 和协作者列表的工作区。</string>
+    <string name="w2_tools_board_goal_section">任务目标</string>
+    <string name="w2_tools_board_goal_placeholder">设定共享任务目标…</string>
+    <string name="w2_tools_board_goal_empty">尚未设定目标，点击编辑与协作者对齐方向。</string>
+    <string name="w2_tools_board_conflict_radar">文件冲突雷达 (%1$d)</string>
+    <string name="w2_tools_board_peers_section">协作者 (%1$d)</string>
+    <string name="w2_tools_board_add_peer">添加协作者</string>
+    <string name="w2_tools_board_peer_handle_hint">\@代号（如 reviewer、tester）</string>
+    <string name="w2_tools_board_peer_prompt_hint">分配给该协作者的初始任务…</string>
+    <string name="w2_tools_board_peer_worktree">独立 Git Worktree</string>
+    <string name="w2_tools_board_spawn_peer">创建协作者</string>
+    <string name="w2_tools_board_peers_empty">该工作区暂无活跃协作者。</string>
+    <string name="w2_tools_board_peer_current">当前</string>
+    <string name="w2_tools_board_shared_title">共享看板 (BOARD.md)</string>
+    <string name="w2_tools_board_edit">编辑</string>
+    <string name="w2_tools_board_saving">正在保存…</string>
+    <string name="w2_tools_board_unsaved_draft">有未保存草稿</string>
+    <string name="w2_tools_board_saved_toast">已保存 BOARD.md</string>
+    <string name="w2_tools_board_empty">暂无共享记录。代理和用户可以在此沉淀决策、契约与发现。</string>
+    <string name="w2_tools_board_cas_unsupported">当前主机守护进程不支持乐观锁 (CAS)。如需保存，请使用“强制覆盖”。</string>
+    <string name="w2_tools_board_cas_conflict_title">远端看板已更新</string>
+    <string name="w2_tools_board_cas_conflict_body">在你编辑 v%2$d 期间，远端 BOARD.md 已更新至 v%1$d。</string>
+    <string name="w2_tools_board_cas_reload_merge">拉取并合并</string>
+    <string name="w2_tools_board_cas_force_overwrite">强制覆盖</string>
+    <string name="w2_tools_board_timeline_section">活动时间线 (%1$d)</string>
+    <string name="w2_tools_board_timeline_empty">暂无工作区活动记录。</string>
+    <string name="w2_tools_board_show">展开</string>
+    <string name="w2_tools_board_hide">收起</string>
+
+    <!-- Wave 2 工具：Worktree 交接工作表 (H-44, H-47) -->
+    <string name="w2_tools_handoff_title">Worktree 交接</string>
+    <string name="w2_tools_handoff_dir_to_local">Worktree → 本地</string>
+    <string name="w2_tools_handoff_dir_to_worktree">本地 → Worktree</string>
+    <string name="w2_tools_handoff_mode_apply">应用（保留源端）</string>
+    <string name="w2_tools_handoff_mode_move">迁移（清理源端）</string>
+    <string name="w2_tools_handoff_include_committed">包含已提交变更</string>
+    <string name="w2_tools_handoff_branch_placeholder">新 Worktree 分支名（可选）</string>
+    <string name="w2_tools_handoff_preview_loading">正在计算演练差异…</string>
+    <string name="w2_tools_handoff_no_workspace">请先选择一个活跃工作区以执行 Worktree 交接。</string>
+    <string name="w2_tools_handoff_hard_blocker">无法干净应用，请先处理目标仓库状态。</string>
+    <string name="w2_tools_handoff_conflicts_warning">检测到 %1$d 个冲突文件</string>
+    <string name="w2_tools_handoff_untracked_conflict">未跟踪文件冲突无法通过 --3way 自动合并。</string>
+    <string name="w2_tools_handoff_allow_three_way">允许三方合并冲突标记 (--3way)</string>
+    <string name="w2_tools_handoff_clean_preview">可干净传输 %1$d 个文件</string>
+    <string name="w2_tools_handoff_empty_preview">源端与目标端之间没有可传输的变更。</string>
+    <string name="w2_tools_handoff_commits_stat">%1$d 次提交 · +%2$d -%3$d</string>
+    <string name="w2_tools_handoff_target_dirty">目标检出目录存在未提交修改</string>
+    <string name="w2_tools_handoff_files_section">变更文件 (%1$d)</string>
+    <string name="w2_tools_handoff_backup_ref">备份引用：%1$s</string>
+    <string name="w2_tools_handoff_backup_copied">已复制备份引用</string>
+    <string name="w2_tools_handoff_execute_apply">应用变更</string>
+    <string name="w2_tools_handoff_execute_move">迁移变更</string>
+    <string name="w2_tools_handoff_executing">正在执行交接…</string>
+    <string name="w2_tools_handoff_success_apply">已应用 %1$d 个文件</string>
+    <string name="w2_tools_handoff_success_move">已迁移 %1$d 个文件</string>
+
+    <!-- Wave 2 工具：工作区开发脚本 (H-45, H-47) -->
+    <string name="w2_tools_scripts_title">开发脚本</string>
+    <string name="w2_tools_scripts_empty">当前工作区未配置开发脚本。</string>
+    <string name="w2_tools_scripts_no_workspace">请先打开工作区以查看开发脚本。</string>
+    <string name="w2_tools_scripts_status_running">运行中</string>
+    <string name="w2_tools_scripts_status_failed">失败</string>
+    <string name="w2_tools_scripts_status_stopped">已停止</string>
+    <string name="w2_tools_scripts_kind_service">服务</string>
+    <string name="w2_tools_scripts_kind_command">命令</string>
+    <string name="w2_tools_scripts_start">启动</string>
+    <string name="w2_tools_scripts_stop">停止</string>
+    <string name="w2_tools_scripts_proxy_copied">已复制代理地址</string>
+
+    <!-- Wave 2 工具：Workspace v2 创建 (H-46) -->
+    <string name="w2_tools_ws_v2_title">新建工作区</string>
+    <string name="w2_tools_ws_v2_name_placeholder">工作区名称（可选）</string>
+    <string name="w2_tools_ws_v2_isolation_section">隔离模式</string>
+    <string name="w2_tools_ws_v2_isolation_worktree">Git Worktree</string>
+    <string name="w2_tools_ws_v2_isolation_local">本地目录</string>
+    <string name="w2_tools_ws_v2_mode_section">Worktree 模式</string>
+    <string name="w2_tools_ws_v2_mode_branch_off">新建分支</string>
+    <string name="w2_tools_ws_v2_mode_checkout_branch">检出分支</string>
+    <string name="w2_tools_ws_v2_mode_checkout_pr">检出 PR</string>
+    <string name="w2_tools_ws_v2_branch_placeholder">分支名称（可选）</string>
+    <string name="w2_tools_ws_v2_branch_required_placeholder">现有分支名称</string>
+    <string name="w2_tools_ws_v2_base_ref_placeholder">基准引用（如 origin/main）</string>
+    <string name="w2_tools_ws_v2_pr_number_placeholder">Pull Request 编号（如 142）</string>
+    <string name="w2_tools_ws_v2_create">创建工作区</string>
+    <string name="w2_tools_ws_v2_creating">正在创建…</string>
+    <string name="w2_tools_ws_v2_created_toast">已创建工作区</string>
+</resources>

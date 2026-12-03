@@ -861,3 +861,72 @@ pub struct UpsertProjectMemoryRequest {
     #[serde(default)]
     pub tags: Vec<String>,
 }
+
+/// Maximum number of repository-relative paths allowed in a single `git_discard_files` RPC.
+/// Mirrors `crates/orbit-daemon/src/git_write.rs::MAX_PATHS_PER_CALL`.
+pub const MAX_GIT_DISCARD_PATHS: usize = 1000;
+
+/// Canonical client-side validator for repository-relative `git_discard_files` paths.
+///
+/// Rejects empty paths, oversized paths, NUL/control characters, backslashes, home/absolute paths,
+/// parent traversal (`..`), `.git` internals (case-insensitive), and leading `-` flags both
+/// before and after stripping repeated `./` prefixes (e.g. `./-rf`).
+pub fn validate_git_discard_path(raw_path: &str) -> Result<(), String> {
+    use std::path::{Component, Path};
+
+    if raw_path.is_empty() {
+        return Err("git discard path cannot be empty".into());
+    }
+    if raw_path.len() > 4096 {
+        return Err("git discard path exceeds maximum length".into());
+    }
+    if raw_path.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err("git discard path contains NUL or control characters".into());
+    }
+    if raw_path.contains('\\') {
+        return Err("git discard path must use forward slashes (`/`)".into());
+    }
+    if raw_path.starts_with('-') {
+        return Err("git discard path must not start with `-`".into());
+    }
+    if raw_path.starts_with('/') || raw_path == "~" || raw_path.starts_with("~/") {
+        return Err("git discard path must be repository-relative".into());
+    }
+    let path = Path::new(raw_path);
+    if path.is_absolute() {
+        return Err("git discard path must not be absolute".into());
+    }
+    let mut first_normal_seg: Option<&str> = None;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(os) => {
+                let Some(seg) = os.to_str() else {
+                    return Err("git discard path contains non-UTF-8 characters".into());
+                };
+                if seg.is_empty() || seg == "." || seg == ".." {
+                    return Err("git discard path contains invalid segment".into());
+                }
+                if seg.eq_ignore_ascii_case(".git") {
+                    return Err("modifying `.git` internals is forbidden".into());
+                }
+                if first_normal_seg.is_none() {
+                    first_normal_seg = Some(seg);
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err("git discard path traversal (`..`) is forbidden".into());
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err("git discard path must not be absolute".into());
+            }
+        }
+    }
+    let Some(first_seg) = first_normal_seg else {
+        return Err("git discard path must target a file inside the repository".into());
+    };
+    if first_seg.starts_with('-') {
+        return Err("git discard path must not start with `-`".into());
+    }
+    Ok(())
+}

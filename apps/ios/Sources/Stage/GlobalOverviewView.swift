@@ -36,6 +36,25 @@ struct GlobalOverviewView: View {
         pendingDecisions.contains { !$0.isSafeForBatchAllow }
     }
 
+    private var avatarAssignments: [String: OrbitSubagentAvatarAsset] {
+        var seeds: [String] = []
+        var seen = Set<String>()
+        func add(_ id: String) {
+            if seen.insert(id).inserted {
+                seeds.append(id)
+            }
+        }
+        for item in pendingDecisions { add(item.agentId) }
+        for pair in liveSessions.prefix(12) { add(pair.agent.agentId) }
+        return OrbitSubagentAvatarRoster.assign(seeds: seeds)
+    }
+
+    private func childCrewAgents(hostId: String, parentAgentId: String) -> [FfiAgentCard] {
+        (store.detail(forHostId: hostId)?.agents ?? []).filter {
+            $0.parentAgentId == parentAgentId && $0.archivedAtRfc3339 == nil
+        }
+    }
+
     private var calmStatusLine: String {
         var parts: [String] = []
         if !pendingDecisions.isEmpty {
@@ -173,6 +192,7 @@ struct GlobalOverviewView: View {
 
                 if !safeBatchDecisions.isEmpty {
                     Button {
+                        OrbitHaptics.trigger(.action)
                         store.approveLowRiskBatch(decisions: safeBatchDecisions)
                     } label: {
                         Text(OrbitL10n.fmt("Approve %d Low-Risk", safeBatchDecisions.count))
@@ -187,19 +207,19 @@ struct GlobalOverviewView: View {
             }
             .padding(.horizontal, 2)
 
+            let avatars = avatarAssignments
             VStack(spacing: 0) {
                 ForEach(Array(pendingDecisions.enumerated()), id: \.element.id) { idx, item in
                     if idx > 0 {
-                        OrbitHairline().padding(.leading, OrbitSpacing.md)
+                        OrbitHairline().padding(.leading, 50)
                     }
-                    decisionRow(item)
+                    decisionRow(item, avatar: avatars[item.agentId])
                 }
             }
-            .background(palette.elevated)
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(palette.warning.opacity(0.30), lineWidth: 0.5)
+            .orbitGroupedInsetCard(
+                cornerRadius: 14,
+                borderColor: palette.warning.opacity(0.30),
+                borderWidth: 0.5
             )
 
             if hasPlanOrHighRisk {
@@ -211,24 +231,28 @@ struct GlobalOverviewView: View {
         }
     }
 
-    private func decisionRow(_ item: OrbitGlobalPendingDecision) -> some View {
+    private func decisionRow(
+        _ item: OrbitGlobalPendingDecision,
+        avatar: OrbitSubagentAvatarAsset?
+    ) -> some View {
         Button {
-            store.hapticLight()
+            OrbitHaptics.trigger(.selection)
             store.selectAgent(hostId: item.hostId, agentId: item.agentId)
+            store.markAgentReadOnCore(hostId: item.hostId, agentId: item.agentId)
         } label: {
             HStack(alignment: .top, spacing: OrbitSpacing.md) {
-                Image(systemName: item.isPlanApproval
-                      ? "list.bullet.clipboard"
-                      : (item.isQuestion ? "questionmark.bubble" : "exclamationmark.shield"))
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(item.isSafeForBatchAllow ? palette.fgSecondary : palette.warning)
-                    .frame(width: 22, height: 22)
-                    .padding(.top, 2)
+                OrbitSubagentAvatarView(
+                    seed: item.agentId,
+                    size: 28,
+                    assetOverride: avatar,
+                    statusDotColor: item.isSafeForBatchAllow ? palette.warning : palette.danger
+                )
+                .padding(.top, 1)
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(item.title.isEmpty ? OrbitL10n.tr("Approval Required") : item.title)
-                            .font(OrbitTypography.subhead(.semibold))
+                            .font(OrbitTypography.rowTitle(.semibold))
                             .foregroundStyle(palette.fgPrimary)
                             .lineLimit(1)
 
@@ -327,63 +351,102 @@ struct GlobalOverviewView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, OrbitSpacing.xl)
-                .background(palette.elevated)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(palette.hairline, lineWidth: 0.5)
-                )
+                .orbitGroupedInsetCard()
             } else {
+                let avatars = avatarAssignments
+                let visibleSessions = Array(liveSessions.prefix(12).enumerated())
                 VStack(spacing: 0) {
-                    ForEach(Array(liveSessions.prefix(12).enumerated()), id: \.element.agent.agentId) { idx, pair in
+                    ForEach(visibleSessions, id: \.offset) { idx, pair in
                         if idx > 0 {
-                            OrbitHairline().padding(.leading, 44)
+                            OrbitHairline().padding(.leading, 50)
                         }
-                        fleetSessionRow(host: pair.host, agent: pair.agent)
+                        fleetSessionRow(
+                            host: pair.host,
+                            agent: pair.agent,
+                            avatar: avatars[pair.agent.agentId]
+                        )
                     }
                 }
-                .background(palette.elevated)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(palette.hairline, lineWidth: 0.5)
-                )
+                .orbitGroupedInsetCard()
             }
         }
     }
 
-    private func fleetSessionRow(host: FfiHostCard, agent: FfiAgentCard) -> some View {
-        Button {
-            store.hapticLight()
+    private func fleetSessionRow(
+        host: FfiHostCard,
+        agent: FfiAgentCard,
+        avatar: OrbitSubagentAvatarAsset?
+    ) -> some View {
+        let catalogs = store.detail(forHostId: host.hostId)?.providerCatalogs ?? []
+        let modelLabel = OrbitFormatters.compactAgentModelLabel(agent: agent, catalogs: catalogs)
+        let effortLabel = agent.effort.map(OrbitFormatters.compactEffortLabel)
+        let statusBadge = OrbitFormatters.compactAgentStatusSummary(for: agent)
+        let cleanCwd = agent.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let locationMeta = (!cleanCwd.isEmpty && cleanCwd != "~")
+            ? "\(host.displayName) · \(OrbitFormatters.shortPath(cleanCwd))"
+            : host.displayName
+        let crewChildren = childCrewAgents(hostId: host.hostId, parentAgentId: agent.agentId)
+        let dotColor: Color? = {
+            if agent.isAwaitingPermission { return palette.warning }
+            if statusBadge?.isDanger == true { return palette.danger }
+            if agent.isForegroundRunning { return palette.direct }
+            return nil
+        }()
+
+        return Button {
+            OrbitHaptics.trigger(.selection)
             store.selectAgent(hostId: host.hostId, agentId: agent.agentId)
+            store.markAgentReadOnCore(hostId: host.hostId, agentId: agent.agentId)
         } label: {
             HStack(spacing: OrbitSpacing.md) {
-                OrbitProviderIcon(provider: agent.provider, size: 16)
-                    .frame(width: 20)
+                OrbitSubagentAvatarView(
+                    seed: agent.agentId,
+                    size: 26,
+                    assetOverride: avatar,
+                    statusDotColor: dotColor
+                )
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(agent.title.isEmpty ? OrbitL10n.tr("New Conversation") : agent.title)
-                        .font(OrbitTypography.subhead(.medium))
+                        .font(OrbitTypography.rowTitle(.medium))
                         .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
 
-                    let cleanCwd = agent.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let subtitle = (!cleanCwd.isEmpty && cleanCwd != "~")
-                        ? "\(host.displayName) · \(OrbitFormatters.shortPath(cleanCwd))"
-                        : host.displayName
-                    Text(subtitle)
-                        .font(OrbitTypography.meta(.regular))
-                        .foregroundStyle(palette.fgMuted)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    OrbitAgentMetaLineView(
+                        provider: agent.provider,
+                        modelLabel: modelLabel,
+                        effortLabel: effortLabel,
+                        fallbackLabel: OrbitFormatters.agentFallbackProviderLabel(for: agent),
+                        statusText: statusBadge?.label,
+                        statusColor: statusBadge.map {
+                            $0.isDanger ? palette.danger : ($0.isWarning ? palette.warning : palette.fgMuted)
+                        },
+                        statusEmphasis: statusBadge?.isWarning == true || statusBadge?.isDanger == true,
+                        secondaryMeta: locationMeta
+                    )
                 }
 
                 Spacer(minLength: 4)
 
+                if !crewChildren.isEmpty {
+                    HStack(spacing: -5) {
+                        ForEach(crewChildren.prefix(3), id: \.agentId) { child in
+                            OrbitSubagentAvatarView(
+                                seed: child.agentId,
+                                size: 18,
+                                statusDotColor: child.isAwaitingPermission
+                                    ? palette.warning
+                                    : (child.isForegroundRunning ? palette.direct : nil)
+                            )
+                        }
+                    }
+                    .padding(.trailing, 2)
+                }
+
                 if agent.isAwaitingPermission {
-                    Circle()
-                        .fill(palette.warning)
-                        .frame(width: 7, height: 7)
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(palette.warning)
                 } else if agent.isForegroundRunning {
                     OrbitSpinnerRingView(color: palette.fgSecondary, size: 12)
                 } else {
@@ -394,7 +457,7 @@ struct GlobalOverviewView: View {
                 }
             }
             .padding(.horizontal, OrbitSpacing.md)
-            .padding(.vertical, 11)
+            .padding(.vertical, 10)
             .frame(minHeight: 52)
             .contentShape(Rectangle())
         }

@@ -1,0 +1,856 @@
+package dev.orbit.android.store
+
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import uniffi.orbit_ffi_uniffi.FfiActiveTurnBehavior
+import uniffi.orbit_ffi_uniffi.FfiAgentStagePrependDelta
+import uniffi.orbit_ffi_uniffi.FfiAgentStagePrependRequest
+import uniffi.orbit_ffi_uniffi.FfiContextOccupancyBreakdown
+import uniffi.orbit_ffi_uniffi.FfiControlOperationStatus
+import uniffi.orbit_ffi_uniffi.FfiCreateWorkspaceV2Request
+import uniffi.orbit_ffi_uniffi.FfiExternalMcpServerRecord
+import uniffi.orbit_ffi_uniffi.FfiGitReview
+import uniffi.orbit_ffi_uniffi.FfiHighlightWorkspaceCodeRequest
+import uniffi.orbit_ffi_uniffi.FfiHighlightedCode
+import uniffi.orbit_ffi_uniffi.FfiInstalledPlugin
+import uniffi.orbit_ffi_uniffi.FfiManagedSkillRecord
+import uniffi.orbit_ffi_uniffi.FfiMemoryCategory
+import uniffi.orbit_ffi_uniffi.FfiMemoryStatus
+import uniffi.orbit_ffi_uniffi.FfiPersonalAgentActivityEntry
+import uniffi.orbit_ffi_uniffi.FfiPersonalAgentBriefing
+import uniffi.orbit_ffi_uniffi.FfiProjectMemoryItem
+import uniffi.orbit_ffi_uniffi.FfiPromptBadge
+import uniffi.orbit_ffi_uniffi.FfiReadWorkspaceFileRequest
+import uniffi.orbit_ffi_uniffi.FfiReasoningEffort
+import uniffi.orbit_ffi_uniffi.FfiRewindPreview
+import uniffi.orbit_ffi_uniffi.FfiSandboxPolicy
+import uniffi.orbit_ffi_uniffi.FfiSendPromptWithBehaviorRequest
+import uniffi.orbit_ffi_uniffi.FfiSessionMode
+import uniffi.orbit_ffi_uniffi.FfiStageTurn
+import uniffi.orbit_ffi_uniffi.FfiTerminalScreenDelta
+import uniffi.orbit_ffi_uniffi.FfiUpdateAgentRequest
+import uniffi.orbit_ffi_uniffi.FfiUpdateScheduleRequest
+import uniffi.orbit_ffi_uniffi.FfiUpdateWorkspaceBoardCasRequest
+import uniffi.orbit_ffi_uniffi.FfiUsageInsightsSnapshot
+import uniffi.orbit_ffi_uniffi.FfiWorkspaceBoardUpdateOutcome
+import uniffi.orbit_ffi_uniffi.FfiWorkspaceFile
+import uniffi.orbit_ffi_uniffi.FfiWorkspaceIsolation
+import uniffi.orbit_ffi_uniffi.FfiWorkspaceScriptInfo
+import uniffi.orbit_ffi_uniffi.FfiWorktreeCreateMode
+import uniffi.orbit_ffi_uniffi.GitMutationOutcome
+import uniffi.orbit_ffi_uniffi.GitPushResult
+import uniffi.orbit_ffi_uniffi.OrbitMobileCore
+
+// ---------------------------------------------------------------------------
+// Scoped Host Request Guard (H-47)
+// ---------------------------------------------------------------------------
+
+/**
+ * Immutable `(hostId, hostEpoch)` token captured when dispatching an async host-scoped RPC
+ * so late responses after a host switch (`h1 -> h2 -> h1`) never leak stale state or toasts.
+ */
+data class OrbitHostRequestScope(
+    val hostId: String,
+    val hostEpoch: Long,
+    val requiresSelectedHostMatch: Boolean = true,
+)
+
+/** Result of a host-scoped asynchronous store bridge operation. */
+sealed interface OrbitScopedOutcome<out T> {
+    data class Success<T>(val value: T) : OrbitScopedOutcome<T>
+    data object Stale : OrbitScopedOutcome<Nothing>
+    data class Failure(val message: String) : OrbitScopedOutcome<Nothing>
+
+    fun getOrNull(): T? = (this as? Success)?.value
+    fun errorOrNull(): String? = (this as? Failure)?.message
+    val isStale: Boolean get() = this is Stale
+}
+
+// ---------------------------------------------------------------------------
+// Scoped Guard Helpers
+// ---------------------------------------------------------------------------
+
+/** Captures the current `(hostId, hostSelectionEpoch)` pair atomically for safe async response guarding. */
+fun OrbitAndroidStore.captureHostScope(hostId: String? = null): OrbitHostRequestScope? {
+    val snap = state.value
+    val explicit = hostId?.trim()
+    val usesSelected = explicit.isNullOrEmpty()
+    val resolved = if (usesSelected) {
+        snap.selectedHostId?.trim().orEmpty()
+    } else {
+        explicit.orEmpty()
+    }
+    if (resolved.isEmpty()) return null
+    return OrbitHostRequestScope(
+        hostId = resolved,
+        hostEpoch = snap.hostSelectionEpoch,
+        requiresSelectedHostMatch = usesSelected,
+    )
+}
+
+/** Returns `true` iff the store has not switched hosts since `scope` was captured. */
+fun OrbitAndroidStore.isScopeCurrent(scope: OrbitHostRequestScope): Boolean {
+    val snap = state.value
+    if (snap.hostSelectionEpoch != scope.hostEpoch) return false
+    if (scope.requiresSelectedHostMatch) {
+        return snap.selectedHostId?.trim() == scope.hostId
+    }
+    return true
+}
+
+/**
+ * Resolves the target working directory for a host-scoped call without leaking the selected
+ * host's `activeCwd` when the caller explicitly targets a different host.
+ */
+internal fun resolveScopedHostCwd(
+    selectedHostId: String?,
+    activeCwd: String,
+    hostId: String?,
+    cwd: String?,
+): String? {
+    if (!cwd.isNullOrBlank()) return cwd
+    val target = hostId?.trim()
+    val selected = selectedHostId?.trim()
+    if (target.isNullOrEmpty() || target == selected) {
+        return activeCwd.takeIf { it.isNotBlank() }
+    }
+    return null
+}
+
+private fun OrbitAndroidStore.resolveHostCwdOrError(
+    hostId: String?,
+    cwd: String?,
+): Pair<String?, String?> {
+    val snap = state.value
+    val resolved = resolveScopedHostCwd(
+        selectedHostId = snap.selectedHostId,
+        activeCwd = snap.activeCwd,
+        hostId = hostId,
+        cwd = cwd,
+    )
+    if (resolved != null) return resolved to null
+    val target = hostId?.trim()
+    val selected = snap.selectedHostId?.trim()
+    val message = if (!target.isNullOrEmpty() && target != selected) {
+        "Working directory is required for non-selected host"
+    } else {
+        "Working directory is required"
+    }
+    return null to message
+}
+
+/** Runs a blocking UniFFI core call on `Dispatchers.IO` while guarding against host switches. */
+suspend fun <T> OrbitAndroidStore.runScopedCoreRpc(
+    hostId: String? = null,
+    fallbackError: String = "Operation failed",
+    operation: (OrbitMobileCore, String) -> T,
+): OrbitScopedOutcome<T> {
+    val activeCore = core ?: coreReady.await()
+        ?: return OrbitScopedOutcome.Failure("Orbit core is not ready")
+    val scope = captureHostScope(hostId)
+        ?: return OrbitScopedOutcome.Failure("No host selected")
+    return try {
+        val result = withContext(Dispatchers.IO) {
+            operation(activeCore, scope.hostId)
+        }
+        if (!isScopeCurrent(scope)) OrbitScopedOutcome.Stale else OrbitScopedOutcome.Success(result)
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        if (!isScopeCurrent(scope)) {
+            OrbitScopedOutcome.Stale
+        } else {
+            OrbitScopedOutcome.Failure(extractErrorMessage(t, fallbackError))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Group 1: Stage & Composer (9 + 1 Helper)
+// ---------------------------------------------------------------------------
+
+suspend fun OrbitAndroidStore.fetchStagePrependDelta(
+    req: FfiAgentStagePrependRequest,
+): FfiAgentStagePrependDelta? {
+    val activeCore = core ?: coreReady.await() ?: return null
+    return withContext(Dispatchers.IO) {
+        activeCore.agentStagePrependDelta(req = req)
+    }
+}
+
+suspend fun OrbitAndroidStore.fetchStageTurnsSlice(
+    hostId: String,
+    agentId: String,
+    startTurnIndex: UInt,
+    count: UInt,
+): List<FfiStageTurn> {
+    val activeCore = core ?: coreReady.await() ?: return emptyList()
+    return withContext(Dispatchers.IO) {
+        activeCore.agentStageTurnsSlice(
+            hostId = hostId,
+            agentId = agentId,
+            startTurnIndex = startTurnIndex,
+            count = count,
+        )
+    }
+}
+
+suspend fun OrbitAndroidStore.fetchContextOccupancy(
+    hostId: String? = null,
+    agentId: String,
+): OrbitScopedOutcome<FfiContextOccupancyBreakdown> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to load context occupancy",
+) { activeCore, hid ->
+    activeCore.getContextOccupancy(hostId = hid, agentId = agentId)
+}
+
+suspend fun OrbitAndroidStore.compactAgentContextScoped(
+    hostId: String? = null,
+    agentId: String,
+): OrbitScopedOutcome<Unit> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to compact context",
+) { activeCore, hid ->
+    activeCore.compactAgentContext(hostId = hid, agentId = agentId)
+}
+
+suspend fun OrbitAndroidStore.sendPromptWithBehavior(
+    hostId: String? = null,
+    agentId: String,
+    prompt: String,
+    displayPrompt: String? = null,
+    badges: List<FfiPromptBadge> = emptyList(),
+    behavior: FfiActiveTurnBehavior,
+    messageId: String? = null,
+): OrbitScopedOutcome<Unit> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to send prompt",
+) { activeCore, hid ->
+    activeCore.sendPromptWithBehavior(
+        req = FfiSendPromptWithBehaviorRequest(
+            hostId = hid,
+            agentId = agentId,
+            prompt = prompt,
+            displayPrompt = displayPrompt,
+            badges = badges,
+            behavior = behavior,
+            messageId = messageId,
+        ),
+    )
+}
+
+suspend fun OrbitAndroidStore.previewRewindAgent(
+    hostId: String? = null,
+    agentId: String,
+    toSeq: ULong,
+): OrbitScopedOutcome<FfiRewindPreview> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to preview rewind",
+) { activeCore, hid ->
+    activeCore.previewRewindAgent(hostId = hid, agentId = agentId, toSeq = toSeq)
+}
+
+suspend fun OrbitAndroidStore.loadLocalComposerDraft(draftKey: String): String? {
+    val activeCore = core ?: coreReady.await() ?: return null
+    return withContext(Dispatchers.IO) {
+        activeCore.getComposerDraft(draftKey = draftKey)
+    }
+}
+
+suspend fun OrbitAndroidStore.saveLocalComposerDraft(draftKey: String, draftJson: String) {
+    val activeCore = core ?: coreReady.await() ?: return
+    withContext(Dispatchers.IO) {
+        activeCore.setComposerDraft(draftKey = draftKey, draftJson = draftJson)
+    }
+}
+
+suspend fun OrbitAndroidStore.deleteLocalComposerDraft(draftKey: String) {
+    val activeCore = core ?: coreReady.await() ?: return
+    withContext(Dispatchers.IO) {
+        activeCore.deleteComposerDraft(draftKey = draftKey)
+    }
+}
+
+fun OrbitAndroidStore.markAgentReadOnCore(hostId: String, agentId: String) {
+    val cleanHost = hostId.trim()
+    val cleanAgent = agentId.trim()
+    if (cleanHost.isEmpty() || cleanAgent.isEmpty()) return
+    viewModelScope.launch(Dispatchers.IO) {
+        val activeCore = core ?: coreReady.await() ?: return@launch
+        try {
+            activeCore.markAgentRead(hostId = cleanHost, agentId = cleanAgent)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // Best-effort read marker; ignore transient core errors.
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Group 2: Personal Agent & Workspace v2 / Dev Scripts (9 + 1 Helper)
+// ---------------------------------------------------------------------------
+
+suspend fun OrbitAndroidStore.fetchPersonalAgentBriefing(
+    primaryRouterHostId: String? = null,
+): FfiPersonalAgentBriefing? {
+    val activeCore = core ?: coreReady.await() ?: return null
+    return withContext(Dispatchers.IO) {
+        activeCore.personalAgentBriefing(primaryRouterHostId = primaryRouterHostId)
+    }
+}
+
+suspend fun OrbitAndroidStore.fetchPersonalAgentActivity(
+    hostId: String? = null,
+    limit: UInt = 50u,
+    sinceMs: Long? = null,
+): OrbitScopedOutcome<List<FfiPersonalAgentActivityEntry>> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to load Personal Agent activity",
+) { activeCore, hid ->
+    activeCore.listPersonalAgentActivity(hostId = hid, limit = limit, sinceMs = sinceMs)
+}
+
+suspend fun OrbitAndroidStore.createWorkspaceV2(
+    hostId: String? = null,
+    sourceCwd: String,
+    title: String? = null,
+    isolation: FfiWorkspaceIsolation = FfiWorkspaceIsolation.LOCAL,
+    worktreeMode: FfiWorktreeCreateMode = FfiWorktreeCreateMode.BRANCH_OFF,
+    worktreeBranch: String? = null,
+    baseRef: String? = null,
+    prNumber: UInt? = null,
+): OrbitScopedOutcome<Unit> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to create workspace",
+) { activeCore, hid ->
+    activeCore.createWorkspaceV2(
+        req = FfiCreateWorkspaceV2Request(
+            hostId = hid,
+            sourceCwd = sourceCwd,
+            title = title,
+            isolation = isolation,
+            worktreeMode = worktreeMode,
+            worktreeBranch = worktreeBranch,
+            baseRef = baseRef,
+            prNumber = prNumber,
+        ),
+    )
+}
+
+suspend fun OrbitAndroidStore.archiveWorkspaceV2(
+    hostId: String? = null,
+    workspaceId: String,
+    keepAgentsUnclassified: Boolean = true,
+): OrbitScopedOutcome<Unit> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to archive workspace",
+) { activeCore, hid ->
+    activeCore.archiveWorkspaceV2(
+        hostId = hid,
+        workspaceId = workspaceId,
+        keepAgentsUnclassified = keepAgentsUnclassified,
+    )
+}
+
+suspend fun OrbitAndroidStore.unarchiveWorkspace(
+    hostId: String? = null,
+    workspaceId: String,
+): OrbitScopedOutcome<Unit> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to restore workspace",
+) { activeCore, hid ->
+    activeCore.unarchiveWorkspace(hostId = hid, workspaceId = workspaceId)
+}
+
+suspend fun OrbitAndroidStore.renameWorkspaceConfirmed(
+    hostId: String? = null,
+    workspaceId: String,
+    title: String,
+): OrbitScopedOutcome<Unit> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to rename workspace",
+) { activeCore, hid ->
+    activeCore.renameWorkspaceConfirmed(hostId = hid, workspaceId = workspaceId, title = title)
+}
+
+suspend fun OrbitAndroidStore.requestWorkspaceScripts(
+    hostId: String? = null,
+    workspaceId: String,
+): OrbitScopedOutcome<Unit> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to request workspace scripts",
+) { activeCore, hid ->
+    activeCore.requestWorkspaceScripts(hostId = hid, workspaceId = workspaceId)
+}
+
+suspend fun OrbitAndroidStore.startWorkspaceScript(
+    hostId: String? = null,
+    workspaceId: String,
+    scriptName: String,
+): OrbitScopedOutcome<Unit> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to start script",
+) { activeCore, hid ->
+    activeCore.startWorkspaceScript(
+        hostId = hid,
+        workspaceId = workspaceId,
+        scriptName = scriptName,
+    )
+}
+
+suspend fun OrbitAndroidStore.stopWorkspaceScript(
+    hostId: String? = null,
+    workspaceId: String,
+    scriptName: String,
+): OrbitScopedOutcome<Unit> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to stop script",
+) { activeCore, hid ->
+    activeCore.stopWorkspaceScript(
+        hostId = hid,
+        workspaceId = workspaceId,
+        scriptName = scriptName,
+    )
+}
+
+fun OrbitAndroidStore.workspaceScripts(
+    workspaceId: String,
+    hostId: String? = null,
+): List<FfiWorkspaceScriptInfo> {
+    val snap = state.value
+    val detail = snap.hostDetail ?: return emptyList()
+    val targetHost = hostId?.trim()?.takeIf { it.isNotEmpty() } ?: snap.selectedHostId?.trim()
+    if (!targetHost.isNullOrEmpty() && detail.host.hostId != targetHost) {
+        return emptyList()
+    }
+    return detail.workspaceScripts?.get(workspaceId).orEmpty()
+}
+
+// ---------------------------------------------------------------------------
+// Group 3: Tools (Files / Git / Terminal / Board / Automations) (7 + 2 Helpers)
+// ---------------------------------------------------------------------------
+
+suspend fun OrbitAndroidStore.readWorkspaceFileChunk(
+    hostId: String? = null,
+    cwd: String? = null,
+    path: String,
+    offsetBytes: ULong? = null,
+    maxBytes: ULong? = null,
+    expectedEtag: String? = null,
+): OrbitScopedOutcome<FfiWorkspaceFile> {
+    val (resolvedCwd, cwdError) = resolveHostCwdOrError(hostId = hostId, cwd = cwd)
+    if (resolvedCwd == null) {
+        return OrbitScopedOutcome.Failure(cwdError ?: "Working directory is required")
+    }
+    return runScopedCoreRpc(
+        hostId = hostId,
+        fallbackError = "Failed to read file",
+    ) { activeCore, hid ->
+        activeCore.readWorkspaceFileRequest(
+            req = FfiReadWorkspaceFileRequest(
+                hostId = hid,
+                cwd = resolvedCwd,
+                path = path,
+                offsetBytes = offsetBytes,
+                maxBytes = maxBytes,
+                expectedEtag = expectedEtag,
+            ),
+        )
+    }
+}
+
+suspend fun OrbitAndroidStore.highlightWorkspaceCode(
+    language: String,
+    code: String,
+    maxLines: UInt? = null,
+    plainLineNumbers: List<UInt> = emptyList(),
+): FfiHighlightedCode? {
+    val activeCore = core ?: coreReady.await() ?: return null
+    return withContext(Dispatchers.IO) {
+        activeCore.highlightWorkspaceCode(
+            req = FfiHighlightWorkspaceCodeRequest(
+                language = language,
+                code = code,
+                maxLines = maxLines,
+                plainLineNumbers = plainLineNumbers,
+            ),
+        )
+    }
+}
+
+suspend fun OrbitAndroidStore.gitPush(
+    hostId: String? = null,
+    cwd: String? = null,
+    remote: String? = null,
+    branch: String? = null,
+    setUpstream: Boolean = false,
+): OrbitScopedOutcome<GitPushResult> {
+    val (resolvedCwd, cwdError) = resolveHostCwdOrError(hostId = hostId, cwd = cwd)
+    if (resolvedCwd == null) {
+        return OrbitScopedOutcome.Failure(cwdError ?: "Working directory is required")
+    }
+    return runScopedCoreRpc(
+        hostId = hostId,
+        fallbackError = "Failed to push changes",
+    ) { activeCore, hid ->
+        activeCore.gitPush(
+            hostId = hid,
+            cwd = resolvedCwd,
+            remote = remote,
+            branch = branch,
+            setUpstream = setUpstream,
+        )
+    }
+}
+
+suspend fun OrbitAndroidStore.gitDiscardFiles(
+    hostId: String? = null,
+    cwd: String? = null,
+    paths: List<String>,
+    includeUntracked: Boolean = false,
+): OrbitScopedOutcome<GitMutationOutcome> {
+    val (resolvedCwd, cwdError) = resolveHostCwdOrError(hostId = hostId, cwd = cwd)
+    if (resolvedCwd == null) {
+        return OrbitScopedOutcome.Failure(cwdError ?: "Working directory is required")
+    }
+    return runScopedCoreRpc(
+        hostId = hostId,
+        fallbackError = "Failed to discard changes",
+    ) { activeCore, hid ->
+        activeCore.gitDiscardFiles(
+            hostId = hid,
+            cwd = resolvedCwd,
+            paths = paths,
+            includeUntracked = includeUntracked,
+        )
+    }
+}
+
+suspend fun OrbitAndroidStore.fetchGitReviewForMode(
+    hostId: String? = null,
+    cwd: String? = null,
+    path: String? = null,
+    staged: Boolean,
+): OrbitScopedOutcome<FfiGitReview> {
+    val (resolvedCwd, cwdError) = resolveHostCwdOrError(hostId = hostId, cwd = cwd)
+    if (resolvedCwd == null) {
+        return OrbitScopedOutcome.Failure(cwdError ?: "Working directory is required")
+    }
+    return runScopedCoreRpc(
+        hostId = hostId,
+        fallbackError = "Failed to load git diff",
+    ) { activeCore, hid ->
+        activeCore.gitReviewForMode(
+            hostId = hid,
+            cwd = resolvedCwd,
+            path = path,
+            staged = staged,
+        )
+    }
+}
+
+fun OrbitAndroidStore.startTerminalInSlot(
+    hostId: String? = null,
+    cwd: String? = null,
+    cols: UShort,
+    rows: UShort,
+    slot: UByte,
+) {
+    val snap = state.value
+    val resolvedHost = hostId?.trim()?.takeIf { it.isNotEmpty() }
+        ?: snap.selectedHostId?.trim()?.takeIf { it.isNotEmpty() }
+        ?: return
+    val resolvedCwd = resolveScopedHostCwd(
+        selectedHostId = snap.selectedHostId,
+        activeCwd = snap.activeCwd,
+        hostId = hostId,
+        cwd = cwd,
+    ) ?: return
+    viewModelScope.launch(Dispatchers.IO) {
+        val activeCore = core ?: coreReady.await() ?: return@launch
+        try {
+            activeCore.startTerminalSlot(
+                hostId = resolvedHost,
+                cwd = resolvedCwd,
+                cols = cols,
+                rows = rows,
+                slot = slot,
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // Best-effort terminal slot launch; errors surface via terminal stream state.
+        }
+    }
+}
+
+suspend fun OrbitAndroidStore.fetchTerminalScreenDelta(
+    hostId: String? = null,
+    slot: UByte,
+    sinceRevision: ULong,
+): OrbitScopedOutcome<FfiTerminalScreenDelta?> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to read terminal delta",
+) { activeCore, hid ->
+    activeCore.terminalScreenDeltaSlot(
+        hostId = hid,
+        slot = slot,
+        sinceRevision = sinceRevision,
+    )
+}
+
+suspend fun OrbitAndroidStore.updateWorkspaceBoardCas(
+    hostId: String? = null,
+    workspaceId: String,
+    content: String,
+    section: String? = null,
+    expectedRevision: ULong? = null,
+    updatedBy: String? = null,
+): OrbitScopedOutcome<FfiWorkspaceBoardUpdateOutcome> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to save workspace board",
+) { activeCore, hid ->
+    activeCore.updateWorkspaceBoardCas(
+        req = FfiUpdateWorkspaceBoardCasRequest(
+            hostId = hid,
+            workspaceId = workspaceId,
+            content = content,
+            section = section,
+            expectedRevision = expectedRevision,
+            updatedBy = updatedBy,
+        ),
+    )
+}
+
+suspend fun OrbitAndroidStore.updateSchedule(
+    hostId: String? = null,
+    scheduleId: String,
+    name: String? = null,
+    cronExpr: String? = null,
+    timezone: String? = null,
+    prompt: String? = null,
+    maxRuns: UInt? = null,
+    archiveOnFinish: Boolean? = null,
+): OrbitScopedOutcome<Unit> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to update schedule",
+) { activeCore, hid ->
+    activeCore.updateSchedule(
+        req = FfiUpdateScheduleRequest(
+            hostId = hid,
+            scheduleId = scheduleId,
+            name = name,
+            cronExpr = cronExpr,
+            timezone = timezone,
+            prompt = prompt,
+            maxRuns = maxRuns,
+            archiveOnFinish = archiveOnFinish,
+        ),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Group 4: Settings Tier-2 (12)
+// ---------------------------------------------------------------------------
+
+suspend fun OrbitAndroidStore.fetchSandboxConfig(
+    hostId: String? = null,
+): OrbitScopedOutcome<FfiSandboxPolicy?> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to load sandbox config",
+) { activeCore, hid ->
+    activeCore.getSandboxConfig(hostId = hid)
+}
+
+suspend fun OrbitAndroidStore.fetchUsageInsights(
+    hostId: String? = null,
+    days: UInt = 30u,
+): OrbitScopedOutcome<FfiUsageInsightsSnapshot> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to load usage insights",
+) { activeCore, hid ->
+    activeCore.getUsageInsights(hostId = hid, days = days)
+}
+
+suspend fun OrbitAndroidStore.fetchControlOperationStatus(
+    hostId: String? = null,
+    opId: String,
+): OrbitScopedOutcome<FfiControlOperationStatus> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to check control operation status",
+) { activeCore, hid ->
+    activeCore.getControlOperationStatus(hostId = hid, opId = opId)
+}
+
+suspend fun OrbitAndroidStore.fetchManagedSkills(
+    hostId: String? = null,
+    cwd: String? = null,
+): OrbitScopedOutcome<List<FfiManagedSkillRecord>> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to load managed skills",
+) { activeCore, hid ->
+    activeCore.listManagedSkills(hostId = hid, cwd = cwd)
+}
+
+suspend fun OrbitAndroidStore.fetchExternalMcpServers(
+    hostId: String? = null,
+    cwd: String? = null,
+): OrbitScopedOutcome<List<FfiExternalMcpServerRecord>> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to load MCP servers",
+) { activeCore, hid ->
+    activeCore.listExternalMcpServers(hostId = hid, cwd = cwd)
+}
+
+suspend fun OrbitAndroidStore.toggleExternalMcpServer(
+    hostId: String? = null,
+    serverId: String,
+    enabled: Boolean,
+    cwd: String? = null,
+): OrbitScopedOutcome<List<FfiExternalMcpServerRecord>> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to toggle MCP server",
+) { activeCore, hid ->
+    activeCore.toggleExternalMcpServer(
+        hostId = hid,
+        serverId = serverId,
+        enabled = enabled,
+        cwd = cwd,
+    )
+}
+
+suspend fun OrbitAndroidStore.fetchPlugins(
+    hostId: String? = null,
+): OrbitScopedOutcome<List<FfiInstalledPlugin>> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to load plugins",
+) { activeCore, hid ->
+    activeCore.listPlugins(hostId = hid)
+}
+
+suspend fun OrbitAndroidStore.setPluginEnabled(
+    hostId: String? = null,
+    pluginId: String,
+    enabled: Boolean,
+): OrbitScopedOutcome<Unit> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to update plugin",
+) { activeCore, hid ->
+    activeCore.setPluginEnabled(hostId = hid, pluginId = pluginId, enabled = enabled)
+}
+
+suspend fun OrbitAndroidStore.fetchProjectMemories(
+    hostId: String? = null,
+    cwd: String? = null,
+    status: FfiMemoryStatus? = null,
+    category: FfiMemoryCategory? = null,
+    query: String? = null,
+    limit: UInt? = null,
+): OrbitScopedOutcome<List<FfiProjectMemoryItem>> {
+    val (resolvedCwd, cwdError) = resolveHostCwdOrError(hostId = hostId, cwd = cwd)
+    if (resolvedCwd == null) {
+        return OrbitScopedOutcome.Failure(cwdError ?: "Working directory is required")
+    }
+    return runScopedCoreRpc(
+        hostId = hostId,
+        fallbackError = "Failed to load project memories",
+    ) { activeCore, hid ->
+        activeCore.listProjectMemories(
+            hostId = hid,
+            cwd = resolvedCwd,
+            status = status,
+            category = category,
+            query = query,
+            limit = limit,
+        )
+    }
+}
+
+suspend fun OrbitAndroidStore.confirmProjectMemory(
+    hostId: String? = null,
+    cwd: String? = null,
+    memoryId: String,
+): OrbitScopedOutcome<FfiProjectMemoryItem> {
+    val (resolvedCwd, cwdError) = resolveHostCwdOrError(hostId = hostId, cwd = cwd)
+    if (resolvedCwd == null) {
+        return OrbitScopedOutcome.Failure(cwdError ?: "Working directory is required")
+    }
+    return runScopedCoreRpc(
+        hostId = hostId,
+        fallbackError = "Failed to confirm project memory",
+    ) { activeCore, hid ->
+        activeCore.confirmProjectMemory(
+            hostId = hid,
+            cwd = resolvedCwd,
+            memoryId = memoryId,
+        )
+    }
+}
+
+suspend fun OrbitAndroidStore.deleteProjectMemory(
+    hostId: String? = null,
+    cwd: String? = null,
+    memoryId: String,
+): OrbitScopedOutcome<Boolean> {
+    val (resolvedCwd, cwdError) = resolveHostCwdOrError(hostId = hostId, cwd = cwd)
+    if (resolvedCwd == null) {
+        return OrbitScopedOutcome.Failure(cwdError ?: "Working directory is required")
+    }
+    return runScopedCoreRpc(
+        hostId = hostId,
+        fallbackError = "Failed to delete project memory",
+    ) { activeCore, hid ->
+        activeCore.deleteProjectMemory(
+            hostId = hid,
+            cwd = resolvedCwd,
+            memoryId = memoryId,
+        )
+    }
+}
+
+suspend fun OrbitAndroidStore.exportHostPairingUri(
+    hostId: String? = null,
+): OrbitScopedOutcome<String> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to export pairing URI",
+) { activeCore, hid ->
+    activeCore.exportHostPairingUri(hostId = hid)
+}
+
+// ---------------------------------------------------------------------------
+// Group 5: Generalized Agent Update (1)
+// ---------------------------------------------------------------------------
+
+suspend fun OrbitAndroidStore.updateAgentFull(
+    hostId: String? = null,
+    agentId: String,
+    title: String? = null,
+    model: String? = null,
+    effort: FfiReasoningEffort? = null,
+    fastMode: Boolean? = null,
+    mode: FfiSessionMode? = null,
+    labels: Map<String, String>? = null,
+    handle: String? = null,
+): OrbitScopedOutcome<Unit> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to update agent",
+) { activeCore, hid ->
+    activeCore.updateAgent(
+        req = FfiUpdateAgentRequest(
+            hostId = hid,
+            agentId = agentId,
+            title = title,
+            model = model,
+            effort = effort,
+            fastMode = fastMode,
+            mode = mode,
+            labels = labels,
+            handle = handle,
+        ),
+    )
+}

@@ -1,5 +1,6 @@
 package dev.orbit.android.ui.theme
 
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,8 +17,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -28,8 +27,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -51,10 +48,10 @@ fun OrbitCompactDropdownMenu(
         onDismissRequest = onDismissRequest,
         modifier = modifier.width(width),
         shape = OrbitMenuShape,
-        containerColor = colors.elevated,
+        containerColor = colors.surfaceOverlay,
         tonalElevation = 2.dp,
         shadowElevation = 6.dp,
-        border = BorderStroke(OrbitSpacing.hairline, colors.hairline),
+        border = BorderStroke(OrbitSpacing.hairline, colors.borderDefault),
         content = content,
     )
 }
@@ -118,13 +115,14 @@ fun OrbitMenuOptionRow(
     onClick: () -> Unit,
     subtitle: String? = null,
     icon: ImageVector? = null,
+    @DrawableRes lucideIconRes: Int? = null,
     leading: (@Composable () -> Unit)? = null,
     trailingBadge: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
-    val haptics = LocalHapticFeedback.current
+    val haptics = rememberOrbitHaptics()
 
     Row(
         modifier = modifier
@@ -133,7 +131,7 @@ fun OrbitMenuOptionRow(
             .clip(OrbitMenuRowShape)
             .background(if (selected) colors.subtleFill else Color.Transparent, OrbitMenuRowShape)
             .clickable {
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                haptics.perform(OrbitHapticTier.SELECTION)
                 onClick()
             }
             .heightIn(min = if (subtitle.isNullOrBlank()) 38.dp else 46.dp)
@@ -147,6 +145,18 @@ fun OrbitMenuOptionRow(
                 contentAlignment = Alignment.Center,
             ) {
                 leading()
+            }
+        } else if (lucideIconRes != null) {
+            Box(
+                modifier = Modifier.size(18.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                OrbitLucideIcon(
+                    iconRes = lucideIconRes,
+                    contentDescription = null,
+                    tint = if (selected) colors.fgPrimary else colors.fgSecondary,
+                    size = 16.dp,
+                )
             }
         } else if (icon != null) {
             Box(
@@ -189,11 +199,11 @@ fun OrbitMenuOptionRow(
         }
 
         if (selected) {
-            Icon(
-                imageVector = Icons.Outlined.Check,
+            OrbitLucideIcon(
+                iconRes = OrbitLucideIcons.Check,
                 contentDescription = null,
                 tint = colors.primary,
-                modifier = Modifier.size(16.dp),
+                size = 15.dp,
             )
         }
     }
@@ -209,7 +219,7 @@ fun OrbitMenuActionRow(
 ) {
     val colors = OrbitTheme.colors
     val typography = OrbitTheme.typography
-    val haptics = LocalHapticFeedback.current
+    val haptics = rememberOrbitHaptics()
     val fg = if (isDestructive) colors.dangerRemoved else colors.fgPrimary
     val iconTint = if (isDestructive) colors.dangerRemoved else colors.fgSecondary
 
@@ -219,7 +229,7 @@ fun OrbitMenuActionRow(
             .padding(horizontal = 8.dp)
             .clip(OrbitMenuRowShape)
             .clickable {
-                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                haptics.perform(if (isDestructive) OrbitHapticTier.WARNING else OrbitHapticTier.SELECTION)
                 onClick()
             }
             .heightIn(min = 38.dp)
@@ -246,6 +256,70 @@ fun OrbitMenuActionRow(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
+    }
+}
+
+@Composable
+fun OrbitMenuActionRow(
+    title: String,
+    @DrawableRes lucideIconRes: Int,
+    onClick: () -> Unit,
+    subtitle: String? = null,
+    isDestructive: Boolean = false,
+    modifier: Modifier = Modifier,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val haptics = rememberOrbitHaptics()
+    val fg = if (isDestructive) colors.dangerRemoved else colors.fgPrimary
+    val iconTint = if (isDestructive) colors.dangerRemoved else colors.fgSecondary
+
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp)
+            .clip(OrbitMenuRowShape)
+            .clickable {
+                haptics.perform(if (isDestructive) OrbitHapticTier.WARNING else OrbitHapticTier.SELECTION)
+                onClick()
+            }
+            .heightIn(min = if (subtitle.isNullOrBlank()) 38.dp else 46.dp)
+            .padding(horizontal = 10.dp, vertical = if (subtitle.isNullOrBlank()) 6.dp else 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            modifier = Modifier.size(18.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            OrbitLucideIcon(
+                iconRes = lucideIconRes,
+                contentDescription = null,
+                tint = iconTint,
+                size = 16.dp,
+            )
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = title,
+                style = if (isDestructive) typography.subheadSemiBold else typography.subheadMedium,
+                color = fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = typography.meta,
+                    color = colors.fgMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }
 

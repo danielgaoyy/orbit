@@ -30,6 +30,8 @@ import java.nio.CharBuffer
 import java.nio.charset.CodingErrorAction
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.ConcurrentHashMap
+import android.os.Build
+import androidx.annotation.RequiresApi
 import java.util.concurrent.atomic.AtomicBoolean
 
 // This is a helper for safely working with byte buffers returned from the Rust code.
@@ -1117,6 +1119,82 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_write_workspace_file(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_agent_stage_prepend_delta(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_agent_stage_turns_slice(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_archive_workspace_v2(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_compact_agent_context(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_confirm_project_memory(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_create_workspace_v2(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_delete_composer_draft(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_delete_project_memory(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_export_host_pairing_uri(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_composer_draft(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_control_operation_status(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_sandbox_config(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_git_discard_files(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_git_push(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_git_review_for_mode(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_highlight_workspace_code(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_external_mcp_servers(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_managed_skills(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_personal_agent_activity(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_plugins(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_project_memories(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_mark_agent_read(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_personal_agent_briefing(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_preview_rewind_agent(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_rename_workspace_confirmed(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_request_workspace_scripts(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_send_prompt_with_behavior(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_composer_draft(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_plugin_enabled(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_start_terminal_slot(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_start_workspace_script(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_stop_workspace_script(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_terminal_screen_delta_slot(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_toggle_external_mcp_server(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_unarchive_workspace(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_agent(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_schedule(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_workspace_board_cas(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cancel_timer(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_create_monitor(
@@ -1628,6 +1706,82 @@ internal object UniffiLib {
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_workspace_files(`ptr`: Long,`hostId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_write_workspace_file(`ptr`: Long,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_agent_stage_prepend_delta(`ptr`: Long,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_agent_stage_turns_slice(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`startTurnIndex`: Int,`count`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_archive_workspace_v2(`ptr`: Long,`hostId`: RustBuffer.ByValue,`workspaceId`: RustBuffer.ByValue,`keepAgentsUnclassified`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_compact_agent_context(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_confirm_project_memory(`ptr`: Long,`hostId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,`memoryId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_create_workspace_v2(`ptr`: Long,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_delete_composer_draft(`ptr`: Long,`draftKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_delete_project_memory(`ptr`: Long,`hostId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,`memoryId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_export_host_pairing_uri(`ptr`: Long,`hostId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_composer_draft(`ptr`: Long,`draftKey`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_control_operation_status(`ptr`: Long,`hostId`: RustBuffer.ByValue,`opId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_sandbox_config(`ptr`: Long,`hostId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_git_discard_files(`ptr`: Long,`hostId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,`paths`: RustBuffer.ByValue,`includeUntracked`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_git_push(`ptr`: Long,`hostId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,`remote`: RustBuffer.ByValue,`branch`: RustBuffer.ByValue,`setUpstream`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_git_review_for_mode(`ptr`: Long,`hostId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,`staged`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_highlight_workspace_code(`ptr`: Long,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_external_mcp_servers(`ptr`: Long,`hostId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_managed_skills(`ptr`: Long,`hostId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_personal_agent_activity(`ptr`: Long,`hostId`: RustBuffer.ByValue,`limit`: Int,`sinceMs`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_plugins(`ptr`: Long,`hostId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_project_memories(`ptr`: Long,`hostId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,`status`: RustBuffer.ByValue,`category`: RustBuffer.ByValue,`query`: RustBuffer.ByValue,`limit`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_mark_agent_read(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_personal_agent_briefing(`ptr`: Long,`primaryRouterHostId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_preview_rewind_agent(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`toSeq`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_rename_workspace_confirmed(`ptr`: Long,`hostId`: RustBuffer.ByValue,`workspaceId`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_request_workspace_scripts(`ptr`: Long,`hostId`: RustBuffer.ByValue,`workspaceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_send_prompt_with_behavior(`ptr`: Long,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_composer_draft(`ptr`: Long,`draftKey`: RustBuffer.ByValue,`draftJson`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_plugin_enabled(`ptr`: Long,`hostId`: RustBuffer.ByValue,`pluginId`: RustBuffer.ByValue,`enabled`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_start_terminal_slot(`ptr`: Long,`hostId`: RustBuffer.ByValue,`cwd`: RustBuffer.ByValue,`cols`: Short,`rows`: Short,`slot`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_start_workspace_script(`ptr`: Long,`hostId`: RustBuffer.ByValue,`workspaceId`: RustBuffer.ByValue,`scriptName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_stop_workspace_script(`ptr`: Long,`hostId`: RustBuffer.ByValue,`workspaceId`: RustBuffer.ByValue,`scriptName`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_terminal_screen_delta_slot(`ptr`: Long,`hostId`: RustBuffer.ByValue,`slot`: Byte,`sinceRevision`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_toggle_external_mcp_server(`ptr`: Long,`hostId`: RustBuffer.ByValue,`serverId`: RustBuffer.ByValue,`enabled`: Byte,`cwd`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_unarchive_workspace(`ptr`: Long,`hostId`: RustBuffer.ByValue,`workspaceId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_update_agent(`ptr`: Long,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_update_schedule(`ptr`: Long,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Unit
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_update_workspace_board_cas(`ptr`: Long,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_cancel_timer(`ptr`: Long,`hostId`: RustBuffer.ByValue,`timerId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -2449,6 +2603,120 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_write_workspace_file() and 0xFFFF) != 3466) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_agent_stage_prepend_delta() and 0xFFFF) != 23602) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_agent_stage_turns_slice() and 0xFFFF) != 2033) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_archive_workspace_v2() and 0xFFFF) != 58604) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_compact_agent_context() and 0xFFFF) != 48791) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_confirm_project_memory() and 0xFFFF) != 42080) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_create_workspace_v2() and 0xFFFF) != 52704) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_delete_composer_draft() and 0xFFFF) != 54324) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_delete_project_memory() and 0xFFFF) != 53394) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_export_host_pairing_uri() and 0xFFFF) != 18430) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_composer_draft() and 0xFFFF) != 61117) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_control_operation_status() and 0xFFFF) != 36564) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_sandbox_config() and 0xFFFF) != 35735) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_git_discard_files() and 0xFFFF) != 8194) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_git_push() and 0xFFFF) != 22164) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_git_review_for_mode() and 0xFFFF) != 40776) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_highlight_workspace_code() and 0xFFFF) != 25032) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_external_mcp_servers() and 0xFFFF) != 8062) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_managed_skills() and 0xFFFF) != 2744) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_personal_agent_activity() and 0xFFFF) != 26869) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_plugins() and 0xFFFF) != 49185) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_list_project_memories() and 0xFFFF) != 5018) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_mark_agent_read() and 0xFFFF) != 22733) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_personal_agent_briefing() and 0xFFFF) != 58194) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_preview_rewind_agent() and 0xFFFF) != 52822) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_rename_workspace_confirmed() and 0xFFFF) != 54102) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_request_workspace_scripts() and 0xFFFF) != 1123) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_send_prompt_with_behavior() and 0xFFFF) != 15260) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_composer_draft() and 0xFFFF) != 32084) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_set_plugin_enabled() and 0xFFFF) != 56532) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_start_terminal_slot() and 0xFFFF) != 17103) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_start_workspace_script() and 0xFFFF) != 64964) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_stop_workspace_script() and 0xFFFF) != 28754) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_terminal_screen_delta_slot() and 0xFFFF) != 50542) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_toggle_external_mcp_server() and 0xFFFF) != 37220) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_unarchive_workspace() and 0xFFFF) != 36676) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_agent() and 0xFFFF) != 46894) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_schedule() and 0xFFFF) != 25680) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_workspace_board_cas() and 0xFFFF) != 9074) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_cancel_timer() and 0xFFFF) != 3165) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -2746,28 +3014,28 @@ private class UniffiJnaCleanable(
 // using Android or not.
 // There are further runtime checks to chose the correct implementation
 // of the cleaner.
+
+
 private fun UniffiCleaner.Companion.create(): UniffiCleaner =
-    try {
-        // For safety's sake: if the library hasn't been run in android_cleaner = true
-        // mode, but is being run on Android, then we still need to think about
-        // Android API versions.
-        // So we check if java.lang.ref.Cleaner is there, and use that…
-        java.lang.Class.forName("java.lang.ref.Cleaner")
-        JavaLangRefCleaner()
-    } catch (e: ClassNotFoundException) {
-        // … otherwise, fallback to the JNA cleaner.
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        AndroidSystemCleaner()
+    } else {
         UniffiJnaCleaner()
     }
 
-private class JavaLangRefCleaner : UniffiCleaner {
-    val cleaner = java.lang.ref.Cleaner.create()
+// The SystemCleaner, available from API Level 33.
+// Some API Level 33 OSes do not support using it, so we require API Level 34.
+@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+private class AndroidSystemCleaner : UniffiCleaner {
+    val cleaner = android.system.SystemCleaner.cleaner()
 
     override fun register(value: Any, cleanUpTask: Runnable): UniffiCleaner.Cleanable =
-        JavaLangRefCleanable(cleaner.register(value, cleanUpTask))
+        AndroidSystemCleanable(cleaner.register(value, cleanUpTask))
 }
 
-private class JavaLangRefCleanable(
-    val cleanable: java.lang.ref.Cleaner.Cleanable
+@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+private class AndroidSystemCleanable(
+    private val cleanable: java.lang.ref.Cleaner.Cleanable,
 ) : UniffiCleaner.Cleanable {
     override fun clean() = cleanable.clean()
 }
@@ -3851,6 +4119,82 @@ public interface OrbitMobileCoreInterface {
     fun `workspaceFiles`(`hostId`: kotlin.String, `cwd`: kotlin.String): List<kotlin.String>
     
     fun `writeWorkspaceFile`(`req`: FfiWriteWorkspaceFileRequest): FfiWorkspaceFileWriteResult
+    
+    fun `agentStagePrependDelta`(`req`: FfiAgentStagePrependRequest): FfiAgentStagePrependDelta
+    
+    fun `agentStageTurnsSlice`(`hostId`: kotlin.String, `agentId`: kotlin.String, `startTurnIndex`: kotlin.UInt, `count`: kotlin.UInt): List<FfiStageTurn>
+    
+    fun `archiveWorkspaceV2`(`hostId`: kotlin.String, `workspaceId`: kotlin.String, `keepAgentsUnclassified`: kotlin.Boolean)
+    
+    fun `compactAgentContext`(`hostId`: kotlin.String, `agentId`: kotlin.String)
+    
+    fun `confirmProjectMemory`(`hostId`: kotlin.String, `cwd`: kotlin.String, `memoryId`: kotlin.String): FfiProjectMemoryItem
+    
+    fun `createWorkspaceV2`(`req`: FfiCreateWorkspaceV2Request)
+    
+    fun `deleteComposerDraft`(`draftKey`: kotlin.String)
+    
+    fun `deleteProjectMemory`(`hostId`: kotlin.String, `cwd`: kotlin.String, `memoryId`: kotlin.String): kotlin.Boolean
+    
+    fun `exportHostPairingUri`(`hostId`: kotlin.String): kotlin.String
+    
+    fun `getComposerDraft`(`draftKey`: kotlin.String): kotlin.String?
+    
+    fun `getControlOperationStatus`(`hostId`: kotlin.String, `opId`: kotlin.String): FfiControlOperationStatus
+    
+    fun `getSandboxConfig`(`hostId`: kotlin.String): FfiSandboxPolicy?
+    
+    fun `gitDiscardFiles`(`hostId`: kotlin.String, `cwd`: kotlin.String, `paths`: List<kotlin.String>, `includeUntracked`: kotlin.Boolean): GitMutationOutcome
+    
+    fun `gitPush`(`hostId`: kotlin.String, `cwd`: kotlin.String, `remote`: kotlin.String?, `branch`: kotlin.String?, `setUpstream`: kotlin.Boolean): GitPushResult
+    
+    fun `gitReviewForMode`(`hostId`: kotlin.String, `cwd`: kotlin.String, `path`: kotlin.String?, `staged`: kotlin.Boolean): FfiGitReview
+    
+    fun `highlightWorkspaceCode`(`req`: FfiHighlightWorkspaceCodeRequest): FfiHighlightedCode
+    
+    fun `listExternalMcpServers`(`hostId`: kotlin.String, `cwd`: kotlin.String?): List<FfiExternalMcpServerRecord>
+    
+    fun `listManagedSkills`(`hostId`: kotlin.String, `cwd`: kotlin.String?): List<FfiManagedSkillRecord>
+    
+    fun `listPersonalAgentActivity`(`hostId`: kotlin.String, `limit`: kotlin.UInt, `sinceMs`: kotlin.Long?): List<FfiPersonalAgentActivityEntry>
+    
+    fun `listPlugins`(`hostId`: kotlin.String): List<FfiInstalledPlugin>
+    
+    fun `listProjectMemories`(`hostId`: kotlin.String, `cwd`: kotlin.String, `status`: FfiMemoryStatus?, `category`: FfiMemoryCategory?, `query`: kotlin.String?, `limit`: kotlin.UInt?): List<FfiProjectMemoryItem>
+    
+    fun `markAgentRead`(`hostId`: kotlin.String, `agentId`: kotlin.String)
+    
+    fun `personalAgentBriefing`(`primaryRouterHostId`: kotlin.String?): FfiPersonalAgentBriefing
+    
+    fun `previewRewindAgent`(`hostId`: kotlin.String, `agentId`: kotlin.String, `toSeq`: kotlin.ULong): FfiRewindPreview
+    
+    fun `renameWorkspaceConfirmed`(`hostId`: kotlin.String, `workspaceId`: kotlin.String, `title`: kotlin.String)
+    
+    fun `requestWorkspaceScripts`(`hostId`: kotlin.String, `workspaceId`: kotlin.String)
+    
+    fun `sendPromptWithBehavior`(`req`: FfiSendPromptWithBehaviorRequest)
+    
+    fun `setComposerDraft`(`draftKey`: kotlin.String, `draftJson`: kotlin.String)
+    
+    fun `setPluginEnabled`(`hostId`: kotlin.String, `pluginId`: kotlin.String, `enabled`: kotlin.Boolean)
+    
+    fun `startTerminalSlot`(`hostId`: kotlin.String, `cwd`: kotlin.String, `cols`: kotlin.UShort, `rows`: kotlin.UShort, `slot`: kotlin.UByte)
+    
+    fun `startWorkspaceScript`(`hostId`: kotlin.String, `workspaceId`: kotlin.String, `scriptName`: kotlin.String)
+    
+    fun `stopWorkspaceScript`(`hostId`: kotlin.String, `workspaceId`: kotlin.String, `scriptName`: kotlin.String)
+    
+    fun `terminalScreenDeltaSlot`(`hostId`: kotlin.String, `slot`: kotlin.UByte, `sinceRevision`: kotlin.ULong): FfiTerminalScreenDelta?
+    
+    fun `toggleExternalMcpServer`(`hostId`: kotlin.String, `serverId`: kotlin.String, `enabled`: kotlin.Boolean, `cwd`: kotlin.String?): List<FfiExternalMcpServerRecord>
+    
+    fun `unarchiveWorkspace`(`hostId`: kotlin.String, `workspaceId`: kotlin.String)
+    
+    fun `updateAgent`(`req`: FfiUpdateAgentRequest)
+    
+    fun `updateSchedule`(`req`: FfiUpdateScheduleRequest)
+    
+    fun `updateWorkspaceBoardCas`(`req`: FfiUpdateWorkspaceBoardCasRequest): FfiWorkspaceBoardUpdateOutcome
     
     fun `cancelTimer`(`hostId`: kotlin.String, `timerId`: kotlin.String): FfiConditionalTimerRecord
     
@@ -6923,6 +7267,605 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     }
     
 
+    override fun `agentStagePrependDelta`(`req`: FfiAgentStagePrependRequest): FfiAgentStagePrependDelta {
+            return FfiConverterTypeFfiAgentStagePrependDelta.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_agent_stage_prepend_delta(
+        it,
+        
+        FfiConverterTypeFfiAgentStagePrependRequest.lower(`req`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `agentStageTurnsSlice`(`hostId`: kotlin.String, `agentId`: kotlin.String, `startTurnIndex`: kotlin.UInt, `count`: kotlin.UInt): List<FfiStageTurn> {
+            return FfiConverterSequenceTypeFfiStageTurn.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_agent_stage_turns_slice(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`agentId`),
+        FfiConverterUInt.lower(`startTurnIndex`),
+        FfiConverterUInt.lower(`count`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `archiveWorkspaceV2`(`hostId`: kotlin.String, `workspaceId`: kotlin.String, `keepAgentsUnclassified`: kotlin.Boolean)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_archive_workspace_v2(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`workspaceId`),
+        FfiConverterBoolean.lower(`keepAgentsUnclassified`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `compactAgentContext`(`hostId`: kotlin.String, `agentId`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_compact_agent_context(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`agentId`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `confirmProjectMemory`(`hostId`: kotlin.String, `cwd`: kotlin.String, `memoryId`: kotlin.String): FfiProjectMemoryItem {
+            return FfiConverterTypeFfiProjectMemoryItem.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_confirm_project_memory(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`cwd`),
+        FfiConverterString.lower(`memoryId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `createWorkspaceV2`(`req`: FfiCreateWorkspaceV2Request)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_create_workspace_v2(
+        it,
+        
+        FfiConverterTypeFfiCreateWorkspaceV2Request.lower(`req`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `deleteComposerDraft`(`draftKey`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_delete_composer_draft(
+        it,
+        
+        FfiConverterString.lower(`draftKey`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `deleteProjectMemory`(`hostId`: kotlin.String, `cwd`: kotlin.String, `memoryId`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_delete_project_memory(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`cwd`),
+        FfiConverterString.lower(`memoryId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `exportHostPairingUri`(`hostId`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_export_host_pairing_uri(
+        it,
+        
+        FfiConverterString.lower(`hostId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `getComposerDraft`(`draftKey`: kotlin.String): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_composer_draft(
+        it,
+        
+        FfiConverterString.lower(`draftKey`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `getControlOperationStatus`(`hostId`: kotlin.String, `opId`: kotlin.String): FfiControlOperationStatus {
+            return FfiConverterTypeFfiControlOperationStatus.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_control_operation_status(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`opId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `getSandboxConfig`(`hostId`: kotlin.String): FfiSandboxPolicy? {
+            return FfiConverterOptionalTypeFfiSandboxPolicy.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_sandbox_config(
+        it,
+        
+        FfiConverterString.lower(`hostId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `gitDiscardFiles`(`hostId`: kotlin.String, `cwd`: kotlin.String, `paths`: List<kotlin.String>, `includeUntracked`: kotlin.Boolean): GitMutationOutcome {
+            return FfiConverterTypeGitMutationOutcome.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_git_discard_files(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`cwd`),
+        FfiConverterSequenceString.lower(`paths`),
+        FfiConverterBoolean.lower(`includeUntracked`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `gitPush`(`hostId`: kotlin.String, `cwd`: kotlin.String, `remote`: kotlin.String?, `branch`: kotlin.String?, `setUpstream`: kotlin.Boolean): GitPushResult {
+            return FfiConverterTypeGitPushResult.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_git_push(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`cwd`),
+        FfiConverterOptionalString.lower(`remote`),
+        FfiConverterOptionalString.lower(`branch`),
+        FfiConverterBoolean.lower(`setUpstream`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `gitReviewForMode`(`hostId`: kotlin.String, `cwd`: kotlin.String, `path`: kotlin.String?, `staged`: kotlin.Boolean): FfiGitReview {
+            return FfiConverterTypeFfiGitReview.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_git_review_for_mode(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`cwd`),
+        FfiConverterOptionalString.lower(`path`),
+        FfiConverterBoolean.lower(`staged`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `highlightWorkspaceCode`(`req`: FfiHighlightWorkspaceCodeRequest): FfiHighlightedCode {
+            return FfiConverterTypeFfiHighlightedCode.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_highlight_workspace_code(
+        it,
+        
+        FfiConverterTypeFfiHighlightWorkspaceCodeRequest.lower(`req`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `listExternalMcpServers`(`hostId`: kotlin.String, `cwd`: kotlin.String?): List<FfiExternalMcpServerRecord> {
+            return FfiConverterSequenceTypeFfiExternalMcpServerRecord.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_external_mcp_servers(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterOptionalString.lower(`cwd`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `listManagedSkills`(`hostId`: kotlin.String, `cwd`: kotlin.String?): List<FfiManagedSkillRecord> {
+            return FfiConverterSequenceTypeFfiManagedSkillRecord.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_managed_skills(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterOptionalString.lower(`cwd`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `listPersonalAgentActivity`(`hostId`: kotlin.String, `limit`: kotlin.UInt, `sinceMs`: kotlin.Long?): List<FfiPersonalAgentActivityEntry> {
+            return FfiConverterSequenceTypeFfiPersonalAgentActivityEntry.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_personal_agent_activity(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterUInt.lower(`limit`),
+        FfiConverterOptionalLong.lower(`sinceMs`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `listPlugins`(`hostId`: kotlin.String): List<FfiInstalledPlugin> {
+            return FfiConverterSequenceTypeFfiInstalledPlugin.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_plugins(
+        it,
+        
+        FfiConverterString.lower(`hostId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `listProjectMemories`(`hostId`: kotlin.String, `cwd`: kotlin.String, `status`: FfiMemoryStatus?, `category`: FfiMemoryCategory?, `query`: kotlin.String?, `limit`: kotlin.UInt?): List<FfiProjectMemoryItem> {
+            return FfiConverterSequenceTypeFfiProjectMemoryItem.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_list_project_memories(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`cwd`),
+        FfiConverterOptionalTypeFfiMemoryStatus.lower(`status`),
+        FfiConverterOptionalTypeFfiMemoryCategory.lower(`category`),
+        FfiConverterOptionalString.lower(`query`),
+        FfiConverterOptionalUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `markAgentRead`(`hostId`: kotlin.String, `agentId`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_mark_agent_read(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`agentId`),_status)
+}
+    }
+    
+    
+
+    override fun `personalAgentBriefing`(`primaryRouterHostId`: kotlin.String?): FfiPersonalAgentBriefing {
+            return FfiConverterTypeFfiPersonalAgentBriefing.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_personal_agent_briefing(
+        it,
+        
+        FfiConverterOptionalString.lower(`primaryRouterHostId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `previewRewindAgent`(`hostId`: kotlin.String, `agentId`: kotlin.String, `toSeq`: kotlin.ULong): FfiRewindPreview {
+            return FfiConverterTypeFfiRewindPreview.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_preview_rewind_agent(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`agentId`),
+        FfiConverterULong.lower(`toSeq`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `renameWorkspaceConfirmed`(`hostId`: kotlin.String, `workspaceId`: kotlin.String, `title`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_rename_workspace_confirmed(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`workspaceId`),
+        FfiConverterString.lower(`title`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `requestWorkspaceScripts`(`hostId`: kotlin.String, `workspaceId`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_request_workspace_scripts(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`workspaceId`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `sendPromptWithBehavior`(`req`: FfiSendPromptWithBehaviorRequest)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_send_prompt_with_behavior(
+        it,
+        
+        FfiConverterTypeFfiSendPromptWithBehaviorRequest.lower(`req`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `setComposerDraft`(`draftKey`: kotlin.String, `draftJson`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_composer_draft(
+        it,
+        
+        FfiConverterString.lower(`draftKey`),
+        FfiConverterString.lower(`draftJson`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `setPluginEnabled`(`hostId`: kotlin.String, `pluginId`: kotlin.String, `enabled`: kotlin.Boolean)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_set_plugin_enabled(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`pluginId`),
+        FfiConverterBoolean.lower(`enabled`),_status)
+}
+    }
+    
+    
+
+    override fun `startTerminalSlot`(`hostId`: kotlin.String, `cwd`: kotlin.String, `cols`: kotlin.UShort, `rows`: kotlin.UShort, `slot`: kotlin.UByte)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_start_terminal_slot(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`cwd`),
+        FfiConverterUShort.lower(`cols`),
+        FfiConverterUShort.lower(`rows`),
+        FfiConverterUByte.lower(`slot`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `startWorkspaceScript`(`hostId`: kotlin.String, `workspaceId`: kotlin.String, `scriptName`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_start_workspace_script(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`workspaceId`),
+        FfiConverterString.lower(`scriptName`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `stopWorkspaceScript`(`hostId`: kotlin.String, `workspaceId`: kotlin.String, `scriptName`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_stop_workspace_script(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`workspaceId`),
+        FfiConverterString.lower(`scriptName`),_status)
+}
+    }
+    
+    
+
+    override fun `terminalScreenDeltaSlot`(`hostId`: kotlin.String, `slot`: kotlin.UByte, `sinceRevision`: kotlin.ULong): FfiTerminalScreenDelta? {
+            return FfiConverterOptionalTypeFfiTerminalScreenDelta.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_terminal_screen_delta_slot(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterUByte.lower(`slot`),
+        FfiConverterULong.lower(`sinceRevision`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `toggleExternalMcpServer`(`hostId`: kotlin.String, `serverId`: kotlin.String, `enabled`: kotlin.Boolean, `cwd`: kotlin.String?): List<FfiExternalMcpServerRecord> {
+            return FfiConverterSequenceTypeFfiExternalMcpServerRecord.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_toggle_external_mcp_server(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`serverId`),
+        FfiConverterBoolean.lower(`enabled`),
+        FfiConverterOptionalString.lower(`cwd`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `unarchiveWorkspace`(`hostId`: kotlin.String, `workspaceId`: kotlin.String)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_unarchive_workspace(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`workspaceId`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `updateAgent`(`req`: FfiUpdateAgentRequest)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_update_agent(
+        it,
+        
+        FfiConverterTypeFfiUpdateAgentRequest.lower(`req`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `updateSchedule`(`req`: FfiUpdateScheduleRequest)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_update_schedule(
+        it,
+        
+        FfiConverterTypeFfiUpdateScheduleRequest.lower(`req`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `updateWorkspaceBoardCas`(`req`: FfiUpdateWorkspaceBoardCasRequest): FfiWorkspaceBoardUpdateOutcome {
+            return FfiConverterTypeFfiWorkspaceBoardUpdateOutcome.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_update_workspace_board_cas(
+        it,
+        
+        FfiConverterTypeFfiUpdateWorkspaceBoardCasRequest.lower(`req`),_status)
+}
+    }
+    )
+    }
+    
+
     
     @Throws(FfiOrbitException::class)override fun `cancelTimer`(`hostId`: kotlin.String, `timerId`: kotlin.String): FfiConditionalTimerRecord {
             return FfiConverterTypeFfiConditionalTimerRecord.lift(
@@ -8950,6 +9893,8 @@ data class FfiAgentStage (
     var `insights`: FfiSessionInsights
     , 
     var `latestSeq`: kotlin.ULong
+    , 
+    var `pendingPlanApproval`: FfiPendingPlanApproval? = null 
     
 ){
     
@@ -8975,6 +9920,7 @@ public object FfiConverterTypeFfiAgentStage: FfiConverterRustBuffer<FfiAgentStag
             FfiConverterSequenceTypeFfiDiffFile.read(buf),
             FfiConverterTypeFfiSessionInsights.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterOptionalTypeFfiPendingPlanApproval.read(buf),
         )
     }
 
@@ -8987,7 +9933,8 @@ public object FfiConverterTypeFfiAgentStage: FfiConverterRustBuffer<FfiAgentStag
             FfiConverterSequenceTypeFfiTimelineItem.allocationSize(value.`pendingQuestions`) +
             FfiConverterSequenceTypeFfiDiffFile.allocationSize(value.`sessionTurnDiffs`) +
             FfiConverterTypeFfiSessionInsights.allocationSize(value.`insights`) +
-            FfiConverterULong.allocationSize(value.`latestSeq`)
+            FfiConverterULong.allocationSize(value.`latestSeq`) +
+            FfiConverterOptionalTypeFfiPendingPlanApproval.allocationSize(value.`pendingPlanApproval`)
     )
 
     override fun write(value: FfiAgentStage, buf: ByteBuffer) {
@@ -9000,6 +9947,7 @@ public object FfiConverterTypeFfiAgentStage: FfiConverterRustBuffer<FfiAgentStag
             FfiConverterSequenceTypeFfiDiffFile.write(value.`sessionTurnDiffs`, buf)
             FfiConverterTypeFfiSessionInsights.write(value.`insights`, buf)
             FfiConverterULong.write(value.`latestSeq`, buf)
+            FfiConverterOptionalTypeFfiPendingPlanApproval.write(value.`pendingPlanApproval`, buf)
     }
 }
 
@@ -9039,6 +9987,12 @@ data class FfiAgentStageDelta (
     var `hasOlderTurns`: kotlin.Boolean
     , 
     var `oldestLoadedSeq`: kotlin.ULong
+    , 
+    var `hasOlderHistory`: kotlin.Boolean = false 
+    , 
+    var `activeTurnKey`: kotlin.String? = null 
+    , 
+    var `pendingPlanApproval`: FfiPendingPlanApproval? = null 
     
 ){
     
@@ -9072,6 +10026,9 @@ public object FfiConverterTypeFfiAgentStageDelta: FfiConverterRustBuffer<FfiAgen
             FfiConverterUInt.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalTypeFfiPendingPlanApproval.read(buf),
         )
     }
 
@@ -9092,7 +10049,10 @@ public object FfiConverterTypeFfiAgentStageDelta: FfiConverterRustBuffer<FfiAgen
             FfiConverterBoolean.allocationSize(value.`auxUnchanged`) +
             FfiConverterUInt.allocationSize(value.`windowStartTurnIndex`) +
             FfiConverterBoolean.allocationSize(value.`hasOlderTurns`) +
-            FfiConverterULong.allocationSize(value.`oldestLoadedSeq`)
+            FfiConverterULong.allocationSize(value.`oldestLoadedSeq`) +
+            FfiConverterBoolean.allocationSize(value.`hasOlderHistory`) +
+            FfiConverterOptionalString.allocationSize(value.`activeTurnKey`) +
+            FfiConverterOptionalTypeFfiPendingPlanApproval.allocationSize(value.`pendingPlanApproval`)
     )
 
     override fun write(value: FfiAgentStageDelta, buf: ByteBuffer) {
@@ -9113,6 +10073,9 @@ public object FfiConverterTypeFfiAgentStageDelta: FfiConverterRustBuffer<FfiAgen
             FfiConverterUInt.write(value.`windowStartTurnIndex`, buf)
             FfiConverterBoolean.write(value.`hasOlderTurns`, buf)
             FfiConverterULong.write(value.`oldestLoadedSeq`, buf)
+            FfiConverterBoolean.write(value.`hasOlderHistory`, buf)
+            FfiConverterOptionalString.write(value.`activeTurnKey`, buf)
+            FfiConverterOptionalTypeFfiPendingPlanApproval.write(value.`pendingPlanApproval`, buf)
     }
 }
 
@@ -9171,6 +10134,222 @@ public object FfiConverterTypeFfiAgentStageDeltaRequest: FfiConverterRustBuffer<
             FfiConverterOptionalULong.write(value.`sinceAuxRevision`, buf)
             FfiConverterOptionalUInt.write(value.`turnLimit`, buf)
             FfiConverterOptionalUInt.write(value.`sinceWindowStartTurnIndex`, buf)
+    }
+}
+
+
+
+data class FfiAgentStagePrependDelta (
+    var `revision`: kotlin.ULong
+    , 
+    var `hostId`: kotlin.String
+    , 
+    var `agent`: FfiAgentCard?
+    , 
+    var `fallbackFull`: kotlin.Boolean
+    , 
+    var `replaceHeadCount`: kotlin.UInt
+    , 
+    var `prependedTurns`: List<FfiStageTurn>
+    , 
+    var `tailReplaceFromTurnIndex`: kotlin.UInt
+    , 
+    var `tailChangedTurns`: List<FfiStageTurn>
+    , 
+    var `totalTurnCount`: kotlin.UInt
+    , 
+    var `windowStartTurnIndex`: kotlin.UInt
+    , 
+    var `hasOlderTurns`: kotlin.Boolean
+    , 
+    var `hasOlderHistory`: kotlin.Boolean
+    , 
+    var `oldestLoadedSeq`: kotlin.ULong
+    , 
+    var `latestSeq`: kotlin.ULong
+    , 
+    var `auxRevision`: kotlin.ULong
+    , 
+    var `auxUnchanged`: kotlin.Boolean
+    , 
+    var `pendingPermissions`: List<FfiTimelineItem>
+    , 
+    var `pendingQuestions`: List<FfiTimelineItem>
+    , 
+    var `pendingPlanApproval`: FfiPendingPlanApproval?
+    , 
+    var `sessionTurnDiffs`: List<FfiDiffFile>
+    , 
+    var `insights`: FfiSessionInsights
+    , 
+    var `activeTurnKey`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiAgentStagePrependDelta: FfiConverterRustBuffer<FfiAgentStagePrependDelta> {
+    override fun read(buf: ByteBuffer): FfiAgentStagePrependDelta {
+        return FfiAgentStagePrependDelta(
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalTypeFfiAgentCard.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterSequenceTypeFfiStageTurn.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterSequenceTypeFfiStageTurn.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterSequenceTypeFfiTimelineItem.read(buf),
+            FfiConverterSequenceTypeFfiTimelineItem.read(buf),
+            FfiConverterOptionalTypeFfiPendingPlanApproval.read(buf),
+            FfiConverterSequenceTypeFfiDiffFile.read(buf),
+            FfiConverterTypeFfiSessionInsights.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiAgentStagePrependDelta) = (
+            FfiConverterULong.allocationSize(value.`revision`) +
+            FfiConverterString.allocationSize(value.`hostId`) +
+            FfiConverterOptionalTypeFfiAgentCard.allocationSize(value.`agent`) +
+            FfiConverterBoolean.allocationSize(value.`fallbackFull`) +
+            FfiConverterUInt.allocationSize(value.`replaceHeadCount`) +
+            FfiConverterSequenceTypeFfiStageTurn.allocationSize(value.`prependedTurns`) +
+            FfiConverterUInt.allocationSize(value.`tailReplaceFromTurnIndex`) +
+            FfiConverterSequenceTypeFfiStageTurn.allocationSize(value.`tailChangedTurns`) +
+            FfiConverterUInt.allocationSize(value.`totalTurnCount`) +
+            FfiConverterUInt.allocationSize(value.`windowStartTurnIndex`) +
+            FfiConverterBoolean.allocationSize(value.`hasOlderTurns`) +
+            FfiConverterBoolean.allocationSize(value.`hasOlderHistory`) +
+            FfiConverterULong.allocationSize(value.`oldestLoadedSeq`) +
+            FfiConverterULong.allocationSize(value.`latestSeq`) +
+            FfiConverterULong.allocationSize(value.`auxRevision`) +
+            FfiConverterBoolean.allocationSize(value.`auxUnchanged`) +
+            FfiConverterSequenceTypeFfiTimelineItem.allocationSize(value.`pendingPermissions`) +
+            FfiConverterSequenceTypeFfiTimelineItem.allocationSize(value.`pendingQuestions`) +
+            FfiConverterOptionalTypeFfiPendingPlanApproval.allocationSize(value.`pendingPlanApproval`) +
+            FfiConverterSequenceTypeFfiDiffFile.allocationSize(value.`sessionTurnDiffs`) +
+            FfiConverterTypeFfiSessionInsights.allocationSize(value.`insights`) +
+            FfiConverterOptionalString.allocationSize(value.`activeTurnKey`)
+    )
+
+    override fun write(value: FfiAgentStagePrependDelta, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`revision`, buf)
+            FfiConverterString.write(value.`hostId`, buf)
+            FfiConverterOptionalTypeFfiAgentCard.write(value.`agent`, buf)
+            FfiConverterBoolean.write(value.`fallbackFull`, buf)
+            FfiConverterUInt.write(value.`replaceHeadCount`, buf)
+            FfiConverterSequenceTypeFfiStageTurn.write(value.`prependedTurns`, buf)
+            FfiConverterUInt.write(value.`tailReplaceFromTurnIndex`, buf)
+            FfiConverterSequenceTypeFfiStageTurn.write(value.`tailChangedTurns`, buf)
+            FfiConverterUInt.write(value.`totalTurnCount`, buf)
+            FfiConverterUInt.write(value.`windowStartTurnIndex`, buf)
+            FfiConverterBoolean.write(value.`hasOlderTurns`, buf)
+            FfiConverterBoolean.write(value.`hasOlderHistory`, buf)
+            FfiConverterULong.write(value.`oldestLoadedSeq`, buf)
+            FfiConverterULong.write(value.`latestSeq`, buf)
+            FfiConverterULong.write(value.`auxRevision`, buf)
+            FfiConverterBoolean.write(value.`auxUnchanged`, buf)
+            FfiConverterSequenceTypeFfiTimelineItem.write(value.`pendingPermissions`, buf)
+            FfiConverterSequenceTypeFfiTimelineItem.write(value.`pendingQuestions`, buf)
+            FfiConverterOptionalTypeFfiPendingPlanApproval.write(value.`pendingPlanApproval`, buf)
+            FfiConverterSequenceTypeFfiDiffFile.write(value.`sessionTurnDiffs`, buf)
+            FfiConverterTypeFfiSessionInsights.write(value.`insights`, buf)
+            FfiConverterOptionalString.write(value.`activeTurnKey`, buf)
+    }
+}
+
+
+
+data class FfiAgentStagePrependRequest (
+    var `hostId`: kotlin.String
+    , 
+    var `agentId`: kotlin.String
+    , 
+    var `sinceRevision`: kotlin.ULong
+    , 
+    var `sinceAuxRevision`: kotlin.ULong? = null 
+    , 
+    var `knownFirstTurnKey`: kotlin.String
+    , 
+    var `knownSecondTurnKey`: kotlin.String
+    , 
+    var `knownTailTurnKey`: kotlin.String
+    , 
+    var `knownTurnCount`: kotlin.UInt
+    , 
+    var `knownLatestSeq`: kotlin.ULong? = null 
+    , 
+    var `omitSessionDiffs`: kotlin.Boolean = false 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiAgentStagePrependRequest: FfiConverterRustBuffer<FfiAgentStagePrependRequest> {
+    override fun read(buf: ByteBuffer): FfiAgentStagePrependRequest {
+        return FfiAgentStagePrependRequest(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiAgentStagePrependRequest) = (
+            FfiConverterString.allocationSize(value.`hostId`) +
+            FfiConverterString.allocationSize(value.`agentId`) +
+            FfiConverterULong.allocationSize(value.`sinceRevision`) +
+            FfiConverterOptionalULong.allocationSize(value.`sinceAuxRevision`) +
+            FfiConverterString.allocationSize(value.`knownFirstTurnKey`) +
+            FfiConverterString.allocationSize(value.`knownSecondTurnKey`) +
+            FfiConverterString.allocationSize(value.`knownTailTurnKey`) +
+            FfiConverterUInt.allocationSize(value.`knownTurnCount`) +
+            FfiConverterOptionalULong.allocationSize(value.`knownLatestSeq`) +
+            FfiConverterBoolean.allocationSize(value.`omitSessionDiffs`)
+    )
+
+    override fun write(value: FfiAgentStagePrependRequest, buf: ByteBuffer) {
+            FfiConverterString.write(value.`hostId`, buf)
+            FfiConverterString.write(value.`agentId`, buf)
+            FfiConverterULong.write(value.`sinceRevision`, buf)
+            FfiConverterOptionalULong.write(value.`sinceAuxRevision`, buf)
+            FfiConverterString.write(value.`knownFirstTurnKey`, buf)
+            FfiConverterString.write(value.`knownSecondTurnKey`, buf)
+            FfiConverterString.write(value.`knownTailTurnKey`, buf)
+            FfiConverterUInt.write(value.`knownTurnCount`, buf)
+            FfiConverterOptionalULong.write(value.`knownLatestSeq`, buf)
+            FfiConverterBoolean.write(value.`omitSessionDiffs`, buf)
     }
 }
 
@@ -9592,6 +10771,578 @@ public object FfiConverterTypeFfiBridgeInfo: FfiConverterRustBuffer<FfiBridgeInf
             FfiConverterUInt.write(value.`protocolVersion`, buf)
             FfiConverterString.write(value.`coreVersion`, buf)
             FfiConverterSequenceString.write(value.`capabilities`, buf)
+    }
+}
+
+
+
+data class FfiBriefingAgentRef (
+    var `hostId`: kotlin.String
+    , 
+    var `hostName`: kotlin.String
+    , 
+    var `agentId`: kotlin.String
+    , 
+    var `title`: kotlin.String
+    , 
+    var `provider`: FfiProviderKind
+    , 
+    var `statusLabel`: kotlin.String
+    , 
+    var `isBusy`: kotlin.Boolean
+    , 
+    var `isAwaiting`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiBriefingAgentRef: FfiConverterRustBuffer<FfiBriefingAgentRef> {
+    override fun read(buf: ByteBuffer): FfiBriefingAgentRef {
+        return FfiBriefingAgentRef(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeFfiProviderKind.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiBriefingAgentRef) = (
+            FfiConverterString.allocationSize(value.`hostId`) +
+            FfiConverterString.allocationSize(value.`hostName`) +
+            FfiConverterString.allocationSize(value.`agentId`) +
+            FfiConverterString.allocationSize(value.`title`) +
+            FfiConverterTypeFfiProviderKind.allocationSize(value.`provider`) +
+            FfiConverterString.allocationSize(value.`statusLabel`) +
+            FfiConverterBoolean.allocationSize(value.`isBusy`) +
+            FfiConverterBoolean.allocationSize(value.`isAwaiting`)
+    )
+
+    override fun write(value: FfiBriefingAgentRef, buf: ByteBuffer) {
+            FfiConverterString.write(value.`hostId`, buf)
+            FfiConverterString.write(value.`hostName`, buf)
+            FfiConverterString.write(value.`agentId`, buf)
+            FfiConverterString.write(value.`title`, buf)
+            FfiConverterTypeFfiProviderKind.write(value.`provider`, buf)
+            FfiConverterString.write(value.`statusLabel`, buf)
+            FfiConverterBoolean.write(value.`isBusy`, buf)
+            FfiConverterBoolean.write(value.`isAwaiting`, buf)
+    }
+}
+
+
+
+data class FfiBriefingCounts (
+    var `needsYou`: kotlin.UInt
+    , 
+    var `running`: kotlin.UInt
+    , 
+    var `doneRecent`: kotlin.UInt
+    , 
+    var `hostsOnline`: kotlin.UInt
+    , 
+    var `hostsTotal`: kotlin.UInt
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiBriefingCounts: FfiConverterRustBuffer<FfiBriefingCounts> {
+    override fun read(buf: ByteBuffer): FfiBriefingCounts {
+        return FfiBriefingCounts(
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiBriefingCounts) = (
+            FfiConverterUInt.allocationSize(value.`needsYou`) +
+            FfiConverterUInt.allocationSize(value.`running`) +
+            FfiConverterUInt.allocationSize(value.`doneRecent`) +
+            FfiConverterUInt.allocationSize(value.`hostsOnline`) +
+            FfiConverterUInt.allocationSize(value.`hostsTotal`)
+    )
+
+    override fun write(value: FfiBriefingCounts, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`needsYou`, buf)
+            FfiConverterUInt.write(value.`running`, buf)
+            FfiConverterUInt.write(value.`doneRecent`, buf)
+            FfiConverterUInt.write(value.`hostsOnline`, buf)
+            FfiConverterUInt.write(value.`hostsTotal`, buf)
+    }
+}
+
+
+
+data class FfiBriefingDecision (
+    var `key`: kotlin.String
+    , 
+    var `kind`: FfiBriefingDecisionKind
+    , 
+    var `hostId`: kotlin.String
+    , 
+    var `hostName`: kotlin.String
+    , 
+    var `agentId`: kotlin.String
+    , 
+    var `agentTitle`: kotlin.String
+    , 
+    var `requestId`: kotlin.String?
+    , 
+    var `summary`: kotlin.String
+    , 
+    var `riskLevel`: kotlin.String?
+    , 
+    var `humanOnly`: kotlin.Boolean
+    , 
+    var `batchEligible`: kotlin.Boolean
+    , 
+    var `routerRecommendation`: FfiRouterRecommendation?
+    , 
+    var `dispatchedByPersonalAgent`: kotlin.Boolean
+    , 
+    var `updatedAtMs`: kotlin.Long
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiBriefingDecision: FfiConverterRustBuffer<FfiBriefingDecision> {
+    override fun read(buf: ByteBuffer): FfiBriefingDecision {
+        return FfiBriefingDecision(
+            FfiConverterString.read(buf),
+            FfiConverterTypeFfiBriefingDecisionKind.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalTypeFfiRouterRecommendation.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiBriefingDecision) = (
+            FfiConverterString.allocationSize(value.`key`) +
+            FfiConverterTypeFfiBriefingDecisionKind.allocationSize(value.`kind`) +
+            FfiConverterString.allocationSize(value.`hostId`) +
+            FfiConverterString.allocationSize(value.`hostName`) +
+            FfiConverterString.allocationSize(value.`agentId`) +
+            FfiConverterString.allocationSize(value.`agentTitle`) +
+            FfiConverterOptionalString.allocationSize(value.`requestId`) +
+            FfiConverterString.allocationSize(value.`summary`) +
+            FfiConverterOptionalString.allocationSize(value.`riskLevel`) +
+            FfiConverterBoolean.allocationSize(value.`humanOnly`) +
+            FfiConverterBoolean.allocationSize(value.`batchEligible`) +
+            FfiConverterOptionalTypeFfiRouterRecommendation.allocationSize(value.`routerRecommendation`) +
+            FfiConverterBoolean.allocationSize(value.`dispatchedByPersonalAgent`) +
+            FfiConverterLong.allocationSize(value.`updatedAtMs`)
+    )
+
+    override fun write(value: FfiBriefingDecision, buf: ByteBuffer) {
+            FfiConverterString.write(value.`key`, buf)
+            FfiConverterTypeFfiBriefingDecisionKind.write(value.`kind`, buf)
+            FfiConverterString.write(value.`hostId`, buf)
+            FfiConverterString.write(value.`hostName`, buf)
+            FfiConverterString.write(value.`agentId`, buf)
+            FfiConverterString.write(value.`agentTitle`, buf)
+            FfiConverterOptionalString.write(value.`requestId`, buf)
+            FfiConverterString.write(value.`summary`, buf)
+            FfiConverterOptionalString.write(value.`riskLevel`, buf)
+            FfiConverterBoolean.write(value.`humanOnly`, buf)
+            FfiConverterBoolean.write(value.`batchEligible`, buf)
+            FfiConverterOptionalTypeFfiRouterRecommendation.write(value.`routerRecommendation`, buf)
+            FfiConverterBoolean.write(value.`dispatchedByPersonalAgent`, buf)
+            FfiConverterLong.write(value.`updatedAtMs`, buf)
+    }
+}
+
+
+
+data class FfiBriefingGoalSnapshot (
+    var `hostId`: kotlin.String
+    , 
+    var `hostName`: kotlin.String
+    , 
+    var `agentId`: kotlin.String
+    , 
+    var `goalId`: kotlin.String
+    , 
+    var `status`: kotlin.String
+    , 
+    var `objective`: kotlin.String
+    , 
+    var `updatedAtMs`: kotlin.Long
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiBriefingGoalSnapshot: FfiConverterRustBuffer<FfiBriefingGoalSnapshot> {
+    override fun read(buf: ByteBuffer): FfiBriefingGoalSnapshot {
+        return FfiBriefingGoalSnapshot(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiBriefingGoalSnapshot) = (
+            FfiConverterString.allocationSize(value.`hostId`) +
+            FfiConverterString.allocationSize(value.`hostName`) +
+            FfiConverterString.allocationSize(value.`agentId`) +
+            FfiConverterString.allocationSize(value.`goalId`) +
+            FfiConverterString.allocationSize(value.`status`) +
+            FfiConverterString.allocationSize(value.`objective`) +
+            FfiConverterLong.allocationSize(value.`updatedAtMs`)
+    )
+
+    override fun write(value: FfiBriefingGoalSnapshot, buf: ByteBuffer) {
+            FfiConverterString.write(value.`hostId`, buf)
+            FfiConverterString.write(value.`hostName`, buf)
+            FfiConverterString.write(value.`agentId`, buf)
+            FfiConverterString.write(value.`goalId`, buf)
+            FfiConverterString.write(value.`status`, buf)
+            FfiConverterString.write(value.`objective`, buf)
+            FfiConverterLong.write(value.`updatedAtMs`, buf)
+    }
+}
+
+
+
+data class FfiBriefingHost (
+    var `hostId`: kotlin.String
+    , 
+    var `name`: kotlin.String
+    , 
+    var `online`: kotlin.Boolean
+    , 
+    var `isPersonalAgentHost`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiBriefingHost: FfiConverterRustBuffer<FfiBriefingHost> {
+    override fun read(buf: ByteBuffer): FfiBriefingHost {
+        return FfiBriefingHost(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiBriefingHost) = (
+            FfiConverterString.allocationSize(value.`hostId`) +
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterBoolean.allocationSize(value.`online`) +
+            FfiConverterBoolean.allocationSize(value.`isPersonalAgentHost`)
+    )
+
+    override fun write(value: FfiBriefingHost, buf: ByteBuffer) {
+            FfiConverterString.write(value.`hostId`, buf)
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterBoolean.write(value.`online`, buf)
+            FfiConverterBoolean.write(value.`isPersonalAgentHost`, buf)
+    }
+}
+
+
+
+data class FfiBriefingMission (
+    var `key`: kotlin.String
+    , 
+    var `root`: FfiBriefingWorker
+    , 
+    var `workers`: List<FfiBriefingWorker>
+    , 
+    var `hostNames`: List<kotlin.String>
+    , 
+    var `done`: kotlin.UInt
+    , 
+    var `total`: kotlin.UInt
+    , 
+    var `state`: FfiBriefingMissionState
+    , 
+    var `updatedAtMs`: kotlin.Long
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiBriefingMission: FfiConverterRustBuffer<FfiBriefingMission> {
+    override fun read(buf: ByteBuffer): FfiBriefingMission {
+        return FfiBriefingMission(
+            FfiConverterString.read(buf),
+            FfiConverterTypeFfiBriefingWorker.read(buf),
+            FfiConverterSequenceTypeFfiBriefingWorker.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterTypeFfiBriefingMissionState.read(buf),
+            FfiConverterLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiBriefingMission) = (
+            FfiConverterString.allocationSize(value.`key`) +
+            FfiConverterTypeFfiBriefingWorker.allocationSize(value.`root`) +
+            FfiConverterSequenceTypeFfiBriefingWorker.allocationSize(value.`workers`) +
+            FfiConverterSequenceString.allocationSize(value.`hostNames`) +
+            FfiConverterUInt.allocationSize(value.`done`) +
+            FfiConverterUInt.allocationSize(value.`total`) +
+            FfiConverterTypeFfiBriefingMissionState.allocationSize(value.`state`) +
+            FfiConverterLong.allocationSize(value.`updatedAtMs`)
+    )
+
+    override fun write(value: FfiBriefingMission, buf: ByteBuffer) {
+            FfiConverterString.write(value.`key`, buf)
+            FfiConverterTypeFfiBriefingWorker.write(value.`root`, buf)
+            FfiConverterSequenceTypeFfiBriefingWorker.write(value.`workers`, buf)
+            FfiConverterSequenceString.write(value.`hostNames`, buf)
+            FfiConverterUInt.write(value.`done`, buf)
+            FfiConverterUInt.write(value.`total`, buf)
+            FfiConverterTypeFfiBriefingMissionState.write(value.`state`, buf)
+            FfiConverterLong.write(value.`updatedAtMs`, buf)
+    }
+}
+
+
+
+data class FfiBriefingSinceLastVisit (
+    var `completed`: kotlin.UInt
+    , 
+    var `autoHandled`: kotlin.UInt
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiBriefingSinceLastVisit: FfiConverterRustBuffer<FfiBriefingSinceLastVisit> {
+    override fun read(buf: ByteBuffer): FfiBriefingSinceLastVisit {
+        return FfiBriefingSinceLastVisit(
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiBriefingSinceLastVisit) = (
+            FfiConverterUInt.allocationSize(value.`completed`) +
+            FfiConverterUInt.allocationSize(value.`autoHandled`)
+    )
+
+    override fun write(value: FfiBriefingSinceLastVisit, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`completed`, buf)
+            FfiConverterUInt.write(value.`autoHandled`, buf)
+    }
+}
+
+
+
+data class FfiBriefingWaitItem (
+    var `key`: kotlin.String
+    , 
+    var `kind`: FfiBriefingWaitKind
+    , 
+    var `hostId`: kotlin.String
+    , 
+    var `agentId`: kotlin.String
+    , 
+    var `title`: kotlin.String
+    , 
+    var `detail`: kotlin.String
+    , 
+    var `dueAtMs`: kotlin.Long?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiBriefingWaitItem: FfiConverterRustBuffer<FfiBriefingWaitItem> {
+    override fun read(buf: ByteBuffer): FfiBriefingWaitItem {
+        return FfiBriefingWaitItem(
+            FfiConverterString.read(buf),
+            FfiConverterTypeFfiBriefingWaitKind.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiBriefingWaitItem) = (
+            FfiConverterString.allocationSize(value.`key`) +
+            FfiConverterTypeFfiBriefingWaitKind.allocationSize(value.`kind`) +
+            FfiConverterString.allocationSize(value.`hostId`) +
+            FfiConverterString.allocationSize(value.`agentId`) +
+            FfiConverterString.allocationSize(value.`title`) +
+            FfiConverterString.allocationSize(value.`detail`) +
+            FfiConverterOptionalLong.allocationSize(value.`dueAtMs`)
+    )
+
+    override fun write(value: FfiBriefingWaitItem, buf: ByteBuffer) {
+            FfiConverterString.write(value.`key`, buf)
+            FfiConverterTypeFfiBriefingWaitKind.write(value.`kind`, buf)
+            FfiConverterString.write(value.`hostId`, buf)
+            FfiConverterString.write(value.`agentId`, buf)
+            FfiConverterString.write(value.`title`, buf)
+            FfiConverterString.write(value.`detail`, buf)
+            FfiConverterOptionalLong.write(value.`dueAtMs`, buf)
+    }
+}
+
+
+
+data class FfiBriefingWorker (
+    var `hostId`: kotlin.String
+    , 
+    var `hostName`: kotlin.String
+    , 
+    var `agentId`: kotlin.String
+    , 
+    var `title`: kotlin.String
+    , 
+    var `provider`: FfiProviderKind
+    , 
+    var `state`: FfiBriefingWorkerState
+    , 
+    var `stepPreview`: kotlin.String
+    , 
+    var `worktreeBranch`: kotlin.String?
+    , 
+    var `updatedAtMs`: kotlin.Long
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiBriefingWorker: FfiConverterRustBuffer<FfiBriefingWorker> {
+    override fun read(buf: ByteBuffer): FfiBriefingWorker {
+        return FfiBriefingWorker(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeFfiProviderKind.read(buf),
+            FfiConverterTypeFfiBriefingWorkerState.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiBriefingWorker) = (
+            FfiConverterString.allocationSize(value.`hostId`) +
+            FfiConverterString.allocationSize(value.`hostName`) +
+            FfiConverterString.allocationSize(value.`agentId`) +
+            FfiConverterString.allocationSize(value.`title`) +
+            FfiConverterTypeFfiProviderKind.allocationSize(value.`provider`) +
+            FfiConverterTypeFfiBriefingWorkerState.allocationSize(value.`state`) +
+            FfiConverterString.allocationSize(value.`stepPreview`) +
+            FfiConverterOptionalString.allocationSize(value.`worktreeBranch`) +
+            FfiConverterLong.allocationSize(value.`updatedAtMs`)
+    )
+
+    override fun write(value: FfiBriefingWorker, buf: ByteBuffer) {
+            FfiConverterString.write(value.`hostId`, buf)
+            FfiConverterString.write(value.`hostName`, buf)
+            FfiConverterString.write(value.`agentId`, buf)
+            FfiConverterString.write(value.`title`, buf)
+            FfiConverterTypeFfiProviderKind.write(value.`provider`, buf)
+            FfiConverterTypeFfiBriefingWorkerState.write(value.`state`, buf)
+            FfiConverterString.write(value.`stepPreview`, buf)
+            FfiConverterOptionalString.write(value.`worktreeBranch`, buf)
+            FfiConverterLong.write(value.`updatedAtMs`, buf)
     }
 }
 
@@ -10451,6 +12202,137 @@ public object FfiConverterTypeFfiContextSegment: FfiConverterRustBuffer<FfiConte
 
 
 
+data class FfiControlOperationItem (
+    var `itemIndex`: kotlin.UInt
+    , 
+    var `method`: kotlin.String
+    , 
+    var `field`: kotlin.String
+    , 
+    var `targetValue`: kotlin.String
+    , 
+    var `rpcId`: kotlin.String
+    , 
+    var `rpcIdNum`: kotlin.Long
+    , 
+    var `status`: kotlin.String
+    , 
+    var `error`: kotlin.String?
+    , 
+    var `resolvedAtShimSeq`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiControlOperationItem: FfiConverterRustBuffer<FfiControlOperationItem> {
+    override fun read(buf: ByteBuffer): FfiControlOperationItem {
+        return FfiControlOperationItem(
+            FfiConverterUInt.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiControlOperationItem) = (
+            FfiConverterUInt.allocationSize(value.`itemIndex`) +
+            FfiConverterString.allocationSize(value.`method`) +
+            FfiConverterString.allocationSize(value.`field`) +
+            FfiConverterString.allocationSize(value.`targetValue`) +
+            FfiConverterString.allocationSize(value.`rpcId`) +
+            FfiConverterLong.allocationSize(value.`rpcIdNum`) +
+            FfiConverterString.allocationSize(value.`status`) +
+            FfiConverterOptionalString.allocationSize(value.`error`) +
+            FfiConverterULong.allocationSize(value.`resolvedAtShimSeq`)
+    )
+
+    override fun write(value: FfiControlOperationItem, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`itemIndex`, buf)
+            FfiConverterString.write(value.`method`, buf)
+            FfiConverterString.write(value.`field`, buf)
+            FfiConverterString.write(value.`targetValue`, buf)
+            FfiConverterString.write(value.`rpcId`, buf)
+            FfiConverterLong.write(value.`rpcIdNum`, buf)
+            FfiConverterString.write(value.`status`, buf)
+            FfiConverterOptionalString.write(value.`error`, buf)
+            FfiConverterULong.write(value.`resolvedAtShimSeq`, buf)
+    }
+}
+
+
+
+data class FfiControlOperationStatus (
+    var `found`: kotlin.Boolean
+    , 
+    var `opId`: kotlin.String
+    , 
+    var `agentId`: kotlin.String?
+    , 
+    var `aggregateStatus`: kotlin.String
+    , 
+    var `error`: kotlin.String?
+    , 
+    var `items`: List<FfiControlOperationItem>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiControlOperationStatus: FfiConverterRustBuffer<FfiControlOperationStatus> {
+    override fun read(buf: ByteBuffer): FfiControlOperationStatus {
+        return FfiControlOperationStatus(
+            FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceTypeFfiControlOperationItem.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiControlOperationStatus) = (
+            FfiConverterBoolean.allocationSize(value.`found`) +
+            FfiConverterString.allocationSize(value.`opId`) +
+            FfiConverterOptionalString.allocationSize(value.`agentId`) +
+            FfiConverterString.allocationSize(value.`aggregateStatus`) +
+            FfiConverterOptionalString.allocationSize(value.`error`) +
+            FfiConverterSequenceTypeFfiControlOperationItem.allocationSize(value.`items`)
+    )
+
+    override fun write(value: FfiControlOperationStatus, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`found`, buf)
+            FfiConverterString.write(value.`opId`, buf)
+            FfiConverterOptionalString.write(value.`agentId`, buf)
+            FfiConverterString.write(value.`aggregateStatus`, buf)
+            FfiConverterOptionalString.write(value.`error`, buf)
+            FfiConverterSequenceTypeFfiControlOperationItem.write(value.`items`, buf)
+    }
+}
+
+
+
 data class FfiConversationSearchHit (
     var `hostId`: kotlin.String
     , 
@@ -10773,6 +12655,74 @@ public object FfiConverterTypeFfiCreateWorkspaceEntryRequest: FfiConverterRustBu
             FfiConverterString.write(value.`path`, buf)
             FfiConverterBoolean.write(value.`isDir`, buf)
             FfiConverterOptionalString.write(value.`initialContent`, buf)
+    }
+}
+
+
+
+data class FfiCreateWorkspaceV2Request (
+    var `hostId`: kotlin.String
+    , 
+    var `sourceCwd`: kotlin.String
+    , 
+    var `title`: kotlin.String? = null 
+    , 
+    var `isolation`: FfiWorkspaceIsolation
+    , 
+    var `worktreeMode`: FfiWorktreeCreateMode
+    , 
+    var `worktreeBranch`: kotlin.String? = null 
+    , 
+    var `baseRef`: kotlin.String? = null 
+    , 
+    var `prNumber`: kotlin.UInt? = null 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiCreateWorkspaceV2Request: FfiConverterRustBuffer<FfiCreateWorkspaceV2Request> {
+    override fun read(buf: ByteBuffer): FfiCreateWorkspaceV2Request {
+        return FfiCreateWorkspaceV2Request(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterTypeFfiWorkspaceIsolation.read(buf),
+            FfiConverterTypeFfiWorktreeCreateMode.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiCreateWorkspaceV2Request) = (
+            FfiConverterString.allocationSize(value.`hostId`) +
+            FfiConverterString.allocationSize(value.`sourceCwd`) +
+            FfiConverterOptionalString.allocationSize(value.`title`) +
+            FfiConverterTypeFfiWorkspaceIsolation.allocationSize(value.`isolation`) +
+            FfiConverterTypeFfiWorktreeCreateMode.allocationSize(value.`worktreeMode`) +
+            FfiConverterOptionalString.allocationSize(value.`worktreeBranch`) +
+            FfiConverterOptionalString.allocationSize(value.`baseRef`) +
+            FfiConverterOptionalUInt.allocationSize(value.`prNumber`)
+    )
+
+    override fun write(value: FfiCreateWorkspaceV2Request, buf: ByteBuffer) {
+            FfiConverterString.write(value.`hostId`, buf)
+            FfiConverterString.write(value.`sourceCwd`, buf)
+            FfiConverterOptionalString.write(value.`title`, buf)
+            FfiConverterTypeFfiWorkspaceIsolation.write(value.`isolation`, buf)
+            FfiConverterTypeFfiWorktreeCreateMode.write(value.`worktreeMode`, buf)
+            FfiConverterOptionalString.write(value.`worktreeBranch`, buf)
+            FfiConverterOptionalString.write(value.`baseRef`, buf)
+            FfiConverterOptionalUInt.write(value.`prNumber`, buf)
     }
 }
 
@@ -11225,6 +13175,89 @@ public object FfiConverterTypeFfiExportedTranscript: FfiConverterRustBuffer<FfiE
             FfiConverterString.write(value.`content`, buf)
             FfiConverterULong.write(value.`turnCount`, buf)
             FfiConverterULong.write(value.`byteLen`, buf)
+    }
+}
+
+
+
+data class FfiExternalMcpServerRecord (
+    var `id`: kotlin.String
+    , 
+    var `name`: kotlin.String
+    , 
+    var `scope`: FfiMcpServerScope
+    , 
+    var `transport`: FfiMcpTransportKind
+    , 
+    var `envKeys`: List<kotlin.String>
+    , 
+    var `maskedEnv`: Map<kotlin.String, kotlin.String>
+    , 
+    var `maskedHeaders`: Map<kotlin.String, kotlin.String>
+    , 
+    var `enabled`: kotlin.Boolean
+    , 
+    var `editable`: kotlin.Boolean
+    , 
+    var `sourcePath`: kotlin.String
+    , 
+    var `lastProbe`: FfiMcpProbeResult?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiExternalMcpServerRecord: FfiConverterRustBuffer<FfiExternalMcpServerRecord> {
+    override fun read(buf: ByteBuffer): FfiExternalMcpServerRecord {
+        return FfiExternalMcpServerRecord(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeFfiMcpServerScope.read(buf),
+            FfiConverterTypeFfiMcpTransportKind.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterMapStringString.read(buf),
+            FfiConverterMapStringString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalTypeFfiMcpProbeResult.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiExternalMcpServerRecord) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterTypeFfiMcpServerScope.allocationSize(value.`scope`) +
+            FfiConverterTypeFfiMcpTransportKind.allocationSize(value.`transport`) +
+            FfiConverterSequenceString.allocationSize(value.`envKeys`) +
+            FfiConverterMapStringString.allocationSize(value.`maskedEnv`) +
+            FfiConverterMapStringString.allocationSize(value.`maskedHeaders`) +
+            FfiConverterBoolean.allocationSize(value.`enabled`) +
+            FfiConverterBoolean.allocationSize(value.`editable`) +
+            FfiConverterString.allocationSize(value.`sourcePath`) +
+            FfiConverterOptionalTypeFfiMcpProbeResult.allocationSize(value.`lastProbe`)
+    )
+
+    override fun write(value: FfiExternalMcpServerRecord, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterTypeFfiMcpServerScope.write(value.`scope`, buf)
+            FfiConverterTypeFfiMcpTransportKind.write(value.`transport`, buf)
+            FfiConverterSequenceString.write(value.`envKeys`, buf)
+            FfiConverterMapStringString.write(value.`maskedEnv`, buf)
+            FfiConverterMapStringString.write(value.`maskedHeaders`, buf)
+            FfiConverterBoolean.write(value.`enabled`, buf)
+            FfiConverterBoolean.write(value.`editable`, buf)
+            FfiConverterString.write(value.`sourcePath`, buf)
+            FfiConverterOptionalTypeFfiMcpProbeResult.write(value.`lastProbe`, buf)
     }
 }
 
@@ -11733,6 +13766,22 @@ data class FfiGitReview (
     var `changedFiles`: List<FfiGitFileEntry>
     , 
     var `diffFiles`: List<FfiDiffFile>
+    , 
+    var `staged`: kotlin.Boolean = false 
+    , 
+    var `diffRevision`: kotlin.ULong = 0uL 
+    , 
+    var `diffInFlight`: kotlin.Boolean = false 
+    , 
+    var `statusRevision`: kotlin.ULong = 0uL 
+    , 
+    var `statusIdentityEpoch`: kotlin.ULong = 0uL 
+    , 
+    var `cwdIdentityEpoch`: kotlin.ULong = 0uL 
+    , 
+    var `lastDiffErrorRevision`: kotlin.ULong = 0uL 
+    , 
+    var `lastDiffErrorStatusRevision`: kotlin.ULong = 0uL 
     
 ){
     
@@ -11762,6 +13811,14 @@ public object FfiConverterTypeFfiGitReview: FfiConverterRustBuffer<FfiGitReview>
             FfiConverterString.read(buf),
             FfiConverterSequenceTypeFfiGitFileEntry.read(buf),
             FfiConverterSequenceTypeFfiDiffFile.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
         )
     }
 
@@ -11778,7 +13835,15 @@ public object FfiConverterTypeFfiGitReview: FfiConverterRustBuffer<FfiGitReview>
             FfiConverterBoolean.allocationSize(value.`statusReverifyPending`) +
             FfiConverterString.allocationSize(value.`rawDiff`) +
             FfiConverterSequenceTypeFfiGitFileEntry.allocationSize(value.`changedFiles`) +
-            FfiConverterSequenceTypeFfiDiffFile.allocationSize(value.`diffFiles`)
+            FfiConverterSequenceTypeFfiDiffFile.allocationSize(value.`diffFiles`) +
+            FfiConverterBoolean.allocationSize(value.`staged`) +
+            FfiConverterULong.allocationSize(value.`diffRevision`) +
+            FfiConverterBoolean.allocationSize(value.`diffInFlight`) +
+            FfiConverterULong.allocationSize(value.`statusRevision`) +
+            FfiConverterULong.allocationSize(value.`statusIdentityEpoch`) +
+            FfiConverterULong.allocationSize(value.`cwdIdentityEpoch`) +
+            FfiConverterULong.allocationSize(value.`lastDiffErrorRevision`) +
+            FfiConverterULong.allocationSize(value.`lastDiffErrorStatusRevision`)
     )
 
     override fun write(value: FfiGitReview, buf: ByteBuffer) {
@@ -11795,6 +13860,14 @@ public object FfiConverterTypeFfiGitReview: FfiConverterRustBuffer<FfiGitReview>
             FfiConverterString.write(value.`rawDiff`, buf)
             FfiConverterSequenceTypeFfiGitFileEntry.write(value.`changedFiles`, buf)
             FfiConverterSequenceTypeFfiDiffFile.write(value.`diffFiles`, buf)
+            FfiConverterBoolean.write(value.`staged`, buf)
+            FfiConverterULong.write(value.`diffRevision`, buf)
+            FfiConverterBoolean.write(value.`diffInFlight`, buf)
+            FfiConverterULong.write(value.`statusRevision`, buf)
+            FfiConverterULong.write(value.`statusIdentityEpoch`, buf)
+            FfiConverterULong.write(value.`cwdIdentityEpoch`, buf)
+            FfiConverterULong.write(value.`lastDiffErrorRevision`, buf)
+            FfiConverterULong.write(value.`lastDiffErrorStatusRevision`, buf)
     }
 }
 
@@ -12024,6 +14097,107 @@ public object FfiConverterTypeFfiHandoffFileChange: FfiConverterRustBuffer<FfiHa
 
 
 
+data class FfiHighlightWorkspaceCodeRequest (
+    var `language`: kotlin.String
+    , 
+    var `code`: kotlin.String
+    , 
+    var `maxLines`: kotlin.UInt? = null 
+    , 
+    var `plainLineNumbers`: List<kotlin.UInt> = listOf() 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiHighlightWorkspaceCodeRequest: FfiConverterRustBuffer<FfiHighlightWorkspaceCodeRequest> {
+    override fun read(buf: ByteBuffer): FfiHighlightWorkspaceCodeRequest {
+        return FfiHighlightWorkspaceCodeRequest(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterSequenceUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiHighlightWorkspaceCodeRequest) = (
+            FfiConverterString.allocationSize(value.`language`) +
+            FfiConverterString.allocationSize(value.`code`) +
+            FfiConverterOptionalUInt.allocationSize(value.`maxLines`) +
+            FfiConverterSequenceUInt.allocationSize(value.`plainLineNumbers`)
+    )
+
+    override fun write(value: FfiHighlightWorkspaceCodeRequest, buf: ByteBuffer) {
+            FfiConverterString.write(value.`language`, buf)
+            FfiConverterString.write(value.`code`, buf)
+            FfiConverterOptionalUInt.write(value.`maxLines`, buf)
+            FfiConverterSequenceUInt.write(value.`plainLineNumbers`, buf)
+    }
+}
+
+
+
+data class FfiHighlightedCode (
+    var `language`: kotlin.String
+    , 
+    var `lines`: List<FfiHighlightedLine>
+    , 
+    var `totalLines`: kotlin.UInt
+    , 
+    var `totalLinesExact`: kotlin.Boolean
+    , 
+    var `truncated`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiHighlightedCode: FfiConverterRustBuffer<FfiHighlightedCode> {
+    override fun read(buf: ByteBuffer): FfiHighlightedCode {
+        return FfiHighlightedCode(
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeFfiHighlightedLine.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiHighlightedCode) = (
+            FfiConverterString.allocationSize(value.`language`) +
+            FfiConverterSequenceTypeFfiHighlightedLine.allocationSize(value.`lines`) +
+            FfiConverterUInt.allocationSize(value.`totalLines`) +
+            FfiConverterBoolean.allocationSize(value.`totalLinesExact`) +
+            FfiConverterBoolean.allocationSize(value.`truncated`)
+    )
+
+    override fun write(value: FfiHighlightedCode, buf: ByteBuffer) {
+            FfiConverterString.write(value.`language`, buf)
+            FfiConverterSequenceTypeFfiHighlightedLine.write(value.`lines`, buf)
+            FfiConverterUInt.write(value.`totalLines`, buf)
+            FfiConverterBoolean.write(value.`totalLinesExact`, buf)
+            FfiConverterBoolean.write(value.`truncated`, buf)
+    }
+}
+
+
+
 data class FfiHighlightedLine (
     var `lineNumber`: kotlin.UInt
     , 
@@ -12070,6 +14244,8 @@ data class FfiHighlightedToken (
     var `bold`: kotlin.Boolean
     , 
     var `italic`: kotlin.Boolean
+    , 
+    var `lightFgHex`: kotlin.String? = null 
     
 ){
     
@@ -12090,6 +14266,7 @@ public object FfiConverterTypeFfiHighlightedToken: FfiConverterRustBuffer<FfiHig
             FfiConverterString.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
@@ -12097,7 +14274,8 @@ public object FfiConverterTypeFfiHighlightedToken: FfiConverterRustBuffer<FfiHig
             FfiConverterString.allocationSize(value.`text`) +
             FfiConverterString.allocationSize(value.`fgHex`) +
             FfiConverterBoolean.allocationSize(value.`bold`) +
-            FfiConverterBoolean.allocationSize(value.`italic`)
+            FfiConverterBoolean.allocationSize(value.`italic`) +
+            FfiConverterOptionalString.allocationSize(value.`lightFgHex`)
     )
 
     override fun write(value: FfiHighlightedToken, buf: ByteBuffer) {
@@ -12105,6 +14283,7 @@ public object FfiConverterTypeFfiHighlightedToken: FfiConverterRustBuffer<FfiHig
             FfiConverterString.write(value.`fgHex`, buf)
             FfiConverterBoolean.write(value.`bold`, buf)
             FfiConverterBoolean.write(value.`italic`, buf)
+            FfiConverterOptionalString.write(value.`lightFgHex`, buf)
     }
 }
 
@@ -12162,6 +14341,12 @@ data class FfiHostCard (
     var `isLocal`: kotlin.Boolean
     , 
     var `meshParticipate`: kotlin.Boolean
+    , 
+    var `supportsSafeQueueFlush`: kotlin.Boolean = false 
+    , 
+    var `boardCasSupported`: kotlin.Boolean = false 
+    , 
+    var `composerDraftSyncSupported`: kotlin.Boolean = false 
     
 ){
     
@@ -12204,6 +14389,9 @@ public object FfiConverterTypeFfiHostCard: FfiConverterRustBuffer<FfiHostCard> {
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -12233,7 +14421,10 @@ public object FfiConverterTypeFfiHostCard: FfiConverterRustBuffer<FfiHostCard> {
             FfiConverterUInt.allocationSize(value.`pendingApprovalCount`) +
             FfiConverterBoolean.allocationSize(value.`supportsServerQueue`) +
             FfiConverterBoolean.allocationSize(value.`isLocal`) +
-            FfiConverterBoolean.allocationSize(value.`meshParticipate`)
+            FfiConverterBoolean.allocationSize(value.`meshParticipate`) +
+            FfiConverterBoolean.allocationSize(value.`supportsSafeQueueFlush`) +
+            FfiConverterBoolean.allocationSize(value.`boardCasSupported`) +
+            FfiConverterBoolean.allocationSize(value.`composerDraftSyncSupported`)
     )
 
     override fun write(value: FfiHostCard, buf: ByteBuffer) {
@@ -12263,6 +14454,9 @@ public object FfiConverterTypeFfiHostCard: FfiConverterRustBuffer<FfiHostCard> {
             FfiConverterBoolean.write(value.`supportsServerQueue`, buf)
             FfiConverterBoolean.write(value.`isLocal`, buf)
             FfiConverterBoolean.write(value.`meshParticipate`, buf)
+            FfiConverterBoolean.write(value.`supportsSafeQueueFlush`, buf)
+            FfiConverterBoolean.write(value.`boardCasSupported`, buf)
+            FfiConverterBoolean.write(value.`composerDraftSyncSupported`, buf)
     }
 }
 
@@ -12320,6 +14514,10 @@ data class FfiHostDetail (
     var `monitorWatches`: List<FfiMonitorWatchRecord>
     , 
     var `workflowRuns`: List<FfiWorkflowRunRecord>
+    , 
+    var `archivedWorkspaces`: List<FfiWorkspaceSummary> = listOf() 
+    , 
+    var `workspaceScripts`: Map<kotlin.String, List<FfiWorkspaceScriptInfo>>? = null 
     
 ){
     
@@ -12362,6 +14560,8 @@ public object FfiConverterTypeFfiHostDetail: FfiConverterRustBuffer<FfiHostDetai
             FfiConverterSequenceTypeFfiGoalRunRecord.read(buf),
             FfiConverterSequenceTypeFfiMonitorWatchRecord.read(buf),
             FfiConverterSequenceTypeFfiWorkflowRunRecord.read(buf),
+            FfiConverterSequenceTypeFfiWorkspaceSummary.read(buf),
+            FfiConverterOptionalMapStringSequenceTypeFfiWorkspaceScriptInfo.read(buf),
         )
     }
 
@@ -12391,7 +14591,9 @@ public object FfiConverterTypeFfiHostDetail: FfiConverterRustBuffer<FfiHostDetai
             FfiConverterSequenceTypeFfiConditionalTimerRecord.allocationSize(value.`conditionalTimers`) +
             FfiConverterSequenceTypeFfiGoalRunRecord.allocationSize(value.`goalRuns`) +
             FfiConverterSequenceTypeFfiMonitorWatchRecord.allocationSize(value.`monitorWatches`) +
-            FfiConverterSequenceTypeFfiWorkflowRunRecord.allocationSize(value.`workflowRuns`)
+            FfiConverterSequenceTypeFfiWorkflowRunRecord.allocationSize(value.`workflowRuns`) +
+            FfiConverterSequenceTypeFfiWorkspaceSummary.allocationSize(value.`archivedWorkspaces`) +
+            FfiConverterOptionalMapStringSequenceTypeFfiWorkspaceScriptInfo.allocationSize(value.`workspaceScripts`)
     )
 
     override fun write(value: FfiHostDetail, buf: ByteBuffer) {
@@ -12421,6 +14623,8 @@ public object FfiConverterTypeFfiHostDetail: FfiConverterRustBuffer<FfiHostDetai
             FfiConverterSequenceTypeFfiGoalRunRecord.write(value.`goalRuns`, buf)
             FfiConverterSequenceTypeFfiMonitorWatchRecord.write(value.`monitorWatches`, buf)
             FfiConverterSequenceTypeFfiWorkflowRunRecord.write(value.`workflowRuns`, buf)
+            FfiConverterSequenceTypeFfiWorkspaceSummary.write(value.`archivedWorkspaces`, buf)
+            FfiConverterOptionalMapStringSequenceTypeFfiWorkspaceScriptInfo.write(value.`workspaceScripts`, buf)
     }
 }
 
@@ -12440,6 +14644,10 @@ data class FfiInlineSpan (
     var `linkUrl`: kotlin.String?
     , 
     var `mathMl`: kotlin.String?
+    , 
+    var `mathUnicode`: kotlin.String? = null 
+    , 
+    var `mathComplex`: kotlin.Boolean = false 
     
 ){
     
@@ -12463,6 +14671,8 @@ public object FfiConverterTypeFfiInlineSpan: FfiConverterRustBuffer<FfiInlineSpa
             FfiConverterBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -12473,7 +14683,9 @@ public object FfiConverterTypeFfiInlineSpan: FfiConverterRustBuffer<FfiInlineSpa
             FfiConverterBoolean.allocationSize(value.`strikethrough`) +
             FfiConverterBoolean.allocationSize(value.`inlineCode`) +
             FfiConverterOptionalString.allocationSize(value.`linkUrl`) +
-            FfiConverterOptionalString.allocationSize(value.`mathMl`)
+            FfiConverterOptionalString.allocationSize(value.`mathMl`) +
+            FfiConverterOptionalString.allocationSize(value.`mathUnicode`) +
+            FfiConverterBoolean.allocationSize(value.`mathComplex`)
     )
 
     override fun write(value: FfiInlineSpan, buf: ByteBuffer) {
@@ -12484,6 +14696,46 @@ public object FfiConverterTypeFfiInlineSpan: FfiConverterRustBuffer<FfiInlineSpa
             FfiConverterBoolean.write(value.`inlineCode`, buf)
             FfiConverterOptionalString.write(value.`linkUrl`, buf)
             FfiConverterOptionalString.write(value.`mathMl`, buf)
+            FfiConverterOptionalString.write(value.`mathUnicode`, buf)
+            FfiConverterBoolean.write(value.`mathComplex`, buf)
+    }
+}
+
+
+
+data class FfiInstalledPlugin (
+    var `manifest`: FfiOrbitPluginManifest
+    , 
+    var `enabled`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiInstalledPlugin: FfiConverterRustBuffer<FfiInstalledPlugin> {
+    override fun read(buf: ByteBuffer): FfiInstalledPlugin {
+        return FfiInstalledPlugin(
+            FfiConverterTypeFfiOrbitPluginManifest.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiInstalledPlugin) = (
+            FfiConverterTypeFfiOrbitPluginManifest.allocationSize(value.`manifest`) +
+            FfiConverterBoolean.allocationSize(value.`enabled`)
+    )
+
+    override fun write(value: FfiInstalledPlugin, buf: ByteBuffer) {
+            FfiConverterTypeFfiOrbitPluginManifest.write(value.`manifest`, buf)
+            FfiConverterBoolean.write(value.`enabled`, buf)
     }
 }
 
@@ -12547,6 +14799,220 @@ public object FfiConverterTypeFfiLaunchpadProject: FfiConverterRustBuffer<FfiLau
             FfiConverterOptionalString.write(value.`branch`, buf)
             FfiConverterBoolean.write(value.`isGitRepo`, buf)
             FfiConverterSequenceTypeFfiNestedGitRepo.write(value.`nestedGitRepos`, buf)
+    }
+}
+
+
+
+data class FfiManagedSkillRecord (
+    var `id`: kotlin.String
+    , 
+    var `slug`: kotlin.String
+    , 
+    var `name`: kotlin.String
+    , 
+    var `description`: kotlin.String
+    , 
+    var `source`: FfiSkillSource
+    , 
+    var `path`: kotlin.String
+    , 
+    var `enabled`: kotlin.Boolean
+    , 
+    var `editable`: kotlin.Boolean
+    , 
+    var `triggers`: List<kotlin.String>
+    , 
+    var `allowedTools`: List<kotlin.String>
+    , 
+    var `hasScripts`: kotlin.Boolean
+    , 
+    var `hasReferences`: kotlin.Boolean
+    , 
+    var `approxTokens`: kotlin.UInt
+    , 
+    var `updatedAtMs`: kotlin.ULong
+    , 
+    var `argumentHint`: kotlin.String?
+    , 
+    var `isCommand`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiManagedSkillRecord: FfiConverterRustBuffer<FfiManagedSkillRecord> {
+    override fun read(buf: ByteBuffer): FfiManagedSkillRecord {
+        return FfiManagedSkillRecord(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeFfiSkillSource.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiManagedSkillRecord) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`slug`) +
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`description`) +
+            FfiConverterTypeFfiSkillSource.allocationSize(value.`source`) +
+            FfiConverterString.allocationSize(value.`path`) +
+            FfiConverterBoolean.allocationSize(value.`enabled`) +
+            FfiConverterBoolean.allocationSize(value.`editable`) +
+            FfiConverterSequenceString.allocationSize(value.`triggers`) +
+            FfiConverterSequenceString.allocationSize(value.`allowedTools`) +
+            FfiConverterBoolean.allocationSize(value.`hasScripts`) +
+            FfiConverterBoolean.allocationSize(value.`hasReferences`) +
+            FfiConverterUInt.allocationSize(value.`approxTokens`) +
+            FfiConverterULong.allocationSize(value.`updatedAtMs`) +
+            FfiConverterOptionalString.allocationSize(value.`argumentHint`) +
+            FfiConverterBoolean.allocationSize(value.`isCommand`)
+    )
+
+    override fun write(value: FfiManagedSkillRecord, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`slug`, buf)
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`description`, buf)
+            FfiConverterTypeFfiSkillSource.write(value.`source`, buf)
+            FfiConverterString.write(value.`path`, buf)
+            FfiConverterBoolean.write(value.`enabled`, buf)
+            FfiConverterBoolean.write(value.`editable`, buf)
+            FfiConverterSequenceString.write(value.`triggers`, buf)
+            FfiConverterSequenceString.write(value.`allowedTools`, buf)
+            FfiConverterBoolean.write(value.`hasScripts`, buf)
+            FfiConverterBoolean.write(value.`hasReferences`, buf)
+            FfiConverterUInt.write(value.`approxTokens`, buf)
+            FfiConverterULong.write(value.`updatedAtMs`, buf)
+            FfiConverterOptionalString.write(value.`argumentHint`, buf)
+            FfiConverterBoolean.write(value.`isCommand`, buf)
+    }
+}
+
+
+
+data class FfiMcpProbeResult (
+    var `ok`: kotlin.Boolean
+    , 
+    var `serverName`: kotlin.String?
+    , 
+    var `serverVersion`: kotlin.String?
+    , 
+    var `protocolVersion`: kotlin.String?
+    , 
+    var `tools`: List<FfiMcpToolSummary>
+    , 
+    var `latencyMs`: kotlin.ULong
+    , 
+    var `error`: kotlin.String?
+    , 
+    var `probedAtMs`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiMcpProbeResult: FfiConverterRustBuffer<FfiMcpProbeResult> {
+    override fun read(buf: ByteBuffer): FfiMcpProbeResult {
+        return FfiMcpProbeResult(
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceTypeFfiMcpToolSummary.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiMcpProbeResult) = (
+            FfiConverterBoolean.allocationSize(value.`ok`) +
+            FfiConverterOptionalString.allocationSize(value.`serverName`) +
+            FfiConverterOptionalString.allocationSize(value.`serverVersion`) +
+            FfiConverterOptionalString.allocationSize(value.`protocolVersion`) +
+            FfiConverterSequenceTypeFfiMcpToolSummary.allocationSize(value.`tools`) +
+            FfiConverterULong.allocationSize(value.`latencyMs`) +
+            FfiConverterOptionalString.allocationSize(value.`error`) +
+            FfiConverterULong.allocationSize(value.`probedAtMs`)
+    )
+
+    override fun write(value: FfiMcpProbeResult, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`ok`, buf)
+            FfiConverterOptionalString.write(value.`serverName`, buf)
+            FfiConverterOptionalString.write(value.`serverVersion`, buf)
+            FfiConverterOptionalString.write(value.`protocolVersion`, buf)
+            FfiConverterSequenceTypeFfiMcpToolSummary.write(value.`tools`, buf)
+            FfiConverterULong.write(value.`latencyMs`, buf)
+            FfiConverterOptionalString.write(value.`error`, buf)
+            FfiConverterULong.write(value.`probedAtMs`, buf)
+    }
+}
+
+
+
+data class FfiMcpToolSummary (
+    var `name`: kotlin.String
+    , 
+    var `description`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiMcpToolSummary: FfiConverterRustBuffer<FfiMcpToolSummary> {
+    override fun read(buf: ByteBuffer): FfiMcpToolSummary {
+        return FfiMcpToolSummary(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiMcpToolSummary) = (
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`description`)
+    )
+
+    override fun write(value: FfiMcpToolSummary, buf: ByteBuffer) {
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`description`, buf)
     }
 }
 
@@ -12842,6 +15308,291 @@ public object FfiConverterTypeFfiNestedGitRepo: FfiConverterRustBuffer<FfiNested
 
 
 
+data class FfiOrbitPluginCapabilities (
+    var `fsReadGlobs`: List<kotlin.String>
+    , 
+    var `httpDomains`: List<kotlin.String>
+    , 
+    var `hookEvents`: List<kotlin.String>
+    , 
+    var `maxFuel`: kotlin.ULong?
+    , 
+    var `maxMemoryBytes`: kotlin.UInt?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiOrbitPluginCapabilities: FfiConverterRustBuffer<FfiOrbitPluginCapabilities> {
+    override fun read(buf: ByteBuffer): FfiOrbitPluginCapabilities {
+        return FfiOrbitPluginCapabilities(
+            FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiOrbitPluginCapabilities) = (
+            FfiConverterSequenceString.allocationSize(value.`fsReadGlobs`) +
+            FfiConverterSequenceString.allocationSize(value.`httpDomains`) +
+            FfiConverterSequenceString.allocationSize(value.`hookEvents`) +
+            FfiConverterOptionalULong.allocationSize(value.`maxFuel`) +
+            FfiConverterOptionalUInt.allocationSize(value.`maxMemoryBytes`)
+    )
+
+    override fun write(value: FfiOrbitPluginCapabilities, buf: ByteBuffer) {
+            FfiConverterSequenceString.write(value.`fsReadGlobs`, buf)
+            FfiConverterSequenceString.write(value.`httpDomains`, buf)
+            FfiConverterSequenceString.write(value.`hookEvents`, buf)
+            FfiConverterOptionalULong.write(value.`maxFuel`, buf)
+            FfiConverterOptionalUInt.write(value.`maxMemoryBytes`, buf)
+    }
+}
+
+
+
+data class FfiOrbitPluginManifest (
+    var `id`: kotlin.String
+    , 
+    var `name`: kotlin.String
+    , 
+    var `version`: kotlin.String
+    , 
+    var `description`: kotlin.String
+    , 
+    var `author`: kotlin.String?
+    , 
+    var `wasmEntry`: kotlin.String
+    , 
+    var `capabilities`: FfiOrbitPluginCapabilities
+    , 
+    var `mcpOps`: List<FfiOrbitPluginMcpOp>
+    , 
+    var `uiSlots`: List<FfiOrbitPluginUiSlotDecl>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiOrbitPluginManifest: FfiConverterRustBuffer<FfiOrbitPluginManifest> {
+    override fun read(buf: ByteBuffer): FfiOrbitPluginManifest {
+        return FfiOrbitPluginManifest(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeFfiOrbitPluginCapabilities.read(buf),
+            FfiConverterSequenceTypeFfiOrbitPluginMcpOp.read(buf),
+            FfiConverterSequenceTypeFfiOrbitPluginUiSlotDecl.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiOrbitPluginManifest) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`version`) +
+            FfiConverterString.allocationSize(value.`description`) +
+            FfiConverterOptionalString.allocationSize(value.`author`) +
+            FfiConverterString.allocationSize(value.`wasmEntry`) +
+            FfiConverterTypeFfiOrbitPluginCapabilities.allocationSize(value.`capabilities`) +
+            FfiConverterSequenceTypeFfiOrbitPluginMcpOp.allocationSize(value.`mcpOps`) +
+            FfiConverterSequenceTypeFfiOrbitPluginUiSlotDecl.allocationSize(value.`uiSlots`)
+    )
+
+    override fun write(value: FfiOrbitPluginManifest, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`version`, buf)
+            FfiConverterString.write(value.`description`, buf)
+            FfiConverterOptionalString.write(value.`author`, buf)
+            FfiConverterString.write(value.`wasmEntry`, buf)
+            FfiConverterTypeFfiOrbitPluginCapabilities.write(value.`capabilities`, buf)
+            FfiConverterSequenceTypeFfiOrbitPluginMcpOp.write(value.`mcpOps`, buf)
+            FfiConverterSequenceTypeFfiOrbitPluginUiSlotDecl.write(value.`uiSlots`, buf)
+    }
+}
+
+
+
+data class FfiOrbitPluginMcpOp (
+    var `name`: kotlin.String
+    , 
+    var `description`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiOrbitPluginMcpOp: FfiConverterRustBuffer<FfiOrbitPluginMcpOp> {
+    override fun read(buf: ByteBuffer): FfiOrbitPluginMcpOp {
+        return FfiOrbitPluginMcpOp(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiOrbitPluginMcpOp) = (
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`description`)
+    )
+
+    override fun write(value: FfiOrbitPluginMcpOp, buf: ByteBuffer) {
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`description`, buf)
+    }
+}
+
+
+
+data class FfiOrbitPluginUiSlotDecl (
+    var `slot`: FfiOrbitPluginUiSlot
+    , 
+    var `title`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiOrbitPluginUiSlotDecl: FfiConverterRustBuffer<FfiOrbitPluginUiSlotDecl> {
+    override fun read(buf: ByteBuffer): FfiOrbitPluginUiSlotDecl {
+        return FfiOrbitPluginUiSlotDecl(
+            FfiConverterTypeFfiOrbitPluginUiSlot.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiOrbitPluginUiSlotDecl) = (
+            FfiConverterTypeFfiOrbitPluginUiSlot.allocationSize(value.`slot`) +
+            FfiConverterString.allocationSize(value.`title`)
+    )
+
+    override fun write(value: FfiOrbitPluginUiSlotDecl, buf: ByteBuffer) {
+            FfiConverterTypeFfiOrbitPluginUiSlot.write(value.`slot`, buf)
+            FfiConverterString.write(value.`title`, buf)
+    }
+}
+
+
+
+data class FfiPendingPlanApproval (
+    var `seq`: kotlin.ULong
+    , 
+    var `requestId`: kotlin.String
+    , 
+    var `title`: kotlin.String
+    , 
+    var `planMarkdown`: kotlin.String
+    , 
+    var `planTitle`: kotlin.String?
+    , 
+    var `planFilePath`: kotlin.String?
+    , 
+    var `summary`: kotlin.String?
+    , 
+    var `allowedPrompts`: List<kotlin.String>
+    , 
+    var `source`: kotlin.String?
+    , 
+    var `blocks`: List<FfiRichBlock>
+    , 
+    var `timestampMs`: kotlin.Long?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiPendingPlanApproval: FfiConverterRustBuffer<FfiPendingPlanApproval> {
+    override fun read(buf: ByteBuffer): FfiPendingPlanApproval {
+        return FfiPendingPlanApproval(
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceTypeFfiRichBlock.read(buf),
+            FfiConverterOptionalLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiPendingPlanApproval) = (
+            FfiConverterULong.allocationSize(value.`seq`) +
+            FfiConverterString.allocationSize(value.`requestId`) +
+            FfiConverterString.allocationSize(value.`title`) +
+            FfiConverterString.allocationSize(value.`planMarkdown`) +
+            FfiConverterOptionalString.allocationSize(value.`planTitle`) +
+            FfiConverterOptionalString.allocationSize(value.`planFilePath`) +
+            FfiConverterOptionalString.allocationSize(value.`summary`) +
+            FfiConverterSequenceString.allocationSize(value.`allowedPrompts`) +
+            FfiConverterOptionalString.allocationSize(value.`source`) +
+            FfiConverterSequenceTypeFfiRichBlock.allocationSize(value.`blocks`) +
+            FfiConverterOptionalLong.allocationSize(value.`timestampMs`)
+    )
+
+    override fun write(value: FfiPendingPlanApproval, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`seq`, buf)
+            FfiConverterString.write(value.`requestId`, buf)
+            FfiConverterString.write(value.`title`, buf)
+            FfiConverterString.write(value.`planMarkdown`, buf)
+            FfiConverterOptionalString.write(value.`planTitle`, buf)
+            FfiConverterOptionalString.write(value.`planFilePath`, buf)
+            FfiConverterOptionalString.write(value.`summary`, buf)
+            FfiConverterSequenceString.write(value.`allowedPrompts`, buf)
+            FfiConverterOptionalString.write(value.`source`, buf)
+            FfiConverterSequenceTypeFfiRichBlock.write(value.`blocks`, buf)
+            FfiConverterOptionalLong.write(value.`timestampMs`, buf)
+    }
+}
+
+
+
 data class FfiPermissionCheckpointRef (
     var `childAgentId`: kotlin.String
     , 
@@ -12933,6 +15684,162 @@ public object FfiConverterTypeFfiPermissionRequestId: FfiConverterRustBuffer<Ffi
 
 
 
+data class FfiPersonalAgentActivityEntry (
+    var `seq`: kotlin.ULong
+    , 
+    var `timestampMs`: kotlin.Long
+    , 
+    var `actor`: kotlin.String
+    , 
+    var `decision`: kotlin.String
+    , 
+    var `hostId`: kotlin.String?
+    , 
+    var `agentId`: kotlin.String?
+    , 
+    var `agentTitle`: kotlin.String
+    , 
+    var `summary`: kotlin.String
+    , 
+    var `riskLevel`: kotlin.String?
+    , 
+    var `reason`: kotlin.String
+    , 
+    var `requestId`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiPersonalAgentActivityEntry: FfiConverterRustBuffer<FfiPersonalAgentActivityEntry> {
+    override fun read(buf: ByteBuffer): FfiPersonalAgentActivityEntry {
+        return FfiPersonalAgentActivityEntry(
+            FfiConverterULong.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiPersonalAgentActivityEntry) = (
+            FfiConverterULong.allocationSize(value.`seq`) +
+            FfiConverterLong.allocationSize(value.`timestampMs`) +
+            FfiConverterString.allocationSize(value.`actor`) +
+            FfiConverterString.allocationSize(value.`decision`) +
+            FfiConverterOptionalString.allocationSize(value.`hostId`) +
+            FfiConverterOptionalString.allocationSize(value.`agentId`) +
+            FfiConverterString.allocationSize(value.`agentTitle`) +
+            FfiConverterString.allocationSize(value.`summary`) +
+            FfiConverterOptionalString.allocationSize(value.`riskLevel`) +
+            FfiConverterString.allocationSize(value.`reason`) +
+            FfiConverterOptionalString.allocationSize(value.`requestId`)
+    )
+
+    override fun write(value: FfiPersonalAgentActivityEntry, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`seq`, buf)
+            FfiConverterLong.write(value.`timestampMs`, buf)
+            FfiConverterString.write(value.`actor`, buf)
+            FfiConverterString.write(value.`decision`, buf)
+            FfiConverterOptionalString.write(value.`hostId`, buf)
+            FfiConverterOptionalString.write(value.`agentId`, buf)
+            FfiConverterString.write(value.`agentTitle`, buf)
+            FfiConverterString.write(value.`summary`, buf)
+            FfiConverterOptionalString.write(value.`riskLevel`, buf)
+            FfiConverterString.write(value.`reason`, buf)
+            FfiConverterOptionalString.write(value.`requestId`, buf)
+    }
+}
+
+
+
+data class FfiPersonalAgentBriefing (
+    var `personalAgent`: FfiBriefingAgentRef?
+    , 
+    var `needsYou`: List<FfiBriefingDecision>
+    , 
+    var `missions`: List<FfiBriefingMission>
+    , 
+    var `otherActive`: List<FfiBriefingWorker>
+    , 
+    var `waiting`: List<FfiBriefingWaitItem>
+    , 
+    var `hosts`: List<FfiBriefingHost>
+    , 
+    var `counts`: FfiBriefingCounts
+    , 
+    var `sinceLastVisit`: FfiBriefingSinceLastVisit
+    , 
+    var `goalSnapshots`: List<FfiBriefingGoalSnapshot>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiPersonalAgentBriefing: FfiConverterRustBuffer<FfiPersonalAgentBriefing> {
+    override fun read(buf: ByteBuffer): FfiPersonalAgentBriefing {
+        return FfiPersonalAgentBriefing(
+            FfiConverterOptionalTypeFfiBriefingAgentRef.read(buf),
+            FfiConverterSequenceTypeFfiBriefingDecision.read(buf),
+            FfiConverterSequenceTypeFfiBriefingMission.read(buf),
+            FfiConverterSequenceTypeFfiBriefingWorker.read(buf),
+            FfiConverterSequenceTypeFfiBriefingWaitItem.read(buf),
+            FfiConverterSequenceTypeFfiBriefingHost.read(buf),
+            FfiConverterTypeFfiBriefingCounts.read(buf),
+            FfiConverterTypeFfiBriefingSinceLastVisit.read(buf),
+            FfiConverterSequenceTypeFfiBriefingGoalSnapshot.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiPersonalAgentBriefing) = (
+            FfiConverterOptionalTypeFfiBriefingAgentRef.allocationSize(value.`personalAgent`) +
+            FfiConverterSequenceTypeFfiBriefingDecision.allocationSize(value.`needsYou`) +
+            FfiConverterSequenceTypeFfiBriefingMission.allocationSize(value.`missions`) +
+            FfiConverterSequenceTypeFfiBriefingWorker.allocationSize(value.`otherActive`) +
+            FfiConverterSequenceTypeFfiBriefingWaitItem.allocationSize(value.`waiting`) +
+            FfiConverterSequenceTypeFfiBriefingHost.allocationSize(value.`hosts`) +
+            FfiConverterTypeFfiBriefingCounts.allocationSize(value.`counts`) +
+            FfiConverterTypeFfiBriefingSinceLastVisit.allocationSize(value.`sinceLastVisit`) +
+            FfiConverterSequenceTypeFfiBriefingGoalSnapshot.allocationSize(value.`goalSnapshots`)
+    )
+
+    override fun write(value: FfiPersonalAgentBriefing, buf: ByteBuffer) {
+            FfiConverterOptionalTypeFfiBriefingAgentRef.write(value.`personalAgent`, buf)
+            FfiConverterSequenceTypeFfiBriefingDecision.write(value.`needsYou`, buf)
+            FfiConverterSequenceTypeFfiBriefingMission.write(value.`missions`, buf)
+            FfiConverterSequenceTypeFfiBriefingWorker.write(value.`otherActive`, buf)
+            FfiConverterSequenceTypeFfiBriefingWaitItem.write(value.`waiting`, buf)
+            FfiConverterSequenceTypeFfiBriefingHost.write(value.`hosts`, buf)
+            FfiConverterTypeFfiBriefingCounts.write(value.`counts`, buf)
+            FfiConverterTypeFfiBriefingSinceLastVisit.write(value.`sinceLastVisit`, buf)
+            FfiConverterSequenceTypeFfiBriefingGoalSnapshot.write(value.`goalSnapshots`, buf)
+    }
+}
+
+
+
 data class FfiPreviewWorktreeHandoffRequest (
     var `hostId`: kotlin.String
     , 
@@ -12986,6 +15893,114 @@ public object FfiConverterTypeFfiPreviewWorktreeHandoffRequest: FfiConverterRust
             FfiConverterTypeFfiWorktreeHandoffDirection.write(value.`direction`, buf)
             FfiConverterOptionalString.write(value.`targetWorkspaceId`, buf)
             FfiConverterBoolean.write(value.`includeCommitted`, buf)
+    }
+}
+
+
+
+data class FfiProjectMemoryItem (
+    var `id`: kotlin.String
+    , 
+    var `workspaceRoot`: kotlin.String
+    , 
+    var `title`: kotlin.String
+    , 
+    var `content`: kotlin.String
+    , 
+    var `category`: FfiMemoryCategory
+    , 
+    var `status`: FfiMemoryStatus
+    , 
+    var `confidence`: kotlin.Float
+    , 
+    var `filePaths`: List<kotlin.String>
+    , 
+    var `tags`: List<kotlin.String>
+    , 
+    var `sourceProvider`: kotlin.String?
+    , 
+    var `sourceAgentId`: kotlin.String?
+    , 
+    var `sourcePath`: kotlin.String?
+    , 
+    var `accessCount`: kotlin.ULong
+    , 
+    var `createdAtMs`: kotlin.Long
+    , 
+    var `updatedAtMs`: kotlin.Long
+    , 
+    var `lastAccessedMs`: kotlin.Long
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiProjectMemoryItem: FfiConverterRustBuffer<FfiProjectMemoryItem> {
+    override fun read(buf: ByteBuffer): FfiProjectMemoryItem {
+        return FfiProjectMemoryItem(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeFfiMemoryCategory.read(buf),
+            FfiConverterTypeFfiMemoryStatus.read(buf),
+            FfiConverterFloat.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiProjectMemoryItem) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`workspaceRoot`) +
+            FfiConverterString.allocationSize(value.`title`) +
+            FfiConverterString.allocationSize(value.`content`) +
+            FfiConverterTypeFfiMemoryCategory.allocationSize(value.`category`) +
+            FfiConverterTypeFfiMemoryStatus.allocationSize(value.`status`) +
+            FfiConverterFloat.allocationSize(value.`confidence`) +
+            FfiConverterSequenceString.allocationSize(value.`filePaths`) +
+            FfiConverterSequenceString.allocationSize(value.`tags`) +
+            FfiConverterOptionalString.allocationSize(value.`sourceProvider`) +
+            FfiConverterOptionalString.allocationSize(value.`sourceAgentId`) +
+            FfiConverterOptionalString.allocationSize(value.`sourcePath`) +
+            FfiConverterULong.allocationSize(value.`accessCount`) +
+            FfiConverterLong.allocationSize(value.`createdAtMs`) +
+            FfiConverterLong.allocationSize(value.`updatedAtMs`) +
+            FfiConverterLong.allocationSize(value.`lastAccessedMs`)
+    )
+
+    override fun write(value: FfiProjectMemoryItem, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`workspaceRoot`, buf)
+            FfiConverterString.write(value.`title`, buf)
+            FfiConverterString.write(value.`content`, buf)
+            FfiConverterTypeFfiMemoryCategory.write(value.`category`, buf)
+            FfiConverterTypeFfiMemoryStatus.write(value.`status`, buf)
+            FfiConverterFloat.write(value.`confidence`, buf)
+            FfiConverterSequenceString.write(value.`filePaths`, buf)
+            FfiConverterSequenceString.write(value.`tags`, buf)
+            FfiConverterOptionalString.write(value.`sourceProvider`, buf)
+            FfiConverterOptionalString.write(value.`sourceAgentId`, buf)
+            FfiConverterOptionalString.write(value.`sourcePath`, buf)
+            FfiConverterULong.write(value.`accessCount`, buf)
+            FfiConverterLong.write(value.`createdAtMs`, buf)
+            FfiConverterLong.write(value.`updatedAtMs`, buf)
+            FfiConverterLong.write(value.`lastAccessedMs`, buf)
     }
 }
 
@@ -13789,6 +16804,12 @@ data class FfiReadWorkspaceFileRequest (
     var `cwd`: kotlin.String
     , 
     var `path`: kotlin.String
+    , 
+    var `offsetBytes`: kotlin.ULong? = null 
+    , 
+    var `maxBytes`: kotlin.ULong? = null 
+    , 
+    var `expectedEtag`: kotlin.String? = null 
     
 ){
     
@@ -13808,19 +16829,28 @@ public object FfiConverterTypeFfiReadWorkspaceFileRequest: FfiConverterRustBuffe
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
     override fun allocationSize(value: FfiReadWorkspaceFileRequest) = (
             FfiConverterString.allocationSize(value.`hostId`) +
             FfiConverterString.allocationSize(value.`cwd`) +
-            FfiConverterString.allocationSize(value.`path`)
+            FfiConverterString.allocationSize(value.`path`) +
+            FfiConverterOptionalULong.allocationSize(value.`offsetBytes`) +
+            FfiConverterOptionalULong.allocationSize(value.`maxBytes`) +
+            FfiConverterOptionalString.allocationSize(value.`expectedEtag`)
     )
 
     override fun write(value: FfiReadWorkspaceFileRequest, buf: ByteBuffer) {
             FfiConverterString.write(value.`hostId`, buf)
             FfiConverterString.write(value.`cwd`, buf)
             FfiConverterString.write(value.`path`, buf)
+            FfiConverterOptionalULong.write(value.`offsetBytes`, buf)
+            FfiConverterOptionalULong.write(value.`maxBytes`, buf)
+            FfiConverterOptionalString.write(value.`expectedEtag`, buf)
     }
 }
 
@@ -14202,6 +17232,223 @@ public object FfiConverterTypeFfiRewindAgentResult: FfiConverterRustBuffer<FfiRe
 
 
 
+data class FfiRewindPreview (
+    var `agentId`: kotlin.String
+    , 
+    var `toSeq`: kotlin.ULong
+    , 
+    var `checkpointKind`: FfiRewindCheckpointKind
+    , 
+    var `files`: List<FfiRewindPreviewFile>
+    , 
+    var `externalConflicts`: List<kotlin.String>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiRewindPreview: FfiConverterRustBuffer<FfiRewindPreview> {
+    override fun read(buf: ByteBuffer): FfiRewindPreview {
+        return FfiRewindPreview(
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterTypeFfiRewindCheckpointKind.read(buf),
+            FfiConverterSequenceTypeFfiRewindPreviewFile.read(buf),
+            FfiConverterSequenceString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiRewindPreview) = (
+            FfiConverterString.allocationSize(value.`agentId`) +
+            FfiConverterULong.allocationSize(value.`toSeq`) +
+            FfiConverterTypeFfiRewindCheckpointKind.allocationSize(value.`checkpointKind`) +
+            FfiConverterSequenceTypeFfiRewindPreviewFile.allocationSize(value.`files`) +
+            FfiConverterSequenceString.allocationSize(value.`externalConflicts`)
+    )
+
+    override fun write(value: FfiRewindPreview, buf: ByteBuffer) {
+            FfiConverterString.write(value.`agentId`, buf)
+            FfiConverterULong.write(value.`toSeq`, buf)
+            FfiConverterTypeFfiRewindCheckpointKind.write(value.`checkpointKind`, buf)
+            FfiConverterSequenceTypeFfiRewindPreviewFile.write(value.`files`, buf)
+            FfiConverterSequenceString.write(value.`externalConflicts`, buf)
+    }
+}
+
+
+
+data class FfiRewindPreviewFile (
+    var `path`: kotlin.String
+    , 
+    var `action`: kotlin.String
+    , 
+    var `additions`: kotlin.UInt
+    , 
+    var `deletions`: kotlin.UInt
+    , 
+    var `reverseUnifiedDiff`: kotlin.String
+    , 
+    var `hasExternalConflict`: kotlin.Boolean
+    , 
+    var `diffFile`: FfiDiffFile?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiRewindPreviewFile: FfiConverterRustBuffer<FfiRewindPreviewFile> {
+    override fun read(buf: ByteBuffer): FfiRewindPreviewFile {
+        return FfiRewindPreviewFile(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalTypeFfiDiffFile.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiRewindPreviewFile) = (
+            FfiConverterString.allocationSize(value.`path`) +
+            FfiConverterString.allocationSize(value.`action`) +
+            FfiConverterUInt.allocationSize(value.`additions`) +
+            FfiConverterUInt.allocationSize(value.`deletions`) +
+            FfiConverterString.allocationSize(value.`reverseUnifiedDiff`) +
+            FfiConverterBoolean.allocationSize(value.`hasExternalConflict`) +
+            FfiConverterOptionalTypeFfiDiffFile.allocationSize(value.`diffFile`)
+    )
+
+    override fun write(value: FfiRewindPreviewFile, buf: ByteBuffer) {
+            FfiConverterString.write(value.`path`, buf)
+            FfiConverterString.write(value.`action`, buf)
+            FfiConverterUInt.write(value.`additions`, buf)
+            FfiConverterUInt.write(value.`deletions`, buf)
+            FfiConverterString.write(value.`reverseUnifiedDiff`, buf)
+            FfiConverterBoolean.write(value.`hasExternalConflict`, buf)
+            FfiConverterOptionalTypeFfiDiffFile.write(value.`diffFile`, buf)
+    }
+}
+
+
+
+data class FfiRouterRecommendation (
+    var `decision`: kotlin.String
+    , 
+    var `reason`: kotlin.String
+    , 
+    var `createdAtRfc3339`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiRouterRecommendation: FfiConverterRustBuffer<FfiRouterRecommendation> {
+    override fun read(buf: ByteBuffer): FfiRouterRecommendation {
+        return FfiRouterRecommendation(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiRouterRecommendation) = (
+            FfiConverterString.allocationSize(value.`decision`) +
+            FfiConverterString.allocationSize(value.`reason`) +
+            FfiConverterString.allocationSize(value.`createdAtRfc3339`)
+    )
+
+    override fun write(value: FfiRouterRecommendation, buf: ByteBuffer) {
+            FfiConverterString.write(value.`decision`, buf)
+            FfiConverterString.write(value.`reason`, buf)
+            FfiConverterString.write(value.`createdAtRfc3339`, buf)
+    }
+}
+
+
+
+data class FfiSandboxPolicy (
+    var `mode`: FfiSandboxMode
+    , 
+    var `writableRoots`: List<kotlin.String>
+    , 
+    var `deniedReadPaths`: List<kotlin.String>
+    , 
+    var `allowNetwork`: kotlin.Boolean
+    , 
+    var `allowedDomains`: List<kotlin.String>
+    , 
+    var `deniedDomains`: List<kotlin.String>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSandboxPolicy: FfiConverterRustBuffer<FfiSandboxPolicy> {
+    override fun read(buf: ByteBuffer): FfiSandboxPolicy {
+        return FfiSandboxPolicy(
+            FfiConverterTypeFfiSandboxMode.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiSandboxPolicy) = (
+            FfiConverterTypeFfiSandboxMode.allocationSize(value.`mode`) +
+            FfiConverterSequenceString.allocationSize(value.`writableRoots`) +
+            FfiConverterSequenceString.allocationSize(value.`deniedReadPaths`) +
+            FfiConverterBoolean.allocationSize(value.`allowNetwork`) +
+            FfiConverterSequenceString.allocationSize(value.`allowedDomains`) +
+            FfiConverterSequenceString.allocationSize(value.`deniedDomains`)
+    )
+
+    override fun write(value: FfiSandboxPolicy, buf: ByteBuffer) {
+            FfiConverterTypeFfiSandboxMode.write(value.`mode`, buf)
+            FfiConverterSequenceString.write(value.`writableRoots`, buf)
+            FfiConverterSequenceString.write(value.`deniedReadPaths`, buf)
+            FfiConverterBoolean.write(value.`allowNetwork`, buf)
+            FfiConverterSequenceString.write(value.`allowedDomains`, buf)
+            FfiConverterSequenceString.write(value.`deniedDomains`, buf)
+    }
+}
+
+
+
 data class FfiScheduleRunRecord (
     var `runId`: kotlin.String
     , 
@@ -14441,6 +17688,69 @@ public object FfiConverterTypeFfiSendPromptRequest: FfiConverterRustBuffer<FfiSe
             FfiConverterString.write(value.`prompt`, buf)
             FfiConverterOptionalString.write(value.`displayPrompt`, buf)
             FfiConverterSequenceTypeFfiPromptBadge.write(value.`badges`, buf)
+    }
+}
+
+
+
+data class FfiSendPromptWithBehaviorRequest (
+    var `hostId`: kotlin.String
+    , 
+    var `agentId`: kotlin.String
+    , 
+    var `prompt`: kotlin.String
+    , 
+    var `displayPrompt`: kotlin.String? = null 
+    , 
+    var `badges`: List<FfiPromptBadge> = listOf() 
+    , 
+    var `behavior`: FfiActiveTurnBehavior
+    , 
+    var `messageId`: kotlin.String? = null 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSendPromptWithBehaviorRequest: FfiConverterRustBuffer<FfiSendPromptWithBehaviorRequest> {
+    override fun read(buf: ByteBuffer): FfiSendPromptWithBehaviorRequest {
+        return FfiSendPromptWithBehaviorRequest(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceTypeFfiPromptBadge.read(buf),
+            FfiConverterTypeFfiActiveTurnBehavior.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiSendPromptWithBehaviorRequest) = (
+            FfiConverterString.allocationSize(value.`hostId`) +
+            FfiConverterString.allocationSize(value.`agentId`) +
+            FfiConverterString.allocationSize(value.`prompt`) +
+            FfiConverterOptionalString.allocationSize(value.`displayPrompt`) +
+            FfiConverterSequenceTypeFfiPromptBadge.allocationSize(value.`badges`) +
+            FfiConverterTypeFfiActiveTurnBehavior.allocationSize(value.`behavior`) +
+            FfiConverterOptionalString.allocationSize(value.`messageId`)
+    )
+
+    override fun write(value: FfiSendPromptWithBehaviorRequest, buf: ByteBuffer) {
+            FfiConverterString.write(value.`hostId`, buf)
+            FfiConverterString.write(value.`agentId`, buf)
+            FfiConverterString.write(value.`prompt`, buf)
+            FfiConverterOptionalString.write(value.`displayPrompt`, buf)
+            FfiConverterSequenceTypeFfiPromptBadge.write(value.`badges`, buf)
+            FfiConverterTypeFfiActiveTurnBehavior.write(value.`behavior`, buf)
+            FfiConverterOptionalString.write(value.`messageId`, buf)
     }
 }
 
@@ -14786,6 +18096,8 @@ data class FfiSidebarProjectGroup (
     var `workspaces`: List<FfiSidebarWorkspaceGroup>
     , 
     var `unclassifiedConversations`: List<FfiSidebarConversation>
+    , 
+    var `workspaceIds`: List<kotlin.String> = listOf() 
     
 ){
     
@@ -14817,6 +18129,7 @@ public object FfiConverterTypeFfiSidebarProjectGroup: FfiConverterRustBuffer<Ffi
             FfiConverterSequenceTypeFfiSidebarConversation.read(buf),
             FfiConverterSequenceTypeFfiSidebarWorkspaceGroup.read(buf),
             FfiConverterSequenceTypeFfiSidebarConversation.read(buf),
+            FfiConverterSequenceString.read(buf),
         )
     }
 
@@ -14835,7 +18148,8 @@ public object FfiConverterTypeFfiSidebarProjectGroup: FfiConverterRustBuffer<Ffi
             FfiConverterString.allocationSize(value.`sortOrderKey`) +
             FfiConverterSequenceTypeFfiSidebarConversation.allocationSize(value.`conversations`) +
             FfiConverterSequenceTypeFfiSidebarWorkspaceGroup.allocationSize(value.`workspaces`) +
-            FfiConverterSequenceTypeFfiSidebarConversation.allocationSize(value.`unclassifiedConversations`)
+            FfiConverterSequenceTypeFfiSidebarConversation.allocationSize(value.`unclassifiedConversations`) +
+            FfiConverterSequenceString.allocationSize(value.`workspaceIds`)
     )
 
     override fun write(value: FfiSidebarProjectGroup, buf: ByteBuffer) {
@@ -14854,6 +18168,7 @@ public object FfiConverterTypeFfiSidebarProjectGroup: FfiConverterRustBuffer<Ffi
             FfiConverterSequenceTypeFfiSidebarConversation.write(value.`conversations`, buf)
             FfiConverterSequenceTypeFfiSidebarWorkspaceGroup.write(value.`workspaces`, buf)
             FfiConverterSequenceTypeFfiSidebarConversation.write(value.`unclassifiedConversations`, buf)
+            FfiConverterSequenceString.write(value.`workspaceIds`, buf)
     }
 }
 
@@ -15179,6 +18494,18 @@ data class FfiStageTurn (
     var `latestActivityMs`: kotlin.Long?
     , 
     var `latestVisibleProgressMs`: kotlin.Long?
+    , 
+    var `foldHint`: FfiTurnFoldHint? = null 
+    , 
+    var `displaySegments`: List<FfiTurnLiveSegment>? = null 
+    , 
+    var `hasVisibleBody`: kotlin.Boolean = false 
+    , 
+    var `forkUpToSeq`: kotlin.ULong? = null 
+    , 
+    var `footerReplyText`: kotlin.String? = null 
+    , 
+    var `effectiveWorkDurationMs`: kotlin.Long? = null 
     
 ){
     
@@ -15223,6 +18550,12 @@ public object FfiConverterTypeFfiStageTurn: FfiConverterRustBuffer<FfiStageTurn>
             FfiConverterOptionalLong.read(buf),
             FfiConverterOptionalLong.read(buf),
             FfiConverterOptionalLong.read(buf),
+            FfiConverterOptionalTypeFfiTurnFoldHint.read(buf),
+            FfiConverterOptionalSequenceTypeFfiTurnLiveSegment.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalLong.read(buf),
         )
     }
 
@@ -15254,7 +18587,13 @@ public object FfiConverterTypeFfiStageTurn: FfiConverterRustBuffer<FfiStageTurn>
             FfiConverterOptionalLong.allocationSize(value.`startedAtMs`) +
             FfiConverterOptionalLong.allocationSize(value.`completedAtMs`) +
             FfiConverterOptionalLong.allocationSize(value.`latestActivityMs`) +
-            FfiConverterOptionalLong.allocationSize(value.`latestVisibleProgressMs`)
+            FfiConverterOptionalLong.allocationSize(value.`latestVisibleProgressMs`) +
+            FfiConverterOptionalTypeFfiTurnFoldHint.allocationSize(value.`foldHint`) +
+            FfiConverterOptionalSequenceTypeFfiTurnLiveSegment.allocationSize(value.`displaySegments`) +
+            FfiConverterBoolean.allocationSize(value.`hasVisibleBody`) +
+            FfiConverterOptionalULong.allocationSize(value.`forkUpToSeq`) +
+            FfiConverterOptionalString.allocationSize(value.`footerReplyText`) +
+            FfiConverterOptionalLong.allocationSize(value.`effectiveWorkDurationMs`)
     )
 
     override fun write(value: FfiStageTurn, buf: ByteBuffer) {
@@ -15286,6 +18625,12 @@ public object FfiConverterTypeFfiStageTurn: FfiConverterRustBuffer<FfiStageTurn>
             FfiConverterOptionalLong.write(value.`completedAtMs`, buf)
             FfiConverterOptionalLong.write(value.`latestActivityMs`, buf)
             FfiConverterOptionalLong.write(value.`latestVisibleProgressMs`, buf)
+            FfiConverterOptionalTypeFfiTurnFoldHint.write(value.`foldHint`, buf)
+            FfiConverterOptionalSequenceTypeFfiTurnLiveSegment.write(value.`displaySegments`, buf)
+            FfiConverterBoolean.write(value.`hasVisibleBody`, buf)
+            FfiConverterOptionalULong.write(value.`forkUpToSeq`, buf)
+            FfiConverterOptionalString.write(value.`footerReplyText`, buf)
+            FfiConverterOptionalLong.write(value.`effectiveWorkDurationMs`, buf)
     }
 }
 
@@ -15448,6 +18793,8 @@ data class FfiTerminalScreen (
     var `cursorCol`: kotlin.UShort
     , 
     var `rowsData`: List<FfiTerminalRow>
+    , 
+    var `scrollbackLines`: List<kotlin.String> = listOf() 
     
 ){
     
@@ -15469,6 +18816,7 @@ public object FfiConverterTypeFfiTerminalScreen: FfiConverterRustBuffer<FfiTermi
             FfiConverterUShort.read(buf),
             FfiConverterUShort.read(buf),
             FfiConverterSequenceTypeFfiTerminalRow.read(buf),
+            FfiConverterSequenceString.read(buf),
         )
     }
 
@@ -15477,7 +18825,8 @@ public object FfiConverterTypeFfiTerminalScreen: FfiConverterRustBuffer<FfiTermi
             FfiConverterUShort.allocationSize(value.`rows`) +
             FfiConverterUShort.allocationSize(value.`cursorRow`) +
             FfiConverterUShort.allocationSize(value.`cursorCol`) +
-            FfiConverterSequenceTypeFfiTerminalRow.allocationSize(value.`rowsData`)
+            FfiConverterSequenceTypeFfiTerminalRow.allocationSize(value.`rowsData`) +
+            FfiConverterSequenceString.allocationSize(value.`scrollbackLines`)
     )
 
     override fun write(value: FfiTerminalScreen, buf: ByteBuffer) {
@@ -15486,6 +18835,80 @@ public object FfiConverterTypeFfiTerminalScreen: FfiConverterRustBuffer<FfiTermi
             FfiConverterUShort.write(value.`cursorRow`, buf)
             FfiConverterUShort.write(value.`cursorCol`, buf)
             FfiConverterSequenceTypeFfiTerminalRow.write(value.`rowsData`, buf)
+            FfiConverterSequenceString.write(value.`scrollbackLines`, buf)
+    }
+}
+
+
+
+data class FfiTerminalScreenDelta (
+    var `revision`: kotlin.ULong
+    , 
+    var `slot`: kotlin.UByte
+    , 
+    var `reset`: kotlin.Boolean
+    , 
+    var `cols`: kotlin.UShort
+    , 
+    var `rows`: kotlin.UShort
+    , 
+    var `cursorRow`: kotlin.UShort
+    , 
+    var `cursorCol`: kotlin.UShort
+    , 
+    var `changedRows`: List<FfiTerminalRow>
+    , 
+    var `scrollbackLines`: List<kotlin.String>?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiTerminalScreenDelta: FfiConverterRustBuffer<FfiTerminalScreenDelta> {
+    override fun read(buf: ByteBuffer): FfiTerminalScreenDelta {
+        return FfiTerminalScreenDelta(
+            FfiConverterULong.read(buf),
+            FfiConverterUByte.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterSequenceTypeFfiTerminalRow.read(buf),
+            FfiConverterOptionalSequenceString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiTerminalScreenDelta) = (
+            FfiConverterULong.allocationSize(value.`revision`) +
+            FfiConverterUByte.allocationSize(value.`slot`) +
+            FfiConverterBoolean.allocationSize(value.`reset`) +
+            FfiConverterUShort.allocationSize(value.`cols`) +
+            FfiConverterUShort.allocationSize(value.`rows`) +
+            FfiConverterUShort.allocationSize(value.`cursorRow`) +
+            FfiConverterUShort.allocationSize(value.`cursorCol`) +
+            FfiConverterSequenceTypeFfiTerminalRow.allocationSize(value.`changedRows`) +
+            FfiConverterOptionalSequenceString.allocationSize(value.`scrollbackLines`)
+    )
+
+    override fun write(value: FfiTerminalScreenDelta, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`revision`, buf)
+            FfiConverterUByte.write(value.`slot`, buf)
+            FfiConverterBoolean.write(value.`reset`, buf)
+            FfiConverterUShort.write(value.`cols`, buf)
+            FfiConverterUShort.write(value.`rows`, buf)
+            FfiConverterUShort.write(value.`cursorRow`, buf)
+            FfiConverterUShort.write(value.`cursorCol`, buf)
+            FfiConverterSequenceTypeFfiTerminalRow.write(value.`changedRows`, buf)
+            FfiConverterOptionalSequenceString.write(value.`scrollbackLines`, buf)
     }
 }
 
@@ -15882,6 +19305,59 @@ public object FfiConverterTypeFfiTurnFileDiffSummary: FfiConverterRustBuffer<Ffi
 
 
 
+data class FfiTurnFoldHint (
+    var `threshold`: kotlin.UInt
+    , 
+    var `recentVisible`: kotlin.UInt
+    , 
+    var `hiddenCount`: kotlin.UInt
+    , 
+    var `isWorkedOnlyFoldable`: kotlin.Boolean
+    , 
+    var `trailingFailureStart`: kotlin.UInt?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiTurnFoldHint: FfiConverterRustBuffer<FfiTurnFoldHint> {
+    override fun read(buf: ByteBuffer): FfiTurnFoldHint {
+        return FfiTurnFoldHint(
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiTurnFoldHint) = (
+            FfiConverterUInt.allocationSize(value.`threshold`) +
+            FfiConverterUInt.allocationSize(value.`recentVisible`) +
+            FfiConverterUInt.allocationSize(value.`hiddenCount`) +
+            FfiConverterBoolean.allocationSize(value.`isWorkedOnlyFoldable`) +
+            FfiConverterOptionalUInt.allocationSize(value.`trailingFailureStart`)
+    )
+
+    override fun write(value: FfiTurnFoldHint, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`threshold`, buf)
+            FfiConverterUInt.write(value.`recentVisible`, buf)
+            FfiConverterUInt.write(value.`hiddenCount`, buf)
+            FfiConverterBoolean.write(value.`isWorkedOnlyFoldable`, buf)
+            FfiConverterOptionalUInt.write(value.`trailingFailureStart`, buf)
+    }
+}
+
+
+
 data class FfiTurnWorkCounts (
     var `editedFileCount`: kotlin.UInt
     , 
@@ -15995,6 +19471,79 @@ public object FfiConverterTypeFfiTurnWorkCounts: FfiConverterRustBuffer<FfiTurnW
 
 
 
+data class FfiUpdateAgentRequest (
+    var `hostId`: kotlin.String
+    , 
+    var `agentId`: kotlin.String
+    , 
+    var `title`: kotlin.String? = null 
+    , 
+    var `model`: kotlin.String? = null 
+    , 
+    var `effort`: FfiReasoningEffort? = null 
+    , 
+    var `fastMode`: kotlin.Boolean? = null 
+    , 
+    var `mode`: FfiSessionMode? = null 
+    , 
+    var `labels`: Map<kotlin.String, kotlin.String>? = null 
+    , 
+    var `handle`: kotlin.String? = null 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiUpdateAgentRequest: FfiConverterRustBuffer<FfiUpdateAgentRequest> {
+    override fun read(buf: ByteBuffer): FfiUpdateAgentRequest {
+        return FfiUpdateAgentRequest(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalTypeFfiReasoningEffort.read(buf),
+            FfiConverterOptionalBoolean.read(buf),
+            FfiConverterOptionalTypeFfiSessionMode.read(buf),
+            FfiConverterOptionalMapStringString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiUpdateAgentRequest) = (
+            FfiConverterString.allocationSize(value.`hostId`) +
+            FfiConverterString.allocationSize(value.`agentId`) +
+            FfiConverterOptionalString.allocationSize(value.`title`) +
+            FfiConverterOptionalString.allocationSize(value.`model`) +
+            FfiConverterOptionalTypeFfiReasoningEffort.allocationSize(value.`effort`) +
+            FfiConverterOptionalBoolean.allocationSize(value.`fastMode`) +
+            FfiConverterOptionalTypeFfiSessionMode.allocationSize(value.`mode`) +
+            FfiConverterOptionalMapStringString.allocationSize(value.`labels`) +
+            FfiConverterOptionalString.allocationSize(value.`handle`)
+    )
+
+    override fun write(value: FfiUpdateAgentRequest, buf: ByteBuffer) {
+            FfiConverterString.write(value.`hostId`, buf)
+            FfiConverterString.write(value.`agentId`, buf)
+            FfiConverterOptionalString.write(value.`title`, buf)
+            FfiConverterOptionalString.write(value.`model`, buf)
+            FfiConverterOptionalTypeFfiReasoningEffort.write(value.`effort`, buf)
+            FfiConverterOptionalBoolean.write(value.`fastMode`, buf)
+            FfiConverterOptionalTypeFfiSessionMode.write(value.`mode`, buf)
+            FfiConverterOptionalMapStringString.write(value.`labels`, buf)
+            FfiConverterOptionalString.write(value.`handle`, buf)
+    }
+}
+
+
+
 data class FfiUpdateHostConfigRequest (
     var `hostId`: kotlin.String
     , 
@@ -16058,6 +19607,132 @@ public object FfiConverterTypeFfiUpdateHostConfigRequest: FfiConverterRustBuffer
             FfiConverterOptionalString.write(value.`customDirectEndpoint`, buf)
             FfiConverterOptionalString.write(value.`relayUrl`, buf)
             FfiConverterBoolean.write(value.`reconnect`, buf)
+    }
+}
+
+
+
+data class FfiUpdateScheduleRequest (
+    var `hostId`: kotlin.String
+    , 
+    var `scheduleId`: kotlin.String
+    , 
+    var `name`: kotlin.String? = null 
+    , 
+    var `cronExpr`: kotlin.String? = null 
+    , 
+    var `timezone`: kotlin.String? = null 
+    , 
+    var `prompt`: kotlin.String? = null 
+    , 
+    var `maxRuns`: kotlin.UInt? = null 
+    , 
+    var `archiveOnFinish`: kotlin.Boolean? = null 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiUpdateScheduleRequest: FfiConverterRustBuffer<FfiUpdateScheduleRequest> {
+    override fun read(buf: ByteBuffer): FfiUpdateScheduleRequest {
+        return FfiUpdateScheduleRequest(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiUpdateScheduleRequest) = (
+            FfiConverterString.allocationSize(value.`hostId`) +
+            FfiConverterString.allocationSize(value.`scheduleId`) +
+            FfiConverterOptionalString.allocationSize(value.`name`) +
+            FfiConverterOptionalString.allocationSize(value.`cronExpr`) +
+            FfiConverterOptionalString.allocationSize(value.`timezone`) +
+            FfiConverterOptionalString.allocationSize(value.`prompt`) +
+            FfiConverterOptionalUInt.allocationSize(value.`maxRuns`) +
+            FfiConverterOptionalBoolean.allocationSize(value.`archiveOnFinish`)
+    )
+
+    override fun write(value: FfiUpdateScheduleRequest, buf: ByteBuffer) {
+            FfiConverterString.write(value.`hostId`, buf)
+            FfiConverterString.write(value.`scheduleId`, buf)
+            FfiConverterOptionalString.write(value.`name`, buf)
+            FfiConverterOptionalString.write(value.`cronExpr`, buf)
+            FfiConverterOptionalString.write(value.`timezone`, buf)
+            FfiConverterOptionalString.write(value.`prompt`, buf)
+            FfiConverterOptionalUInt.write(value.`maxRuns`, buf)
+            FfiConverterOptionalBoolean.write(value.`archiveOnFinish`, buf)
+    }
+}
+
+
+
+data class FfiUpdateWorkspaceBoardCasRequest (
+    var `hostId`: kotlin.String
+    , 
+    var `workspaceId`: kotlin.String
+    , 
+    var `content`: kotlin.String
+    , 
+    var `section`: kotlin.String? = null 
+    , 
+    var `expectedRevision`: kotlin.ULong? = null 
+    , 
+    var `updatedBy`: kotlin.String? = null 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiUpdateWorkspaceBoardCasRequest: FfiConverterRustBuffer<FfiUpdateWorkspaceBoardCasRequest> {
+    override fun read(buf: ByteBuffer): FfiUpdateWorkspaceBoardCasRequest {
+        return FfiUpdateWorkspaceBoardCasRequest(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiUpdateWorkspaceBoardCasRequest) = (
+            FfiConverterString.allocationSize(value.`hostId`) +
+            FfiConverterString.allocationSize(value.`workspaceId`) +
+            FfiConverterString.allocationSize(value.`content`) +
+            FfiConverterOptionalString.allocationSize(value.`section`) +
+            FfiConverterOptionalULong.allocationSize(value.`expectedRevision`) +
+            FfiConverterOptionalString.allocationSize(value.`updatedBy`)
+    )
+
+    override fun write(value: FfiUpdateWorkspaceBoardCasRequest, buf: ByteBuffer) {
+            FfiConverterString.write(value.`hostId`, buf)
+            FfiConverterString.write(value.`workspaceId`, buf)
+            FfiConverterString.write(value.`content`, buf)
+            FfiConverterOptionalString.write(value.`section`, buf)
+            FfiConverterOptionalULong.write(value.`expectedRevision`, buf)
+            FfiConverterOptionalString.write(value.`updatedBy`, buf)
     }
 }
 
@@ -16740,6 +20415,49 @@ public object FfiConverterTypeFfiWorkspaceBoardSnapshot: FfiConverterRustBuffer<
 
 
 
+data class FfiWorkspaceBoardUpdateOutcome (
+    var `ok`: kotlin.Boolean
+    , 
+    var `conflict`: kotlin.Boolean
+    , 
+    var `board`: FfiWorkspaceBoardSnapshot
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiWorkspaceBoardUpdateOutcome: FfiConverterRustBuffer<FfiWorkspaceBoardUpdateOutcome> {
+    override fun read(buf: ByteBuffer): FfiWorkspaceBoardUpdateOutcome {
+        return FfiWorkspaceBoardUpdateOutcome(
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterTypeFfiWorkspaceBoardSnapshot.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiWorkspaceBoardUpdateOutcome) = (
+            FfiConverterBoolean.allocationSize(value.`ok`) +
+            FfiConverterBoolean.allocationSize(value.`conflict`) +
+            FfiConverterTypeFfiWorkspaceBoardSnapshot.allocationSize(value.`board`)
+    )
+
+    override fun write(value: FfiWorkspaceBoardUpdateOutcome, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`ok`, buf)
+            FfiConverterBoolean.write(value.`conflict`, buf)
+            FfiConverterTypeFfiWorkspaceBoardSnapshot.write(value.`board`, buf)
+    }
+}
+
+
+
 data class FfiWorkspaceClusterSuggestion (
     var `targetWorkspaceId`: kotlin.String
     , 
@@ -16951,6 +20669,14 @@ data class FfiWorkspaceFile (
     var `highlightedLines`: List<FfiHighlightedLine>
     , 
     var `markdownBlocks`: List<FfiRichBlock>
+    , 
+    var `offsetBytes`: kotlin.ULong = 0uL 
+    , 
+    var `nextOffsetBytes`: kotlin.ULong = 0uL 
+    , 
+    var `etagMismatch`: kotlin.Boolean = false 
+    , 
+    var `highlightTruncated`: kotlin.Boolean = false 
     
 ){
     
@@ -16983,6 +20709,10 @@ public object FfiConverterTypeFfiWorkspaceFile: FfiConverterRustBuffer<FfiWorksp
             FfiConverterOptionalString.read(buf),
             FfiConverterSequenceTypeFfiHighlightedLine.read(buf),
             FfiConverterSequenceTypeFfiRichBlock.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -17002,7 +20732,11 @@ public object FfiConverterTypeFfiWorkspaceFile: FfiConverterRustBuffer<FfiWorksp
             FfiConverterBoolean.allocationSize(value.`writable`) +
             FfiConverterOptionalString.allocationSize(value.`lineEnding`) +
             FfiConverterSequenceTypeFfiHighlightedLine.allocationSize(value.`highlightedLines`) +
-            FfiConverterSequenceTypeFfiRichBlock.allocationSize(value.`markdownBlocks`)
+            FfiConverterSequenceTypeFfiRichBlock.allocationSize(value.`markdownBlocks`) +
+            FfiConverterULong.allocationSize(value.`offsetBytes`) +
+            FfiConverterULong.allocationSize(value.`nextOffsetBytes`) +
+            FfiConverterBoolean.allocationSize(value.`etagMismatch`) +
+            FfiConverterBoolean.allocationSize(value.`highlightTruncated`)
     )
 
     override fun write(value: FfiWorkspaceFile, buf: ByteBuffer) {
@@ -17022,6 +20756,10 @@ public object FfiConverterTypeFfiWorkspaceFile: FfiConverterRustBuffer<FfiWorksp
             FfiConverterOptionalString.write(value.`lineEnding`, buf)
             FfiConverterSequenceTypeFfiHighlightedLine.write(value.`highlightedLines`, buf)
             FfiConverterSequenceTypeFfiRichBlock.write(value.`markdownBlocks`, buf)
+            FfiConverterULong.write(value.`offsetBytes`, buf)
+            FfiConverterULong.write(value.`nextOffsetBytes`, buf)
+            FfiConverterBoolean.write(value.`etagMismatch`, buf)
+            FfiConverterBoolean.write(value.`highlightTruncated`, buf)
     }
 }
 
@@ -17196,6 +20934,79 @@ public object FfiConverterTypeFfiWorkspaceOrganizeStatus: FfiConverterRustBuffer
 
 
 
+data class FfiWorkspaceScriptInfo (
+    var `workspaceId`: kotlin.String
+    , 
+    var `name`: kotlin.String
+    , 
+    var `command`: kotlin.String
+    , 
+    var `kind`: FfiWorkspaceScriptKind
+    , 
+    var `status`: FfiWorkspaceScriptStatus
+    , 
+    var `terminalId`: kotlin.String?
+    , 
+    var `port`: kotlin.UShort?
+    , 
+    var `proxyUrl`: kotlin.String?
+    , 
+    var `lastError`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiWorkspaceScriptInfo: FfiConverterRustBuffer<FfiWorkspaceScriptInfo> {
+    override fun read(buf: ByteBuffer): FfiWorkspaceScriptInfo {
+        return FfiWorkspaceScriptInfo(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeFfiWorkspaceScriptKind.read(buf),
+            FfiConverterTypeFfiWorkspaceScriptStatus.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalUShort.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiWorkspaceScriptInfo) = (
+            FfiConverterString.allocationSize(value.`workspaceId`) +
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`command`) +
+            FfiConverterTypeFfiWorkspaceScriptKind.allocationSize(value.`kind`) +
+            FfiConverterTypeFfiWorkspaceScriptStatus.allocationSize(value.`status`) +
+            FfiConverterOptionalString.allocationSize(value.`terminalId`) +
+            FfiConverterOptionalUShort.allocationSize(value.`port`) +
+            FfiConverterOptionalString.allocationSize(value.`proxyUrl`) +
+            FfiConverterOptionalString.allocationSize(value.`lastError`)
+    )
+
+    override fun write(value: FfiWorkspaceScriptInfo, buf: ByteBuffer) {
+            FfiConverterString.write(value.`workspaceId`, buf)
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`command`, buf)
+            FfiConverterTypeFfiWorkspaceScriptKind.write(value.`kind`, buf)
+            FfiConverterTypeFfiWorkspaceScriptStatus.write(value.`status`, buf)
+            FfiConverterOptionalString.write(value.`terminalId`, buf)
+            FfiConverterOptionalUShort.write(value.`port`, buf)
+            FfiConverterOptionalString.write(value.`proxyUrl`, buf)
+            FfiConverterOptionalString.write(value.`lastError`, buf)
+    }
+}
+
+
+
 data class FfiWorkspaceSummary (
     var `workspaceId`: kotlin.String
     , 
@@ -17218,6 +21029,10 @@ data class FfiWorkspaceSummary (
     var `isCurated`: kotlin.Boolean
     , 
     var `updatedAtRfc3339`: kotlin.String
+    , 
+    var `archivedAtRfc3339`: kotlin.String? = null 
+    , 
+    var `background`: kotlin.Boolean = false 
     
 ){
     
@@ -17245,6 +21060,8 @@ public object FfiConverterTypeFfiWorkspaceSummary: FfiConverterRustBuffer<FfiWor
             FfiConverterULong.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -17259,7 +21076,9 @@ public object FfiConverterTypeFfiWorkspaceSummary: FfiConverterRustBuffer<FfiWor
             FfiConverterOptionalString.allocationSize(value.`sourceCwd`) +
             FfiConverterULong.allocationSize(value.`boardRevision`) +
             FfiConverterBoolean.allocationSize(value.`isCurated`) +
-            FfiConverterString.allocationSize(value.`updatedAtRfc3339`)
+            FfiConverterString.allocationSize(value.`updatedAtRfc3339`) +
+            FfiConverterOptionalString.allocationSize(value.`archivedAtRfc3339`) +
+            FfiConverterBoolean.allocationSize(value.`background`)
     )
 
     override fun write(value: FfiWorkspaceSummary, buf: ByteBuffer) {
@@ -17274,6 +21093,8 @@ public object FfiConverterTypeFfiWorkspaceSummary: FfiConverterRustBuffer<FfiWor
             FfiConverterULong.write(value.`boardRevision`, buf)
             FfiConverterBoolean.write(value.`isCurated`, buf)
             FfiConverterString.write(value.`updatedAtRfc3339`, buf)
+            FfiConverterOptionalString.write(value.`archivedAtRfc3339`, buf)
+            FfiConverterBoolean.write(value.`background`, buf)
     }
 }
 
@@ -20217,6 +24038,41 @@ public object FfiConverterTypeFfiAcpAgentSource: FfiConverterRustBuffer<FfiAcpAg
 
 
 
+enum class FfiActiveTurnBehavior {
+    
+    STEER,
+    QUEUE,
+    INTERRUPT;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiActiveTurnBehavior: FfiConverterRustBuffer<FfiActiveTurnBehavior> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiActiveTurnBehavior.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiActiveTurnBehavior) = 4UL
+
+    override fun write(value: FfiActiveTurnBehavior, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
 enum class FfiAgentMessageDeliveryStatus {
     
     QUEUED,
@@ -20317,6 +24173,150 @@ public object FfiConverterTypeFfiArtifactKind: FfiConverterRustBuffer<FfiArtifac
     override fun allocationSize(value: FfiArtifactKind) = 4UL
 
     override fun write(value: FfiArtifactKind, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiBriefingDecisionKind {
+    
+    PLAN,
+    PERMISSION,
+    AWAITING,
+    ERROR;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiBriefingDecisionKind: FfiConverterRustBuffer<FfiBriefingDecisionKind> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiBriefingDecisionKind.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiBriefingDecisionKind) = 4UL
+
+    override fun write(value: FfiBriefingDecisionKind, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiBriefingMissionState {
+    
+    RUNNING,
+    AWAITING,
+    ERROR,
+    DONE;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiBriefingMissionState: FfiConverterRustBuffer<FfiBriefingMissionState> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiBriefingMissionState.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiBriefingMissionState) = 4UL
+
+    override fun write(value: FfiBriefingMissionState, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiBriefingWaitKind {
+    
+    TIMER,
+    GOAL,
+    BACKGROUND;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiBriefingWaitKind: FfiConverterRustBuffer<FfiBriefingWaitKind> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiBriefingWaitKind.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiBriefingWaitKind) = 4UL
+
+    override fun write(value: FfiBriefingWaitKind, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiBriefingWorkerState {
+    
+    RUNNING,
+    AWAITING,
+    ERROR,
+    DONE,
+    IDLE;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiBriefingWorkerState: FfiConverterRustBuffer<FfiBriefingWorkerState> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiBriefingWorkerState.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiBriefingWorkerState) = 4UL
+
+    override fun write(value: FfiBriefingWorkerState, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -21212,6 +25212,207 @@ public object FfiConverterTypeFfiHostRouteMode: FfiConverterRustBuffer<FfiHostRo
 
 
 
+
+enum class FfiMcpServerScope {
+    
+    ORBIT_USER,
+    PROJECT_DOT_MCP,
+    CLAUDE_USER,
+    CODEX_USER,
+    ANTIGRAVITY_USER;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiMcpServerScope: FfiConverterRustBuffer<FfiMcpServerScope> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiMcpServerScope.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiMcpServerScope) = 4UL
+
+    override fun write(value: FfiMcpServerScope, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+sealed class FfiMcpTransportKind {
+    
+    data class Stdio(
+        val `command`: kotlin.String, 
+        val `args`: List<kotlin.String>) : FfiMcpTransportKind()
+        
+    {
+        
+
+        companion object
+    }
+    
+    data class StreamableHttp(
+        val `url`: kotlin.String, 
+        val `headerKeys`: List<kotlin.String>) : FfiMcpTransportKind()
+        
+    {
+        
+
+        companion object
+    }
+    
+
+    
+
+    
+    
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiMcpTransportKind : FfiConverterRustBuffer<FfiMcpTransportKind>{
+    override fun read(buf: ByteBuffer): FfiMcpTransportKind {
+        return when(buf.getInt()) {
+            1 -> FfiMcpTransportKind.Stdio(
+                FfiConverterString.read(buf),
+                FfiConverterSequenceString.read(buf),
+                )
+            2 -> FfiMcpTransportKind.StreamableHttp(
+                FfiConverterString.read(buf),
+                FfiConverterSequenceString.read(buf),
+                )
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: FfiMcpTransportKind): ULong = when(value) {
+        is FfiMcpTransportKind.Stdio -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`command`)
+                + FfiConverterSequenceString.allocationSize(value.`args`)
+            )
+        }
+        is FfiMcpTransportKind.StreamableHttp -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`url`)
+                + FfiConverterSequenceString.allocationSize(value.`headerKeys`)
+            )
+        }
+    }
+
+    override fun write(value: FfiMcpTransportKind, buf: ByteBuffer) {
+        when(value) {
+            is FfiMcpTransportKind.Stdio -> {
+                buf.putInt(1)
+                FfiConverterString.write(value.`command`, buf)
+                FfiConverterSequenceString.write(value.`args`, buf)
+                Unit
+            }
+            is FfiMcpTransportKind.StreamableHttp -> {
+                buf.putInt(2)
+                FfiConverterString.write(value.`url`, buf)
+                FfiConverterSequenceString.write(value.`headerKeys`, buf)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
+
+enum class FfiMemoryCategory {
+    
+    ARCHITECTURE,
+    CONVENTION,
+    DEBUGGING,
+    WORKFLOW,
+    DECISION,
+    PREFERENCE;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiMemoryCategory: FfiConverterRustBuffer<FfiMemoryCategory> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiMemoryCategory.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiMemoryCategory) = 4UL
+
+    override fun write(value: FfiMemoryCategory, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiMemoryStatus {
+    
+    HYPOTHESIS,
+    CONFIRMED,
+    NEEDS_REVALIDATION;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiMemoryStatus: FfiConverterRustBuffer<FfiMemoryStatus> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiMemoryStatus.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiMemoryStatus) = 4UL
+
+    override fun write(value: FfiMemoryStatus, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
 sealed class FfiMonitorKind {
     
     data class CommandStream(
@@ -21439,6 +25640,41 @@ public object FfiConverterTypeFfiOrbitError : FfiConverterRustBuffer<FfiOrbitExc
 
 
 
+enum class FfiOrbitPluginUiSlot {
+    
+    SIDE_PANEL_TAB,
+    STAGE_CARD,
+    SETTINGS_PANEL;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiOrbitPluginUiSlot: FfiConverterRustBuffer<FfiOrbitPluginUiSlot> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiOrbitPluginUiSlot.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiOrbitPluginUiSlot) = 4UL
+
+    override fun write(value: FfiOrbitPluginUiSlot, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
 enum class FfiProviderKind {
     
     ANTIGRAVITY,
@@ -21586,6 +25822,41 @@ public object FfiConverterTypeFfiReasoningEffort: FfiConverterRustBuffer<FfiReas
     override fun allocationSize(value: FfiReasoningEffort) = 4UL
 
     override fun write(value: FfiReasoningEffort, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiRewindCheckpointKind {
+    
+    GIT_TREE,
+    RECORDED_DIFFS,
+    NONE;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiRewindCheckpointKind: FfiConverterRustBuffer<FfiRewindCheckpointKind> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiRewindCheckpointKind.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiRewindCheckpointKind) = 4UL
+
+    override fun write(value: FfiRewindCheckpointKind, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -21844,6 +26115,41 @@ public object FfiConverterTypeFfiRichBlock : FfiConverterRustBuffer<FfiRichBlock
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
+
+enum class FfiSandboxMode {
+    
+    OFF,
+    WORKSPACE_WRITE,
+    STRICT_READ_ONLY;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSandboxMode: FfiConverterRustBuffer<FfiSandboxMode> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiSandboxMode.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiSandboxMode) = 4UL
+
+    override fun write(value: FfiSandboxMode, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
     }
 }
 
@@ -22377,6 +26683,45 @@ public object FfiConverterTypeFfiSidebarThreadFilter: FfiConverterRustBuffer<Ffi
     override fun allocationSize(value: FfiSidebarThreadFilter) = 4UL
 
     override fun write(value: FfiSidebarThreadFilter, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiSkillSource {
+    
+    ORBIT_USER,
+    ORBIT_PROJECT,
+    CLAUDE_USER,
+    CLAUDE_PROJECT,
+    CODEX_USER,
+    ANTIGRAVITY_USER,
+    BUILTIN;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSkillSource: FfiConverterRustBuffer<FfiSkillSource> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiSkillSource.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiSkillSource) = 4UL
+
+    override fun write(value: FfiSkillSource, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -23716,6 +28061,40 @@ public object FfiConverterTypeFfiWorkspaceEventKind: FfiConverterRustBuffer<FfiW
 
 
 
+enum class FfiWorkspaceIsolation {
+    
+    LOCAL,
+    WORKTREE;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiWorkspaceIsolation: FfiConverterRustBuffer<FfiWorkspaceIsolation> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiWorkspaceIsolation.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiWorkspaceIsolation) = 4UL
+
+    override fun write(value: FfiWorkspaceIsolation, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
 enum class FfiWorkspaceOrganizePhase {
     
     RUNNING,
@@ -23742,6 +28121,110 @@ public object FfiConverterTypeFfiWorkspaceOrganizePhase: FfiConverterRustBuffer<
     override fun allocationSize(value: FfiWorkspaceOrganizePhase) = 4UL
 
     override fun write(value: FfiWorkspaceOrganizePhase, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiWorkspaceScriptKind {
+    
+    COMMAND,
+    SERVICE;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiWorkspaceScriptKind: FfiConverterRustBuffer<FfiWorkspaceScriptKind> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiWorkspaceScriptKind.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiWorkspaceScriptKind) = 4UL
+
+    override fun write(value: FfiWorkspaceScriptKind, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiWorkspaceScriptStatus {
+    
+    STOPPED,
+    RUNNING,
+    FAILED;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiWorkspaceScriptStatus: FfiConverterRustBuffer<FfiWorkspaceScriptStatus> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiWorkspaceScriptStatus.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiWorkspaceScriptStatus) = 4UL
+
+    override fun write(value: FfiWorkspaceScriptStatus, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiWorktreeCreateMode {
+    
+    BRANCH_OFF,
+    CHECKOUT_BRANCH,
+    CHECKOUT_PR;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiWorktreeCreateMode: FfiConverterRustBuffer<FfiWorktreeCreateMode> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiWorktreeCreateMode.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiWorktreeCreateMode) = 4UL
+
+    override fun write(value: FfiWorktreeCreateMode, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -25508,6 +29991,38 @@ public object FfiConverterOptionalTypeFfiAgentCard: FfiConverterRustBuffer<FfiAg
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeFfiBriefingAgentRef: FfiConverterRustBuffer<FfiBriefingAgentRef?> {
+    override fun read(buf: ByteBuffer): FfiBriefingAgentRef? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiBriefingAgentRef.read(buf)
+    }
+
+    override fun allocationSize(value: FfiBriefingAgentRef?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiBriefingAgentRef.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiBriefingAgentRef?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiBriefingAgentRef.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeFfiCloudSyncStatus: FfiConverterRustBuffer<FfiCloudSyncStatus?> {
     override fun read(buf: ByteBuffer): FfiCloudSyncStatus? {
         if (buf.get().toInt() == 0) {
@@ -25594,6 +30109,38 @@ public object FfiConverterOptionalTypeFfiComposerDraftState: FfiConverterRustBuf
         } else {
             buf.put(1)
             FfiConverterTypeFfiComposerDraftState.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiDiffFile: FfiConverterRustBuffer<FfiDiffFile?> {
+    override fun read(buf: ByteBuffer): FfiDiffFile? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiDiffFile.read(buf)
+    }
+
+    override fun allocationSize(value: FfiDiffFile?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiDiffFile.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiDiffFile?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiDiffFile.write(value, buf)
         }
     }
 }
@@ -25700,6 +30247,70 @@ public object FfiConverterOptionalTypeFfiHostDetail: FfiConverterRustBuffer<FfiH
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeFfiMcpProbeResult: FfiConverterRustBuffer<FfiMcpProbeResult?> {
+    override fun read(buf: ByteBuffer): FfiMcpProbeResult? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiMcpProbeResult.read(buf)
+    }
+
+    override fun allocationSize(value: FfiMcpProbeResult?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiMcpProbeResult.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiMcpProbeResult?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiMcpProbeResult.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiPendingPlanApproval: FfiConverterRustBuffer<FfiPendingPlanApproval?> {
+    override fun read(buf: ByteBuffer): FfiPendingPlanApproval? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiPendingPlanApproval.read(buf)
+    }
+
+    override fun allocationSize(value: FfiPendingPlanApproval?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiPendingPlanApproval.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiPendingPlanApproval?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiPendingPlanApproval.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeFfiPermissionCheckpointRef: FfiConverterRustBuffer<FfiPermissionCheckpointRef?> {
     override fun read(buf: ByteBuffer): FfiPermissionCheckpointRef? {
         if (buf.get().toInt() == 0) {
@@ -25764,6 +30375,70 @@ public object FfiConverterOptionalTypeFfiProviderModelSpec: FfiConverterRustBuff
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeFfiRouterRecommendation: FfiConverterRustBuffer<FfiRouterRecommendation?> {
+    override fun read(buf: ByteBuffer): FfiRouterRecommendation? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiRouterRecommendation.read(buf)
+    }
+
+    override fun allocationSize(value: FfiRouterRecommendation?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiRouterRecommendation.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiRouterRecommendation?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiRouterRecommendation.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiSandboxPolicy: FfiConverterRustBuffer<FfiSandboxPolicy?> {
+    override fun read(buf: ByteBuffer): FfiSandboxPolicy? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiSandboxPolicy.read(buf)
+    }
+
+    override fun allocationSize(value: FfiSandboxPolicy?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiSandboxPolicy.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiSandboxPolicy?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiSandboxPolicy.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeFfiTerminalScreen: FfiConverterRustBuffer<FfiTerminalScreen?> {
     override fun read(buf: ByteBuffer): FfiTerminalScreen? {
         if (buf.get().toInt() == 0) {
@@ -25796,6 +30471,38 @@ public object FfiConverterOptionalTypeFfiTerminalScreen: FfiConverterRustBuffer<
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeFfiTerminalScreenDelta: FfiConverterRustBuffer<FfiTerminalScreenDelta?> {
+    override fun read(buf: ByteBuffer): FfiTerminalScreenDelta? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiTerminalScreenDelta.read(buf)
+    }
+
+    override fun allocationSize(value: FfiTerminalScreenDelta?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiTerminalScreenDelta.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiTerminalScreenDelta?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiTerminalScreenDelta.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeFfiToolStepDescriptor: FfiConverterRustBuffer<FfiToolStepDescriptor?> {
     override fun read(buf: ByteBuffer): FfiToolStepDescriptor? {
         if (buf.get().toInt() == 0) {
@@ -25818,6 +30525,38 @@ public object FfiConverterOptionalTypeFfiToolStepDescriptor: FfiConverterRustBuf
         } else {
             buf.put(1)
             FfiConverterTypeFfiToolStepDescriptor.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiTurnFoldHint: FfiConverterRustBuffer<FfiTurnFoldHint?> {
+    override fun read(buf: ByteBuffer): FfiTurnFoldHint? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiTurnFoldHint.read(buf)
+    }
+
+    override fun allocationSize(value: FfiTurnFoldHint?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiTurnFoldHint.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiTurnFoldHint?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiTurnFoldHint.write(value, buf)
         }
     }
 }
@@ -26148,6 +30887,70 @@ public object FfiConverterOptionalTypeFfiHostRouteMode: FfiConverterRustBuffer<F
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeFfiMemoryCategory: FfiConverterRustBuffer<FfiMemoryCategory?> {
+    override fun read(buf: ByteBuffer): FfiMemoryCategory? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiMemoryCategory.read(buf)
+    }
+
+    override fun allocationSize(value: FfiMemoryCategory?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiMemoryCategory.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiMemoryCategory?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiMemoryCategory.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiMemoryStatus: FfiConverterRustBuffer<FfiMemoryStatus?> {
+    override fun read(buf: ByteBuffer): FfiMemoryStatus? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiMemoryStatus.read(buf)
+    }
+
+    override fun allocationSize(value: FfiMemoryStatus?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiMemoryStatus.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiMemoryStatus?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiMemoryStatus.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeFfiProviderKind: FfiConverterRustBuffer<FfiProviderKind?> {
     override fun read(buf: ByteBuffer): FfiProviderKind? {
         if (buf.get().toInt() == 0) {
@@ -26436,6 +31239,38 @@ public object FfiConverterOptionalSequenceString: FfiConverterRustBuffer<List<ko
 /**
  * @suppress
  */
+public object FfiConverterOptionalSequenceTypeFfiTurnLiveSegment: FfiConverterRustBuffer<List<FfiTurnLiveSegment>?> {
+    override fun read(buf: ByteBuffer): List<FfiTurnLiveSegment>? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterSequenceTypeFfiTurnLiveSegment.read(buf)
+    }
+
+    override fun allocationSize(value: List<FfiTurnLiveSegment>?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterSequenceTypeFfiTurnLiveSegment.allocationSize(value)
+        }
+    }
+
+    override fun write(value: List<FfiTurnLiveSegment>?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterSequenceTypeFfiTurnLiveSegment.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalSequenceSequenceString: FfiConverterRustBuffer<List<List<kotlin.String>>?> {
     override fun read(buf: ByteBuffer): List<List<kotlin.String>>? {
         if (buf.get().toInt() == 0) {
@@ -26468,6 +31303,70 @@ public object FfiConverterOptionalSequenceSequenceString: FfiConverterRustBuffer
 /**
  * @suppress
  */
+public object FfiConverterOptionalMapStringString: FfiConverterRustBuffer<Map<kotlin.String, kotlin.String>?> {
+    override fun read(buf: ByteBuffer): Map<kotlin.String, kotlin.String>? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterMapStringString.read(buf)
+    }
+
+    override fun allocationSize(value: Map<kotlin.String, kotlin.String>?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterMapStringString.allocationSize(value)
+        }
+    }
+
+    override fun write(value: Map<kotlin.String, kotlin.String>?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterMapStringString.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalMapStringSequenceTypeFfiWorkspaceScriptInfo: FfiConverterRustBuffer<Map<kotlin.String, List<FfiWorkspaceScriptInfo>>?> {
+    override fun read(buf: ByteBuffer): Map<kotlin.String, List<FfiWorkspaceScriptInfo>>? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterMapStringSequenceTypeFfiWorkspaceScriptInfo.read(buf)
+    }
+
+    override fun allocationSize(value: Map<kotlin.String, List<FfiWorkspaceScriptInfo>>?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterMapStringSequenceTypeFfiWorkspaceScriptInfo.allocationSize(value)
+        }
+    }
+
+    override fun write(value: Map<kotlin.String, List<FfiWorkspaceScriptInfo>>?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterMapStringSequenceTypeFfiWorkspaceScriptInfo.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeRfc3339Timestamp: FfiConverterRustBuffer<Rfc3339Timestamp?> {
     override fun read(buf: ByteBuffer): Rfc3339Timestamp? {
         if (buf.get().toInt() == 0) {
@@ -26490,6 +31389,34 @@ public object FfiConverterOptionalTypeRfc3339Timestamp: FfiConverterRustBuffer<R
         } else {
             buf.put(1)
             FfiConverterTypeRfc3339Timestamp.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceUInt: FfiConverterRustBuffer<List<kotlin.UInt>> {
+    override fun read(buf: ByteBuffer): List<kotlin.UInt> {
+        val len = buf.getInt()
+        return List<kotlin.UInt>(len) {
+            FfiConverterUInt.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<kotlin.UInt>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterUInt.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<kotlin.UInt>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterUInt.write(it, buf)
         }
     }
 }
@@ -26752,6 +31679,174 @@ public object FfiConverterSequenceTypeFfiArtifactSummary: FfiConverterRustBuffer
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeFfiBriefingDecision: FfiConverterRustBuffer<List<FfiBriefingDecision>> {
+    override fun read(buf: ByteBuffer): List<FfiBriefingDecision> {
+        val len = buf.getInt()
+        return List<FfiBriefingDecision>(len) {
+            FfiConverterTypeFfiBriefingDecision.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiBriefingDecision>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiBriefingDecision.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiBriefingDecision>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiBriefingDecision.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiBriefingGoalSnapshot: FfiConverterRustBuffer<List<FfiBriefingGoalSnapshot>> {
+    override fun read(buf: ByteBuffer): List<FfiBriefingGoalSnapshot> {
+        val len = buf.getInt()
+        return List<FfiBriefingGoalSnapshot>(len) {
+            FfiConverterTypeFfiBriefingGoalSnapshot.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiBriefingGoalSnapshot>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiBriefingGoalSnapshot.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiBriefingGoalSnapshot>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiBriefingGoalSnapshot.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiBriefingHost: FfiConverterRustBuffer<List<FfiBriefingHost>> {
+    override fun read(buf: ByteBuffer): List<FfiBriefingHost> {
+        val len = buf.getInt()
+        return List<FfiBriefingHost>(len) {
+            FfiConverterTypeFfiBriefingHost.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiBriefingHost>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiBriefingHost.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiBriefingHost>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiBriefingHost.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiBriefingMission: FfiConverterRustBuffer<List<FfiBriefingMission>> {
+    override fun read(buf: ByteBuffer): List<FfiBriefingMission> {
+        val len = buf.getInt()
+        return List<FfiBriefingMission>(len) {
+            FfiConverterTypeFfiBriefingMission.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiBriefingMission>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiBriefingMission.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiBriefingMission>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiBriefingMission.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiBriefingWaitItem: FfiConverterRustBuffer<List<FfiBriefingWaitItem>> {
+    override fun read(buf: ByteBuffer): List<FfiBriefingWaitItem> {
+        val len = buf.getInt()
+        return List<FfiBriefingWaitItem>(len) {
+            FfiConverterTypeFfiBriefingWaitItem.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiBriefingWaitItem>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiBriefingWaitItem.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiBriefingWaitItem>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiBriefingWaitItem.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiBriefingWorker: FfiConverterRustBuffer<List<FfiBriefingWorker>> {
+    override fun read(buf: ByteBuffer): List<FfiBriefingWorker> {
+        val len = buf.getInt()
+        return List<FfiBriefingWorker>(len) {
+            FfiConverterTypeFfiBriefingWorker.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiBriefingWorker>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiBriefingWorker.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiBriefingWorker>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiBriefingWorker.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeFfiClientProject: FfiConverterRustBuffer<List<FfiClientProject>> {
     override fun read(buf: ByteBuffer): List<FfiClientProject> {
         val len = buf.getInt()
@@ -26920,6 +32015,34 @@ public object FfiConverterSequenceTypeFfiContextSegment: FfiConverterRustBuffer<
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeFfiControlOperationItem: FfiConverterRustBuffer<List<FfiControlOperationItem>> {
+    override fun read(buf: ByteBuffer): List<FfiControlOperationItem> {
+        val len = buf.getInt()
+        return List<FfiControlOperationItem>(len) {
+            FfiConverterTypeFfiControlOperationItem.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiControlOperationItem>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiControlOperationItem.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiControlOperationItem>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiControlOperationItem.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeFfiConversationSearchHit: FfiConverterRustBuffer<List<FfiConversationSearchHit>> {
     override fun read(buf: ByteBuffer): List<FfiConversationSearchHit> {
         val len = buf.getInt()
@@ -27050,6 +32173,34 @@ public object FfiConverterSequenceTypeFfiDiscoveredProject: FfiConverterRustBuff
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiDiscoveredProject.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiExternalMcpServerRecord: FfiConverterRustBuffer<List<FfiExternalMcpServerRecord>> {
+    override fun read(buf: ByteBuffer): List<FfiExternalMcpServerRecord> {
+        val len = buf.getInt()
+        return List<FfiExternalMcpServerRecord>(len) {
+            FfiConverterTypeFfiExternalMcpServerRecord.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiExternalMcpServerRecord>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiExternalMcpServerRecord.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiExternalMcpServerRecord>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiExternalMcpServerRecord.write(it, buf)
         }
     }
 }
@@ -27312,6 +32463,34 @@ public object FfiConverterSequenceTypeFfiInlineSpan: FfiConverterRustBuffer<List
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeFfiInstalledPlugin: FfiConverterRustBuffer<List<FfiInstalledPlugin>> {
+    override fun read(buf: ByteBuffer): List<FfiInstalledPlugin> {
+        val len = buf.getInt()
+        return List<FfiInstalledPlugin>(len) {
+            FfiConverterTypeFfiInstalledPlugin.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiInstalledPlugin>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiInstalledPlugin.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiInstalledPlugin>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiInstalledPlugin.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeFfiLaunchpadProject: FfiConverterRustBuffer<List<FfiLaunchpadProject>> {
     override fun read(buf: ByteBuffer): List<FfiLaunchpadProject> {
         val len = buf.getInt()
@@ -27330,6 +32509,62 @@ public object FfiConverterSequenceTypeFfiLaunchpadProject: FfiConverterRustBuffe
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiLaunchpadProject.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiManagedSkillRecord: FfiConverterRustBuffer<List<FfiManagedSkillRecord>> {
+    override fun read(buf: ByteBuffer): List<FfiManagedSkillRecord> {
+        val len = buf.getInt()
+        return List<FfiManagedSkillRecord>(len) {
+            FfiConverterTypeFfiManagedSkillRecord.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiManagedSkillRecord>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiManagedSkillRecord.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiManagedSkillRecord>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiManagedSkillRecord.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiMcpToolSummary: FfiConverterRustBuffer<List<FfiMcpToolSummary>> {
+    override fun read(buf: ByteBuffer): List<FfiMcpToolSummary> {
+        val len = buf.getInt()
+        return List<FfiMcpToolSummary>(len) {
+            FfiConverterTypeFfiMcpToolSummary.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiMcpToolSummary>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiMcpToolSummary.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiMcpToolSummary>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiMcpToolSummary.write(it, buf)
         }
     }
 }
@@ -27424,6 +32659,62 @@ public object FfiConverterSequenceTypeFfiNestedGitRepo: FfiConverterRustBuffer<L
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeFfiOrbitPluginMcpOp: FfiConverterRustBuffer<List<FfiOrbitPluginMcpOp>> {
+    override fun read(buf: ByteBuffer): List<FfiOrbitPluginMcpOp> {
+        val len = buf.getInt()
+        return List<FfiOrbitPluginMcpOp>(len) {
+            FfiConverterTypeFfiOrbitPluginMcpOp.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiOrbitPluginMcpOp>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiOrbitPluginMcpOp.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiOrbitPluginMcpOp>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiOrbitPluginMcpOp.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiOrbitPluginUiSlotDecl: FfiConverterRustBuffer<List<FfiOrbitPluginUiSlotDecl>> {
+    override fun read(buf: ByteBuffer): List<FfiOrbitPluginUiSlotDecl> {
+        val len = buf.getInt()
+        return List<FfiOrbitPluginUiSlotDecl>(len) {
+            FfiConverterTypeFfiOrbitPluginUiSlotDecl.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiOrbitPluginUiSlotDecl>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiOrbitPluginUiSlotDecl.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiOrbitPluginUiSlotDecl>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiOrbitPluginUiSlotDecl.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeFfiPermissionRequestId: FfiConverterRustBuffer<List<FfiPermissionRequestId>> {
     override fun read(buf: ByteBuffer): List<FfiPermissionRequestId> {
         val len = buf.getInt()
@@ -27442,6 +32733,62 @@ public object FfiConverterSequenceTypeFfiPermissionRequestId: FfiConverterRustBu
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiPermissionRequestId.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiPersonalAgentActivityEntry: FfiConverterRustBuffer<List<FfiPersonalAgentActivityEntry>> {
+    override fun read(buf: ByteBuffer): List<FfiPersonalAgentActivityEntry> {
+        val len = buf.getInt()
+        return List<FfiPersonalAgentActivityEntry>(len) {
+            FfiConverterTypeFfiPersonalAgentActivityEntry.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiPersonalAgentActivityEntry>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiPersonalAgentActivityEntry.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiPersonalAgentActivityEntry>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiPersonalAgentActivityEntry.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiProjectMemoryItem: FfiConverterRustBuffer<List<FfiProjectMemoryItem>> {
+    override fun read(buf: ByteBuffer): List<FfiProjectMemoryItem> {
+        val len = buf.getInt()
+        return List<FfiProjectMemoryItem>(len) {
+            FfiConverterTypeFfiProjectMemoryItem.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiProjectMemoryItem>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiProjectMemoryItem.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiProjectMemoryItem>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiProjectMemoryItem.write(it, buf)
         }
     }
 }
@@ -27750,6 +33097,34 @@ public object FfiConverterSequenceTypeFfiQuotaWindow: FfiConverterRustBuffer<Lis
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiQuotaWindow.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiRewindPreviewFile: FfiConverterRustBuffer<List<FfiRewindPreviewFile>> {
+    override fun read(buf: ByteBuffer): List<FfiRewindPreviewFile> {
+        val len = buf.getInt()
+        return List<FfiRewindPreviewFile>(len) {
+            FfiConverterTypeFfiRewindPreviewFile.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiRewindPreviewFile>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiRewindPreviewFile.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiRewindPreviewFile>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiRewindPreviewFile.write(it, buf)
         }
     }
 }
@@ -28450,6 +33825,34 @@ public object FfiConverterSequenceTypeFfiWorkspaceEvent: FfiConverterRustBuffer<
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiWorkspaceEvent.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiWorkspaceScriptInfo: FfiConverterRustBuffer<List<FfiWorkspaceScriptInfo>> {
+    override fun read(buf: ByteBuffer): List<FfiWorkspaceScriptInfo> {
+        val len = buf.getInt()
+        return List<FfiWorkspaceScriptInfo>(len) {
+            FfiConverterTypeFfiWorkspaceScriptInfo.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiWorkspaceScriptInfo>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiWorkspaceScriptInfo.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiWorkspaceScriptInfo>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiWorkspaceScriptInfo.write(it, buf)
         }
     }
 }
@@ -29311,6 +34714,45 @@ public object FfiConverterMapStringSequenceTypeFfiWorkspaceEvent: FfiConverterRu
         value.forEach { (k, v) ->
             FfiConverterString.write(k, buf)
             FfiConverterSequenceTypeFfiWorkspaceEvent.write(v, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterMapStringSequenceTypeFfiWorkspaceScriptInfo: FfiConverterRustBuffer<Map<kotlin.String, List<FfiWorkspaceScriptInfo>>> {
+    override fun read(buf: ByteBuffer): Map<kotlin.String, List<FfiWorkspaceScriptInfo>> {
+        val len = buf.getInt()
+        return buildMap<kotlin.String, List<FfiWorkspaceScriptInfo>>(len) {
+            repeat(len) {
+                val k = FfiConverterString.read(buf)
+                val v = FfiConverterSequenceTypeFfiWorkspaceScriptInfo.read(buf)
+                this[k] = v
+            }
+        }
+    }
+
+    override fun allocationSize(value: Map<kotlin.String, List<FfiWorkspaceScriptInfo>>): ULong {
+        val spaceForMapSize = 4UL
+        val spaceForChildren = value.map { (k, v) ->
+            FfiConverterString.allocationSize(k) +
+            FfiConverterSequenceTypeFfiWorkspaceScriptInfo.allocationSize(v)
+        }.sum()
+        return spaceForMapSize + spaceForChildren
+    }
+
+    override fun write(value: Map<kotlin.String, List<FfiWorkspaceScriptInfo>>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        // The parens on `(k, v)` here ensure we're calling the right method,
+        // which is important for compatibility with older android devices.
+        // Ref https://blog.danlew.net/2017/03/16/kotlin-puzzler-whose-line-is-it-anyways/
+        value.forEach { (k, v) ->
+            FfiConverterString.write(k, buf)
+            FfiConverterSequenceTypeFfiWorkspaceScriptInfo.write(v, buf)
         }
     }
 }

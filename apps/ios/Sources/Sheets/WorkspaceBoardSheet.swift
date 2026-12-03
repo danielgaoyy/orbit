@@ -1,6 +1,52 @@
 import SwiftUI
 
-/// Desktop v0.7.1 redesigned Mission Overview & Shared Blackboard (`BOARD.md`).
+// MARK: - Persistent Scoped Board Draft Store (H-43)
+
+private struct OrbitBoardDraft: Equatable {
+    let content: String
+    let baseRevision: UInt64
+}
+
+/// Persists unsaved `{ content, baseRevision }` drafts strictly scoped by `(hostId, workspaceId)`
+/// across sheet dismiss/reopen and inspector tab switches so remote edits made while away still
+/// trigger optimistic CAS conflict detection instead of silent clobbering (H-43).
+@MainActor
+private final class OrbitBoardDraftStore {
+    static let shared = OrbitBoardDraftStore()
+    private var drafts: [String: OrbitBoardDraft] = [:]
+
+    private func key(hostId: String, workspaceId: String) -> String {
+        "\(hostId)::\(workspaceId)"
+    }
+
+    func draft(hostId: String, workspaceId: String) -> OrbitBoardDraft? {
+        guard !hostId.isEmpty, !workspaceId.isEmpty else { return nil }
+        return drafts[key(hostId: hostId, workspaceId: workspaceId)]
+    }
+
+    func save(hostId: String, workspaceId: String, content: String, baseRevision: UInt64) {
+        guard !hostId.isEmpty, !workspaceId.isEmpty else { return }
+        drafts[key(hostId: hostId, workspaceId: workspaceId)] = OrbitBoardDraft(
+            content: content,
+            baseRevision: baseRevision
+        )
+    }
+
+    func clear(hostId: String, workspaceId: String) {
+        guard !hostId.isEmpty, !workspaceId.isEmpty else { return }
+        drafts.removeValue(forKey: key(hostId: hostId, workspaceId: workspaceId))
+    }
+
+    static func mergeConflictDraft(remoteContent: String, localDraft: String) -> String {
+        if remoteContent == localDraft {
+            return remoteContent
+        }
+        return "<<<<<<< Local Draft\n\(localDraft)\n=======\n\(remoteContent)\n>>>>>>> Remote BOARD.md"
+    }
+}
+
+// MARK: - Mission Overview & Shared Blackboard (`BOARD.md`) Sheet & Panel (H-43, H-47, H-59)
+
 struct WorkspaceBoardSheet: View {
     @ObservedObject var store: OrbitIosStore
     let workspaceId: String
@@ -22,11 +68,11 @@ struct WorkspaceBoardSheet: View {
                     store.openWorkspaceFiles(initialPath: path)
                 }
             )
-            .navigationTitle("Mission Overview")
+            .navigationTitle(OrbitL10n.tr("Mission Overview"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
+                    Button(OrbitL10n.tr("Done")) { dismiss() }
                         .font(OrbitTypography.subhead(.semibold))
                         .foregroundStyle(palette.primary)
                 }
@@ -42,11 +88,38 @@ struct WorkspaceBoardPanel: View {
     var onOpenFile: ((String) -> Void)? = nil
 
     @Environment(\.orbitPalette) private var palette
+
     @State private var isEditingGoal = false
     @State private var goalDraft = ""
     @State private var isEditingRawBoard = false
     @State private var rawBoardDraft = ""
+    @State private var editBaseRevision: UInt64 = 0
+    @State private var editingHostId: String = ""
+    @State private var isSavingBoard = false
+    @State private var saveGeneration: UInt64 = 0
+    @State private var saveErrorMessage: String? = nil
+    @State private var isRenameWorkspacePresented = false
+    @State private var renameWorkspaceDraft = ""
+    @State private var renameWorkspaceHostId = ""
+    @State private var renameWorkspaceId = ""
+
+    // CAS Conflict Recovery State (H-43)
+    @State private var casConflictRevision: UInt64 = 0
+    @State private var casConflictRemoteContent: String = ""
+    @State private var showCasConflictBanner = false
+    @State private var showRemoteComparison = false
+    @State private var showLegacyOverwriteConfirm = false
+    @State private var showConflictOverwriteConfirm = false
+
     @State private var isTimelineExpanded = false
+
+    private var currentHostId: String {
+        store.selectedHostId ?? ""
+    }
+
+    private var boardCasSupported: Bool {
+        store.activeHost?.boardCasSupported == true
+    }
 
     private var workspace: FfiWorkspaceSummary? {
         store.currentHostDetail?.workspaces.first(where: { $0.workspaceId == workspaceId })
@@ -62,6 +135,10 @@ struct WorkspaceBoardPanel: View {
 
     private var board: FfiWorkspaceBoardSnapshot? {
         store.workspaceBoard(for: workspaceId)
+    }
+
+    private var hasSavedUnsavedDraft: Bool {
+        OrbitBoardDraftStore.shared.draft(hostId: currentHostId, workspaceId: workspaceId) != nil
     }
 
     private var events: [FfiWorkspaceEvent] {
@@ -126,7 +203,7 @@ struct WorkspaceBoardPanel: View {
             return ParsedBoardSection(
                 id: sec.heading,
                 title: sec.heading,
-                displayTitle: localizedSectionTitle(sec.heading),
+                displayTitle: OrbitBoardLogic.englishSectionTitle(sec.heading),
                 body: cleaned
             )
         }
@@ -143,10 +220,6 @@ struct WorkspaceBoardPanel: View {
             || lower == "- tbd"
             || lower == "tbd"
             || lower == "(none)"
-    }
-
-    private func localizedSectionTitle(_ raw: String) -> String {
-        OrbitBoardLogic.englishSectionTitle(raw)
     }
 
     var body: some View {
@@ -171,15 +244,95 @@ struct WorkspaceBoardPanel: View {
             .padding(.horizontal, OrbitSpacing.lg)
             .padding(.vertical, OrbitSpacing.md)
         }
-        .background((palette.isDark ? palette.canvas : palette.drawer).ignoresSafeArea())
+        .refreshable {
+            OrbitHaptics.trigger(.selection)
+            store.fetchWorkspaceBoardAndEvents(workspaceId)
+            try? await Task.sleep(nanoseconds: 180_000_000)
+        }
+        .background(palette.groupedCanvas.ignoresSafeArea())
         .onAppear {
             store.fetchWorkspaceBoardAndEvents(workspaceId)
             goalDraft = workspace?.missionGoal ?? ""
-            rawBoardDraft = board?.content ?? ""
+            restorePersistedDraftIfNeeded()
+        }
+        .onDisappear {
+            persistCurrentDraftIfEditing()
+            saveGeneration &+= 1
+        }
+        .onChange(of: store.hostSelectionEpoch) { _ in
+            // Persist unfinished draft under origin host before resetting state on host switch (H-47)
+            persistCurrentDraftIfEditing()
+            saveGeneration &+= 1
+            isSavingBoard = false
+            isEditingRawBoard = false
+            editingHostId = ""
+            showCasConflictBanner = false
+            showRemoteComparison = false
+            saveErrorMessage = nil
+            store.fetchWorkspaceBoardAndEvents(workspaceId)
+            restorePersistedDraftIfNeeded()
         }
         .onChange(of: board?.revision) { _ in
             if !isEditingRawBoard {
                 rawBoardDraft = board?.content ?? ""
+            }
+        }
+        .confirmationDialog(
+            OrbitL10n.tr("Overwrite BOARD.md without conflict check?"),
+            isPresented: $showLegacyOverwriteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(OrbitL10n.tr("Force Overwrite"), role: .destructive) {
+                Task { await submitBoardSave(forceOverwrite: true) }
+            }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {}
+        } message: {
+            Text(OrbitL10n.tr("This host daemon does not support optimistic CAS versioning. Saving will overwrite any recent changes made by peers."))
+        }
+        .confirmationDialog(
+            OrbitL10n.tr("Overwrite newer remote BOARD.md?"),
+            isPresented: $showConflictOverwriteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(OrbitL10n.tr("Force Overwrite"), role: .destructive) {
+                Task { await submitBoardSave(forceOverwrite: true) }
+            }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {}
+        } message: {
+            Text(OrbitL10n.fmt("Remote BOARD.md is at v%llu while your draft started from v%llu. Overwriting will replace remote changes.", casConflictRevision, editBaseRevision))
+        }
+        .alert(OrbitL10n.tr("Rename Workspace"), isPresented: $isRenameWorkspacePresented) {
+            TextField(OrbitL10n.tr("Title"), text: $renameWorkspaceDraft)
+            Button(OrbitL10n.tr("Save")) {
+                commitLocalWorkspaceRename()
+            }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {}
+        } message: {
+            Text(OrbitL10n.tr("Enter a new display name."))
+        }
+    }
+
+    private func commitLocalWorkspaceRename() {
+        let title = renameWorkspaceDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hid = renameWorkspaceHostId
+        let wid = renameWorkspaceId
+        guard !title.isEmpty, !hid.isEmpty, !wid.isEmpty else { return }
+        Task { @MainActor in
+            let outcome = await store.renameWorkspaceConfirmed(
+                hostId: hid,
+                workspaceId: wid,
+                title: title
+            )
+            switch outcome {
+            case .success:
+                OrbitHaptics.trigger(.success)
+                store.reloadHostDetail(hid)
+                store.showToast(OrbitL10n.fmt("Renamed workspace to %@", title))
+            case .stale:
+                break
+            case let .failure(message):
+                OrbitHaptics.trigger(.warning)
+                store.showToast(message, isWarning: true)
             }
         }
     }
@@ -193,7 +346,7 @@ struct WorkspaceBoardPanel: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(palette.accentViolet)
 
-                Text(workspace?.title ?? "Mission Workspace")
+                Text(workspace?.title ?? OrbitL10n.tr("Mission Workspace"))
                     .font(OrbitTypography.title)
                     .foregroundStyle(palette.fgPrimary)
                     .lineLimit(2)
@@ -202,11 +355,11 @@ struct WorkspaceBoardPanel: View {
 
                 if let ws = workspace, let hid = store.selectedHostId {
                     Button {
-                        store.renameTarget = .workspace(
-                            hostId: hid,
-                            workspaceId: ws.workspaceId,
-                            currentTitle: ws.title
-                        )
+                        OrbitHaptics.trigger(.selection)
+                        renameWorkspaceHostId = hid
+                        renameWorkspaceId = ws.workspaceId
+                        renameWorkspaceDraft = ws.title
+                        isRenameWorkspacePresented = true
                     } label: {
                         Image(systemName: "pencil")
                             .font(.system(size: 13, weight: .medium))
@@ -215,35 +368,21 @@ struct WorkspaceBoardPanel: View {
                             .background(palette.subtleFill, in: Circle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(OrbitL10n.tr("Rename Workspace"))
                 }
             }
 
             HStack(spacing: 8) {
-                statChip(icon: "person.2", text: "\(peers.count) \(peers.count == 1 ? "peer" : "peers")")
+                statChip(icon: "person.2", text: "\(peers.count) \(peers.count == 1 ? OrbitL10n.tr("peer") : OrbitL10n.tr("peers"))")
                 statChip(icon: "doc.richtext", text: "v\(board?.revision ?? workspace?.boardRevision ?? 0)")
                 if let branch = workspace?.gitBranch, !branch.isEmpty {
                     statChip(icon: "arrow.triangle.branch", text: branch)
                 }
                 Spacer(minLength: 0)
-                Button {
-                    store.fetchWorkspaceBoardAndEvents(workspaceId)
-                    store.hapticLight()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(palette.fgMuted)
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
             }
         }
         .padding(OrbitSpacing.md)
-        .background(palette.elevated)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: 0.5)
-        )
+        .orbitGroupedInsetCard(cornerRadius: 14)
     }
 
     private func statChip(icon: String, text: String) -> some View {
@@ -265,11 +404,12 @@ struct WorkspaceBoardPanel: View {
     private var missionGoalCard: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
             HStack {
-                Label("Mission Goal", systemImage: "target")
+                Label(OrbitL10n.tr("Mission Goal"), systemImage: "target")
                     .font(OrbitTypography.meta(.semibold))
                     .foregroundStyle(palette.fgMuted)
                 Spacer()
-                Button(isEditingGoal ? "Save" : "Edit") {
+                Button(isEditingGoal ? OrbitL10n.tr("Save") : OrbitL10n.tr("Edit")) {
+                    OrbitHaptics.trigger(.selection)
                     if isEditingGoal {
                         store.updateWorkspaceGoal(workspaceId: workspaceId, goal: goalDraft)
                         isEditingGoal = false
@@ -283,7 +423,7 @@ struct WorkspaceBoardPanel: View {
             }
 
             if isEditingGoal {
-                TextField("Define the shared mission objective…", text: $goalDraft, axis: .vertical)
+                TextField(OrbitL10n.tr("Define the shared mission objective…"), text: $goalDraft, axis: .vertical)
                     .lineLimit(2...5)
                     .font(OrbitTypography.subhead(.regular))
                     .foregroundStyle(palette.fgPrimary)
@@ -292,21 +432,16 @@ struct WorkspaceBoardPanel: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             } else {
                 let goalText = workspace?.missionGoal?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                Text(goalText.isEmpty ? "No mission goal set yet. Tap Edit to align all workspace peers." : goalText)
+                Text(goalText.isEmpty ? OrbitL10n.tr("No mission goal set yet. Tap Edit to align all workspace peers.") : goalText)
                     .orbitSubheadStyle()
                     .foregroundStyle(goalText.isEmpty ? palette.fgMuted : palette.fgPrimary)
             }
         }
         .padding(OrbitSpacing.md)
-        .background(palette.elevated)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: 0.5)
-        )
+        .orbitGroupedInsetCard(cornerRadius: 14)
     }
 
-    // MARK: - 3. Conflict Alerts Card
+    // MARK: - 3. Conflict Radar Card
 
     private var conflictsCard: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
@@ -314,7 +449,7 @@ struct WorkspaceBoardPanel: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 13))
                     .foregroundStyle(palette.warning)
-                Text("File Conflict Radar (\(conflictEvents.count))")
+                Text(OrbitL10n.fmt("File Conflict Radar (%d)", conflictEvents.count))
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.warning)
             }
@@ -353,18 +488,18 @@ struct WorkspaceBoardPanel: View {
     private var peersRosterCard: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
             HStack {
-                Text("Participating Sessions (\(peers.count))")
+                Text(OrbitL10n.fmt("Participating Sessions (%d)", peers.count))
                     .font(OrbitTypography.meta(.semibold))
                     .foregroundStyle(palette.fgMuted)
                 Spacer()
                 Button {
-                    store.hapticLight()
-                    store.activeSheet = .spawnPeer(workspaceId: workspaceId)
+                    OrbitHaptics.trigger(.selection)
+                    store.presentSheetSafely(.spawnPeer(workspaceId: workspaceId))
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "plus")
                             .font(.system(size: 10.5, weight: .bold))
-                        Text("Add Peer")
+                        Text(OrbitL10n.tr("Add Peer"))
                             .font(OrbitTypography.meta(.semibold))
                     }
                     .foregroundStyle(palette.primary)
@@ -373,17 +508,24 @@ struct WorkspaceBoardPanel: View {
             }
 
             if peers.isEmpty {
-                Text("No active sessions in this workspace yet.")
+                Text(OrbitL10n.tr("No active sessions in this workspace yet."))
                     .font(OrbitTypography.subhead(.regular))
                     .foregroundStyle(palette.fgMuted)
             } else {
+                let peerAvatars = OrbitSubagentAvatarRoster.assign(seeds: peers.map(\.agentId))
                 VStack(spacing: 0) {
                     ForEach(Array(peers.enumerated()), id: \.element.agentId) { idx, peer in
                         if idx > 0 {
-                            OrbitHairline().padding(.leading, 36)
+                            OrbitHairline().padding(.leading, 44)
                         }
                         let isSelected = store.selectedAgentId == peer.agentId && !store.isDraftNewSession
+                        let peerDotColor: Color? = {
+                            if peer.isAwaitingPermission { return palette.warning }
+                            if peer.isForegroundRunning { return palette.direct }
+                            return nil
+                        }()
                         Button {
+                            OrbitHaptics.trigger(.selection)
                             if let onSelectPeer {
                                 onSelectPeer(peer.agentId)
                             } else {
@@ -391,13 +533,12 @@ struct WorkspaceBoardPanel: View {
                             }
                         } label: {
                             HStack(spacing: 10) {
-                                if peer.isAwaitingPermission {
-                                    Circle().fill(palette.warning).frame(width: 7, height: 7)
-                                } else if peer.isForegroundRunning {
-                                    OrbitSpinnerRingView(color: palette.primary, size: 12)
-                                } else {
-                                    OrbitProviderIcon(provider: peer.provider, size: 14)
-                                }
+                                OrbitSubagentAvatarView(
+                                    seed: peer.agentId,
+                                    size: 28,
+                                    assetOverride: peerAvatars[peer.agentId],
+                                    statusDotColor: peerDotColor
+                                )
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack(spacing: 6) {
@@ -412,7 +553,7 @@ struct WorkspaceBoardPanel: View {
                                         .lineLimit(1)
 
                                         if isSelected {
-                                            Text("Current")
+                                            Text(OrbitL10n.tr("Current"))
                                                 .font(.system(size: 10, weight: .semibold))
                                                 .foregroundStyle(palette.accentViolet)
                                                 .padding(.horizontal, 6)
@@ -442,67 +583,168 @@ struct WorkspaceBoardPanel: View {
             }
         }
         .padding(OrbitSpacing.md)
-        .background(palette.elevated)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: 0.5)
-        )
+        .orbitGroupedInsetCard(cornerRadius: 14)
     }
 
-    // MARK: - 5. Structured Collaboration Notes + Raw Markdown Editor
+    // MARK: - 5. Optimistic CAS Collaboration Board (`BOARD.md`, H-43)
 
     private var collaborationNotesCard: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-            HStack {
-                Label("Collaboration Board (BOARD.md)", systemImage: "doc.richtext")
+            HStack(spacing: OrbitSpacing.xs) {
+                Label(OrbitL10n.tr("Collaboration Board (BOARD.md)"), systemImage: "doc.richtext")
                     .font(OrbitTypography.meta(.semibold))
                     .foregroundStyle(palette.fgMuted)
+                    .lineLimit(1)
 
                 Spacer()
 
                 if isEditingRawBoard {
-                    Button("Cancel") {
-                        isEditingRawBoard = false
-                        rawBoardDraft = board?.content ?? ""
+                    Button(OrbitL10n.tr("Cancel")) {
+                        cancelEditingAndClearDraft()
                     }
                     .font(OrbitTypography.meta(.medium))
                     .foregroundStyle(palette.fgMuted)
-                    .padding(.trailing, 8)
+                    .padding(.trailing, 6)
+                    .disabled(isSavingBoard)
 
-                    Button("Save") {
-                        store.updateWorkspaceBoard(workspaceId: workspaceId, content: rawBoardDraft)
-                        isEditingRawBoard = false
+                    if boardCasSupported {
+                        Button {
+                            Task { await submitBoardSave(forceOverwrite: false) }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isSavingBoard {
+                                    OrbitSpinnerRingView(color: palette.primary, size: 11)
+                                }
+                                Text(OrbitL10n.tr("Save"))
+                                    .font(OrbitTypography.meta(.semibold))
+                            }
+                            .foregroundStyle(isSavingBoard ? palette.fgMuted : palette.primary)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isSavingBoard)
+                    } else {
+                        Button {
+                            showLegacyOverwriteConfirm = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isSavingBoard {
+                                    OrbitSpinnerRingView(color: palette.warning, size: 11)
+                                }
+                                Text(OrbitL10n.tr("Overwrite"))
+                                    .font(OrbitTypography.meta(.semibold))
+                            }
+                            .foregroundStyle(palette.warning)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isSavingBoard)
                     }
-                    .font(OrbitTypography.meta(.semibold))
-                    .foregroundStyle(palette.primary)
                 } else {
-                    Button("Edit Markdown") {
-                        rawBoardDraft = board?.content ?? ""
-                        isEditingRawBoard = true
+                    if hasSavedUnsavedDraft {
+                        Text(OrbitL10n.tr("Draft"))
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(palette.warning)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(palette.warning.opacity(0.14), in: Capsule())
+                    }
+
+                    Button(hasSavedUnsavedDraft ? OrbitL10n.tr("Resume Draft") : OrbitL10n.tr("Edit Markdown")) {
+                        beginEditing()
                     }
                     .font(OrbitTypography.meta(.semibold))
                     .foregroundStyle(palette.primary)
                 }
             }
 
+            // Legacy daemon warning banner when `boardCasSupported == false` (H-43)
+            if isEditingRawBoard && !boardCasSupported {
+                VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.warning)
+                        Text(OrbitL10n.tr("Daemon upgrade recommended for safe editing"))
+                            .font(OrbitTypography.meta(.semibold))
+                            .foregroundStyle(palette.warning)
+                    }
+                    Text(OrbitL10n.tr("This host does not support optimistic CAS revision checks. Upgrade orbit daemon or confirm Force Overwrite to save."))
+                        .font(OrbitTypography.meta(.regular))
+                        .foregroundStyle(palette.fgSecondary)
+                }
+                .padding(OrbitSpacing.sm)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.warning.opacity(palette.isDark ? 0.14 : 0.09))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            // Optimistic CAS Conflict Recovery Banner (H-43)
+            if isEditingRawBoard && showCasConflictBanner {
+                casConflictBannerView
+            }
+
+            if let err = saveErrorMessage, !err.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(palette.danger)
+                    Text(err)
+                        .font(OrbitTypography.meta(.regular))
+                        .foregroundStyle(palette.danger)
+                    Spacer()
+                    Button {
+                        saveErrorMessage = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(OrbitSpacing.sm)
+                .background(palette.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
             if isEditingRawBoard {
-                TextEditor(text: $rawBoardDraft)
-                    .font(OrbitTypography.code(.regular))
-                    .foregroundStyle(palette.fgPrimary)
-                    .scrollContentBackground(.hidden)
-                    .frame(minHeight: 220)
-                    .padding(10)
-                    .background(palette.code)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(palette.hairline, lineWidth: 0.5)
-                    )
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(OrbitL10n.fmt("Editing from base v%llu", editBaseRevision))
+                            .font(OrbitTypography.code(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                        Spacer()
+                        if let liveRev = board?.revision, liveRev != editBaseRevision {
+                            Text(OrbitL10n.fmt("Remote: v%llu", liveRev))
+                                .font(OrbitTypography.code(.medium))
+                                .foregroundStyle(palette.warning)
+                        }
+                    }
+
+                    TextEditor(text: $rawBoardDraft)
+                        .font(OrbitTypography.code(.regular))
+                        .foregroundStyle(palette.fgPrimary)
+                        .scrollContentBackground(.hidden)
+                        .frame(minHeight: 220)
+                        .padding(10)
+                        .background(palette.code)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(palette.hairline, lineWidth: 0.5)
+                        )
+                        .disabled(isSavingBoard)
+                        .onChange(of: rawBoardDraft) { updated in
+                            let targetHost = editingHostId.isEmpty ? currentHostId : editingHostId
+                            OrbitBoardDraftStore.shared.save(
+                                hostId: targetHost,
+                                workspaceId: workspaceId,
+                                content: updated,
+                                baseRevision: editBaseRevision
+                            )
+                        }
+                }
             } else if parsedSections.isEmpty {
                 let raw = board?.content.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 if raw.isEmpty {
-                    Text("No shared notes recorded yet. Agents and users can post decisions, contracts, and findings here.")
+                    Text(OrbitL10n.tr("No shared notes recorded yet. Agents and users can post decisions, contracts, and findings here."))
                         .font(OrbitTypography.subhead(.regular))
                         .foregroundStyle(palette.fgMuted)
                 } else {
@@ -533,11 +775,105 @@ struct WorkspaceBoardPanel: View {
             }
         }
         .padding(OrbitSpacing.md)
-        .background(palette.elevated)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .orbitGroupedInsetCard(cornerRadius: 14)
+    }
+
+    private var casConflictBannerView: some View {
+        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.danger)
+                Text(OrbitL10n.tr("Board Edit Conflict"))
+                    .font(OrbitTypography.subhead(.semibold))
+                    .foregroundStyle(palette.danger)
+                Spacer()
+                Button {
+                    showRemoteComparison.toggle()
+                } label: {
+                    Text(showRemoteComparison ? OrbitL10n.tr("Hide Remote") : OrbitL10n.tr("Compare Remote"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.primary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Text(
+                OrbitL10n.fmt(
+                    "BOARD.md was updated to v%llu while you edited v%llu. Merge both versions, reload remote, or force overwrite.",
+                    casConflictRevision,
+                    editBaseRevision
+                )
+            )
+            .font(OrbitTypography.meta(.regular))
+            .foregroundStyle(palette.fgPrimary)
+
+            if showRemoteComparison {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(OrbitL10n.fmt("Remote BOARD.md (v%llu)", casConflictRevision))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.fgSecondary)
+                    ScrollView(.vertical, showsIndicators: true) {
+                        Text(casConflictRemoteContent.isEmpty ? OrbitL10n.tr("(empty)") : casConflictRemoteContent)
+                            .font(OrbitTypography.code(.regular))
+                            .foregroundStyle(palette.fgPrimary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    .frame(maxHeight: 140)
+                    .padding(8)
+                    .background(palette.elevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+            }
+
+            HStack(spacing: OrbitSpacing.xs) {
+                Button {
+                    resolveConflictByMerging()
+                } label: {
+                    Text(OrbitL10n.tr("Reload & Merge"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.fgPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+                        .background(palette.elevated, in: Capsule())
+                        .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    resolveConflictByLoadingRemote()
+                } label: {
+                    Text(OrbitL10n.tr("Load Remote"))
+                        .font(OrbitTypography.meta(.medium))
+                        .foregroundStyle(palette.fgSecondary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+                        .background(palette.elevated, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 2)
+
+                Button {
+                    showConflictOverwriteConfirm = true
+                } label: {
+                    Text(OrbitL10n.tr("Overwrite"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+                        .background(palette.danger, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isSavingBoard)
+            }
+        }
+        .padding(OrbitSpacing.sm + 2)
+        .background(palette.danger.opacity(palette.isDark ? 0.14 : 0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(palette.danger.opacity(0.35), lineWidth: 0.75)
         )
     }
 
@@ -546,7 +882,7 @@ struct WorkspaceBoardPanel: View {
     private var touchedFilesCard: some View {
         let rootCwd = workspace?.cwd ?? store.activeCwd
         return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
-            Text("Touched Files (\(touchedFiles.count))")
+            Text(OrbitL10n.fmt("Touched Files (%d)", touchedFiles.count))
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.fgMuted)
 
@@ -558,6 +894,7 @@ struct WorkspaceBoardPanel: View {
                     let rel = OrbitFormatters.shortFileLabel(path, rootCwd: rootCwd)
                     let resolvedPath = OrbitPathLogic.resolveWorkspaceFilePath(path, rootCwd: rootCwd)
                     Button {
+                        OrbitHaptics.trigger(.selection)
                         if let onOpenFile {
                             onOpenFile(resolvedPath)
                         } else {
@@ -565,7 +902,7 @@ struct WorkspaceBoardPanel: View {
                         }
                     } label: {
                         HStack(spacing: 8) {
-                            Image(systemName: OrbitFormatters.semanticFileIcon(for: OrbitFormatters.shortPath(path)))
+                            Image(systemName: OrbitFormatters.semanticFileIcon(for: OrbitPathLogic.basename(path)))
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(palette.fgMuted)
                                 .frame(width: 18)
@@ -590,12 +927,7 @@ struct WorkspaceBoardPanel: View {
             }
         }
         .padding(OrbitSpacing.md)
-        .background(palette.elevated)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: 0.5)
-        )
+        .orbitGroupedInsetCard(cornerRadius: 14)
     }
 
     // MARK: - 7. Collapsible Activity Timeline
@@ -603,13 +935,13 @@ struct WorkspaceBoardPanel: View {
     private var activityTimelineCard: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
             Button {
-                store.hapticLight()
-                withAnimation(.easeInOut(duration: 0.2)) {
+                OrbitHaptics.trigger(.selection)
+                OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
                     isTimelineExpanded.toggle()
                 }
             } label: {
                 HStack {
-                    Text("Activity Timeline (\(events.count))")
+                    Text(OrbitL10n.fmt("Activity Timeline (%d)", events.count))
                         .font(OrbitTypography.meta(.semibold))
                         .foregroundStyle(palette.fgMuted)
                     Spacer()
@@ -624,7 +956,7 @@ struct WorkspaceBoardPanel: View {
 
             if isTimelineExpanded {
                 if events.isEmpty {
-                    Text("No workspace events recorded yet.")
+                    Text(OrbitL10n.tr("No workspace events recorded yet."))
                         .font(OrbitTypography.meta(.regular))
                         .foregroundStyle(palette.fgMuted)
                 } else {
@@ -654,12 +986,7 @@ struct WorkspaceBoardPanel: View {
             }
         }
         .padding(OrbitSpacing.md)
-        .background(palette.elevated)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(palette.hairline, lineWidth: 0.5)
-        )
+        .orbitGroupedInsetCard(cornerRadius: 14)
     }
 
     private func eventIcon(_ kind: FfiWorkspaceEventKind) -> String {
@@ -671,6 +998,161 @@ struct WorkspaceBoardPanel: View {
         case .fileEdited: return "pencil"
         case .conflictWarning: return "exclamationmark.triangle.fill"
         case .workspaceMerged: return "arrow.triangle.merge"
+        }
+    }
+
+    // MARK: - Board CAS Edit & Conflict Actions (H-43, H-47)
+
+    private func restorePersistedDraftIfNeeded() {
+        if let saved = OrbitBoardDraftStore.shared.draft(hostId: currentHostId, workspaceId: workspaceId) {
+            rawBoardDraft = saved.content
+            editBaseRevision = saved.baseRevision
+        } else {
+            rawBoardDraft = board?.content ?? ""
+            editBaseRevision = board?.revision ?? workspace?.boardRevision ?? 0
+        }
+    }
+
+    private func persistCurrentDraftIfEditing() {
+        guard isEditingRawBoard else { return }
+        let targetHost = editingHostId.isEmpty ? currentHostId : editingHostId
+        OrbitBoardDraftStore.shared.save(
+            hostId: targetHost,
+            workspaceId: workspaceId,
+            content: rawBoardDraft,
+            baseRevision: editBaseRevision
+        )
+    }
+
+    private func beginEditing() {
+        OrbitHaptics.trigger(.selection)
+        let hostId = currentHostId
+        editingHostId = hostId
+        if let saved = OrbitBoardDraftStore.shared.draft(hostId: hostId, workspaceId: workspaceId) {
+            rawBoardDraft = saved.content
+            editBaseRevision = saved.baseRevision
+        } else {
+            rawBoardDraft = board?.content ?? ""
+            editBaseRevision = board?.revision ?? workspace?.boardRevision ?? 0
+        }
+        saveErrorMessage = nil
+        showCasConflictBanner = false
+        showRemoteComparison = false
+        isEditingRawBoard = true
+    }
+
+    private func cancelEditingAndClearDraft() {
+        OrbitHaptics.trigger(.selection)
+        let targetHost = editingHostId.isEmpty ? currentHostId : editingHostId
+        OrbitBoardDraftStore.shared.clear(hostId: targetHost, workspaceId: workspaceId)
+        isEditingRawBoard = false
+        editingHostId = ""
+        showCasConflictBanner = false
+        showRemoteComparison = false
+        saveErrorMessage = nil
+        rawBoardDraft = board?.content ?? ""
+    }
+
+    private func resolveConflictByMerging() {
+        OrbitHaptics.trigger(.selection)
+        let merged = OrbitBoardDraftStore.mergeConflictDraft(
+            remoteContent: casConflictRemoteContent,
+            localDraft: rawBoardDraft
+        )
+        rawBoardDraft = merged
+        editBaseRevision = casConflictRevision
+        let targetHost = editingHostId.isEmpty ? currentHostId : editingHostId
+        OrbitBoardDraftStore.shared.save(
+            hostId: targetHost,
+            workspaceId: workspaceId,
+            content: merged,
+            baseRevision: casConflictRevision
+        )
+        showCasConflictBanner = false
+        showRemoteComparison = false
+    }
+
+    private func resolveConflictByLoadingRemote() {
+        OrbitHaptics.trigger(.selection)
+        rawBoardDraft = casConflictRemoteContent
+        editBaseRevision = casConflictRevision
+        let targetHost = editingHostId.isEmpty ? currentHostId : editingHostId
+        OrbitBoardDraftStore.shared.save(
+            hostId: targetHost,
+            workspaceId: workspaceId,
+            content: casConflictRemoteContent,
+            baseRevision: casConflictRevision
+        )
+        showCasConflictBanner = false
+        showRemoteComparison = false
+    }
+
+    private func submitBoardSave(forceOverwrite: Bool) async {
+        guard isEditingRawBoard, !isSavingBoard, let scope = store.captureHostScope() else {
+            return
+        }
+        if !forceOverwrite && !boardCasSupported {
+            showLegacyOverwriteConfirm = true
+            return
+        }
+
+        saveGeneration &+= 1
+        let expectedGen = saveGeneration
+        let targetHost = scope.hostId
+        let draftToSave = rawBoardDraft
+        let expectedRev: UInt64? = forceOverwrite ? nil : editBaseRevision
+
+        isSavingBoard = true
+        saveErrorMessage = nil
+
+        // ALWAYS reset spinner in `defer` so transient failures or host switches can NEVER deadlock UI (H-43)
+        defer {
+            if expectedGen == saveGeneration {
+                isSavingBoard = false
+            }
+        }
+
+        let outcome = await store.updateWorkspaceBoardCas(
+            hostId: targetHost,
+            workspaceId: workspaceId,
+            content: draftToSave,
+            section: nil,
+            expectedRevision: expectedRev,
+            updatedBy: "user"
+        )
+
+        guard expectedGen == saveGeneration, store.isScopeCurrent(scope) else {
+            return
+        }
+
+        switch outcome {
+        case .stale:
+            return
+        case let .failure(err):
+            saveErrorMessage = err
+            OrbitHaptics.trigger(.warning)
+        case let .success(res):
+            if res.conflict {
+                casConflictRevision = res.board.revision
+                casConflictRemoteContent = res.board.content
+                showCasConflictBanner = true
+                OrbitHaptics.trigger(.warning)
+                return
+            }
+            if res.ok {
+                OrbitBoardDraftStore.shared.clear(hostId: targetHost, workspaceId: workspaceId)
+                isEditingRawBoard = false
+                editingHostId = ""
+                showCasConflictBanner = false
+                showRemoteComparison = false
+                saveErrorMessage = nil
+                OrbitHaptics.trigger(.success)
+                store.showToast(OrbitL10n.fmt("Board saved (v%llu)", res.board.revision))
+                store.fetchWorkspaceBoardAndEvents(workspaceId)
+            } else {
+                saveErrorMessage = OrbitL10n.tr("Could not save BOARD.md. Please try again.")
+                OrbitHaptics.trigger(.warning)
+            }
         }
     }
 }

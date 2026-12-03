@@ -1,6 +1,8 @@
 import SwiftUI
 import UIKit
 
+// MARK: - PTY Input Mode & Per-Slot Draft Persistence (H-42)
+
 private enum OrbitPtyInputMode: String, CaseIterable, Identifiable {
     case raw
     case line
@@ -15,20 +17,173 @@ private enum OrbitPtyInputMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// Persists pending line-mode drafts per `(hostId, slot)` across Raw/Line toggles,
+/// slot switches, and sheet dismiss/reopen cycles (H-42).
+@MainActor
+private final class OrbitPtyDraftStore {
+    static let shared = OrbitPtyDraftStore()
+    private var draftsByKey: [String: String] = [:]
+
+    private func key(hostId: String, slot: UInt8) -> String {
+        "\(hostId)::\(slot)"
+    }
+
+    func draft(hostId: String, slot: UInt8) -> String {
+        guard !hostId.isEmpty else { return "" }
+        return draftsByKey[key(hostId: hostId, slot: slot)] ?? ""
+    }
+
+    func setDraft(_ text: String, hostId: String, slot: UInt8) {
+        guard !hostId.isEmpty else { return }
+        let k = key(hostId: hostId, slot: slot)
+        if text.isEmpty {
+            draftsByKey.removeValue(forKey: k)
+        } else {
+            draftsByKey[k] = text
+        }
+    }
+}
+
+// MARK: - Dirty-Row Terminal Delta Reducer (1:1 Parity with HarmonyOS `applyTerminalScreenDelta`)
+
+private enum OrbitTerminalDeltaReducer {
+    struct ApplyResult {
+        let screen: FfiTerminalScreen
+        let revision: UInt64
+        let updatedRowCount: Int
+        let changed: Bool
+    }
+
+    static func apply(
+        prev: FfiTerminalScreen?,
+        prevRevision: UInt64,
+        delta: FfiTerminalScreenDelta
+    ) -> ApplyResult {
+        let rowCount = Int(delta.rows)
+        let dimsMatch: Bool = {
+            guard let prev else { return false }
+            return prev.cols == delta.cols
+                && prev.rows == delta.rows
+                && prev.rowsData.count == rowCount
+        }()
+
+        if delta.reset || !dimsMatch || prev == nil {
+            var nextRows: [FfiTerminalRow] = []
+            nextRows.reserveCapacity(rowCount)
+            for r in 0..<rowCount {
+                nextRows.append(FfiTerminalRow(rowIndex: UInt16(r), spans: []))
+            }
+            for ch in delta.changedRows {
+                let idx = Int(ch.rowIndex)
+                if idx >= 0 && idx < nextRows.count {
+                    nextRows[idx] = ch
+                }
+            }
+            let screen = FfiTerminalScreen(
+                cols: delta.cols,
+                rows: delta.rows,
+                cursorRow: delta.cursorRow,
+                cursorCol: delta.cursorCol,
+                rowsData: nextRows,
+                scrollbackLines: delta.scrollbackLines ?? []
+            )
+            return ApplyResult(
+                screen: screen,
+                revision: delta.revision,
+                updatedRowCount: delta.changedRows.count,
+                changed: true
+            )
+        }
+
+        guard let prev else {
+            // Unreachable due to guard above, kept explicit to avoid force unwrap
+            let screen = FfiTerminalScreen(
+                cols: delta.cols,
+                rows: delta.rows,
+                cursorRow: delta.cursorRow,
+                cursorCol: delta.cursorCol,
+                rowsData: delta.changedRows,
+                scrollbackLines: delta.scrollbackLines ?? []
+            )
+            return ApplyResult(screen: screen, revision: delta.revision, updatedRowCount: delta.changedRows.count, changed: true)
+        }
+
+        if delta.revision == prevRevision && delta.changedRows.isEmpty {
+            let cursorSame = prev.cursorRow == delta.cursorRow && prev.cursorCol == delta.cursorCol
+            let scrollbackUnchanged = delta.scrollbackLines == nil || delta.scrollbackLines == prev.scrollbackLines
+            if cursorSame && scrollbackUnchanged {
+                return ApplyResult(screen: prev, revision: prevRevision, updatedRowCount: 0, changed: false)
+            }
+            let screen = FfiTerminalScreen(
+                cols: delta.cols,
+                rows: delta.rows,
+                cursorRow: delta.cursorRow,
+                cursorCol: delta.cursorCol,
+                rowsData: prev.rowsData,
+                scrollbackLines: delta.scrollbackLines ?? prev.scrollbackLines
+            )
+            return ApplyResult(screen: screen, revision: delta.revision, updatedRowCount: 0, changed: true)
+        }
+
+        var patchedRows = prev.rowsData
+        var updated = 0
+        for ch in delta.changedRows {
+            let idx = Int(ch.rowIndex)
+            if idx >= 0 && idx < patchedRows.count {
+                patchedRows[idx] = ch
+                updated += 1
+            }
+        }
+        let screen = FfiTerminalScreen(
+            cols: delta.cols,
+            rows: delta.rows,
+            cursorRow: delta.cursorRow,
+            cursorCol: delta.cursorCol,
+            rowsData: patchedRows,
+            scrollbackLines: delta.scrollbackLines ?? prev.scrollbackLines
+        )
+        return ApplyResult(screen: screen, revision: delta.revision, updatedRowCount: updated, changed: true)
+    }
+}
+
+// MARK: - Multi-Slot Native PTY Sheet (H-42, H-35, H-47)
+
 struct NativePtySheet: View {
     @ObservedObject var store: OrbitIosStore
     @ObservedObject private var terminalState: OrbitTerminalState
     @Environment(\.dismiss) private var dismiss
     @Environment(\.orbitPalette) private var palette
 
+    /// 4 independent 1-based backend slots (`S1`..`S4`), matching `orbit-ffi-uniffi` `slot.clamp(1, 250)`.
+    private static let availableSlots: [UInt8] = [1, 2, 3, 4]
+
+    private struct SlotViewState {
+        var screen: FfiTerminalScreen? = nil
+        var revision: UInt64 = 0
+        var lastConsumedRevision: UInt64 = 0
+        var inputMode: OrbitPtyInputMode = .raw
+        var isCtrlArmed: Bool = false
+        var isAltArmed: Bool = false
+    }
+
+    @State private var activeSlot: UInt8 = 1
+    @State private var slotStates: [UInt8: SlotViewState] = [:]
     @State private var inputMode: OrbitPtyInputMode = .raw
     @State private var isRawKeyboardFocused = false
     @State private var commandBuffer = ""
+    @State private var previousCommandBufferCount: Int = 0
     @State private var isCtrlArmed = false
     @State private var isAltArmed = false
     @State private var hasInitializedPty = false
     @State private var copiedSnapshot = false
-    @State private var killConfirmTerminalId: String? = nil
+    @State private var killConfirmTarget: (id: String, label: String)? = nil
+    @State private var currentGridCols: UInt16 = 80
+    @State private var currentGridRows: UInt16 = 24
+    @State private var isScrolledUp = false
+    @State private var isUserScrollInteracting = false
+    @State private var isNearBottom = true
+    @State private var activeScope: OrbitHostRequestScope? = nil
+    @State private var renderTick: UInt64 = 0
     @FocusState private var isInputFocused: Bool
 
     init(store: OrbitIosStore) {
@@ -39,6 +194,10 @@ struct NativePtySheet: View {
     private let terminalSurfaceBg = Color(hex: "#121318")
     private let terminalDefaultFg = Color(hex: "#F1F2F7")
 
+    private var currentHostId: String {
+        store.selectedHostId ?? ""
+    }
+
     private var terminals: [FfiTerminalSummary] {
         store.currentHostDetail?.terminals ?? []
     }
@@ -47,24 +206,60 @@ struct NativePtySheet: View {
         store.currentHostDetail?.activeTerminalId ?? terminals.first?.terminalId
     }
 
+    private var activeScreen: FfiTerminalScreen? {
+        if let slotScreen = slotStates[activeSlot]?.screen {
+            return slotScreen
+        }
+        return activeSlot == 1 ? terminalState.terminalScreen : nil
+    }
+
+    private var activeScrollbackLines: [String] {
+        if let screen = activeScreen, !screen.scrollbackLines.isEmpty {
+            return screen.scrollbackLines
+        }
+        if activeSlot == 1, let activeTid = activeTerminalId {
+            let legacy = terminalState.scrollbackLines(for: activeTid)
+            let screenCount = min(activeScreen?.rowsData.count ?? 0, legacy.count)
+            let prefixCount = max(0, legacy.count - screenCount)
+            if prefixCount > 0 {
+                return Array(legacy.prefix(prefixCount))
+            }
+        }
+        return []
+    }
+
+    private func formatPtyChipLabel(_ term: FfiTerminalSummary, index: Int) -> String {
+        let cleanTitle = term.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dirName = OrbitPathLogic.basename(term.cwd)
+        if !cleanTitle.isEmpty && cleanTitle.lowercased() != "orbit pty" {
+            return "#\(index + 1) · \(cleanTitle)"
+        }
+        return !dirName.isEmpty ? "#\(index + 1) · \(dirName)" : "PTY #\(index + 1)"
+    }
+
     var body: some View {
         GeometryReader { rootGeo in
-            let isCompactHeight = rootGeo.size.height > 0 && rootGeo.size.height < 430
+            let isLandscape = rootGeo.size.width > rootGeo.size.height
+            let isCompactHeight = rootGeo.size.height > 0 && (rootGeo.size.height < 430 || (isLandscape && rootGeo.size.height < 520))
             let isCompactWidth = rootGeo.size.width > 0 && rootGeo.size.width < 460
 
             VStack(spacing: 0) {
                 sheetHeader(isCompactHeight: isCompactHeight, isCompactWidth: isCompactWidth)
                 if !isCompactHeight {
-                    terminalTabsBar
+                    slotAndSessionTabsBar
                 }
                 OrbitHairline()
                 terminalViewport
                 OrbitHairline()
-                developerAccessoryKeybar(isCompactHeight: isCompactHeight)
-                if inputMode == .raw {
-                    rawModeStatusBar(isCompactHeight: isCompactHeight)
+                if isCompactHeight {
+                    compactLandscapeBottomToolbar
                 } else {
-                    commandInputBar(isCompactHeight: isCompactHeight)
+                    developerAccessoryKeybar(compact: false)
+                    if inputMode == .raw {
+                        rawModeStatusBar(isCompactHeight: false)
+                    } else {
+                        commandInputBar(isCompactHeight: false)
+                    }
                 }
             }
             .frame(width: max(1, rootGeo.size.width), height: max(1, rootGeo.size.height))
@@ -75,7 +270,7 @@ struct NativePtySheet: View {
                         isCtrlArmed: $isCtrlArmed,
                         isAltArmed: $isAltArmed,
                         onSendBytes: { bytes in
-                            store.sendTerminalBytes(bytes)
+                            sendBytesToActiveSlot(bytes)
                         }
                     )
                     .frame(width: 1, height: 1)
@@ -84,31 +279,54 @@ struct NativePtySheet: View {
             }
         }
         .background(palette.canvas.ignoresSafeArea())
-        .onChange(of: inputMode) { nextMode in
-            if nextMode == .raw {
-                isInputFocused = false
-                isRawKeyboardFocused = true
-            } else {
-                isRawKeyboardFocused = false
-                isInputFocused = true
-            }
+        .onAppear {
+            activeScope = store.captureHostScope()
+            restoreSlotLocalState(for: activeSlot)
+        }
+        .onDisappear {
+            saveSlotLocalState(for: activeSlot)
+        }
+        .onChange(of: store.hostSelectionEpoch) { _ in
+            // Strict cross-host reset (H-47)
+            saveSlotLocalState(for: activeSlot)
+            activeScope = store.captureHostScope()
+            slotStates.removeAll()
+            activeSlot = 1
+            isScrolledUp = false
+            restoreSlotLocalState(for: activeSlot)
+        }
+        .onChange(of: terminalState.terminalScreen) { _ in
+            Task { await pollActiveSlotDelta(forceReset: false) }
+        }
+        .task(id: "\(store.hostSelectionEpoch)::\(activeSlot)") {
+            await runScopedDeltaPollLoop()
         }
         .confirmationDialog(
             OrbitL10n.tr("Kill this terminal session?"),
             isPresented: Binding(
-                get: { killConfirmTerminalId != nil },
-                set: { if !$0 { killConfirmTerminalId = nil } }
+                get: { killConfirmTarget != nil },
+                set: { if !$0 { killConfirmTarget = nil } }
             ),
             titleVisibility: .visible
         ) {
-            if let tid = killConfirmTerminalId {
+            if let target = killConfirmTarget {
                 Button(OrbitL10n.tr("Kill Terminal"), role: .destructive) {
-                    killConfirmTerminalId = nil
+                    let tid = target.id
+                    killConfirmTarget = nil
+                    OrbitHaptics.trigger(.warning)
                     store.killTerminal(tid)
+                    slotStates[activeSlot]?.revision = 0
+                    slotStates[activeSlot]?.lastConsumedRevision = 0
+                    slotStates[activeSlot]?.screen = nil
+                    Task { await pollActiveSlotDelta(forceReset: true) }
                 }
             }
             Button(OrbitL10n.tr("Cancel"), role: .cancel) {
-                killConfirmTerminalId = nil
+                killConfirmTarget = nil
+            }
+        } message: {
+            if let target = killConfirmTarget {
+                Text(OrbitL10n.fmt("Close \"%@\" and terminate its shell process?", target.label))
             }
         }
     }
@@ -123,7 +341,7 @@ struct NativePtySheet: View {
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
 
-            if !isCompactWidth, !terminals.isEmpty, let screen = terminalState.terminalScreen {
+            if !isCompactWidth, let screen = activeScreen {
                 Text("\(screen.cols)×\(screen.rows)")
                     .font(OrbitTypography.meta(.medium))
                     .foregroundStyle(palette.fgMuted)
@@ -134,17 +352,14 @@ struct NativePtySheet: View {
                     .fixedSize(horizontal: true, vertical: false)
             }
 
-            // Crisp Raw / Line mode toggle (icon + compact label so Portrait header never truncates to ellipses)
+            // Raw / Line toggle preserving pending line-mode draft (H-42)
             HStack(spacing: 2) {
                 ForEach(OrbitPtyInputMode.allCases) { mode in
                     let selected = inputMode == mode
                     Button {
-                        store.hapticLight()
-                        withAnimation(OrbitMotion.ui) {
-                            inputMode = mode
-                        }
+                        switchInputMode(to: mode)
                     } label: {
-                        Text(mode == .raw ? OrbitL10n.tr("Raw") : OrbitL10n.tr("Line"))
+                        Text(mode.label)
                             .font(OrbitTypography.meta(selected ? .semibold : .medium))
                             .foregroundStyle(selected ? palette.fgPrimary : palette.fgMuted)
                             .lineLimit(1)
@@ -163,8 +378,8 @@ struct NativePtySheet: View {
             .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
             .fixedSize(horizontal: true, vertical: false)
 
-            if isCompactHeight && !terminals.isEmpty {
-                inlineCompactTabsStrip
+            if isCompactHeight {
+                inlineCompactSlotsAndTabsStrip
             } else {
                 Spacer(minLength: OrbitSpacing.xs)
             }
@@ -173,14 +388,17 @@ struct NativePtySheet: View {
                 if isCompactWidth {
                     Menu {
                         Button {
-                            if store.copyTerminalOutput() {
+                            if copyActiveSlotOutput() {
                                 triggerCopiedIndicator()
                             }
                         } label: {
-                            Label(OrbitL10n.tr("Copy Terminal Output"), systemImage: copiedSnapshot ? "checkmark" : "square.on.square")
+                            Label(
+                                OrbitL10n.tr("Copy Terminal Output"),
+                                systemImage: copiedSnapshot ? "checkmark" : "square.on.square"
+                            )
                         }
                         Button {
-                            store.quoteTerminalOutputToComposer()
+                            quoteActiveSlotOutputToComposer()
                             dismiss()
                         } label: {
                             Label(OrbitL10n.tr("Quote Terminal Output"), systemImage: "text.quote")
@@ -192,10 +410,10 @@ struct NativePtySheet: View {
                             .frame(width: 36, height: OrbitSpacing.hitTarget)
                             .contentShape(Rectangle())
                     }
-                    .accessibilityLabel("Terminal Actions")
+                    .accessibilityLabel(OrbitL10n.tr("Terminal Actions"))
                 } else {
                     Button {
-                        if store.copyTerminalOutput() {
+                        if copyActiveSlotOutput() {
                             triggerCopiedIndicator()
                         }
                     } label: {
@@ -207,10 +425,10 @@ struct NativePtySheet: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Copy Terminal Output")
+                    .accessibilityLabel(OrbitL10n.tr("Copy Terminal Output"))
 
                     Button {
-                        store.quoteTerminalOutputToComposer()
+                        quoteActiveSlotOutputToComposer()
                         dismiss()
                     } label: {
                         Image(systemName: "text.quote")
@@ -220,11 +438,11 @@ struct NativePtySheet: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Quote Terminal Output into Composer")
+                    .accessibilityLabel(OrbitL10n.tr("Quote Terminal Output into Composer"))
                 }
 
                 Button {
-                    store.startNewTerminal()
+                    spawnNewShellInActiveSlot()
                 } label: {
                     Image(systemName: "plus")
                         .font(OrbitTypography.iconSmall)
@@ -233,11 +451,18 @@ struct NativePtySheet: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("New Terminal")
+                .accessibilityLabel(OrbitL10n.tr("New Terminal"))
 
                 if let tid = activeTerminalId {
+                    let activeLabel: String = {
+                        if let idx = terminals.firstIndex(where: { $0.terminalId == tid }) {
+                            return formatPtyChipLabel(terminals[idx], index: idx)
+                        }
+                        return "S\(activeSlot)"
+                    }()
                     Button {
-                        killConfirmTerminalId = tid
+                        OrbitHaptics.trigger(.warning)
+                        killConfirmTarget = (tid, activeLabel)
                     } label: {
                         Image(systemName: "trash")
                             .font(OrbitTypography.iconSmall)
@@ -246,7 +471,7 @@ struct NativePtySheet: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Kill Active Terminal")
+                    .accessibilityLabel(OrbitL10n.tr("Kill Active Terminal"))
                 }
 
                 Button {
@@ -262,56 +487,55 @@ struct NativePtySheet: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Close Terminal")
+                .accessibilityLabel(OrbitL10n.tr("Close Terminal"))
             }
         }
         .padding(.horizontal, isCompactWidth ? OrbitSpacing.md : OrbitSpacing.lg)
-        .frame(height: isCompactHeight ? OrbitSpacing.hitTarget : 52)
+        .frame(height: isCompactHeight ? OrbitSpacing.hitTarget : 50)
     }
 
     private func triggerCopiedIndicator() {
-        withAnimation(.easeOut(duration: 0.15)) {
+        OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
             copiedSnapshot = true
         }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
-            withAnimation(.easeIn(duration: 0.2)) {
+            OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
                 copiedSnapshot = false
             }
         }
     }
 
-    private var inlineCompactTabsStrip: some View {
+    // MARK: - Multi-Slot Tabs (`S1..S4`) + Session Chips with Confirm-Before-Kill (H-42)
+
+    private var inlineCompactSlotsAndTabsStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: OrbitSpacing.xs) {
+                ForEach(Self.availableSlots, id: \.self) { slot in
+                    slotTabPill(slot: slot, compact: true)
+                }
                 ForEach(Array(terminals.enumerated()), id: \.element.terminalId) { idx, term in
                     let isSelected = term.terminalId == activeTerminalId
+                    let label = formatPtyChipLabel(term, index: idx)
                     Button {
-                        store.attachTerminal(term.terminalId)
+                        attachTerminalToActiveSlot(term.terminalId)
                     } label: {
-                        HStack(spacing: OrbitSpacing.xs) {
+                        HStack(spacing: 4) {
                             Circle()
                                 .fill(isSelected ? palette.direct : palette.fgMuted)
-                                .frame(width: 6, height: 6)
-
-                            Text(term.title.isEmpty ? "tty-\(idx + 1)" : term.title)
+                                .frame(width: 5, height: 5)
+                            Text(label)
                                 .font(OrbitTypography.code(isSelected ? .semibold : .regular))
                                 .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgSecondary)
                                 .lineLimit(1)
                         }
-                        .padding(.horizontal, OrbitSpacing.sm + 2)
-                        .padding(.vertical, OrbitSpacing.xs)
-                        .background(isSelected ? palette.elevated : palette.subtleFill)
-                        .clipShape(Capsule())
+                        .padding(.horizontal, OrbitSpacing.sm)
+                        .frame(height: 28)
+                        .background(isSelected ? palette.elevated : palette.subtleFill, in: Capsule())
                         .overlay(
                             Capsule()
-                                .strokeBorder(
-                                    isSelected ? palette.primary.opacity(0.55) : palette.hairline,
-                                    lineWidth: 0.5
-                                )
+                                .strokeBorder(isSelected ? palette.primary.opacity(0.5) : palette.hairline, lineWidth: 0.5)
                         )
-                        .frame(minHeight: OrbitSpacing.hitTarget)
-                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -320,57 +544,101 @@ struct NativePtySheet: View {
         }
     }
 
-    // MARK: - Session Switcher Tabs
+    private var slotAndSessionTabsBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: OrbitSpacing.xs) {
+                // Multi-slot switcher (S1..S4)
+                ForEach(Self.availableSlots, id: \.self) { slot in
+                    slotTabPill(slot: slot, compact: false)
+                }
 
-    @ViewBuilder
-    private var terminalTabsBar: some View {
-        if !terminals.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: OrbitSpacing.xs) {
+                if !terminals.isEmpty {
+                    OrbitHairline(axis: .vertical)
+                        .frame(height: 20)
+                        .padding(.horizontal, 2)
+
                     ForEach(Array(terminals.enumerated()), id: \.element.terminalId) { idx, term in
                         let isSelected = term.terminalId == activeTerminalId
-                        Button {
-                            store.attachTerminal(term.terminalId)
-                        } label: {
-                            HStack(spacing: OrbitSpacing.xs) {
-                                Circle()
-                                    .fill(isSelected ? palette.direct : palette.fgMuted)
-                                    .frame(width: 6, height: 6)
-
-                                Text(term.title.isEmpty ? "tty-\(idx + 1)" : term.title)
-                                    .font(OrbitTypography.code(isSelected ? .semibold : .regular))
-                                    .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgSecondary)
-                                    .lineLimit(1)
-
-                                Text("(\(OrbitFormatters.shortPath(term.cwd)))")
-                                    .font(OrbitTypography.meta(.regular))
-                                    .foregroundStyle(palette.fgMuted)
-                                    .lineLimit(1)
+                        let label = formatPtyChipLabel(term, index: idx)
+                        HStack(spacing: 2) {
+                            Button {
+                                attachTerminalToActiveSlot(term.terminalId)
+                            } label: {
+                                HStack(spacing: OrbitSpacing.xs) {
+                                    Circle()
+                                        .fill(isSelected ? palette.direct : palette.fgMuted)
+                                        .frame(width: 6, height: 6)
+                                    Text(label)
+                                        .font(OrbitTypography.code(isSelected ? .semibold : .regular))
+                                        .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgSecondary)
+                                        .lineLimit(1)
+                                }
+                                .padding(.leading, OrbitSpacing.sm + 2)
+                                .padding(.trailing, 4)
+                                .frame(minHeight: 34)
+                                .contentShape(Rectangle())
                             }
-                            .padding(.horizontal, OrbitSpacing.md)
-                            .padding(.vertical, 6)
-                            .background(isSelected ? palette.elevated : palette.subtleFill)
-                            .clipShape(Capsule())
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(
-                                        isSelected ? palette.primary.opacity(0.55) : palette.hairline,
-                                        lineWidth: 0.5
-                                    )
-                            )
-                            .frame(minHeight: OrbitSpacing.hitTarget)
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+
+                            Button {
+                                OrbitHaptics.trigger(.warning)
+                                killConfirmTarget = (term.terminalId, label)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(palette.fgMuted)
+                                    .frame(width: 28, height: 34)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(OrbitL10n.fmt("Kill %@", label))
                         }
-                        .buttonStyle(.plain)
+                        .background(isSelected ? palette.elevated : palette.subtleFill, in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(
+                                    isSelected ? palette.primary.opacity(0.55) : palette.hairline,
+                                    lineWidth: 0.5
+                                )
+                        )
                     }
                 }
-                .padding(.horizontal, OrbitSpacing.lg)
-                .padding(.bottom, OrbitSpacing.xs)
             }
+            .padding(.horizontal, OrbitSpacing.lg)
+            .padding(.bottom, OrbitSpacing.xs)
         }
     }
 
-    // MARK: - GeometryReader Exact Cell-Sized PTY Viewport
+    private func slotTabPill(slot: UInt8, compact: Bool) -> some View {
+        let selected = activeSlot == slot
+        let hasScreen = slotStates[slot]?.screen != nil
+        return Button {
+            selectSlot(slot)
+        } label: {
+            HStack(spacing: 4) {
+                if hasScreen {
+                    Circle()
+                        .fill(selected ? palette.onPrimary : palette.direct)
+                        .frame(width: 5, height: 5)
+                }
+                Text("S\(slot)")
+                    .font(OrbitTypography.code(selected ? .semibold : .medium))
+            }
+            .foregroundStyle(selected ? palette.onPrimary : palette.fgSecondary)
+            .padding(.horizontal, compact ? 8 : 10)
+            .frame(height: compact ? 28 : 34)
+            .background(selected ? palette.primary : palette.subtleFill, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(selected ? Color.clear : palette.hairline, lineWidth: 0.5)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(OrbitL10n.fmt("Terminal slot %d", Int(slot)))
+    }
+
+    // MARK: - Single-Axis Vertical ANSI Viewport with Real Scrollback (H-42, H-35)
 
     private var terminalViewport: some View {
         GeometryReader { geo in
@@ -378,58 +646,128 @@ struct NativePtySheet: View {
             let availW = max(120, geo.size.width - insetPad)
             let availH = max(80, geo.size.height - insetPad)
 
-            ScrollViewReader { proxy in
-                ScrollView([.vertical, .horizontal], showsIndicators: true) {
-                    LazyVStack(alignment: .leading, spacing: OrbitTypography.metaLineSpacing) {
-                        if !terminals.isEmpty, let screen = terminalState.terminalScreen, !screen.rowsData.isEmpty {
-                            let activeTid = store.currentHostDetail?.activeTerminalId ?? store.currentHostDetail?.terminals.first?.terminalId
-                            let allHistory = terminalState.scrollbackLines(for: activeTid)
-                            let screenCount = min(screen.rowsData.count, allHistory.count)
-                            let olderPrefixCount = max(0, allHistory.count - screenCount)
-                            if olderPrefixCount > 0 {
-                                ForEach(0..<olderPrefixCount, id: \.self) { idx in
-                                    Text(allHistory[idx])
+            ZStack(alignment: .bottomTrailing) {
+                ScrollViewReader { proxy in
+                    // Single-axis vertical ScrollView so top-edge downward drag hands off
+                    // cleanly to UISheetPresentationController without gesture trapping (H-35).
+                    ScrollView(.vertical, showsIndicators: true) {
+                        LazyVStack(alignment: .leading, spacing: OrbitTypography.metaLineSpacing) {
+                            if let screen = activeScreen, (!screen.rowsData.isEmpty || !activeScrollbackLines.isEmpty) {
+                                // 1. Real scrollback history lines prepended above active ANSI viewport (H-42)
+                                let scrollback = activeScrollbackLines
+                                ForEach(Array(scrollback.enumerated()), id: \.offset) { sIdx, line in
+                                    Text(line.isEmpty ? " " : line)
                                         .font(OrbitTypography.code(.regular))
-                                        .foregroundStyle(terminalDefaultFg.opacity(0.86))
-                                        .fixedSize(horizontal: true, vertical: false)
+                                        .foregroundStyle(terminalDefaultFg.opacity(0.84))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .id("sb_\(sIdx)")
                                 }
-                            }
-                            ForEach(screen.rowsData, id: \.rowIndex) { row in
+
+                                // 2. Active ANSI viewport rows keyed strictly by rowIndex so cursor ticks
+                                // never destroy/recreate views while ANSI style spans diff natively in-place.
+                                ForEach(screen.rowsData, id: \.rowIndex) { row in
+                                    Text(
+                                        renderTerminalRow(
+                                            row: row,
+                                            cursorRow: screen.cursorRow,
+                                            cursorCol: screen.cursorCol
+                                        )
+                                    )
+                                    .font(OrbitTypography.code(.regular))
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+
+                                Color.clear
+                                    .frame(height: 1)
+                                    .id("pty-bottom")
+                                    .background(
+                                        GeometryReader { anchorGeo in
+                                            Color.clear.preference(
+                                                key: PtyBottomOffsetPreferenceKey.self,
+                                                value: anchorGeo.frame(in: .named("orbit-pty-scroll")).maxY
+                                            )
+                                        }
+                                    )
+                            } else if terminals.isEmpty {
+                                VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+                                    Text(
+                                        OrbitL10n.fmt(
+                                            "No active terminal session in %@. Tap + to start one.",
+                                            OrbitFormatters.compactPath(store.activeCwd)
+                                        )
+                                    )
+                                    .font(OrbitTypography.code(.regular))
+                                    .foregroundStyle(terminalDefaultFg.opacity(0.68))
+
+                                    Button {
+                                        spawnNewShellInActiveSlot()
+                                    } label: {
+                                        Text(OrbitL10n.tr("Start Shell"))
+                                            .font(OrbitTypography.meta(.semibold))
+                                            .foregroundStyle(palette.onPrimary)
+                                            .padding(.horizontal, OrbitSpacing.md)
+                                            .frame(height: 34)
+                                            .background(palette.primary, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.top, OrbitSpacing.md)
+                            } else {
                                 Text(
-                                    renderTerminalRow(
-                                        row: row,
-                                        cursorRow: screen.cursorRow,
-                                        cursorCol: screen.cursorCol
+                                    OrbitL10n.fmt(
+                                        "Connecting to slot S%d in %@…",
+                                        Int(activeSlot),
+                                        OrbitFormatters.compactPath(store.activeCwd)
                                     )
                                 )
                                 .font(OrbitTypography.code(.regular))
-                                .fixedSize(horizontal: true, vertical: false)
-                            }
-                            Color.clear
-                                .frame(height: 1)
-                                .id("pty-bottom")
-                        } else if terminals.isEmpty {
-                            Text("No active terminal session in \(OrbitFormatters.compactPath(store.activeCwd)). Tap + to start one.")
-                                .font(OrbitTypography.code(.regular))
-                                .foregroundStyle(terminalDefaultFg.opacity(0.65))
-                                .frame(maxWidth: max(200, geo.size.width - OrbitSpacing.sm * 2), alignment: .leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                        } else {
-                            Text("Connecting to remote PTY in \(OrbitFormatters.compactPath(store.activeCwd))…")
-                                .font(OrbitTypography.code(.regular))
                                 .foregroundStyle(terminalDefaultFg.opacity(0.6))
-                                .frame(maxWidth: max(200, geo.size.width - OrbitSpacing.sm * 2), alignment: .leading)
-                                .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(OrbitSpacing.sm)
+                        .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .topLeading)
+                    }
+                    .modifier(
+                        PtyScrollObserverModifier(
+                            viewportHeight: geo.size.height,
+                            isScrolledUp: $isScrolledUp,
+                            isUserScrollInteracting: $isUserScrollInteracting,
+                            isNearBottom: $isNearBottom
+                        )
+                    )
+                    .onChange(of: renderTick) { _ in
+                        if !isScrolledUp {
+                            proxy.scrollTo("pty-bottom", anchor: .bottom)
                         }
                     }
-                    .padding(OrbitSpacing.sm)
-                    .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .topLeading)
-                }
-                .onChange(of: terminalState.terminalScreen) { _ in
-                    proxy.scrollTo("pty-bottom", anchor: .bottom)
-                }
-                .onAppear {
-                    proxy.scrollTo("pty-bottom", anchor: .bottom)
+                    .onAppear {
+                        proxy.scrollTo("pty-bottom", anchor: .bottom)
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        if isScrolledUp && activeScreen != nil {
+                            Button {
+                                OrbitHaptics.trigger(.selection)
+                                isScrolledUp = false
+                                proxy.scrollTo("pty-bottom", anchor: .bottom)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.down")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(OrbitL10n.tr("Bottom"))
+                                        .font(OrbitTypography.meta(.semibold))
+                                }
+                                .foregroundStyle(palette.onPrimary)
+                                .padding(.horizontal, OrbitSpacing.md)
+                                .frame(height: 32)
+                                .background(palette.primary, in: Capsule())
+                                .shadow(color: Color.black.opacity(0.28), radius: 4, y: 2)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(OrbitSpacing.sm)
+                        }
+                    }
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
@@ -445,18 +783,23 @@ struct NativePtySheet: View {
             }
             .onAppear {
                 let grid = computeGridSize(width: availW, height: availH)
+                currentGridCols = grid.cols
+                currentGridRows = grid.rows
                 if !hasInitializedPty {
                     hasInitializedPty = true
                     store.ensureTerminalReady(cols: grid.cols, rows: grid.rows)
                 } else {
-                    store.resizeTerminalIfNeeded(cols: grid.cols, rows: grid.rows)
+                    resizeActiveSlot(cols: grid.cols, rows: grid.rows)
                 }
             }
             .onChange(of: geo.size) { newSize in
                 let w = max(120, newSize.width - insetPad)
                 let h = max(80, newSize.height - insetPad)
                 let grid = computeGridSize(width: w, height: h)
-                store.resizeTerminalIfNeeded(cols: grid.cols, rows: grid.rows)
+                guard grid.cols != currentGridCols || grid.rows != currentGridRows else { return }
+                currentGridCols = grid.cols
+                currentGridRows = grid.rows
+                resizeActiveSlot(cols: grid.cols, rows: grid.rows)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -468,6 +811,578 @@ struct NativePtySheet: View {
         let rows = UInt16(max(6, min(100, Int(floor(height / cell.height)))))
         return (cols, rows)
     }
+
+    // MARK: - Compact Landscape Single-Row Toolbar (H-42)
+
+    private var compactLandscapeBottomToolbar: some View {
+        HStack(spacing: OrbitSpacing.xs) {
+            developerAccessoryKeybar(compact: true)
+                .frame(maxWidth: .infinity)
+
+            OrbitHairline(axis: .vertical)
+                .frame(height: 24)
+
+            if inputMode == .raw {
+                Button {
+                    OrbitHaptics.trigger(.selection)
+                    isRawKeyboardFocused.toggle()
+                } label: {
+                    Image(systemName: isRawKeyboardFocused ? "keyboard.chevron.compact.down" : "keyboard")
+                        .font(OrbitTypography.iconSmall)
+                        .foregroundStyle(palette.fgPrimary)
+                        .frame(width: 36, height: 32)
+                        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isRawKeyboardFocused ? OrbitL10n.tr("Hide Keyboard") : OrbitL10n.tr("Show Keyboard"))
+            } else {
+                HStack(spacing: 4) {
+                    TextField(OrbitL10n.tr("Command…"), text: $commandBuffer)
+                        .font(OrbitTypography.code(.regular))
+                        .foregroundStyle(palette.fgPrimary)
+                        .frame(width: 150)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($isInputFocused)
+                        .onChange(of: commandBuffer) { newVal in
+                            persistLineDraftIfInLineMode(newVal)
+                            handleLiveModifierIfArmed(newVal)
+                        }
+                        .onSubmit { submitCommandLine() }
+
+                    Button {
+                        submitCommandLine()
+                    } label: {
+                        Image(systemName: "return")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(palette.onPrimary)
+                            .frame(width: 32, height: 30)
+                            .background(palette.primary, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(OrbitL10n.tr("Enter"))
+                }
+                .padding(.horizontal, 6)
+                .frame(height: 34)
+                .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+        .padding(.horizontal, OrbitSpacing.sm)
+        .padding(.vertical, 3)
+        .background(palette.elevated)
+    }
+
+    // MARK: - Developer Accessory Keybar
+
+    private func developerAccessoryKeybar(compact: Bool) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: OrbitSpacing.xs) {
+                accessoryKey("ESC", compact: compact) { sendRawKey("\u{001B}") }
+                accessoryKey("TAB", compact: compact) { sendRawKey("\t") }
+
+                stickyModifierKey("CTRL", isArmed: isCtrlArmed, compact: compact) {
+                    OrbitHaptics.trigger(.selection)
+                    isCtrlArmed.toggle()
+                }
+                stickyModifierKey("ALT", isArmed: isAltArmed, compact: compact) {
+                    OrbitHaptics.trigger(.selection)
+                    isAltArmed.toggle()
+                }
+
+                accessoryKey("^C", compact: compact) { sendRawKey("\u{0003}") }
+                accessoryKey("^D", compact: compact) { sendRawKey("\u{0004}") }
+                accessoryKey("^Z", compact: compact) { sendRawKey("\u{001A}") }
+                accessoryKey("^L", compact: compact) { sendRawKey("\u{000C}") }
+                accessoryKey("↑", compact: compact) { sendRawKey("\u{001B}[A") }
+                accessoryKey("↓", compact: compact) { sendRawKey("\u{001B}[B") }
+                accessoryKey("←", compact: compact) { sendRawKey("\u{001B}[D") }
+                accessoryKey("→", compact: compact) { sendRawKey("\u{001B}[C") }
+                accessoryKey("|", compact: compact) { insertOrSendSymbol("|") }
+                accessoryKey("/", compact: compact) { insertOrSendSymbol("/") }
+                accessoryKey("-", compact: compact) { insertOrSendSymbol("-") }
+                accessoryKey("~", compact: compact) { insertOrSendSymbol("~") }
+            }
+            .padding(.horizontal, compact ? OrbitSpacing.xs : OrbitSpacing.md)
+            .padding(.vertical, compact ? 0 : OrbitSpacing.xs)
+        }
+        .background(compact ? Color.clear : palette.drawer)
+    }
+
+    private func accessoryKey(_ label: String, compact: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(OrbitTypography.code(.semibold))
+                .foregroundStyle(palette.fgPrimary)
+                .padding(.horizontal, compact ? 7 : OrbitSpacing.sm + 2)
+                .frame(minWidth: compact ? 32 : 38, minHeight: compact ? 30 : 34)
+                .background(palette.elevated)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(palette.hairline, lineWidth: 0.5)
+                )
+                .frame(minHeight: compact ? 34 : OrbitSpacing.hitTarget)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func stickyModifierKey(_ label: String, isArmed: Bool, compact: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(OrbitTypography.code(.semibold))
+                .foregroundStyle(isArmed ? palette.onPrimary : palette.fgPrimary)
+                .padding(.horizontal, compact ? 8 : OrbitSpacing.sm + 2)
+                .frame(minWidth: compact ? 38 : 44, minHeight: compact ? 30 : 34)
+                .background(isArmed ? palette.primary : palette.elevated)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(isArmed ? palette.primary : palette.hairline, lineWidth: 0.5)
+                )
+                .frame(minHeight: compact ? 34 : OrbitSpacing.hitTarget)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Raw Mode Status Bar & Line Mode Input Bar
+
+    private func rawModeStatusBar(isCompactHeight: Bool) -> some View {
+        HStack(spacing: OrbitSpacing.sm) {
+            Button {
+                OrbitHaptics.trigger(.selection)
+                isRawKeyboardFocused.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(isRawKeyboardFocused ? palette.direct : palette.fgMuted)
+                        .frame(width: 6, height: 6)
+                    Text(
+                        isCtrlArmed
+                            ? "CTRL+…"
+                            : (isAltArmed
+                                ? "ALT+…"
+                                : OrbitL10n.tr("Raw keyboard active — tap terminal to type"))
+                    )
+                    .font(OrbitTypography.meta(.medium))
+                    .foregroundStyle(isRawKeyboardFocused ? palette.fgPrimary : palette.fgSecondary)
+                    .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                OrbitHaptics.trigger(.selection)
+                isRawKeyboardFocused.toggle()
+            } label: {
+                Image(systemName: isRawKeyboardFocused ? "keyboard.chevron.compact.down" : "keyboard")
+                    .font(OrbitTypography.iconSmall)
+                    .foregroundStyle(palette.fgPrimary)
+                    .frame(width: 36, height: 34)
+                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isRawKeyboardFocused ? OrbitL10n.tr("Hide Keyboard") : OrbitL10n.tr("Show Keyboard"))
+        }
+        .padding(.horizontal, OrbitSpacing.md)
+        .padding(.vertical, isCompactHeight ? 2 : OrbitSpacing.xs)
+        .background(palette.elevated)
+    }
+
+    private func commandInputBar(isCompactHeight: Bool) -> some View {
+        HStack(spacing: OrbitSpacing.xs) {
+            Text("$")
+                .font(OrbitTypography.code(.semibold))
+                .foregroundStyle(palette.primary)
+                .padding(.leading, OrbitSpacing.sm)
+
+            TextField(
+                isCtrlArmed
+                    ? OrbitL10n.tr("Press key for CTRL+…")
+                    : (isAltArmed ? OrbitL10n.tr("Press key for ALT+…") : OrbitL10n.tr("Send command or keys…")),
+                text: $commandBuffer
+            )
+            .font(OrbitTypography.code(.regular))
+            .foregroundStyle(palette.fgPrimary)
+            .frame(minWidth: 0, maxWidth: .infinity)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .focused($isInputFocused)
+            .onChange(of: commandBuffer) { newVal in
+                persistLineDraftIfInLineMode(newVal)
+                handleLiveModifierIfArmed(newVal)
+            }
+            .onSubmit {
+                submitCommandLine()
+            }
+
+            Button {
+                OrbitHaptics.trigger(.selection)
+                if !commandBuffer.isEmpty {
+                    let next = String(commandBuffer.dropLast())
+                    previousCommandBufferCount = next.count
+                    commandBuffer = next
+                    persistLineDraftIfInLineMode(next)
+                } else {
+                    sendKeysToActiveSlot("\u{007F}")
+                }
+            } label: {
+                Image(systemName: "delete.left")
+                    .font(OrbitTypography.iconSmall)
+                    .foregroundStyle(palette.fgSecondary)
+                    .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(OrbitL10n.tr("Backspace"))
+
+            Button {
+                submitCommandLine()
+            } label: {
+                Image(systemName: "return")
+                    .font(OrbitTypography.iconSmall)
+                    .foregroundStyle(palette.onPrimary)
+                    .frame(width: 34, height: 34)
+                    .background(palette.primary)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(OrbitL10n.tr("Enter"))
+        }
+        .padding(.horizontal, OrbitSpacing.sm)
+        .padding(.vertical, isCompactHeight ? 0 : OrbitSpacing.xs)
+        .background(palette.elevated)
+    }
+
+    // MARK: - Multi-Slot Lifecycle, Raw/Line Draft Survival & Delta Sync (H-42, H-47)
+
+    private func switchInputMode(to nextMode: OrbitPtyInputMode) {
+        guard nextMode != inputMode else { return }
+        OrbitHaptics.trigger(.selection)
+        let hostId = currentHostId
+
+        if nextMode == .raw {
+            // Preserve pending line-mode draft before entering Raw mode (H-42)
+            OrbitPtyDraftStore.shared.setDraft(commandBuffer, hostId: hostId, slot: activeSlot)
+            OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
+                inputMode = .raw
+            }
+            isInputFocused = false
+            isRawKeyboardFocused = true
+        } else {
+            // Restore preserved line-mode draft cleanly when returning to Line mode (H-42)
+            let restored = OrbitPtyDraftStore.shared.draft(hostId: hostId, slot: activeSlot)
+            previousCommandBufferCount = restored.count
+            commandBuffer = restored
+            OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
+                inputMode = .line
+            }
+            isRawKeyboardFocused = false
+            isInputFocused = true
+        }
+        saveSlotLocalState(for: activeSlot)
+    }
+
+    private func persistLineDraftIfInLineMode(_ text: String) {
+        guard inputMode == .line else { return }
+        OrbitPtyDraftStore.shared.setDraft(text, hostId: currentHostId, slot: activeSlot)
+    }
+
+    private func saveSlotLocalState(for slot: UInt8) {
+        var state = slotStates[slot] ?? SlotViewState()
+        state.inputMode = inputMode
+        state.isCtrlArmed = isCtrlArmed
+        state.isAltArmed = isAltArmed
+        slotStates[slot] = state
+        if inputMode == .line {
+            OrbitPtyDraftStore.shared.setDraft(commandBuffer, hostId: currentHostId, slot: slot)
+        }
+    }
+
+    private func restoreSlotLocalState(for slot: UInt8) {
+        let state = slotStates[slot] ?? SlotViewState()
+        inputMode = state.inputMode
+        isCtrlArmed = state.isCtrlArmed
+        isAltArmed = state.isAltArmed
+        let restored = (state.inputMode == .line)
+            ? OrbitPtyDraftStore.shared.draft(hostId: currentHostId, slot: slot)
+            : ""
+        previousCommandBufferCount = restored.count
+        commandBuffer = restored
+    }
+
+    private func selectSlot(_ slot: UInt8) {
+        guard slot != activeSlot else { return }
+        OrbitHaptics.trigger(.selection)
+        saveSlotLocalState(for: activeSlot)
+        activeSlot = slot
+        isScrolledUp = false
+        restoreSlotLocalState(for: slot)
+        resizeActiveSlot(cols: currentGridCols, rows: currentGridRows)
+        Task { await pollActiveSlotDelta(forceReset: false) }
+    }
+
+    private func spawnNewShellInActiveSlot() {
+        guard let scope = store.captureHostScope() else { return }
+        OrbitHaptics.trigger(.action)
+        let targetSlot = activeSlot
+        let cwd = store.activeCwd
+        let cols = currentGridCols
+        let rows = currentGridRows
+        store.startTerminalInSlot(
+            hostId: scope.hostId,
+            cwd: cwd,
+            cols: cols,
+            rows: rows,
+            slot: targetSlot
+        )
+        slotStates[targetSlot]?.revision = 0
+        slotStates[targetSlot]?.lastConsumedRevision = 0
+        slotStates[targetSlot]?.screen = nil
+        isScrolledUp = false
+        Task {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard store.isScopeCurrent(scope) else { return }
+            store.reloadHostDetail(scope.hostId)
+            await pollActiveSlotDelta(forceReset: true)
+        }
+    }
+
+    private func attachTerminalToActiveSlot(_ terminalId: String) {
+        guard let scope = store.captureHostScope() else { return }
+        OrbitHaptics.trigger(.selection)
+        let slot = activeSlot
+        let cols = currentGridCols
+        let rows = currentGridRows
+        Task {
+            let outcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+                core.attachTerminal(hostId: hid, terminalId: terminalId, slot: slot)
+                core.resizeTerminalSlot(hostId: hid, slot: slot, cols: cols, rows: rows)
+            }
+            guard !outcome.isStale, store.isScopeCurrent(scope) else { return }
+            store.reloadHostDetail(scope.hostId)
+            slotStates[slot]?.revision = 0
+            slotStates[slot]?.lastConsumedRevision = 0
+            isScrolledUp = false
+            await pollActiveSlotDelta(forceReset: true)
+        }
+    }
+
+    private func resizeActiveSlot(cols: UInt16, rows: UInt16) {
+        guard let scope = store.captureHostScope() else { return }
+        let slot = activeSlot
+        let clampedCols = max(24, min(220, cols))
+        let clampedRows = max(6, min(100, rows))
+        Task {
+            _ = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+                core.resizeTerminalSlot(hostId: hid, slot: slot, cols: clampedCols, rows: clampedRows)
+            }
+        }
+    }
+
+    private func runScopedDeltaPollLoop() async {
+        await pollActiveSlotDelta(forceReset: false)
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { break }
+            await pollActiveSlotDelta(forceReset: false)
+        }
+    }
+
+    private func pollActiveSlotDelta(forceReset: Bool) async {
+        guard let scope = store.captureHostScope() else { return }
+        let slot = activeSlot
+        let existing = slotStates[slot] ?? SlotViewState()
+        let prevScreen = forceReset ? nil : existing.screen
+        var sinceRev: UInt64 = forceReset ? 0 : existing.revision
+        if !forceReset && sinceRev > 0 && sinceRev < existing.lastConsumedRevision {
+            sinceRev = 0
+        }
+
+        let outcome = await store.fetchTerminalScreenDelta(
+            hostId: scope.hostId,
+            slot: slot,
+            sinceRevision: sinceRev
+        )
+        guard store.isScopeCurrent(scope), activeSlot == slot else { return }
+
+        if case let .success(maybeDelta) = outcome, let delta = maybeDelta {
+            let applied = OrbitTerminalDeltaReducer.apply(
+                prev: sinceRev == 0 ? nil : prevScreen,
+                prevRevision: sinceRev,
+                delta: delta
+            )
+            var nextState = slotStates[slot] ?? SlotViewState()
+            nextState.screen = applied.screen
+            nextState.revision = applied.revision
+            nextState.lastConsumedRevision = (delta.reset || sinceRev == 0)
+                ? applied.revision
+                : max(nextState.lastConsumedRevision, applied.revision)
+            slotStates[slot] = nextState
+
+            if applied.changed || forceReset || sinceRev == 0 {
+                renderTick &+= 1
+            }
+            return
+        }
+
+        // Fallback to full slot snapshot if delta returned nil
+        if existing.screen == nil {
+            let fallbackOutcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+                core.terminalScreenSlot(hostId: hid, slot: slot)
+            }
+            guard store.isScopeCurrent(scope), activeSlot == slot else { return }
+            if case let .success(screen) = fallbackOutcome, let screen {
+                var nextState = slotStates[slot] ?? SlotViewState()
+                nextState.screen = screen
+                nextState.revision = 0
+                nextState.lastConsumedRevision = 0
+                slotStates[slot] = nextState
+                renderTick &+= 1
+            }
+        }
+    }
+
+    // MARK: - Input Routing (Per Active Slot)
+
+    private func sendBytesToActiveSlot(_ bytes: Data) {
+        guard !bytes.isEmpty else { return }
+        store.sendTerminalBytes(bytes, slot: activeSlot)
+        isScrolledUp = false
+    }
+
+    private func sendKeysToActiveSlot(_ keys: String) {
+        guard !keys.isEmpty, let scope = store.captureHostScope() else { return }
+        let slot = activeSlot
+        isScrolledUp = false
+        Task {
+            _ = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+                core.sendTerminalKeysSlot(hostId: hid, slot: slot, keys: keys)
+            }
+            await pollActiveSlotDelta(forceReset: false)
+        }
+    }
+
+    private func handleLiveModifierIfArmed(_ newText: String) {
+        let prevCount = previousCommandBufferCount
+        let newCount = newText.count
+        previousCommandBufferCount = newCount
+
+        guard isCtrlArmed || isAltArmed else { return }
+        // Only consume newly inserted characters; Backspace/deletion shrinks the buffer
+        // and must never fire CTRL/ALT against the preceding character.
+        guard newCount > prevCount, let ch = newText.last else { return }
+        if isCtrlArmed {
+            if let ascii = ch.asciiValue {
+                let ctrlByte = ascii & 0x1F
+                sendBytesToActiveSlot(Data([ctrlByte]))
+            } else {
+                sendKeysToActiveSlot(String(ch))
+            }
+            isCtrlArmed = false
+        } else if isAltArmed {
+            sendKeysToActiveSlot("\u{001B}" + String(ch))
+            isAltArmed = false
+        }
+        OrbitHaptics.trigger(.selection)
+        let trimmed = newCount <= 1 ? "" : String(newText.dropLast())
+        previousCommandBufferCount = trimmed.count
+        commandBuffer = trimmed
+        persistLineDraftIfInLineMode(trimmed)
+    }
+
+    private func sendRawKey(_ seq: String) {
+        OrbitHaptics.trigger(.selection)
+        if isAltArmed {
+            sendBytesToActiveSlot(Data(("\u{001B}" + seq).utf8))
+            isAltArmed = false
+        } else {
+            sendBytesToActiveSlot(Data(seq.utf8))
+        }
+    }
+
+    private func insertOrSendSymbol(_ sym: String) {
+        OrbitHaptics.trigger(.selection)
+        if inputMode == .line && isInputFocused && !isCtrlArmed && !isAltArmed {
+            let next = commandBuffer + sym
+            previousCommandBufferCount = next.count
+            commandBuffer = next
+            persistLineDraftIfInLineMode(next)
+        } else {
+            sendBytesToActiveSlot(OrbitPtyInputLogic.encodeText(sym, ctrl: isCtrlArmed, alt: isAltArmed))
+            isCtrlArmed = false
+            isAltArmed = false
+        }
+    }
+
+    private func submitCommandLine() {
+        OrbitHaptics.trigger(.selection)
+        let line = commandBuffer
+        previousCommandBufferCount = 0
+        commandBuffer = ""
+        OrbitPtyDraftStore.shared.setDraft("", hostId: currentHostId, slot: activeSlot)
+        sendKeysToActiveSlot(line + "\r")
+    }
+
+    // MARK: - Copy / Quote Active Slot Output
+
+    private func extractActiveSlotPlainText() -> String? {
+        guard let screen = activeScreen else {
+            return store.captureTerminalSnapshotText()
+        }
+        var lines = activeScrollbackLines
+        let visible = screen.rowsData.map { row in
+            row.spans.map(\.text).joined()
+                .replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
+        }
+        lines.append(contentsOf: visible)
+        let joined = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return joined.isEmpty ? nil : joined
+    }
+
+    @discardableResult
+    private func copyActiveSlotOutput() -> Bool {
+        guard let text = extractActiveSlotPlainText(), !text.isEmpty else {
+            OrbitHaptics.trigger(.warning)
+            store.showToast(OrbitL10n.tr("Terminal output is empty"))
+            return false
+        }
+        UIPasteboard.general.string = text
+        OrbitHaptics.trigger(.selection)
+        store.showToast(OrbitL10n.tr("Copied terminal output"))
+        return true
+    }
+
+    private func quoteActiveSlotOutputToComposer() {
+        if activeSlot == 1 && slotStates[1]?.screen == nil {
+            store.quoteTerminalOutputToComposer()
+            return
+        }
+        guard let text = extractActiveSlotPlainText(), !text.isEmpty else {
+            store.quoteTerminalOutputToComposer()
+            return
+        }
+        let nonEmpty = text
+            .components(separatedBy: .newlines)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let tail = Array(nonEmpty.suffix(35)).joined(separator: "\n")
+        store.attachedContexts.removeAll { item in
+            if case .terminalOutput = item { return true }
+            return false
+        }
+        store.attachedContexts.append(.terminalOutput(label: "@terminal", content: tail))
+        OrbitHaptics.trigger(.selection)
+        store.showToast(OrbitL10n.tr("Attached @terminal to composer"))
+    }
+
+    // MARK: - ANSI Row Renderer
 
     private func renderTerminalRow(
         row: FfiTerminalRow,
@@ -511,7 +1426,6 @@ struct NativePtySheet: View {
             currentCol += spanLen
         }
 
-        // Append block cursor at end of line if cursorCol is beyond trailing span
         if isCursorLine && Int(cursorCol) >= currentCol {
             let padCount = max(0, Int(cursorCol) - currentCol)
             if padCount > 0 {
@@ -524,6 +1438,10 @@ struct NativePtySheet: View {
             cursorBlock.backgroundColor = terminalDefaultFg
             cursorBlock.foregroundColor = terminalSurfaceBg
             out.append(cursorBlock)
+        } else if out.characters.isEmpty {
+            var space = AttributedString(" ")
+            space.font = OrbitTypography.code(.regular)
+            out.append(space)
         }
 
         return out
@@ -557,244 +1475,96 @@ struct NativePtySheet: View {
 
         return part
     }
+}
 
-    // MARK: - Developer Accessory Keybar
-
-    private func developerAccessoryKeybar(isCompactHeight: Bool) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: OrbitSpacing.xs) {
-                accessoryKey("ESC") { sendRawKey("\u{001B}") }
-                accessoryKey("TAB") { sendRawKey("\t") }
-
-                stickyModifierKey("CTRL", isArmed: isCtrlArmed) {
-                    store.hapticLight()
-                    isCtrlArmed.toggle()
-                }
-                stickyModifierKey("ALT", isArmed: isAltArmed) {
-                    store.hapticLight()
-                    isAltArmed.toggle()
-                }
-
-                accessoryKey("^C") { sendRawKey("\u{0003}") }
-                accessoryKey("^D") { sendRawKey("\u{0004}") }
-                accessoryKey("^L") { sendRawKey("\u{000C}") }
-                accessoryKey("↑") { sendRawKey("\u{001B}[A") }
-                accessoryKey("↓") { sendRawKey("\u{001B}[B") }
-                accessoryKey("←") { sendRawKey("\u{001B}[D") }
-                accessoryKey("→") { sendRawKey("\u{001B}[C") }
-                accessoryKey("|") { insertOrSendSymbol("|") }
-                accessoryKey("/") { insertOrSendSymbol("/") }
-                accessoryKey("-") { insertOrSendSymbol("-") }
-                accessoryKey("~") { insertOrSendSymbol("~") }
-            }
-            .padding(.horizontal, OrbitSpacing.md)
-            .padding(.vertical, isCompactHeight ? 0 : OrbitSpacing.xs)
-        }
-        .background(palette.drawer)
+private struct PtyBottomOffsetPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat = .infinity
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
     }
+}
 
-    private func accessoryKey(_ label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(OrbitTypography.code(.semibold))
-                .foregroundStyle(palette.fgPrimary)
-                .padding(.horizontal, OrbitSpacing.sm + 2)
-                .frame(minWidth: 38, minHeight: 34)
-                .background(palette.elevated)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(palette.hairline, lineWidth: 0.5)
+private struct PtyScrollObserverModifier: ViewModifier {
+    let viewportHeight: CGFloat
+    @Binding var isScrolledUp: Bool
+    @Binding var isUserScrollInteracting: Bool
+    @Binding var isNearBottom: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+                .onScrollPhaseChange { _, newPhase in
+                    let interacting = (newPhase == .interacting || newPhase == .decelerating)
+                    isUserScrollInteracting = interacting
+                    if interacting {
+                        if !isNearBottom {
+                            isScrolledUp = true
+                        }
+                    } else if isNearBottom {
+                        isScrolledUp = false
+                    }
+                }
+                .onScrollGeometryChange(for: Bool.self) { geo in
+                    let distanceFromBottom = geo.contentSize.height + geo.contentInsets.bottom
+                        - (geo.contentOffset.y + geo.containerSize.height)
+                    return distanceFromBottom <= 32
+                } action: { _, nearBottom in
+                    if isNearBottom != nearBottom {
+                        isNearBottom = nearBottom
+                    }
+                    if nearBottom {
+                        if isScrolledUp {
+                            isScrolledUp = false
+                        }
+                    } else if isUserScrollInteracting {
+                        if !isScrolledUp {
+                            isScrolledUp = true
+                        }
+                    }
+                }
+        } else {
+            content
+                .coordinateSpace(name: "orbit-pty-scroll")
+                .onPreferenceChange(PtyBottomOffsetPreferenceKey.self) { bottomMaxY in
+                    guard bottomMaxY.isFinite else { return }
+                    let nearBottom = (bottomMaxY - viewportHeight) <= 32
+                    if isNearBottom != nearBottom {
+                        isNearBottom = nearBottom
+                    }
+                    if nearBottom {
+                        if isScrolledUp && !isUserScrollInteracting {
+                            isScrolledUp = false
+                        }
+                    } else if isUserScrollInteracting {
+                        if !isScrolledUp {
+                            isScrolledUp = true
+                        }
+                    }
+                }
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 6)
+                        .onChanged { value in
+                            if value.translation.height > 8 {
+                                isUserScrollInteracting = true
+                                if !isNearBottom {
+                                    isScrolledUp = true
+                                }
+                            } else if value.translation.height < -8 {
+                                isUserScrollInteracting = false
+                                if isNearBottom {
+                                    isScrolledUp = false
+                                }
+                            }
+                        }
+                        .onEnded { value in
+                            if value.translation.height > 8 && !isNearBottom {
+                                isScrolledUp = true
+                            } else if isNearBottom {
+                                isScrolledUp = false
+                            }
+                            isUserScrollInteracting = false
+                        }
                 )
-                .frame(minHeight: OrbitSpacing.hitTarget)
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-    }
-
-    private func stickyModifierKey(_ label: String, isArmed: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(OrbitTypography.code(.semibold))
-                .foregroundStyle(isArmed ? palette.onPrimary : palette.fgPrimary)
-                .padding(.horizontal, OrbitSpacing.sm + 2)
-                .frame(minWidth: 44, minHeight: 34)
-                .background(isArmed ? palette.primary : palette.elevated)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(isArmed ? palette.primary : palette.hairline, lineWidth: 0.5)
-                )
-                .frame(minHeight: OrbitSpacing.hitTarget)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - Raw Mode Keyboard Bar & Line Mode Command Input Bar
-
-    private func rawModeStatusBar(isCompactHeight: Bool) -> some View {
-        HStack(spacing: OrbitSpacing.sm) {
-            Button {
-                store.hapticLight()
-                isRawKeyboardFocused.toggle()
-            } label: {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(isRawKeyboardFocused ? palette.direct : palette.fgMuted)
-                        .frame(width: 6, height: 6)
-                    Text(
-                        isCtrlArmed
-                            ? "CTRL+…"
-                            : (isAltArmed
-                                ? "ALT+…"
-                                : OrbitL10n.tr("Raw keyboard active — tap terminal to type"))
-                    )
-                    .font(OrbitTypography.meta(.medium))
-                    .foregroundStyle(isRawKeyboardFocused ? palette.fgPrimary : palette.fgSecondary)
-                    .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                store.hapticLight()
-                if isRawKeyboardFocused {
-                    isRawKeyboardFocused = false
-                } else {
-                    isRawKeyboardFocused = true
-                }
-            } label: {
-                Image(systemName: isRawKeyboardFocused ? "keyboard.chevron.compact.down" : "keyboard")
-                    .font(OrbitTypography.iconSmall)
-                    .foregroundStyle(palette.fgPrimary)
-                    .frame(width: 36, height: 34)
-                    .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isRawKeyboardFocused ? "Hide Keyboard" : "Show Keyboard")
-        }
-        .padding(.horizontal, OrbitSpacing.md)
-        .padding(.vertical, isCompactHeight ? 2 : OrbitSpacing.xs)
-        .background(palette.elevated)
-    }
-
-    private func commandInputBar(isCompactHeight: Bool) -> some View {
-        HStack(spacing: OrbitSpacing.xs) {
-            Text("$")
-                .font(OrbitTypography.code(.semibold))
-                .foregroundStyle(palette.primary)
-                .padding(.leading, OrbitSpacing.sm)
-
-            TextField(
-                isCtrlArmed ? "Press key for CTRL+…" : (isAltArmed ? "Press key for ALT+…" : "Send command or keys…"),
-                text: $commandBuffer
-            )
-            .font(OrbitTypography.code(.regular))
-            .foregroundStyle(palette.fgPrimary)
-            .frame(minWidth: 0, maxWidth: .infinity)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .focused($isInputFocused)
-            .onChange(of: commandBuffer) { newVal in
-                handleLiveModifierIfArmed(newVal)
-            }
-            .onSubmit {
-                submitCommandLine()
-            }
-
-            // Backspace key for interactive TUI control
-            Button {
-                store.hapticLight()
-                if !commandBuffer.isEmpty {
-                    commandBuffer.removeLast()
-                } else {
-                    store.sendTerminalKeys("\u{007F}")
-                }
-            } label: {
-                Image(systemName: "delete.left")
-                    .font(OrbitTypography.iconSmall)
-                    .foregroundStyle(palette.fgSecondary)
-                    .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Backspace")
-
-            // Return / Enter key
-            Button {
-                submitCommandLine()
-            } label: {
-                Image(systemName: "return")
-                    .font(OrbitTypography.iconSmall)
-                    .foregroundStyle(palette.onPrimary)
-                    .frame(width: 34, height: 34)
-                    .background(palette.primary)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Enter")
-        }
-        .padding(.horizontal, OrbitSpacing.sm)
-        .padding(.vertical, isCompactHeight ? 0 : OrbitSpacing.xs)
-        .background(palette.elevated)
-    }
-
-    private func handleLiveModifierIfArmed(_ newText: String) {
-        guard isCtrlArmed || isAltArmed else { return }
-        let addedChar = newText.last
-        guard let ch = addedChar else { return }
-        if isCtrlArmed {
-            if let ascii = ch.asciiValue {
-                let ctrlByte = ascii & 0x1F
-                store.sendTerminalBytes(Data([ctrlByte]))
-            } else {
-                store.sendTerminalKeys(String(ch))
-            }
-            isCtrlArmed = false
-        } else if isAltArmed {
-            store.sendTerminalKeys("\u{001B}" + String(ch))
-            isAltArmed = false
-        }
-        store.hapticLight()
-        if commandBuffer.count <= 1 {
-            commandBuffer = ""
-        } else {
-            commandBuffer.removeLast()
-        }
-    }
-
-    private func sendRawKey(_ seq: String) {
-        store.hapticLight()
-        if isAltArmed {
-            store.sendTerminalBytes(Data(("\u{001B}" + seq).utf8))
-            isAltArmed = false
-        } else {
-            store.sendTerminalBytes(Data(seq.utf8))
-        }
-    }
-
-    private func insertOrSendSymbol(_ sym: String) {
-        store.hapticLight()
-        if inputMode == .line && isInputFocused {
-            commandBuffer.append(sym)
-        } else {
-            store.sendTerminalBytes(OrbitPtyInputLogic.encodeText(sym, ctrl: isCtrlArmed, alt: isAltArmed))
-            isCtrlArmed = false
-            isAltArmed = false
-        }
-    }
-
-    private func submitCommandLine() {
-        store.hapticLight()
-        let line = commandBuffer
-        commandBuffer = ""
-        store.sendTerminalKeys(line + "\r")
     }
 }

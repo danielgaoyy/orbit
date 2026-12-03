@@ -3001,7 +3001,15 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                         toastMessage = "Queued next prompt",
                     )
                 }
-                publishLiveComposerDraft(_state.value.composer.text, immediate = true)
+                val curAfter = _state.value
+                publishLiveComposerDraft(
+                    hostId = hostId,
+                    agentId = agentId,
+                    isNewSession = false,
+                    text = curAfter.composer.text,
+                    composer = curAfter.composer,
+                    immediate = true,
+                )
 
                 if (useServerQueue) {
                     runCatching {
@@ -3072,7 +3080,15 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 ),
             )
         }
-        publishLiveComposerDraft(target.text, immediate = true)
+        val updatedComposer = _state.value.composer
+        publishLiveComposerDraft(
+            hostId = hostId,
+            agentId = agentId,
+            isNewSession = false,
+            text = target.text,
+            composer = updatedComposer,
+            immediate = true,
+        )
         if (useServerQueue) {
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching { core?.removeQueuedPrompt(hostId, agentId, itemId) }

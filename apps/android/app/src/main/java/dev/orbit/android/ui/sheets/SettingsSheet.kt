@@ -42,6 +42,7 @@ import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -84,6 +85,7 @@ import dev.orbit.android.ui.theme.OrbitTheme
 import java.time.Duration
 import java.time.Instant
 import java.time.OffsetDateTime
+import java.util.Locale
 import uniffi.orbit_ffi_uniffi.FfiCloudSyncState
 import uniffi.orbit_ffi_uniffi.FfiCloudSyncStatus
 import uniffi.orbit_ffi_uniffi.FfiConnectionState
@@ -91,6 +93,9 @@ import uniffi.orbit_ffi_uniffi.FfiHostCard
 import uniffi.orbit_ffi_uniffi.FfiHostRouteMode
 import uniffi.orbit_ffi_uniffi.FfiProviderQuota
 import uniffi.orbit_ffi_uniffi.FfiPushRegistrationStatus
+import uniffi.orbit_ffi_uniffi.FfiQuotaDepletionForecast
+import uniffi.orbit_ffi_uniffi.FfiUsageInsightsSnapshot
+import uniffi.orbit_ffi_uniffi.FfiUsageModelBreakdown
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -101,6 +106,9 @@ fun SettingsSheet(
     hosts: List<FfiHostCard>,
     selectedHostId: String?,
     quotas: List<FfiProviderQuota>,
+    usageInsights: FfiUsageInsightsSnapshot? = null,
+    usageInsightsDays: UInt = 30u,
+    onSelectUsageInsightsDays: (UInt) -> Unit = {},
     cloudSyncStatus: FfiCloudSyncStatus? = null,
     pushRegistrationStatus: FfiPushRegistrationStatus? = null,
     onSelectAppearance: (OrbitAppearanceMode) -> Unit,
@@ -239,6 +247,9 @@ fun SettingsSheet(
                     hosts = hosts,
                     selectedHostId = selectedHostId,
                     quotas = quotas,
+                    usageInsights = usageInsights,
+                    usageInsightsDays = usageInsightsDays,
+                    onSelectUsageInsightsDays = onSelectUsageInsightsDays,
                     cloudSyncStatus = cloudSyncStatus,
                     pushRegistrationStatus = pushRegistrationStatus,
                     onRouter = onRouter,
@@ -267,6 +278,9 @@ private fun SettingsRootPane(
     hosts: List<FfiHostCard>,
     selectedHostId: String?,
     quotas: List<FfiProviderQuota>,
+    usageInsights: FfiUsageInsightsSnapshot?,
+    usageInsightsDays: UInt,
+    onSelectUsageInsightsDays: (UInt) -> Unit,
     cloudSyncStatus: FfiCloudSyncStatus?,
     pushRegistrationStatus: FfiPushRegistrationStatus?,
     onRouter: () -> Unit,
@@ -690,7 +704,7 @@ private fun SettingsRootPane(
 
         // 3. Usage & Quotas (shown when connected to a host)
         if (selectedHostId != null) {
-            Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs + 2.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm)) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -704,28 +718,76 @@ private fun SettingsRootPane(
                         color = colors.fgMuted,
                     )
                     Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onRefreshQuotas()
-                            }
-                            .padding(horizontal = 6.dp, vertical = 3.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Refresh,
-                            contentDescription = "Refresh quotas",
-                            tint = colors.fgSecondary,
-                            modifier = Modifier.size(13.dp),
-                        )
-                        Text(
-                            text = "Refresh",
-                            style = typography.metaMedium,
-                            color = colors.fgSecondary,
-                        )
+                        val rangePillShape = RoundedCornerShape(7.dp)
+                        Row(
+                            modifier = Modifier
+                                .clip(rangePillShape)
+                                .background(colors.subtleFill, rangePillShape)
+                                .border(OrbitSpacing.hairline, colors.hairline, rangePillShape)
+                                .padding(2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            listOf(7u to "7d", 30u to "30d").forEach { (daysVal, label) ->
+                                val active = usageInsightsDays == daysVal
+                                val itemShape = RoundedCornerShape(5.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .clip(itemShape)
+                                        .background(
+                                            if (active) colors.elevated else Color.Transparent,
+                                            itemShape,
+                                        )
+                                        .clickable {
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onSelectUsageInsightsDays(daysVal)
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = if (active) typography.metaSemiBold else typography.metaMedium,
+                                        color = if (active) colors.fgPrimary else colors.fgMuted,
+                                    )
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onRefreshQuotas()
+                                }
+                                .padding(horizontal = 6.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Refresh,
+                                contentDescription = "Refresh quotas",
+                                tint = colors.fgSecondary,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Text(
+                                text = "Refresh",
+                                style = typography.metaMedium,
+                                color = colors.fgSecondary,
+                            )
+                        }
                     }
+                }
+
+                if (usageInsights != null) {
+                    UsageInsightsCard(
+                        snapshot = usageInsights,
+                        cardShape = cardShape,
+                    )
                 }
 
                 Column(
@@ -1419,6 +1481,305 @@ private fun ProviderQuotaBlock(quota: FfiProviderQuota) {
                     }
                 }
             }
+        }
+    }
+}
+
+private fun formatUsdAmount(usd: Double): String = when {
+    usd <= 0.0 -> "$0.00"
+    usd < 0.01 -> String.format(Locale.US, "$%.4f", usd)
+    usd >= 100.0 -> String.format(Locale.US, "$%.1f", usd)
+    else -> String.format(Locale.US, "$%.2f", usd)
+}
+
+private fun formatUsageTokens(tokens: ULong): String {
+    val v = tokens.toDouble()
+    return when {
+        tokens >= 1_000_000_000uL -> String.format(Locale.US, "%.2fB", v / 1_000_000_000.0)
+        tokens >= 1_000_000uL -> {
+            val m = v / 1_000_000.0
+            if (m >= 10.0) String.format(Locale.US, "%.1fM", m)
+            else String.format(Locale.US, "%.2fM", m)
+        }
+        tokens >= 1_000uL -> {
+            val k = v / 1_000.0
+            if (k >= 100.0) String.format(Locale.US, "%.0fk", k)
+            else String.format(Locale.US, "%.1fk", k)
+        }
+        else -> tokens.toString()
+    }
+}
+
+private fun formatForecastDurationSecs(secs: ULong): String {
+    val mins = (secs / 60uL).toLong()
+    if (mins <= 0L) return "<1m"
+    val days = mins / (24L * 60L)
+    val hours = (mins % (24L * 60L)) / 60L
+    val remMins = mins % 60L
+    return when {
+        days > 0L && hours > 0L -> "${days}d ${hours}h"
+        days > 0L -> "${days}d"
+        hours > 0L && remMins > 0L -> "${hours}h ${remMins}m"
+        hours > 0L -> "${hours}h"
+        else -> "${remMins}m"
+    }
+}
+
+@Composable
+private fun UsageInsightsCard(
+    snapshot: FfiUsageInsightsSnapshot,
+    cardShape: RoundedCornerShape,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val totalInputAndCache = snapshot.totalInputTokens + snapshot.totalCacheReadTokens + snapshot.totalCacheWriteTokens
+    val totalTokens = totalInputAndCache + snapshot.totalOutputTokens
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(cardShape)
+            .background(colors.elevated, cardShape)
+            .border(OrbitSpacing.hairline, colors.hairline, cardShape),
+    ) {
+        // KPI Summary Row
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(OrbitSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+            ) {
+                UsageKpiCell(
+                    label = "${snapshot.days}d Cost",
+                    value = formatUsdAmount(snapshot.totalCostUsd),
+                    valueColor = colors.fgPrimary,
+                    modifier = Modifier.weight(1f),
+                )
+                UsageKpiCell(
+                    label = "Cache Saved",
+                    value = formatUsdAmount(snapshot.totalCacheSavingsUsd),
+                    valueColor = if (snapshot.totalCacheSavingsUsd > 0.0) colors.directAdded else colors.fgSecondary,
+                    modifier = Modifier.weight(1f),
+                )
+                UsageKpiCell(
+                    label = "Total Tokens",
+                    value = formatUsageTokens(totalTokens),
+                    valueColor = colors.fgPrimary,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            Text(
+                text = "In ${formatUsageTokens(totalInputAndCache)} (cache ${formatUsageTokens(snapshot.totalCacheReadTokens + snapshot.totalCacheWriteTokens)}) · Out ${formatUsageTokens(snapshot.totalOutputTokens)} · ${snapshot.totalTurns} turns",
+                style = typography.meta,
+                color = colors.fgMuted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        // Burn-Rate / Depletion Forecasts
+        if (snapshot.forecasts.isNotEmpty()) {
+            HorizontalDivider(
+                thickness = OrbitSpacing.hairline,
+                color = colors.hairline,
+                modifier = Modifier.padding(start = OrbitSpacing.md),
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(OrbitSpacing.md),
+                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs + 2.dp),
+            ) {
+                Text(
+                    text = "Quota Pace & Forecasts",
+                    style = typography.metaSemiBold,
+                    color = colors.fgSecondary,
+                )
+                snapshot.forecasts.forEach { forecast ->
+                    QuotaForecastRow(forecast = forecast)
+                }
+            }
+        }
+
+        // Model Breakdown
+        if (snapshot.byModel.isNotEmpty()) {
+            HorizontalDivider(
+                thickness = OrbitSpacing.hairline,
+                color = colors.hairline,
+                modifier = Modifier.padding(start = OrbitSpacing.md),
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(OrbitSpacing.md),
+                verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs + 4.dp),
+            ) {
+                Text(
+                    text = "Top Models (${snapshot.days}d)",
+                    style = typography.metaSemiBold,
+                    color = colors.fgSecondary,
+                )
+                snapshot.byModel.take(6).forEach { modelRow ->
+                    UsageModelRow(row = modelRow)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UsageKpiCell(
+    label: String,
+    value: String,
+    valueColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val cellShape = RoundedCornerShape(10.dp)
+    Column(
+        modifier = modifier
+            .clip(cellShape)
+            .background(colors.subtleFill, cellShape)
+            .padding(horizontal = OrbitSpacing.sm, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(
+            text = label,
+            style = typography.meta,
+            color = colors.fgMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = value,
+            style = typography.codeMedium,
+            color = valueColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun QuotaForecastRow(forecast: FfiQuotaDepletionForecast) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val warn = forecast.likelyToExhaustBeforeReset
+    val accent = if (warn) colors.warning else colors.fgSecondary
+    val rowShape = RoundedCornerShape(8.dp)
+
+    val paceSummary = buildString {
+        append(String.format(Locale.US, "%.0f%% left", forecast.remainingPercent.coerceIn(0.0, 100.0)))
+        if (forecast.burnRatePctPerHour > 0.05) {
+            append(String.format(Locale.US, " · %.1f%%/h", forecast.burnRatePctPerHour))
+        }
+        forecast.estimatedDepletionSecs?.let { dep ->
+            append(" · exhausts ~${formatForecastDurationSecs(dep)}")
+        }
+        forecast.resetsInSecs?.let { rst ->
+            append(" · resets ${formatForecastDurationSecs(rst)}")
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (warn) {
+                    Modifier
+                        .clip(rowShape)
+                        .background(colors.warning.copy(alpha = 0.10f), rowShape)
+                        .border(OrbitSpacing.hairline, colors.warning.copy(alpha = 0.35f), rowShape)
+                        .padding(horizontal = OrbitSpacing.sm, vertical = 6.dp)
+                } else {
+                    Modifier.padding(vertical = 2.dp)
+                }
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs + 2.dp),
+    ) {
+        if (warn) {
+            Icon(
+                imageVector = Icons.Outlined.WarningAmber,
+                contentDescription = "Burn rate warning",
+                tint = colors.warning,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = "${forecast.provider} · ${forecast.windowLabel}",
+                style = typography.metaMedium,
+                color = if (warn) colors.warning else colors.fgPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = paceSummary,
+                style = typography.code,
+                color = if (warn) accent else colors.fgMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun UsageModelRow(row: FfiUsageModelBreakdown) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val modelTokens = row.inputTokens + row.outputTokens + row.cacheReadTokens + row.cacheWriteTokens
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = row.model.ifBlank { row.provider },
+                style = typography.subheadMedium,
+                color = colors.fgPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = "${row.provider} · ${row.turns} turns",
+                style = typography.meta,
+                color = colors.fgMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Column(
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = formatUsdAmount(row.costUsd),
+                style = typography.codeMedium,
+                color = colors.fgPrimary,
+                maxLines = 1,
+            )
+            Text(
+                text = "${formatUsageTokens(modelTokens)} tok",
+                style = typography.code,
+                color = colors.fgMuted,
+                maxLines = 1,
+            )
         }
     }
 }

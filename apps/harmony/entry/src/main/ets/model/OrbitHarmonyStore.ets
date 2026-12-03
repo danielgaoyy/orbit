@@ -232,7 +232,8 @@ import {
 } from './stores/OrbitStageStore';
 import {
   OrbitStageTurnModel,
-  OrbitTimelineItemModel
+  OrbitTimelineItemModel,
+  setStageResourceResolver
 } from './viewmodels/OrbitStageModels';
 import { OrbitStageRow, OrbitStageRowsDataSource } from './viewmodels/OrbitStageRows';
 import { OrbitFleetStore } from './stores/OrbitFleetStore';
@@ -341,8 +342,12 @@ function agentCardsEquivalent(a: AgentCardDto | null, b: AgentCardDto | null): b
     a.fast_mode === b.fast_mode &&
     a.mode === b.mode &&
     a.status.state === b.status.state &&
+    (a.status.source ?? '') === (b.status.source ?? '') &&
     a.status_label === b.status_label &&
+    a.latest_seq === b.latest_seq &&
     a.is_running === b.is_running &&
+    a.is_foreground_running === b.is_foreground_running &&
+    a.is_background_waiting === b.is_background_waiting &&
     a.has_background_tasks === b.has_background_tasks &&
     a.has_armed_timers === b.has_armed_timers &&
     a.has_running_subagents === b.has_running_subagents &&
@@ -2532,6 +2537,7 @@ export class OrbitHarmonyStore {
 
   public bindContext(ctx: common.Context): void {
     this.abilityContext = ctx;
+    setStageResourceResolver((res: Resource): string => this.resolveResourceText(res, ''));
     this.prefsStore.init(ctx);
     this.appCacheDir = ctx.cacheDir;
     OrbitDiagramSvgCache.getInstance().init(ctx.cacheDir);
@@ -4338,10 +4344,14 @@ export class OrbitHarmonyStore {
         if (matchedAgent === null) {
           this.currentAgent = null;
         } else if (!this.isNewSessionDraft && hostId === this.selectedHostId) {
+          const prevSeq = this.currentAgent?.latest_seq ?? -1;
           // Let `applyAuthoritativeAgentConfigToComposer` diff against the prior `this.currentAgent`
           // BEFORE updating `this.currentAgent`, so remote provider/model/effort changes apply live (P0-4).
           this.applyAuthoritativeAgentConfigToComposer(matchedAgent, false);
           this.bridge.markAgentSeen(hostId, this.selectedAgentId, matchedAgent.latest_seq);
+          if (!matchedAgent.is_running && matchedAgent.latest_seq !== prevSeq) {
+            void this.refreshContextOccupancy();
+          }
         } else {
           this.currentAgent = matchedAgent;
         }
@@ -7065,6 +7075,16 @@ export class OrbitHarmonyStore {
       ) {
         return false;
       }
+      const isWakeupWaiting =
+        agent.status.state === 'autonomous_wakeup' &&
+        typeof agent.status.source === 'string' &&
+        agent.status.source.trim().startsWith('waiting:');
+      if (isWakeupWaiting || agent.is_background_waiting === true) {
+        return false;
+      }
+      if (typeof agent.is_foreground_running === 'boolean') {
+        return agent.is_foreground_running || agent.status.state === 'initializing';
+      }
       if (
         isAgentForegroundRunning(agent.is_running, agent.has_background_tasks, agent.status_label) ||
         agent.status.state === 'initializing'
@@ -7147,28 +7167,7 @@ export class OrbitHarmonyStore {
   }
 
   public isActiveAgentRunning(): boolean {
-    if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
-      return false;
-    }
-    if (this.stageStore.activeTurnKey.length > 0) {
-      return true;
-    }
-    const turns = this.stageTurns;
-    for (let i = 0; i < turns.length; i++) {
-      if (turns[i].hasActiveItem) {
-        return true;
-      }
-    }
-    if (this.currentAgent === null) {
-      return false;
-    }
-    return (
-      this.currentAgent.is_running ||
-      this.currentAgent.is_awaiting_permission ||
-      this.currentAgent.status.state === 'running' ||
-      this.currentAgent.status.state === 'initializing' ||
-      this.currentAgent.status.state === 'awaiting_permission'
-    );
+    return this.isActiveAgentForegroundRunning();
   }
 
   public hasComposerDraftContent(): boolean {
@@ -10940,11 +10939,19 @@ export class OrbitHarmonyStore {
   // 11. File Explorer & Code Viewer (Read / Edit / Create / Rename / Delete)
 
   public getCachedWorkspaceFilesForActiveCwd(): string[] {
-    if (this.workspaceFiles.length > 0) {
+    return this.getCachedWorkspaceFilesForScope(this.selectedHostId, this.activeCwd);
+  }
+
+  public getCachedWorkspaceFilesForScope(hostId: string, cwd: string): string[] {
+    const cleanHost = hostId.trim().length > 0 ? hostId.trim() : this.selectedHostId.trim();
+    const cleanCwd = nonBlankPath(cwd).length > 0 ? nonBlankPath(cwd) : nonBlankPath(this.activeCwd);
+    if (
+      cleanHost === this.selectedHostId.trim() &&
+      cleanCwd === nonBlankPath(this.activeCwd) &&
+      this.workspaceFiles.length > 0
+    ) {
       return this.workspaceFiles;
     }
-    const cleanHost = this.selectedHostId.trim();
-    const cleanCwd = nonBlankPath(this.activeCwd);
     if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0) {
       return [];
     }
@@ -10962,22 +10969,52 @@ export class OrbitHarmonyStore {
     focusLine?: number | null,
     focusEndLine?: number | null
   ): void {
-    const cleanCwd = cwdOverride !== undefined && cwdOverride.trim().length > 0 ? cwdOverride.trim() : undefined;
+    const cleanCwd = nonBlankPath(cwdOverride);
     const cleanHost = hostIdOverride !== undefined && hostIdOverride.trim().length > 0 ? hostIdOverride.trim() : undefined;
     if (this.shellStore.breakpoint === 'sm') {
       this.sidebarOpen = false;
     }
-    if (initialPath !== undefined && initialPath.trim().length > 0) {
-      const cleanPath = initialPath.trim();
+    const cleanPath = nonBlankPath(initialPath);
+    if (cleanPath.length > 0) {
       this.openSidePanelFileTab(
         cleanHost ?? this.selectedHostId,
-        cleanCwd ?? this.activeCwd,
+        cleanCwd.length > 0 ? cleanCwd : this.activeCwd,
         cleanPath,
         focusLine,
         focusEndLine
       );
     } else {
-      this.openSidePanelToolTab('files', null, 'user', cleanCwd, cleanHost);
+      this.openSidePanelToolTab('files', null, 'user', cleanCwd.length > 0 ? cleanCwd : undefined, cleanHost);
+    }
+    this.triggerHapticPreset('selection');
+  }
+
+  public openFileExplorerScoped(
+    hostId: string,
+    cwd: string,
+    initialPath?: string,
+    focusLine?: number | null,
+    focusEndLine?: number | null
+  ): void {
+    const effHost = hostId.trim().length > 0 ? hostId.trim() : this.selectedHostId.trim();
+    const effCwd = nonBlankPath(cwd).length > 0 ? nonBlankPath(cwd) : nonBlankPath(this.activeCwd);
+    if (effHost.length === 0) {
+      return;
+    }
+    if (this.shellStore.breakpoint === 'sm') {
+      this.sidebarOpen = false;
+    }
+    const cleanPath = nonBlankPath(initialPath);
+    if (cleanPath.length > 0) {
+      this.openSidePanelFileTab(
+        effHost,
+        effCwd,
+        cleanPath,
+        focusLine,
+        focusEndLine
+      );
+    } else {
+      this.openSidePanelToolTab('files', null, 'user', effCwd.length > 0 ? effCwd : undefined, effHost);
     }
     this.triggerHapticPreset('selection');
   }
@@ -15840,6 +15877,58 @@ export class OrbitHarmonyStore {
     return false;
   }
 
+  private deriveManagedSubagentLiveStatus(card: AgentCardDto, subStatus: string = ''): string {
+    const cardState = (card.status?.state ?? '').trim().toLowerCase();
+    if (card.is_awaiting_permission || cardState === 'awaiting_permission') {
+      return 'awaiting_permission';
+    }
+    if (cardState === 'error' || cardState === 'crashed' || cardState === 'failed') {
+      return 'failed';
+    }
+    const wakeupWaiting =
+      cardState === 'autonomous_wakeup' &&
+      typeof card.status?.source === 'string' &&
+      card.status.source.trim().startsWith('waiting:');
+    const fgRunning =
+      !wakeupWaiting &&
+      (typeof card.is_foreground_running === 'boolean'
+        ? card.is_foreground_running
+        : isAgentForegroundRunning(card.is_running, card.has_background_tasks, card.status_label) ||
+          cardState === 'initializing');
+    if (fgRunning) {
+      return 'running';
+    }
+    const timerOrBgWaiting =
+      wakeupWaiting ||
+      card.is_background_waiting === true ||
+      card.has_armed_timers === true ||
+      isAgentBackgroundWaiting(card.has_background_tasks, card.status_label);
+    if (timerOrBgWaiting) {
+      return 'idle';
+    }
+    const lowerSub = subStatus.trim().toLowerCase();
+    if (lowerSub === 'failed' || lowerSub === 'error') {
+      return 'failed';
+    }
+    if (lowerSub === 'canceled' || lowerSub === 'cancelled' || lowerSub === 'denied') {
+      return lowerSub;
+    }
+    if (
+      card.latest_seq > 0 ||
+      lowerSub === 'running' ||
+      lowerSub === 'working' ||
+      lowerSub === 'streaming' ||
+      lowerSub === 'initializing' ||
+      lowerSub === 'awaiting_permission' ||
+      lowerSub === 'completed' ||
+      lowerSub === 'done' ||
+      lowerSub === 'succeeded'
+    ) {
+      return 'completed';
+    }
+    return 'idle';
+  }
+
   /**
    * Pure projection of Subagent Crew for `(rootHostId, rootAgentId)` across ALL cached hosts (P0-4, P1-12, P1-13):
    * - Preserves actual `host_id`, `parent_host_id`, `parent_agent_id` for cross-host & nested descendants.
@@ -15866,6 +15955,29 @@ export class OrbitHarmonyStore {
       ? sess.insights.subagents
       : EMPTY_SUBAGENTS;
 
+    const rootCard = this.findAgentCardOnHost(cleanRootHost, cleanRootAgent) ?? sess?.agent ?? null;
+    const rootHasActiveTurn = sess !== null && sess.activeTurnKey.length > 0;
+    const rootWakeupWaiting =
+      rootCard !== null &&
+      rootCard.status.state === 'autonomous_wakeup' &&
+      typeof rootCard.status.source === 'string' &&
+      rootCard.status.source.trim().startsWith('waiting:');
+    const rootIsActive =
+      rootHasActiveTurn ||
+      (rootCard !== null &&
+        (rootCard.is_awaiting_permission ||
+          rootCard.status.state === 'awaiting_permission' ||
+          rootCard.status.state === 'initializing' ||
+          (!rootWakeupWaiting &&
+            (typeof rootCard.is_foreground_running === 'boolean'
+              ? rootCard.is_foreground_running
+              : isAgentForegroundRunning(
+                  rootCard.is_running,
+                  rootCard.has_background_tasks,
+                  rootCard.status_label
+                )))));
+    const rootParentSettled = !rootIsActive && (rootCard !== null || sess !== null);
+
     const result: SessionSubagentEntryDto[] = [];
     const seenChildKeys: Set<string> = new Set<string>();
 
@@ -15881,9 +15993,14 @@ export class OrbitHarmonyStore {
         seenChildKeys.add(childKey);
         const card = this.findAgentCardOnHost(actualHost, childId);
         if (card !== null) {
-          const derivedStatus = card.is_awaiting_permission
-            ? 'awaiting_permission'
-            : (card.is_running ? 'running' : sub.status);
+          const isCardArchived =
+            card.archived_at_rfc3339 !== undefined &&
+            card.archived_at_rfc3339 !== null &&
+            card.archived_at_rfc3339.trim().length > 0;
+          if (isCardArchived || card.status.state === 'closed') {
+            continue;
+          }
+          const derivedStatus = this.deriveManagedSubagentLiveStatus(card, sub.status);
           const enriched: SessionSubagentEntryDto = {
             id: sub.id,
             role: sub.role,
@@ -15900,6 +16017,29 @@ export class OrbitHarmonyStore {
             lineage: sub.lineage
           };
           result.push(enriched);
+          continue;
+        }
+        if (
+          childId.startsWith('ag_') &&
+          rootParentSettled &&
+          !isSubagentSettledStatus(sub.status)
+        ) {
+          const settledMissing: SessionSubagentEntryDto = {
+            id: sub.id,
+            role: sub.role,
+            prompt_preview: sub.prompt_preview,
+            status: 'completed',
+            child_agent_id: childId,
+            provider_subagent_id: sub.provider_subagent_id ?? null,
+            last_seq: sub.last_seq,
+            host_id: actualHost,
+            host_name: sub.host_name ?? null,
+            parent_agent_id: resolveSubagentDirectParentAgentId(sub, cleanRootAgent),
+            parent_host_id: resolveSubagentDirectParentHostId(sub, cleanRootHost),
+            depth: sub.depth,
+            lineage: sub.lineage
+          };
+          result.push(settledMissing);
           continue;
         }
       }
@@ -15922,7 +16062,7 @@ export class OrbitHarmonyStore {
         }
         const archived = ag.archived_at_rfc3339 !== undefined &&
           ag.archived_at_rfc3339 !== null &&
-          ag.archived_at_rfc3339.length > 0;
+          ag.archived_at_rfc3339.trim().length > 0;
         if (archived || ag.status.state === 'closed') {
           continue;
         }
@@ -15941,9 +16081,7 @@ export class OrbitHarmonyStore {
         )
           ? ag.parent_host_id.trim()
           : candidateHostId;
-        const statusSlug = ag.is_awaiting_permission
-          ? 'awaiting_permission'
-          : (ag.is_running ? 'running' : (ag.status.state || 'idle'));
+        const statusSlug = this.deriveManagedSubagentLiveStatus(ag, '');
         const entry: SessionSubagentEntryDto = {
           id: ag.agent_id,
           role: ag.title.trim().length > 0 ? ag.title.trim() : ag.provider_label,
@@ -17558,13 +17696,13 @@ export class OrbitHarmonyStore {
       return false;
     }
     if (this.isActiveAgentAwaitingPermission()) {
-      this.showToast('Resolve pending approval before compacting context', false);
+      this.showToastResource($r('app.string.context_compact_resolve_approval_toast'), false);
       return false;
     }
     this.compactContextBusy = true;
     try {
       await this.bridge.compactAgentContextJson(hostId, agentId);
-      this.showToast('Compacting context…', false);
+      this.showToastResource($r('app.string.context_compacting_toast'), false);
       this.triggerHapticPreset('action');
       if (this.selectedHostId === hostId && this.selectedAgentId === agentId) {
         this.reloadStage();
@@ -17573,7 +17711,12 @@ export class OrbitHarmonyStore {
       return true;
     } catch (err) {
       orbitLogWarn('OrbitStore', 'compactAgentContextJson failed', err as Object);
-      this.showToast((err as Error).message || 'Context compaction failed', true);
+      const errMsg = err instanceof Error ? err.message.trim() : '';
+      if (errMsg.length > 0) {
+        this.showToast(errMsg, true);
+      } else {
+        this.showToastResource($r('app.string.context_compact_failed_toast'), true);
+      }
       return false;
     } finally {
       this.compactContextBusy = false;

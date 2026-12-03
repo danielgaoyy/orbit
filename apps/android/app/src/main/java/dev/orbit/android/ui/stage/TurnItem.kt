@@ -607,6 +607,7 @@ private fun SettledWorkTrajectory(
         ) {
             HairlineStepRail(
                 steps = turn.foldedSteps,
+                isTurnActive = false,
                 activeCwd = activeCwd,
                 describeStep = describeStep,
                 onOpenDiffFile = onOpenDiffFile,
@@ -722,6 +723,7 @@ private fun LiveTurnSegments(
                             }
                             HairlineStepRail(
                                 steps = displayedItems,
+                                isTurnActive = isSegLiveActive,
                                 activeCwd = activeCwd,
                                 describeStep = describeStep,
                                 onOpenDiffFile = onOpenDiffFile,
@@ -735,6 +737,7 @@ private fun LiveTurnSegments(
                         if (shouldRollUp && !groupExpanded && seg.items.isNotEmpty()) {
                             HairlineStepRail(
                                 steps = listOf(seg.items.last()),
+                                isTurnActive = isSegLiveActive,
                                 activeCwd = activeCwd,
                                 describeStep = describeStep,
                                 onOpenDiffFile = onOpenDiffFile,
@@ -782,6 +785,7 @@ private fun LiveTurnSegments(
 @Composable
 private fun HairlineStepRail(
     steps: List<FfiTimelineItem>,
+    isTurnActive: Boolean,
     activeCwd: String,
     describeStep: suspend (FfiTimelineItem) -> FfiToolStepDescriptor?,
     onOpenDiffFile: (String) -> Unit,
@@ -813,6 +817,7 @@ private fun HairlineStepRail(
                     StepRow(
                         item = step,
                         stableKey = stableKey,
+                        isTurnActive = isTurnActive,
                         activeCwd = activeCwd,
                         describeStep = describeStep,
                         onOpenDiffFile = onOpenDiffFile,
@@ -849,6 +854,7 @@ private fun semanticStepIcon(
 private fun StepRow(
     item: FfiTimelineItem,
     stableKey: String,
+    isTurnActive: Boolean,
     activeCwd: String,
     describeStep: suspend (FfiTimelineItem) -> FfiToolStepDescriptor?,
     onOpenDiffFile: (String) -> Unit,
@@ -946,7 +952,7 @@ private fun StepRow(
                 OrbitFormatters.stripWorkspacePrefix(targetRaw, activeCwd)
             }
             val failed = item.status == FfiToolStatus.FAILED || item.status == FfiToolStatus.DENIED
-            val running = item.status == FfiToolStatus.RUNNING
+            val running = isTurnActive && item.status == FfiToolStatus.RUNNING
 
             var expanded by rememberSaveable(stableKey) { mutableStateOf(false) }
             val hasDetails = item.diffFiles.isNotEmpty() ||

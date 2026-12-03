@@ -3077,6 +3077,76 @@ impl AgentOrchestrator {
             .unwrap_or(false)
     }
 
+    async fn broadcast_settled_provider_subagents(
+        &self,
+        parent_agent_id: &str,
+        settled: Vec<orbit_protocol::ProviderSubagentDescriptor>,
+    ) {
+        if settled.is_empty() {
+            return;
+        }
+        for desc in settled {
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::ProviderSubagentUpdated(desc));
+        }
+        if let Some(timers) = self.conditional_timers().await {
+            let all_settled = self.are_all_subagents_settled_async(parent_agent_id).await;
+            timers
+                .notify_subagent_settled(parent_agent_id, all_settled)
+                .await;
+        }
+    }
+
+    async fn record_context_telemetry(
+        &self,
+        agent_id: &str,
+        prompt_tokens: u64,
+        context_window_tokens: Option<u64>,
+        recorded_at_ms: i64,
+    ) {
+        let incoming_win = context_window_tokens.filter(|&w| w > 0);
+        let prev_in_mem_win = self
+            .last_call_prompt_occupancy
+            .read()
+            .await
+            .get(agent_id)
+            .and_then(|t| t.context_window_tokens)
+            .filter(|&w| w > 0);
+        let aid = agent_id.to_string();
+        let eff_win = match incoming_win.or(prev_in_mem_win) {
+            Some(w) => Some(w),
+            None => self
+                .with_store({
+                    let aid = aid.clone();
+                    move |s| {
+                        s.get_agent_context_telemetry(&aid)
+                            .ok()
+                            .flatten()
+                            .and_then(|t| t.context_window_tokens)
+                            .filter(|&w| w > 0)
+                    }
+                })
+                .await
+                .ok()
+                .flatten(),
+        };
+        let telemetry = orbit_store::AgentContextTelemetry {
+            prompt_tokens,
+            context_window_tokens: eff_win,
+            recorded_at_ms,
+        };
+        self.last_call_prompt_occupancy
+            .write()
+            .await
+            .insert(aid.clone(), telemetry);
+        let _ = self
+            .with_store(move |s| {
+                let _ = s.upsert_agent_context_telemetry(&aid, telemetry);
+            })
+            .await;
+    }
+
     /// Offload a synchronous `OrbitStore` closure onto Tokio's blocking pool so heavy SQLite
     /// WAL reads/writes never stall async WebSocket, PTY, or streaming provider tasks.
     pub(crate) async fn with_store<T, F>(&self, f: F) -> anyhow::Result<T>
@@ -4627,6 +4697,20 @@ impl AgentOrchestrator {
                         "shim/process exited before control response was received",
                     )
                     .await;
+                    let aid_arch_sub = ag.agent_id.clone();
+                    if let Ok(settled_subs) = self
+                        .with_store(move |s| {
+                            s.settle_running_provider_subagents_for_agent(
+                                &aid_arch_sub,
+                                orbit_protocol::ProviderSubagentStatus::Canceled,
+                            )
+                            .unwrap_or_default()
+                        })
+                        .await
+                    {
+                        self.broadcast_settled_provider_subagents(&ag.agent_id, settled_subs)
+                            .await;
+                    }
                 }
                 continue;
             }
@@ -4837,9 +4921,15 @@ impl AgentOrchestrator {
             );
             let clear_stale_permission =
                 ag.attention == AttentionState::Permission || was_awaiting_permission;
+            let subagent_terminal =
+                if should_close_status || matches!(ag.status, AgentStatus::Error { .. }) {
+                    orbit_protocol::ProviderSubagentStatus::Failed
+                } else {
+                    orbit_protocol::ProviderSubagentStatus::Completed
+                };
             let aid_cleanup = ag.agent_id.clone();
             let epoch_cleanup = u32::try_from(ag.timeline_epoch.max(1)).unwrap_or(u32::MAX);
-            let _ = self
+            let settled_subs_res = self
                 .with_store(move |s| {
                     if let Ok(stale_bg) = s.list_running_background_tool_calls(&aid_cleanup)
                         && !stale_bg.is_empty()
@@ -4850,6 +4940,12 @@ impl AgentOrchestrator {
                             .collect();
                         let _ = s.settle_timeline_tool_calls_in_place(&aid_cleanup, &settlements);
                     }
+                    let settled_subs = s
+                        .settle_running_provider_subagents_for_agent(
+                            &aid_cleanup,
+                            subagent_terminal,
+                        )
+                        .unwrap_or_default();
                     if let Ok((mut open_perms, open_questions)) =
                         s.list_unresolved_timeline_gates(&aid_cleanup)
                     {
@@ -4900,8 +4996,13 @@ impl AgentOrchestrator {
                         let _ = s.set_agent_attention(&aid_cleanup, AttentionState::None);
                     }
                     let _ = s.clear_pending_permission_requests_for_agent(&aid_cleanup);
+                    settled_subs
                 })
                 .await;
+            if let Ok(settled_subs) = settled_subs_res {
+                self.broadcast_settled_provider_subagents(&ag.agent_id, settled_subs)
+                    .await;
+            }
             self.clear_pending_requests(&ag.agent_id).await;
             if should_close_status {
                 self.keep_awake.mark_agent_idle(&ag.agent_id);
@@ -14412,13 +14513,29 @@ impl AgentOrchestrator {
                     .cancel_all_for_agent(agent_id, "Agent archived")
                     .await;
             }
-            // 3. Soft-archive record in SQLite & delete heartbeats
+            // 3. Soft-archive record in SQLite, settle running provider subagents/bg tasks & delete heartbeats
             let aid_arch = agent_id.to_string();
-            let removed_hbs = self
-                .try_store(move |s| -> anyhow::Result<Vec<String>> {
+            let (removed_hbs, settled_subs, children) = self
+                .try_store(move |s| -> anyhow::Result<_> {
                     let hbs = s.delete_heartbeats_for_agent(&aid_arch).unwrap_or_default();
+                    let settled = s
+                        .settle_running_provider_subagents_for_agent(
+                            &aid_arch,
+                            orbit_protocol::ProviderSubagentStatus::Canceled,
+                        )
+                        .unwrap_or_default();
+                    if let Ok(stale_bg) = s.list_running_background_tool_calls(&aid_arch)
+                        && !stale_bg.is_empty()
+                    {
+                        let settlements: Vec<(String, ToolCallStatus)> = stale_bg
+                            .into_iter()
+                            .map(|(cid, _, _)| (cid, ToolCallStatus::Failed))
+                            .collect();
+                        let _ = s.settle_timeline_tool_calls_in_place(&aid_arch, &settlements);
+                    }
                     s.archive_agent_soft(&aid_arch)?;
-                    Ok(hbs)
+                    let children = s.list_child_agents(&aid_arch)?;
+                    Ok((hbs, settled, children))
                 })
                 .await?;
             for hb_id in removed_hbs {
@@ -14426,9 +14543,66 @@ impl AgentOrchestrator {
                     .broadcast_tx
                     .send(DaemonBroadcast::ScheduleDeleted(hb_id));
             }
+            self.broadcast_settled_provider_subagents(agent_id, settled_subs)
+                .await;
+            if let Some(ref parent_id) = existing.as_ref().and_then(|a| a.parent_agent_id.clone())
+                && let Some(timers) = self.conditional_timers().await
+            {
+                let all_settled = self.are_all_subagents_settled_async(parent_id).await;
+                timers.notify_subagent_settled(parent_id, all_settled).await;
+            }
+            if let Some(ref ws_id) = parent_ws_id
+                && let Some(timers) = self.conditional_timers().await
+            {
+                timers.notify_workspace_peer_settled(ws_id, agent_id).await;
+            }
+            self.roster_states.write().await.remove(agent_id);
+            self.injected_rule_hashes.write().await.remove(agent_id);
+
+            // 4. Resolve managed children BEFORE checking `still_used_wt` and tearing down any
+            //    isolated worktree so child shims release directory handles first and `still_used_wt`
+            //    sees archived same-workspace children accurately (keeping isolated-worktree /
+            //    open-tab children as `SessionTier::Subagent` without promoting via `detach_agent`).
+            for child in children {
+                let cross_ws = parent_ws_id
+                    .as_deref()
+                    .is_some_and(|pws| pws != child.workspace_id);
+                let has_open_tab = child
+                    .labels
+                    .iter()
+                    .any(|(k, v)| k.starts_with("orbit.open_tab.") && v == "true");
+                if !cross_ws && !has_open_tab {
+                    let _ = self.archive_agent(&child.agent_id).await;
+                }
+            }
+
+            let aid_post = agent_id.to_string();
+            let (updated_opt, still_used_wt) = self
+                .try_store(move |s| -> anyhow::Result<_> {
+                    let updated = s.get_agent(&aid_post).ok().flatten();
+                    let still_used = if let Some(ref ag) = updated
+                        && ag.labels.contains_key("orbit.worktree_source_cwd")
+                    {
+                        s.list_agents_filtered(None, false, true, None)
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|a| a.cwd == ag.cwd)
+                    } else {
+                        true
+                    };
+                    Ok((updated, still_used))
+                })
+                .await?;
+            let wt_teardown_src = updated_opt
+                .as_ref()
+                .and_then(|u| u.labels.get("orbit.worktree_source_cwd").cloned())
+                .filter(|_| !still_used_wt);
             if let Some(ref ag) = existing {
                 let hooks = Arc::clone(&self.hooks);
-                let cwd_hook = PathBuf::from(&ag.cwd);
+                let cwd_hook = wt_teardown_src
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(&ag.cwd));
                 let prov_slug = ag.provider.slug().to_string();
                 let payload = serde_json::json!({
                     "event": "session_end",
@@ -14449,49 +14623,14 @@ impl AgentOrchestrator {
                         .await;
                 });
             }
-            if let Some(ref parent_id) = existing.as_ref().and_then(|a| a.parent_agent_id.clone())
-                && let Some(timers) = self.conditional_timers().await
-            {
-                let all_settled = self.are_all_subagents_settled_async(parent_id).await;
-                timers.notify_subagent_settled(parent_id, all_settled).await;
-            }
-            if let Some(ref ws_id) = parent_ws_id
-                && let Some(timers) = self.conditional_timers().await
-            {
-                timers.notify_workspace_peer_settled(ws_id, agent_id).await;
-            }
-            self.roster_states.write().await.remove(agent_id);
-            self.injected_rule_hashes.write().await.remove(agent_id);
-
-            let aid_post = agent_id.to_string();
-            let (updated_opt, still_used_wt, children) = self
-                .try_store(move |s| -> anyhow::Result<_> {
-                    let updated = s.get_agent(&aid_post).ok().flatten();
-                    let still_used = if let Some(ref ag) = updated
-                        && ag.labels.contains_key("orbit.worktree_source_cwd")
-                    {
-                        s.list_agents_filtered(None, false, true, None)
-                            .unwrap_or_default()
-                            .iter()
-                            .any(|a| a.cwd == ag.cwd)
-                    } else {
-                        true
-                    };
-                    let children = s.list_child_agents(&aid_post)?;
-                    Ok((updated, still_used, children))
-                })
-                .await?;
             if let Some(updated) = updated_opt {
-                let wt_src = updated.labels.get("orbit.worktree_source_cwd").cloned();
                 let wt_branch = updated.labels.get("orbit.worktree_branch").cloned();
                 let wt_cwd = updated.cwd.clone();
                 let _ = self
                     .broadcast_tx
                     .send(DaemonBroadcast::AgentUpdated(updated));
                 // Clean up peer-owned isolated worktree if no other active agent uses it
-                if let Some(src) = wt_src
-                    && !still_used_wt
-                {
+                if let Some(src) = wt_teardown_src {
                     teardown_and_remove_worktree(
                         Some(Path::new(&src)),
                         Path::new(&wt_cwd),
@@ -14500,22 +14639,6 @@ impl AgentOrchestrator {
                     .await;
                     self.reconcile_worktree_pool_after_archive(Path::new(&src))
                         .await;
-                }
-            }
-
-            // 4. Resolve managed children: cascade-archive same-workspace children while keeping
-            //    isolated-worktree / open-tab children as `SessionTier::Subagent` (never promoting
-            //    them into unexpected top-level Sidebar Conversations via `detach_agent`).
-            for child in children {
-                let cross_ws = parent_ws_id
-                    .as_deref()
-                    .is_some_and(|pws| pws != child.workspace_id);
-                let has_open_tab = child
-                    .labels
-                    .iter()
-                    .any(|(k, v)| k.starts_with("orbit.open_tab.") && v == "true");
-                if !cross_ws && !has_open_tab {
-                    let _ = self.archive_agent(&child.agent_id).await;
                 }
             }
             Ok(())
@@ -15336,10 +15459,8 @@ impl AgentOrchestrator {
             let id = agent_id.to_owned();
             self.try_store(move |s| s.clear_context_for_handoff(&id))
                 .await?;
-            self.last_call_prompt_occupancy
-                .write()
-                .await
-                .remove(agent_id);
+            self.record_context_telemetry(agent_id, 0, None, Utc::now().timestamp_millis())
+                .await;
         }
         self.last_compaction
             .lock()
@@ -22099,27 +22220,13 @@ impl AgentOrchestrator {
                 context_window_tokens,
             } => {
                 let recorded_at_ms = Utc::now().timestamp_millis();
-                if prompt_tokens == 0 {
-                    self.last_call_prompt_occupancy
-                        .write()
-                        .await
-                        .remove(agent_id);
-                } else {
-                    let telemetry = orbit_store::AgentContextTelemetry {
-                        prompt_tokens,
-                        context_window_tokens: context_window_tokens.filter(|&w| w > 0),
-                        recorded_at_ms,
-                    };
-                    self.last_call_prompt_occupancy
-                        .write()
-                        .await
-                        .insert(agent_id.to_string(), telemetry);
-                    let store_bg = Arc::clone(&self.store);
-                    let aid_bg = agent_id.to_string();
-                    tokio::task::spawn_blocking(move || {
-                        let _ = store_bg.upsert_agent_context_telemetry(&aid_bg, telemetry);
-                    });
-                }
+                self.record_context_telemetry(
+                    agent_id,
+                    prompt_tokens,
+                    context_window_tokens,
+                    recorded_at_ms,
+                )
+                .await;
                 return Ok(());
             }
             DriverEvent::SubagentTurnUsage {
@@ -22128,6 +22235,7 @@ impl AgentOrchestrator {
                 output_tokens,
                 cache_read_tokens,
                 cache_write_tokens,
+                last_call_prompt_tokens,
                 model,
             } => {
                 let recorded_at_ms = Utc::now().timestamp_millis();
@@ -22155,7 +22263,7 @@ impl AgentOrchestrator {
                                 cache_read_tokens,
                                 cache_write_tokens,
                             ],
-                            input_tokens.saturating_add(cache_read_tokens),
+                            last_call_prompt_tokens.unwrap_or(input_tokens),
                         );
                         let entry = orbit_protocol::UsageLedgerEntry {
                             id: format!("ul_{}", Uuid::new_v4().simple()),
@@ -22194,28 +22302,57 @@ impl AgentOrchestrator {
                     .write()
                     .await
                     .insert(agent_id.to_string());
-                let telemetry_opt =
-                    last_call_prompt_tokens
-                        .filter(|&toks| toks > 0)
-                        .map(|prompt_tokens| orbit_store::AgentContextTelemetry {
-                            prompt_tokens,
-                            context_window_tokens: context_window_tokens.filter(|&w| w > 0),
-                            recorded_at_ms,
-                        });
-                if let Some(telemetry) = telemetry_opt {
+                if let Some(prompt_tokens) = last_call_prompt_tokens.filter(|&toks| toks > 0) {
+                    self.record_context_telemetry(
+                        agent_id,
+                        prompt_tokens,
+                        context_window_tokens,
+                        recorded_at_ms,
+                    )
+                    .await;
+                } else if let Some(win) = context_window_tokens.filter(|&w| w > 0) {
+                    let prev_in_mem = self
+                        .last_call_prompt_occupancy
+                        .read()
+                        .await
+                        .get(agent_id)
+                        .copied();
+                    let aid_win = agent_id.to_string();
+                    let base = match prev_in_mem {
+                        Some(t) => t,
+                        None => self
+                            .with_store({
+                                let aid_win = aid_win.clone();
+                                move |s| s.get_agent_context_telemetry(&aid_win).ok().flatten()
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                            .unwrap_or(orbit_store::AgentContextTelemetry {
+                                prompt_tokens: 0,
+                                context_window_tokens: None,
+                                recorded_at_ms: 0,
+                            }),
+                    };
+                    let updated = orbit_store::AgentContextTelemetry {
+                        context_window_tokens: Some(win),
+                        ..base
+                    };
                     self.last_call_prompt_occupancy
                         .write()
                         .await
-                        .insert(agent_id.to_string(), telemetry);
+                        .insert(aid_win.clone(), updated);
+                    let _ = self
+                        .with_store(move |s| {
+                            let _ = s.upsert_agent_context_telemetry(&aid_win, updated);
+                        })
+                        .await;
                 }
                 let store_bg = Arc::clone(&self.store);
                 let aid_bg = agent_id.to_string();
                 let home = self.home_dir.clone();
                 let broadcast = self.broadcast_tx.clone();
                 tokio::task::spawn_blocking(move || {
-                    if let Some(telemetry) = telemetry_opt {
-                        let _ = store_bg.upsert_agent_context_telemetry(&aid_bg, telemetry);
-                    }
                     if let Ok(Some(ag)) = store_bg.get_agent(&aid_bg) {
                         let provider_slug = ag.provider.slug().to_string();
                         let effective_model = model
@@ -23745,31 +23882,52 @@ impl AgentOrchestrator {
                 self.turn_usage_recorded.write().await.remove(agent_id);
                 self.keep_awake
                     .notify_agent_status(agent_id, &AgentStatus::Closed);
+                let subagent_terminal = if code.is_some_and(|c| c != 0) {
+                    orbit_protocol::ProviderSubagentStatus::Failed
+                } else {
+                    orbit_protocol::ProviderSubagentStatus::Completed
+                };
                 let aid_ex = agent_id.to_string();
-                if let Ok(Some(ag)) = self
-                    .try_store(move |s| -> anyhow::Result<Option<AgentSummary>> {
+                if let Ok((ag_opt, settled_subs)) = self
+                    .try_store(move |s| -> anyhow::Result<_> {
+                        if let Ok(stale_bg) = s.list_running_background_tool_calls(&aid_ex)
+                            && !stale_bg.is_empty()
+                        {
+                            let settlements: Vec<(String, ToolCallStatus)> = stale_bg
+                                .into_iter()
+                                .map(|(cid, _, _)| (cid, ToolCallStatus::Failed))
+                                .collect();
+                            let _ = s.settle_timeline_tool_calls_in_place(&aid_ex, &settlements);
+                        }
+                        let settled_subs = s
+                            .settle_running_provider_subagents_for_agent(&aid_ex, subagent_terminal)
+                            .unwrap_or_default();
                         let _ = Self::clear_permission_attention_in_store(s, &aid_ex);
                         let _ = s.clear_pending_permission_requests_for_agent(&aid_ex);
-                        Ok(s.get_agent(&aid_ex)?)
+                        Ok((s.get_agent(&aid_ex)?, settled_subs))
                     })
                     .await
                 {
-                    let prov_slug = ag.provider.slug().to_string();
-                    let payload = serde_json::json!({
-                        "event": "session_end",
-                        "agent_id": agent_id,
-                        "workspace_id": &ag.workspace_id,
-                        "cwd": &ag.cwd,
-                        "provider": &prov_slug,
-                        "reason": "exited",
-                        "exit_code": code,
-                    });
-                    let _ = self.hooks.dispatch_event_async_with_targets(
-                        orbit_protocol::HookEventKind::SessionEnd,
-                        Some(PathBuf::from(&ag.cwd)),
-                        vec![prov_slug],
-                        payload,
-                    );
+                    self.broadcast_settled_provider_subagents(agent_id, settled_subs)
+                        .await;
+                    if let Some(ag) = ag_opt {
+                        let prov_slug = ag.provider.slug().to_string();
+                        let payload = serde_json::json!({
+                            "event": "session_end",
+                            "agent_id": agent_id,
+                            "workspace_id": &ag.workspace_id,
+                            "cwd": &ag.cwd,
+                            "provider": &prov_slug,
+                            "reason": "exited",
+                            "exit_code": code,
+                        });
+                        let _ = self.hooks.dispatch_event_async_with_targets(
+                            orbit_protocol::HookEventKind::SessionEnd,
+                            Some(PathBuf::from(&ag.cwd)),
+                            vec![prov_slug],
+                            payload,
+                        );
+                    }
                 }
                 should_check_auto_archive = true;
                 TimelinePayload::StatusChanged {

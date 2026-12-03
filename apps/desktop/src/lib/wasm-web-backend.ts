@@ -448,6 +448,28 @@ export class WasmWebBackend implements OrbitTransportBackend {
               cwd: String(cwd),
             });
           }
+          if (
+            msg.op === "provider_subagents_snapshot" ||
+            msg.op === "provider_subagent_updated"
+          ) {
+            const parentAgentId =
+              msg.op === "provider_subagents_snapshot"
+                ? typeof msg.parent_agent_id === "string"
+                  ? msg.parent_agent_id
+                  : ""
+                : typeof (msg.subagent as { parent_agent_id?: unknown } | undefined)
+                      ?.parent_agent_id === "string"
+                  ? ((msg.subagent as { parent_agent_id: string }).parent_agent_id)
+                  : "";
+            if (parentAgentId) {
+              this.handler?.({
+                kind: "timeline_changed",
+                revision: ++this.revision,
+                host_id: h.profile.host_id,
+                agent_id: parentAgentId,
+              });
+            }
+          }
           if (changed != null) this.notify(h, changed);
           const req = msg.request_id && h.pending.get(msg.request_id);
           if (req && msg.request_id) {
@@ -521,9 +543,14 @@ export class WasmWebBackend implements OrbitTransportBackend {
       "list_models",
       "list_provider_models",
       "list_pending_permissions",
+      "list_conditional_timers",
       "list_goal_runs",
     ])
-      this.send(h, { op, request_id: crypto.randomUUID() });
+      this.send(h, {
+        op,
+        ...(op === "list_conditional_timers" ? { include_resolved: true } : {}),
+        request_id: crypto.randomUUID(),
+      });
   }
   private async timeline(h: Host, id: string) {
     h.subscriptions.add(id);
@@ -1200,6 +1227,30 @@ export class WasmWebBackend implements OrbitTransportBackend {
           append_to_workspace_board: Boolean(a.appendToWorkspaceBoard),
         });
         return;
+      }
+      case "get_usage_insights": {
+        const days = Math.min(90, Math.max(1, Math.floor(Number(a.days ?? 7)) || 7));
+        const reply = await this.rpc(h, "get_usage_insights", { days }, 15000);
+        return reply.snapshot;
+      }
+      case "get_context_occupancy": {
+        if (agent.startsWith("opt_")) {
+          return {
+            agent_id: agent,
+            model: "",
+            context_window_tokens: 0,
+            total_used_tokens: 0,
+            occupancy_percent: 0,
+            segments: [],
+          };
+        }
+        const reply = await this.rpc(
+          h,
+          "get_context_occupancy",
+          { agent_id: agent },
+          15000,
+        );
+        return reply.breakdown;
       }
       case "list_personal_agent_activity": {
         const reply = await this.rpc(h, "list_personal_agent_activity", {

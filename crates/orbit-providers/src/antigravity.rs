@@ -1627,19 +1627,9 @@ async fn run_agy_actor_with_readiness(
     let historical_bg_deltas = transcript_monitor.sync_silent_with_bg_tasks();
     transcript_monitor.clear_committed_planner_texts();
     transcript_monitor.discard_historical_usage();
-    if let Some(Some(prompt_tokens)) = transcript_monitor.take_live_context_update() {
-        let _ = evt_tx
-            .send(DriverEvent::ContextTelemetry {
-                prompt_tokens,
-                context_window_tokens: agy_context_window_for_model(
-                    transcript_monitor
-                        .observed_model
-                        .as_deref()
-                        .or(current_base_model.as_deref()),
-                ),
-            })
-            .await;
-    }
+    transcript_monitor
+        .emit_live_context_telemetry(current_base_model.as_deref(), &evt_tx)
+        .await;
     let mut wakeup_tools = WakeupToolRegistry::with_data_dir(agy_data_dir.clone());
     let mut bg_tracker = BackgroundTaskTracker::default();
     struct HistoricalBgStart {
@@ -1938,6 +1928,7 @@ async fn run_agy_actor_with_readiness(
             &mut consecutive_self_heals,
             cancelling_active_turn,
             user_interrupted,
+            current_base_model.as_deref(),
             &evt_tx,
         )
         .await
@@ -5672,6 +5663,12 @@ async fn run_agy_actor_with_readiness(
                                     // capturing any newly spawned/completed background task IDs.
                                     let (bg_deltas, committed_texts) =
                                         transcript_monitor.sync_silent_for_turn_end();
+                                    transcript_monitor
+                                        .emit_live_context_telemetry(
+                                            current_base_model.as_deref(),
+                                            &evt_tx,
+                                        )
+                                        .await;
                                     if !is_unexecuted_busy_error {
                                         transcript_monitor.emit_pending_usage(&evt_tx).await;
                                     }
@@ -6458,6 +6455,7 @@ async fn run_agy_actor_with_readiness(
                     &mut consecutive_self_heals,
                     cancelling_active_turn,
                     user_interrupted,
+                    current_base_model.as_deref(),
                     &evt_tx,
                 )
                 .await
@@ -6522,6 +6520,7 @@ async fn run_agy_actor_with_readiness(
                     &mut consecutive_self_heals,
                     cancelling_active_turn,
                     user_interrupted,
+                    current_base_model.as_deref(),
                     &evt_tx,
                 )
                 .await
@@ -6572,6 +6571,9 @@ async fn run_agy_actor_with_readiness(
                 wakeup_tools.clear_replay_generation();
                 finalize_agy_stream_segments(&mut seg_state, &evt_tx).await;
                 let (bg_deltas, committed_texts) = transcript_monitor.sync_silent_for_turn_end();
+                transcript_monitor
+                    .emit_live_context_telemetry(current_base_model.as_deref(), &evt_tx)
+                    .await;
                 transcript_monitor.emit_pending_usage(&evt_tx).await;
                 current_turn_user_prompt = None;
                 let timed_out_partial = pending_cancelled_partial_reply.take();
@@ -7870,6 +7872,7 @@ async fn run_agy_maintenance_pass(
     consecutive_self_heals: &mut u32,
     cancelling_active_turn: bool,
     user_interrupted: bool,
+    current_base_model: Option<&str>,
     evt_tx: &mpsc::Sender<DriverEvent>,
 ) -> Result<(), ()> {
     // Poll native Antigravity subagent transcripts for read-only Subagents Track timelines.
@@ -7891,7 +7894,7 @@ async fn run_agy_maintenance_pass(
         if active_turn_id.is_some() {
             let bg_deltas = transcript_monitor.poll_foreground_bg_deltas();
             transcript_monitor
-                .emit_live_context_telemetry(None, evt_tx)
+                .emit_live_context_telemetry(current_base_model, evt_tx)
                 .await;
             let had_wakeup_activity = bg_deltas
                 .iter()
@@ -8084,7 +8087,7 @@ async fn run_agy_maintenance_pass(
         } else {
             let wake_steps = transcript_monitor.poll_post_turn_wakeup();
             transcript_monitor
-                .emit_live_context_telemetry(None, evt_tx)
+                .emit_live_context_telemetry(current_base_model, evt_tx)
                 .await;
             for wake_ev in wake_steps {
                 match wake_ev {
@@ -13775,7 +13778,9 @@ struct AgyTurnUsageAccumulator {
 
 fn agy_context_window_for_model(model: Option<&str>) -> Option<u64> {
     let m = model.unwrap_or("").trim().to_ascii_lowercase();
-    if m.is_empty() || m.contains("gemini") {
+    if m.is_empty() {
+        None
+    } else if m.contains("gemini") {
         if m.contains("1m") || m.contains("[1m]") {
             Some(1_000_000)
         } else {
@@ -14046,6 +14051,7 @@ impl AgyTranscriptMonitor {
             output_tokens: usage.output_tokens,
             cache_read_tokens: usage.cache_read_tokens,
             cache_write_tokens: usage.cache_write_tokens,
+            last_call_prompt_tokens: usage.last_call_prompt_tokens,
             model,
         })
     }

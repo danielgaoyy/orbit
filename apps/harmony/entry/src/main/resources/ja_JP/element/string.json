@@ -25,6 +25,10 @@
       "value": "%s を閉じる"
     },
     {
+      "name": "a11y_context_occupancy",
+      "value": "コンテキストウィンドウ %d%% 使用中"
+    },
+    {
       "name": "a11y_exec_env_local",
       "value": "実行環境：ローカル"
     },
@@ -39,6 +43,10 @@
     {
       "name": "a11y_fast_mode_on",
       "value": "高速モード：オン"
+    },
+    {
+      "name": "a11y_hide_line_numbers",
+      "value": "行番号を非表示"
     },
     {
       "name": "a11y_move_queued_prompt_down",
@@ -79,6 +87,18 @@
     {
       "name": "a11y_scroll_latest_streaming",
       "value": "最新のストリーミング出力へ移動"
+    },
+    {
+      "name": "a11y_show_line_numbers",
+      "value": "行番号を表示"
+    },
+    {
+      "name": "a11y_stage_host",
+      "value": "ホスト：%s"
+    },
+    {
+      "name": "a11y_stage_project",
+      "value": "プロジェクト：%s"
     },
     {
       "name": "a11y_stop_agent",
@@ -1553,6 +1573,10 @@
       "value": "不在の間：%d 件の判断を自動処理"
     },
     {
+      "name": "code_block_line_count",
+      "value": "%d 行"
+    },
+    {
       "name": "common_actionFailed",
       "value": "操作に失敗しました。もう一度お試しください。"
     },
@@ -1847,6 +1871,70 @@
     {
       "name": "conn_state_ssh_tunnel",
       "value": "SSH トンネル"
+    },
+    {
+      "name": "context_compact_failed_toast",
+      "value": "コンテキストの圧縮に失敗しました"
+    },
+    {
+      "name": "context_compact_resolve_approval_toast",
+      "value": "コンテキストを圧縮する前に保留中の承認を処理してください"
+    },
+    {
+      "name": "context_compacting_toast",
+      "value": "コンテキストを圧縮中…"
+    },
+    {
+      "name": "context_occupancy_compact",
+      "value": "/compact で圧縮"
+    },
+    {
+      "name": "context_occupancy_compact_now",
+      "value": "今すぐ /compact で圧縮"
+    },
+    {
+      "name": "context_occupancy_compacting",
+      "value": "圧縮中…"
+    },
+    {
+      "name": "context_occupancy_title",
+      "value": "コンテキストウィンドウ"
+    },
+    {
+      "name": "context_occupancy_tokens_ratio",
+      "value": "%1$s / %2$s トークン"
+    },
+    {
+      "name": "context_seg_free",
+      "value": "空き"
+    },
+    {
+      "name": "context_seg_history",
+      "value": "会話履歴"
+    },
+    {
+      "name": "context_seg_instructions",
+      "value": "プロジェクト指示"
+    },
+    {
+      "name": "context_seg_reasoning",
+      "value": "思考"
+    },
+    {
+      "name": "context_seg_rules",
+      "value": "ルール"
+    },
+    {
+      "name": "context_seg_skills",
+      "value": "スキル"
+    },
+    {
+      "name": "context_seg_system_tools",
+      "value": "システムとツール"
+    },
+    {
+      "name": "context_seg_tool_outputs",
+      "value": "ツール出力"
     },
     {
       "name": "decision_custom_answer_placeholder",
@@ -2615,6 +2703,10 @@
     {
       "name": "math_block_label",
       "value": "数式"
+    },
+    {
+      "name": "math_complex_formula",
+      "value": "複雑な数式"
     },
     {
       "name": "model_picker_refresh_a11y",
@@ -4541,8 +4633,16 @@
       "value": "%d 件のタイマー待機中"
     },
     {
+      "name": "stage_browse_directories",
+      "value": "ディレクトリを参照…"
+    },
+    {
       "name": "stage_context_compacted",
       "value": "コンテキストを圧縮しました"
+    },
+    {
+      "name": "stage_copied_link",
+      "value": "リンクをコピーしました"
     },
     {
       "name": "stage_copied_prompt",
@@ -4567,6 +4667,22 @@
     {
       "name": "stage_delivery_settled",
       "value": "完了"
+    },
+    {
+      "name": "stage_discover_local_daemon",
+      "value": "ローカルデーモンを検出"
+    },
+    {
+      "name": "stage_exec_env_header",
+      "value": "実行環境"
+    },
+    {
+      "name": "stage_exec_env_local_hint",
+      "value": "現在のディレクトリ"
+    },
+    {
+      "name": "stage_exec_env_worktree_hint",
+      "value": "分離された Git ワークツリー"
     },
     {
       "name": "stage_failed_count_suffix",
@@ -4739,6 +4855,10 @@
     {
       "name": "stage_working",
       "value": "処理中…"
+    },
+    {
+      "name": "stage_worktree_from_branch",
+      "value": "%s からのワークツリー"
     },
     {
       "name": "store_failedRenameProject",

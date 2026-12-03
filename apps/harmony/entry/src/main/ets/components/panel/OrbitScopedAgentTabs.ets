@@ -3,6 +3,7 @@ import {
   BriefingWorkerDto,
   PersonalAgentBriefingDto,
   TimelineItemDto,
+  nonBlankPath,
   orbitTextHashSig
 } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
@@ -207,12 +208,16 @@ struct OrbitScopedTimelineModelCard {
           if (this.item.blocks.length > 0) {
             RichMarkdownView({
               modelBlocks: this.item.blocks,
-              fallbackText: this.item.rawText
+              fallbackText: this.item.rawText,
+              hostId: this.hostId,
+              cwd: this.cwd
             })
           } else {
             RichMarkdownView({
               blocks: this.store.parseMarkdownBlocksForPreview(this.item.rawText),
-              fallbackText: this.item.rawText
+              fallbackText: this.item.rawText,
+              hostId: this.hostId,
+              cwd: this.cwd
             })
           }
         } else {
@@ -407,6 +412,33 @@ export struct OrbitScopedSubagentTabView {
     return '';
   }
 
+  private get effectiveScopedCwd(): string {
+    const tabCwd = nonBlankPath(this.tab.cwd);
+    if (tabCwd.length > 0) {
+      return tabCwd;
+    }
+    if (this.boundSession !== null && this.boundSession.agent !== null) {
+      const sessCwd = nonBlankPath(this.boundSession.agent.cwd);
+      if (sessCwd.length > 0) {
+        return sessCwd;
+      }
+    }
+    const childId = this.effectiveChildAgentId;
+    if (childId !== null && this.tab.hostId.trim().length > 0) {
+      const card = this.store.findAgentCardOnHost(this.tab.hostId.trim(), childId);
+      if (card !== null && nonBlankPath(card.cwd).length > 0) {
+        return nonBlankPath(card.cwd);
+      }
+    }
+    if (this.directParentHostId.length > 0 && this.directParentAgentId.length > 0) {
+      const parentCard = this.store.findAgentCardOnHost(this.directParentHostId, this.directParentAgentId);
+      if (parentCard !== null && nonBlankPath(parentCard.cwd).length > 0) {
+        return nonBlankPath(parentCard.cwd);
+      }
+    }
+    return '';
+  }
+
   private computeTargetKey(): string {
     return encodeSidePanelKeyTuple([
       'subagent',
@@ -546,7 +578,7 @@ export struct OrbitScopedSubagentTabView {
           renderMarkdown: true,
           hostId: this.tab.hostId,
           agentId: this.effectiveChildAgentId ?? (this.tab.agentId ?? ''),
-          cwd: this.tab.cwd ?? ''
+          cwd: this.effectiveScopedCwd
         })
       } else {
         List({ space: OrbitTokens.SPACE_SM }) {
@@ -569,7 +601,11 @@ export struct OrbitScopedSubagentTabView {
                       blocks: (item.blocks !== undefined && item.blocks.length > 0)
                         ? item.blocks
                         : this.store.parseMarkdownBlocksForPreview(item.text ?? ''),
-                      fallbackText: item.text ?? ''
+                      fallbackText: item.text ?? '',
+                      hostId: this.effectiveProviderSubagentId !== null
+                        ? this.directParentHostId
+                        : this.tab.hostId,
+                      cwd: this.effectiveScopedCwd
                     })
                   } else {
                     Text(summarizeScopedItem(item))
@@ -685,6 +721,28 @@ export struct OrbitScopedPeerTabView {
     return encodeSidePanelKeyTuple(['peer', this.scopeKey, this.tab.tabId, this.tab.hostId, this.tab.agentId ?? '']);
   }
 
+  private get effectiveScopedCwd(): string {
+    const tabCwd = nonBlankPath(this.tab.cwd);
+    if (tabCwd.length > 0) {
+      return tabCwd;
+    }
+    if (this.boundSession !== null && this.boundSession.agent !== null) {
+      const sessCwd = nonBlankPath(this.boundSession.agent.cwd);
+      if (sessCwd.length > 0) {
+        return sessCwd;
+      }
+    }
+    const host = this.tab.hostId.trim();
+    const agent = this.tab.agentId !== null ? this.tab.agentId.trim() : '';
+    if (host.length > 0 && agent.length > 0) {
+      const card = this.store.findAgentCardOnHost(host, agent);
+      if (card !== null && nonBlankPath(card.cwd).length > 0) {
+        return nonBlankPath(card.cwd);
+      }
+    }
+    return '';
+  }
+
   private rebindPeer(): void {
     // Increment generation FIRST and clear stale draft & session before early return (P1-1).
     this.loadSeq += 1;
@@ -775,7 +833,7 @@ export struct OrbitScopedPeerTabView {
           renderMarkdown: true,
           hostId: this.tab.hostId,
           agentId: this.tab.agentId ?? '',
-          cwd: this.tab.cwd ?? ''
+          cwd: this.effectiveScopedCwd
         })
       }
 

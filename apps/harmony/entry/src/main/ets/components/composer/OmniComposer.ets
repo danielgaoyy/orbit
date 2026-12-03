@@ -52,6 +52,7 @@ import {
   resolveHarmonyComposerRightAction
 } from './ComposerDispatchLogic';
 import { ComposerGoalShelf } from './ComposerGoalShelf';
+import { ContextOccupancyPill } from './ContextOccupancyPill';
 import { ModelPickerSheet, OrbitProviderBrandIcon } from './ModelPickerSheet';
 
 const MENTION_RANK_DEBOUNCE_MS: number = 80;
@@ -517,8 +518,17 @@ export struct OmniComposer {
     const before = text.substring(0, trig.startIndex);
     const after = text.substring(trig.endIndex).trimStart();
     const cleaned = `${before}${after}`.trimStart();
+    const nextCaret = cleaned.length;
     this.store.composerText = cleaned;
-    this.caretOffset = cleaned.length;
+    this.caretOffset = nextCaret;
+    this.caretState = {
+      caretOffset: nextCaret,
+      selectionStart: nextCaret,
+      selectionEnd: nextCaret,
+      prevSelectionStart: nextCaret,
+      prevSelectionEnd: nextCaret,
+      hasUnconsumedSelection: false
+    };
     this.dismissedTriggerToken = '';
     this.store.executeSlashCommand(cmd);
   }
@@ -532,8 +542,17 @@ export struct OmniComposer {
     const after = text.substring(trig.endIndex);
     const token = candidate.token_label;
     const nextText = `${before}${token} ${after}`;
+    const nextCaret = before.length + token.length + 1;
     this.store.composerText = nextText;
-    this.caretOffset = before.length + token.length + 1;
+    this.caretOffset = nextCaret;
+    this.caretState = {
+      caretOffset: nextCaret,
+      selectionStart: nextCaret,
+      selectionEnd: nextCaret,
+      prevSelectionStart: nextCaret,
+      prevSelectionEnd: nextCaret,
+      hasUnconsumedSelection: false
+    };
     this.dismissedTriggerToken = '';
     this.debouncedMentionCandidates = [];
     if (candidate.kind === 'git_diff') {
@@ -1941,6 +1960,10 @@ export struct OmniComposer {
           .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
           .layoutWeight(1)
           .clip(true)
+
+          if (!this.store.isNewSessionDraft && this.store.selectedAgentId.length > 0) {
+            ContextOccupancyPill()
+          }
 
           // Fast Mode Toggle Button (Desktop parity: hidden for Gemini/Antigravity & unsupported models)
           if (this.store.currentModelSupportsFastMode() || this.store.composerFastMode) {

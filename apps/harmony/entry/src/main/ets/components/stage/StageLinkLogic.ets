@@ -341,7 +341,7 @@ export function resolveStageFileLinkPath(
     candidate = candidate.substring(2);
   }
 
-  const cleanCwd = normalizeSlashes(activeCwd).replace(/\/+$/, '');
+  const cleanCwd = (activeCwd.trim().length > 0 ? activeCwd.replace(/\\/g, '/') : '').replace(/\/+$/, '');
   if (cleanCwd.length > 0 && cleanCwd !== '~' && candidate.startsWith(`${cleanCwd}/`)) {
     candidate = candidate.substring(cleanCwd.length + 1);
   }

@@ -113,6 +113,7 @@ use tauri::{
 struct DesktopAppState {
     core: Arc<OrbitAppCore>,
     window_terminal_subs: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    window_theme_override: Mutex<Option<tauri::Theme>>,
 }
 
 impl DesktopAppState {
@@ -120,6 +121,7 @@ impl DesktopAppState {
         Self {
             core,
             window_terminal_subs: Arc::new(Mutex::new(HashMap::new())),
+            window_theme_override: Mutex::new(None),
         }
     }
 
@@ -592,12 +594,15 @@ fn on_network_changed(state: State<'_, DesktopAppState>) {
 }
 
 #[tauri::command]
-fn set_window_theme(app: AppHandle, theme: Option<String>) {
+fn set_window_theme(app: AppHandle, state: State<'_, DesktopAppState>, theme: Option<String>) {
     let target = match theme.as_deref() {
         Some("dark") => Some(tauri::Theme::Dark),
         Some("light") => Some(tauri::Theme::Light),
         _ => None,
     };
+    if let Ok(mut guard) = state.window_theme_override.lock() {
+        *guard = target;
+    }
     for win in app.webview_windows().values() {
         let _ = win.set_theme(target);
     }
@@ -2691,8 +2696,14 @@ async fn open_detached_terminal_window(
 
     let app_url =
         build_detached_terminal_url(trimmed_host, trimmed_tid, &effective_title, cwd.as_deref());
+    let explicit_theme = state
+        .window_theme_override
+        .lock()
+        .ok()
+        .and_then(|guard| *guard);
     let builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(PathBuf::from(app_url)))
         .title(&effective_title)
+        .theme(explicit_theme)
         .inner_size(860.0, 540.0)
         .min_inner_size(460.0, 300.0);
 

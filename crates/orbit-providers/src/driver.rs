@@ -7582,6 +7582,8 @@ pub enum DriverEvent {
         output_tokens: u64,
         cache_read_tokens: u64,
         cache_write_tokens: u64,
+        #[serde(default)]
+        last_call_prompt_tokens: Option<u64>,
         model: Option<String>,
     },
     /// Authoritative delivery lifecycle transition for queued/dispatched/settled/dropped

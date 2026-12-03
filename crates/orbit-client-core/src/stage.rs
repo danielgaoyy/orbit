@@ -816,13 +816,44 @@ pub fn strip_workspace_prefix(file_path: &str, cwd: Option<&str>) -> String {
     if file_path.is_empty() {
         return String::new();
     }
-    let clean_cwd = cwd.unwrap_or("").trim_end_matches('/');
+    let Some(raw_cwd) = cwd else {
+        return file_path.to_string();
+    };
+    let clean_cwd = raw_cwd.trim_end_matches('/');
     if !clean_cwd.is_empty()
         && clean_cwd != "~"
         && let Some(rest) = file_path.strip_prefix(clean_cwd)
         && let Some(rel) = rest.strip_prefix('/')
     {
         return rel.to_string();
+    }
+    if raw_cwd.contains('\\')
+        || file_path.contains('\\')
+        || crate::sidebar::is_windows_style_path(raw_cwd)
+        || crate::sidebar::is_windows_style_path(file_path)
+    {
+        let norm_cwd = crate::sidebar::normalize_project_path(raw_cwd);
+        let norm_file = if crate::sidebar::is_windows_style_path(file_path) {
+            crate::viewmodel::normalize_cwd_trim(file_path)
+        } else {
+            crate::viewmodel::collapse_forward_slashes(&file_path.replace('\\', "/"))
+                .trim_end_matches('/')
+                .to_string()
+        };
+        if !norm_cwd.is_empty() && norm_cwd != "~" && norm_cwd != "/" && norm_cwd != "//" {
+            let trimmed_cwd = norm_cwd.trim_end_matches('/');
+            if !trimmed_cwd.is_empty()
+                && let Some(rest) = norm_file.strip_prefix(trimmed_cwd)
+                && let Some(rel) = rest.strip_prefix('/')
+            {
+                return rel.to_string();
+            }
+        }
+        if crate::sidebar::is_windows_style_path(raw_cwd)
+            || crate::sidebar::is_windows_style_path(file_path)
+        {
+            return norm_file;
+        }
     }
     file_path.to_string()
 }
@@ -6508,8 +6539,19 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
         }
     }
 
+    let parent_inactive = current_agent.is_some_and(|ag| {
+        ag.archived_at_rfc3339.is_some()
+            || matches!(
+                ag.status,
+                orbit_protocol::AgentStatus::Closed | orbit_protocol::AgentStatus::Error { .. }
+            )
+    });
+
     for ps in provider_subagents {
+        let stale_running_on_inactive_parent =
+            ps.status == ProviderSubagentStatus::Running && parent_inactive;
         let status = match ps.status {
+            ProviderSubagentStatus::Running if parent_inactive => ToolCallStatus::Completed,
             ProviderSubagentStatus::Running => ToolCallStatus::Running,
             ProviderSubagentStatus::Completed => ToolCallStatus::Completed,
             ProviderSubagentStatus::Failed | ProviderSubagentStatus::Canceled => {
@@ -6550,11 +6592,17 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
         {
             // A failed `invoke_subagent` tool call never spawned a live subagent; do not let
             // a stale persisted `Running` provider descriptor override the terminal failure.
+            // Likewise, ignore `ProviderSubagentStatus::Running` when the owning parent session
+            // is archived, Closed, or in Error.
             let preserve_failed_launch = existing.status == ToolCallStatus::Failed
-                && status == ToolCallStatus::Running
+                && ps.status == ProviderSubagentStatus::Running
                 && existing.child_agent_id.as_deref() == Some(ps.subagent_id.as_str())
                 && !host_agent_ids.contains(ps.subagent_id.as_str());
-            if !preserve_failed_launch {
+            if stale_running_on_inactive_parent {
+                if existing.status == ToolCallStatus::Running {
+                    existing.status = ToolCallStatus::Completed;
+                }
+            } else if !preserve_failed_launch {
                 existing.status = status;
             }
             existing.provider_subagent_id = Some(ps.subagent_id.clone());
@@ -10804,5 +10852,132 @@ Log: file:///tmp/spoofed.log\n";
         assert_eq!(turn.footer_reply_text.as_deref(), Some("Final reply text"));
         assert_eq!(turn.effective_work_duration_ms, Some(3_500));
         assert_eq!(resolve_active_turn_key(&[turn], None, &[], &[]), None);
+    }
+
+    #[test]
+    fn strip_workspace_prefix_handles_windows_paths_and_worktrees() {
+        assert_eq!(
+            strip_workspace_prefix(
+                r"C:\Users\alice\workspace\my-app\src\main.rs",
+                Some(r"C:\Users\alice\workspace\my-app"),
+            ),
+            "src/main.rs"
+        );
+        assert_eq!(
+            strip_workspace_prefix(
+                r"\\?\C:\Users\alice\workspace\my-app\src\lib.rs",
+                Some(r"C:\Users\alice\workspace\my-app\"),
+            ),
+            "src/lib.rs"
+        );
+        assert_eq!(
+            strip_workspace_prefix(
+                r"C:\Users\alice\.orbit\worktrees\my-app-feat\apps\desktop\src\App.tsx",
+                Some(r"C:\Users\alice\.orbit\worktrees\my-app-feat"),
+            ),
+            "apps/desktop/src/App.tsx"
+        );
+        assert_eq!(
+            strip_workspace_prefix(
+                r"src\components\App.tsx",
+                Some(r"C:\Users\alice\workspace\my-app"),
+            ),
+            "src/components/App.tsx"
+        );
+    }
+
+    #[test]
+    fn derive_session_insights_ignores_running_provider_subagents_when_parent_archived_closed_or_errored()
+     {
+        use chrono::Utc;
+        use orbit_protocol::{AgentStatus, ProviderKind, SessionMode};
+
+        let now = Utc::now();
+        let ps_running = vec![ProviderSubagentDescriptor {
+            subagent_id: "ps_stale_1".into(),
+            parent_agent_id: "ag_parent".into(),
+            parent_subagent_id: None,
+            title: "Stale Researcher".into(),
+            subtitle: Some("Investigating".into()),
+            model: None,
+            status: ProviderSubagentStatus::Running,
+            created_at: now,
+            updated_at: now,
+        }];
+
+        let make_parent = |status: AgentStatus, archived: bool| AgentCardView {
+            agent_id: "ag_parent".into(),
+            workspace_id: "ws_1".into(),
+            cwd: r"C:\Users\alice\workspace\my-app".into(),
+            title: "Parent".into(),
+            provider: ProviderKind::Antigravity,
+            provider_label: "Antigravity".into(),
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::FullAccess,
+            status,
+            status_label: "Idle".into(),
+            is_running: false,
+            is_foreground_running: false,
+            is_background_waiting: false,
+            supports_fast_mode: false,
+            has_background_tasks: false,
+            has_armed_timers: false,
+            has_running_subagents: false,
+            is_awaiting_permission: false,
+            parent_agent_id: None,
+            parent_host_id: None,
+            profile_id: None,
+            background: false,
+            auto_archive: false,
+            attention: orbit_protocol::AttentionState::None,
+            archived_at_rfc3339: archived.then(|| "2026-12-03T00:00:00Z".to_string()),
+            labels: HashMap::new(),
+            latest_seq: 10,
+            created_at_rfc3339: None,
+            last_human_prompt_at_rfc3339: None,
+            updated_at_rfc3339: "2026-12-03T00:00:00Z".into(),
+            is_pinned: false,
+            seen_seq: 0,
+            read_seq: 0,
+            is_unread: false,
+            queued_prompts: Vec::new(),
+            rejected_queue_ids: Vec::new(),
+            handle: None,
+            cluster_suggestion: None,
+            worktree_branch: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        };
+
+        for parent in [
+            make_parent(AgentStatus::Idle, true),
+            make_parent(AgentStatus::Closed, false),
+            make_parent(
+                AgentStatus::Error {
+                    message: "boom".into(),
+                    recoverable: true,
+                },
+                false,
+            ),
+        ] {
+            let insights = derive_session_insights_borrowed::<TimelineItemView>(
+                &[],
+                Some(&parent.cwd),
+                Some(&parent),
+                &[],
+                &ps_running,
+            );
+            assert!(
+                insights
+                    .subagents
+                    .iter()
+                    .all(|s| s.status != ToolCallStatus::Running),
+                "stale Running provider subagent must not spin when parent is archived/closed/errored"
+            );
+        }
     }
 }

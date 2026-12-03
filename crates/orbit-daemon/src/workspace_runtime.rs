@@ -878,11 +878,33 @@ pub async fn teardown_and_remove_worktree(
             ])
             .output()
             .await;
-        if out.is_ok_and(|o| o.status.success()) {
+        if out.is_ok_and(|o| o.status.success()) && !worktree_cwd.exists() {
             return;
         }
     }
-    let _ = tokio::fs::remove_dir_all(worktree_cwd).await;
+    let max_retries = if cfg!(windows) { 5usize } else { 0usize };
+    for attempt in 0..=max_retries {
+        match tokio::fs::remove_dir_all(worktree_cwd).await {
+            Ok(()) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err)
+                if attempt < max_retries
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(32 | 33))) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+            Err(_) => break,
+        }
+    }
+    if let Some(src_repo) = source_cwd
+        && !worktree_cwd.exists()
+    {
+        let _ = git_cmd_clean(src_repo)
+            .args(["worktree", "prune"])
+            .output()
+            .await;
+    }
 }
 
 fn build_worktree_hook_env(

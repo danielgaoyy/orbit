@@ -845,7 +845,7 @@ export struct StageTurnMetaRow {
                 if (this.row.footerReplyText.length > 0) {
                   OrbitCopyIconButton({
                     content: this.row.footerReplyText,
-                    toastLabel: 'Copied reply',
+                    toastLabel: $r('app.string.stage_copied_reply'),
                     accessibilityLabel: $r('app.string.action_copy'),
                     buttonSize: 24,
                     iconSize: 14,

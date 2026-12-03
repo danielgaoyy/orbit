@@ -1,3 +1,4 @@
+import { isAgentForegroundRunning } from "../../lib/agent-status.ts";
 import { fuzzyMatch } from "../../lib/fuzzy-match.ts";
 import type {
   AgentCardView,
@@ -75,10 +76,7 @@ function projectScopeKey(hostId: string, cwd: string): string {
 function isForegroundRunning(
   agent: Pick<AgentCardView, "is_running" | "has_background_tasks" | "status_label">,
 ): boolean {
-  if (!agent.is_running || agent.has_background_tasks) return false;
-  const label = (agent.status_label || "").trim().toLowerCase();
-  if (!label) return true;
-  return !label.startsWith("waiting") && !label.startsWith("background");
+  return isAgentForegroundRunning(agent);
 }
 
 export function isSidebarAgentArchived(
@@ -208,12 +206,45 @@ export function buildRunningParentThreadKeys(
   const keys = new Set<string>();
 
   // 1. Managed child agents & provider-native subagent descriptors
-  const managedAgentsById = new Map<string, AgentCardView>();
+  const managedAgentsById = new Map<string, { hostId: string; agent: AgentCardView }>();
   const hostAgentsByKey = new Map<string, AgentCardView>();
+  const parentByKey = new Map<string, string>();
+  const addWithAncestors = (initialParentKey: string) => {
+    let cur: string | undefined = initialParentKey;
+    const visited = new Set<string>();
+    for (let depth = 0; depth < 8 && cur; depth += 1) {
+      if (visited.has(cur)) break;
+      visited.add(cur);
+      const curAgent = hostAgentsByKey.get(cur);
+      if (curAgent) {
+        const sepIdx = cur.indexOf("::");
+        const curHost = sepIdx >= 0 ? cur.slice(0, sepIdx) : "";
+        if (isSidebarAgentArchived(curHost, curAgent, archivedThreads)) break;
+      } else if (archivedThreads[cur]) {
+        break;
+      }
+      keys.add(cur);
+      cur = parentByKey.get(cur);
+    }
+  };
+
   for (const [hid, detail] of Object.entries(hostDetails)) {
     for (const ag of detail.agents) {
-      managedAgentsById.set(ag.agent_id, ag);
+      managedAgentsById.set(ag.agent_id, { hostId: hid, agent: ag });
       hostAgentsByKey.set(threadKey(hid, ag.agent_id), ag);
+      if (
+        isSubagentCard(ag) &&
+        ag.parent_agent_id &&
+        !isSidebarAgentArchived(hid, ag, archivedThreads)
+      ) {
+        const parentHostId = ag.parent_host_id?.trim() || hid;
+        parentByKey.set(threadKey(hid, ag.agent_id), threadKey(parentHostId, ag.parent_agent_id));
+      }
+    }
+  }
+
+  for (const [hid, detail] of Object.entries(hostDetails)) {
+    for (const ag of detail.agents) {
       if (
         !isSubagentCard(ag) ||
         !ag.parent_agent_id ||
@@ -222,14 +253,27 @@ export function buildRunningParentThreadKeys(
         continue;
       }
       if (isForegroundRunning(ag) || ag.is_awaiting_permission) {
-        const parentHostId = ag.parent_host_id || hid;
-        keys.add(threadKey(parentHostId, ag.parent_agent_id));
+        const parentHostId = ag.parent_host_id?.trim() || hid;
+        addWithAncestors(threadKey(parentHostId, ag.parent_agent_id));
       }
     }
     if (detail.provider_subagents) {
       for (const [parentAgentId, descriptors] of Object.entries(detail.provider_subagents)) {
         if (descriptors.some((ps) => ps.status === "running")) {
-          keys.add(threadKey(hid, parentAgentId));
+          const parentKey = threadKey(hid, parentAgentId);
+          const owningParent = hostAgentsByKey.get(parentKey) as
+            | (AgentCardView & { status?: { state: string } })
+            | undefined;
+          const owningState = owningParent?.status?.state;
+          if (
+            owningParent &&
+            (isSidebarAgentArchived(hid, owningParent, archivedThreads) ||
+              owningState === "closed" ||
+              owningState === "error")
+          ) {
+            continue;
+          }
+          addWithAncestors(parentKey);
         }
       }
     }
@@ -242,6 +286,12 @@ export function buildRunningParentThreadKeys(
     const hostId = sepIdx >= 0 ? tlKey.slice(0, sepIdx) : "";
     const agentId = sepIdx >= 0 ? tlKey.slice(sepIdx + 2) : "";
     const parentAgent = hostAgentsByKey.get(tlKey);
+    if (
+      (parentAgent && isSidebarAgentArchived(hostId, parentAgent, archivedThreads)) ||
+      archivedThreads[tlKey]
+    ) {
+      continue;
+    }
     const parentSettled = parentAgent !== undefined && !isForegroundRunning(parentAgent);
     const provList =
       hostId && agentId ? hostDetails[hostId]?.provider_subagents?.[agentId] : undefined;
@@ -252,10 +302,11 @@ export function buildRunningParentThreadKeys(
         const managedChild = managedAgentsById.get(ref.child_agent_id);
         if (managedChild) {
           if (
-            !managedChild.archived_at_rfc3339 &&
-            (isForegroundRunning(managedChild) || managedChild.is_awaiting_permission)
+            !isSidebarAgentArchived(managedChild.hostId, managedChild.agent, archivedThreads) &&
+            (isForegroundRunning(managedChild.agent) ||
+              managedChild.agent.is_awaiting_permission)
           ) {
-            keys.add(tlKey);
+            addWithAncestors(tlKey);
             break;
           }
           continue;
@@ -269,8 +320,8 @@ export function buildRunningParentThreadKeys(
       if (ref.provider_subagent_id && provList) {
         const provMatch = provList.find((ps) => ps.subagent_id === ref.provider_subagent_id);
         if (provMatch) {
-          if (provMatch.status === "running") {
-            keys.add(tlKey);
+          if (provMatch.status === "running" && !parentSettled) {
+            addWithAncestors(tlKey);
             break;
           }
           continue;
@@ -279,7 +330,7 @@ export function buildRunningParentThreadKeys(
       if (parentSettled) {
         continue;
       }
-      keys.add(tlKey);
+      addWithAncestors(tlKey);
       break;
     }
   }

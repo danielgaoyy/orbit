@@ -177,7 +177,11 @@ const hmrData = viteHot?.data;
 const initialPrefs = loadPrefs();
 const initialTheme: ThemeMode = initialPrefs.theme ?? preferenceDefaults.theme;
 const initialResolvedTheme: ResolvedTheme = resolveTheme(initialTheme);
-applyDocumentTheme(initialResolvedTheme);
+applyDocumentTheme(initialResolvedTheme, initialTheme, (fresh) => {
+  if (kernel.getState().theme === "system" && kernel.getState().resolvedTheme !== fresh) {
+    setState((s) => (s.theme === "system" ? { ...s, resolvedTheme: fresh } : s));
+  }
+});
 applyTypography(resolveTypography(initialPrefs));
 if (typeof document !== "undefined") {
   if (isMacDesktop()) {
@@ -1118,7 +1122,7 @@ if (typeof window !== "undefined" && window.matchMedia) {
   themeMediaListener = () => {
     if (kernel.getState().theme === "system") {
       const nextResolved = detectSystemTheme();
-      applyDocumentTheme(nextResolved);
+      applyDocumentTheme(nextResolved, "system");
       setState((s) => ({ ...s, resolvedTheme: nextResolved }));
     }
   };

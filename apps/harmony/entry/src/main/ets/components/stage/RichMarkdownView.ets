@@ -3,7 +3,8 @@ import { LengthMetrics } from '@kit.ArkUI';
 import {
   HighlightedLineDto,
   InlineSpanDto,
-  RichBlockDto
+  RichBlockDto,
+  nonBlankPath
 } from '../../model/OrbitTypes';
 import {
   OrbitInlineSpanModel,
@@ -34,7 +35,7 @@ import {
 const QUOTE_MENU_ID: string = 'orbit_quote';
 const QUOTE_MENU_ITEM_ID: TextMenuItemId = TextMenuItemId.of(QUOTE_MENU_ID);
 const QUOTE_TEXT_MENU_ITEM: TextMenuItem = {
-  content: 'Quote',
+  content: $r('app.string.action_quote'),
   id: QUOTE_MENU_ITEM_ID
 };
 
@@ -159,24 +160,32 @@ export struct OrbitPlainQuotableText {
 function openStageMarkdownLink(
   store: OrbitHarmonyStore,
   hostContext: common.Context | undefined,
-  href: string
+  href: string,
+  hostIdOverride: string = '',
+  cwdOverride: string = ''
 ): void {
   const target = parseStageLinkTarget(href);
   if (target === null || target.kind === 'anchor') {
     return;
   }
+  const effectiveHostId = hostIdOverride.trim().length > 0
+    ? hostIdOverride.trim()
+    : store.selectedHostId.trim();
+  const effectiveCwd = nonBlankPath(cwdOverride).length > 0
+    ? nonBlankPath(cwdOverride)
+    : nonBlankPath(store.activeCwd);
   if (target.kind === 'file') {
-    const cachedFiles = store.getCachedWorkspaceFilesForActiveCwd();
+    const cachedFiles = store.getCachedWorkspaceFilesForScope(effectiveHostId, effectiveCwd);
     const resolvedPath = resolveStageFileLinkPath(
       target.rawPath,
-      store.activeCwd,
+      effectiveCwd,
       cachedFiles
     );
     if (resolvedPath.length > 0) {
-      store.openFileExplorer(
+      store.openFileExplorerScoped(
+        effectiveHostId,
+        effectiveCwd,
         resolvedPath,
-        undefined,
-        undefined,
         target.startLine,
         target.endLine
       );
@@ -186,7 +195,7 @@ function openStageMarkdownLink(
   if (target.kind === 'external' && openExternalWebUrl(hostContext, target.url)) {
     return;
   }
-  store.copyToClipboard(href, 'Copied link');
+  store.copyToClipboard(href, $r('app.string.stage_copied_link'));
 }
 
 @ComponentV2
@@ -200,6 +209,8 @@ export struct OrbitQuotableSpanText {
   @Param colorKind: InlineDefaultColorKind = 'primary';
   @Param headingLevel: number = 0;
   @Param turnIndex: number = 0;
+  @Param hostId: string = '';
+  @Param cwd: string = '';
 
   @Local private store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
   private readonly textController: TextController = new TextController();
@@ -242,7 +253,13 @@ export struct OrbitQuotableSpanText {
   }
 
   private handleMarkdownLinkTap(href: string): void {
-    openStageMarkdownLink(this.store, this.getUIContext().getHostContext(), href);
+    openStageMarkdownLink(
+      this.store,
+      this.getUIContext().getHostContext(),
+      href,
+      this.hostId,
+      this.cwd
+    );
   }
 
   private applyStyledString(force: boolean): void {
@@ -299,6 +316,8 @@ struct MarkdownTableRowView {
   @Param colIndices: number[] = [];
   @Param colWidths: number[] = [];
   @Param alignments: string[] = [];
+  @Param hostId: string = '';
+  @Param cwd: string = '';
 
   private readonly store: OrbitHarmonyStore = OrbitHarmonyStore.getInstance();
 
@@ -346,7 +365,9 @@ struct MarkdownTableRowView {
                             openStageMarkdownLink(
                               this.store,
                               this.getUIContext().getHostContext(),
-                              sp.link_url
+                              sp.link_url,
+                              this.hostId,
+                              this.cwd
                             );
                           }
                         })
@@ -410,6 +431,8 @@ export struct MarkdownTableBox {
   @Param rowModels: OrbitTableRowModel[] = [];
   @Param contentVersion: number = 0;
   @Param alignments: string[] = [];
+  @Param hostId: string = '';
+  @Param cwd: string = '';
 
   @Computed
   get effectiveRowModels(): OrbitTableRowModel[] {
@@ -537,7 +560,9 @@ export struct MarkdownTableBox {
                   totalRows: this.effectiveRowModels.length,
                   colIndices: this.colIndices,
                   colWidths: this.colWidths,
-                  alignments: this.alignments
+                  alignments: this.alignments,
+                  hostId: this.hostId,
+                  cwd: this.cwd
                 })
               },
               (rowModel: OrbitTableRowModel, rIdx: number): string => `${rowModel.rowKey}_${rIdx}`
@@ -656,7 +681,7 @@ export struct CodeHighlightBox {
           .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted, FontWeight.Medium))
 
         if (this.displayedLineCount >= 8) {
-          Text(`${this.displayedLineCount} lines`)
+          Text($r('app.string.code_block_line_count', this.displayedLineCount))
             .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
         }
 
@@ -679,7 +704,11 @@ export struct CodeHighlightBox {
         .backgroundColor(
           this.showLineNumbers ? ORBIT_COLOR.subtleSurface : Color.Transparent
         )
-        .accessibilityText(this.showLineNumbers ? 'Hide line numbers' : 'Show line numbers')
+        .accessibilityText(
+          this.showLineNumbers
+            ? $r('app.string.a11y_hide_line_numbers')
+            : $r('app.string.a11y_show_line_numbers')
+        )
         .onClick(() => {
           this.showLineNumbers = !this.showLineNumbers;
           this.store.triggerHapticPreset('selection');
@@ -808,7 +837,11 @@ export struct OrbitMathBlockCard {
             .backgroundColor(ORBIT_COLOR.accentPrimarySoft)
             .borderRadius(999)
 
-          Text(this.block.mathTex.length > 0 ? this.block.mathTex : 'Complex formula')
+          Text(
+            this.block.mathTex.length > 0
+              ? this.block.mathTex
+              : $r('app.string.math_complex_formula')
+          )
             .attributeModifier(orbitTextMono(ORBIT_COLOR.fgSecondary))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -853,6 +886,8 @@ export struct RichMarkdownView {
   @Param blocks: RichBlockDto[] = [];
   @Param fallbackText: string = '';
   @Param turnIndex: number = 0;
+  @Param hostId: string = '';
+  @Param cwd: string = '';
 
   @Local private convertedDtoBlocks: OrbitRichBlockModel[] = [];
 
@@ -906,7 +941,9 @@ export struct RichMarkdownView {
         quoteMappings: blk.renderedQuoteMappings,
         colorKind: colorKind,
         headingLevel: headingLevel,
-        turnIndex: this.turnIndex
+        turnIndex: this.turnIndex,
+        hostId: this.hostId,
+        cwd: this.cwd
       })
     }
   }
@@ -1037,7 +1074,9 @@ export struct RichMarkdownView {
                 rows: blk.tableRowTexts,
                 rowModels: blk.tableRowModels,
                 contentVersion: blk.tableContentVersion,
-                alignments: blk.tableAlignments
+                alignments: blk.tableAlignments,
+                hostId: this.hostId,
+                cwd: this.cwd
               })
                 .margin({ top: resolveBlockTopMargin(this.activeBlocks, idx) })
             } else if (blk.kind === 'math_block') {

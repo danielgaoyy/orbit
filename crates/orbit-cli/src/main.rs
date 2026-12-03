@@ -2533,6 +2533,11 @@ fn start_cloudflare_tunnel_service(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0000_0200 | 0x0800_0000);
+    }
     let child = cmd.spawn()?;
     let _ = std::fs::write(&pid_path, format!("{}\n", child.id()));
     Ok("background process")

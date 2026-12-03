@@ -2867,6 +2867,7 @@ async fn run_codex_actor_with_readiness(
                                 m,
                                 &val["params"],
                                 &mode,
+                                active_turn_is_historical_recovery,
                                 &mut native_turn_id,
                                 &mut client_turn_id,
                                 &mut msg_accum,
@@ -3684,6 +3685,12 @@ impl CodexTurnUsageTracker {
             .or_else(|| params.get("last"))
             .and_then(CodexUsageBreakdown::from_value);
 
+        if self.prev_total.is_none()
+            && self.latest_total.is_none()
+            && let (Some(t), Some(l)) = (total, last)
+        {
+            self.prev_total = Some(t.delta_since(l));
+        }
         if let Some(l) = last {
             if l.raw_input_tokens > 0 {
                 self.last_call_prompt_tokens = Some(l.raw_input_tokens);
@@ -3818,6 +3825,7 @@ async fn handle_codex_notification(
     method: &str,
     params: &Value,
     mode: &SessionMode,
+    is_historical_recovery: bool,
     native_turn_id: &mut Option<String>,
     client_turn_id: &mut Option<String>,
     msg_accum: &mut HashMap<String, String>,
@@ -4169,7 +4177,8 @@ async fn handle_codex_notification(
             *native_turn_id = None;
             *client_turn_id = None;
             let proposed_plan = pending_proposed_plan.take();
-            if let Some(usage_evt) = usage_tracker.finalize_turn(params) {
+            let usage_evt = usage_tracker.finalize_turn(params);
+            if !is_historical_recovery && let Some(usage_evt) = usage_evt {
                 let _ = evt_tx.send(usage_evt).await;
             }
             let status_str = params
@@ -8183,5 +8192,90 @@ mod tests {
             "must send 0 fallback thread/start after resume error: {methods_fb:?}"
         );
         assert_eq!(wm_fb, 3);
+    }
+
+    #[test]
+    fn codex_usage_tracker_resume_and_reattach_turn_2_does_not_rebill_turn_1() {
+        // Fresh Turn 1: Step 1 (`total == last`), then Step 2 (`total = step1 + step2`).
+        let mut fresh_tracker = CodexTurnUsageTracker::default();
+        fresh_tracker.on_token_usage_updated(&json!({
+            "model": "gpt-5.4",
+            "tokenUsage": {
+                "modelContextWindow": 1_050_000,
+                "total": { "inputTokens": 5_000, "outputTokens": 200, "cachedInputTokens": 4_000 },
+                "last":  { "inputTokens": 5_000, "outputTokens": 200, "cachedInputTokens": 4_000 }
+            }
+        }));
+        fresh_tracker.on_token_usage_updated(&json!({
+            "tokenUsage": {
+                "total": { "inputTokens": 11_000, "outputTokens": 500, "cachedInputTokens": 9_000 },
+                "last":  { "inputTokens": 6_000,  "outputTokens": 300, "cachedInputTokens": 5_000 }
+            }
+        }));
+        match fresh_tracker
+            .finalize_turn(&json!({}))
+            .expect("turn 1 usage")
+        {
+            DriverEvent::TurnUsage {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                last_call_prompt_tokens,
+                context_window_tokens,
+                ..
+            } => {
+                assert_eq!(input_tokens, 2_000);
+                assert_eq!(output_tokens, 500);
+                assert_eq!(cache_read_tokens, 9_000);
+                assert_eq!(last_call_prompt_tokens, Some(6_000));
+                assert_eq!(context_window_tokens, Some(1_050_000));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Simulate hot-reattach or `thread/resume` starting a brand-new `CodexTurnUsageTracker`
+        // before Turn 2 while upstream `total` already carries Turn 1's cumulative (11k / 500 / 9k).
+        let mut resumed_tracker = CodexTurnUsageTracker::default();
+        // Turn 2 Step 1: last = (7k in, 300 out, 6k cached) -> total = (18k in, 800 out, 15k cached)
+        resumed_tracker.on_token_usage_updated(&json!({
+            "model": "gpt-5.4",
+            "tokenUsage": {
+                "modelContextWindow": 1_050_000,
+                "total": { "inputTokens": 18_000, "outputTokens": 800, "cachedInputTokens": 15_000 },
+                "last":  { "inputTokens": 7_000,  "outputTokens": 300, "cachedInputTokens": 6_000 }
+            }
+        }));
+        // Turn 2 Step 2: last = (8k in, 400 out, 7k cached) -> total = (26k in, 1200 out, 22k cached)
+        resumed_tracker.on_token_usage_updated(&json!({
+            "tokenUsage": {
+                "total": { "inputTokens": 26_000, "outputTokens": 1_200, "cachedInputTokens": 22_000 },
+                "last":  { "inputTokens": 8_000,  "outputTokens": 400,   "cachedInputTokens": 7_000 }
+            }
+        }));
+        // Turn 2 total delta must equal Step 1 + Step 2 ONLY:
+        // raw_input = 15_000, cache_read = 13_000 => uncached input = 2_000, output = 700.
+        match resumed_tracker
+            .finalize_turn(&json!({}))
+            .expect("turn 2 usage")
+        {
+            DriverEvent::TurnUsage {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                last_call_prompt_tokens,
+                context_window_tokens,
+                ..
+            } => {
+                assert_eq!(input_tokens, 2_000, "must not re-bill Turn 1 input tokens");
+                assert_eq!(output_tokens, 700, "must not re-bill Turn 1 output tokens");
+                assert_eq!(
+                    cache_read_tokens, 13_000,
+                    "must not re-bill Turn 1 cached tokens"
+                );
+                assert_eq!(last_call_prompt_tokens, Some(8_000));
+                assert_eq!(context_window_tokens, Some(1_050_000));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

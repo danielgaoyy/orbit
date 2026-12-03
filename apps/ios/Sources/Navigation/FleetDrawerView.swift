@@ -841,9 +841,11 @@ struct FleetDrawerView: View {
             }
             .buttonStyle(.plain)
 
-            if workspace.hasConflict {
+            let hasAwaitingPermission = workspace.conversations.contains { $0.agent.isAwaitingPermission }
+            let hasForegroundRunning = workspace.conversations.contains { $0.agent.isForegroundRunning }
+            if hasAwaitingPermission || workspace.hasConflict {
                 Circle().fill(palette.warning).frame(width: 6, height: 6)
-            } else if workspace.runningCount > 0 {
+            } else if hasForegroundRunning {
                 OrbitSpinnerRingView(color: palette.fgSecondary, size: 11)
             } else if workspace.unreadCount > 0 {
                 Circle().fill(palette.accentSky).frame(width: 5.5, height: 5.5)

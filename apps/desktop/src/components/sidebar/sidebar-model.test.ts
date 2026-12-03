@@ -502,4 +502,54 @@ describe("sidebar-model pure derivation & invariants", () => {
       ["ws_alpha", "ws_beta", "ws_empty"],
     );
   });
+
+  it("propagates multi-hop running descendants and ignores archived or closed/errored subagent lineage", () => {
+    const root = makeAgent("root_ag", "Root");
+    const mid = makeAgent("mid_ag", "Mid Subagent", {
+      parent_agent_id: "root_ag",
+      is_running: false,
+      status_label: "Idle",
+    });
+    const leafRunning = makeAgent("leaf_ag", "Leaf Subagent", {
+      parent_agent_id: "mid_ag",
+      is_running: true,
+      status_label: "Running",
+    });
+    const locallyArchivedChild = makeAgent("archived_local_child", "Archived Child", {
+      parent_agent_id: "parent_arch",
+      is_running: true,
+      status_label: "Running",
+    });
+    const erroredParent = {
+      ...makeAgent("parent_err", "Errored Parent"),
+      status: { state: "error" },
+    } as unknown as AgentCardView;
+
+    const hostDetails: Record<string, HostDetailView> = {
+      h1: {
+        agents: [root, mid, leafRunning, locallyArchivedChild, erroredParent],
+        provider_subagents: {
+          parent_err: [{ subagent_id: "ps_stale", status: "running" }],
+        },
+      } as unknown as HostDetailView,
+    };
+
+    const runningKeys = buildRunningParentThreadKeys(
+      hostDetails,
+      {
+        "h1::archived_local_child": {
+          key: "h1::archived_local_child",
+          hostId: "h1",
+          agentId: "archived_local_child",
+          archivedAtMs: 1,
+        },
+      },
+      { "h1::parent_arch": [{ child_agent_id: "archived_local_child" }] },
+    );
+
+    assert.equal(runningKeys.has("h1::mid_ag"), true);
+    assert.equal(runningKeys.has("h1::root_ag"), true);
+    assert.equal(runningKeys.has("h1::parent_arch"), false);
+    assert.equal(runningKeys.has("h1::parent_err"), false);
+  });
 });

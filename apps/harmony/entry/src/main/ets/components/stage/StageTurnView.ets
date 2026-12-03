@@ -373,7 +373,7 @@ export struct StageTurnView {
             if (this.resolvedFooter.replyText.length > 0) {
               OrbitCopyIconButton({
                 content: this.resolvedFooter.replyText,
-                toastLabel: 'Copied reply',
+                toastLabel: $r('app.string.stage_copied_reply'),
                 accessibilityLabel: $r('app.string.action_copy'),
                 buttonSize: 24,
                 iconSize: 14,

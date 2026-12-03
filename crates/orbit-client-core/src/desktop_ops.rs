@@ -1400,23 +1400,78 @@ pub struct ExternalEditorInfo {
     pub installed: bool,
 }
 
-fn binary_exists_on_path(bin: &str) -> bool {
-    let Some(path_os) = std::env::var_os("PATH") else {
-        return false;
-    };
+enum ResolvedEditorBinary {
+    Direct(PathBuf),
+    #[cfg(target_os = "windows")]
+    CmdScript(PathBuf),
+}
+
+fn resolve_binary_on_path(bin: &str) -> Option<ResolvedEditorBinary> {
+    let path_os = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_os) {
-        let candidate = dir.join(bin);
-        if candidate.is_file() {
-            return true;
-        }
         #[cfg(target_os = "windows")]
-        for ext in ["exe", "cmd", "bat"] {
-            if dir.join(format!("{bin}.{ext}")).is_file() {
-                return true;
+        {
+            let exe = dir.join(format!("{bin}.exe"));
+            if exe.is_file() {
+                return Some(ResolvedEditorBinary::Direct(exe));
+            }
+            for ext in ["cmd", "bat"] {
+                let script = dir.join(format!("{bin}.{ext}"));
+                if script.is_file() {
+                    return Some(ResolvedEditorBinary::CmdScript(script));
+                }
+            }
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                let is_script = candidate
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")
+                    });
+                return if is_script {
+                    Some(ResolvedEditorBinary::CmdScript(candidate))
+                } else {
+                    Some(ResolvedEditorBinary::Direct(candidate))
+                };
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let candidate = dir.join(bin);
+            if candidate.is_file() {
+                return Some(ResolvedEditorBinary::Direct(candidate));
             }
         }
     }
-    false
+    None
+}
+
+fn binary_exists_on_path(bin: &str) -> bool {
+    resolve_binary_on_path(bin).is_some()
+}
+
+fn try_spawn_editor_on_path<I, S>(bin: &str, args: I) -> Option<Result<(), String>>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let resolved = resolve_binary_on_path(bin)?;
+    let mut cmd = match resolved {
+        ResolvedEditorBinary::Direct(path) => headless_cmd(path),
+        #[cfg(target_os = "windows")]
+        ResolvedEditorBinary::CmdScript(script) => {
+            let mut c = headless_cmd("cmd");
+            c.arg("/C").arg(script);
+            c
+        }
+    };
+    cmd.args(args);
+    Some(
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("failed to launch {bin}: {e}")),
+    )
 }
 
 fn macos_app_exists(app_bundle: &str) -> bool {
@@ -1916,12 +1971,8 @@ pub fn open_in_external_editor(
             ExternalEditorKind::Cursor => {
                 let uri = build_remote_editor_uri(editor, remote, cwd)
                     .ok_or_else(|| "invalid remote SSH target".to_string())?;
-                if binary_exists_on_path("cursor") {
-                    Command::new("cursor")
-                        .args(["--folder-uri", &uri])
-                        .spawn()
-                        .map_err(|e| format!("failed to launch cursor: {e}"))?;
-                    return Ok(());
+                if let Some(res) = try_spawn_editor_on_path("cursor", ["--folder-uri", &uri]) {
+                    return res;
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -1937,12 +1988,8 @@ pub fn open_in_external_editor(
             ExternalEditorKind::VsCode => {
                 let uri = build_remote_editor_uri(editor, remote, cwd)
                     .ok_or_else(|| "invalid remote SSH target".to_string())?;
-                if binary_exists_on_path("code") {
-                    Command::new("code")
-                        .args(["--folder-uri", &uri])
-                        .spawn()
-                        .map_err(|e| format!("failed to launch code: {e}"))?;
-                    return Ok(());
+                if let Some(res) = try_spawn_editor_on_path("code", ["--folder-uri", &uri]) {
+                    return res;
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -1958,12 +2005,8 @@ pub fn open_in_external_editor(
             ExternalEditorKind::Zed => {
                 let uri = build_remote_editor_uri(editor, remote, cwd)
                     .ok_or_else(|| "invalid remote SSH target".to_string())?;
-                if binary_exists_on_path("zed") {
-                    Command::new("zed")
-                        .arg(&uri)
-                        .spawn()
-                        .map_err(|e| format!("failed to launch zed: {e}"))?;
-                    return Ok(());
+                if let Some(res) = try_spawn_editor_on_path("zed", [&uri]) {
+                    return res;
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -2010,12 +2053,8 @@ pub fn open_in_external_editor(
     let local_path = expand_local_tilde(cwd);
     match editor {
         ExternalEditorKind::Cursor => {
-            if binary_exists_on_path("cursor") {
-                Command::new("cursor")
-                    .arg(&local_path)
-                    .spawn()
-                    .map_err(|e| format!("failed to launch cursor: {e}"))?;
-                return Ok(());
+            if let Some(res) = try_spawn_editor_on_path("cursor", [&local_path]) {
+                return res;
             }
             #[cfg(target_os = "macos")]
             {
@@ -2030,12 +2069,8 @@ pub fn open_in_external_editor(
             Err("Cursor is not installed or not on PATH".into())
         }
         ExternalEditorKind::Zed => {
-            if binary_exists_on_path("zed") {
-                Command::new("zed")
-                    .arg(&local_path)
-                    .spawn()
-                    .map_err(|e| format!("failed to launch zed: {e}"))?;
-                return Ok(());
+            if let Some(res) = try_spawn_editor_on_path("zed", [&local_path]) {
+                return res;
             }
             #[cfg(target_os = "macos")]
             {
@@ -2050,12 +2085,8 @@ pub fn open_in_external_editor(
             Err("Zed is not installed or not on PATH".into())
         }
         ExternalEditorKind::VsCode => {
-            if binary_exists_on_path("code") {
-                Command::new("code")
-                    .arg(&local_path)
-                    .spawn()
-                    .map_err(|e| format!("failed to launch code: {e}"))?;
-                return Ok(());
+            if let Some(res) = try_spawn_editor_on_path("code", [&local_path]) {
+                return res;
             }
             #[cfg(target_os = "macos")]
             {
@@ -2094,7 +2125,7 @@ pub fn open_in_external_editor(
             }
             #[cfg(target_os = "windows")]
             {
-                Command::new("cmd")
+                headless_cmd("cmd")
                     .args(["/C", "start", "cmd"])
                     .current_dir(&local_path)
                     .spawn()

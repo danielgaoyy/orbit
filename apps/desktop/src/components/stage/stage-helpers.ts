@@ -819,35 +819,35 @@ export function extractUserPromptPresentation(
 
   working = working.replace(/^Attached image file:\s*`([^`]+)`\s*$/gm, (_, rawPath: string) => {
     sanitized = true;
-    const name = rawPath.split("/").pop() || rawPath;
+    const name = rawPath.split(/[\\/]/).pop() || rawPath;
     inferredBadges.push({ kind: "image", label: name, path: rawPath });
     return "";
   });
 
   working = working.replace(/^Attached PDF file:\s*`([^`]+)`\s*$/gm, (_, rawPath: string) => {
     sanitized = true;
-    const name = rawPath.split("/").pop() || rawPath;
+    const name = rawPath.split(/[\\/]/).pop() || rawPath;
     inferredBadges.push({ kind: "pdf", label: name, path: rawPath });
     return "";
   });
 
   working = working.replace(/^Attached audio file:\s*`([^`]+)`\s*$/gm, (_, rawPath: string) => {
     sanitized = true;
-    const name = rawPath.split("/").pop() || rawPath;
+    const name = rawPath.split(/[\\/]/).pop() || rawPath;
     inferredBadges.push({ kind: "audio", label: name, path: rawPath });
     return "";
   });
 
   working = working.replace(/^Attached video file:\s*`([^`]+)`\s*$/gm, (_, rawPath: string) => {
     sanitized = true;
-    const name = rawPath.split("/").pop() || rawPath;
+    const name = rawPath.split(/[\\/]/).pop() || rawPath;
     inferredBadges.push({ kind: "video", label: name, path: rawPath });
     return "";
   });
 
   working = working.replace(/^Attached file:\s*`([^`]+)`\s*$/gm, (_, rawPath: string) => {
     sanitized = true;
-    const name = rawPath.split("/").pop() || rawPath;
+    const name = rawPath.split(/[\\/]/).pop() || rawPath;
     inferredBadges.push({ kind: "file", label: name, path: rawPath });
     return "";
   });
@@ -857,7 +857,7 @@ export function extractUserPromptPresentation(
     const matches = Array.from(listStr.matchAll(/`@?([^`]+)`/g));
     for (const m of matches) {
       const rawPath = m[1];
-      const name = rawPath.split("/").pop() || rawPath;
+      const name = rawPath.split(/[\\/]/).pop() || rawPath;
       inferredBadges.push({ kind: "file", label: name, path: rawPath });
     }
     return "";
@@ -903,7 +903,7 @@ export function extractUserPromptPresentation(
     /^>\s*Reference\s*`([^`]+)`:\n```[\s\S]*?\n```\s*$/gm,
     (_, loc: string) => {
       sanitized = true;
-      const shortLoc = loc.split("/").pop() || loc;
+      const shortLoc = loc.split(/[\\/]/).pop() || loc;
       inferredBadges.push({ kind: "quote", label: shortLoc, path: loc });
       return "";
     },

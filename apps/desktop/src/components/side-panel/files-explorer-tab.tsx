@@ -292,29 +292,36 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
 
   const submitRename = async (oldPath: string) => {
     if (!canMutate || !hostId || !cwd || renameBusy) return;
-    const trimmed = renameValue.trim().replace(/^\/+|\/+$/g, "");
+    const normOldPath = oldPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    const trimmed = renameValue.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
     if (!trimmed) {
       cancelRename(false);
       return;
     }
-    const parentIdx = oldPath.lastIndexOf("/");
-    const parentPrefix = parentIdx >= 0 ? oldPath.slice(0, parentIdx + 1) : "";
+    const parentIdx = normOldPath.lastIndexOf("/");
+    const parentPrefix = parentIdx >= 0 ? normOldPath.slice(0, parentIdx + 1) : "";
     const newPath = trimmed.includes("/") ? trimmed : `${parentPrefix}${trimmed}`;
-    if (newPath === oldPath) {
+    if (newPath === normOldPath) {
       cancelRename(false);
       return;
     }
     setRenameBusy(true);
     setActionError(null);
     try {
-      const renamedTo = await orbitActions.renameWorkspaceEntry(hostId, cwd, oldPath, newPath);
+      const rawRenamedTo = await orbitActions.renameWorkspaceEntry(
+        hostId,
+        cwd,
+        normOldPath,
+        newPath,
+      );
+      const renamedTo = rawRenamedTo.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
       setExpandedDirs((prev) => {
         const next: Record<string, boolean> = {};
         for (const [dir, open] of Object.entries(prev)) {
-          if (dir === oldPath) {
+          if (dir === normOldPath) {
             next[renamedTo] = open;
-          } else if (dir.startsWith(`${oldPath}/`)) {
-            next[`${renamedTo}${dir.slice(oldPath.length)}`] = open;
+          } else if (dir.startsWith(`${normOldPath}/`)) {
+            next[`${renamedTo}${dir.slice(normOldPath.length)}`] = open;
           } else {
             next[dir] = open;
           }
@@ -359,7 +366,7 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
   const gitStatusMap = useMemo(() => {
     const m = new Map<string, string>();
     for (const f of gitFiles ?? []) {
-      m.set(f.path, f.status);
+      m.set(f.path.replace(/\\/g, "/"), f.status);
     }
     return m;
   }, [gitFiles]);
@@ -368,7 +375,7 @@ export const FilesExplorerTab = memo(function FilesExplorerTab({ tab }: { tab: S
   const dirtyDirs = useMemo(() => {
     const dirs = new Set<string>();
     for (const f of gitFiles ?? []) {
-      const parts = f.path.split("/");
+      const parts = f.path.replace(/\\/g, "/").split("/").filter(Boolean);
       let acc = "";
       for (let i = 0; i < parts.length - 1; i += 1) {
         acc = acc ? `${acc}/${parts[i]}` : parts[i];

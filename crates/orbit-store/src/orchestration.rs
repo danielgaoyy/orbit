@@ -1958,6 +1958,82 @@ impl OrbitStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Settle all `ProviderSubagentStatus::Running` rows belonging to `parent_agent_id` into
+    /// `terminal_status` (`Completed` / `Failed` / `Canceled`), updating `updated_at` and
+    /// returning the updated descriptors for live broadcast and conditional-timer wakeup.
+    pub fn settle_running_provider_subagents_for_agent(
+        &self,
+        parent_agent_id: &str,
+        terminal_status: ProviderSubagentStatus,
+    ) -> Result<Vec<ProviderSubagentDescriptor>, StoreError> {
+        if terminal_status == ProviderSubagentStatus::Running {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let running_rows: Vec<ProviderSubagentDescriptor> = {
+            let mut stmt = tx.prepare(
+                "SELECT parent_agent_id, subagent_id, parent_subagent_id, title, subtitle, model,
+                        status_json, created_at, updated_at
+                 FROM provider_subagents
+                 WHERE parent_agent_id = ?1
+                 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map(params![parent_agent_id], |row| {
+                let status_str: String = row.get(6)?;
+                let created_s: String = row.get(7)?;
+                let updated_s: String = row.get(8)?;
+                Ok(ProviderSubagentDescriptor {
+                    parent_agent_id: row.get(0)?,
+                    subagent_id: row.get(1)?,
+                    parent_subagent_id: row.get(2)?,
+                    title: row.get(3)?,
+                    subtitle: row.get(4)?,
+                    model: row.get(5)?,
+                    status: serde_json::from_str(&status_str)
+                        .unwrap_or(ProviderSubagentStatus::Running),
+                    created_at: parse_ts(&created_s),
+                    updated_at: parse_ts(&updated_s),
+                })
+            })?;
+            let all = rows.collect::<Result<Vec<_>, _>>()?;
+            all.into_iter()
+                .filter(|d| d.status == ProviderSubagentStatus::Running)
+                .collect()
+        };
+        if running_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let term_json = serde_json::to_string(&terminal_status)?;
+        let running_json = serde_json::to_string(&ProviderSubagentStatus::Running)?;
+        let mut settled = Vec::with_capacity(running_rows.len());
+        for mut desc in running_rows {
+            let updated = tx.execute(
+                "UPDATE provider_subagents
+                 SET status_json = ?1, updated_at = ?2
+                 WHERE parent_agent_id = ?3
+                   AND subagent_id = ?4
+                   AND (status_json = ?5 OR status_json NOT IN ('\"completed\"', '\"failed\"', '\"canceled\"'))",
+                params![
+                    &term_json,
+                    &now_str,
+                    &desc.parent_agent_id,
+                    &desc.subagent_id,
+                    &running_json,
+                ],
+            )?;
+            if updated > 0 {
+                desc.status = terminal_status;
+                desc.updated_at = now;
+                settled.push(desc);
+            }
+        }
+        tx.commit()?;
+        Ok(settled)
+    }
+
     /// Reconcile historical `provider_subagents` rows stuck in `Running` whose
     /// parent timeline shows the corresponding `ToolCall(Subagent)` launch call
     /// ended in `Failed` and no subagent timeline events were ever recorded.
@@ -2973,5 +3049,153 @@ mod tests {
             .expect("get schedule")
             .expect("schedule present");
         assert_eq!(loaded_sched.mesh_scope, sched.mesh_scope);
+    }
+
+    #[test]
+    fn settle_running_provider_subagents_updates_only_running_rows_for_parent() {
+        let store = OrbitStore::open_in_memory().expect("open store");
+        let t0 = Utc::now() - chrono::Duration::minutes(5);
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_psub".into(),
+                title: "Subagent Test".into(),
+                cwd: "/tmp/ws_psub".into(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: t0,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("upsert workspace");
+        for aid in ["ag_parent_1", "ag_parent_2"] {
+            store
+                .upsert_agent(
+                    &AgentSummary {
+                        agent_id: aid.into(),
+                        workspace_id: "ws_psub".into(),
+                        cwd: "/tmp/ws_psub".into(),
+                        title: aid.into(),
+                        provider: ProviderKind::ClaudeCode,
+                        model: None,
+                        effort: None,
+                        fast_mode: false,
+                        mode: SessionMode::Default,
+                        status: AgentStatus::Running {
+                            turn_id: "t1".into(),
+                        },
+                        parent_agent_id: None,
+                        parent_host_id: None,
+                        latest_seq: 0,
+                        timeline_epoch: 0,
+                        created_at: t0,
+                        updated_at: t0,
+                        archived_at: None,
+                        background: false,
+                        auto_archive: false,
+                        profile_id: None,
+                        labels: HashMap::new(),
+                        attention: AttentionState::None,
+                        last_activity_at: Some(t0),
+                        last_human_prompt_at: None,
+                        queued_prompts: Vec::new(),
+                        read_seq: 0,
+                        is_pinned: false,
+                        pinned_order: 0,
+                        handle: None,
+                        cluster_suggestion: None,
+                        task_summary: None,
+                        forked_from_agent_id: None,
+                        forked_at_seq: None,
+                        acp_agent_id: None,
+                    },
+                    None,
+                )
+                .expect("upsert agent");
+        }
+
+        store
+            .upsert_provider_subagent(&ProviderSubagentDescriptor {
+                subagent_id: "sub_run".into(),
+                parent_agent_id: "ag_parent_1".into(),
+                parent_subagent_id: None,
+                title: "Running worker".into(),
+                subtitle: None,
+                model: Some("claude-haiku-4-5".into()),
+                status: ProviderSubagentStatus::Running,
+                created_at: t0,
+                updated_at: t0,
+            })
+            .expect("upsert running");
+        store
+            .upsert_provider_subagent(&ProviderSubagentDescriptor {
+                subagent_id: "sub_done".into(),
+                parent_agent_id: "ag_parent_1".into(),
+                parent_subagent_id: None,
+                title: "Completed worker".into(),
+                subtitle: None,
+                model: None,
+                status: ProviderSubagentStatus::Completed,
+                created_at: t0,
+                updated_at: t0,
+            })
+            .expect("upsert completed");
+        store
+            .upsert_provider_subagent(&ProviderSubagentDescriptor {
+                subagent_id: "sub_other".into(),
+                parent_agent_id: "ag_parent_2".into(),
+                parent_subagent_id: None,
+                title: "Other parent worker".into(),
+                subtitle: None,
+                model: None,
+                status: ProviderSubagentStatus::Running,
+                created_at: t0,
+                updated_at: t0,
+            })
+            .expect("upsert other");
+
+        let settled = store
+            .settle_running_provider_subagents_for_agent(
+                "ag_parent_1",
+                ProviderSubagentStatus::Canceled,
+            )
+            .expect("settle running");
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].subagent_id, "sub_run");
+        assert_eq!(settled[0].status, ProviderSubagentStatus::Canceled);
+        assert!(settled[0].updated_at > t0);
+
+        let p1_subs = store
+            .list_provider_subagents("ag_parent_1")
+            .expect("list p1");
+        assert_eq!(p1_subs.len(), 2);
+        assert_eq!(
+            p1_subs
+                .iter()
+                .find(|s| s.subagent_id == "sub_run")
+                .map(|s| s.status),
+            Some(ProviderSubagentStatus::Canceled)
+        );
+        assert_eq!(
+            p1_subs
+                .iter()
+                .find(|s| s.subagent_id == "sub_done")
+                .map(|s| s.status),
+            Some(ProviderSubagentStatus::Completed)
+        );
+
+        let p2_subs = store
+            .list_provider_subagents("ag_parent_2")
+            .expect("list p2");
+        assert_eq!(p2_subs[0].status, ProviderSubagentStatus::Running);
     }
 }

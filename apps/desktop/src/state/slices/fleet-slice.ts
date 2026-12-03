@@ -668,30 +668,32 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
             !initialBootstrap &&
             prevBeforeFetch.fleetHydrated &&
             Boolean(prevDetail) &&
-            prevHost?.connection_state === h.connection_state;
+            prevHost?.connection_state === h.connection_state &&
+            prevHost?.daemon_version === h.daemon_version &&
+            prevHost?.agent_count === h.agent_count &&
+            prevHost?.workspace_count === h.workspace_count &&
+            prevHost?.pending_approval_count === h.pending_approval_count;
           if (canReuseHydratedDetail && prevDetail) {
-            return [h.host_id, prevDetail, false] as const;
+            return [h.host_id, null, false] as const;
           }
           const d = await orbitIpc.getHostDetail(h.host_id);
           return [h.host_id, d, true] as const;
         }),
       );
 
-      const rawDetails: Record<string, HostDetailView> = {};
+      const freshDetails: Record<string, HostDetailView> = {};
       for (const [hid, d, fetchedFresh] of detailEntries) {
-        if (d) {
-          rawDetails[hid] = d;
-          if (fetchedFresh) {
-            // Fleet reload already fetched fresh host detail for `hid`; cancel redundant
-            // same-frame per-host sync scheduled by a paired `HostChanged` notification.
-            const hGate = hostSyncGates.get(hid);
-            if (hGate && !hGate.inFlight) {
-              if (hGate.rafId !== null && typeof window !== "undefined") {
-                window.cancelAnimationFrame(hGate.rafId);
-                hGate.rafId = null;
-              }
-              hGate.queued = false;
+        if (fetchedFresh && d) {
+          freshDetails[hid] = d;
+          // Fleet reload already fetched fresh host detail for `hid`; cancel redundant
+          // same-frame per-host sync scheduled by a paired `HostChanged` notification.
+          const hGate = hostSyncGates.get(hid);
+          if (hGate && !hGate.inFlight) {
+            if (hGate.rafId !== null && typeof window !== "undefined") {
+              window.cancelAnimationFrame(hGate.rafId);
+              hGate.rafId = null;
             }
+            hGate.queued = false;
           }
         }
       }
@@ -702,23 +704,41 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
         previewTargetHostId && snap.hosts.some((h) => h.host_id === previewTargetHostId)
           ? previewTargetHostId
           : (snap.hosts[0]?.host_id ?? null);
+      const previewActiveDetail = previewActiveHostId
+        ? (freshDetails[previewActiveHostId] ?? prevSnap.hostDetails[previewActiveHostId])
+        : undefined;
       const previewNextDraftProvider = resolveAvailableDraftProvider(
-        previewActiveHostId ? rawDetails[previewActiveHostId] : undefined,
+        previewActiveDetail,
         prevSnap.draftProvider,
       );
       const shouldPersistPrefs = previewNextDraftProvider !== prevSnap.draftProvider;
 
       setState((s) => {
         const nextDetails: Record<string, HostDetailView> = {};
-        const prevDetailKeys = Object.keys(s.hostDetails);
-        const rawDetailKeys = Object.keys(rawDetails);
-        let allDetailsSame = prevDetailKeys.length === rawDetailKeys.length;
-        for (const hid of rawDetailKeys) {
+        for (const h of snap.hosts) {
+          const hid = h.host_id;
           const prevDetail = s.hostDetails[hid];
-          const stabilized = stabilizeHostDetail(prevDetail, rawDetails[hid]);
-          nextDetails[hid] = stabilized;
-          if (stabilized !== prevDetail) {
-            allDetailsSame = false;
+          if (Object.prototype.hasOwnProperty.call(freshDetails, hid)) {
+            nextDetails[hid] = stabilizeHostDetail(prevDetail, freshDetails[hid]);
+          } else if (prevDetail) {
+            nextDetails[hid] = stabilizeHostDetail(prevDetail, {
+              ...prevDetail,
+              host: h,
+            });
+          }
+        }
+        const prevDetailKeys = Object.keys(s.hostDetails);
+        const nextDetailKeys = Object.keys(nextDetails);
+        let allDetailsSame = prevDetailKeys.length === nextDetailKeys.length;
+        if (allDetailsSame) {
+          for (const hid of nextDetailKeys) {
+            if (
+              !Object.prototype.hasOwnProperty.call(s.hostDetails, hid) ||
+              nextDetails[hid] !== s.hostDetails[hid]
+            ) {
+              allDetailsSame = false;
+              break;
+            }
           }
         }
         const resolvedDetails = allDetailsSame ? s.hostDetails : nextDetails;

@@ -830,15 +830,39 @@ fn estimate_tool_detail_tokens(detail: &ToolCallDetail) -> u64 {
     }
 }
 
+fn latest_compaction_notice(events: &[TimelineEvent]) -> Option<(usize, i64)> {
+    events
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, ev)| match &ev.payload {
+            TimelinePayload::Notice { message, .. } => {
+                let lower = message.to_ascii_lowercase();
+                (lower.contains("context compacted") || lower.contains("conversation compacted"))
+                    .then_some((idx + 1, ev.timestamp.timestamp_millis()))
+            }
+            _ => None,
+        })
+}
+
 /// Estimate the just-completed turn's `(input_tokens, output_tokens)` from recent timeline events
 /// as a fallback when a provider CLI does not report native token usage telemetry.
 pub fn estimate_fallback_turn_tokens(events: &[TimelineEvent]) -> (u64, u64) {
+    let compaction_idx = latest_compaction_notice(events)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let events = &events[compaction_idx..];
     if events.is_empty() {
         return (0, 0);
     }
     let last_prompt_idx = events
         .iter()
-        .rposition(|ev| matches!(ev.payload, TimelinePayload::UserPrompt { .. }))
+        .rposition(|ev| {
+            matches!(
+                ev.payload,
+                TimelinePayload::UserPrompt { .. } | TimelinePayload::AgentMessage { .. }
+            )
+        })
         .unwrap_or(0);
 
     let mut input_tokens = 0u64;
@@ -913,29 +937,23 @@ pub fn build_context_occupancy_breakdown(
         .unwrap_or_else(|| context_window_for_model(provider, model))
         .max(1);
 
-    // Only count events after the latest explicit context compaction notice.
-    let latest_compaction =
-        events
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(idx, ev)| match &ev.payload {
-                TimelinePayload::Notice { message, .. } => {
-                    let lower = message.to_ascii_lowercase();
-                    (lower.contains("context compacted")
-                        || lower.contains("conversation compacted"))
-                    .then_some((idx + 1, ev.timestamp.timestamp_millis()))
-                }
-                _ => None,
-            });
+    // Only count events after the latest explicit context compaction notice (or after an explicit
+    // `prompt_tokens == 0` compaction telemetry reset when no compaction notice row was emitted).
+    let latest_compaction = latest_compaction_notice(events);
     let compaction_idx = latest_compaction.map(|(i, _)| i).unwrap_or(0);
     let compaction_ts_ms = latest_compaction.map(|(_, ts)| ts);
+    let compaction_telemetry_ts_ms = reported_telemetry
+        .filter(|t| t.prompt_tokens == 0 && t.recorded_at_ms > 0)
+        .map(|t| t.recorded_at_ms);
 
     let mut history_tokens = 0u64;
     let mut tool_output_tokens = 0u64;
     let mut reasoning_tokens = 0u64;
 
     for ev in &events[compaction_idx..] {
+        if compaction_telemetry_ts_ms.is_some_and(|cts| ev.timestamp.timestamp_millis() <= cts) {
+            continue;
+        }
         match &ev.payload {
             TimelinePayload::UserPrompt { text, .. }
             | TimelinePayload::AssistantMessage { text, .. }
@@ -1085,7 +1103,22 @@ pub fn compute_context_occupancy(
         .ok_or_else(|| anyhow::anyhow!("agent `{agent_id}` not found"))?;
 
     let effective_telemetry = match last_call_telemetry {
-        Some(t) => Some(t),
+        Some(t) => {
+            if t.context_window_tokens.is_some() {
+                Some(t)
+            } else {
+                let persisted_win = store
+                    .get_agent_context_telemetry(agent_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|p| p.context_window_tokens)
+                    .filter(|&w| w > 0);
+                Some(AgentContextTelemetry {
+                    context_window_tokens: persisted_win,
+                    ..t
+                })
+            }
+        }
         None => store.get_agent_context_telemetry(agent_id).ok().flatten(),
     };
 
@@ -1912,5 +1945,166 @@ mod tests {
         // Serializes cleanly via serde_json (NaN/Infinity would fail or emit null)
         let encoded = serde_json::to_string(&snap).expect("serialize snapshot");
         assert!(!encoded.contains("NaN"));
+    }
+
+    #[test]
+    fn zero_prompt_telemetry_compaction_resets_occupancy_and_preserves_window() {
+        let t_pre = Utc
+            .with_ymd_and_hms(2026, 11, 22, 14, 0, 0)
+            .single()
+            .expect("valid timestamp");
+        let t_compact = t_pre + Duration::minutes(3);
+        let t_post = t_compact + Duration::seconds(30);
+
+        let events = vec![
+            TimelineEvent {
+                seq: 1,
+                epoch: 1,
+                agent_id: "ag_z".into(),
+                turn_id: Some("t1".into()),
+                timestamp: t_pre,
+                payload: TimelinePayload::UserPrompt {
+                    message_id: "m1".into(),
+                    text: "Pre-compaction conversation ".repeat(600),
+                    badges: Vec::new(),
+                },
+            },
+            TimelineEvent {
+                seq: 2,
+                epoch: 1,
+                agent_id: "ag_z".into(),
+                turn_id: None,
+                timestamp: t_compact,
+                payload: TimelinePayload::Notice {
+                    level: "compaction_live".into(),
+                    message: "Compacting context…".into(),
+                },
+            },
+        ];
+
+        // Even without a completed `"Context compacted"` notice yet, `prompt_tokens == 0`
+        // recorded at `t_compact` zeroes pre-compaction history while preserving 1M window.
+        let right_after_compact = build_context_occupancy_breakdown(
+            "ag_z",
+            "claude_code",
+            "claude-opus-4-6",
+            1_500,
+            0,
+            0,
+            &events,
+            Some(AgentContextTelemetry {
+                prompt_tokens: 0,
+                context_window_tokens: Some(1_000_000),
+                recorded_at_ms: t_compact.timestamp_millis(),
+            }),
+        );
+        assert_eq!(right_after_compact.context_window_tokens, 1_000_000);
+        assert_eq!(right_after_compact.total_used_tokens, 1_500);
+
+        // Post-compaction events strictly after `recorded_at_ms` ARE counted.
+        let mut with_followup = events;
+        with_followup.push(TimelineEvent {
+            seq: 3,
+            epoch: 1,
+            agent_id: "ag_z".into(),
+            turn_id: Some("t2".into()),
+            timestamp: t_post,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "m2".into(),
+                text: "Next question after compaction".into(),
+                badges: Vec::new(),
+            },
+        });
+        let post_breakdown = build_context_occupancy_breakdown(
+            "ag_z",
+            "claude_code",
+            "claude-opus-4-6",
+            1_500,
+            0,
+            0,
+            &with_followup,
+            Some(AgentContextTelemetry {
+                prompt_tokens: 0,
+                context_window_tokens: Some(1_000_000),
+                recorded_at_ms: t_compact.timestamp_millis(),
+            }),
+        );
+        assert!(post_breakdown.total_used_tokens > 1_500);
+        assert!(post_breakdown.total_used_tokens < 2_000);
+    }
+
+    #[test]
+    fn fallback_turn_tokens_slices_past_compaction_and_handles_agent_message() {
+        let now = Utc::now();
+        let events = vec![
+            TimelineEvent {
+                seq: 1,
+                epoch: 1,
+                agent_id: "ag_fb".into(),
+                turn_id: Some("t1".into()),
+                timestamp: now,
+                payload: TimelinePayload::UserPrompt {
+                    message_id: "m1".into(),
+                    text: "Huge pre-compaction history ".repeat(400),
+                    badges: Vec::new(),
+                },
+            },
+            TimelineEvent {
+                seq: 2,
+                epoch: 1,
+                agent_id: "ag_fb".into(),
+                turn_id: None,
+                timestamp: now,
+                payload: TimelinePayload::Notice {
+                    level: "compaction".into(),
+                    message: "Conversation compacted".into(),
+                },
+            },
+            TimelineEvent {
+                seq: 3,
+                epoch: 1,
+                agent_id: "ag_fb".into(),
+                turn_id: Some("t2".into()),
+                timestamp: now,
+                payload: TimelinePayload::AgentMessage {
+                    message_id: "am1".into(),
+                    kind: orbit_protocol::AgentMessageKind::DirectMessage,
+                    source_agent_id: Some("peer_1".into()),
+                    source_host_id: None,
+                    source_title: Some("Peer".into()),
+                    event: None,
+                    text: "Please check the test result.".into(),
+                    permission_context: None,
+                    delivery_status: None,
+                    delivery_turn_id: None,
+                    blocking_turn_id: None,
+                    queued_at_ms: None,
+                    dispatched_at_ms: None,
+                    settled_at_ms: None,
+                },
+            },
+            TimelineEvent {
+                seq: 4,
+                epoch: 1,
+                agent_id: "ag_fb".into(),
+                turn_id: Some("t2".into()),
+                timestamp: now,
+                payload: TimelinePayload::AssistantMessage {
+                    item_id: "a2".into(),
+                    text: "All tests passed cleanly!".into(),
+                    streaming: false,
+                },
+            },
+        ];
+
+        let (inp, out) = estimate_fallback_turn_tokens(&events);
+        assert!(
+            inp < 50,
+            "pre-compaction history must be excluded and AssistantMessage after AgentMessage must be output, got inp={inp}"
+        );
+        assert!(
+            out > 0,
+            "AssistantMessage after AgentMessage must count as output"
+        );
     }
 }

@@ -320,4 +320,121 @@ class OrbitReducersTest {
         assertTrue(HostRefreshPolicy.shouldConnectOnRefresh(FfiConnectionState.DISCONNECTED))
         assertTrue(HostRefreshPolicy.shouldConnectOnRefresh(null))
     }
+
+    @Test
+    fun windowsPathsNormalizeAcrossFormattersAndEquivalence() {
+        assertEquals("orbit", OrbitFormatters.shortPath("""C:\Users\alice\workspace\orbit\"""))
+        assertEquals("~/workspace/orbit", OrbitFormatters.compactPath("""C:\Users\alice\workspace\orbit"""))
+        assertEquals("~", OrbitFormatters.compactPath("""C:\Users\alice\"""))
+        assertEquals("D:/work/orbit", OrbitFormatters.compactPath("""D:\work\orbit\"""))
+        assertTrue(OrbitFormatters.pathsEquivalent("""C:\Users\Alice\Repo\""", "c:/Users/Alice/Repo"))
+        assertTrue(OrbitFormatters.pathsEquivalent("""C:\Users\Alice\Repo""", "~/Repo"))
+        assertEquals(
+            "src/Main.kt",
+            OrbitFormatters.stripWorkspacePrefix("""C:\Users\Alice\Repo\src\Main.kt""", """c:\Users\Alice\Repo\"""),
+        )
+    }
+
+    @Test
+    fun activeAgentPrefersNewerOrSettledCardAndBackgroundWaitingMatchesWaitingPrefix() {
+        val baseCard = FfiAgentCard(
+            agentId = "ag_1",
+            workspaceId = "ws_1",
+            cwd = "/repo",
+            title = "Session",
+            provider = FfiProviderKind.CLAUDE_CODE,
+            providerLabel = "Claude",
+            model = null,
+            effort = null,
+            fastMode = false,
+            mode = FfiSessionMode.Default,
+            statusLabel = "running",
+            isRunning = true,
+            hasBackgroundTasks = false,
+            hasArmedTimers = false,
+            isAwaitingPermission = false,
+            parentAgentId = null,
+            parentHostId = null,
+            archivedAtRfc3339 = null,
+            handle = null,
+            clusterSuggestion = null,
+            worktreeBranch = null,
+            taskSummary = null,
+            forkedFromAgentId = null,
+            forkedAtSeq = null,
+            acpAgentId = null,
+            attentionLabel = null,
+            latestSeq = 10uL,
+            createdAtRfc3339 = null,
+            lastHumanPromptAtRfc3339 = null,
+            updatedAtRfc3339 = "2026-12-03T00:00:00Z",
+            isPinned = false,
+            seenSeq = 10uL,
+            isUnread = false,
+            queuedPrompts = emptyList(),
+            labels = emptyMap(),
+            isPersonalRouter = false,
+        )
+        assertTrue(baseCard.copy(statusLabel = "waiting").isBackgroundWaiting())
+        assertTrue(baseCard.copy(statusLabel = "Waiting (subagents)").isBackgroundWaiting())
+        assertFalse(baseCard.copy(statusLabel = "Waiting (subagents)").isForegroundRunning())
+
+        val hostCard = FfiHostCard(
+            "h1", "Host", "h1", null, null, FfiHostRouteMode.AUTO, 6868u, null, false,
+            null, null, null, 1u, null, "", emptyList(), null, FfiConnectionState.ONLINE_DIRECT,
+            null, emptyList(), 1u, 0u, 0u, false, false, true,
+        )
+        val staleRunningHostDetail = FfiHostDetail(
+            revision = 4uL,
+            host = hostCard,
+            discoveredProjects = emptyList(),
+            directoryListing = null,
+            providerCatalogs = emptyList(),
+            workspaces = emptyList(),
+            agents = listOf(baseCard.copy(isRunning = true, latestSeq = 10uL)),
+            archivedAgents = emptyList(),
+            lastCreatedAgentId = null,
+            replacedOptimisticAgents = emptyMap(),
+            quotas = emptyList(),
+            terminals = emptyList(),
+            activeTerminalId = null,
+            activeTerminalSlot = 1u,
+            schedules = emptyList(),
+            providerSubagents = emptyMap(),
+            gitReposByCwd = emptyMap(),
+            workspaceBoards = emptyMap(),
+            workspaceEvents = emptyMap(),
+            workspaceOrganizeStatus = emptyMap(),
+            acpAgents = emptyList(),
+            artifacts = emptyList(),
+            conditionalTimers = emptyList(),
+            goalRuns = emptyList(),
+            monitorWatches = emptyList(),
+            workflowRuns = emptyList(),
+        )
+        val settledStageCard = baseCard.copy(statusLabel = "idle", isRunning = false, latestSeq = 10uL)
+        val stage = FfiAgentStage(
+            revision = 5uL,
+            hostId = "h1",
+            agent = settledStageCard,
+            turns = emptyList(),
+            pendingPermissions = emptyList(),
+            pendingQuestions = emptyList(),
+            timeline = emptyList(),
+            insights = FfiSessionInsights(emptyList(), emptyList(), emptyList(), emptyList()),
+            latestSeq = 10uL,
+        )
+        val uiEqualSeq = OrbitUiState(
+            selectedHostId = "h1",
+            selectedAgentId = "ag_1",
+            hostDetail = staleRunningHostDetail,
+            agentStage = stage,
+        )
+        assertFalse(uiEqualSeq.isActiveAgentRunning)
+
+        // Mismatched stage agentId must never leak into activeAgent
+        val mismatchedStage = stage.copy(agent = settledStageCard.copy(agentId = "ag_other", latestSeq = 99uL))
+        val uiMismatched = uiEqualSeq.copy(agentStage = mismatchedStage)
+        assertEquals("ag_1", uiMismatched.activeAgent?.agentId)
+    }
 }

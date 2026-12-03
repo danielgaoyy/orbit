@@ -30,16 +30,19 @@ fn xml(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 fn task_xml(exe: &str, home: &str, sid: &str) -> String {
-    let args = xml(&format!("--home {} daemon", quote(home)));
-    let exe = xml(exe);
+    let args = xml(&format!(
+        "--headless {} --home {} daemon",
+        quote(exe),
+        quote(home)
+    ));
     let sid = xml(sid);
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
 <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger></Triggers>
 <Principals><Principal id="user"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
-<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><RestartOnFailure><Interval>PT1M</Interval><Count>5</Count></RestartOnFailure></Settings>
-<Actions Context="user"><Exec><Command>{exe}</Command><Arguments>{args}</Arguments></Exec></Actions></Task>"#
+<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><Hidden>true</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><RestartOnFailure><Interval>PT1M</Interval><Count>5</Count></RestartOnFailure></Settings>
+<Actions Context="user"><Exec><Command>%SystemRoot%\System32\conhost.exe</Command><Arguments>{args}</Arguments></Exec></Actions></Task>"#
     )
 }
 fn service_args(role: ServiceRole, exe: &str, home: &str, exists: bool) -> Vec<String> {
@@ -102,6 +105,12 @@ pub(super) mod native {
         .join("System32")
         .join(name)
     }
+    fn headless_cmd<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new(program);
+        cmd.creation_flags(0x0800_0000);
+        cmd
+    }
     fn run(cmd: &mut Command) -> anyhow::Result<()> {
         let res = cmd.output()?;
         anyhow::ensure!(
@@ -113,7 +122,7 @@ pub(super) mod native {
         Ok(())
     }
     fn sid() -> anyhow::Result<String> {
-        let result = Command::new(tool("whoami.exe"))
+        let result = headless_cmd(tool("whoami.exe"))
             .args(["/user", "/fo", "csv", "/nh"])
             .output()?;
         let text = String::from_utf8(result.stdout)?;
@@ -168,7 +177,7 @@ pub(super) mod native {
         if is_scm {
             let sc = tool("sc.exe");
             let name = role.unit_name();
-            let exists = Command::new(&sc)
+            let exists = headless_cmd(&sc)
                 .args(["query", name])
                 .output()?
                 .status
@@ -176,32 +185,37 @@ pub(super) mod native {
             if exists {
                 stop_scm(role)?;
             }
-            run(Command::new(&sc).args(service_args(
+            if fs::read_to_string(&marker).is_ok_and(|v| v == "task") {
+                let tname = task_name(&sid()?, &home);
+                let sch = tool("schtasks.exe");
+                let _ = headless_cmd(&sch).args(["/End", "/TN", &tname]).output();
+                run(headless_cmd(sch).args(["/Delete", "/F", "/TN", &tname]))?;
+            }
+            super::super::stop_pid_file_process(&role.pid_file(&home));
+            run(headless_cmd(&sc).args(service_args(
                 role,
                 &exe.to_string_lossy(),
                 &home.to_string_lossy(),
                 exists,
             )))?;
-            run(Command::new(&sc).args(["sidtype", name, "unrestricted"]))?;
-            run(Command::new(tool("icacls.exe"))
+            run(headless_cmd(&sc).args(["sidtype", name, "unrestricted"]))?;
+            run(headless_cmd(tool("icacls.exe"))
                 .arg(&home)
                 .arg("/grant")
                 .arg(format!(r"NT SERVICE\{name}:(OI)(CI)M")))?;
-            run(Command::new(&sc).args(failure_args(role)))?;
-            run(Command::new(&sc).args(["failureflag", name, "1"]))?;
-            if fs::read_to_string(&marker).is_ok_and(|v| v == "task") {
-                let name = task_name(&sid()?, &home);
-                let sch = tool("schtasks.exe");
-                let _ = Command::new(&sch).args(["/End", "/TN", &name]).output();
-                run(Command::new(sch).args(["/Delete", "/F", "/TN", &name]))?;
-            }
+            run(headless_cmd(&sc).args(failure_args(role)))?;
+            run(headless_cmd(&sc).args(["failureflag", name, "1"]))?;
             fs::write(marker, "scm")?;
-            run(Command::new(&sc).args(["start", name]))?;
+            run(headless_cmd(&sc).args(["start", name]))?;
             Ok(format!("Windows SCM ({name})"))
         } else {
             let sid = sid()?;
             let name = task_name(&sid, &home);
             let sch = tool("schtasks.exe");
+            // Stop the old Task Scheduler instance and any live `daemon.pid` process BEFORE
+            // `/Create /F` and `/Run` so `daemon.lock` and listen sockets are released cleanly.
+            let _ = headless_cmd(&sch).args(["/End", "/TN", &name]).output();
+            super::super::stop_pid_file_process(&role.pid_file(&home));
             let task = task_xml(&exe.to_string_lossy(), &home.to_string_lossy(), &sid);
             let bytes: Vec<u8> = std::iter::once(0xfeff)
                 .chain(task.encode_utf16())
@@ -209,14 +223,13 @@ pub(super) mod native {
                 .collect();
             let template = home.join(format!("task-{}.xml", uuid::Uuid::new_v4()));
             fs::write(&template, bytes)?;
-            let res = run(Command::new(&sch)
+            let res = run(headless_cmd(&sch)
                 .args(["/Create", "/F", "/TN", &name, "/XML"])
                 .arg(&template));
             let _ = fs::remove_file(template);
             res?;
-            let _ = Command::new(&sch).args(["/End", "/TN", &name]).output();
             fs::write(marker, "task")?;
-            run(Command::new(sch).args(["/Run", "/TN", &name]))?;
+            run(headless_cmd(sch).args(["/Run", "/TN", &name]))?;
             Ok(format!("Task Scheduler ({name})"))
         }
     }
@@ -251,15 +264,19 @@ pub(super) mod native {
         match fs::read_to_string(&file) {
             Ok(v) if v == "scm" => {
                 stop_scm(role)?;
-                run(Command::new(tool("sc.exe")).args(["delete", role.unit_name()]))?;
+                run(headless_cmd(tool("sc.exe")).args(["delete", role.unit_name()]))?;
             }
             Ok(v) if v == "task" => {
                 let task = task_name(&sid()?, &home);
                 let sch = tool("schtasks.exe");
-                let _ = Command::new(&sch).args(["/End", "/TN", &task]).output();
-                run(Command::new(sch).args(["/Delete", "/F", "/TN", &task]))?;
+                let _ = headless_cmd(&sch).args(["/End", "/TN", &task]).output();
+                run(headless_cmd(sch).args(["/Delete", "/F", "/TN", &task]))?;
+                super::super::stop_pid_file_process(&role.pid_file(&home));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                super::super::stop_pid_file_process(&role.pid_file(&home));
+                return Ok(());
+            }
             _ => anyhow::bail!("unrecognized Windows supervisor"),
         }
         fs::remove_file(file)?;
@@ -383,8 +400,11 @@ mod tests {
             r"C:\O'Brien\home folder",
             "S-1-5-42",
         );
-        assert!(t.contains(r"C:\Orbit &amp; Co\orbit.exe"));
-        assert!(t.contains(r"--home &quot;C:\O&apos;Brien\home folder&quot; daemon"));
+        assert!(t.contains(r"<Command>%SystemRoot%\System32\conhost.exe</Command>"));
+        assert!(t.contains(r"<Hidden>true</Hidden>"));
+        assert!(t.contains(
+            r"--headless &quot;C:\Orbit &amp; Co\orbit.exe&quot; --home &quot;C:\O&apos;Brien\home folder&quot; daemon"
+        ));
         assert!(t.contains("InteractiveToken"));
         assert!(t.contains("LeastPrivilege"));
     }

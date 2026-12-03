@@ -429,6 +429,8 @@ public enum OrbitAgentLogic {
         }
         return isWaitingWakeupLabel(trimmed)
             || trimmed.range(of: #"^resumed from background task\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+            || trimmed.hasPrefix("已从后台任务恢复")
+            || trimmed.hasPrefix("バックグラウンドタスクから再開")
     }
 
     /// Single source of truth for whether a step group is actively executing in the foreground

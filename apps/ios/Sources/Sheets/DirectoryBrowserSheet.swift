@@ -8,14 +8,12 @@ struct DirectoryBrowserSheet: View {
     @State private var manualPathInput = ""
     @State private var isEditingPath = false
     @State private var filterQuery = ""
+    @State private var showHiddenDirectories = false
     @State private var didRequestInitialListing = false
     @State private var pendingRequestedPath: String? = nil
     @State private var manualPathError: String? = nil
+    @State private var activeRequestScope: OrbitHostRequestScope? = nil
     @FocusState private var isPathFieldFocused: Bool
-
-    private var groupedBackground: Color {
-        palette.isDark ? palette.canvas : palette.drawer
-    }
 
     private var listing: FfiDirectoryListing? {
         store.currentHostDetail?.directoryListing
@@ -23,21 +21,32 @@ struct DirectoryBrowserSheet: View {
 
     private var currentPath: String {
         let raw = listing?.currentPath ?? store.activeCwd
-        return raw.isEmpty ? "~" : raw
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "~" : trimmed
     }
 
     private var currentFolderName: String {
-        OrbitFormatters.shortPath(currentPath)
+        if currentPath == "~" || currentPath == "/" {
+            return currentPath
+        }
+        let name = OrbitFormatters.shortPath(currentPath)
+        return name.isEmpty ? currentPath : name
     }
 
     private var normalizedFilter: String {
         filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
+    private var hiddenDirectoryCount: Int {
+        (listing?.entries ?? []).filter { $0.name.hasPrefix(".") }.count
+    }
+
     private var filteredEntries: [FfiDirectoryEntry] {
         let entries = listing?.entries ?? []
-        guard !normalizedFilter.isEmpty else { return entries }
-        return entries.filter { $0.name.lowercased().contains(normalizedFilter) }
+        let includeHidden = showHiddenDirectories || normalizedFilter.hasPrefix(".")
+        let visible = includeHidden ? entries : entries.filter { !$0.name.hasPrefix(".") }
+        guard !normalizedFilter.isEmpty else { return visible }
+        return visible.filter { $0.name.lowercased().contains(normalizedFilter) }
     }
 
     private var filteredRepos: [FfiDiscoveredProject] {
@@ -64,45 +73,55 @@ struct DirectoryBrowserSheet: View {
         let id: String
         let label: String
         let targetPath: String
+        let isEllipsis: Bool
     }
 
     private var breadcrumbSegments: [BreadcrumbSegment] {
         let trimmed = currentPath.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || trimmed == "~" {
-            return [BreadcrumbSegment(id: "~", label: "~", targetPath: "~")]
+            return [BreadcrumbSegment(id: "root_~", label: "~", targetPath: "~", isEllipsis: false)]
         }
         if trimmed == "/" {
-            return [BreadcrumbSegment(id: "/", label: "/", targetPath: "/")]
+            return [BreadcrumbSegment(id: "root_/", label: "/", targetPath: "/", isEllipsis: false)]
         }
 
         let isAbsolute = trimmed.hasPrefix("/")
-        let parts = trimmed.split(separator: "/").map(String.init)
+        let parts = trimmed.split(separator: "/").map(String.init).filter { !$0.isEmpty }
         var segments: [BreadcrumbSegment] = []
 
         if isAbsolute {
-            // Collapse /Users/<name> or /home/<name> into clean ~ root when present
+            // Auto-collapse /Users/<name> or /home/<name> into clean ~ root (H-40)
             if parts.count >= 2 && (parts[0] == "Users" || parts[0] == "home") {
                 let homePath = "/\(parts[0])/\(parts[1])"
-                segments.append(BreadcrumbSegment(id: homePath, label: "~", targetPath: homePath))
+                segments.append(BreadcrumbSegment(id: "home_\(homePath)", label: "~", targetPath: homePath, isEllipsis: false))
                 var running = homePath
-                for part in parts.dropFirst(2) {
+                for (idx, part) in parts.dropFirst(2).enumerated() {
                     running += "/\(part)"
-                    segments.append(BreadcrumbSegment(id: running, label: part, targetPath: running))
+                    segments.append(BreadcrumbSegment(id: "seg_\(idx)_\(running)", label: part, targetPath: running, isEllipsis: false))
                 }
             } else {
-                segments.append(BreadcrumbSegment(id: "/", label: "/", targetPath: "/"))
+                segments.append(BreadcrumbSegment(id: "root_/", label: "/", targetPath: "/", isEllipsis: false))
                 var running = ""
-                for part in parts {
+                for (idx, part) in parts.enumerated() {
                     running += "/\(part)"
-                    segments.append(BreadcrumbSegment(id: running, label: part, targetPath: running))
+                    segments.append(BreadcrumbSegment(id: "seg_\(idx)_\(running)", label: part, targetPath: running, isEllipsis: false))
                 }
             }
         } else {
             var running = ""
             for (idx, part) in parts.enumerated() {
                 running = idx == 0 ? part : "\(running)/\(part)"
-                segments.append(BreadcrumbSegment(id: running, label: part, targetPath: running))
+                segments.append(BreadcrumbSegment(id: "rel_\(idx)_\(running)", label: part, targetPath: running, isEllipsis: false))
             }
+        }
+
+        if segments.count > 4 {
+            return [
+                segments[0],
+                BreadcrumbSegment(id: "ellipsis", label: "…", targetPath: "", isEllipsis: true),
+                segments[segments.count - 2],
+                segments[segments.count - 1]
+            ]
         }
         return segments
     }
@@ -111,7 +130,6 @@ struct DirectoryBrowserSheet: View {
         NavigationStack {
             VStack(spacing: 0) {
                 topNavigationControls
-                OrbitHairline()
 
                 let displayedError = manualPathError ?? store.lastError
                 if let err = displayedError, !err.isEmpty {
@@ -132,7 +150,7 @@ struct DirectoryBrowserSheet: View {
                                 ? trimmed
                                 : (currentPath == "~" ? nil : currentPath)
                             pendingRequestedPath = retryTarget
-                            store.listRemoteDirectory(retryTarget)
+                            browseDirectoryScoped(retryTarget)
                         } label: {
                             Text(OrbitL10n.tr("Retry"))
                                 .font(OrbitTypography.meta(.semibold))
@@ -143,7 +161,6 @@ struct DirectoryBrowserSheet: View {
                     .padding(.horizontal, OrbitSpacing.lg)
                     .padding(.vertical, OrbitSpacing.xs + 2)
                     .background(palette.danger.opacity(0.10))
-                    OrbitHairline()
                 }
 
                 ScrollView(.vertical, showsIndicators: true) {
@@ -155,19 +172,20 @@ struct DirectoryBrowserSheet: View {
                         }
                     }
                     .padding(.horizontal, OrbitSpacing.lg)
-                    .padding(.vertical, OrbitSpacing.lg)
+                    .padding(.top, OrbitSpacing.xs)
+                    .padding(.bottom, OrbitSpacing.lg)
                 }
                 .scrollDismissesKeyboard(.interactively)
             }
-            .background(groupedBackground.ignoresSafeArea())
+            .background(palette.groupedCanvas.ignoresSafeArea())
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 bottomActionDock
             }
-            .navigationTitle("Choose Workspace")
+            .navigationTitle(OrbitL10n.tr("Choose Workspace"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Close") {
+                    Button(OrbitL10n.tr("Close")) {
                         dismiss()
                     }
                     .font(OrbitTypography.subhead(.semibold))
@@ -176,21 +194,33 @@ struct DirectoryBrowserSheet: View {
             }
         }
         .onAppear {
+            activeRequestScope = store.captureHostScope()
             manualPathInput = store.activeCwd
             if !didRequestInitialListing {
                 didRequestInitialListing = true
                 if listing == nil {
-                    store.listRemoteDirectory(store.activeCwd == "~" ? nil : store.activeCwd)
+                    browseDirectoryScoped(store.activeCwd == "~" ? nil : store.activeCwd)
                 }
             }
         }
+        .onChange(of: store.hostSelectionEpoch) { _ in
+            // Guard against cross-host switches (H-47): clear stale errors & manual path state
+            activeRequestScope = store.captureHostScope()
+            pendingRequestedPath = nil
+            manualPathError = nil
+            filterQuery = ""
+            isEditingPath = false
+            manualPathInput = store.activeCwd
+            browseDirectoryScoped(store.activeCwd == "~" ? nil : store.activeCwd)
+        }
         .onChange(of: listing?.currentPath) { newPath in
+            if let scope = activeRequestScope, !store.isScopeCurrent(scope) {
+                return
+            }
             if let path = newPath, !path.isEmpty {
                 if let requested = pendingRequestedPath {
                     pendingRequestedPath = nil
-                    let normalizedReq = requested.hasSuffix("/") && requested.count > 1 ? String(requested.dropLast()) : requested
-                    let normalizedResp = path.hasSuffix("/") && path.count > 1 ? String(path.dropLast()) : path
-                    if normalizedReq != "~" && normalizedResp != normalizedReq {
+                    if !Self.isRequestedPathSatisfied(requested: requested, resolved: path) {
                         manualPathError = OrbitL10n.fmt("Directory not found: %@", requested)
                         manualPathInput = requested
                         isEditingPath = true
@@ -199,11 +229,52 @@ struct DirectoryBrowserSheet: View {
                 }
                 manualPathError = nil
                 manualPathInput = path
+                isEditingPath = false
             }
         }
     }
 
-    // MARK: - Top Breadcrumb / Manual Path + Filter Controls
+    private static func isRequestedPathSatisfied(requested: String, resolved: String) -> Bool {
+        let normReq = requested.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normResp = resolved.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normResp.isEmpty else { return false }
+        if normReq.isEmpty || normReq == "~" || normReq == "~/" {
+            return true
+        }
+        if OrbitFormatters.arePathsEquivalent(normReq, normResp) {
+            return true
+        }
+        let cleanReq = normReq.hasSuffix("/") && normReq.count > 1 ? String(normReq.dropLast()) : normReq
+        let cleanResp = normResp.hasSuffix("/") && normResp.count > 1 ? String(normResp.dropLast()) : normResp
+        if cleanReq == cleanResp {
+            return true
+        }
+        if cleanReq.hasPrefix("~/") {
+            let suffix = String(cleanReq.dropFirst(1))
+            if cleanResp.hasSuffix(suffix) {
+                return true
+            }
+        }
+        if cleanReq.hasPrefix("/") {
+            let standardizedReq = (cleanReq as NSString).standardizingPath
+            if standardizedReq == cleanResp || OrbitFormatters.arePathsEquivalent(standardizedReq, cleanResp) {
+                return true
+            }
+        }
+        // `orbit-daemon` canonicalizes existing directories (resolving symlinks such as
+        // `/tmp` -> `/private/tmp` or symlinked workspaces) and only falls back to the
+        // remote home directory when the requested directory does not exist.
+        let respCompact = OrbitFormatters.compactPath(cleanResp)
+        let respLooksLikeHome = respCompact == "~" || cleanResp == "/root"
+        return !respLooksLikeHome
+    }
+
+    private func browseDirectoryScoped(_ path: String?) {
+        activeRequestScope = store.captureHostScope()
+        store.listRemoteDirectory(path)
+    }
+
+    // MARK: - Top Inline Breadcrumb Trail / Manual Path + Filter Controls (H-40)
 
     private var topNavigationControls: some View {
         VStack(spacing: OrbitSpacing.sm) {
@@ -224,105 +295,112 @@ struct DirectoryBrowserSheet: View {
                             submitManualPath()
                         }
 
-                    Button("Go") {
+                    Button {
                         submitManualPath()
+                    } label: {
+                        Text(OrbitL10n.tr("Go"))
+                            .font(OrbitTypography.meta(.semibold))
+                            .foregroundStyle(palette.onPrimary)
+                            .padding(.horizontal, OrbitSpacing.md)
+                            .frame(height: 30)
+                            .background(palette.primary, in: Capsule())
                     }
-                    .font(OrbitTypography.meta(.semibold))
-                    .foregroundStyle(palette.primary)
                     .buttonStyle(.plain)
 
                     Button {
                         isEditingPath = false
+                        isPathFieldFocused = false
                         manualPathInput = currentPath
                     } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 15))
-                            .foregroundStyle(palette.fgMuted)
+                        Image(systemName: "xmark")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(palette.fgSecondary)
+                            .frame(width: 30, height: 30)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Cancel path editing")
+                    .accessibilityLabel(OrbitL10n.tr("Cancel path editing"))
                 }
-                .padding(.horizontal, OrbitSpacing.md)
-                .frame(height: 38)
-                .background(palette.elevated)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(palette.hairline, lineWidth: 0.5)
-                )
+                .padding(.leading, OrbitSpacing.md)
+                .padding(.trailing, OrbitSpacing.xs + 2)
+                .frame(minHeight: OrbitSpacing.hitTarget)
+                .orbitGroupedInsetCard(cornerRadius: 12)
             } else {
+                // Minimalist inline breadcrumb trail (NO left back button, NO segmented capsule pills,
+                // single `/` separators, tappable ancestors, plain non-tappable current directory text).
                 HStack(spacing: OrbitSpacing.xs) {
-                    if let parent = listing?.parentPath {
-                        Button {
-                            store.hapticLight()
-                            filterQuery = ""
-                            store.listRemoteDirectory(parent)
-                        } label: {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(palette.fgSecondary)
-                                .frame(width: 30, height: 30)
-                                .background(palette.elevated)
-                                .clipShape(Circle())
-                                .overlay(
-                                    Circle()
-                                        .strokeBorder(palette.hairline, lineWidth: 0.5)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Parent directory")
-                    }
+                    ZStack(alignment: .trailing) {
+                        ScrollViewReader { proxy in
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 4) {
+                                    ForEach(Array(breadcrumbSegments.enumerated()), id: \.element.id) { idx, seg in
+                                        let isLast = idx == breadcrumbSegments.count - 1
+                                        if idx > 0 && breadcrumbSegments[idx - 1].label != "/" {
+                                            Text("/")
+                                                .font(OrbitTypography.meta(.regular))
+                                                .foregroundStyle(palette.fgMuted.opacity(0.55))
+                                        }
 
-                    ScrollViewReader { proxy in
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 4) {
-                                ForEach(Array(breadcrumbSegments.enumerated()), id: \.element.id) { idx, seg in
-                                    let isLast = idx == breadcrumbSegments.count - 1
-                                    if idx > 0 {
-                                        Image(systemName: "chevron.right")
-                                            .font(.system(size: 9, weight: .semibold))
-                                            .foregroundStyle(palette.fgMuted)
+                                        if seg.isEllipsis {
+                                            Text(seg.label)
+                                                .font(OrbitTypography.meta(.regular))
+                                                .foregroundStyle(palette.fgMuted)
+                                                .padding(.horizontal, 2)
+                                                .id(seg.id)
+                                        } else if isLast {
+                                            Text(seg.label)
+                                                .font(OrbitTypography.meta(.medium))
+                                                .foregroundStyle(palette.fgPrimary)
+                                                .lineLimit(1)
+                                                .padding(.horizontal, 2)
+                                                .id(seg.id)
+                                        } else {
+                                            Button {
+                                                OrbitHaptics.trigger(.selection)
+                                                filterQuery = ""
+                                                browseDirectoryScoped(seg.targetPath)
+                                            } label: {
+                                                Text(seg.label)
+                                                    .font(OrbitTypography.meta(.regular))
+                                                    .foregroundStyle(palette.fgSecondary)
+                                                    .lineLimit(1)
+                                                    .padding(.horizontal, 4)
+                                                    .frame(minHeight: 32)
+                                                    .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .id(seg.id)
+                                        }
                                     }
-                                    Button {
-                                        guard !isLast else { return }
-                                        store.hapticLight()
-                                        filterQuery = ""
-                                        store.listRemoteDirectory(seg.targetPath)
-                                    } label: {
-                                        Text(seg.label)
-                                            .font(OrbitTypography.meta(isLast ? .semibold : .medium))
-                                            .foregroundStyle(isLast ? palette.fgPrimary : palette.fgSecondary)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 5)
-                                            .background(isLast ? palette.elevated : Color.clear)
-                                            .clipShape(Capsule())
-                                            .overlay(
-                                                Capsule()
-                                                    .strokeBorder(isLast ? palette.hairline : Color.clear, lineWidth: 0.5)
-                                            )
-                                    }
-                                    .buttonStyle(.plain)
-                                    .id(seg.id)
                                 }
+                                .padding(.trailing, OrbitSpacing.md)
                             }
-                            .padding(.vertical, 2)
-                        }
-                        .onAppear {
-                            if let lastId = breadcrumbSegments.last?.id {
-                                proxy.scrollTo(lastId, anchor: .trailing)
-                            }
-                        }
-                        .onChange(of: currentPath) { _ in
-                            if let lastId = breadcrumbSegments.last?.id {
-                                withAnimation(.easeOut(duration: 0.16)) {
+                            .onAppear {
+                                if let lastId = breadcrumbSegments.last?.id {
                                     proxy.scrollTo(lastId, anchor: .trailing)
                                 }
                             }
+                            .onChange(of: currentPath) { _ in
+                                if let lastId = breadcrumbSegments.last?.id {
+                                    OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
+                                        proxy.scrollTo(lastId, anchor: .trailing)
+                                    }
+                                }
+                            }
                         }
+
+                        LinearGradient(
+                            colors: [palette.groupedCanvas.opacity(0), palette.groupedCanvas],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(width: 18, height: 32)
+                        .allowsHitTesting(false)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                     Button {
-                        store.hapticLight()
+                        OrbitHaptics.trigger(.selection)
                         manualPathInput = currentPath
                         isEditingPath = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
@@ -330,63 +408,87 @@ struct DirectoryBrowserSheet: View {
                         }
                     } label: {
                         Image(systemName: "pencil")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(palette.fgSecondary)
-                            .frame(width: 30, height: 30)
-                            .background(palette.elevated)
-                            .clipShape(Circle())
+                            .frame(width: 34, height: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(OrbitL10n.tr("Enter path manually"))
+                }
+                .frame(minHeight: 34)
+            }
+
+            // Quiet single-line search bar + optional hidden-directory toggle
+            HStack(spacing: OrbitSpacing.xs) {
+                HStack(spacing: OrbitSpacing.xs + 2) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(palette.fgMuted)
+
+                    TextField(OrbitL10n.tr("Filter folders or repositories…"), text: $filterQuery)
+                        .font(OrbitTypography.subhead(.regular))
+                        .foregroundStyle(palette.fgPrimary)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    if !filterQuery.isEmpty {
+                        Button {
+                            filterQuery = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 14))
+                                .foregroundStyle(palette.fgMuted)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(OrbitL10n.tr("Clear filter"))
+                    }
+                }
+                .padding(.horizontal, OrbitSpacing.md)
+                .frame(height: 38)
+                .orbitGroupedInsetCard(cornerRadius: 12)
+
+                if hiddenDirectoryCount > 0 {
+                    Button {
+                        OrbitHaptics.trigger(.selection)
+                        showHiddenDirectories.toggle()
+                    } label: {
+                        Text(showHiddenDirectories ? OrbitL10n.tr("Hide .") : OrbitL10n.fmt("+.%d", hiddenDirectoryCount))
+                            .font(OrbitTypography.meta(.medium))
+                            .foregroundStyle(showHiddenDirectories ? palette.primary : palette.fgSecondary)
+                            .padding(.horizontal, OrbitSpacing.sm + 2)
+                            .frame(height: 38)
+                            .background(
+                                showHiddenDirectories ? palette.activeRowFill : palette.elevated,
+                                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            )
                             .overlay(
-                                Circle()
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
                                     .strokeBorder(palette.hairline, lineWidth: 0.5)
                             )
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Enter path manually")
+                    .accessibilityLabel(
+                        showHiddenDirectories
+                            ? OrbitL10n.tr("Hide hidden directories")
+                            : OrbitL10n.tr("Show hidden directories")
+                    )
                 }
             }
-
-            // Quiet single-line filter input for both folders and repositories
-            HStack(spacing: OrbitSpacing.xs + 2) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(palette.fgMuted)
-
-                TextField("Filter folders or repositories…", text: $filterQuery)
-                    .font(OrbitTypography.subhead(.regular))
-                    .foregroundStyle(palette.fgPrimary)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-
-                if !filterQuery.isEmpty {
-                    Button {
-                        filterQuery = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 14))
-                            .foregroundStyle(palette.fgMuted)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Clear filter")
-                }
-            }
-            .padding(.horizontal, OrbitSpacing.md)
-            .frame(height: 36)
-            .background(palette.isDark ? palette.elevated : palette.subtleFill)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .padding(.top, OrbitSpacing.sm)
-        .padding(.bottom, OrbitSpacing.md)
-        .background(groupedBackground)
+        .padding(.bottom, OrbitSpacing.sm)
+        .background(palette.groupedCanvas)
     }
 
     private func submitManualPath() {
         let trimmed = manualPathInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        store.hapticLight()
+        OrbitHaptics.trigger(.selection)
         filterQuery = ""
         manualPathError = nil
         pendingRequestedPath = (trimmed.isEmpty || trimmed == "~") ? nil : trimmed
-        store.listRemoteDirectory(trimmed.isEmpty ? nil : trimmed)
+        browseDirectoryScoped(trimmed.isEmpty ? nil : trimmed)
         isPathFieldFocused = false
         if pendingRequestedPath == nil {
             isEditingPath = false
@@ -398,7 +500,7 @@ struct DirectoryBrowserSheet: View {
     private var foldersSection: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
             HStack {
-                Text("Folders")
+                Text(OrbitL10n.tr("Folders"))
                     .font(OrbitTypography.meta(.medium))
                     .foregroundStyle(palette.fgMuted)
                 Spacer()
@@ -413,9 +515,8 @@ struct DirectoryBrowserSheet: View {
             VStack(spacing: 0) {
                 if listing == nil {
                     HStack(spacing: OrbitSpacing.sm) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("Loading directory…")
+                        OrbitSpinnerRingView(color: palette.fgSecondary, size: 14)
+                        Text(OrbitL10n.tr("Loading directory…"))
                             .font(OrbitTypography.subhead(.regular))
                             .foregroundStyle(palette.fgSecondary)
                         Spacer()
@@ -424,9 +525,13 @@ struct DirectoryBrowserSheet: View {
                     .frame(minHeight: 48)
                 } else if filteredEntries.isEmpty {
                     HStack {
-                        Text(normalizedFilter.isEmpty ? "No subfolders in this directory" : "No matching folders")
-                            .font(OrbitTypography.subhead(.regular))
-                            .foregroundStyle(palette.fgMuted)
+                        Text(
+                            normalizedFilter.isEmpty
+                                ? OrbitL10n.tr("No subfolders in this directory")
+                                : OrbitL10n.tr("No matching folders")
+                        )
+                        .font(OrbitTypography.subhead(.regular))
+                        .foregroundStyle(palette.fgMuted)
                         Spacer()
                     }
                     .padding(.horizontal, OrbitSpacing.md)
@@ -434,9 +539,9 @@ struct DirectoryBrowserSheet: View {
                 } else {
                     ForEach(Array(filteredEntries.enumerated()), id: \.element.path) { idx, entry in
                         Button {
-                            store.hapticLight()
+                            OrbitHaptics.trigger(.selection)
                             filterQuery = ""
-                            store.listRemoteDirectory(entry.path)
+                            browseDirectoryScoped(entry.path)
                         } label: {
                             HStack(spacing: OrbitSpacing.sm + 2) {
                                 Image(systemName: entry.isGitRepo ? "arrow.triangle.branch" : "folder")
@@ -478,12 +583,7 @@ struct DirectoryBrowserSheet: View {
                     }
                 }
             }
-            .background(palette.elevated)
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(palette.hairline, lineWidth: 0.5)
-            )
+            .orbitGroupedInsetCard(cornerRadius: 14)
         }
     }
 
@@ -491,7 +591,7 @@ struct DirectoryBrowserSheet: View {
 
     private var repositoriesSection: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
-            Text("Repositories")
+            Text(OrbitL10n.tr("Repositories"))
                 .font(OrbitTypography.meta(.medium))
                 .foregroundStyle(palette.fgMuted)
                 .padding(.horizontal, OrbitSpacing.xs)
@@ -500,7 +600,7 @@ struct DirectoryBrowserSheet: View {
                 ForEach(Array(filteredRepos.enumerated()), id: \.element.path) { idx, repo in
                     let isCurrent = OrbitFormatters.arePathsEquivalent(repo.path, currentPath)
                     Button {
-                        store.hapticLight()
+                        OrbitHaptics.trigger(.selection)
                         store.startNewSessionDraft(cwd: repo.path)
                         dismiss()
                     } label: {
@@ -546,12 +646,7 @@ struct DirectoryBrowserSheet: View {
                     }
                 }
             }
-            .background(palette.elevated)
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(palette.hairline, lineWidth: 0.5)
-            )
+            .orbitGroupedInsetCard(cornerRadius: 14)
         }
     }
 
@@ -579,7 +674,7 @@ struct DirectoryBrowserSheet: View {
 
                 HStack(spacing: OrbitSpacing.sm) {
                     Button {
-                        store.hapticLight()
+                        OrbitHaptics.trigger(.selection)
                         if let existing = pinnedProj {
                             store.unpinProject(existing.projectId)
                         } else {
@@ -592,16 +687,15 @@ struct DirectoryBrowserSheet: View {
                         HStack(spacing: 5) {
                             Image(systemName: isPinned ? "pin.fill" : "pin")
                                 .font(.system(size: 13, weight: .medium))
-                            Text(isPinned ? "Pinned" : "Pin")
+                            Text(isPinned ? OrbitL10n.tr("Pinned") : OrbitL10n.tr("Pin"))
                                 .font(OrbitTypography.subhead(.medium))
                         }
                         .foregroundStyle(isPinned ? palette.primary : palette.fgPrimary)
-                        .padding(.horizontal, OrbitSpacing.md + 2)
+                        .padding(.horizontal, OrbitSpacing.lg)
                         .frame(height: OrbitSpacing.hitTarget)
-                        .background(palette.elevated)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .background(isPinned ? palette.activeRowFill : palette.elevated, in: Capsule())
                         .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            Capsule()
                                 .strokeBorder(palette.hairline, lineWidth: 0.5)
                         )
                         .contentShape(Rectangle())
@@ -609,22 +703,21 @@ struct DirectoryBrowserSheet: View {
                     .buttonStyle(.plain)
 
                     Button {
-                        store.hapticLight()
+                        OrbitHaptics.trigger(.action)
                         if pinnedProjectForCurrentPath == nil && currentPath != "~" {
                             store.addProjectDirectory(name: currentFolderName, path: currentPath)
                         }
                         store.startNewSessionDraft(cwd: currentPath)
                         dismiss()
                     } label: {
-                        Text("Open \(currentFolderName)")
+                        Text(OrbitL10n.fmt("Open %@", currentFolderName))
                             .font(OrbitTypography.subhead(.semibold))
                             .foregroundStyle(palette.onPrimary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .padding(.horizontal, OrbitSpacing.md)
                             .frame(maxWidth: .infinity, minHeight: OrbitSpacing.hitTarget)
-                            .background(palette.primary)
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .background(palette.primary, in: Capsule())
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -633,6 +726,6 @@ struct DirectoryBrowserSheet: View {
             .padding(.horizontal, OrbitSpacing.lg)
             .padding(.bottom, OrbitSpacing.sm)
         }
-        .background(groupedBackground)
+        .background(palette.drawer)
     }
 }

@@ -95,14 +95,34 @@ final class StageTurnActions {
     func rewindAgent(toBeforeSeq seq: UInt64, restoreFiles: Bool) {
         store?.rewindAgent(toBeforeSeq: seq, restoreFiles: restoreFiles)
     }
+    func rewindAgent(toBeforeSeq seq: UInt64, restoreFiles: Bool, originalPromptText: String?) {
+        if let store, let raw = originalPromptText {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && store.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                store.composerText = clean
+            }
+        }
+        store?.rewindAgent(toBeforeSeq: seq, restoreFiles: restoreFiles)
+    }
+    func previewRewindAgent(toSeq seq: UInt64) async -> OrbitScopedOutcome<FfiRewindPreview> {
+        guard let store else { return .failure("Store unavailable") }
+        return await store.previewRewindAgentParity(toSeq: seq)
+    }
+    func readWorkspaceFile(hostId: String, cwd: String, path: String) async -> FfiWorkspaceFile? {
+        guard let store else { return nil }
+        let outcome = await store.readWorkspaceFileChunk(hostId: hostId, cwd: cwd, path: path)
+        return outcome.value
+    }
     func interruptAgentAndContinue() {
         store?.interruptAgentAndContinue()
     }
     func openGitDiff(focusFilePath: String? = nil) {
         store?.openGitDiff(focusFilePath: focusFilePath)
     }
-    func openWorkspaceFiles(initialPath: String? = nil, line: Int? = nil) {
-        store?.openWorkspaceFiles(initialPath: initialPath, line: line)
+    var activeCwd: String { store?.activeCwd ?? "" }
+
+    func openWorkspaceFiles(initialPath: String? = nil, line: Int? = nil, endLine: Int? = nil) {
+        store?.openWorkspaceFiles(initialPath: initialPath, line: line, endLine: endLine)
     }
     func describeTool(_ item: FfiTimelineItem) -> FfiToolStepDescriptor? {
         store?.describeTool(item)
@@ -186,26 +206,12 @@ struct StageTurnView: View, Equatable {
 
     @Environment(\.orbitPalette) private var palette
     @State private var isFoldedStepsExpanded = false
-    @State private var isRewindDialogPresented = false
-    @State private var rewindTargetSeq: UInt64? = nil
+    @State private var rewindRequest: OrbitRewindRequest? = nil
+    @State private var imageGalleryPresentation: PromptImageGalleryPresentation? = nil
 
     private var visibleLiveSegments: [FfiTurnLiveSegment] {
-        var result: [FfiTurnLiveSegment] = []
-        result.reserveCapacity(turn.liveSegments.count)
-        for segment in turn.liveSegments {
-            if case let .wakeup(_, label) = segment {
-                let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-                if OrbitAgentLogic.isHiddenWakeupLabel(trimmed) {
-                    continue
-                }
-                if case let .wakeup(_, prevLabel)? = result.last,
-                   prevLabel.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(trimmed) == .orderedSame {
-                    continue
-                }
-            }
-            result.append(segment)
-        }
-        return result
+        let source = (turn.displaySegments?.isEmpty == false) ? (turn.displaySegments ?? turn.liveSegments) : turn.liveSegments
+        return OrbitStageFoldLogic.filterVisibleSegments(source)
     }
 
     private var isWaitingOnlyOnBackgroundTasks: Bool {
@@ -246,14 +252,18 @@ struct StageTurnView: View, Equatable {
     }
 
     private var settledSummaryLabel: String {
-        let label = turn.workSummaryLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !label.isEmpty {
-            return label
-        }
-        if let thought = OrbitFormatters.formatDurationMs(turn.thoughtDurationMs) {
-            return "Thought for \(thought)"
-        }
-        return "Completed \(turn.foldedSteps.count) \(turn.foldedSteps.count == 1 ? "step" : "steps")"
+        let isThoughtOnly = OrbitStageFoldLogic.isThoughtOnlyGroup(
+            turn.foldedSteps,
+            actionSteps: turn.workCounts.actionSteps
+        )
+        return OrbitStageFoldLogic.settledSummaryLabel(
+            rawSummaryLabel: turn.workSummaryLabel,
+            itemCount: turn.foldedSteps.count,
+            isThoughtOnly: isThoughtOnly,
+            thoughtDurationMs: turn.thoughtDurationMs,
+            effectiveWorkDurationMs: OrbitStageFoldLogic.resolveEffectiveWorkDurationMs(turn: turn),
+            isWorkedOnlyFoldable: turn.foldHint?.isWorkedOnlyFoldable ?? false
+        )
     }
 
     private var canFoldPreReplyWork: Bool {
@@ -295,13 +305,24 @@ struct StageTurnView: View, Equatable {
                             badges: badges,
                             blocks: blocks,
                             timestampMs: timestampMs,
+                            hostId: selectedHostId,
+                            cwd: activeCwd,
+                            isBusy: isActiveAgentTurnBusy,
                             onCopy: {
                                 actions.copyPromptText(text)
                             },
                             onRewind: !isActiveAgentTurnBusy ? {
-                                rewindTargetSeq = promptSeq
-                                isRewindDialogPresented = true
-                            } : nil
+                                rewindRequest = OrbitRewindRequest(seq: promptSeq, promptText: text)
+                            } : nil,
+                            onOpenFileLink: { path, line, endLine in
+                                actions.openWorkspaceFiles(initialPath: path, line: line, endLine: endLine)
+                            },
+                            onOpenImageGallery: { presentation in
+                                imageGalleryPresentation = presentation
+                            },
+                            imageReader: { hostId, cwd, path in
+                                await actions.readWorkspaceFile(hostId: hostId, cwd: cwd, path: path)
+                            }
                         )
                     }
 
@@ -425,26 +446,24 @@ struct StageTurnView: View, Equatable {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .confirmationDialog(
-                    "Rewind conversation to before this message?",
-                    isPresented: $isRewindDialogPresented,
-                    titleVisibility: .visible
-                ) {
-                    if let seq = rewindTargetSeq {
-                        Button("Restore Conversation & Files", role: .destructive) {
-                            actions.rewindAgent(toBeforeSeq: seq, restoreFiles: true)
-                            rewindTargetSeq = nil
+                .modifier(OrbitRewindConfirmationModifier(
+                    request: $rewindRequest,
+                    actions: actions
+                ))
+                .fullScreenCover(item: $imageGalleryPresentation) { presentation in
+                    PromptImageGalleryView(
+                        presentation: presentation,
+                        reader: { hostId, cwd, path in
+                            await actions.readWorkspaceFile(hostId: hostId, cwd: cwd, path: path)
+                        },
+                        onOpenFile: { path in
+                            actions.openWorkspaceFiles(initialPath: path, line: nil)
+                        },
+                        onDismiss: {
+                            imageGalleryPresentation = nil
                         }
-                        Button("Rewind Conversation Only") {
-                            actions.rewindAgent(toBeforeSeq: seq, restoreFiles: false)
-                            rewindTargetSeq = nil
-                        }
-                    }
-                    Button("Cancel", role: .cancel) {
-                        rewindTargetSeq = nil
-                    }
-                } message: {
-                    Text("Messages after this turn will be removed and this prompt will return to your composer.")
+                    )
+                    .environment(\.orbitPalette, palette)
                 }
             }
         }
@@ -485,7 +504,11 @@ struct StageTurnView: View, Equatable {
                 actions.quoteAssistantReply(turnKey: turn.key, text: selected)
             },
             onOpenFileLink: { target in
-                actions.openWorkspaceFiles(initialPath: target.path, line: target.line)
+                actions.openWorkspaceFiles(
+                    initialPath: target.path,
+                    line: target.line,
+                    endLine: target.endLine
+                )
             }
         )
     }
@@ -493,10 +516,16 @@ struct StageTurnView: View, Equatable {
     // MARK: - Settled Folded Steps Header + Vertical Hairline Rail
 
     private var settledStepsSection: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let singleThought = OrbitStageFoldLogic.singleThoughtItem(in: turn.foldedSteps)
+        let unrecoveredCount = OrbitStageFoldLogic.countTrailingUnrecoveredFailures(
+            items: turn.foldedSteps,
+            foldHint: turn.foldHint,
+            summaryUnrecoveredCount: turn.workCounts.unrecoveredFailureCount
+        )
+        return VStack(alignment: .leading, spacing: 0) {
             StepSummaryDisclosureButton(
                 label: settledSummaryLabel,
-                unrecoveredFailureCount: turn.workCounts.unrecoveredFailureCount,
+                unrecoveredFailureCount: unrecoveredCount,
                 labelIncludesFailure: turn.workSummaryIncludesFailure,
                 isExpanded: isFoldedStepsExpanded,
                 showInlineDiffStat: false,
@@ -516,16 +545,23 @@ struct StageTurnView: View, Equatable {
             .zIndex(1)
 
             if isFoldedStepsExpanded {
-                StepRailListView(
-                    selectedHostId: selectedHostId,
-                    actions: actions,
-                    items: turn.foldedSteps,
-                    expandFirstToolStep: expandFirstStepByDefault && isFirstStepBearingTurn,
-                    isLiveActive: false,
-                    autoExpandErrors: turn.workCounts.failedCount > 0 || turn.workCounts.deniedCount > 0
-                )
-                .padding(.top, OrbitSpacing.xs)
-                .transition(turn.foldedSteps.count > 12 ? .opacity : .orbitVerticalDisclosure)
+                if let singleThought, !singleThought.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    SingleThoughtDirectBodyView(text: singleThought.text)
+                        .padding(.top, OrbitSpacing.xs)
+                        .transition(.orbitVerticalDisclosure)
+                } else {
+                    StepRailListView(
+                        selectedHostId: selectedHostId,
+                        actions: actions,
+                        items: turn.foldedSteps,
+                        expandFirstToolStep: expandFirstStepByDefault && isFirstStepBearingTurn,
+                        isLiveActive: false,
+                        autoExpandErrors: unrecoveredCount > 0,
+                        foldHint: turn.foldHint
+                    )
+                    .padding(.top, OrbitSpacing.xs)
+                    .transition(turn.foldedSteps.count > 12 ? .opacity : .orbitVerticalDisclosure)
+                }
             }
         }
     }
@@ -658,7 +694,7 @@ struct StageTurnView: View, Equatable {
                     compactionDivider(label: label.isEmpty ? "Context compacted" : label)
 
                 case let .wakeup(_, label):
-                    compactionDivider(label: label.isEmpty ? "Resumed" : label, icon: "arrow.trianglehead.2.clockwise")
+                    compactionDivider(label: label.isEmpty ? "Resumed" : label, icon: "arrow.triangle.2.circlepath")
                 }
             }
         }
@@ -667,20 +703,7 @@ struct StageTurnView: View, Equatable {
     // MARK: - Compaction Divider
 
     private func compactionDivider(label: String, icon: String = "scissors") -> some View {
-        HStack(spacing: 10) {
-            OrbitHairline()
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 11, weight: .medium))
-                    .opacity(0.75)
-                Text(label.isEmpty ? "Context compacted" : label)
-                    .font(OrbitTypography.meta(.regular))
-            }
-            .foregroundStyle(palette.fgMuted)
-            .fixedSize()
-            OrbitHairline()
-        }
-        .padding(.vertical, OrbitSpacing.sm)
+        CompactionDividerView(label: label, icon: icon)
     }
 
     // MARK: - Utilities
@@ -751,9 +774,191 @@ private extension FfiTurnLiveSegment {
     }
 }
 
+// MARK: - Rewind Preview Confirmation Dialog (H-15)
+
+struct OrbitRewindRequest: Identifiable, Equatable {
+    let seq: UInt64
+    let promptText: String
+
+    var id: String { "\(seq)::\(promptText.hashValue)" }
+}
+
+struct OrbitRewindConfirmationModifier: ViewModifier {
+    @Binding var request: OrbitRewindRequest?
+    let actions: StageTurnActions
+
+    @State private var preview: FfiRewindPreview? = nil
+    @State private var isLoadingPreview: Bool = false
+
+    private var isDialogPresented: Binding<Bool> {
+        Binding(
+            get: { request != nil },
+            set: { presented in
+                if !presented {
+                    request = nil
+                    preview = nil
+                    isLoadingPreview = false
+                }
+            }
+        )
+    }
+
+    private var affectedFileCount: Int {
+        preview?.files.count ?? 0
+    }
+
+    private var canRestoreFiles: Bool {
+        guard let preview else { return true }
+        return !preview.files.isEmpty || preview.checkpointKind != .none
+    }
+
+    private var dialogMessage: String {
+        if isLoadingPreview && preview == nil {
+            return OrbitL10n.tr("Checking affected files… Messages after this turn will be removed and your prompt will return to the composer.")
+        }
+        if let preview {
+            if !preview.files.isEmpty {
+                let conflictNote = preview.externalConflicts.isEmpty
+                    ? ""
+                    : " " + OrbitL10n.fmt("(%d external file conflicts detected.)", preview.externalConflicts.count)
+                if preview.files.count == 1 {
+                    return OrbitL10n.tr("1 changed file can be restored. Messages after this turn will be removed and your prompt will return to the composer.") + conflictNote
+                }
+                return OrbitL10n.fmt("%d changed files can be restored. Messages after this turn will be removed and your prompt will return to the composer.", preview.files.count) + conflictNote
+            }
+            return OrbitL10n.tr("No workspace file changes to restore. Messages after this turn will be removed and your prompt will return to the composer.")
+        }
+        return OrbitL10n.tr("Messages after this turn will be removed and your prompt will return to the composer.")
+    }
+
+    private var restoreFilesButtonTitle: String {
+        if affectedFileCount == 1 {
+            return OrbitL10n.tr("Undo & restore 1 file")
+        } else if affectedFileCount > 1 {
+            return OrbitL10n.fmt("Undo & restore %d files", affectedFileCount)
+        }
+        return OrbitL10n.tr("Undo & restore files")
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .task(id: request?.id) {
+                guard let current = request else {
+                    preview = nil
+                    isLoadingPreview = false
+                    return
+                }
+                preview = nil
+                isLoadingPreview = true
+                let outcome = await actions.previewRewindAgent(toSeq: current.seq)
+                guard !Task.isCancelled, request?.id == current.id else { return }
+                preview = outcome.value
+                isLoadingPreview = false
+            }
+            .confirmationDialog(
+                OrbitL10n.tr("Undo to this message?"),
+                isPresented: isDialogPresented,
+                titleVisibility: .visible
+            ) {
+                if let current = request {
+                    Button(OrbitL10n.tr("Undo messages")) {
+                        actions.rewindAgent(
+                            toBeforeSeq: current.seq,
+                            restoreFiles: false,
+                            originalPromptText: current.promptText
+                        )
+                        request = nil
+                    }
+                    if canRestoreFiles {
+                        Button(restoreFilesButtonTitle, role: .destructive) {
+                            actions.rewindAgent(
+                                toBeforeSeq: current.seq,
+                                restoreFiles: true,
+                                originalPromptText: current.promptText
+                            )
+                            request = nil
+                        }
+                    }
+                }
+                Button(OrbitL10n.tr("Cancel"), role: .cancel) {
+                    request = nil
+                }
+            } message: {
+                Text(dialogMessage)
+            }
+    }
+}
+
+// MARK: - Compaction / Wakeup Divider
+
+struct CompactionDividerView: View {
+    let label: String
+    var icon: String = "scissors"
+
+    @Environment(\.orbitPalette) private var palette
+
+    var body: some View {
+        HStack(spacing: 10) {
+            OrbitHairline()
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .medium))
+                    .opacity(0.75)
+                Text(label.isEmpty ? OrbitL10n.tr("Context compacted") : label)
+                    .font(OrbitTypography.meta(.regular))
+            }
+            .foregroundStyle(palette.fgMuted)
+            .fixedSize()
+            OrbitHairline()
+        }
+        .padding(.vertical, OrbitSpacing.sm)
+    }
+}
+
+// MARK: - Single-Thought Direct Body (1-Tap Expand Parity, H-17)
+
+struct SingleThoughtDirectBodyView: View {
+    let text: String
+
+    @Environment(\.orbitPalette) private var palette
+
+    var body: some View {
+        let cleanBody = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanBody.isEmpty {
+            let paragraph = NSMutableParagraphStyle()
+            let _ = (paragraph.lineSpacing = OrbitTypography.metaLineSpacing)
+            let bodyAttr = NSAttributedString(
+                string: cleanBody,
+                attributes: [
+                    .font: UIFont.monospacedSystemFont(ofSize: 12, weight: .regular),
+                    .foregroundColor: UIColor(palette.fgSecondary),
+                    .paragraphStyle: paragraph
+                ]
+            )
+            OrbitSelectableTextView(
+                attributedText: bodyAttr,
+                stretchesToProposedWidth: true,
+                isDarkAppearance: palette.isDark,
+                linkColor: UIColor(palette.primary)
+            )
+            .padding(.leading, 19)
+            .padding(.vertical, 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(palette.hairline)
+                    .frame(width: 1)
+                    .padding(.leading, 6)
+                    .padding(.vertical, 4)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
 // MARK: - Quiet Turn Footer (Settled Icon Actions + Timestamp — Hidden While Active to Match Desktop)
 
-private struct TurnFooterView: View {
+struct TurnFooterView: View {
     let isTurnActive: Bool
     let startedAtMs: Int64?
     let completedAtMs: Int64?
@@ -847,7 +1052,7 @@ private struct TurnFooterView: View {
     }
 }
 
-private struct InlineLiveElapsedText: View {
+struct InlineLiveElapsedText: View {
     let startedAtMs: Int64?
     var latestActivityMs: Int64? = nil
     var isHostOnline: Bool = true
@@ -887,7 +1092,7 @@ private struct InlineLiveElapsedText: View {
     }
 }
 
-private struct InlineTrailingActivityView: View {
+struct InlineTrailingActivityView: View {
     let label: String
     let startedAtMs: Int64?
     var isHostOnline: Bool = true
@@ -912,7 +1117,7 @@ private struct InlineTrailingActivityView: View {
     }
 }
 
-private struct RelativeTimestampText: View {
+struct RelativeTimestampText: View {
     let timestampMs: Int64
 
     @Environment(\.orbitPalette) private var palette
@@ -940,7 +1145,7 @@ private struct RelativeTimestampText: View {
 
 // MARK: - Turn-End Aggregated Diff Pill (`Edited foo.rs +12 -4 Review ›` / `N files changed`)
 
-private struct TurnChangesBarView: View {
+struct TurnChangesBarView: View {
     let diffs: [FfiTurnFileDiffSummary]
     let cwd: String
     let onOpenDiff: (String?) -> Void
@@ -1231,11 +1436,19 @@ struct UserPromptBubbleView: View {
     let badges: [FfiPromptBadge]
     var blocks: [FfiRichBlock] = []
     var timestampMs: Int64? = nil
+    var hostId: String? = nil
+    var cwd: String = ""
+    var isBusy: Bool = false
     var onCopy: (() -> Void)? = nil
     var onRewind: (() -> Void)? = nil
+    var onOpenFileLink: ((String, Int?, Int?) -> Void)? = nil
+    var onOpenImageGallery: ((PromptImageGalleryPresentation) -> Void)? = nil
+    var imageReader: (@Sendable (_ hostId: String, _ cwd: String, _ path: String) async -> FfiWorkspaceFile?)? = nil
+    var onOpenProvenanceSource: (() -> Void)? = nil
 
     @Environment(\.orbitPalette) private var palette
     @State private var isExpanded = false
+    @State private var copied = false
 
     private var presentation: PromptPresentation {
         extractUserPromptPresentation(text: text, badges: badges)
@@ -1245,8 +1458,41 @@ struct UserPromptBubbleView: View {
         presentation.badges.first(where: { $0.kind == "slash" })
     }
 
+    private var provenanceBadge: FfiPromptBadge? {
+        presentation.badges.first(where: {
+            $0.kind == "source" || $0.kind == "provenance" || $0.kind == "channel"
+        })
+    }
+
+    private var imageBadges: [FfiPromptBadge] {
+        presentation.badges.filter { $0.kind == "image" && ($0.path?.isEmpty == false) }
+    }
+
     private var attachmentBadges: [FfiPromptBadge] {
-        presentation.badges.filter { $0.kind != "slash" }
+        presentation.badges.filter { badge in
+            if badge.kind == "slash" || badge.kind == "source" || badge.kind == "provenance" || badge.kind == "channel" {
+                return false
+            }
+            if badge.kind == "image" && (badge.path?.isEmpty == false) && imageReader != nil {
+                return false
+            }
+            return true
+        }
+    }
+
+    private var galleryItems: [OrbitPromptImageGalleryItem] {
+        let resolvedHostId = hostId ?? ""
+        return imageBadges.enumerated().compactMap { idx, badge in
+            guard let path = badge.path, !path.isEmpty else { return nil }
+            let label = badge.label.isEmpty ? OrbitFormatters.shortPath(path) : badge.label
+            return OrbitPromptImageGalleryItem(
+                index: idx,
+                path: path,
+                label: label,
+                hostId: resolvedHostId,
+                cwd: cwd
+            )
+        }
     }
 
     private var shouldCollapse: Bool {
@@ -1271,93 +1517,199 @@ struct UserPromptBubbleView: View {
         }
     }
 
+    private var hasBubbleContent: Bool {
+        !attachmentBadges.isEmpty || slashBadge != nil || !presentation.cleanText.isEmpty
+    }
+
+    private var hasActionBar: Bool {
+        timestampMs != nil || onCopy != nil || (!isBusy && onRewind != nil)
+    }
+
     var body: some View {
         HStack {
             Spacer(minLength: 52)
 
-            VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
-                if !attachmentBadges.isEmpty {
-                    WrappingHStackLayout(spacing: 6) {
-                        ForEach(Array(attachmentBadges.enumerated()), id: \.offset) { _, badge in
-                            attachmentChip(badge)
+            VStack(alignment: .trailing, spacing: 6) {
+                // Optional subtle provenance badge (`From <source>`, H-15)
+                if let source = provenanceBadge, !source.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let caption = Text(OrbitL10n.fmt("From %@", source.label))
+                        .font(OrbitTypography.meta(.medium))
+                        .foregroundStyle(palette.fgMuted)
+                        .lineLimit(1)
+                        .padding(.trailing, 4)
+                    if let onOpenProvenanceSource {
+                        Button(action: onOpenProvenanceSource) {
+                            caption
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        caption
+                    }
+                }
+
+                // Right-aligned 56x56pt image thumbnails above the bubble (H-16)
+                if !galleryItems.isEmpty, let reader = imageReader {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(Array(galleryItems.enumerated()), id: \.element.id) { idx, item in
+                                OrbitPromptImageThumbnailView(
+                                    hostId: item.hostId,
+                                    cwd: item.cwd,
+                                    path: item.path,
+                                    label: item.label,
+                                    reader: reader
+                                ) {
+                                    onOpenImageGallery?(
+                                        PromptImageGalleryPresentation(items: galleryItems, initialIndex: idx)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+
+                if hasBubbleContent {
+                    VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
+                        if !attachmentBadges.isEmpty {
+                            WrappingHStackLayout(spacing: 6) {
+                                ForEach(Array(attachmentBadges.enumerated()), id: \.offset) { _, badge in
+                                    attachmentChip(badge)
+                                }
+                            }
+                        }
+
+                        promptBodyView
+                            .overlay(alignment: .bottom) {
+                                if shouldCollapse && !isExpanded {
+                                    LinearGradient(
+                                        colors: [bubbleFill.opacity(0), bubbleFill],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                    .frame(height: 36)
+                                    .allowsHitTesting(false)
+                                }
+                            }
+
+                        if shouldCollapse {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    isExpanded.toggle()
+                                }
+                            } label: {
+                                Text(isExpanded ? OrbitL10n.tr("Show less") : OrbitL10n.tr("Show more"))
+                                    .font(OrbitTypography.meta(.medium))
+                                    .foregroundStyle(palette.fgSecondary)
+                                    .padding(.top, 2)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8.5)
+                    .background {
+                        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        shape
+                            .fill(bubbleFill)
+                            .overlay {
+                                if palette.isDark {
+                                    shape.strokeBorder(
+                                        LinearGradient(
+                                            colors: [Color.white.opacity(0.055), .clear, .clear],
+                                            startPoint: .top,
+                                            endPoint: .bottom
+                                        ),
+                                        lineWidth: 0.5
+                                    )
+                                }
+                            }
+                            .overlay(
+                                shape.strokeBorder(
+                                    palette.isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.075),
+                                    lineWidth: 0.5
+                                )
+                            )
+                            .shadow(
+                                color: Color.black.opacity(palette.isDark ? 0.10 : 0.028),
+                                radius: 3,
+                                x: 0,
+                                y: 1
+                            )
+                    }
+                    .contextMenu {
+                        if let onCopy {
+                            Button {
+                                triggerCopy(onCopy)
+                            } label: {
+                                Label(OrbitL10n.tr("Copy Prompt"), systemImage: "square.on.square")
+                            }
+                        }
+                        if !isBusy, let onRewind {
+                            Button {
+                                onRewind()
+                            } label: {
+                                Label(OrbitL10n.tr("Undo to Here"), systemImage: "arrow.uturn.backward")
+                            }
                         }
                     }
                 }
 
-                promptBodyView
-                    .overlay(alignment: .bottom) {
-                        if shouldCollapse && !isExpanded {
-                            LinearGradient(
-                                colors: [bubbleFill.opacity(0), bubbleFill],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                            .frame(height: 36)
-                            .allowsHitTesting(false)
+                // Quiet right-aligned action bar below bubble: Timestamp + Copy + Undo/Rewind (H-15)
+                if hasActionBar {
+                    HStack(spacing: 2) {
+                        if let ts = timestampMs {
+                            RelativeTimestampText(timestampMs: ts)
+                                .padding(.trailing, 4)
                         }
-                    }
 
-                if shouldCollapse {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            isExpanded.toggle()
+                        if let onCopy {
+                            Button {
+                                triggerCopy(onCopy)
+                            } label: {
+                                Image(systemName: copied ? "checkmark" : "square.on.square")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(copied ? palette.direct : palette.fgMuted.opacity(0.85))
+                                    .orbitSymbolReplaceTransition()
+                                    .frame(width: 34, height: 34)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(copied ? OrbitL10n.tr("Copied Prompt") : OrbitL10n.tr("Copy Prompt"))
                         }
-                    } label: {
-                        Text(isExpanded ? "Show less" : "Show more")
-                            .font(OrbitTypography.meta(.medium))
-                            .foregroundStyle(palette.fgSecondary)
-                            .padding(.top, 2)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8.5)
-            .background {
-                let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
-                shape
-                    .fill(bubbleFill)
-                    .overlay {
-                        if palette.isDark {
-                            shape.strokeBorder(
-                                LinearGradient(
-                                    colors: [Color.white.opacity(0.055), .clear, .clear],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                lineWidth: 0.5
-                            )
+
+                        if !isBusy, let onRewind {
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                onRewind()
+                            } label: {
+                                Image(systemName: "arrow.uturn.backward")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(palette.fgMuted.opacity(0.85))
+                                    .frame(width: 34, height: 34)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(OrbitL10n.tr("Undo to this message"))
                         }
                     }
-                    .overlay(
-                        shape.strokeBorder(
-                            palette.isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.075),
-                            lineWidth: 0.5
-                        )
-                    )
-                    .shadow(
-                        color: Color.black.opacity(palette.isDark ? 0.10 : 0.028),
-                        radius: 3,
-                        x: 0,
-                        y: 1
-                    )
+                    .padding(.trailing, -4)
+                }
             }
-            .contextMenu {
-                if let onCopy {
-                    Button {
-                        onCopy()
-                    } label: {
-                        Label("Copy Prompt", systemImage: "square.on.square")
-                    }
-                }
-                if let onRewind {
-                    Button {
-                        onRewind()
-                    } label: {
-                        Label("Rewind to Here", systemImage: "arrow.uturn.backward")
-                    }
-                }
+        }
+    }
+
+    private func triggerCopy(_ action: () -> Void) {
+        action()
+        withAnimation(.easeOut(duration: 0.15)) {
+            copied = true
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            withAnimation(.easeIn(duration: 0.2)) {
+                copied = false
             }
         }
     }
@@ -1375,7 +1727,14 @@ struct UserPromptBubbleView: View {
             )
         } else if !clean.isEmpty {
             if hasRichMarkdownBlocks && (!shouldCollapse || isExpanded) {
-                RichMarkdownView(blocks: blocks, fallbackText: clean)
+                RichMarkdownView(
+                    blocks: blocks,
+                    fallbackText: clean,
+                    workspaceCwd: cwd,
+                    onOpenFileLink: { target in
+                        onOpenFileLink?(target.path, target.line, target.endLine)
+                    }
+                )
             } else {
                 OrbitSelectableTextView(
                     attributedText: buildUserPromptAttributedString(),
@@ -1446,9 +1805,10 @@ struct UserPromptBubbleView: View {
         return result
     }
 
+    @ViewBuilder
     private func attachmentChip(_ badge: FfiPromptBadge) -> some View {
         let isMono = badge.kind == "file" || badge.kind == "quote"
-        return HStack(spacing: 5) {
+        let chipContent = HStack(spacing: 5) {
             Image(systemName: badgeIcon(for: badge))
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(palette.fgMuted)
@@ -1465,6 +1825,25 @@ struct UserPromptBubbleView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(palette.hairline, lineWidth: 0.5)
         )
+
+        if let rawPath = badge.path, !rawPath.isEmpty,
+           (badge.kind == "file" || badge.kind == "quote"),
+           let onOpenFileLink {
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                if let target = OrbitStageLinkLogic.parseFilePathAndLocation(rawPath, workspaceCwd: cwd) {
+                    onOpenFileLink(target.path, target.line, target.endLine)
+                } else {
+                    onOpenFileLink(rawPath, nil, nil)
+                }
+            } label: {
+                chipContent
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        } else {
+            chipContent
+        }
     }
 
     private func badgeIcon(for badge: FfiPromptBadge) -> String {
@@ -1497,7 +1876,7 @@ struct UserPromptBubbleView: View {
 
 // MARK: - Step Group Disclosure & Live Segments
 
-private struct StepSummaryDisclosureButton: View {
+struct StepSummaryDisclosureButton: View {
     let label: String
     var durationBadge: String? = nil
     let unrecoveredFailureCount: UInt32
@@ -1564,7 +1943,7 @@ private struct StepSummaryDisclosureButton: View {
     }
 }
 
-private struct LiveStepGroupView: View {
+struct LiveStepGroupView: View {
     let selectedHostId: String?
     let expandAllWorkGroupsByDefault: Bool
     let expandFirstStepByDefault: Bool
@@ -1574,6 +1953,7 @@ private struct LiveStepGroupView: View {
     let summary: FfiWorkSummaryResult
     var settledLabel: String? = nil
     var settledDurationMs: Int64? = nil
+    var unrecoveredFailureCountOverride: UInt32? = nil
     let fallbackLiveLabel: String
     var fallbackLiveDetail: String? = nil
     var startedAtMs: Int64? = nil
@@ -1582,10 +1962,33 @@ private struct LiveStepGroupView: View {
     let shouldFold: Bool
     let isLiveActive: Bool
     let showInlineDiffStat: Bool
+    var foldHint: FfiTurnFoldHint? = nil
     @Binding var isManualExpanded: Bool
+    var isLiveCollapsedOverride: Binding<Bool>? = nil
 
     @Environment(\.orbitPalette) private var palette
-    @State private var isLiveCollapsed = false
+    @State private var localIsLiveCollapsed = true
+
+    private var isLiveCollapsed: Bool {
+        if forceExpanded { return false }
+        return isLiveCollapsedOverride?.wrappedValue ?? localIsLiveCollapsed
+    }
+
+    private func toggleLiveCollapsed() {
+        if let overrideBinding = isLiveCollapsedOverride {
+            overrideBinding.wrappedValue.toggle()
+        } else {
+            localIsLiveCollapsed.toggle()
+        }
+    }
+
+    private var effectiveUnrecoveredFailureCount: UInt32 {
+        unrecoveredFailureCountOverride ?? OrbitStageFoldLogic.countTrailingUnrecoveredFailures(
+            items: items,
+            foldHint: foldHint,
+            summaryUnrecoveredCount: summary.counts.unrecoveredFailureCount
+        )
+    }
 
     private var liveTitleText: String {
         if !summary.liveLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1594,7 +1997,7 @@ private struct LiveStepGroupView: View {
         if !fallbackLiveLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return fallbackLiveLabel
         }
-        return "Working…"
+        return OrbitL10n.tr("Working…")
     }
 
     private var liveDetailText: String? {
@@ -1607,12 +2010,24 @@ private struct LiveStepGroupView: View {
         if let settled = settledLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !settled.isEmpty {
             return settled
         }
-        let base = summary.label.trimmingCharacters(in: .whitespacesAndNewlines)
-        return base.isEmpty ? "Completed \(items.count) \(items.count == 1 ? "step" : "steps")" : base
+        let isThoughtOnly = OrbitStageFoldLogic.isThoughtOnlyGroup(items, actionSteps: summary.counts.actionSteps)
+        return OrbitStageFoldLogic.settledSummaryLabel(
+            rawSummaryLabel: summary.label,
+            itemCount: items.count,
+            isThoughtOnly: isThoughtOnly,
+            thoughtDurationMs: nil,
+            effectiveWorkDurationMs: settledDurationMs,
+            isWorkedOnlyFoldable: foldHint?.isWorkedOnlyFoldable ?? false
+        )
     }
 
     private var settledDurationBadge: String? {
         guard let ms = settledDurationMs, ms >= 1000 else { return nil }
+        // Avoid duplicating duration when label already contains `"Worked for ..."` or `"Thought for ..."`
+        let lower = resolvedSettledLabel.lowercased()
+        if lower.hasPrefix("worked for ") || lower.hasPrefix("thought for ") {
+            return nil
+        }
         return OrbitFormatters.formatDurationCompact(UInt64(ms))
     }
 
@@ -1632,10 +2047,10 @@ private struct LiveStepGroupView: View {
                 Button {
                     actions.hapticLight()
                     if items.count > 12 {
-                        isLiveCollapsed.toggle()
+                        toggleLiveCollapsed()
                     } else {
                         withAnimation(orbitDisclosureAnimation) {
-                            isLiveCollapsed.toggle()
+                            toggleLiveCollapsed()
                         }
                     }
                 } label: {
@@ -1696,16 +2111,26 @@ private struct LiveStepGroupView: View {
                 .zIndex(1)
 
                 if !isLiveCollapsed {
-                    StepRailListView(
-                        selectedHostId: selectedHostId,
-                        actions: actions,
-                        items: items,
-                        expandFirstToolStep: expandFirstStepByDefault,
-                        isLiveActive: true,
-                        autoExpandErrors: false
-                    )
-                    .padding(.top, OrbitSpacing.xs)
-                    .transition(items.count > 12 ? .opacity : .orbitVerticalDisclosure)
+                    if let singleThought = OrbitStageFoldLogic.singleThoughtItem(in: items) {
+                        // Avoid double-disclosure on live single-thought groups (H-17)
+                        if !singleThought.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            SingleThoughtDirectBodyView(text: singleThought.text)
+                                .padding(.top, OrbitSpacing.xs)
+                                .transition(.orbitVerticalDisclosure)
+                        }
+                    } else {
+                        StepRailListView(
+                            selectedHostId: selectedHostId,
+                            actions: actions,
+                            items: items,
+                            expandFirstToolStep: expandFirstStepByDefault,
+                            isLiveActive: true,
+                            autoExpandErrors: false,
+                            foldHint: foldHint
+                        )
+                        .padding(.top, OrbitSpacing.xs)
+                        .transition(items.count > 12 ? .opacity : .orbitVerticalDisclosure)
+                    }
                 }
             }
         } else if !shouldFold || forceExpanded {
@@ -1715,15 +2140,17 @@ private struct LiveStepGroupView: View {
                 items: items,
                 expandFirstToolStep: expandFirstStepByDefault,
                 isLiveActive: false,
-                autoExpandErrors: summary.counts.unrecoveredFailureCount > 0
+                autoExpandErrors: effectiveUnrecoveredFailureCount > 0,
+                foldHint: foldHint
             )
         } else {
+            let singleThought = OrbitStageFoldLogic.singleThoughtItem(in: items)
             VStack(alignment: .leading, spacing: 0) {
                 StepSummaryDisclosureButton(
                     label: resolvedSettledLabel,
                     durationBadge: settledDurationBadge,
-                    unrecoveredFailureCount: summary.counts.unrecoveredFailureCount,
-                    labelIncludesFailure: summary.labelIncludesFailure,
+                    unrecoveredFailureCount: effectiveUnrecoveredFailureCount,
+                    labelIncludesFailure: summary.labelIncludesFailure && effectiveUnrecoveredFailureCount > 0,
                     isExpanded: isFoldOpen,
                     showInlineDiffStat: showInlineDiffStat,
                     additions: summary.counts.additions,
@@ -1742,16 +2169,24 @@ private struct LiveStepGroupView: View {
                 .zIndex(1)
 
                 if isFoldOpen {
-                    StepRailListView(
-                        selectedHostId: selectedHostId,
-                        actions: actions,
-                        items: items,
-                        expandFirstToolStep: expandFirstStepByDefault,
-                        isLiveActive: false,
-                        autoExpandErrors: summary.counts.failedCount > 0 || summary.counts.deniedCount > 0
-                    )
-                    .padding(.top, OrbitSpacing.xs)
-                    .transition(items.count > 12 ? .opacity : .orbitVerticalDisclosure)
+                    if let singleThought, !singleThought.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        // Single-thought 1-tap direct expand (H-17)
+                        SingleThoughtDirectBodyView(text: singleThought.text)
+                            .padding(.top, OrbitSpacing.xs)
+                            .transition(.orbitVerticalDisclosure)
+                    } else {
+                        StepRailListView(
+                            selectedHostId: selectedHostId,
+                            actions: actions,
+                            items: items,
+                            expandFirstToolStep: expandFirstStepByDefault,
+                            isLiveActive: false,
+                            autoExpandErrors: effectiveUnrecoveredFailureCount > 0,
+                            foldHint: foldHint
+                        )
+                        .padding(.top, OrbitSpacing.xs)
+                        .transition(items.count > 12 ? .opacity : .orbitVerticalDisclosure)
+                    }
                 }
             }
         }
@@ -1772,6 +2207,7 @@ struct StepRailListView: View {
     var expandFirstToolStep: Bool = false
     var isLiveActive: Bool = false
     var autoExpandErrors: Bool = false
+    var foldHint: FfiTurnFoldHint? = nil
 
     @Environment(\.orbitPalette) private var palette
     @State private var showAllLiveSteps = false
@@ -1779,12 +2215,26 @@ struct StepRailListView: View {
 
     private let settledStepVisibleTailCap = 20
 
+    private var effectiveCollapseThreshold: Int {
+        if let t = foldHint?.threshold, t > 0 {
+            return Int(t)
+        }
+        return liveStepAutoCollapseThreshold
+    }
+
+    private var effectiveVisibleTailCount: Int {
+        if let v = foldHint?.recentVisible, v > 0 {
+            return Int(v)
+        }
+        return liveStepVisibleTailCount
+    }
+
     private var canRollUpEarlier: Bool {
-        isLiveActive && items.count >= liveStepAutoCollapseThreshold
+        isLiveActive && items.count >= effectiveCollapseThreshold
     }
 
     private var hiddenCount: Int {
-        canRollUpEarlier ? max(0, items.count - liveStepVisibleTailCount) : 0
+        canRollUpEarlier ? max(0, items.count - effectiveVisibleTailCount) : 0
     }
 
     private var hiddenSettledCount: Int {
@@ -1807,9 +2257,9 @@ struct StepRailListView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             if canRollUpEarlier && hiddenCount > 0 {
-                let earlierCount = items.count - liveStepVisibleTailCount
+                let earlierCount = items.count - effectiveVisibleTailCount
                 let earlierRows = indexedRows(for: Array(items.prefix(earlierCount)), indexOffset: 0)
-                let tailRows = indexedRows(for: Array(items.suffix(liveStepVisibleTailCount)), indexOffset: earlierCount)
+                let tailRows = indexedRows(for: Array(items.suffix(effectiveVisibleTailCount)), indexOffset: earlierCount)
 
                 VStack(alignment: .leading, spacing: 0) {
                     Button {
@@ -2184,7 +2634,18 @@ struct StepRowView: View {
                     .zIndex(1)
 
                     if isDetailExpanded {
-                        RichMarkdownView(blocks: blocks, fallbackText: trimmed)
+                        RichMarkdownView(
+                            blocks: blocks,
+                            fallbackText: trimmed,
+                            workspaceCwd: actions.activeCwd,
+                            onOpenFileLink: { target in
+                                actions.openWorkspaceFiles(
+                                    initialPath: target.path,
+                                    line: target.line,
+                                    endLine: target.endLine
+                                )
+                            }
+                        )
                             .padding(.leading, 24)
                             .padding(.top, 2)
                             .padding(.bottom, OrbitSpacing.xs)
@@ -3146,7 +3607,15 @@ struct AgentMessageCardView: View {
                 if isHeartbeatExpanded && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     RichMarkdownView(
                         blocks: blocks.isEmpty ? parseMarkdownPreview(markdown: text, streaming: false) : blocks,
-                        fallbackText: text
+                        fallbackText: text,
+                        workspaceCwd: actions.activeCwd,
+                        onOpenFileLink: { target in
+                            actions.openWorkspaceFiles(
+                                initialPath: target.path,
+                                line: target.line,
+                                endLine: target.endLine
+                            )
+                        }
                     )
                 }
             }
@@ -3199,7 +3668,15 @@ struct AgentMessageCardView: View {
                 if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     RichMarkdownView(
                         blocks: blocks.isEmpty ? parseMarkdownPreview(markdown: text, streaming: false) : blocks,
-                        fallbackText: text
+                        fallbackText: text,
+                        workspaceCwd: actions.activeCwd,
+                        onOpenFileLink: { target in
+                            actions.openWorkspaceFiles(
+                                initialPath: target.path,
+                                line: target.line,
+                                endLine: target.endLine
+                            )
+                        }
                     )
                 }
 

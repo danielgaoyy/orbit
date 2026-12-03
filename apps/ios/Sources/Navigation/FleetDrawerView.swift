@@ -8,10 +8,12 @@ struct FleetDrawerView: View {
     let isCompactOverlay: Bool
 
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expandedMoreProjectIds: Set<String> = []
     @State private var isSortFilterPopoverPresented: Bool = false
     @State private var isHostPickerPresented: Bool = false
-    @State private var confirmArchiveWorkspace: (workspace: FfiSidebarWorkspaceGroup, keepUnclassified: Bool)? = nil
+    @State private var confirmArchiveWorkspace: (hostId: String, workspace: FfiSidebarWorkspaceGroup, keepUnclassified: Bool)? = nil
+    @State private var confirmRemoveProject: FfiSidebarProjectGroup? = nil
 
     private var trimmedSearchQuery: String {
         store.drawerSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -226,6 +228,12 @@ struct FleetDrawerView: View {
         VStack(spacing: 0) {
             if !store.hosts.isEmpty {
                 drawerTopBar
+                if trimmedSearchQuery.isEmpty {
+                    pinnedTopGlobalNavSection
+                    OrbitHairline()
+                        .padding(.horizontal, OrbitSpacing.lg)
+                    pinnedProjectsSectionHeader
+                }
             } else {
                 unpairedTopHeader
             }
@@ -235,6 +243,305 @@ struct FleetDrawerView: View {
             drawerFooterBar
         }
         .background(drawerSurfaceBackground)
+        .confirmationDialog(
+            confirmArchiveWorkspace?.keepUnclassified == true
+                ? OrbitL10n.fmt("Dissolve \"%@\"?", confirmArchiveWorkspace?.workspace.title ?? "")
+                : OrbitL10n.fmt("Archive \"%@\"?", confirmArchiveWorkspace?.workspace.title ?? ""),
+            isPresented: Binding(
+                get: { confirmArchiveWorkspace != nil },
+                set: { if !$0 { confirmArchiveWorkspace = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let req = confirmArchiveWorkspace {
+                Button(
+                    req.keepUnclassified
+                        ? OrbitL10n.tr("Dissolve Workspace")
+                        : OrbitL10n.tr("Archive Workspace & Sessions"),
+                    role: .destructive
+                ) {
+                    confirmArchiveWorkspace = nil
+                    archiveProjectWorkspace(
+                        hostId: req.hostId,
+                        workspaceId: req.workspace.workspaceId,
+                        keepUnclassified: req.keepUnclassified
+                    )
+                }
+            }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {
+                confirmArchiveWorkspace = nil
+            }
+        } message: {
+            Text(
+                confirmArchiveWorkspace?.keepUnclassified == true
+                    ? OrbitL10n.tr("Conversations will be kept in Unassigned.")
+                    : OrbitL10n.tr("All conversations in this workspace will be archived.")
+            )
+        }
+        .alert(
+            OrbitL10n.tr("Remove Project?"),
+            isPresented: Binding(
+                get: { confirmRemoveProject != nil },
+                set: { if !$0 { confirmRemoveProject = nil } }
+            )
+        ) {
+            if let proj = confirmRemoveProject, let pinnedId = proj.pinnedProjectId {
+                Button(OrbitL10n.tr("Remove Project"), role: .destructive) {
+                    OrbitHaptics.trigger(.warning)
+                    confirmRemoveProject = nil
+                    store.deleteProject(pinnedId)
+                }
+            }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {
+                confirmRemoveProject = nil
+            }
+        } message: {
+            if let proj = confirmRemoveProject {
+                let activeCount = proj.conversations.filter {
+                    $0.agent.isForegroundRunning || $0.agent.isAwaitingPermission
+                }.count
+                if activeCount > 0 {
+                    Text(OrbitL10n.fmt("Remove \"%@\" from Orbit? %d active sessions are still running. Files on disk are untouched.", proj.name, activeCount))
+                } else {
+                    Text(OrbitL10n.fmt("Remove \"%@\" from Orbit? Files on disk are untouched.", proj.name))
+                }
+            }
+        }
+    }
+
+    // MARK: - Pinned Top Global Nav (Automations -> Personal Agent) & Pinned Projects Header (H-02)
+
+    private var pinnedTopGlobalNavSection: some View {
+        let isPersonalAgentSelected = !store.isShowingGlobalOverview && store.isActiveAgentPersonalAgent
+        let isOverviewSelected = store.isShowingGlobalOverview
+        let isAutomationsSelected = store.activeSheet == .automations
+        let pendingCount = Int(store.totalPendingApprovals)
+        let hasRouterAgent = store.routerHostCandidates.contains { $0.routerEnabled && $0.activeRouterAgentId != nil }
+
+        return VStack(spacing: 2) {
+            // 1. Automations (matches Desktop & Harmony top global nav order)
+            Button {
+                OrbitHaptics.trigger(.selection)
+                if isCompactOverlay {
+                    OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
+                        store.isDrawerOpen = false
+                    }
+                }
+                store.presentSheetSafely(.automations)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(isAutomationsSelected ? palette.fgPrimary : palette.fgSecondary)
+                        .frame(width: 16, height: 16)
+
+                    Text(OrbitL10n.tr("Automations"))
+                        .font(OrbitTypography.rowTitle(isAutomationsSelected ? .semibold : .medium))
+                        .foregroundStyle(isAutomationsSelected ? palette.fgPrimary : palette.fgPrimary.opacity(0.90))
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if activeScheduleCount > 0 {
+                        Text("\(activeScheduleCount)")
+                            .font(OrbitTypography.meta(.semibold))
+                            .foregroundStyle(palette.direct)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(palette.direct.opacity(0.14), in: Capsule())
+                    }
+                }
+                .padding(.horizontal, 10)
+                .frame(minHeight: 36)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(isAutomationsSelected ? selectedRowFill : Color.clear)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            // 2. Personal Agent (calls markAgentReadOnCore when opened)
+            HStack(spacing: 4) {
+                Button {
+                    OrbitHaptics.trigger(.selection)
+                    if let candidate = store.routerHostCandidates.first(where: { $0.routerEnabled && $0.activeRouterAgentId != nil }),
+                       let routerAgentId = candidate.activeRouterAgentId {
+                        store.markAgentReadOnCore(hostId: candidate.hostId, agentId: routerAgentId)
+                    }
+                    store.openPersonalAgentOrOverview()
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle((isPersonalAgentSelected || isOverviewSelected) ? palette.fgPrimary : palette.fgSecondary)
+                            .frame(width: 16, height: 16)
+
+                        Text(OrbitL10n.tr("Personal Agent"))
+                            .font(OrbitTypography.rowTitle((isPersonalAgentSelected || isOverviewSelected) ? .semibold : .medium))
+                            .foregroundStyle((isPersonalAgentSelected || isOverviewSelected) ? palette.fgPrimary : palette.fgPrimary.opacity(0.90))
+                            .lineLimit(1)
+
+                        Spacer(minLength: 4)
+
+                        if pendingCount > 0 {
+                            Text("\(pendingCount)")
+                                .font(OrbitTypography.meta(.semibold))
+                                .foregroundStyle(palette.warning)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(palette.warning.opacity(0.15), in: Capsule())
+                        }
+                    }
+                    .padding(.leading, 10)
+                    .padding(.trailing, hasRouterAgent ? 4 : 10)
+                    .frame(minHeight: 36)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if hasRouterAgent {
+                    Button {
+                        OrbitHaptics.trigger(.selection)
+                        store.openGlobalOverview()
+                    } label: {
+                        Image(systemName: "square.grid.2x2")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(isOverviewSelected ? palette.fgPrimary : palette.fgMuted)
+                            .frame(width: 30, height: 32)
+                            .background(
+                                isOverviewSelected ? palette.subtleFill : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(OrbitL10n.tr("Overview"))
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill((isPersonalAgentSelected || isOverviewSelected) ? selectedRowFill : Color.clear)
+            )
+        }
+        .padding(.horizontal, OrbitSpacing.md)
+        .padding(.bottom, OrbitSpacing.sm)
+    }
+
+    private var pinnedProjectsSectionHeader: some View {
+        let hasCustomSortOrFilter = isFilterActive || store.sidebarProjectSort != .recent
+        return HStack(spacing: 4) {
+            Text(OrbitL10n.tr("Projects"))
+                .font(OrbitTypography.meta(.semibold))
+                .foregroundStyle(palette.fgMuted)
+
+            Spacer()
+
+            Button {
+                OrbitHaptics.trigger(.selection)
+                isSortFilterPopoverPresented.toggle()
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "line.3.horizontal.decrease")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(hasCustomSortOrFilter ? palette.fgPrimary : palette.fgMuted)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+
+                    if hasCustomSortOrFilter {
+                        Circle()
+                            .fill(palette.accentSky)
+                            .frame(width: 5, height: 5)
+                            .offset(x: -5, y: 5)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(OrbitL10n.tr("Sort and Filter Projects"))
+            .orbitCompactPopover(
+                isPresented: $isSortFilterPopoverPresented,
+                arrowEdge: .top,
+                palette: palette
+            ) {
+                VStack(alignment: .leading, spacing: 6) {
+                    OrbitPopoverSectionHeader(title: OrbitL10n.tr("Sort by"))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(OrbitSidebarProjectSort.allCases) { option in
+                            OrbitPopoverOptionRow(
+                                title: OrbitL10n.tr(option.label),
+                                systemImage: sortOptionIcon(option),
+                                isSelected: store.sidebarProjectSort == option
+                            ) {
+                                OrbitHaptics.trigger(.selection)
+                                store.sidebarProjectSort = option
+                                isSortFilterPopoverPresented = false
+                            }
+                        }
+                    }
+
+                    OrbitHairline()
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 2)
+
+                    OrbitPopoverSectionHeader(title: OrbitL10n.tr("Show"))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(OrbitSidebarThreadFilter.allCases) { option in
+                            OrbitPopoverOptionRow(
+                                title: OrbitL10n.tr(option.label),
+                                systemImage: filterOptionIcon(option),
+                                isSelected: store.sidebarThreadFilter == option
+                            ) {
+                                OrbitHaptics.trigger(.selection)
+                                store.sidebarThreadFilter = option
+                                isSortFilterPopoverPresented = false
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+                .frame(width: 228)
+            }
+
+            Button {
+                OrbitHaptics.trigger(.selection)
+                if isCompactOverlay {
+                    OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
+                        store.isDrawerOpen = false
+                    }
+                }
+                store.openDirectoryBrowser()
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(palette.fgMuted)
+                    .frame(width: 30, height: 30)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(OrbitL10n.tr("Add Workspace"))
+        }
+        .padding(.leading, OrbitSpacing.lg)
+        .padding(.trailing, OrbitSpacing.md)
+        .padding(.top, OrbitSpacing.sm)
+        .padding(.bottom, OrbitSpacing.xs)
+    }
+
+    private func sortOptionIcon(_ option: OrbitSidebarProjectSort) -> String {
+        switch option {
+        case .recent: return "clock"
+        case .alphabetical: return "textformat.abc"
+        case .manual: return "arrow.up.arrow.down"
+        }
+    }
+
+    private func filterOptionIcon(_ option: OrbitSidebarThreadFilter) -> String {
+        switch option {
+        case .all: return "list.bullet"
+        case .activeUnread: return "circle.inset.filled"
+        }
     }
 
     private var drawerSurfaceBackground: some View {
@@ -482,44 +789,31 @@ struct FleetDrawerView: View {
 
     @ViewBuilder
     private var missionControlContent: some View {
-        // 0a. Dedicated Personal Agent Chat Entry (when enabled) + Global Overview Entry
-        if store.routerHostCandidates.contains(where: { $0.routerEnabled && $0.activeRouterAgentId != nil }) {
-            personalAgentNavRow
-        }
-        homeOverviewNavRow
-
-        // 0b. Quick Automations Entry
-        automationsNavRow
-
         // 1. Conditional Needs Attention (0pt when empty)
         if !needsAttentionItems.isEmpty {
             sectionHeaderRow(
-                "Needs Attention",
+                OrbitL10n.tr("Needs Attention"),
                 count: needsAttentionItems.count,
                 accentColor: palette.warning,
-                topPadding: 6
+                topPadding: 4
             )
             ForEach(needsAttentionItems) { item in
-                attentionRow(conv: item.conv, projectName: item.projectName ?? "Session")
+                attentionRow(conv: item.conv, projectName: item.projectName ?? OrbitL10n.tr("Session"))
             }
         }
 
         // 2. Conditional Pinned Conversations (0pt when empty)
         if !pinnedItems.isEmpty {
             sectionHeaderRow(
-                "Pinned",
-                topPadding: needsAttentionItems.isEmpty ? 6 : 14
+                OrbitL10n.tr("Pinned"),
+                topPadding: needsAttentionItems.isEmpty ? 4 : 12
             )
             ForEach(pinnedItems) { row in
                 sessionRow(conv: row.conv, project: projectForCwd(row.conv.agent.cwd))
             }
         }
 
-        // 3. Projects Tree Header + Groups
-        projectsSectionHeaderRow(
-            topPadding: (needsAttentionItems.isEmpty && pinnedItems.isEmpty) ? 6 : 14
-        )
-
+        // 3. Projects Tree Groups (header is pinned cleanly above this list per H-02)
         if displayProjects.isEmpty {
             VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
                 Text(isFilterActive ? "No active or unread conversations" : "No projects yet")
@@ -664,117 +958,6 @@ struct FleetDrawerView: View {
         if hiddenCount > 0 {
             showMoreLessRow(projectId: project.id, hiddenCount: hiddenCount, isExpandedAll: isExpandedAll)
         }
-    }
-
-    private var personalAgentNavRow: some View {
-        let isSelected = !store.isShowingGlobalOverview && store.isActiveAgentPersonalAgent
-        return Button {
-            store.openPersonalAgentOrOverview()
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgSecondary)
-                    .frame(width: 16, height: 16)
-
-                Text(OrbitL10n.tr("Personal Agent"))
-                    .font(OrbitTypography.subhead(isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgPrimary.opacity(0.9))
-
-                Spacer(minLength: 4)
-            }
-            .padding(.horizontal, 8)
-            .frame(minHeight: 34)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(isSelected ? selectedRowFill : Color.clear)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8))
-        .listRowBackground(Color.clear)
-        .listRowSeparator(.hidden)
-    }
-
-    private var homeOverviewNavRow: some View {
-        let isSelected = store.isShowingGlobalOverview
-        let pendingCount = Int(store.totalPendingApprovals)
-        return Button {
-            store.openGlobalOverview()
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "square.grid.2x2")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgSecondary)
-                    .frame(width: 16, height: 16)
-
-                Text(OrbitL10n.tr("Overview"))
-                    .font(OrbitTypography.subhead(isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgPrimary.opacity(0.9))
-
-                Spacer(minLength: 4)
-
-                if pendingCount > 0 {
-                    Text("\(pendingCount)")
-                        .font(OrbitTypography.meta(.semibold))
-                        .foregroundStyle(palette.warning)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(palette.warning.opacity(0.15), in: Capsule())
-                }
-            }
-            .padding(.horizontal, 8)
-            .frame(minHeight: 34)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(isSelected ? selectedRowFill : Color.clear)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8))
-        .listRowBackground(Color.clear)
-        .listRowSeparator(.hidden)
-    }
-
-    private var automationsNavRow: some View {
-        Button {
-            store.hapticLight()
-            if isCompactOverlay {
-                store.isDrawerOpen = false
-            }
-            store.activeSheet = .automations
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "clock.arrow.circlepath")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(palette.fgSecondary)
-                    .frame(width: 16, height: 16)
-
-                Text("Automations")
-                    .font(OrbitTypography.subhead(.medium))
-                    .foregroundStyle(palette.fgPrimary.opacity(0.9))
-
-                Spacer(minLength: 4)
-
-                if activeScheduleCount > 0 {
-                    Text("\(activeScheduleCount)")
-                        .font(OrbitTypography.meta(.semibold))
-                        .foregroundStyle(palette.direct)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(palette.direct.opacity(0.14), in: Capsule())
-                }
-            }
-            .padding(.horizontal, 8)
-            .frame(minHeight: 34)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 2, trailing: 8))
-        .listRowBackground(Color.clear)
-        .listRowSeparator(.hidden)
     }
 
     private func organizingProgressRow(status: FfiWorkspaceOrganizeStatus) -> some View {
@@ -937,42 +1120,16 @@ struct FleetDrawerView: View {
             Divider()
 
             Button {
-                confirmArchiveWorkspace = (workspace: workspace, keepUnclassified: true)
+                confirmArchiveWorkspace = (hostId: project.hostId, workspace: workspace, keepUnclassified: true)
             } label: {
-                Label("Dissolve (Keep Sessions)", systemImage: "tray")
+                Label(OrbitL10n.tr("Dissolve (Keep Sessions)"), systemImage: "tray")
             }
 
             Button(role: .destructive) {
-                confirmArchiveWorkspace = (workspace: workspace, keepUnclassified: false)
+                confirmArchiveWorkspace = (hostId: project.hostId, workspace: workspace, keepUnclassified: false)
             } label: {
-                Label("Archive Workspace & Sessions", systemImage: "archivebox")
+                Label(OrbitL10n.tr("Archive Workspace & Sessions"), systemImage: "archivebox")
             }
-        }
-        .confirmationDialog(
-            confirmArchiveWorkspace?.keepUnclassified == true
-                ? "Dissolve \"\(confirmArchiveWorkspace?.workspace.title ?? "")\"?"
-                : "Archive \"\(confirmArchiveWorkspace?.workspace.title ?? "")\"?",
-            isPresented: Binding(
-                get: { confirmArchiveWorkspace != nil },
-                set: { if !$0 { confirmArchiveWorkspace = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            if let req = confirmArchiveWorkspace {
-                Button(req.keepUnclassified ? "Dissolve Workspace" : "Archive Workspace & Sessions", role: .destructive) {
-                    confirmArchiveWorkspace = nil
-                    store.archiveWorkspace(req.workspace.workspaceId, keepAgentsUnclassified: req.keepUnclassified)
-                }
-            }
-            Button(OrbitL10n.tr("Cancel"), role: .cancel) {
-                confirmArchiveWorkspace = nil
-            }
-        } message: {
-            Text(
-                confirmArchiveWorkspace?.keepUnclassified == true
-                    ? "Conversations will be kept in Unassigned."
-                    : "All conversations in this workspace will be archived."
-            )
         }
         .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 1, trailing: 8))
         .listRowBackground(Color.clear)
@@ -1097,105 +1254,6 @@ struct FleetDrawerView: View {
         .listRowSeparator(.hidden)
     }
 
-    private func projectsSectionHeaderRow(topPadding: CGFloat) -> some View {
-        HStack(spacing: 4) {
-            Text("Projects")
-                .font(OrbitTypography.meta(.semibold))
-                .foregroundStyle(palette.fgMuted)
-
-            Spacer()
-
-            Button {
-                store.hapticLight()
-                isSortFilterPopoverPresented.toggle()
-            } label: {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: "line.3.horizontal.decrease")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(isFilterActive ? palette.fgPrimary : palette.fgMuted)
-                        .frame(width: 28, height: 28)
-                        .contentShape(Rectangle())
-
-                    if isFilterActive {
-                        Circle()
-                            .fill(Color(hex: "#0EA5E9"))
-                            .frame(width: 4.5, height: 4.5)
-                            .offset(x: -5, y: 5)
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Sort and Filter Projects")
-            .orbitCompactPopover(
-                isPresented: $isSortFilterPopoverPresented,
-                arrowEdge: .top,
-                palette: palette
-            ) {
-                VStack(alignment: .leading, spacing: 6) {
-                    OrbitPopoverSectionHeader(title: "Sort Projects")
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(OrbitSidebarProjectSort.allCases) { option in
-                            OrbitPopoverOptionRow(
-                                title: option.label,
-                                isSelected: store.sidebarProjectSort == option
-                            ) {
-                                store.hapticLight()
-                                store.sidebarProjectSort = option
-                                isSortFilterPopoverPresented = false
-                            }
-                        }
-                    }
-
-                    OrbitHairline()
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 2)
-
-                    OrbitPopoverSectionHeader(title: "Show Conversations")
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(OrbitSidebarThreadFilter.allCases) { option in
-                            OrbitPopoverOptionRow(
-                                title: option.label,
-                                isSelected: store.sidebarThreadFilter == option
-                            ) {
-                                store.hapticLight()
-                                store.sidebarThreadFilter = option
-                                isSortFilterPopoverPresented = false
-                            }
-                        }
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 10)
-                .frame(width: 216)
-            }
-
-            Button {
-                store.hapticLight()
-                if isCompactOverlay {
-                    store.isDrawerOpen = false
-                }
-                store.openDirectoryBrowser()
-            } label: {
-                Image(systemName: "folder.badge.plus")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(palette.fgMuted)
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Open Folder")
-        }
-        .padding(.leading, 8)
-        .padding(.trailing, 2)
-        .padding(.top, topPadding)
-        .padding(.bottom, 2)
-        .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8))
-        .listRowBackground(Color.clear)
-        .listRowSeparator(.hidden)
-    }
-
     private func projectHeaderRow(
         project: FfiSidebarProjectGroup,
         projectIndex: Int,
@@ -1214,10 +1272,13 @@ struct FleetDrawerView: View {
         let isActiveDraft = store.isDraftNewSession && project.directories.contains {
             OrbitFormatters.arePathsEquivalent($0, store.activeCwd)
         }
+        let projectActiveWorkspaces = activeWorkspaces(for: project)
+        let projectArchivedWorkspaces = archivedWorkspaces(for: project)
 
         return HStack(spacing: 4) {
             Button {
-                withAnimation(.easeInOut(duration: 0.16)) {
+                OrbitHaptics.trigger(.selection)
+                OrbitMotion.withResolvedAnimation(OrbitMotion.ui, reduceMotion: reduceMotion) {
                     store.toggleProjectCollapsed(project.id)
                 }
             } label: {
@@ -1234,7 +1295,7 @@ struct FleetDrawerView: View {
                         .frame(width: 16, height: 16)
 
                     Text(project.name)
-                        .font(OrbitTypography.body(.medium))
+                        .font(OrbitTypography.rowTitle(.medium))
                         .foregroundStyle(palette.fgPrimary.opacity(0.92))
                         .lineLimit(1)
 
@@ -1260,9 +1321,9 @@ struct FleetDrawerView: View {
             .buttonStyle(.plain)
 
             if hasCollapsedApproval {
-                Circle()
-                    .fill(palette.warning)
-                    .frame(width: 6, height: 6)
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(palette.warning)
                     .padding(.trailing, 2)
             } else if hasCollapsedRunning {
                 OrbitSpinnerRingView(color: palette.fgSecondary, size: 12)
@@ -1270,11 +1331,12 @@ struct FleetDrawerView: View {
             } else if hasCollapsedUnread {
                 Circle()
                     .fill(palette.accentSky)
-                    .frame(width: 6, height: 6)
+                    .frame(width: 7, height: 7)
                     .padding(.trailing, 2)
             }
 
             Button {
+                OrbitHaptics.trigger(.selection)
                 store.startNewSessionDraft(cwd: project.primaryCwd, extraDirs: extraDirs)
             } label: {
                 Image(systemName: "plus")
@@ -1292,100 +1354,220 @@ struct FleetDrawerView: View {
                 .fill(isActiveDraft ? selectedRowFill.opacity(0.55) : Color.clear)
         )
         .contextMenu {
-            Button {
-                store.startNewSessionDraft(cwd: project.primaryCwd, extraDirs: extraDirs)
-            } label: {
-                Label("New Conversation", systemImage: "square.and.pencil")
-            }
-
-            Button {
-                if isCompactOverlay { store.isDrawerOpen = false }
-                store.activeSheet = .createWorkspace(
-                    projectRoot: project.primaryCwd,
-                    projectName: project.name,
-                    isGitRepo: project.isGitRepo,
-                    moveAgentId: nil
-                )
-            } label: {
-                Label("New Mission Workspace", systemImage: "square.stack.3d.up")
-            }
-
-            Button {
-                store.organizeProjectWorkspaces(
-                    projectRoot: project.primaryCwd,
-                    agentIds: project.unclassifiedConversations.map(\.agent.agentId),
-                    autoApply: true
-                )
-            } label: {
-                Label("AI Organize Workspaces", systemImage: "sparkles")
-            }
-
-            if projectIndex > 0 {
+            // Group 1: Session & Directory Actions (Desktop SharedProjectMenu parity, H-03)
+            Section {
                 Button {
-                    store.moveProject(sortOrderKey: project.sortOrderKey, offset: -1, within: displayProjects)
+                    OrbitHaptics.trigger(.selection)
+                    store.startNewSessionDraft(cwd: project.primaryCwd, extraDirs: extraDirs)
                 } label: {
-                    Label("Move Project Up", systemImage: "arrow.up")
+                    Label(OrbitL10n.tr("New Session Here"), systemImage: "square.and.pencil")
+                }
+
+                Button {
+                    OrbitHaptics.trigger(.selection)
+                    if isCompactOverlay { store.isDrawerOpen = false }
+                    store.openDirectoryBrowser(initialPath: project.primaryCwd)
+                } label: {
+                    Label(OrbitL10n.tr("Open Directory"), systemImage: "folder")
+                }
+
+                Menu {
+                    Button {
+                        OrbitHaptics.trigger(.selection)
+                        if isCompactOverlay { store.isDrawerOpen = false }
+                        store.presentSheetSafely(.createWorkspace(
+                            projectRoot: project.primaryCwd,
+                            projectName: project.name,
+                            isGitRepo: project.isGitRepo,
+                            moveAgentId: nil
+                        ))
+                    } label: {
+                        Label(OrbitL10n.tr("Configure Workspace…"), systemImage: "slider.horizontal.3")
+                    }
+
+                    Button {
+                        createQuickWorkspaceV2(project: project, isolation: .local)
+                    } label: {
+                        Label(OrbitL10n.tr("New Local Workspace"), systemImage: "square.stack.3d.up")
+                    }
+
+                    if project.isGitRepo {
+                        Button {
+                            createQuickWorkspaceV2(project: project, isolation: .worktree)
+                        } label: {
+                            Label(OrbitL10n.tr("New Worktree Workspace"), systemImage: "arrow.triangle.branch")
+                        }
+                    }
+                } label: {
+                    Label(OrbitL10n.tr("Create Workspace"), systemImage: "plus.rectangle.on.folder")
+                }
+
+                if let pinnedId = project.pinnedProjectId {
+                    Button {
+                        store.renameTarget = .project(projectId: pinnedId, currentName: project.name)
+                    } label: {
+                        Label(OrbitL10n.tr("Rename Project"), systemImage: "pencil")
+                    }
+                } else {
+                    Button {
+                        store.pinProject(name: project.name, directories: [project.primaryCwd])
+                    } label: {
+                        Label(OrbitL10n.tr("Pin Project"), systemImage: "pin")
+                    }
                 }
             }
 
-            if projectIndex < totalProjects - 1 {
-                Button {
-                    store.moveProject(sortOrderKey: project.sortOrderKey, offset: 1, within: displayProjects)
+            // Group 2: Active & Archived Workspaces (H-03, project.workspaceIds parity)
+            if !projectActiveWorkspaces.isEmpty || !projectArchivedWorkspaces.isEmpty {
+                Menu {
+                    if !projectActiveWorkspaces.isEmpty {
+                        Section(OrbitL10n.tr("Active Workspaces")) {
+                            ForEach(projectActiveWorkspaces, id: \.workspaceId) { ws in
+                                Menu {
+                                    Button {
+                                        store.startNewSessionDraft(
+                                            cwd: ws.cwd,
+                                            extraDirs: extraDirs,
+                                            workspaceId: ws.workspaceId
+                                        )
+                                    } label: {
+                                        Label(OrbitL10n.tr("New Session Here"), systemImage: "square.and.pencil")
+                                    }
+
+                                    Button {
+                                        store.renameTarget = .workspace(
+                                            hostId: project.hostId,
+                                            workspaceId: ws.workspaceId,
+                                            currentTitle: ws.title
+                                        )
+                                    } label: {
+                                        Label(OrbitL10n.tr("Rename Workspace"), systemImage: "pencil")
+                                    }
+
+                                    Button {
+                                        archiveProjectWorkspace(
+                                            hostId: project.hostId,
+                                            workspaceId: ws.workspaceId,
+                                            keepUnclassified: true
+                                        )
+                                    } label: {
+                                        Label(OrbitL10n.tr("Dissolve (Keep Sessions)"), systemImage: "tray")
+                                    }
+
+                                    Button(role: .destructive) {
+                                        archiveProjectWorkspace(
+                                            hostId: project.hostId,
+                                            workspaceId: ws.workspaceId,
+                                            keepUnclassified: false
+                                        )
+                                    } label: {
+                                        Label(OrbitL10n.tr("Archive Workspace"), systemImage: "archivebox")
+                                    }
+                                } label: {
+                                    Label(
+                                        ws.title.isEmpty ? OrbitFormatters.shortPath(ws.cwd) : ws.title,
+                                        systemImage: ws.isWorktree ? "arrow.triangle.branch" : "square.stack.3d.up"
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if !projectArchivedWorkspaces.isEmpty {
+                        Section(OrbitL10n.tr("Archived Workspaces")) {
+                            ForEach(projectArchivedWorkspaces, id: \.workspaceId) { ws in
+                                Button {
+                                    restoreArchivedWorkspace(
+                                        hostId: project.hostId,
+                                        workspaceId: ws.workspaceId,
+                                        title: ws.title
+                                    )
+                                } label: {
+                                    Label(
+                                        OrbitL10n.fmt("Restore %@", ws.title.isEmpty ? OrbitFormatters.shortPath(ws.cwd) : ws.title),
+                                        systemImage: "arrow.uturn.backward"
+                                    )
+                                }
+                            }
+                        }
+                    }
                 } label: {
-                    Label("Move Project Down", systemImage: "arrow.down")
+                    Label(OrbitL10n.tr("Workspaces"), systemImage: "square.stack.3d.up")
                 }
             }
 
+            // Group 3: Organization & Tools
+            Section {
+                if !project.unclassifiedConversations.isEmpty {
+                    Button {
+                        store.organizeProjectWorkspaces(
+                            projectRoot: project.primaryCwd,
+                            agentIds: project.unclassifiedConversations.map(\.agent.agentId),
+                            autoApply: true
+                        )
+                    } label: {
+                        Label(OrbitL10n.tr("AI Organize Workspaces"), systemImage: "sparkles")
+                    }
+                }
+
+                Button {
+                    if isCompactOverlay { store.isDrawerOpen = false }
+                    store.selectWorkspaceDirectory(project.primaryCwd)
+                    store.openWorkspaceFiles()
+                } label: {
+                    Label(OrbitL10n.tr("Files"), systemImage: "doc.text.magnifyingglass")
+                }
+
+                Button {
+                    store.inspectGitDiff(inCwd: project.primaryCwd)
+                } label: {
+                    Label(OrbitL10n.tr("Git Review"), systemImage: "arrow.left.arrow.right")
+                }
+
+                Button {
+                    store.openTerminal(inCwd: project.primaryCwd)
+                } label: {
+                    Label(OrbitL10n.tr("Terminal"), systemImage: "terminal")
+                }
+
+                Button {
+                    store.copyPathToClipboard(project.primaryCwd)
+                } label: {
+                    Label(OrbitL10n.tr("Copy Path"), systemImage: "square.on.square")
+                }
+
+                if projectIndex > 0 {
+                    Button {
+                        store.moveProject(sortOrderKey: project.sortOrderKey, offset: -1, within: displayProjects)
+                    } label: {
+                        Label(OrbitL10n.tr("Move Project Up"), systemImage: "arrow.up")
+                    }
+                }
+
+                if projectIndex < totalProjects - 1 {
+                    Button {
+                        store.moveProject(sortOrderKey: project.sortOrderKey, offset: 1, within: displayProjects)
+                    } label: {
+                        Label(OrbitL10n.tr("Move Project Down"), systemImage: "arrow.down")
+                    }
+                }
+            }
+
+            // Group 4: Destructive Project Management
             if let pinnedId = project.pinnedProjectId {
-                Button {
-                    store.renameTarget = .project(projectId: pinnedId, currentName: project.name)
-                } label: {
-                    Label("Rename Project", systemImage: "pencil")
+                Section {
+                    Button {
+                        store.unpinProject(pinnedId)
+                    } label: {
+                        Label(OrbitL10n.tr("Unpin Project"), systemImage: "pin.slash")
+                    }
+
+                    Button(role: .destructive) {
+                        confirmRemoveProject = project
+                    } label: {
+                        Label(OrbitL10n.tr("Remove Project"), systemImage: "trash")
+                    }
                 }
-
-                Button {
-                    store.unpinProject(pinnedId)
-                } label: {
-                    Label("Unpin Project", systemImage: "pin.slash")
-                }
-
-                Button(role: .destructive) {
-                    store.deleteProject(pinnedId)
-                } label: {
-                    Label("Remove Project", systemImage: "trash")
-                }
-            } else {
-                Button {
-                    store.pinProject(name: project.name, directories: [project.primaryCwd])
-                } label: {
-                    Label("Pin Project", systemImage: "pin")
-                }
-            }
-
-            Button {
-                if isCompactOverlay { store.isDrawerOpen = false }
-                store.selectWorkspaceDirectory(project.primaryCwd)
-                store.openWorkspaceFiles()
-            } label: {
-                Label("Files Explorer", systemImage: "folder")
-            }
-
-            Button {
-                store.inspectGitDiff(inCwd: project.primaryCwd)
-            } label: {
-                Label("Diff Review", systemImage: "arrow.left.arrow.right")
-            }
-
-            Button {
-                store.openTerminal(inCwd: project.primaryCwd)
-            } label: {
-                Label("Terminal", systemImage: "terminal")
-            }
-
-            Button {
-                store.copyPathToClipboard(project.primaryCwd)
-            } label: {
-                Label("Copy Path", systemImage: "square.on.square")
             }
         }
         .listRowInsets(EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8))
@@ -1393,48 +1575,85 @@ struct FleetDrawerView: View {
         .listRowSeparator(.hidden)
     }
 
-    // MARK: - Single-Line Rows (Attention / Conversation / Show More)
+    // MARK: - Strict 2-Line Rows (H-01, H-08)
 
     private func attentionRow(conv: FfiSidebarConversation, projectName: String) -> some View {
+        let hostId = conv.hostId
         let agent = conv.agent
-        let isSelected = !store.isDraftNewSession && store.selectedHostId == conv.hostId && store.selectedAgentId == agent.agentId
+        let isSelected = !store.isDraftNewSession && store.selectedHostId == hostId && store.selectedAgentId == agent.agentId
+        let catalogs = store.detail(forHostId: hostId)?.providerCatalogs ?? []
+        let modelLabel = OrbitFormatters.compactAgentModelLabel(agent: agent, catalogs: catalogs)
+        let effortLabel = agent.effort.map(OrbitFormatters.compactEffortLabel)
+        let statusBadge = OrbitFormatters.compactAgentStatusSummary(for: agent)
+        let elapsed = OrbitFormatters.relativeUpdatedTime(rfc3339: agent.updatedAtRfc3339)
+
         return Button {
-            store.selectAgent(hostId: conv.hostId, agentId: agent.agentId)
+            OrbitHaptics.trigger(.selection)
+            store.selectAgent(hostId: hostId, agentId: agent.agentId)
+            store.markAgentReadOnCore(hostId: hostId, agentId: agent.agentId)
         } label: {
-            HStack(spacing: 10) {
-                Circle()
-                    .fill(palette.warning)
-                    .frame(width: 6.5, height: 6.5)
-                    .frame(width: 16, height: 16)
-
-                Text(agent.title.isEmpty ? "New Conversation" : agent.title)
-                    .font(OrbitTypography.body(.medium))
-                    .foregroundStyle(palette.fgPrimary)
-                    .lineLimit(1)
-
-                Spacer(minLength: OrbitSpacing.xs)
-
-                if store.hosts.count > 1, let hostName = hostDisplayName(for: conv.hostId), conv.hostId != store.selectedHostId {
-                    Text(hostName)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(palette.fgMuted)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(softSurfaceFill, in: Capsule())
-                        .lineLimit(1)
+            HStack(alignment: .center, spacing: 10) {
+                if agent.parentAgentId != nil {
+                    OrbitSubagentAvatarView(
+                        seed: agent.agentId,
+                        size: 22,
+                        statusDotColor: palette.warning
+                    )
+                } else {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(palette.warning)
+                        .frame(width: 16, height: 16)
                 }
 
-                Text(projectName)
-                    .font(OrbitTypography.meta(.regular))
-                    .foregroundStyle(palette.fgMuted.opacity(0.75))
-                    .lineLimit(1)
-                    .frame(maxWidth: 84, alignment: .trailing)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(agent.title.isEmpty ? OrbitL10n.tr("New Conversation") : agent.title)
+                            .font(OrbitTypography.rowTitle(.medium))
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
+
+                        if store.hosts.count > 1,
+                           let hostName = hostDisplayName(for: hostId),
+                           hostId != store.selectedHostId {
+                            Text(hostName)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(palette.fgMuted)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(softSurfaceFill, in: Capsule())
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: OrbitSpacing.xs)
+
+                        if !elapsed.isEmpty {
+                            Text(elapsed)
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.fgMuted.opacity(0.75))
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
+
+                    OrbitAgentMetaLineView(
+                        provider: agent.provider,
+                        modelLabel: modelLabel,
+                        effortLabel: effortLabel,
+                        fallbackLabel: OrbitFormatters.agentFallbackProviderLabel(for: agent),
+                        statusText: statusBadge?.label ?? OrbitL10n.tr("Approval required"),
+                        statusColor: palette.warning,
+                        statusEmphasis: true,
+                        secondaryMeta: projectName
+                    )
+                }
             }
             .padding(.horizontal, 8)
+            .padding(.vertical, 5)
             .frame(minHeight: 40)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isSelected ? selectedRowFill : Color.clear)
+                    .fill(isSelected ? selectedRowFill : palette.warning.opacity(palette.isDark ? 0.08 : 0.06))
             )
             .contentShape(Rectangle())
         }
@@ -1456,10 +1675,16 @@ struct FleetDrawerView: View {
         let isSelected = !store.isDraftNewSession && store.selectedHostId == hostId && store.selectedAgentId == agent.agentId
         let isPinned = conv.isPinned || store.isThreadPinned(hostId: hostId, agentId: agent.agentId)
         let isUnread = conv.isUnread && !isSelected && !agent.isForegroundRunning
-        let titleWeight: Font.Weight = (isSelected || isUnread) ? .medium : .regular
+        let titleWeight: Font.Weight = (isSelected || isUnread) ? .semibold : .medium
         let titleColor = (isSelected || isUnread) ? palette.fgPrimary : mutedRowForeground
-        let rightLabel = trailingTag
-            ?? (agent.isForegroundRunning ? "now" : OrbitFormatters.relativeUpdatedTime(rfc3339: agent.updatedAtRfc3339))
+        let rightLabel = agent.isForegroundRunning
+            ? "now"
+            : OrbitFormatters.relativeUpdatedTime(rfc3339: agent.updatedAtRfc3339)
+        let catalogs = store.detail(forHostId: hostId)?.providerCatalogs ?? []
+        let modelLabel = OrbitFormatters.compactAgentModelLabel(agent: agent, catalogs: catalogs)
+        let effortLabel = agent.effort.map(OrbitFormatters.compactEffortLabel)
+        let statusBadge = OrbitFormatters.compactAgentStatusSummary(for: agent)
+        let isCrewOrSubagent = isInsideWorkspace || agent.parentAgentId != nil
         let semanticHandle: String? = {
             guard isInsideWorkspace,
                   let raw = agent.handle?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1471,50 +1696,92 @@ struct FleetDrawerView: View {
         }()
         let curatedWorkspaces = (project?.workspaces ?? []).filter { $0.isCurated || $0.isMultiAgent }
         let effectiveProjectRoot = project?.primaryCwd ?? agent.cwd
+        let avatarStatusDot: Color? = {
+            if agent.isAwaitingPermission { return palette.warning }
+            if statusBadge?.isDanger == true { return palette.danger }
+            if agent.isForegroundRunning { return palette.direct }
+            if isUnread { return palette.accentSky }
+            return nil
+        }()
 
         return Button {
+            OrbitHaptics.trigger(.selection)
             store.selectAgent(hostId: hostId, agentId: agent.agentId)
+            store.markAgentReadOnCore(hostId: hostId, agentId: agent.agentId)
         } label: {
-            HStack(spacing: 10) {
-                sessionStatusGutter(agent: agent, isUnread: isUnread, isWorktree: isWorktree)
-                    .frame(width: 16, height: 16)
-
-                Text(agent.title.isEmpty ? "New Conversation" : agent.title)
-                    .font(OrbitTypography.body(titleWeight))
-                    .foregroundStyle(titleColor)
-                    .lineLimit(1)
-
-                if let handleTag = semanticHandle {
-                    Text(handleTag)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(palette.accentViolet)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(palette.accentViolet.opacity(0.12), in: Capsule())
-                        .lineLimit(1)
+            HStack(alignment: .center, spacing: 10) {
+                if isCrewOrSubagent {
+                    OrbitSubagentAvatarView(
+                        seed: agent.agentId,
+                        size: 22,
+                        statusDotColor: avatarStatusDot
+                    )
+                } else {
+                    sessionStatusGutter(agent: agent, isUnread: isUnread, isWorktree: isWorktree)
+                        .frame(width: 16, height: 16)
                 }
 
-                if store.hosts.count > 1, let hostName = hostDisplayName(for: hostId), hostId != store.selectedHostId {
-                    Text(hostName)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(palette.fgMuted)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(softSurfaceFill, in: Capsule())
-                        .lineLimit(1)
-                }
+                VStack(alignment: .leading, spacing: 2) {
+                    // Line 1: 14pt Medium single-line title + optional compact trailing elapsed/stat meta
+                    HStack(spacing: 6) {
+                        Text(agent.title.isEmpty ? OrbitL10n.tr("New Conversation") : agent.title)
+                            .font(OrbitTypography.rowTitle(titleWeight))
+                            .foregroundStyle(titleColor)
+                            .lineLimit(1)
 
-                Spacer(minLength: OrbitSpacing.xs)
+                        if let handleTag = semanticHandle {
+                            Text(handleTag)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(palette.accentViolet)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(palette.accentViolet.opacity(0.12), in: Capsule())
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
 
-                if !rightLabel.isEmpty {
-                    Text(rightLabel)
-                        .font(OrbitTypography.meta(.regular))
-                        .foregroundStyle(palette.fgMuted.opacity(0.75))
-                        .lineLimit(1)
+                        if store.hosts.count > 1,
+                           let hostName = hostDisplayName(for: hostId),
+                           hostId != store.selectedHostId {
+                            Text(hostName)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(palette.fgMuted)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(softSurfaceFill, in: Capsule())
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+
+                        Spacer(minLength: OrbitSpacing.xs)
+
+                        if !rightLabel.isEmpty {
+                            Text(rightLabel)
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.fgMuted.opacity(0.75))
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
+
+                    // Line 2: 12pt [OrbitProviderIcon 11pt][Model][Effort] + optional · [Status]
+                    OrbitAgentMetaLineView(
+                        provider: agent.provider,
+                        modelLabel: modelLabel,
+                        effortLabel: effortLabel,
+                        fallbackLabel: OrbitFormatters.agentFallbackProviderLabel(for: agent),
+                        statusText: statusBadge?.label,
+                        statusColor: statusBadge.map {
+                            $0.isDanger ? palette.danger : ($0.isWarning ? palette.warning : palette.fgMuted)
+                        },
+                        statusEmphasis: statusBadge?.isWarning == true || statusBadge?.isDanger == true,
+                        secondaryMeta: trailingTag
+                    )
                 }
             }
-            .padding(.leading, isInsideWorkspace ? 20 : 8)
+            .padding(.leading, isInsideWorkspace ? 18 : 8)
             .padding(.trailing, 8)
+            .padding(.vertical, 5)
             .frame(minHeight: 40)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -1713,23 +1980,24 @@ struct FleetDrawerView: View {
 
     @ViewBuilder
     private func sessionStatusGutter(agent: FfiAgentCard, isUnread: Bool, isWorktree: Bool) -> some View {
+        // Strict 4-state status gutter: Awaiting Permission (warning) > Foreground Running (spinner) > Unread (7pt blue dot, zero idle gray dot)
         if agent.isAwaitingPermission {
-            Circle()
-                .fill(palette.warning)
-                .frame(width: 6.5, height: 6.5)
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(palette.warning)
         } else if agent.isForegroundRunning {
             OrbitSpinnerRingView(color: palette.fgSecondary, size: 12.5)
         } else if isUnread {
             Circle()
-                .fill(Color(hex: "#0EA5E9"))
-                .frame(width: 6, height: 6)
-        } else if agent.isBackgroundWaiting {
-            Image(systemName: "timer")
-                .font(.system(size: 11.5, weight: .medium))
+                .fill(palette.accentSky)
+                .frame(width: 7, height: 7)
+        } else if agent.hasArmedTimers || agent.isBackgroundWaiting {
+            Image(systemName: "alarm")
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(palette.fgMuted.opacity(0.8))
         } else if isWorktree {
             Image(systemName: "arrow.triangle.branch")
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(palette.fgMuted.opacity(0.65))
         } else {
             Color.clear
@@ -1862,42 +2130,50 @@ struct FleetDrawerView: View {
                 .buttonStyle(.plain)
             }
 
-            if archivedCount > 0 {
+            if !store.hosts.isEmpty {
                 Button {
-                    store.hapticLight()
+                    OrbitHaptics.trigger(.selection)
                     if isCompactOverlay {
-                        store.isDrawerOpen = false
+                        OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
+                            store.isDrawerOpen = false
+                        }
                     }
-                    store.activeSheet = .archivedThreads
+                    store.presentSheetSafely(.archivedThreads)
                 } label: {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: "archivebox")
                             .font(.system(size: 14.5, weight: .medium))
-                            .foregroundStyle(palette.fgSecondary)
+                            .foregroundStyle(palette.fgPrimary)
                             .frame(width: 38, height: 38)
                             .background(softSurfaceFill, in: Circle())
                             .contentShape(Circle())
 
-                        Text("\(min(archivedCount, 99))")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(palette.onPrimary)
-                            .padding(.horizontal, 4)
-                            .frame(minWidth: 16, minHeight: 16)
-                            .background(palette.fgMuted, in: Capsule())
-                            .offset(x: 3, y: -2)
+                        if archivedCount > 0 {
+                            Text("\(min(archivedCount, 99))")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(palette.onPrimary)
+                                .padding(.horizontal, 4)
+                                .frame(minWidth: 16, minHeight: 16)
+                                .background(palette.fgMuted, in: Capsule())
+                                .offset(x: 3, y: -2)
+                        }
                     }
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Archived Conversations (\(archivedCount))")
+                .accessibilityLabel(
+                    archivedCount > 0
+                        ? OrbitL10n.fmt("Archived Conversations (%d)", archivedCount)
+                        : OrbitL10n.tr("Archived Conversations")
+                )
             }
 
             Button {
-                store.hapticLight()
+                OrbitHaptics.trigger(.selection)
                 if isCompactOverlay {
-                    withAnimation(.easeOut(duration: 0.16)) {
+                    OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
                         store.isDrawerOpen = false
                     }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
                         store.presentSheetSafely(.settings)
                     }
                 } else {
@@ -1937,7 +2213,118 @@ struct FleetDrawerView: View {
         return route
     }
 
-    // MARK: - Sidebar Helpers
+    // MARK: - Sidebar Helpers & Wave 0 Workspace v2 Actions
+
+    private func workspaceBelongsToProject(_ ws: FfiWorkspaceSummary, project: FfiSidebarProjectGroup) -> Bool {
+        if project.workspaceIds.contains(ws.workspaceId) {
+            return true
+        }
+        if project.workspaces.contains(where: { $0.workspaceId == ws.workspaceId }) {
+            return true
+        }
+        let candidateRoots = [ws.projectRoot, ws.sourceCwd, ws.cwd].compactMap { $0 }
+        return candidateRoots.contains { candidate in
+            OrbitFormatters.arePathsEquivalent(candidate, project.primaryCwd)
+                || project.directories.contains { OrbitFormatters.arePathsEquivalent(candidate, $0) }
+        }
+    }
+
+    private func activeWorkspaces(for project: FfiSidebarProjectGroup) -> [FfiWorkspaceSummary] {
+        guard let detail = store.detail(forHostId: project.hostId) else { return [] }
+        return detail.workspaces.filter { workspaceBelongsToProject($0, project: project) }
+    }
+
+    private func archivedWorkspaces(for project: FfiSidebarProjectGroup) -> [FfiWorkspaceSummary] {
+        guard let detail = store.detail(forHostId: project.hostId) else { return [] }
+        return detail.archivedWorkspaces.filter { workspaceBelongsToProject($0, project: project) }
+    }
+
+    private func createQuickWorkspaceV2(
+        project: FfiSidebarProjectGroup,
+        isolation: FfiWorkspaceIsolation
+    ) {
+        OrbitHaptics.trigger(.action)
+        Task { @MainActor in
+            let outcome = await store.createWorkspaceV2(
+                hostId: project.hostId,
+                sourceCwd: project.primaryCwd,
+                title: nil,
+                isolation: isolation,
+                worktreeMode: .branchOff
+            )
+            switch outcome {
+            case .success:
+                OrbitHaptics.trigger(.success)
+                store.reloadHostDetail(project.hostId)
+                store.showToast(
+                    isolation == .worktree
+                        ? OrbitL10n.tr("Created worktree workspace")
+                        : OrbitL10n.tr("Created workspace")
+                )
+            case .stale:
+                break
+            case let .failure(message):
+                OrbitHaptics.trigger(.warning)
+                store.showToast(message, isWarning: true)
+            }
+        }
+    }
+
+    private func archiveProjectWorkspace(
+        hostId: String,
+        workspaceId: String,
+        keepUnclassified: Bool
+    ) {
+        OrbitHaptics.trigger(.warning)
+        Task { @MainActor in
+            let outcome = await store.archiveWorkspaceV2(
+                hostId: hostId,
+                workspaceId: workspaceId,
+                keepAgentsUnclassified: keepUnclassified
+            )
+            switch outcome {
+            case .success:
+                OrbitHaptics.trigger(.success)
+                store.reloadHostDetail(hostId)
+                store.showToast(
+                    keepUnclassified
+                        ? OrbitL10n.tr("Dissolved workspace")
+                        : OrbitL10n.tr("Archived workspace")
+                )
+            case .stale:
+                break
+            case let .failure(message):
+                OrbitHaptics.trigger(.warning)
+                store.showToast(message, isWarning: true)
+            }
+        }
+    }
+
+    private func restoreArchivedWorkspace(
+        hostId: String,
+        workspaceId: String,
+        title: String
+    ) {
+        OrbitHaptics.trigger(.action)
+        Task { @MainActor in
+            let outcome = await store.unarchiveWorkspace(hostId: hostId, workspaceId: workspaceId)
+            switch outcome {
+            case .success:
+                OrbitHaptics.trigger(.success)
+                store.reloadHostDetail(hostId)
+                store.showToast(
+                    title.isEmpty
+                        ? OrbitL10n.tr("Restored workspace")
+                        : OrbitL10n.fmt("Restored %@", title)
+                )
+            case .stale:
+                break
+            case let .failure(message):
+                OrbitHaptics.trigger(.warning)
+                store.showToast(message, isWarning: true)
+            }
+        }
+    }
 
     private func projectForCwd(_ cwd: String) -> FfiSidebarProjectGroup? {
         hostProjects.first(where: { grp in

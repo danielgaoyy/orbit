@@ -350,7 +350,7 @@ struct SessionOverviewPanel: View {
 
                 actionRow(
                     title: OrbitL10n.tr("Side Question (/btw)"),
-                    icon: "bubble.left.and.text.bubble.right",
+                    icon: "bubble.left.and.bubble.right",
                     badge: btwCount > 0 ? "\(btwCount)" : nil
                 ) {
                     onNavigateAction?()

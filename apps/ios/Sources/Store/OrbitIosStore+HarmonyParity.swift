@@ -1,0 +1,792 @@
+import Foundation
+
+// MARK: - Scoped Host Request Guard (H-47)
+
+/// Immutable `(hostId, hostEpoch)` token captured when dispatching an asynchronous host-scoped RPC
+/// so responses arriving after a host switch (`h1 -> h2 -> h1`) never leak stale state or toasts.
+public struct OrbitHostRequestScope: Equatable, Sendable {
+    public let hostId: String
+    public let hostEpoch: UInt64
+    public let requiresSelectedHostMatch: Bool
+
+    public init(hostId: String, hostEpoch: UInt64, requiresSelectedHostMatch: Bool = true) {
+        self.hostId = hostId
+        self.hostEpoch = hostEpoch
+        self.requiresSelectedHostMatch = requiresSelectedHostMatch
+    }
+}
+
+/// Result of a host-scoped asynchronous store bridge operation.
+public enum OrbitScopedOutcome<Value> {
+    case success(Value)
+    case stale
+    case failure(String)
+
+    public var value: Value? {
+        if case let .success(v) = self { return v }
+        return nil
+    }
+
+    public var errorMessage: String? {
+        if case let .failure(msg) = self { return msg }
+        return nil
+    }
+
+    public var isStale: Bool {
+        if case .stale = self { return true }
+        return false
+    }
+}
+
+extension OrbitScopedOutcome: Sendable where Value: Sendable {}
+
+// MARK: - HarmonyOS 1:1 Parity Store Bridge (Wave 0 / WS-CORE / H-62)
+
+extension OrbitIosStore {
+
+    // MARK: - Scoped Guard Helpers
+
+    /// Captures the current `(hostId, hostSelectionEpoch)` pair for safe async response guarding.
+    public func captureHostScope(hostId: String? = nil) -> OrbitHostRequestScope? {
+        let explicit = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let usesSelected = explicit == nil || explicit?.isEmpty == true
+        let resolved = usesSelected
+            ? (selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+            : (explicit ?? "")
+        guard !resolved.isEmpty else { return nil }
+        return OrbitHostRequestScope(
+            hostId: resolved,
+            hostEpoch: hostSelectionEpoch,
+            requiresSelectedHostMatch: usesSelected
+        )
+    }
+
+    /// Returns `true` iff the store has not switched hosts since `scope` was captured.
+    public func isScopeCurrent(_ scope: OrbitHostRequestScope) -> Bool {
+        guard hostSelectionEpoch == scope.hostEpoch else { return false }
+        if scope.requiresSelectedHostMatch {
+            return selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines) == scope.hostId
+        }
+        return true
+    }
+
+    /// Resolves the target working directory without leaking `selectedHost`'s `activeCwd`
+    /// when the caller explicitly targets a different host.
+    private func resolveHostCwd(hostId: String?, cwd: String?) -> String? {
+        if let explicit = cwd, !explicit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return explicit
+        }
+        let target = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selected = selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if target == nil || target?.isEmpty == true || target == selected {
+            let fallback = activeCwd
+            return fallback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : fallback
+        }
+        return nil
+    }
+
+    private func missingHostCwdMessage(hostId: String?) -> String {
+        let target = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let selected = selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let target, !target.isEmpty, target != selected {
+            return "Working directory is required for non-selected host"
+        }
+        return "Working directory is required"
+    }
+
+    /// Runs a blocking UniFFI core call off the main actor while guarding against host switches and task cancellation.
+    public func runScopedCoreRpc<T>(
+        hostId: String? = nil,
+        priority: TaskPriority = .userInitiated,
+        _ operation: @escaping @Sendable (OrbitMobileCore, String) throws -> T
+    ) async -> OrbitScopedOutcome<T> {
+        guard !Task.isCancelled else { return .stale }
+        guard let core else {
+            return .failure("Orbit core is not ready")
+        }
+        guard let scope = captureHostScope(hostId: hostId) else {
+            return .failure("No host selected")
+        }
+        let capturedHostId = scope.hostId
+        let detached = Task.detached(priority: priority) {
+            try Task.checkCancellation()
+            return try operation(core, capturedHostId)
+        }
+        do {
+            let value: T = try await withTaskCancellationHandler {
+                try await detached.value
+            } onCancel: {
+                detached.cancel()
+            }
+            guard !Task.isCancelled, isScopeCurrent(scope) else { return .stale }
+            return .success(value)
+        } catch is CancellationError {
+            return .stale
+        } catch {
+            guard !Task.isCancelled, isScopeCurrent(scope) else { return .stale }
+            return .failure(OrbitErrorFormatter.humanize(error))
+        }
+    }
+
+    // MARK: - Group 1: Stage & Composer (9 + 1 Helper)
+
+    public func fetchStagePrependDelta(
+        _ req: FfiAgentStagePrependRequest
+    ) async -> FfiAgentStagePrependDelta? {
+        guard let core else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            core.agentStagePrependDelta(req: req)
+        }.value
+    }
+
+    public func fetchStageTurnsSlice(
+        hostId: String,
+        agentId: String,
+        startTurnIndex: UInt32,
+        count: UInt32
+    ) async -> [FfiStageTurn] {
+        guard let core else { return [] }
+        return await Task.detached(priority: .userInitiated) {
+            core.agentStageTurnsSlice(
+                hostId: hostId,
+                agentId: agentId,
+                startTurnIndex: startTurnIndex,
+                count: count
+            )
+        }.value
+    }
+
+    public func fetchContextOccupancy(
+        hostId: String? = nil,
+        agentId: String
+    ) async -> OrbitScopedOutcome<FfiContextOccupancyBreakdown> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.getContextOccupancy(hostId: hid, agentId: agentId)
+        }
+    }
+
+    public func compactAgentContextScoped(
+        hostId: String? = nil,
+        agentId: String
+    ) async -> OrbitScopedOutcome<Void> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.compactAgentContext(hostId: hid, agentId: agentId)
+        }
+    }
+
+    public func sendPromptWithBehavior(
+        hostId: String? = nil,
+        agentId: String,
+        prompt: String,
+        displayPrompt: String? = nil,
+        badges: [FfiPromptBadge] = [],
+        behavior: FfiActiveTurnBehavior,
+        messageId: String? = nil
+    ) async -> OrbitScopedOutcome<Void> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.sendPromptWithBehavior(
+                req: FfiSendPromptWithBehaviorRequest(
+                    hostId: hid,
+                    agentId: agentId,
+                    prompt: prompt,
+                    displayPrompt: displayPrompt,
+                    badges: badges,
+                    behavior: behavior,
+                    messageId: messageId
+                )
+            )
+        }
+    }
+
+    public func previewRewindAgent(
+        hostId: String? = nil,
+        agentId: String,
+        toSeq: UInt64
+    ) async -> OrbitScopedOutcome<FfiRewindPreview> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.previewRewindAgent(hostId: hid, agentId: agentId, toSeq: toSeq)
+        }
+    }
+
+    public func loadLocalComposerDraft(draftKey: String) async throws -> String? {
+        guard let core else { return nil }
+        return try await Task.detached(priority: .utility) {
+            try core.getComposerDraft(draftKey: draftKey)
+        }.value
+    }
+
+    public func saveLocalComposerDraft(draftKey: String, draftJson: String) async throws {
+        guard let core else { return }
+        try await Task.detached(priority: .utility) {
+            try core.setComposerDraft(draftKey: draftKey, draftJson: draftJson)
+        }.value
+    }
+
+    public func deleteLocalComposerDraft(draftKey: String) async throws {
+        guard let core else { return }
+        try await Task.detached(priority: .utility) {
+            try core.deleteComposerDraft(draftKey: draftKey)
+        }.value
+    }
+
+    public func markAgentReadOnCore(hostId: String, agentId: String) {
+        guard let core else { return }
+        let cleanHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAgent = agentId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty, !cleanAgent.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            core.markAgentRead(hostId: cleanHost, agentId: cleanAgent)
+        }
+    }
+
+    // MARK: - Group 2: Personal Agent & Workspace v2 / Dev Scripts (9)
+
+    public func fetchPersonalAgentBriefing(
+        primaryRouterHostId: String? = nil
+    ) async -> FfiPersonalAgentBriefing? {
+        guard let core else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            core.personalAgentBriefing(primaryRouterHostId: primaryRouterHostId)
+        }.value
+    }
+
+    public func fetchPersonalAgentActivity(
+        hostId: String? = nil,
+        limit: UInt32 = 50,
+        sinceMs: Int64? = nil
+    ) async -> OrbitScopedOutcome<[FfiPersonalAgentActivityEntry]> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.listPersonalAgentActivity(hostId: hid, limit: limit, sinceMs: sinceMs)
+        }
+    }
+
+    public func createWorkspaceV2(
+        hostId: String? = nil,
+        sourceCwd: String,
+        title: String? = nil,
+        isolation: FfiWorkspaceIsolation = .local,
+        worktreeMode: FfiWorktreeCreateMode = .branchOff,
+        worktreeBranch: String? = nil,
+        baseRef: String? = nil,
+        prNumber: UInt32? = nil
+    ) async -> OrbitScopedOutcome<Void> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.createWorkspaceV2(
+                req: FfiCreateWorkspaceV2Request(
+                    hostId: hid,
+                    sourceCwd: sourceCwd,
+                    title: title,
+                    isolation: isolation,
+                    worktreeMode: worktreeMode,
+                    worktreeBranch: worktreeBranch,
+                    baseRef: baseRef,
+                    prNumber: prNumber
+                )
+            )
+        }
+    }
+
+    public func archiveWorkspaceV2(
+        hostId: String? = nil,
+        workspaceId: String,
+        keepAgentsUnclassified: Bool = true
+    ) async -> OrbitScopedOutcome<Void> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.archiveWorkspaceV2(
+                hostId: hid,
+                workspaceId: workspaceId,
+                keepAgentsUnclassified: keepAgentsUnclassified
+            )
+        }
+    }
+
+    public func unarchiveWorkspace(
+        hostId: String? = nil,
+        workspaceId: String
+    ) async -> OrbitScopedOutcome<Void> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.unarchiveWorkspace(hostId: hid, workspaceId: workspaceId)
+        }
+    }
+
+    public func renameWorkspaceConfirmed(
+        hostId: String? = nil,
+        workspaceId: String,
+        title: String
+    ) async -> OrbitScopedOutcome<Void> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.renameWorkspaceConfirmed(
+                hostId: hid,
+                workspaceId: workspaceId,
+                title: title
+            )
+        }
+    }
+
+    public func requestWorkspaceScripts(
+        hostId: String? = nil,
+        workspaceId: String
+    ) async -> OrbitScopedOutcome<Void> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.requestWorkspaceScripts(hostId: hid, workspaceId: workspaceId)
+        }
+    }
+
+    public func startWorkspaceScript(
+        hostId: String? = nil,
+        workspaceId: String,
+        scriptName: String
+    ) async -> OrbitScopedOutcome<Void> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.startWorkspaceScript(
+                hostId: hid,
+                workspaceId: workspaceId,
+                scriptName: scriptName
+            )
+        }
+    }
+
+    public func stopWorkspaceScript(
+        hostId: String? = nil,
+        workspaceId: String,
+        scriptName: String
+    ) async -> OrbitScopedOutcome<Void> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.stopWorkspaceScript(
+                hostId: hid,
+                workspaceId: workspaceId,
+                scriptName: scriptName
+            )
+        }
+    }
+
+    public func workspaceScripts(
+        hostId: String? = nil,
+        workspaceId: String
+    ) -> [FfiWorkspaceScriptInfo] {
+        guard let hid = hostId ?? selectedHostId else { return [] }
+        return hostDetailsByHostId[hid]?.workspaceScripts?[workspaceId] ?? []
+    }
+
+    // MARK: - Group 3: Tools (Files / Git / Terminal / Board / Automations) (7 + 2 Helpers)
+
+    public func readWorkspaceFileChunk(
+        hostId: String? = nil,
+        cwd: String? = nil,
+        path: String,
+        offsetBytes: UInt64? = nil,
+        maxBytes: UInt64? = nil,
+        expectedEtag: String? = nil
+    ) async -> OrbitScopedOutcome<FfiWorkspaceFile> {
+        guard let resolvedCwd = resolveHostCwd(hostId: hostId, cwd: cwd) else {
+            return .failure(missingHostCwdMessage(hostId: hostId))
+        }
+        return await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.readWorkspaceFileRequest(
+                req: FfiReadWorkspaceFileRequest(
+                    hostId: hid,
+                    cwd: resolvedCwd,
+                    path: path,
+                    offsetBytes: offsetBytes,
+                    maxBytes: maxBytes,
+                    expectedEtag: expectedEtag
+                )
+            )
+        }
+    }
+
+    public func highlightWorkspaceCode(
+        language: String,
+        code: String,
+        maxLines: UInt32? = nil,
+        plainLineNumbers: [UInt32] = []
+    ) async -> FfiHighlightedCode? {
+        guard let core else { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            core.highlightWorkspaceCode(
+                req: FfiHighlightWorkspaceCodeRequest(
+                    language: language,
+                    code: code,
+                    maxLines: maxLines,
+                    plainLineNumbers: plainLineNumbers
+                )
+            )
+        }.value
+    }
+
+    public func gitPush(
+        hostId: String? = nil,
+        cwd: String? = nil,
+        remote: String? = nil,
+        branch: String? = nil,
+        setUpstream: Bool = false
+    ) async -> OrbitScopedOutcome<GitPushResult> {
+        guard let resolvedCwd = resolveHostCwd(hostId: hostId, cwd: cwd) else {
+            return .failure(missingHostCwdMessage(hostId: hostId))
+        }
+        return await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.gitPush(
+                hostId: hid,
+                cwd: resolvedCwd,
+                remote: remote,
+                branch: branch,
+                setUpstream: setUpstream
+            )
+        }
+    }
+
+    public func gitDiscardFiles(
+        hostId: String? = nil,
+        cwd: String? = nil,
+        paths: [String],
+        includeUntracked: Bool = false
+    ) async -> OrbitScopedOutcome<GitMutationOutcome> {
+        guard let resolvedCwd = resolveHostCwd(hostId: hostId, cwd: cwd) else {
+            return .failure(missingHostCwdMessage(hostId: hostId))
+        }
+        return await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.gitDiscardFiles(
+                hostId: hid,
+                cwd: resolvedCwd,
+                paths: paths,
+                includeUntracked: includeUntracked
+            )
+        }
+    }
+
+    public func fetchGitReviewForMode(
+        hostId: String? = nil,
+        cwd: String? = nil,
+        path: String? = nil,
+        staged: Bool
+    ) async -> OrbitScopedOutcome<FfiGitReview> {
+        guard let resolvedCwd = resolveHostCwd(hostId: hostId, cwd: cwd) else {
+            return .failure(missingHostCwdMessage(hostId: hostId))
+        }
+        return await runScopedCoreRpc(hostId: hostId) { core, hid in
+            core.gitReviewForMode(hostId: hid, cwd: resolvedCwd, path: path, staged: staged)
+        }
+    }
+
+    public func startTerminalInSlot(
+        hostId: String? = nil,
+        cwd: String? = nil,
+        cols: UInt16,
+        rows: UInt16,
+        slot: UInt8
+    ) {
+        guard let core else { return }
+        let explicitHost = hostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHost = (explicitHost?.isEmpty == false ? explicitHost : nil)
+            ?? selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let hid = resolvedHost, !hid.isEmpty,
+              let resolvedCwd = resolveHostCwd(hostId: hostId, cwd: cwd)
+        else { return }
+        Task.detached(priority: .userInitiated) {
+            core.startTerminalSlot(
+                hostId: hid,
+                cwd: resolvedCwd,
+                cols: cols,
+                rows: rows,
+                slot: slot
+            )
+        }
+    }
+
+    public func fetchTerminalScreenDelta(
+        hostId: String? = nil,
+        slot: UInt8,
+        sinceRevision: UInt64
+    ) async -> OrbitScopedOutcome<FfiTerminalScreenDelta?> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            core.terminalScreenDeltaSlot(
+                hostId: hid,
+                slot: slot,
+                sinceRevision: sinceRevision
+            )
+        }
+    }
+
+    public func updateWorkspaceBoardCas(
+        hostId: String? = nil,
+        workspaceId: String,
+        content: String,
+        section: String? = nil,
+        expectedRevision: UInt64? = nil,
+        updatedBy: String? = nil
+    ) async -> OrbitScopedOutcome<FfiWorkspaceBoardUpdateOutcome> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.updateWorkspaceBoardCas(
+                req: FfiUpdateWorkspaceBoardCasRequest(
+                    hostId: hid,
+                    workspaceId: workspaceId,
+                    content: content,
+                    section: section,
+                    expectedRevision: expectedRevision,
+                    updatedBy: updatedBy
+                )
+            )
+        }
+    }
+
+    public func updateSchedule(
+        hostId: String? = nil,
+        scheduleId: String,
+        name: String? = nil,
+        cronExpr: String? = nil,
+        timezone: String? = nil,
+        prompt: String? = nil,
+        maxRuns: UInt32? = nil,
+        archiveOnFinish: Bool? = nil
+    ) async -> OrbitScopedOutcome<Void> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.updateSchedule(
+                req: FfiUpdateScheduleRequest(
+                    hostId: hid,
+                    scheduleId: scheduleId,
+                    name: name,
+                    cronExpr: cronExpr,
+                    timezone: timezone,
+                    prompt: prompt,
+                    maxRuns: maxRuns,
+                    archiveOnFinish: archiveOnFinish
+                )
+            )
+        }
+    }
+
+    // MARK: - Group 4: Settings Tier-2 (12)
+
+    public func fetchSandboxConfig(
+        hostId: String? = nil
+    ) async -> OrbitScopedOutcome<FfiSandboxPolicy?> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.getSandboxConfig(hostId: hid)
+        }
+    }
+
+    public func fetchUsageInsights(
+        hostId: String? = nil,
+        days: UInt32 = 30
+    ) async -> OrbitScopedOutcome<FfiUsageInsightsSnapshot> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.getUsageInsights(hostId: hid, days: days)
+        }
+    }
+
+    public func fetchControlOperationStatus(
+        hostId: String? = nil,
+        opId: String
+    ) async -> OrbitScopedOutcome<FfiControlOperationStatus> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.getControlOperationStatus(hostId: hid, opId: opId)
+        }
+    }
+
+    public func fetchManagedSkills(
+        hostId: String? = nil,
+        cwd: String? = nil
+    ) async -> OrbitScopedOutcome<[FfiManagedSkillRecord]> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.listManagedSkills(hostId: hid, cwd: cwd)
+        }
+    }
+
+    public func fetchExternalMcpServers(
+        hostId: String? = nil,
+        cwd: String? = nil
+    ) async -> OrbitScopedOutcome<[FfiExternalMcpServerRecord]> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.listExternalMcpServers(hostId: hid, cwd: cwd)
+        }
+    }
+
+    public func toggleExternalMcpServer(
+        hostId: String? = nil,
+        serverId: String,
+        enabled: Bool,
+        cwd: String? = nil
+    ) async -> OrbitScopedOutcome<[FfiExternalMcpServerRecord]> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.toggleExternalMcpServer(
+                hostId: hid,
+                serverId: serverId,
+                enabled: enabled,
+                cwd: cwd
+            )
+        }
+    }
+
+    public func fetchPlugins(
+        hostId: String? = nil
+    ) async -> OrbitScopedOutcome<[FfiInstalledPlugin]> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.listPlugins(hostId: hid)
+        }
+    }
+
+    public func setPluginEnabled(
+        hostId: String? = nil,
+        pluginId: String,
+        enabled: Bool
+    ) async -> OrbitScopedOutcome<Void> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.setPluginEnabled(hostId: hid, pluginId: pluginId, enabled: enabled)
+        }
+    }
+
+    public func fetchProjectMemories(
+        hostId: String? = nil,
+        cwd: String? = nil,
+        status: FfiMemoryStatus? = nil,
+        category: FfiMemoryCategory? = nil,
+        query: String? = nil,
+        limit: UInt32? = nil
+    ) async -> OrbitScopedOutcome<[FfiProjectMemoryItem]> {
+        guard let resolvedCwd = resolveHostCwd(hostId: hostId, cwd: cwd) else {
+            return .failure(missingHostCwdMessage(hostId: hostId))
+        }
+        return await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.listProjectMemories(
+                hostId: hid,
+                cwd: resolvedCwd,
+                status: status,
+                category: category,
+                query: query,
+                limit: limit
+            )
+        }
+    }
+
+    public func confirmProjectMemory(
+        hostId: String? = nil,
+        cwd: String? = nil,
+        memoryId: String
+    ) async -> OrbitScopedOutcome<FfiProjectMemoryItem> {
+        guard let resolvedCwd = resolveHostCwd(hostId: hostId, cwd: cwd) else {
+            return .failure(missingHostCwdMessage(hostId: hostId))
+        }
+        return await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.confirmProjectMemory(
+                hostId: hid,
+                cwd: resolvedCwd,
+                memoryId: memoryId
+            )
+        }
+    }
+
+    public func deleteProjectMemory(
+        hostId: String? = nil,
+        cwd: String? = nil,
+        memoryId: String
+    ) async -> OrbitScopedOutcome<Bool> {
+        guard let resolvedCwd = resolveHostCwd(hostId: hostId, cwd: cwd) else {
+            return .failure(missingHostCwdMessage(hostId: hostId))
+        }
+        return await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.deleteProjectMemory(
+                hostId: hid,
+                cwd: resolvedCwd,
+                memoryId: memoryId
+            )
+        }
+    }
+
+    public func exportHostPairingUri(
+        hostId: String? = nil
+    ) async -> OrbitScopedOutcome<String> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.exportHostPairingUri(hostId: hid)
+        }
+    }
+
+    // MARK: - Group 5: Generalized Agent Update & Scoped Worktree Handoff (H-44, H-47)
+
+    public func previewWorktreeHandoffScoped(
+        hostId: String? = nil,
+        workspaceId: String,
+        sourceAgentId: String? = nil,
+        direction: FfiWorktreeHandoffDirection,
+        includeCommitted: Bool
+    ) async -> OrbitScopedOutcome<FfiWorktreeHandoffPreview> {
+        let cleanSourceAgentId = sourceAgentId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedSourceAgentId = (cleanSourceAgentId?.isEmpty == false) ? cleanSourceAgentId : nil
+        return await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.previewWorktreeHandoff(
+                req: FfiPreviewWorktreeHandoffRequest(
+                    hostId: hid,
+                    workspaceId: workspaceId,
+                    sourceAgentId: normalizedSourceAgentId,
+                    direction: direction,
+                    targetWorkspaceId: nil,
+                    includeCommitted: includeCommitted
+                )
+            )
+        }
+    }
+
+    public func executeWorktreeHandoffScoped(
+        hostId: String? = nil,
+        workspaceId: String,
+        sourceAgentId: String? = nil,
+        direction: FfiWorktreeHandoffDirection,
+        mode: FfiWorktreeHandoffMode,
+        includeCommitted: Bool,
+        branch: String? = nil,
+        allowThreeWayConflicts: Bool = false
+    ) async -> OrbitScopedOutcome<FfiWorktreeHandoffOutcome> {
+        let cleanSourceAgentId = sourceAgentId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedSourceAgentId = (cleanSourceAgentId?.isEmpty == false) ? cleanSourceAgentId : nil
+        let cleanBranch = branch?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedBranch = (cleanBranch?.isEmpty == false) ? cleanBranch : nil
+        let outcome = await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.executeWorktreeHandoff(
+                req: FfiExecuteWorktreeHandoffRequest(
+                    hostId: hid,
+                    workspaceId: workspaceId,
+                    sourceAgentId: normalizedSourceAgentId,
+                    direction: direction,
+                    mode: mode,
+                    targetWorkspaceId: nil,
+                    includeCommitted: includeCommitted,
+                    branch: normalizedBranch,
+                    allowThreeWayConflicts: allowThreeWayConflicts
+                )
+            )
+        }
+        if case let .success(res) = outcome {
+            hapticSuccess()
+            showToast(res.summary.isEmpty ? OrbitL10n.tr("Handoff completed") : res.summary)
+            refreshGitReview()
+        }
+        return outcome
+    }
+
+    public func updateAgentFull(
+        hostId: String? = nil,
+        agentId: String,
+        title: String? = nil,
+        model: String? = nil,
+        effort: FfiReasoningEffort? = nil,
+        fastMode: Bool? = nil,
+        mode: FfiSessionMode? = nil,
+        labels: [String: String]? = nil,
+        handle: String? = nil
+    ) async -> OrbitScopedOutcome<Void> {
+        await runScopedCoreRpc(hostId: hostId) { core, hid in
+            try core.updateAgent(
+                req: FfiUpdateAgentRequest(
+                    hostId: hid,
+                    agentId: agentId,
+                    title: title,
+                    model: model,
+                    effort: effort,
+                    fastMode: fastMode,
+                    mode: mode,
+                    labels: labels,
+                    handle: handle
+                )
+            )
+        }
+    }
+}

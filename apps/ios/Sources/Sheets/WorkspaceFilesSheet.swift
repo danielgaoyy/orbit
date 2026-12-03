@@ -3,9 +3,8 @@ import SwiftUI
 import UIKit
 import WebKit
 
-/// Desktop `FilesExplorerTab` + `FileViewerTab` parity — Searchable directory tree,
-/// git status badges, quick `@` attach, syntax-highlighted viewer, Markdown preview toggle,
-/// tap-line-to-quote, and live Follow mode for background task logs.
+// MARK: - Workspace Files Sheet & Panel (H-35, H-37, H-38, H-39, H-40, H-47)
+
 struct WorkspaceFilesSheet: View {
     @ObservedObject var store: OrbitIosStore
     let initialPath: String?
@@ -14,43 +13,18 @@ struct WorkspaceFilesSheet: View {
     @Environment(\.orbitPalette) private var palette
 
     var body: some View {
-        NavigationStack {
-            WorkspaceFilesPanel(
-                store: store,
-                initialPath: initialPath,
-                onOpenDiff: { path in
-                    dismiss()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                        store.openGitDiff(focusFilePath: path)
-                    }
+        WorkspaceFilesPanel(
+            store: store,
+            initialPath: initialPath,
+            onOpenDiff: { path in
+                dismiss()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    store.openGitDiff(focusFilePath: path)
                 }
-            )
-            .navigationTitle(store.activeWorkspaceFilePath.map { OrbitFormatters.shortPath($0) } ?? "Files")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                if store.activeWorkspaceFilePath != nil {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button {
-                            store.hapticLight()
-                            store.activeWorkspaceFilePath = nil
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "chevron.left")
-                                    .font(.system(size: 12, weight: .semibold))
-                                Text("Tree")
-                                    .font(OrbitTypography.subhead(.medium))
-                            }
-                            .foregroundStyle(palette.primary)
-                        }
-                    }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                        .font(OrbitTypography.subhead(.semibold))
-                        .foregroundStyle(palette.primary)
-                }
-            }
-        }
+            },
+            onClose: { dismiss() }
+        )
+        .background(palette.canvas.ignoresSafeArea())
     }
 }
 
@@ -58,131 +32,336 @@ struct WorkspaceFilesPanel: View {
     @ObservedObject var store: OrbitIosStore
     var initialPath: String? = nil
     var onOpenDiff: ((String) -> Void)? = nil
+    var onClose: (() -> Void)? = nil
 
     @Environment(\.orbitPalette) private var palette
+
+    // Explorer state
     @State private var searchQuery = ""
-    @State private var expandedDirs: Set<String> = []
-    @State private var inFileSearch = ""
+    @State private var currentDir = ""
+    @State private var showHiddenFiles = false
+    @State private var openedFromExplorer = false
+
+    // Read-only file preview state (strictly scoped + auto-fresh via monotonic `openNonce`)
+    @State private var openNonce: UInt64 = 0
+    @State private var lastObservedStoreOpenNonce: UInt64 = 0
+    @State private var loadGeneration: UInt64 = 0
+    @State private var activeFile: FfiWorkspaceFile? = nil
+    @State private var loadedTarget: FileTargetIdentity? = nil
+    @State private var requestedTarget: FileTargetIdentity? = nil
+    @State private var decodedPreviewImage: UIImage? = nil
+    @State private var isDecodingPreviewImage = false
+    @State private var isLoadingFile = false
+    @State private var fileErrorMessage: String? = nil
+    @State private var isLoadingNextChunk = false
+    @State private var loadedByteOffset: UInt64 = 0
+    @State private var chunkBinaryTailLocked = false
+    @State private var chunkSequenceLocked = false
+    @State private var etagAutoRetried = false
+    @State private var activeFocusStartLine: Int? = nil
+    @State private var activeFocusEndLine: Int? = nil
     @State private var showMarkdownPreview = true
     @State private var showSvgPreview = true
-    @State private var wrapCodeLines = false
-    @State private var activeMatchCursor = 0
-    @State private var followLogMode = false
+    @State private var codeModel = OrbitVirtualCodeModel()
+    @State private var codeModelVersion: UInt64 = 0
+    @State private var activeHighlightGeneration: UInt64 = 0
+    @State private var activeScope: OrbitHostRequestScope? = nil
 
-    private var dirtyPaths: Set<String> {
-        Set((store.gitReview?.changedFiles ?? []).map(\.path))
+    private struct FileTargetIdentity: Equatable {
+        let hostId: String
+        let cwd: String
+        let path: String
     }
 
-    private struct TreeNode: Identifiable {
+    private struct ExplorerEntry: Identifiable, Equatable {
         let id: String
         let name: String
         let fullPath: String
-        let isDirectory: Bool
-        let depth: Int
+        let isDir: Bool
+        let childFileCount: Int
     }
 
-    private var filteredFiles: [String] {
+    private enum PreviewContentMode: String, CaseIterable, Identifiable {
+        case preview
+        case source
+
+        var id: String { rawValue }
+    }
+
+    private static let hiddenNoiseDirs: Set<String> = [
+        ".sqlx",
+        ".git",
+        "node_modules",
+        "target",
+        ".next",
+        ".cache",
+        "dist",
+        "build",
+        "__pycache__",
+        ".venv",
+        ".idea",
+        ".hvigor",
+        "oh_modules",
+        ".gradle",
+        ".cargo",
+        ".pytest_cache",
+        ".mypy_cache"
+    ]
+
+    private static let chunkSizeBytes: UInt64 = 2 * 1024 * 1024
+    private static let maxChunkedCapBytes: UInt64 = 16 * 1024 * 1024
+
+    private var activePreviewPath: String? {
+        guard let p = store.activeWorkspaceFilePath?.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty else {
+            return nil
+        }
+        return p
+    }
+
+    private var rootFolderName: String {
+        let cwd = store.activeCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cwd.isEmpty else { return OrbitL10n.tr("Files") }
+        let name = OrbitFormatters.shortPath(cwd)
+        return name.isEmpty ? cwd : name
+    }
+
+    private var hiddenFileCount: Int {
+        store.workspaceFilesList.reduce(into: 0) { count, path in
+            if Self.isHiddenOrNoisePath(path) {
+                count += 1
+            }
+        }
+    }
+
+    private var isSearching: Bool {
+        !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var dirBreadcrumbSegments: [String] {
+        guard !currentDir.isEmpty else { return [] }
+        return currentDir.split(separator: "/").map(String.init).filter { !$0.isEmpty }
+    }
+
+    private var searchMatches: [String] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return store.workspaceFilesList }
-        return store.workspaceFilesList.filter { $0.lowercased().contains(q) }
+        guard !q.isEmpty else { return [] }
+        let includeHidden = showHiddenFiles || q.hasPrefix(".")
+        return store.workspaceFilesList.filter { path in
+            if !includeHidden && Self.isHiddenOrNoisePath(path) {
+                return false
+            }
+            return path.lowercased().contains(q)
+        }
     }
 
-    private var flattenedTreeRows: [TreeNode] {
-        let files = filteredFiles
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !q.isEmpty {
-            return files.prefix(200).map { path in
-                TreeNode(
-                    id: "file::\(path)",
-                    name: path,
-                    fullPath: path,
-                    isDirectory: false,
-                    depth: 0
+    private var directoryEntries: [ExplorerEntry] {
+        let prefix = currentDir.isEmpty ? "" : "\(currentDir)/"
+        var dirCounts: [String: Int] = [:]
+        var directFiles: [ExplorerEntry] = []
+
+        for raw in store.workspaceFilesList {
+            if !showHiddenFiles && Self.isHiddenOrNoisePath(raw) {
+                continue
+            }
+            if !prefix.isEmpty && !raw.hasPrefix(prefix) {
+                continue
+            }
+            let rest = prefix.isEmpty ? raw : String(raw.dropFirst(prefix.count))
+            guard !rest.isEmpty else { continue }
+            if let slashIdx = rest.firstIndex(of: "/") {
+                let dirName = String(rest[..<slashIdx])
+                guard !dirName.isEmpty else { continue }
+                dirCounts[dirName, default: 0] += 1
+            } else {
+                directFiles.append(
+                    ExplorerEntry(
+                        id: "file:\(raw)",
+                        name: rest,
+                        fullPath: raw,
+                        isDir: false,
+                        childFileCount: 0
+                    )
                 )
             }
         }
 
-        // Build lightweight nested directory map
-        var childrenDirs: [String: Set<String>] = [:]
-        var childrenFiles: [String: [String]] = [:]
-
-        for raw in files {
-            let parts = raw.split(separator: "/").map(String.init)
-            guard !parts.isEmpty else { continue }
-            var parent = ""
-            if parts.count > 1 {
-                for idx in 0..<(parts.count - 1) {
-                    let dirPath = parent.isEmpty ? parts[idx] : "\(parent)/\(parts[idx])"
-                    childrenDirs[parent, default: []].insert(dirPath)
-                    parent = dirPath
-                }
-            }
-            childrenFiles[parent, default: []].append(raw)
+        let dirs = dirCounts.map { dirName, count -> ExplorerEntry in
+            let fullDir = prefix.isEmpty ? dirName : "\(prefix)\(dirName)"
+            return ExplorerEntry(
+                id: "dir:\(fullDir)",
+                name: dirName,
+                fullPath: fullDir,
+                isDir: true,
+                childFileCount: count
+            )
         }
+        .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
 
-        var rows: [TreeNode] = []
-        func walk(dir: String, depth: Int) {
-            let subdirs = (childrenDirs[dir] ?? []).sorted()
-            for sub in subdirs {
-                let name = OrbitFormatters.shortPath(sub)
-                rows.append(TreeNode(id: "dir::\(sub)", name: name, fullPath: sub, isDirectory: true, depth: depth))
-                if expandedDirs.contains(sub) {
-                    walk(dir: sub, depth: depth + 1)
-                }
-            }
-            let dirFiles = (childrenFiles[dir] ?? []).sorted()
-            for file in dirFiles {
-                rows.append(TreeNode(
-                    id: "file::\(file)",
-                    name: OrbitFormatters.shortPath(file),
-                    fullPath: file,
-                    isDirectory: false,
-                    depth: depth
-                ))
-            }
+        let sortedFiles = directFiles.sorted {
+            $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
-        walk(dir: "", depth: 0)
-        return rows
+        return dirs + sortedFiles
+    }
+
+    private var canLoadNextChunk: Bool {
+        guard let file = activeFile,
+              file.truncated,
+              !isLoadingNextChunk,
+              !chunkBinaryTailLocked,
+              !chunkSequenceLocked else {
+            return false
+        }
+        let etag = (file.etag ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return !etag.isEmpty
+            && loadedByteOffset > 0
+            && loadedByteOffset < Self.maxChunkedCapBytes
+            && loadedByteOffset < file.sizeBytes
+    }
+
+    private var dirtyPaths: Set<String> {
+        guard let review = store.gitReview,
+              review.hostId == store.selectedHostId else {
+            return []
+        }
+        return Set(review.changedFiles.map(\.path))
+    }
+
+    private func currentTargetIdentity(for path: String) -> FileTargetIdentity {
+        FileTargetIdentity(
+            hostId: store.selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            cwd: store.activeCwd,
+            path: path
+        )
     }
 
     var body: some View {
         Group {
-            if let path = store.activeWorkspaceFilePath, !path.isEmpty {
-                fileViewerContent(path: path)
+            if let path = activePreviewPath {
+                readOnlyFilePreviewView(path: path)
             } else {
-                fileExplorerContent
+                fileExplorerView
             }
         }
         .background(palette.canvas.ignoresSafeArea())
         .onAppear {
+            activeScope = store.captureHostScope()
+            lastObservedStoreOpenNonce = store.workspaceFileOpenNonce
             if store.workspaceFilesList.isEmpty {
                 store.refreshWorkspaceFiles()
             }
-            if let initPath = initialPath, !initPath.isEmpty {
-                store.activeWorkspaceFilePath = initPath
-                store.loadWorkspaceFile(path: initPath)
+            if let initPath = initialPath?.trimmingCharacters(in: .whitespacesAndNewlines), !initPath.isEmpty {
+                openedFromExplorer = false
+                activeFocusStartLine = store.activeWorkspaceFileLine
+                activeFocusEndLine = store.activeWorkspaceFileEndLine ?? store.activeWorkspaceFileLine
+                triggerFreshOpen(path: initPath, preferSourceForLineTarget: activeFocusStartLine != nil)
+                if store.activeWorkspaceFilePath != initPath {
+                    store.activeWorkspaceFilePath = initPath
+                }
+            } else if let existingPath = activePreviewPath {
+                activeFocusStartLine = store.activeWorkspaceFileLine
+                activeFocusEndLine = store.activeWorkspaceFileEndLine ?? store.activeWorkspaceFileLine
+                triggerFreshOpen(path: existingPath, preferSourceForLineTarget: activeFocusStartLine != nil)
             }
         }
-        .task(id: followLogMode ? (store.activeWorkspaceFilePath ?? "") : "") {
-            guard followLogMode, let path = store.activeWorkspaceFilePath, !path.isEmpty else { return }
-            while !Task.isCancelled && followLogMode {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard !Task.isCancelled, followLogMode else { break }
-                store.loadWorkspaceFile(path: path, forceRefresh: true)
+        .onChange(of: store.workspaceFileOpenNonce) { newNonce in
+            guard newNonce != lastObservedStoreOpenNonce else { return }
+            lastObservedStoreOpenNonce = newNonce
+            activeFocusStartLine = store.activeWorkspaceFileLine
+            activeFocusEndLine = store.activeWorkspaceFileEndLine ?? store.activeWorkspaceFileLine
+            if let path = activePreviewPath {
+                triggerFreshOpen(path: path, preferSourceForLineTarget: activeFocusStartLine != nil)
             }
+        }
+        .onChange(of: store.activeWorkspaceFilePath) { newPath in
+            guard let clean = newPath?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else {
+                resetPreviewState()
+                return
+            }
+            activeFocusStartLine = store.activeWorkspaceFileLine
+            activeFocusEndLine = store.activeWorkspaceFileEndLine ?? store.activeWorkspaceFileLine
+            let expected = currentTargetIdentity(for: clean)
+            if requestedTarget != expected && loadedTarget != expected {
+                triggerFreshOpen(path: clean, preferSourceForLineTarget: activeFocusStartLine != nil)
+            }
+        }
+        .onChange(of: store.activeWorkspaceFileLine) { newLine in
+            activeFocusStartLine = newLine
+            activeFocusEndLine = store.activeWorkspaceFileEndLine ?? newLine
+            if newLine != nil {
+                showMarkdownPreview = false
+            }
+        }
+        .onChange(of: store.activeWorkspaceFileEndLine) { newEndLine in
+            activeFocusEndLine = newEndLine ?? activeFocusStartLine
+        }
+        .onChange(of: store.hostSelectionEpoch) { _ in
+            // Guard against cross-host switch (H-47)
+            activeScope = store.captureHostScope()
+            currentDir = ""
+            searchQuery = ""
+            if let path = activePreviewPath {
+                triggerFreshOpen(path: path)
+            } else {
+                resetPreviewState()
+                store.refreshWorkspaceFiles()
+            }
+        }
+        .task(id: openNonce) {
+            guard openNonce > 0, let path = activePreviewPath else { return }
+            await fetchFreshFile(path: path)
         }
     }
 
-    // MARK: - File Explorer Tree
+    // MARK: - File Explorer Tree (H-40)
 
-    private var fileExplorerContent: some View {
+    private var fileExplorerView: some View {
         VStack(spacing: 0) {
+            // Single minimalist header
             HStack(spacing: OrbitSpacing.sm) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(OrbitL10n.tr("Files"))
+                        .font(OrbitTypography.title)
+                        .foregroundStyle(palette.fgPrimary)
+                        .lineLimit(1)
+
+                    let visibleCount = max(0, store.workspaceFilesList.count - (showHiddenFiles ? 0 : hiddenFileCount))
+                    Text("\(rootFolderName) · \(OrbitL10n.fmt("%d files", visibleCount))")
+                        .font(OrbitTypography.meta(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                Spacer(minLength: OrbitSpacing.xs)
+
+                if let onClose {
+                    Button {
+                        OrbitHaptics.trigger(.selection)
+                        onClose()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(palette.fgSecondary)
+                            .frame(width: 32, height: 32)
+                            .background(palette.subtleFill, in: Circle())
+                            .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(OrbitL10n.tr("Close"))
+                }
+            }
+            .padding(.horizontal, OrbitSpacing.lg)
+            .padding(.top, OrbitSpacing.sm)
+            .padding(.bottom, OrbitSpacing.xs)
+
+            // Search bar + optional Show Hidden toggle (NO manual Refresh button — pull-to-refresh handles it!)
+            HStack(spacing: OrbitSpacing.xs) {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 13))
                         .foregroundStyle(palette.fgMuted)
-                    TextField("Filter files…", text: $searchQuery)
+                    TextField(OrbitL10n.tr("Filter files…"), text: $searchQuery)
                         .font(OrbitTypography.subhead(.regular))
                         .foregroundStyle(palette.fgPrimary)
                         .textInputAutocapitalization(.never)
@@ -196,35 +375,146 @@ struct WorkspaceFilesPanel: View {
                                 .foregroundStyle(palette.fgMuted)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(OrbitL10n.tr("Clear filter"))
                     }
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 36)
-                .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(palette.recessed, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                Button {
-                    store.refreshWorkspaceFiles()
-                    store.hapticLight()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(palette.fgSecondary)
-                        .frame(width: 36, height: 36)
-                        .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                if hiddenFileCount > 0 {
+                    Button {
+                        OrbitHaptics.trigger(.selection)
+                        showHiddenFiles.toggle()
+                    } label: {
+                        Text(
+                            showHiddenFiles
+                                ? OrbitL10n.tr("Hide hidden")
+                                : OrbitL10n.fmt("+%d hidden", hiddenFileCount)
+                        )
+                        .font(OrbitTypography.meta(.medium))
+                        .foregroundStyle(showHiddenFiles ? palette.primary : palette.fgSecondary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 36)
+                        .background(
+                            showHiddenFiles ? palette.activeRowFill : palette.subtleFill,
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
             .padding(.horizontal, OrbitSpacing.lg)
-            .padding(.vertical, OrbitSpacing.sm)
+            .padding(.vertical, OrbitSpacing.xs)
+
+            // Minimalist inline breadcrumb trail (parity with DirectoryBrowserSheet, H-40)
+            if !isSearching && (!currentDir.isEmpty || !store.workspaceFilesList.isEmpty) {
+                explorerInlineBreadcrumbs
+            }
 
             OrbitHairline()
 
-            if flattenedTreeRows.isEmpty {
+            if isSearching {
+                explorerSearchResultsList
+            } else {
+                explorerDirectoryList
+            }
+        }
+    }
+
+    private var explorerInlineBreadcrumbs: some View {
+        ZStack(alignment: .trailing) {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        if currentDir.isEmpty {
+                            Text(rootFolderName)
+                                .font(OrbitTypography.meta(.medium))
+                                .foregroundStyle(palette.fgPrimary)
+                                .lineLimit(1)
+                                .padding(.horizontal, 2)
+                                .id("crumb_root")
+                        } else {
+                            Button {
+                                OrbitHaptics.trigger(.selection)
+                                currentDir = ""
+                            } label: {
+                                Text(rootFolderName)
+                                    .font(OrbitTypography.meta(.regular))
+                                    .foregroundStyle(palette.fgSecondary)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 4)
+                                    .frame(minHeight: 32)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .id("crumb_root")
+                        }
+
+                        ForEach(Array(dirBreadcrumbSegments.enumerated()), id: \.offset) { idx, seg in
+                            let isLast = idx == dirBreadcrumbSegments.count - 1
+                            Text("/")
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.fgMuted.opacity(0.55))
+
+                            if isLast {
+                                Text(seg)
+                                    .font(OrbitTypography.meta(.medium))
+                                    .foregroundStyle(palette.fgPrimary)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 2)
+                                    .id("crumb_\(idx)")
+                            } else {
+                                Button {
+                                    OrbitHaptics.trigger(.selection)
+                                    currentDir = dirBreadcrumbSegments.prefix(idx + 1).joined(separator: "/")
+                                } label: {
+                                    Text(seg)
+                                        .font(OrbitTypography.meta(.regular))
+                                        .foregroundStyle(palette.fgSecondary)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 4)
+                                        .frame(minHeight: 32)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .id("crumb_\(idx)")
+                            }
+                        }
+                    }
+                    .padding(.horizontal, OrbitSpacing.lg)
+                    .padding(.trailing, OrbitSpacing.md)
+                }
+                .onChange(of: currentDir) { _ in
+                    let targetId = dirBreadcrumbSegments.isEmpty
+                        ? "crumb_root"
+                        : "crumb_\(dirBreadcrumbSegments.count - 1)"
+                    OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
+                        proxy.scrollTo(targetId, anchor: .trailing)
+                    }
+                }
+            }
+
+            LinearGradient(
+                colors: [palette.canvas.opacity(0), palette.canvas],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(width: 18, height: 32)
+            .allowsHitTesting(false)
+        }
+        .frame(minHeight: 32)
+        .padding(.bottom, OrbitSpacing.xs)
+    }
+
+    private var explorerSearchResultsList: some View {
+        Group {
+            if searchMatches.isEmpty {
                 VStack(spacing: OrbitSpacing.sm) {
-                    Image(systemName: "folder")
+                    Image(systemName: "magnifyingglass")
                         .font(.system(size: 24))
                         .foregroundStyle(palette.fgMuted)
-                    Text(store.workspaceFilesList.isEmpty ? "Loading workspace files…" : "No matching files")
+                    Text(OrbitL10n.tr("No matching files"))
                         .font(OrbitTypography.subhead(.regular))
                         .foregroundStyle(palette.fgMuted)
                 }
@@ -232,8 +522,53 @@ struct WorkspaceFilesPanel: View {
             } else {
                 ScrollView(.vertical, showsIndicators: true) {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(flattenedTreeRows) { node in
-                            treeRow(node)
+                        Text(OrbitL10n.fmt("%d matches", searchMatches.count))
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                            .padding(.horizontal, OrbitSpacing.lg)
+                            .padding(.vertical, OrbitSpacing.xs)
+
+                        ForEach(searchMatches, id: \.self) { path in
+                            Button {
+                                openFileFromExplorer(path: path)
+                            } label: {
+                                HStack(spacing: OrbitSpacing.sm) {
+                                    Image(systemName: OrbitFormatters.semanticFileIcon(for: OrbitPathLogic.basename(path)))
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundStyle(palette.fgMuted)
+                                        .frame(width: 20)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(OrbitPathLogic.basename(path))
+                                            .font(OrbitTypography.subhead(.medium))
+                                            .foregroundStyle(palette.fgPrimary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        if path.contains("/") {
+                                            Text(Self.middleEllipsizePath(path, maxChars: 48))
+                                                .font(OrbitTypography.code(.regular))
+                                                .foregroundStyle(palette.fgMuted)
+                                                .lineLimit(1)
+                                        }
+                                    }
+
+                                    Spacer(minLength: OrbitSpacing.xs)
+
+                                    if dirtyPaths.contains(path) {
+                                        Circle()
+                                            .fill(palette.warning)
+                                            .frame(width: 6, height: 6)
+                                    }
+                                }
+                                .padding(.horizontal, OrbitSpacing.lg)
+                                .padding(.vertical, 8)
+                                .frame(minHeight: OrbitSpacing.hitTarget)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            OrbitHairline()
+                                .padding(.leading, 44)
                         }
                     }
                     .padding(.vertical, OrbitSpacing.xs)
@@ -243,287 +578,226 @@ struct WorkspaceFilesPanel: View {
         }
     }
 
-    private func treeRow(_ node: TreeNode) -> some View {
-        let isExpanded = expandedDirs.contains(node.fullPath)
-        let isDirty = !node.isDirectory && dirtyPaths.contains(node.fullPath)
+    private var explorerDirectoryList: some View {
+        Group {
+            if directoryEntries.isEmpty {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: OrbitSpacing.sm) {
+                        Spacer(minLength: 80)
+                        Image(systemName: "folder")
+                            .font(.system(size: 26))
+                            .foregroundStyle(palette.fgMuted)
+                        Text(
+                            store.workspaceFilesList.isEmpty
+                                ? OrbitL10n.tr("Loading workspace files…")
+                                : OrbitL10n.tr("No files in this directory")
+                        )
+                        .font(OrbitTypography.subhead(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .refreshable {
+                    await pullRefreshExplorer()
+                }
+            } else {
+                ScrollView(.vertical, showsIndicators: true) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(directoryEntries) { entry in
+                            Button {
+                                OrbitHaptics.trigger(.selection)
+                                if entry.isDir {
+                                    currentDir = entry.fullPath
+                                } else {
+                                    openFileFromExplorer(path: entry.fullPath)
+                                }
+                            } label: {
+                                HStack(spacing: OrbitSpacing.sm + 2) {
+                                    Image(
+                                        systemName: entry.isDir
+                                            ? "folder"
+                                            : OrbitFormatters.semanticFileIcon(for: entry.name)
+                                    )
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(entry.isDir ? palette.primary : palette.fgSecondary)
+                                    .frame(width: 20, alignment: .center)
 
-        return HStack(spacing: 8) {
-            if node.depth > 0 {
-                Spacer()
-                    .frame(width: CGFloat(node.depth) * 14)
-            }
+                                    Text(entry.name)
+                                        .font(entry.isDir ? OrbitTypography.subhead(.medium) : OrbitTypography.subhead(.regular))
+                                        .foregroundStyle(palette.fgPrimary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
 
-            Button {
-                store.hapticLight()
-                if node.isDirectory {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        if isExpanded {
-                            expandedDirs.remove(node.fullPath)
-                        } else {
-                            expandedDirs.insert(node.fullPath)
+                                    if !entry.isDir && dirtyPaths.contains(entry.fullPath) {
+                                        Circle()
+                                            .fill(palette.warning)
+                                            .frame(width: 6, height: 6)
+                                    }
+
+                                    Spacer(minLength: OrbitSpacing.xs)
+
+                                    if entry.isDir {
+                                        Text("\(entry.childFileCount)")
+                                            .font(OrbitTypography.code(.regular))
+                                            .foregroundStyle(palette.fgMuted)
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(palette.fgMuted)
+                                    }
+                                }
+                                .padding(.horizontal, OrbitSpacing.lg)
+                                .frame(minHeight: OrbitSpacing.hitTarget)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            OrbitHairline()
+                                .padding(.leading, 46)
                         }
                     }
-                } else {
-                    followLogMode = false
-                    inFileSearch = ""
-                    store.loadWorkspaceFile(path: node.fullPath)
+                    .padding(.vertical, OrbitSpacing.xs)
                 }
-            } label: {
-                HStack(spacing: 8) {
-                    if node.isDirectory {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(palette.fgMuted)
-                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                            .frame(width: 12)
-                        Image(systemName: isExpanded ? "folder.fill" : "folder")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(palette.fgSecondary)
-                    } else {
-                        Image(systemName: OrbitFormatters.semanticFileIcon(for: OrbitFormatters.shortPath(node.fullPath)))
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(palette.fgMuted)
-                            .frame(width: 18)
-                    }
-
-                    Text(node.name)
-                        .font(node.isDirectory ? OrbitTypography.subhead(.medium) : OrbitTypography.code(.regular))
-                        .foregroundStyle(palette.fgPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    if isDirty {
-                        Circle()
-                            .fill(palette.warning)
-                            .frame(width: 6, height: 6)
-                    }
-
-                    Spacer(minLength: 4)
+                .scrollDismissesKeyboard(.interactively)
+                .refreshable {
+                    await pullRefreshExplorer()
                 }
-                .frame(minHeight: 38)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if !node.isDirectory {
-                Button {
-                    store.attachWorkspaceFileToComposer(node.fullPath)
-                } label: {
-                    Text("@")
-                        .font(OrbitTypography.code(.semibold))
-                        .foregroundStyle(palette.fgSecondary)
-                        .frame(width: 28, height: 28)
-                        .background(palette.subtleFill, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Attach \(node.name) to composer")
             }
         }
-        .padding(.horizontal, OrbitSpacing.lg)
     }
 
-    // MARK: - Syntax-Highlighted File Viewer
+    // MARK: - Pure Read-Only Mobile File Preview (H-38, H-39)
 
     @ViewBuilder
-    private func fileViewerContent(path: String) -> some View {
-        let file = store.cachedWorkspaceFile(path: path)
+    private func readOnlyFilePreviewView(path: String) -> some View {
+        let file = activeFile
         let isImage = file?.contentKind == "image" || OrbitPathLogic.isPreviewableImagePath(path)
         let isSvg = path.lowercased().hasSuffix(".svg") && (file?.content.contains("<svg") ?? false)
         let isBinary = file?.contentKind == "binary"
         let isMarkdown = !isImage && !isSvg && !isBinary && (
-            file?.language.lowercased() == "markdown"
-            || OrbitPathLogic.isMarkdownPath(path)
+            file?.language.lowercased() == "markdown" || OrbitPathLogic.isMarkdownPath(path)
         )
-        let isDirty = dirtyPaths.contains(path)
-        let matchingLineNumbers = computeMatchingLineNumbers(file: file)
+        let basename = OrbitPathLogic.basename(path)
+        let hasParentDir = path.contains("/")
+        let isReady = !isLoadingFile && file != nil
 
         VStack(spacing: 0) {
-            if onOpenDiff == nil {
-                HStack(spacing: OrbitSpacing.xs) {
-                    Button {
-                        store.hapticLight()
-                        store.activeWorkspaceFilePath = nil
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text(OrbitL10n.tr("Back"))
-                                .font(OrbitTypography.subhead(.medium))
-                        }
-                        .foregroundStyle(palette.primary)
-                        .padding(.horizontal, OrbitSpacing.sm)
-                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Back to Workspace Files")
-
-                    Text(OrbitFormatters.shortPath(path))
-                        .font(OrbitTypography.code(.semibold))
-                        .foregroundStyle(palette.fgPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    Spacer(minLength: 4)
-                }
-                .padding(.horizontal, OrbitSpacing.sm)
-                .background(palette.elevated)
-                OrbitHairline()
-            }
-
-            // Viewer Action Toolbar
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    if isMarkdown {
-                        pillToggle(
-                            label: showMarkdownPreview ? "Source" : "Preview",
-                            icon: showMarkdownPreview ? "chevron.left.forwardslash.chevron.right" : "doc.richtext",
-                            active: showMarkdownPreview
-                        ) {
-                            showMarkdownPreview.toggle()
-                        }
-                    }
-
-                    if isSvg {
-                        pillToggle(
-                            label: showSvgPreview ? "Source" : "Preview",
-                            icon: showSvgPreview ? "chevron.left.forwardslash.chevron.right" : "photo",
-                            active: showSvgPreview
-                        ) {
-                            showSvgPreview.toggle()
-                        }
-                    }
-
-                    if (!isMarkdown || !showMarkdownPreview) && (!isSvg || !showSvgPreview) && !isImage && !isBinary {
-                        pillToggle(
-                            label: wrapCodeLines ? "Wrapped" : "Wrap",
-                            icon: "arrow.turn.down.left",
-                            active: wrapCodeLines
-                        ) {
-                            wrapCodeLines.toggle()
-                        }
-                    }
-
-                    pillToggle(
-                        label: followLogMode ? "Following" : "Follow",
-                        icon: followLogMode ? "dot.radiowaves.left.and.right" : "arrow.clockwise",
-                        active: followLogMode
-                    ) {
-                        followLogMode.toggle()
-                        if followLogMode {
-                            store.loadWorkspaceFile(path: path, forceRefresh: true)
-                        }
-                    }
-
-                    pillToggle(label: "Attach @", icon: "paperclip", active: false) {
-                        store.attachWorkspaceFileToComposer(path)
-                    }
-
-                    if let content = file?.content, !content.isEmpty {
-                        pillToggle(label: "Copy", icon: "square.on.square", active: false) {
-                            UIPasteboard.general.string = content
-                            store.hapticLight()
-                            store.showToast("Copied file")
-                        }
-                    }
-
-                    if isDirty {
-                        pillToggle(label: "Diff", icon: "arrow.left.arrow.right", active: false) {
-                            if let onOpenDiff {
-                                onOpenDiff(path)
-                            } else {
-                                store.openGitDiff(focusFilePath: path)
-                            }
-                        }
-                    }
-                }
-                .padding(.horizontal, OrbitSpacing.lg)
-                .padding(.vertical, 6)
-            }
-
-            // In-File Search Bar (when in source view)
-            if (!isMarkdown || !showMarkdownPreview) && (!isSvg || !showSvgPreview) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12))
-                        .foregroundStyle(palette.fgMuted)
-                    TextField("Search in file…", text: $inFileSearch)
-                        .font(OrbitTypography.meta(.regular))
-                        .foregroundStyle(palette.fgPrimary)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .onChange(of: inFileSearch) { _ in
-                            activeMatchCursor = 0
-                            if let firstMatch = computeMatchingLineNumbers(file: file).first {
-                                store.activeWorkspaceFileLine = Int(firstMatch)
-                            }
-                        }
-                    if !inFileSearch.isEmpty {
-                        if !matchingLineNumbers.isEmpty {
-                            let safeIdx = min(activeMatchCursor, matchingLineNumbers.count - 1)
-                            Text("\(safeIdx + 1)/\(matchingLineNumbers.count)")
-                                .font(OrbitTypography.meta(.medium))
-                                .foregroundStyle(palette.fgSecondary)
-                                .monospacedDigit()
-
-                            Button {
-                                stepSearchMatch(matches: matchingLineNumbers, delta: -1)
-                            } label: {
-                                Image(systemName: "chevron.up")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(palette.fgSecondary)
-                                    .frame(width: 28, height: 28)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Previous Match")
-
-                            Button {
-                                stepSearchMatch(matches: matchingLineNumbers, delta: 1)
-                            } label: {
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(palette.fgSecondary)
-                                    .frame(width: 28, height: 28)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Next Match")
-                        } else {
-                            Text("0")
-                                .font(OrbitTypography.meta(.medium))
-                                .foregroundStyle(palette.fgMuted)
-                        }
-
+            // Minimalist read-only file identity header:
+            // optional `<` ONLY when drilled down from Files explorer, filename, metadata + deduplicated
+            // relative directory subtitle, and Close `×`. Zero edit/copy/wrap/follow/quote/refresh clutter!
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: OrbitSpacing.sm) {
+                    if openedFromExplorer {
                         Button {
-                            inFileSearch = ""
-                            activeMatchCursor = 0
+                            OrbitHaptics.trigger(.selection)
+                            openedFromExplorer = false
+                            store.activeWorkspaceFileLine = nil
+                            store.activeWorkspaceFileEndLine = nil
+                            store.activeWorkspaceFilePath = nil
                         } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(palette.fgMuted)
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(palette.fgPrimary)
+                                .frame(width: 32, height: 32)
+                                .background(palette.subtleFill, in: Circle())
+                                .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(OrbitL10n.tr("Back to Files"))
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(basename.isEmpty ? path : basename)
+                            .font(OrbitTypography.subhead(.semibold))
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+
+                        if isReady, let file {
+                            Text(headerMetaBadge(for: file))
+                                .font(OrbitTypography.code(.regular))
+                                .foregroundStyle(palette.fgMuted)
+                                .lineLimit(1)
+                        } else if hasParentDir {
+                            Text(Self.middleEllipsizePath(Self.parentDirectoryPath(path), maxChars: 48))
+                                .font(OrbitTypography.code(.regular))
+                                .foregroundStyle(palette.fgMuted)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: OrbitSpacing.xs)
+
+                    if let onClose {
+                        Button {
+                            OrbitHaptics.trigger(.selection)
+                            onClose()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(palette.fgSecondary)
+                                .frame(width: 32, height: 32)
+                                .background(palette.subtleFill, in: Circle())
+                                .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(OrbitL10n.tr("Close"))
                     }
                 }
-                .padding(.horizontal, 10)
-                .frame(height: 32)
-                .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .padding(.horizontal, OrbitSpacing.lg)
-                .padding(.bottom, 6)
+
+                // Deduplicated relative directory subtitle shown only alongside metadata badge
+                if isReady && hasParentDir {
+                    Text(Self.middleEllipsizePath(Self.parentDirectoryPath(path), maxChars: 56))
+                        .font(OrbitTypography.code(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                        .lineLimit(1)
+                        .padding(.leading, openedFromExplorer ? 44 : 0)
+                }
+
+                // Optional Preview / Source segmented toggle SOLELY for Markdown and SVG (H-38)
+                if isReady && (isMarkdown || isSvg) {
+                    Picker(
+                        OrbitL10n.tr("View Mode"),
+                        selection: Binding<PreviewContentMode>(
+                            get: {
+                                let previewOn = isMarkdown ? showMarkdownPreview : showSvgPreview
+                                return previewOn ? .preview : .source
+                            },
+                            set: { next in
+                                OrbitHaptics.trigger(.selection)
+                                if isMarkdown {
+                                    showMarkdownPreview = (next == .preview)
+                                } else {
+                                    showSvgPreview = (next == .preview)
+                                }
+                            }
+                        )
+                    ) {
+                        Text(OrbitL10n.tr("Preview")).tag(PreviewContentMode.preview)
+                        Text(OrbitL10n.tr("Source")).tag(PreviewContentMode.source)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.top, OrbitSpacing.xs)
+                }
             }
+            .padding(.horizontal, OrbitSpacing.lg)
+            .padding(.top, OrbitSpacing.sm)
+            .padding(.bottom, OrbitSpacing.sm)
+            .background(palette.canvas)
 
             OrbitHairline()
 
-            if store.workspaceFileLoadingPath == path && file == nil {
+            // Main content surface
+            if isLoadingFile && file == nil {
                 VStack(spacing: OrbitSpacing.sm) {
-                    OrbitSpinnerRingView(color: palette.primary, size: 18)
-                    Text("Loading \(OrbitFormatters.shortPath(path))…")
+                    OrbitSpinnerRingView(color: palette.fgSecondary, size: 18)
+                    Text(OrbitL10n.fmt("Loading %@…", basename.isEmpty ? path : basename))
                         .font(OrbitTypography.meta(.regular))
                         .foregroundStyle(palette.fgMuted)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let err = store.workspaceFileError, file == nil {
+            } else if let err = fileErrorMessage, file == nil {
                 VStack(spacing: OrbitSpacing.sm) {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.system(size: 22))
@@ -532,43 +806,67 @@ struct WorkspaceFilesPanel: View {
                         .font(OrbitTypography.subhead(.regular))
                         .foregroundStyle(palette.fgSecondary)
                         .multilineTextAlignment(.center)
-                    Button("Retry") {
-                        store.loadWorkspaceFile(path: path, forceRefresh: true)
+                    Button(OrbitL10n.tr("Retry")) {
+                        triggerFreshOpen(path: path)
                     }
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.primary)
+                    .frame(minHeight: OrbitSpacing.hitTarget)
                 }
                 .padding(OrbitSpacing.xl)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let file {
-                if file.contentKind == "image",
-                   let decodedData = Data(base64Encoded: file.content, options: .ignoreUnknownCharacters),
-                   let uiImage = UIImage(data: decodedData) {
-                    ScrollView([.vertical, .horizontal], showsIndicators: true) {
-                        VStack(spacing: OrbitSpacing.md) {
-                            Image(uiImage: uiImage)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(maxWidth: .infinity)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            Text("\(OrbitFormatters.shortPath(file.path)) · \(ByteCountFormatter.string(fromByteCount: Int64(file.sizeBytes), countStyle: .file))")
+                if file.contentKind == "image" {
+                    if let uiImage = decodedPreviewImage {
+                        ScrollView(.vertical, showsIndicators: true) {
+                            VStack(spacing: OrbitSpacing.md) {
+                                Image(uiImage: uiImage)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(maxWidth: .infinity)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .strokeBorder(palette.hairline, lineWidth: 0.5)
+                                    )
+                            }
+                            .padding(OrbitSpacing.lg)
+                        }
+                    } else if isDecodingPreviewImage {
+                        VStack(spacing: OrbitSpacing.sm) {
+                            OrbitSpinnerRingView(color: palette.fgSecondary, size: 18)
+                            Text(OrbitL10n.fmt("Loading %@…", basename.isEmpty ? path : basename))
                                 .font(OrbitTypography.meta(.regular))
                                 .foregroundStyle(palette.fgMuted)
                         }
-                        .padding(OrbitSpacing.lg)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        VStack(spacing: OrbitSpacing.sm) {
+                            Image(systemName: "photo")
+                                .font(.system(size: 28, weight: .medium))
+                                .foregroundStyle(palette.fgMuted)
+                            Text(OrbitL10n.tr("Image preview unavailable"))
+                                .font(OrbitTypography.subhead(.semibold))
+                                .foregroundStyle(palette.fgPrimary)
+                            Text("\(OrbitPathLogic.basename(file.path)) · \(Self.formatBytes(file.sizeBytes))")
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.fgMuted)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(OrbitSpacing.xl)
                     }
                 } else if isSvg && showSvgPreview {
                     OrbitFileSvgPreviewCanvas(svg: file.content, isDark: palette.isDark)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if file.contentKind == "binary" {
+                } else if file.contentKind == "binary" || file.contentKind != "text" {
                     VStack(spacing: OrbitSpacing.sm) {
                         Image(systemName: "doc.zipper")
                             .font(.system(size: 28, weight: .medium))
                             .foregroundStyle(palette.fgMuted)
-                        Text("Binary file preview unavailable")
+                        Text(OrbitL10n.tr("Binary file preview unavailable"))
                             .font(OrbitTypography.subhead(.semibold))
                             .foregroundStyle(palette.fgPrimary)
-                        Text("\(OrbitFormatters.shortPath(file.path)) · \(ByteCountFormatter.string(fromByteCount: Int64(file.sizeBytes), countStyle: .file))")
+                        Text("\(OrbitPathLogic.basename(file.path)) · \(Self.formatBytes(file.sizeBytes))")
                             .font(OrbitTypography.meta(.regular))
                             .foregroundStyle(palette.fgMuted)
                     }
@@ -576,121 +874,798 @@ struct WorkspaceFilesPanel: View {
                     .padding(OrbitSpacing.xl)
                 } else if isMarkdown && showMarkdownPreview {
                     ScrollView(.vertical, showsIndicators: true) {
-                        let blocks = file.markdownBlocks.isEmpty
-                            ? parseMarkdownPreview(markdown: file.content, streaming: false)
-                            : file.markdownBlocks
-                        RichMarkdownView(blocks: blocks, fallbackText: file.content, workspaceCwd: store.activeCwd)
-                            .padding(.horizontal, OrbitSpacing.lg)
-                            .padding(.vertical, OrbitSpacing.md)
+                        VStack(alignment: .leading, spacing: OrbitSpacing.md) {
+                            let blocks = file.markdownBlocks.isEmpty
+                                ? parseMarkdownPreview(markdown: file.content, streaming: false)
+                                : file.markdownBlocks
+                            RichMarkdownView(
+                                blocks: blocks,
+                                fallbackText: file.content,
+                                workspaceCwd: file.cwd,
+                                onOpenFileLink: { target in
+                                    let resolved = OrbitPathLogic.resolveWorkspaceFilePath(target.path, rootCwd: file.cwd)
+                                    activeFocusStartLine = target.line
+                                    activeFocusEndLine = target.endLine ?? target.line
+                                    store.activeWorkspaceFileLine = target.line
+                                    store.activeWorkspaceFileEndLine = target.endLine ?? target.line
+                                    triggerFreshOpen(path: resolved, preferSourceForLineTarget: target.line != nil)
+                                    if store.activeWorkspaceFilePath != resolved {
+                                        store.activeWorkspaceFilePath = resolved
+                                    }
+                                }
+                            )
+                            if canLoadNextChunk {
+                                Color.clear
+                                    .frame(height: 1)
+                                    .onAppear {
+                                        Task { await loadNextFileChunk() }
+                                    }
+                            }
+                            if isLoadingNextChunk {
+                                HStack {
+                                    Spacer()
+                                    OrbitSpinnerRingView(color: palette.fgSecondary, size: 14)
+                                    Spacer()
+                                }
+                                .padding(.vertical, OrbitSpacing.sm)
+                            }
+                        }
+                        .padding(.horizontal, OrbitSpacing.lg)
+                        .padding(.vertical, OrbitSpacing.md)
                     }
                 } else {
-                    highlightedCodeScrollView(file: file, path: path, matchingLines: Set(matchingLineNumbers))
+                    // Virtualized full-file code viewer: ZERO "Load Full" / "Truncated" buttons!
+                    OrbitCodeTableView(
+                        model: codeModel,
+                        modelVersion: codeModelVersion,
+                        path: file.path,
+                        language: file.language,
+                        targetStartLine: activeFocusStartLine,
+                        targetEndLine: activeFocusEndLine ?? activeFocusStartLine,
+                        isLoadingNextChunk: isLoadingNextChunk,
+                        canLoadNextChunk: canLoadNextChunk,
+                        palette: palette,
+                        onRequestHighlightPage: { pageIdx, codeSlice, generation in
+                            Task {
+                                await highlightPageOnDemand(
+                                    pageIndex: pageIdx,
+                                    language: file.language,
+                                    codeSlice: codeSlice,
+                                    expectedGeneration: generation
+                                )
+                            }
+                        },
+                        onRequestNextChunk: {
+                            Task {
+                                await loadNextFileChunk()
+                            }
+                        },
+                        highlightGeneration: activeHighlightGeneration
+                    )
+                    .background(palette.code)
                 }
             }
         }
     }
 
-    private func computeMatchingLineNumbers(file: FfiWorkspaceFile?) -> [UInt32] {
-        let query = inFileSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !query.isEmpty, let file else { return [] }
-        if !file.highlightedLines.isEmpty {
-            return file.highlightedLines.compactMap { line in
-                let text = line.tokens.map(\.text).joined()
-                return text.lowercased().contains(query) ? line.lineNumber : nil
-            }
-        }
-        return file.content.components(separatedBy: .newlines).enumerated().compactMap { idx, text in
-            text.lowercased().contains(query) ? UInt32(idx + 1) : nil
+    // MARK: - Actions & Scoped Streaming Fetch (H-38, H-39, H-47)
+
+    private func openFileFromExplorer(path: String) {
+        OrbitHaptics.trigger(.selection)
+        openedFromExplorer = true
+        activeFocusStartLine = nil
+        activeFocusEndLine = nil
+        store.activeWorkspaceFileLine = nil
+        store.activeWorkspaceFileEndLine = nil
+        triggerFreshOpen(path: path)
+        if store.activeWorkspaceFilePath != path {
+            store.activeWorkspaceFilePath = path
         }
     }
 
-    private func stepSearchMatch(matches: [UInt32], delta: Int) {
-        guard !matches.isEmpty else { return }
-        let nextIdx = (activeMatchCursor + delta + matches.count) % matches.count
-        activeMatchCursor = nextIdx
-        store.activeWorkspaceFileLine = Int(matches[nextIdx])
-        store.hapticLight()
+    private func triggerFreshOpen(path: String, preferSourceForLineTarget: Bool = false) {
+        requestedTarget = currentTargetIdentity(for: path)
+        showMarkdownPreview = !preferSourceForLineTarget
+        showSvgPreview = !preferSourceForLineTarget
+        openNonce &+= 1
     }
 
-    private func highlightedCodeScrollView(file: FfiWorkspaceFile, path: String, matchingLines: Set<UInt32>) -> some View {
-        OrbitCodeTableView(
-            file: file,
+    private func resetPreviewState() {
+        loadGeneration &+= 1
+        activeHighlightGeneration &+= 1
+        activeFile = nil
+        loadedTarget = nil
+        requestedTarget = nil
+        decodedPreviewImage = nil
+        isDecodingPreviewImage = false
+        isLoadingFile = false
+        fileErrorMessage = nil
+        isLoadingNextChunk = false
+        loadedByteOffset = 0
+        chunkBinaryTailLocked = false
+        chunkSequenceLocked = false
+        etagAutoRetried = false
+        codeModel = OrbitVirtualCodeModel()
+        codeModelVersion &+= 1
+    }
+
+    private func pullRefreshExplorer() async {
+        OrbitHaptics.trigger(.selection)
+        store.refreshWorkspaceFiles()
+        try? await Task.sleep(nanoseconds: 180_000_000)
+    }
+
+    private func fetchFreshFile(path: String) async {
+        guard let scope = store.captureHostScope() else {
+            fileErrorMessage = OrbitL10n.tr("No host connected")
+            return
+        }
+        let cwd = store.activeCwd
+        let target = FileTargetIdentity(hostId: scope.hostId, cwd: cwd, path: path)
+
+        loadGeneration &+= 1
+        activeHighlightGeneration &+= 1
+        let expectedGen = loadGeneration
+
+        activeScope = scope
+        isLoadingFile = true
+        fileErrorMessage = nil
+        activeFile = nil
+        loadedTarget = nil
+        requestedTarget = target
+        decodedPreviewImage = nil
+        isDecodingPreviewImage = false
+        isLoadingNextChunk = false
+        loadedByteOffset = 0
+        chunkBinaryTailLocked = false
+        chunkSequenceLocked = false
+        etagAutoRetried = false
+        codeModel = OrbitVirtualCodeModel()
+        codeModelVersion &+= 1
+
+        let outcome = await store.readWorkspaceFileChunk(
+            hostId: scope.hostId,
+            cwd: cwd,
             path: path,
-            wrapLines: wrapCodeLines,
-            matchingLines: matchingLines,
-            targetLine: store.activeWorkspaceFileLine,
-            palette: palette,
-            onQuoteLine: { lineNo, content in
-                store.quoteFileLine(path: path, lineNumber: lineNo, content: content)
-            }
+            offsetBytes: 0,
+            maxBytes: Self.chunkSizeBytes,
+            expectedEtag: nil
         )
-        .background(palette.code)
+
+        guard expectedGen == loadGeneration, store.isScopeCurrent(scope) else {
+            return
+        }
+        isLoadingFile = false
+
+        switch outcome {
+        case .stale:
+            return
+        case let .failure(err):
+            fileErrorMessage = err
+            return
+        case let .success(fetched):
+            activeFile = fetched
+            loadedTarget = target
+            loadedByteOffset = fetched.nextOffsetBytes > 0
+                ? fetched.nextOffsetBytes
+                : UInt64(fetched.content.utf8.count)
+            if fetched.contentKind == "text" {
+                let freshModel = OrbitVirtualCodeModel()
+                freshModel.reset(
+                    content: fetched.content,
+                    initialHighlighted: fetched.highlightedLines
+                )
+                codeModel = freshModel
+                codeModelVersion &+= 1
+            } else if fetched.contentKind == "image" {
+                isDecodingPreviewImage = true
+                let base64 = fetched.content
+                let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+                    guard let data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters) else {
+                        return nil
+                    }
+                    return UIImage(data: data)
+                }.value
+                guard expectedGen == loadGeneration, store.isScopeCurrent(scope) else {
+                    return
+                }
+                decodedPreviewImage = decoded
+                isDecodingPreviewImage = false
+            }
+        }
     }
 
-    private func pillToggle(
-        label: String,
-        icon: String,
-        active: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button {
-            store.hapticLight()
-            action()
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.system(size: 11, weight: .medium))
-                Text(label)
-                    .font(OrbitTypography.meta(.medium))
-            }
-            .foregroundStyle(active ? palette.accentSky : palette.fgSecondary)
-            .padding(.horizontal, 10)
-            .frame(height: 28)
-            .background(active ? palette.accentSky.opacity(0.14) : palette.subtleFill, in: Capsule())
+    private func loadNextFileChunk() async {
+        guard canLoadNextChunk,
+              let current = activeFile,
+              let target = loadedTarget,
+              let scope = activeScope,
+              store.isScopeCurrent(scope) else {
+            return
         }
-        .buttonStyle(.plain)
+        let expectedGen = loadGeneration
+        let expectedEtag = (current.etag ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let offset = loadedByteOffset
+
+        isLoadingNextChunk = true
+        defer {
+            if expectedGen == loadGeneration {
+                isLoadingNextChunk = false
+            }
+        }
+
+        let outcome = await store.readWorkspaceFileChunk(
+            hostId: target.hostId,
+            cwd: target.cwd,
+            path: target.path,
+            offsetBytes: offset,
+            maxBytes: Self.chunkSizeBytes,
+            expectedEtag: expectedEtag
+        )
+
+        guard expectedGen == loadGeneration,
+              store.isScopeCurrent(scope),
+              let latest = activeFile else {
+            return
+        }
+
+        switch outcome {
+        case .stale, .failure:
+            return
+        case let .success(chunk):
+            let merged = OrbitWorkspaceFileChunkMerge.merge(
+                current: latest,
+                currentLoadedRawBytes: offset,
+                chunk: chunk,
+                expectedHostId: target.hostId,
+                expectedCwd: target.cwd,
+                expectedPath: target.path,
+                expectedEtag: expectedEtag
+            )
+            activeFile = merged.mergedView
+            loadedByteOffset = merged.nextLoadedRawBytes
+
+            if !merged.ok {
+                if merged.etagMismatch && !etagAutoRetried {
+                    etagAutoRetried = true
+                    triggerFreshOpen(path: target.path)
+                } else if merged.binaryTail {
+                    chunkBinaryTailLocked = true
+                } else {
+                    chunkSequenceLocked = true
+                }
+                return
+            }
+
+            if merged.mergedView.contentKind == "text" {
+                _ = codeModel.appendChunkContent(chunk.content)
+                codeModelVersion &+= 1
+            }
+        }
+    }
+
+    private func highlightPageOnDemand(
+        pageIndex: Int,
+        language: String,
+        codeSlice: String,
+        expectedGeneration: UInt64
+    ) async {
+        let lowerLang = language.lowercased()
+        guard lowerLang != "text", lowerLang != "plaintext", !codeSlice.isEmpty else {
+            codeModel.markPageHighlighted(pageIndex)
+            return
+        }
+        guard expectedGeneration == activeHighlightGeneration else { return }
+
+        let result = await store.highlightWorkspaceCode(
+            language: language,
+            code: codeSlice,
+            maxLines: UInt32(OrbitVirtualCodeModel.highlightPageLines),
+            plainLineNumbers: []
+        )
+
+        guard expectedGeneration == activeHighlightGeneration else { return }
+        if let result, !result.lines.isEmpty {
+            codeModel.applyHighlightedPage(pageIndex: pageIndex, lines: result.lines)
+        } else {
+            codeModel.markPageHighlighted(pageIndex)
+        }
+        codeModelVersion &+= 1
+    }
+
+    // MARK: - Formatting & Path Helpers
+
+    private func headerMetaBadge(for file: FfiWorkspaceFile) -> String {
+        let sizeStr = Self.formatBytes(file.sizeBytes)
+        if file.contentKind == "image" {
+            let ext = OrbitPathLogic.pathExtension(file.path).uppercased()
+            let label = ext.isEmpty ? "IMAGE" : ext
+            return "\(label) · \(sizeStr)"
+        }
+        if file.contentKind != "text" {
+            let label = (file.mimeType ?? file.contentKind).uppercased()
+            return "\(label) · \(sizeStr)"
+        }
+        let linesCount = codeModel.lineCount
+        if linesCount > 0 {
+            return "\(file.language) · \(sizeStr) · \(OrbitL10n.fmt("%d lines", linesCount))"
+        }
+        return "\(file.language) · \(sizeStr)"
+    }
+
+    private static func formatBytes(_ bytes: UInt64) -> String {
+        if bytes < 1024 {
+            return "\(bytes) B"
+        }
+        if bytes < 1024 * 1024 {
+            return String(format: "%.1f KB", Double(bytes) / 1024.0)
+        }
+        return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
+    }
+
+    private static func isHiddenOrNoisePath(_ relPath: String) -> Bool {
+        let parts = relPath.split(separator: "/").map(String.init)
+        for (idx, seg) in parts.enumerated() where !seg.isEmpty {
+            if hiddenNoiseDirs.contains(seg) {
+                return true
+            }
+            // Hide dot-directories (`.git`, `.sqlx`, `.github`), while keeping root dotfiles (`.gitignore`, `.env`) visible
+            if idx < parts.count - 1 && seg.hasPrefix(".") {
+                return true
+            }
+            if seg == ".DS_Store" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func parentDirectoryPath(_ path: String) -> String {
+        guard let slashIdx = path.lastIndex(of: "/") else { return "" }
+        return String(path[..<slashIdx])
+    }
+
+    private static func middleEllipsizePath(_ path: String, maxChars: Int) -> String {
+        guard path.count > maxChars else { return path }
+        let keepHead = max(8, (maxChars - 1) * 45 / 100)
+        let keepTail = max(8, maxChars - 1 - keepHead)
+        let head = path.prefix(keepHead)
+        let tail = path.suffix(keepTail)
+        return "\(head)…\(tail)"
     }
 }
 
+// MARK: - Chunk Merge Validator (Strict Parity with HarmonyOS `mergeWorkspaceFileChunk`)
+
+private enum OrbitWorkspaceFileChunkMerge {
+    struct Outcome {
+        let ok: Bool
+        let etagMismatch: Bool
+        let binaryTail: Bool
+        let mergedView: FfiWorkspaceFile
+        let nextLoadedRawBytes: UInt64
+    }
+
+    static func merge(
+        current: FfiWorkspaceFile,
+        currentLoadedRawBytes: UInt64,
+        chunk: FfiWorkspaceFile,
+        expectedHostId: String,
+        expectedCwd: String,
+        expectedPath: String,
+        expectedEtag: String
+    ) -> Outcome {
+        let cleanExpectedEtag = expectedEtag.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanChunkEtag = (chunk.etag ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if chunk.etagMismatch {
+            return Outcome(
+                ok: false,
+                etagMismatch: true,
+                binaryTail: false,
+                mergedView: lockedView(current, loadedRawBytes: currentLoadedRawBytes),
+                nextLoadedRawBytes: currentLoadedRawBytes
+            )
+        }
+
+        let sameTarget = chunk.hostId == expectedHostId
+            && chunk.cwd == expectedCwd
+            && chunk.path == expectedPath
+        let sameEtag = !cleanExpectedEtag.isEmpty && cleanChunkEtag == cleanExpectedEtag
+        let isText = chunk.contentKind == "text"
+        let totalSourceBytes = chunk.sizeBytes > 0 ? chunk.sizeBytes : current.sizeBytes
+        let strictForwardProgress = chunk.offsetBytes == currentLoadedRawBytes
+            && chunk.nextOffsetBytes > currentLoadedRawBytes
+            && chunk.nextOffsetBytes <= totalSourceBytes
+
+        guard sameTarget && sameEtag && isText && strictForwardProgress else {
+            return Outcome(
+                ok: false,
+                etagMismatch: !sameEtag && !cleanExpectedEtag.isEmpty && !cleanChunkEtag.isEmpty,
+                binaryTail: !isText,
+                mergedView: lockedView(current, loadedRawBytes: currentLoadedRawBytes),
+                nextLoadedRawBytes: currentLoadedRawBytes
+            )
+        }
+
+        let nextLoadedRawBytes = chunk.nextOffsetBytes
+        let isCompleteText = !chunk.truncated && nextLoadedRawBytes == totalSourceBytes
+        let merged = FfiWorkspaceFile(
+            hostId: current.hostId,
+            cwd: current.cwd,
+            path: current.path,
+            resolvedPath: current.resolvedPath,
+            language: current.language,
+            contentKind: "text",
+            mimeType: current.mimeType,
+            content: current.content + chunk.content,
+            sizeBytes: totalSourceBytes,
+            truncated: !isCompleteText,
+            etag: chunk.etag ?? current.etag,
+            mtimeUnixMs: chunk.mtimeUnixMs ?? current.mtimeUnixMs,
+            writable: false,
+            lineEnding: current.lineEnding,
+            highlightedLines: current.highlightedLines,
+            markdownBlocks: current.markdownBlocks,
+            offsetBytes: 0,
+            nextOffsetBytes: nextLoadedRawBytes,
+            etagMismatch: false,
+            highlightTruncated: current.highlightTruncated
+        )
+        return Outcome(
+            ok: true,
+            etagMismatch: false,
+            binaryTail: false,
+            mergedView: merged,
+            nextLoadedRawBytes: nextLoadedRawBytes
+        )
+    }
+
+    private static func lockedView(_ view: FfiWorkspaceFile, loadedRawBytes: UInt64) -> FfiWorkspaceFile {
+        FfiWorkspaceFile(
+            hostId: view.hostId,
+            cwd: view.cwd,
+            path: view.path,
+            resolvedPath: view.resolvedPath,
+            language: view.language,
+            contentKind: view.contentKind,
+            mimeType: view.mimeType,
+            content: view.content,
+            sizeBytes: view.sizeBytes,
+            truncated: true,
+            etag: view.etag,
+            mtimeUnixMs: view.mtimeUnixMs,
+            writable: false,
+            lineEnding: view.lineEnding,
+            highlightedLines: view.highlightedLines,
+            markdownBlocks: view.markdownBlocks,
+            offsetBytes: 0,
+            nextOffsetBytes: loadedRawBytes,
+            etagMismatch: view.etagMismatch,
+            highlightTruncated: view.highlightTruncated
+        )
+    }
+}
+
+// MARK: - Virtual Full-File Code Model (O(newChunk) Appends + 160-Line Highlight Paging, H-39)
+
+private final class OrbitVirtualCodeModel {
+    static let highlightPageLines: Int = 160
+    static let maxDisplayLineChars: Int = 2048
+    static let maxHighlightLineChars: Int = 4096
+    static let maxMeasuredLineChars: Int = 240
+
+    private(set) var rawLines: [String] = []
+    private(set) var maxLineChars: Int = 40
+    private(set) var endedWithNewline: Bool = false
+    private(set) var highlightedByIndex: [Int: [FfiHighlightedToken]] = [:]
+    private(set) var highlightedPages: Set<Int> = []
+    private(set) var inFlightPages: Set<Int> = []
+    private(set) var dirtyChunkIndices: Set<Int> = []
+    private(set) var structureRevision: UInt64 = 0
+
+    var lineCount: Int { rawLines.count }
+
+    func reset(content: String, initialHighlighted: [FfiHighlightedLine]) {
+        let split = Self.splitLines(content)
+        rawLines = split.lines
+        maxLineChars = split.maxLineChars
+        endedWithNewline = split.endedWithNewline
+        highlightedByIndex.removeAll(keepingCapacity: true)
+        highlightedPages.removeAll(keepingCapacity: true)
+        inFlightPages.removeAll(keepingCapacity: true)
+        dirtyChunkIndices.removeAll(keepingCapacity: true)
+
+        if !initialHighlighted.isEmpty && !rawLines.isEmpty {
+            var coveredCountsByPage: [Int: Int] = [:]
+            for hl in initialHighlighted {
+                let idx0 = Int(hl.lineNumber) - 1
+                if idx0 >= 0 && idx0 < rawLines.count {
+                    highlightedByIndex[idx0] = hl.tokens
+                    let pageIdx = idx0 / Self.highlightPageLines
+                    coveredCountsByPage[pageIdx, default: 0] += 1
+                }
+            }
+            for (pageIdx, count) in coveredCountsByPage {
+                let expected = min(Self.highlightPageLines, rawLines.count - pageIdx * Self.highlightPageLines)
+                if expected > 0 && count >= expected {
+                    highlightedPages.insert(pageIdx)
+                }
+            }
+        }
+        structureRevision &+= 1
+    }
+
+    /// Incrementally appends newly streamed chunk bytes in O(newChunk), stitching any split
+    /// final line (including CRLF split across chunk boundaries) without re-splitting prior lines.
+    @discardableResult
+    func appendChunkContent(_ chunkText: String) -> Int {
+        guard !chunkText.isEmpty else { return rawLines.count }
+        if rawLines.isEmpty {
+            reset(content: chunkText, initialHighlighted: [])
+            return rawLines.count
+        }
+
+        if !endedWithNewline {
+            let prevLastIdx = rawLines.count - 1
+            let stitchedSlice = rawLines[prevLastIdx] + chunkText
+            let tailSplit = Self.splitLines(stitchedSlice)
+            guard !tailSplit.lines.isEmpty else { return rawLines.count }
+
+            rawLines[prevLastIdx] = tailSplit.lines[0]
+            let lastPage = prevLastIdx / Self.highlightPageLines
+            highlightedPages.remove(lastPage)
+            inFlightPages.remove(lastPage)
+            highlightedByIndex.removeValue(forKey: prevLastIdx)
+            dirtyChunkIndices.insert(prevLastIdx / OrbitCodeTableView.Coordinator.chunkSize)
+
+            if tailSplit.lines.count > 1 {
+                rawLines.append(contentsOf: tailSplit.lines.dropFirst())
+            }
+            maxLineChars = max(maxLineChars, tailSplit.maxLineChars)
+            endedWithNewline = tailSplit.endedWithNewline
+        } else {
+            let tailSplit = Self.splitLines(chunkText)
+            rawLines.append(contentsOf: tailSplit.lines)
+            maxLineChars = max(maxLineChars, tailSplit.maxLineChars)
+            endedWithNewline = tailSplit.endedWithNewline
+        }
+
+        return rawLines.count
+    }
+
+    func uncoveredPages(firstLineIdx: Int, lastLineIdx: Int) -> [Int] {
+        guard !rawLines.isEmpty else { return [] }
+        let clampedStart = max(0, min(rawLines.count - 1, firstLineIdx))
+        let clampedEnd = max(clampedStart, min(rawLines.count - 1, lastLineIdx))
+        let firstPage = clampedStart / Self.highlightPageLines
+        let lastPage = clampedEnd / Self.highlightPageLines
+        var pages: [Int] = []
+        for p in firstPage...lastPage {
+            if !highlightedPages.contains(p) && !inFlightPages.contains(p) {
+                pages.append(p)
+            }
+        }
+        return pages
+    }
+
+    func markPageInFlight(_ pageIdx: Int) {
+        inFlightPages.insert(pageIdx)
+    }
+
+    func markPageHighlighted(_ pageIdx: Int) {
+        inFlightPages.remove(pageIdx)
+        highlightedPages.insert(pageIdx)
+    }
+
+    func buildPageCodeSlice(pageIdx: Int) -> String {
+        let start = pageIdx * Self.highlightPageLines
+        guard start >= 0 && start < rawLines.count else { return "" }
+        let end = min(rawLines.count, start + Self.highlightPageLines)
+        var parts: [String] = []
+        parts.reserveCapacity(end - start)
+        for idx in start..<end {
+            let raw = rawLines[idx]
+            if raw.count > Self.maxHighlightLineChars {
+                parts.append(String(raw.prefix(Self.maxDisplayLineChars)) + "…")
+            } else {
+                parts.append(raw)
+            }
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    func applyHighlightedPage(pageIndex: Int, lines: [FfiHighlightedLine]) {
+        inFlightPages.remove(pageIndex)
+        highlightedPages.insert(pageIndex)
+        let start = pageIndex * Self.highlightPageLines
+        let chunkSize = OrbitCodeTableView.Coordinator.chunkSize
+        for hl in lines {
+            let idx0 = start + (Int(hl.lineNumber) - 1)
+            guard idx0 >= 0 && idx0 < rawLines.count else { continue }
+            highlightedByIndex[idx0] = hl.tokens
+            dirtyChunkIndices.insert(idx0 / chunkSize)
+        }
+    }
+
+    func consumeDirtyChunks() -> Set<Int> {
+        let copy = dirtyChunkIndices
+        dirtyChunkIndices.removeAll(keepingCapacity: true)
+        return copy
+    }
+
+    private struct SplitMetrics {
+        let lines: [String]
+        let maxLineChars: Int
+        let endedWithNewline: Bool
+    }
+
+    private static func splitLines(_ content: String) -> SplitMetrics {
+        guard !content.isEmpty else {
+            return SplitMetrics(lines: [], maxLineChars: 40, endedWithNewline: false)
+        }
+        var lines: [String] = []
+        var maxChars = 40
+        var lineStart = content.startIndex
+        var idx = content.startIndex
+        var endedWithLF = false
+
+        while idx < content.endIndex {
+            if content[idx] == "\n" {
+                var lineEnd = idx
+                if lineEnd > lineStart {
+                    let prev = content.index(before: lineEnd)
+                    if content[prev] == "\r" {
+                        lineEnd = prev
+                    }
+                }
+                let slice = String(content[lineStart..<lineEnd])
+                let count = slice.count
+                if count > maxChars {
+                    maxChars = min(maxMeasuredLineChars, count)
+                }
+                lines.append(slice)
+                lineStart = content.index(after: idx)
+                endedWithLF = (lineStart == content.endIndex)
+            }
+            idx = content.index(after: idx)
+        }
+
+        if lineStart < content.endIndex {
+            let tail = String(content[lineStart..<content.endIndex])
+            let count = tail.count
+            if count > maxChars {
+                maxChars = min(maxMeasuredLineChars, count)
+            }
+            lines.append(tail)
+            endedWithLF = false
+        }
+
+        return SplitMetrics(lines: lines, maxLineChars: maxChars, endedWithNewline: endedWithLF)
+    }
+}
+
+// MARK: - Horizontal-Aware Scroll Container Preventing Sheet Top-Edge Dismiss Trap (H-35, H-39)
+
+private final class OrbitHorizontalCodeScrollView: UIScrollView {
+    let tableView: UITableView
+    private var desiredContentWidth: CGFloat = 340
+
+    override init(frame: CGRect) {
+        self.tableView = UITableView(frame: .zero, style: .plain)
+        super.init(frame: frame)
+
+        backgroundColor = .clear
+        showsHorizontalScrollIndicator = true
+        showsVerticalScrollIndicator = false
+        alwaysBounceVertical = false
+        alwaysBounceHorizontal = false
+        isDirectionalLockEnabled = true
+        contentInsetAdjustmentBehavior = .never
+
+        tableView.separatorStyle = .none
+        tableView.backgroundColor = .clear
+        tableView.showsVerticalScrollIndicator = true
+        tableView.showsHorizontalScrollIndicator = false
+        tableView.keyboardDismissMode = .interactive
+        tableView.isDirectionalLockEnabled = true
+        tableView.contentInset = UIEdgeInsets(top: 6, left: 0, bottom: 24, right: 0)
+
+        addSubview(tableView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func updateDesiredContentWidth(_ width: CGFloat) {
+        let clamped = max(bounds.width, width)
+        if abs(desiredContentWidth - clamped) >= 4 || abs(tableView.frame.width - clamped) >= 4 {
+            desiredContentWidth = clamped
+            setNeedsLayout()
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let viewportW = max(1, bounds.width)
+        let viewportH = max(1, bounds.height)
+        let targetW = max(viewportW, desiredContentWidth)
+        if abs(tableView.frame.width - targetW) >= 0.5 || abs(tableView.frame.height - viewportH) >= 0.5 {
+            tableView.frame = CGRect(x: 0, y: 0, width: targetW, height: viewportH)
+        }
+        if abs(contentSize.width - targetW) >= 0.5 || abs(contentSize.height - viewportH) >= 0.5 {
+            contentSize = CGSize(width: targetW, height: viewportH)
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        // Allow UISheetPresentationController to hand off top-edge downward drags smoothly (H-35)
+        var responder: UIResponder? = next
+        while let current = responder {
+            if let vc = current as? UIViewController, let sheet = vc.sheetPresentationController {
+                sheet.prefersScrollingExpandsWhenScrolledToEdge = false
+                break
+            }
+            responder = current.next
+        }
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === panGestureRecognizer, let pan = gestureRecognizer as? UIPanGestureRecognizer {
+            let velocity = pan.velocity(in: self)
+            // Reject predominantly vertical drags so UITableView & presenting sheet handle them exclusively (H-35)
+            if abs(velocity.y) >= abs(velocity.x) {
+                return false
+            }
+            // Also skip horizontal pan if content fits entirely inside viewport width
+            if contentSize.width <= bounds.width + 1 {
+                return false
+            }
+        }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
+}
+
+// MARK: - Virtualized Full-File Code UITableView (Zero "Load Full", Adaptive Gutter, On-Demand Syntect)
+
 private struct OrbitCodeTableView: UIViewRepresentable {
-    let file: FfiWorkspaceFile
+    let model: OrbitVirtualCodeModel
+    let modelVersion: UInt64
     let path: String
-    let wrapLines: Bool
-    let matchingLines: Set<UInt32>
-    let targetLine: Int?
+    let language: String
+    let targetStartLine: Int?
+    let targetEndLine: Int?
+    let isLoadingNextChunk: Bool
+    let canLoadNextChunk: Bool
     let palette: OrbitPalette
-    let onQuoteLine: (UInt32, String) -> Void
+    let onRequestHighlightPage: (Int, String, UInt64) -> Void
+    let onRequestNextChunk: () -> Void
+    let highlightGeneration: UInt64
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
 
-    func makeUIView(context: Context) -> UITableView {
-        let table = UITableView(frame: .zero, style: .plain)
-        table.separatorStyle = .none
-        table.backgroundColor = .clear
-        table.showsVerticalScrollIndicator = true
-        table.showsHorizontalScrollIndicator = false
-        table.keyboardDismissMode = .interactive
-        table.contentInset = UIEdgeInsets(top: 6, left: 0, bottom: 20, right: 0)
+    func makeUIView(context: Context) -> OrbitHorizontalCodeScrollView {
+        let container = OrbitHorizontalCodeScrollView(frame: .zero)
+        let table = container.tableView
         table.estimatedRowHeight = CGFloat(Coordinator.chunkSize) * Coordinator.fixedLineHeight
         table.rowHeight = UITableView.automaticDimension
         table.register(CodeChunkCell.self, forCellReuseIdentifier: CodeChunkCell.reuseId)
+        table.register(ChunkLoadingSpinnerCell.self, forCellReuseIdentifier: ChunkLoadingSpinnerCell.reuseId)
         table.dataSource = context.coordinator
         table.delegate = context.coordinator
 
-        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
-        tap.cancelsTouchesInView = false
-        table.addGestureRecognizer(tap)
-        context.coordinator.attachedTableView = table
-
-        context.coordinator.reloadDataIfNeeded(tableView: table, parent: self)
-        return table
+        context.coordinator.attachedContainer = container
+        context.coordinator.syncIfNeeded(container: container, parent: self)
+        return container
     }
 
-    func updateUIView(_ tableView: UITableView, context: Context) {
+    func updateUIView(_ uiView: OrbitHorizontalCodeScrollView, context: Context) {
         context.coordinator.parent = self
-        context.coordinator.reloadDataIfNeeded(tableView: tableView, parent: self)
+        context.coordinator.syncIfNeeded(container: uiView, parent: self)
     }
 
     final class Coordinator: NSObject, UITableViewDataSource, UITableViewDelegate {
@@ -698,27 +1673,32 @@ private struct OrbitCodeTableView: UIViewRepresentable {
         static let fixedLineHeight: CGFloat = 18.0
 
         var parent: OrbitCodeTableView
-        weak var attachedTableView: UITableView?
+        weak var attachedContainer: OrbitHorizontalCodeScrollView?
+
         private var lastPath: String = ""
-        private var lastContentHash: Int = 0
-        private var lastLineCount: Int = 0
+        private var lastStructureRevision: UInt64 = 0
+        private var lastRenderedLineCount: Int = 0
+        private var lastRenderedChunkCount: Int = 0
         private var lastIsDark: Bool = false
-        private var lastWrap: Bool = false
-        private var lastTargetLine: Int? = nil
-        private var lastMatchingLines: Set<UInt32> = []
-        private var rawLines: [String] = []
-        private let chunkAttrCache = NSCache<NSNumber, NSAttributedString>()
+        private var lastTargetStart: Int? = nil
+        private var lastTargetEnd: Int? = nil
+        private var lastLoadingSpinnerVisible: Bool = false
+        private var lastGutterDigits: Int = 4
+        private var highlightDebounceWorkItem: DispatchWorkItem? = nil
+
         private let unwrappedChunkCache = NSCache<NSNumber, UnwrappedChunkData>()
-        private var hasTruncatedFooter = false
 
         init(parent: OrbitCodeTableView) {
             self.parent = parent
-            chunkAttrCache.countLimit = 64
-            unwrappedChunkCache.countLimit = 64
+            unwrappedChunkCache.countLimit = 96
+        }
+
+        deinit {
+            highlightDebounceWorkItem?.cancel()
         }
 
         private var totalCodeRows: Int {
-            parent.file.highlightedLines.isEmpty ? rawLines.count : parent.file.highlightedLines.count
+            parent.model.lineCount
         }
 
         private var totalChunks: Int {
@@ -726,133 +1706,252 @@ private struct OrbitCodeTableView: UIViewRepresentable {
             return count == 0 ? 0 : (count + Self.chunkSize - 1) / Self.chunkSize
         }
 
-        func reloadDataIfNeeded(tableView: UITableView, parent: OrbitCodeTableView) {
-            let contentHash = parent.file.content.hashValue
-            let lineCount = !parent.file.highlightedLines.isEmpty
-                ? parent.file.highlightedLines.count
-                : (rawLines.isEmpty || lastPath != parent.path || lastContentHash != contentHash
-                    ? parent.file.content.components(separatedBy: .newlines).count
-                    : rawLines.count)
+        private var gutterDigits: Int {
+            max(4, String(max(1, totalCodeRows)).count)
+        }
 
-            let fileChanged = lastPath != parent.path
-                || lastContentHash != contentHash
+        private var computedContentWidth: CGFloat {
+            let gutterWidth = CGFloat(gutterDigits + 3) * 7.6
+            let codeWidth = CGFloat(parent.model.maxLineChars) * 7.6 + 32.0
+            return min(2600.0, gutterWidth + codeWidth)
+        }
+
+        func syncIfNeeded(container: OrbitHorizontalCodeScrollView, parent: OrbitCodeTableView) {
+            let tableView = container.tableView
+            container.updateDesiredContentWidth(computedContentWidth)
+
+            let currentGutterDigits = gutterDigits
+            let structureChanged = lastPath != parent.path
+                || lastStructureRevision != parent.model.structureRevision
                 || lastIsDark != parent.palette.isDark
-                || lastWrap != parent.wrapLines
-                || lastLineCount != lineCount
+                || lastGutterDigits != currentGutterDigits
 
-            let highlightChanged = lastMatchingLines != parent.matchingLines || lastTargetLine != parent.targetLine
+            let targetChanged = lastTargetStart != parent.targetStartLine
+                || lastTargetEnd != parent.targetEndLine
 
-            if fileChanged {
-                if parent.file.highlightedLines.isEmpty {
-                    rawLines = parent.file.content.components(separatedBy: .newlines)
-                } else {
-                    rawLines = []
-                }
-                chunkAttrCache.removeAllObjects()
+            let currentLineCount = totalCodeRows
+            let currentChunkCount = totalChunks
+            let spinnerVisible = parent.isLoadingNextChunk
+
+            if structureChanged {
+                let pathChanged = lastPath != parent.path
                 unwrappedChunkCache.removeAllObjects()
+                _ = parent.model.consumeDirtyChunks()
                 lastPath = parent.path
-                lastContentHash = contentHash
+                lastStructureRevision = parent.model.structureRevision
                 lastIsDark = parent.palette.isDark
-                lastWrap = parent.wrapLines
-                lastLineCount = !parent.file.highlightedLines.isEmpty ? parent.file.highlightedLines.count : rawLines.count
-                hasTruncatedFooter = parent.file.truncated
-                lastMatchingLines = parent.matchingLines
+                lastGutterDigits = currentGutterDigits
+                lastRenderedLineCount = currentLineCount
+                lastRenderedChunkCount = currentChunkCount
+                lastLoadingSpinnerVisible = spinnerVisible
+                // Always reset tracked jump target on fresh load/revision so same-path re-opens scroll to `#L`.
+                if pathChanged || structureChanged {
+                    lastTargetStart = nil
+                    lastTargetEnd = nil
+                }
                 tableView.reloadData()
-            } else if highlightChanged {
-                chunkAttrCache.removeAllObjects()
-                unwrappedChunkCache.removeAllObjects()
-                lastMatchingLines = parent.matchingLines
-                for indexPath in tableView.indexPathsForVisibleRows ?? [] {
-                    if let cell = tableView.cellForRow(at: indexPath) as? CodeChunkCell {
-                        configureCell(cell, chunkIndex: indexPath.row)
+
+                // Highlight initial visible window immediately if daemon didn't cover it
+                if currentLineCount > 0 {
+                    scheduleHighlightForRange(
+                        firstLineIdx: 0,
+                        lastLineIdx: min(currentLineCount - 1, OrbitVirtualCodeModel.highlightPageLines - 1),
+                        immediate: true
+                    )
+                }
+            } else {
+                // Handle incremental >2 MiB chunk append WITHOUT resetting scroll position!
+                let dirtyChunks = parent.model.consumeDirtyChunks()
+                for cIdx in dirtyChunks {
+                    unwrappedChunkCache.removeObject(forKey: NSNumber(value: cIdx))
+                }
+
+                if currentChunkCount > lastRenderedChunkCount || spinnerVisible != lastLoadingSpinnerVisible {
+                    // Refresh modified tail chunk + insert appended rows smoothly without jumping
+                    if lastRenderedChunkCount > 0 {
+                        unwrappedChunkCache.removeObject(forKey: NSNumber(value: lastRenderedChunkCount - 1))
                     }
+                    let savedOffset = tableView.contentOffset
+                    UIView.performWithoutAnimation {
+                        tableView.reloadData()
+                        tableView.layoutIfNeeded()
+                        tableView.setContentOffset(savedOffset, animated: false)
+                    }
+                    lastRenderedLineCount = currentLineCount
+                    lastRenderedChunkCount = currentChunkCount
+                    lastLoadingSpinnerVisible = spinnerVisible
+                } else if targetChanged {
+                    unwrappedChunkCache.removeAllObjects()
+                    reconfigureVisibleCells(in: tableView)
+                } else if !dirtyChunks.isEmpty {
+                    // In-place syntax highlight upgrade with ZERO reloadData and ZERO scroll jump!
+                    reconfigureVisibleCells(in: tableView, onlyChunks: dirtyChunks)
                 }
             }
 
-            if let target = parent.targetLine, target != lastTargetLine, target >= 1 {
-                lastTargetLine = target
-                let lineIndex = min(max(0, target - 1), max(0, totalCodeRows - 1))
-                let chunkIdx = lineIndex / Self.chunkSize
-                if totalChunks > 0 && chunkIdx < totalChunks {
-                    DispatchQueue.main.async {
-                        tableView.scrollToRow(at: IndexPath(row: chunkIdx, section: 0), at: .middle, animated: true)
+            if let target = parent.targetStartLine, target >= 1 {
+                if totalChunks > 0 && totalCodeRows > 0 && (target != lastTargetStart || parent.targetEndLine != lastTargetEnd) {
+                    let lineIndex = min(max(0, target - 1), max(0, totalCodeRows - 1))
+                    let chunkIdx = lineIndex / Self.chunkSize
+                    if chunkIdx >= 0 && chunkIdx < totalChunks {
+                        // Highlight landing window around `#L` immediately so jumped lines render colored right away
+                        scheduleHighlightForRange(
+                            firstLineIdx: max(0, lineIndex - 40),
+                            lastLineIdx: min(max(0, totalCodeRows - 1), lineIndex + 80),
+                            immediate: true
+                        )
+                        let expectedPath = parent.path
+                        let expectedStructureRev = parent.model.structureRevision
+                        let targetLineY = CGFloat(lineIndex) * Self.fixedLineHeight
+                        lastTargetStart = target
+                        lastTargetEnd = parent.targetEndLine
+                        DispatchQueue.main.async { [weak self, weak tableView] in
+                            guard let self,
+                                  let tableView,
+                                  self.lastPath == expectedPath,
+                                  self.lastStructureRevision == expectedStructureRev,
+                                  tableView.numberOfSections > 0,
+                                  chunkIdx >= 0,
+                                  chunkIdx < tableView.numberOfRows(inSection: 0) else { return }
+                            tableView.scrollToRow(at: IndexPath(row: chunkIdx, section: 0), at: .middle, animated: false)
+                            tableView.layoutIfNeeded()
+                            let viewportHeight = tableView.bounds.height
+                            let maxOffsetY = max(0, tableView.contentSize.height - viewportHeight)
+                            if viewportHeight > 0 && tableView.contentSize.height > 0 {
+                                let desiredY = min(max(0, targetLineY - viewportHeight * 0.35), maxOffsetY)
+                                tableView.setContentOffset(
+                                    CGPoint(x: tableView.contentOffset.x, y: desiredY),
+                                    animated: false
+                                )
+                            }
+                        }
                     }
                 }
-            } else if parent.targetLine == nil {
-                lastTargetLine = nil
+            } else {
+                lastTargetStart = nil
+                lastTargetEnd = nil
             }
         }
 
+        private func reconfigureVisibleCells(in tableView: UITableView, onlyChunks: Set<Int>? = nil) {
+            for indexPath in tableView.indexPathsForVisibleRows ?? [] {
+                guard indexPath.row < totalChunks else { continue }
+                if let onlyChunks, !onlyChunks.contains(indexPath.row) {
+                    continue
+                }
+                if let cell = tableView.cellForRow(at: indexPath) as? CodeChunkCell {
+                    let data = unwrappedChunk(chunkIndex: indexPath.row)
+                    cell.configure(data: data)
+                }
+            }
+        }
+
+        // MARK: - UITableViewDataSource / Delegate
+
         func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-            totalChunks + (hasTruncatedFooter ? 1 : 0)
+            totalChunks + (parent.isLoadingNextChunk ? 1 : 0)
         }
 
         func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
             if indexPath.row >= totalChunks {
-                return 40
-            }
-            if !parent.wrapLines {
-                let startIdx = indexPath.row * Self.chunkSize
-                let endIdx = min(totalCodeRows, startIdx + Self.chunkSize)
-                let linesInChunk = max(1, endIdx - startIdx)
-                return CGFloat(linesInChunk) * Self.fixedLineHeight
-            }
-            return UITableView.automaticDimension
-        }
-
-        func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-            guard let cell = tableView.dequeueReusableCell(withIdentifier: CodeChunkCell.reuseId, for: indexPath) as? CodeChunkCell else {
-                return UITableViewCell()
-            }
-            configureCell(cell, chunkIndex: indexPath.row)
-            return cell
-        }
-
-        @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
-            guard recognizer.state == .ended, let tableView = attachedTableView else { return }
-            let point = recognizer.location(in: tableView)
-            guard let indexPath = tableView.indexPathForRow(at: point),
-                  indexPath.row < totalChunks else {
-                return
+                return 36
             }
             let startIdx = indexPath.row * Self.chunkSize
             let endIdx = min(totalCodeRows, startIdx + Self.chunkSize)
             let linesInChunk = max(1, endIdx - startIdx)
-            let cellRect = tableView.rectForRow(at: indexPath)
-            let localY = max(0, point.y - cellRect.minY)
-            let lineOffset: Int
-            if !parent.wrapLines {
-                lineOffset = min(linesInChunk - 1, max(0, Int(localY / Self.fixedLineHeight)))
-            } else {
-                let fraction = localY / max(1, cellRect.height)
-                lineOffset = min(linesInChunk - 1, max(0, Int(fraction * CGFloat(linesInChunk))))
+            return CGFloat(linesInChunk) * Self.fixedLineHeight
+        }
+
+        func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+            if indexPath.row >= totalChunks {
+                guard let spinnerCell = tableView.dequeueReusableCell(
+                    withIdentifier: ChunkLoadingSpinnerCell.reuseId,
+                    for: indexPath
+                ) as? ChunkLoadingSpinnerCell else {
+                    return UITableViewCell()
+                }
+                spinnerCell.configure(tintColor: UIColor(parent.palette.fgMuted))
+                return spinnerCell
             }
-            let actualRow = startIdx + lineOffset
-            guard actualRow < totalCodeRows else { return }
-            if !parent.file.highlightedLines.isEmpty {
-                let line = parent.file.highlightedLines[actualRow]
-                parent.onQuoteLine(line.lineNumber, line.tokens.map(\.text).joined())
-            } else {
-                parent.onQuoteLine(UInt32(actualRow + 1), rawLines[actualRow])
+            guard let cell = tableView.dequeueReusableCell(
+                withIdentifier: CodeChunkCell.reuseId,
+                for: indexPath
+            ) as? CodeChunkCell else {
+                return UITableViewCell()
+            }
+            let data = unwrappedChunk(chunkIndex: indexPath.row)
+            cell.configure(data: data)
+            return cell
+        }
+
+        func tableView(_ tableView: UITableView, willDisplay cell: UITableViewCell, forRowAt indexPath: IndexPath) {
+            guard indexPath.row < totalChunks else { return }
+            let startLineIdx = indexPath.row * Self.chunkSize
+            let endLineIdx = min(max(0, totalCodeRows - 1), startLineIdx + Self.chunkSize - 1)
+            scheduleHighlightForRange(
+                firstLineIdx: max(0, startLineIdx - 40),
+                lastLineIdx: min(max(0, totalCodeRows - 1), endLineIdx + 80),
+                immediate: false
+            )
+            if parent.canLoadNextChunk && endLineIdx >= max(0, totalCodeRows - 80) {
+                parent.onRequestNextChunk()
             }
         }
 
-        private func configureCell(_ cell: CodeChunkCell, chunkIndex: Int) {
-            if chunkIndex >= totalChunks {
-                cell.configureFooter(
-                    text: "File truncated for preview (\(parent.file.sizeBytes) bytes total)",
-                    mutedColor: UIColor(parent.palette.fgMuted)
-                )
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            guard let tableView = scrollView as? UITableView,
+                  let visible = tableView.indexPathsForVisibleRows,
+                  let firstRow = visible.first?.row,
+                  let lastRow = visible.last?.row,
+                  totalCodeRows > 0 else {
                 return
             }
-            if parent.wrapLines {
-                let attributed = attributedChunk(chunkIndex: chunkIndex)
-                cell.configureWrapped(attributedChunk: attributed)
-            } else {
-                let data = unwrappedChunk(chunkIndex: chunkIndex)
-                cell.configureUnwrapped(data: data, mutedColor: UIColor(parent.palette.fgMuted))
+            let firstLineIdx = min(totalCodeRows - 1, firstRow * Self.chunkSize)
+            let lastLineIdx = min(totalCodeRows - 1, (lastRow + 1) * Self.chunkSize - 1)
+            scheduleHighlightForRange(
+                firstLineIdx: max(0, firstLineIdx - 40),
+                lastLineIdx: min(totalCodeRows - 1, lastLineIdx + 80),
+                immediate: false
+            )
+            if parent.canLoadNextChunk && lastLineIdx >= max(0, totalCodeRows - 80) {
+                parent.onRequestNextChunk()
             }
         }
+
+        private func scheduleHighlightForRange(firstLineIdx: Int, lastLineIdx: Int, immediate: Bool) {
+            let lowerLang = parent.language.lowercased()
+            guard lowerLang != "text", lowerLang != "plaintext", totalCodeRows > 0 else { return }
+
+            let uncovered = parent.model.uncoveredPages(firstLineIdx: firstLineIdx, lastLineIdx: lastLineIdx)
+            guard !uncovered.isEmpty else { return }
+
+            highlightDebounceWorkItem?.cancel()
+            let generation = parent.highlightGeneration
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.parent.highlightGeneration == generation else { return }
+                let stillUncovered = self.parent.model.uncoveredPages(
+                    firstLineIdx: firstLineIdx,
+                    lastLineIdx: lastLineIdx
+                )
+                for pageIdx in stillUncovered.prefix(2) {
+                    let slice = self.parent.model.buildPageCodeSlice(pageIdx: pageIdx)
+                    if slice.isEmpty {
+                        self.parent.model.markPageHighlighted(pageIdx)
+                        continue
+                    }
+                    self.parent.model.markPageInFlight(pageIdx)
+                    self.parent.onRequestHighlightPage(pageIdx, slice, generation)
+                }
+            }
+            highlightDebounceWorkItem = work
+            if immediate {
+                DispatchQueue.main.async(execute: work)
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.02, execute: work)
+            }
+        }
+
+        // MARK: - Chunk Rendering (Adaptive Gutter + Token Colors)
 
         private func unwrappedChunk(chunkIndex: Int) -> UnwrappedChunkData {
             let key = NSNumber(value: chunkIndex)
@@ -869,57 +1968,62 @@ private struct OrbitCodeTableView: UIViewRepresentable {
             let mutedInk = UIColor(parent.palette.fgMuted)
             let primaryAccentInk = UIColor(parent.palette.primary)
             let isDark = parent.palette.isDark
+            let digits = gutterDigits
 
             var lines: [UnwrappedCodeLine] = []
             lines.reserveCapacity(max(0, endIdx - startIdx))
-            var firstLineNo: UInt32 = 0
-            var lastLineNo: UInt32 = 0
+            var firstLineNo = 0
+            var lastLineNo = 0
 
             for row in startIdx..<endIdx {
-                let lineNo: UInt32 = !parent.file.highlightedLines.isEmpty
-                    ? parent.file.highlightedLines[row].lineNumber
-                    : UInt32(row + 1)
+                let lineNo = row + 1
                 if row == startIdx { firstLineNo = lineNo }
                 lastLineNo = lineNo
 
-                let isMatch = parent.matchingLines.contains(lineNo)
-                let isTarget = parent.targetLine.map { UInt32($0) == lineNo } ?? false
+                let isTarget: Bool = {
+                    guard let start = parent.targetStartLine, start >= 1 else { return false }
+                    let end = max(start, parent.targetEndLine ?? start)
+                    return lineNo >= start && lineNo <= end
+                }()
                 let rowBgColor: UIColor? = isTarget
-                    ? UIColor(parent.palette.primary.opacity(0.16))
-                    : (isMatch ? UIColor(parent.palette.warning.opacity(0.22)) : nil)
+                    ? UIColor(parent.palette.primary.opacity(0.14))
+                    : nil
 
                 let out = NSMutableAttributedString()
-                let gutterText = String(format: "%5d  ", Int(lineNo))
+                let numStr = String(lineNo)
+                let padCount = max(0, digits - numStr.count)
+                let gutterText = String(repeating: " ", count: padCount) + numStr + "  "
                 out.append(NSAttributedString(string: gutterText, attributes: [
                     .font: gutterFont,
                     .foregroundColor: isTarget ? primaryAccentInk : mutedInk
                 ]))
 
-                if !parent.file.highlightedLines.isEmpty {
-                    let tokens = parent.file.highlightedLines[row].tokens
-                    if tokens.isEmpty {
-                        out.append(NSAttributedString(string: " ", attributes: [
-                            .font: codeRegularFont,
-                            .foregroundColor: primaryInk
-                        ]))
-                    } else {
-                        for tok in tokens {
-                            let color = Self.readableInkColor(hex: tok.fgHex, isDark: isDark, fallback: primaryInk)
-                            var font = tok.bold ? codeBoldFont : codeRegularFont
-                            if tok.italic, let desc = font.fontDescriptor.withSymbolicTraits(
-                                tok.bold ? [.traitItalic, .traitBold] : [.traitItalic]
-                            ) {
-                                font = UIFont(descriptor: desc, size: 12.5)
-                            }
-                            out.append(NSAttributedString(string: tok.text, attributes: [
-                                .font: font,
-                                .foregroundColor: color
-                            ]))
+                if let tokens = parent.model.highlightedByIndex[row], !tokens.isEmpty {
+                    for tok in tokens {
+                        let preferredHex: String
+                        if !isDark, let lightHex = tok.lightFgHex, !lightHex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            preferredHex = lightHex
+                        } else {
+                            preferredHex = tok.fgHex
                         }
+                        let color = Self.readableInkColor(hex: preferredHex, isDark: isDark, fallback: primaryInk)
+                        var font = tok.bold ? codeBoldFont : codeRegularFont
+                        if tok.italic, let desc = font.fontDescriptor.withSymbolicTraits(
+                            tok.bold ? [.traitItalic, .traitBold] : [.traitItalic]
+                        ) {
+                            font = UIFont(descriptor: desc, size: 12.5)
+                        }
+                        out.append(NSAttributedString(string: tok.text, attributes: [
+                            .font: font,
+                            .foregroundColor: color
+                        ]))
                     }
                 } else {
-                    let text = rawLines[row]
-                    out.append(NSAttributedString(string: text.isEmpty ? " " : text, attributes: [
+                    let raw = parent.model.rawLines[row]
+                    let display = raw.count > OrbitVirtualCodeModel.maxDisplayLineChars
+                        ? String(raw.prefix(OrbitVirtualCodeModel.maxDisplayLineChars)) + "…"
+                        : raw
+                    out.append(NSAttributedString(string: display.isEmpty ? " " : display, attributes: [
                         .font: codeRegularFont,
                         .foregroundColor: primaryInk
                     ]))
@@ -935,102 +2039,6 @@ private struct OrbitCodeTableView: UIViewRepresentable {
             )
             unwrappedChunkCache.setObject(data, forKey: key)
             return data
-        }
-
-        private func attributedChunk(chunkIndex: Int) -> NSAttributedString {
-            let key = NSNumber(value: chunkIndex)
-            if let hit = chunkAttrCache.object(forKey: key) {
-                return hit
-            }
-
-            let startIdx = chunkIndex * Self.chunkSize
-            let endIdx = min(totalCodeRows, startIdx + Self.chunkSize)
-
-            let out = NSMutableAttributedString()
-            let codeRegularFont = UIFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
-            let codeBoldFont = UIFont.monospacedSystemFont(ofSize: 12.5, weight: .semibold)
-            let gutterFont = UIFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
-            let primaryInk = UIColor(parent.palette.fgPrimary)
-            let mutedInk = UIColor(parent.palette.fgMuted)
-            let primaryAccentInk = UIColor(parent.palette.primary)
-            let isDark = parent.palette.isDark
-
-            let paraStyle = NSMutableParagraphStyle()
-            paraStyle.minimumLineHeight = Self.fixedLineHeight
-            paraStyle.maximumLineHeight = Self.fixedLineHeight
-            paraStyle.lineBreakMode = parent.wrapLines ? .byWordWrapping : .byTruncatingTail
-
-            for row in startIdx..<endIdx {
-                if row > startIdx {
-                    out.append(NSAttributedString(string: "\n", attributes: [
-                        .font: codeRegularFont,
-                        .paragraphStyle: paraStyle
-                    ]))
-                }
-
-                let lineNo: UInt32 = !parent.file.highlightedLines.isEmpty
-                    ? parent.file.highlightedLines[row].lineNumber
-                    : UInt32(row + 1)
-
-                let isMatch = parent.matchingLines.contains(lineNo)
-                let isTarget = parent.targetLine.map { UInt32($0) == lineNo } ?? false
-                let rowBgColor: UIColor? = isTarget
-                    ? UIColor(parent.palette.primary.opacity(0.16))
-                    : (isMatch ? UIColor(parent.palette.warning.opacity(0.22)) : nil)
-
-                let gutterText = String(format: "%5d  ", Int(lineNo))
-                var gutterAttrs: [NSAttributedString.Key: Any] = [
-                    .font: gutterFont,
-                    .foregroundColor: isTarget ? primaryAccentInk : mutedInk,
-                    .paragraphStyle: paraStyle
-                ]
-                if let rowBgColor {
-                    gutterAttrs[.backgroundColor] = rowBgColor
-                }
-                out.append(NSAttributedString(string: gutterText, attributes: gutterAttrs))
-
-                if !parent.file.highlightedLines.isEmpty {
-                    let tokens = parent.file.highlightedLines[row].tokens
-                    if tokens.isEmpty {
-                        var attrs: [NSAttributedString.Key: Any] = [
-                            .font: codeRegularFont,
-                            .foregroundColor: primaryInk,
-                            .paragraphStyle: paraStyle
-                        ]
-                        if let rowBgColor { attrs[.backgroundColor] = rowBgColor }
-                        out.append(NSAttributedString(string: " ", attributes: attrs))
-                    } else {
-                        for tok in tokens {
-                            let color = Self.readableInkColor(hex: tok.fgHex, isDark: isDark, fallback: primaryInk)
-                            var font = tok.bold ? codeBoldFont : codeRegularFont
-                            if tok.italic, let desc = font.fontDescriptor.withSymbolicTraits(
-                                tok.bold ? [.traitItalic, .traitBold] : [.traitItalic]
-                            ) {
-                                font = UIFont(descriptor: desc, size: 12.5)
-                            }
-                            var attrs: [NSAttributedString.Key: Any] = [
-                                .font: font,
-                                .foregroundColor: color,
-                                .paragraphStyle: paraStyle
-                            ]
-                            if let rowBgColor { attrs[.backgroundColor] = rowBgColor }
-                            out.append(NSAttributedString(string: tok.text, attributes: attrs))
-                        }
-                    }
-                } else {
-                    let text = rawLines[row]
-                    var attrs: [NSAttributedString.Key: Any] = [
-                        .font: codeRegularFont,
-                        .foregroundColor: primaryInk,
-                        .paragraphStyle: paraStyle
-                    ]
-                    if let rowBgColor { attrs[.backgroundColor] = rowBgColor }
-                    out.append(NSAttributedString(string: text.isEmpty ? " " : text, attributes: attrs))
-                }
-            }
-
-            chunkAttrCache.setObject(out, forKey: key)
-            return out
         }
 
         private static func readableInkColor(hex: String, isDark: Bool, fallback: UIColor) -> UIColor {
@@ -1079,7 +2087,6 @@ private struct OrbitCodeTableView: UIViewRepresentable {
     private final class UnwrappedChunkView: UIView {
         private var lines: [UnwrappedCodeLine] = []
         private var lineHeight: CGFloat = 18.0
-        private var mutedColor: UIColor = .secondaryLabel
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -1093,10 +2100,9 @@ private struct OrbitCodeTableView: UIViewRepresentable {
             fatalError("init(coder:) has not been implemented")
         }
 
-        func configure(data: UnwrappedChunkData, mutedColor: UIColor) {
+        func configure(data: UnwrappedChunkData) {
             self.lines = data.lines
             self.lineHeight = data.lineHeight
-            self.mutedColor = mutedColor
             self.accessibilityLabel = data.accessibilityLabel
             setNeedsDisplay()
         }
@@ -1108,15 +2114,6 @@ private struct OrbitCodeTableView: UIViewRepresentable {
             guard minRow <= maxRow else { return }
 
             let horizontalPad: CGFloat = 10
-            let maxWidth = max(40, bounds.width - horizontalPad * 2)
-            let ellipsis = NSAttributedString(
-                string: "…",
-                attributes: [
-                    .font: UIFont.monospacedSystemFont(ofSize: 12.5, weight: .regular),
-                    .foregroundColor: mutedColor
-                ]
-            )
-            let truncToken = CTLineCreateWithAttributedString(ellipsis)
 
             for idx in minRow...maxRow {
                 let item = lines[idx]
@@ -1126,20 +2123,11 @@ private struct OrbitCodeTableView: UIViewRepresentable {
                     UIRectFill(CGRect(x: 0, y: rowY, width: bounds.width, height: lineHeight))
                 }
                 let fullLine = CTLineCreateWithAttributedString(item.attributedText)
-                let width = CTLineGetTypographicBounds(fullLine, nil, nil, nil)
-                let drawnLine: CTLine
-                if width > Double(maxWidth),
-                   let truncated = CTLineCreateTruncatedLine(fullLine, Double(maxWidth), .end, truncToken) {
-                    drawnLine = truncated
-                } else {
-                    drawnLine = fullLine
-                }
-
                 ctx.saveGState()
                 ctx.translateBy(x: horizontalPad, y: rowY + 13.5)
                 ctx.scaleBy(x: 1, y: -1)
                 ctx.textPosition = .zero
-                CTLineDraw(drawnLine, ctx)
+                CTLineDraw(fullLine, ctx)
                 ctx.restoreGState()
             }
         }
@@ -1147,7 +2135,6 @@ private struct OrbitCodeTableView: UIViewRepresentable {
 
     private final class CodeChunkCell: UITableViewCell {
         static let reuseId = "OrbitCodeChunkCell"
-        private let contentLabel = UILabel()
         private let unwrappedView = UnwrappedChunkView()
 
         override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
@@ -1156,22 +2143,10 @@ private struct OrbitCodeTableView: UIViewRepresentable {
             backgroundColor = .clear
             contentView.backgroundColor = .clear
 
-            contentLabel.translatesAutoresizingMaskIntoConstraints = false
-            contentLabel.numberOfLines = 0
-            contentLabel.lineBreakMode = .byWordWrapping
-            contentLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
             unwrappedView.translatesAutoresizingMaskIntoConstraints = false
-
-            contentView.addSubview(contentLabel)
             contentView.addSubview(unwrappedView)
 
             NSLayoutConstraint.activate([
-                contentLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 10),
-                contentLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -10),
-                contentLabel.topAnchor.constraint(equalTo: contentView.topAnchor),
-                contentLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
-
                 unwrappedView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
                 unwrappedView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
                 unwrappedView.topAnchor.constraint(equalTo: contentView.topAnchor),
@@ -1183,36 +2158,36 @@ private struct OrbitCodeTableView: UIViewRepresentable {
             fatalError("init(coder:) has not been implemented")
         }
 
-        func configureWrapped(attributedChunk: NSAttributedString) {
-            unwrappedView.isHidden = true
-            contentLabel.isHidden = false
-            contentLabel.numberOfLines = 0
-            contentLabel.lineBreakMode = .byWordWrapping
-            contentLabel.attributedText = attributedChunk
+        func configure(data: UnwrappedChunkData) {
+            unwrappedView.configure(data: data)
+        }
+    }
+
+    private final class ChunkLoadingSpinnerCell: UITableViewCell {
+        static let reuseId = "OrbitChunkLoadingSpinnerCell"
+        private let spinner = UIActivityIndicatorView(style: .medium)
+
+        override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+            super.init(style: style, reuseIdentifier: reuseIdentifier)
+            selectionStyle = .none
+            backgroundColor = .clear
             contentView.backgroundColor = .clear
+
+            spinner.translatesAutoresizingMaskIntoConstraints = false
+            contentView.addSubview(spinner)
+            NSLayoutConstraint.activate([
+                spinner.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
+                spinner.centerYAnchor.constraint(equalTo: contentView.centerYAnchor)
+            ])
         }
 
-        func configureUnwrapped(data: UnwrappedChunkData, mutedColor: UIColor) {
-            contentLabel.isHidden = true
-            contentLabel.attributedText = nil
-            unwrappedView.isHidden = false
-            unwrappedView.configure(data: data, mutedColor: mutedColor)
-            contentView.backgroundColor = .clear
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
         }
 
-        func configureFooter(text: String, mutedColor: UIColor) {
-            unwrappedView.isHidden = true
-            contentLabel.isHidden = false
-            contentLabel.numberOfLines = 0
-            contentLabel.lineBreakMode = .byWordWrapping
-            contentLabel.attributedText = NSAttributedString(
-                string: text,
-                attributes: [
-                    .font: UIFont.systemFont(ofSize: 11.5, weight: .regular),
-                    .foregroundColor: mutedColor
-                ]
-            )
-            contentView.backgroundColor = .clear
+        func configure(tintColor: UIColor) {
+            spinner.color = tintColor
+            spinner.startAnimating()
         }
     }
 }
@@ -1221,25 +2196,55 @@ private struct OrbitFileSvgPreviewCanvas: UIViewRepresentable {
     let svg: String
     let isDark: Bool
 
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        var lastLoadedHtml: String?
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            if navigationAction.navigationType == .other,
+               navigationAction.request.url == nil || navigationAction.request.url?.absoluteString == "about:blank" {
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
+        cfg.websiteDataStore = .nonPersistent()
         cfg.defaultWebpagePreferences.allowsContentJavaScript = false
         let web = WKWebView(frame: .zero, configuration: cfg)
+        web.navigationDelegate = context.coordinator
         web.isOpaque = false
         web.backgroundColor = .clear
         web.scrollView.backgroundColor = .clear
         web.scrollView.bouncesZoom = true
         web.scrollView.minimumZoomScale = 0.5
         web.scrollView.maximumZoomScale = 5.0
-        load(web)
+        loadIfNeeded(web, coordinator: context.coordinator)
         return web
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {
-        load(uiView)
+        loadIfNeeded(uiView, coordinator: context.coordinator)
     }
 
-    private func load(_ web: WKWebView) {
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.stopLoading()
+        uiView.navigationDelegate = nil
+        uiView.loadHTMLString("", baseURL: nil)
+        coordinator.lastLoadedHtml = nil
+    }
+
+    private func loadIfNeeded(_ web: WKWebView, coordinator: Coordinator) {
         let fgHex = isDark ? "#F4F4F5" : "#18181B"
         let html = """
         <!doctype html>
@@ -1247,6 +2252,8 @@ private struct OrbitFileSvgPreviewCanvas: UIViewRepresentable {
         <style>html,body{margin:0;padding:12px;background:transparent;color:\(fgHex);display:flex;align-items:center;justify-content:center;}svg{max-width:100%;height:auto;}</style>
         </head><body>\(svg)</body></html>
         """
+        guard coordinator.lastLoadedHtml != html else { return }
+        coordinator.lastLoadedHtml = html
         web.loadHTMLString(html, baseURL: nil)
     }
 }

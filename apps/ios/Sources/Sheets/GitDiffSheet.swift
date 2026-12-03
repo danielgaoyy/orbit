@@ -1,4 +1,7 @@
 import SwiftUI
+import UIKit
+
+// MARK: - Git Review Sheet & Inspector (H-41, H-47, H-35)
 
 struct GitDiffSheet: View {
     @ObservedObject var store: OrbitIosStore
@@ -24,7 +27,7 @@ struct GitDiffInspectorView: View {
             store: store,
             isModalSheet: false,
             onClose: {
-                withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
+                OrbitMotion.withResolvedAnimation(OrbitMotion.panel) {
                     store.isPadDiffInspectorVisible = false
                 }
             }
@@ -33,7 +36,7 @@ struct GitDiffInspectorView: View {
     }
 }
 
-// MARK: - Auto-Collapse Heuristics for Lockfiles & Generated Bindings
+// MARK: - Heuristics & Strict Typed-Filename Discard Gate
 
 private enum GitDiffHeuristics {
     static let lockfileNames: Set<String> = [
@@ -51,7 +54,7 @@ private enum GitDiffHeuristics {
     static func shouldAutoCollapse(path: String) -> Bool {
         let normalized = path.replacingOccurrences(of: "\\", with: "/")
         let lowerPath = normalized.lowercased()
-        let baseName = OrbitFormatters.shortPath(normalized).lowercased()
+        let baseName = OrbitPathLogic.basename(normalized).lowercased()
 
         if lockfileNames.contains(baseName) {
             return true
@@ -67,9 +70,33 @@ private enum GitDiffHeuristics {
         }
         return false
     }
+
+    /// Strict typed-filename confirmation gate for destructive `git discard` (H-41):
+    /// requires typing either the exact target path or its exact basename, strictly preserving
+    /// literal trailing whitespace (never trimming user input).
+    static func matchesDiscardConfirmation(targetPath: String, userInput: String) -> Bool {
+        guard !targetPath.isEmpty,
+              !userInput.isEmpty,
+              !targetPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        if userInput == targetPath {
+            return true
+        }
+        let base = exactBasename(targetPath)
+        return !base.isEmpty && userInput == base
+    }
+
+    static func exactBasename(_ path: String) -> String {
+        let normalized = path.replacingOccurrences(of: "\\", with: "/")
+        if let slashIdx = normalized.lastIndex(of: "/") {
+            return String(normalized[normalized.index(after: slashIdx)...])
+        }
+        return normalized
+    }
 }
 
-// MARK: - Shared Git Diff Workspace Panel (Modal Sheet & iPad 3rd-Column Inspector)
+// MARK: - Shared Git Review Workspace Panel
 
 private struct GitDiffWorkspacePanel: View {
     @ObservedObject var store: OrbitIosStore
@@ -78,13 +105,67 @@ private struct GitDiffWorkspacePanel: View {
     let onClose: () -> Void
 
     @Environment(\.orbitPalette) private var palette
+
+    // Scoped Git Review & Race-Guard State (H-41, H-47)
+    @State private var reviewGeneration: UInt64 = 0
+    @State private var activeScope: OrbitHostRequestScope? = nil
+    @State private var scopedCwd: String = ""
+    @State private var confirmedUnstagedReview: FfiGitReview? = nil
+    @State private var confirmedStagedReview: FfiGitReview? = nil
+    @State private var lastConfirmedCwdEpoch: UInt64 = 0
+    @State private var isLoadingDiff: Bool = false
+    @State private var isReverifyingDiff: Bool = false
+    @State private var diffUnverified: Bool = false
+
+    // Scoped Collab Metadata (PR, Stashes, Conflicts, Rebase)
+    @State private var scopedPrStatus: GitPrStatus? = nil
+    @State private var scopedStashes: [GitStashEntry] = []
+    @State private var scopedConflicts: [GitConflictFile] = []
+    @State private var scopedRebaseStatus: GitRebaseStatus? = nil
+    @State private var refreshTask: Task<Void, Never>? = nil
+
+    // Inline Panels (Zero Sheet-on-Sheet Stacking)
+    private enum ActiveInlinePanel: Equatable {
+        case commit
+        case push
+        case pr
+        case stash
+        case discard(path: String)
+    }
+
+    @State private var activePanel: ActiveInlinePanel? = nil
+    @State private var isMutating: Bool = false
+    @State private var localError: String? = nil
     @State private var expandedOverrides: [String: Bool] = [:]
-    @State private var isCommitSheetPresented: Bool = false
-    @State private var isPrSheetPresented: Bool = false
-    @State private var isStashSheetPresented: Bool = false
+
+    // Commit Form State
+    @State private var commitMessage: String = ""
+    @State private var commitAmend: Bool = false
+    @State private var isGeneratingCommitMsg: Bool = false
+
+    // Push Form State (H-41)
+    @State private var pushRemoteInput: String = ""
+    @State private var pushBranchInput: String = ""
+    @State private var pushSetUpstream: Bool = false
+
+    // PR Form State
+    @State private var prTitleInput: String = ""
+    @State private var prBodyInput: String = ""
+    @State private var prBaseBranch: String = "main"
+    @State private var prDraft: Bool = false
+
+    // Stash Form State
+    @State private var stashMessageInput: String = ""
+    @State private var stashIncludeUntracked: Bool = true
+    @State private var dropConfirmEntry: GitStashEntry? = nil
+
+    // Typed-Filename Discard State (H-41)
+    @State private var discardConfirmInput: String = ""
+    @State private var discardIncludeUntracked: Bool = false
+
+    // Branch Creation Alert
     @State private var isBranchAlertPresented: Bool = false
     @State private var newBranchName: String = ""
-    @State private var discardConfirmFilePath: String? = nil
 
     init(store: OrbitIosStore, isModalSheet: Bool, onClose: @escaping () -> Void) {
         self.store = store
@@ -93,12 +174,114 @@ private struct GitDiffWorkspacePanel: View {
         self.onClose = onClose
     }
 
-    private var review: FfiGitReview? {
-        store.gitReview
+    private var currentTargetHostId: String {
+        activeScope?.hostId ?? store.selectedHostId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private var currentTargetCwd: String {
+        scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+    }
+
+    private var matchedStoreGitReview: FfiGitReview? {
+        guard let review = store.gitReview,
+              !currentTargetHostId.isEmpty,
+              review.hostId == currentTargetHostId,
+              OrbitFormatters.arePathsEquivalent(review.cwd, currentTargetCwd) else {
+            return nil
+        }
+        return review
+    }
+
+    private var activeReview: FfiGitReview? {
+        switch store.gitReviewScope {
+        case .staged:
+            return confirmedStagedReview ?? confirmedUnstagedReview ?? matchedStoreGitReview
+        case .workingTree, .all:
+            return confirmedUnstagedReview ?? confirmedStagedReview ?? matchedStoreGitReview
+        }
     }
 
     private var effectiveDiffFiles: [FfiDiffFile] {
-        store.effectiveGitDiffFiles(for: store.gitReviewScope)
+        let unstaged = confirmedUnstagedReview
+        let staged = confirmedStagedReview
+
+        func syntheticEntry(for entry: FfiGitFileEntry) -> FfiDiffFile {
+            let label = entry.untracked
+                ? OrbitL10n.tr("Untracked file — stage or open in Files to preview")
+                : OrbitL10n.fmt("Changed file (%@)", entry.status)
+            return FfiDiffFile(
+                path: entry.path,
+                additions: entry.untracked ? 1 : 0,
+                deletions: 0,
+                lines: [
+                    FfiDiffLine(
+                        kind: .hunkHeader,
+                        oldLine: nil,
+                        newLine: nil,
+                        content: label
+                    )
+                ]
+            )
+        }
+
+        if unstaged == nil && staged == nil {
+            if matchedStoreGitReview != nil {
+                return store.effectiveGitDiffFiles(for: store.gitReviewScope)
+            }
+            return []
+        }
+
+        switch store.gitReviewScope {
+        case .staged:
+            let base = staged?.diffFiles ?? []
+            var seen = Set(base.map(\.path))
+            var merged = base
+            for entry in (staged?.changedFiles ?? unstaged?.changedFiles ?? []) where entry.staged && !seen.contains(entry.path) {
+                seen.insert(entry.path)
+                merged.append(syntheticEntry(for: entry))
+            }
+            return merged
+
+        case .workingTree:
+            let base = unstaged?.diffFiles ?? []
+            var seen = Set(base.map(\.path))
+            var merged = base
+            for entry in (unstaged?.changedFiles ?? staged?.changedFiles ?? []) where (!entry.staged || entry.untracked) && !seen.contains(entry.path) {
+                seen.insert(entry.path)
+                merged.append(syntheticEntry(for: entry))
+            }
+            return merged
+
+        case .all:
+            var mergedByPath: [String: FfiDiffFile] = [:]
+            var orderedPaths: [String] = []
+            for file in (unstaged?.diffFiles ?? []) {
+                mergedByPath[file.path] = file
+                orderedPaths.append(file.path)
+            }
+            for file in (staged?.diffFiles ?? []) {
+                if let existing = mergedByPath[file.path] {
+                    mergedByPath[file.path] = FfiDiffFile(
+                        path: file.path,
+                        additions: existing.additions + file.additions,
+                        deletions: existing.deletions + file.deletions,
+                        lines: existing.lines + file.lines
+                    )
+                } else {
+                    mergedByPath[file.path] = file
+                    orderedPaths.append(file.path)
+                }
+            }
+            for entry in (unstaged?.changedFiles ?? staged?.changedFiles ?? []) where mergedByPath[entry.path] == nil {
+                mergedByPath[entry.path] = syntheticEntry(for: entry)
+                orderedPaths.append(entry.path)
+            }
+            let out = orderedPaths.compactMap { mergedByPath[$0] }
+            if out.isEmpty, let sessionDiffs = store.agentStage?.sessionTurnDiffs, !sessionDiffs.isEmpty {
+                return sessionDiffs
+            }
+            return out
+        }
     }
 
     private var trimmedFilterQuery: String {
@@ -110,12 +293,22 @@ private struct GitDiffWorkspacePanel: View {
         guard !q.isEmpty else { return effectiveDiffFiles }
         return effectiveDiffFiles.filter { file in
             file.path.lowercased().contains(q)
-                || OrbitFormatters.shortPath(file.path).lowercased().contains(q)
+                || OrbitPathLogic.basename(file.path).lowercased().contains(q)
         }
     }
 
     private var areAnyFilteredFilesExpanded: Bool {
         filteredDiffFiles.contains(where: { isFileExpanded($0.path) })
+    }
+
+    private var totalChangedCount: Int {
+        max(effectiveDiffFiles.count, activeReview?.changedFiles.count ?? 0)
+    }
+
+    private var displayedError: String? {
+        if let err = localError, !err.isEmpty { return err }
+        if let err = store.gitWriteError, !err.isEmpty { return err }
+        return nil
     }
 
     private func isFileExpanded(_ path: String) -> Bool {
@@ -125,9 +318,14 @@ private struct GitDiffWorkspacePanel: View {
         return !GitDiffHeuristics.shouldAutoCollapse(path: path)
     }
 
+    private func isUntrackedPath(_ path: String) -> Bool {
+        let entries = activeReview?.changedFiles ?? []
+        return entries.contains(where: { $0.path == path && ($0.untracked || $0.status.contains("?")) })
+    }
+
     private func toggleAllFilteredFiles() {
-        store.hapticLight()
-        withAnimation(.easeInOut(duration: 0.18)) {
+        OrbitHaptics.trigger(.selection)
+        OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
             if areAnyFilteredFilesExpanded {
                 for file in filteredDiffFiles {
                     expandedOverrides[file.path] = false
@@ -150,121 +348,148 @@ private struct GitDiffWorkspacePanel: View {
             headerBar
             branchAndStagedControls
             gitWriteActionsBar
-            if let rebase = store.gitRebaseStatus, rebase.inProgress {
+
+            if let rebase = scopedRebaseStatus, rebase.inProgress {
                 rebaseProgressBanner(rebase)
             }
-            if !store.gitConflicts.isEmpty {
+            if !scopedConflicts.isEmpty {
                 conflictsBanner
             }
-            if let pr = store.gitPrStatus, pr.availability == .available, let num = pr.number {
+            if let pr = scopedPrStatus, pr.availability == .available, let num = pr.number {
                 openPrStatusBanner(pr, number: num)
             }
-            if let err = store.gitWriteError, !err.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(palette.danger)
-                    Text(err)
-                        .font(OrbitTypography.meta(.regular))
-                        .foregroundStyle(palette.danger)
-                        .lineLimit(2)
-                    Spacer()
-                    Button { store.gitWriteError = nil } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(palette.fgMuted)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, OrbitSpacing.lg)
-                .padding(.vertical, 6)
-                .background(palette.danger.opacity(0.08))
+            if let err = displayedError {
+                errorBanner(err)
             }
+
+            // Inline Collapsible Mutation Panels (Push / Discard / Commit / Stash / PR)
+            if let panel = activePanel {
+                inlineActionPanel(panel)
+                    .padding(.horizontal, OrbitSpacing.lg)
+                    .padding(.bottom, OrbitSpacing.sm)
+            }
+
             OrbitHairline()
             diffScrollBody
         }
         .onAppear {
-            store.refreshGitReview()
-            store.refreshGitWriteMetadata()
+            scopedCwd = store.activeCwd
+            activeScope = store.captureHostScope()
+            refreshTask?.cancel()
+            refreshTask = Task {
+                await refreshScopedGitReview(triggerRemote: true)
+                guard !Task.isCancelled else { return }
+                await refreshScopedCollabMetadata()
+            }
         }
-        .sheet(isPresented: $isCommitSheetPresented) {
-            GitCommitModalSheet(store: store)
-                .environment(\.orbitPalette, palette)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+        .onDisappear {
+            refreshTask?.cancel()
+            refreshTask = nil
         }
-        .sheet(isPresented: $isPrSheetPresented) {
-            GitCreatePrModalSheet(store: store)
-                .environment(\.orbitPalette, palette)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+        .onChange(of: store.hostSelectionEpoch) { _ in
+            // Strict cross-host isolation (H-47)
+            refreshTask?.cancel()
+            reviewGeneration &+= 1
+            activeScope = store.captureHostScope()
+            scopedCwd = store.activeCwd
+            confirmedUnstagedReview = nil
+            confirmedStagedReview = nil
+            lastConfirmedCwdEpoch = 0
+            scopedPrStatus = nil
+            scopedStashes = []
+            scopedConflicts = []
+            scopedRebaseStatus = nil
+            activePanel = nil
+            localError = nil
+            diffUnverified = false
+            isReverifyingDiff = false
+            refreshTask = Task {
+                await refreshScopedGitReview(triggerRemote: true)
+                guard !Task.isCancelled else { return }
+                await refreshScopedCollabMetadata()
+            }
         }
-        .sheet(isPresented: $isStashSheetPresented) {
-            GitStashManagerSheet(store: store)
-                .environment(\.orbitPalette, palette)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+        .onChange(of: store.activeCwd) { newCwd in
+            guard newCwd != scopedCwd else { return }
+            refreshTask?.cancel()
+            reviewGeneration &+= 1
+            scopedCwd = newCwd
+            confirmedUnstagedReview = nil
+            confirmedStagedReview = nil
+            lastConfirmedCwdEpoch = 0
+            scopedPrStatus = nil
+            scopedStashes = []
+            scopedConflicts = []
+            scopedRebaseStatus = nil
+            activePanel = nil
+            localError = nil
+            diffUnverified = false
+            refreshTask = Task {
+                await refreshScopedGitReview(triggerRemote: true)
+                guard !Task.isCancelled else { return }
+                await refreshScopedCollabMetadata()
+            }
         }
-        .alert("Create & Checkout Branch", isPresented: $isBranchAlertPresented) {
+        .onChange(of: store.gitReviewScope) { _ in
+            refreshTask?.cancel()
+            refreshTask = Task {
+                await refreshScopedGitReview(triggerRemote: true)
+            }
+        }
+        .alert(OrbitL10n.tr("Create & Checkout Branch"), isPresented: $isBranchAlertPresented) {
             TextField("feat/my-branch", text: $newBranchName)
-            Button("Create") {
+            Button(OrbitL10n.tr("Create")) {
                 let name = newBranchName.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !name.isEmpty {
-                    let safeName = name.replacingOccurrences(of: " ", with: "-")
+                    let sanitized = name
+                        .replacingOccurrences(of: " ", with: "-")
+                        .replacingOccurrences(of: "\n", with: "")
+                        .replacingOccurrences(of: "\r", with: "")
+                    let shellEscaped = sanitized.replacingOccurrences(of: "'", with: "'\\''")
                     onClose()
-                    store.runGitCommandInTerminal("git checkout -b '\(safeName)'")
+                    store.runGitCommandInTerminal("git checkout -b '\(shellEscaped)'")
                 }
                 newBranchName = ""
             }
             Button(OrbitL10n.tr("Cancel"), role: .cancel) { newBranchName = "" }
         }
         .confirmationDialog(
-            OrbitL10n.tr("Discard changes to this file?"),
+            OrbitL10n.tr("Drop this stash permanently?"),
             isPresented: Binding(
-                get: { discardConfirmFilePath != nil },
-                set: { if !$0 { discardConfirmFilePath = nil } }
+                get: { dropConfirmEntry != nil },
+                set: { if !$0 { dropConfirmEntry = nil } }
             ),
             titleVisibility: .visible
         ) {
-            if let path = discardConfirmFilePath {
-                Button(OrbitL10n.tr("Discard Changes"), role: .destructive) {
-                    discardConfirmFilePath = nil
-                    let escaped = path.replacingOccurrences(of: "'", with: "'\\''")
-                    store.runGitCommandInTerminal("git checkout -- '\(escaped)' || rm -f '\(escaped)'")
+            if let entry = dropConfirmEntry {
+                Button(OrbitL10n.tr("Drop Stash"), role: .destructive) {
+                    dropConfirmEntry = nil
+                    Task { await dropStashScoped(entry) }
                 }
             }
             Button(OrbitL10n.tr("Cancel"), role: .cancel) {
-                discardConfirmFilePath = nil
+                dropConfirmEntry = nil
             }
         } message: {
-            if let path = discardConfirmFilePath {
-                Text(OrbitFormatters.shortPath(path))
+            if let entry = dropConfirmEntry {
+                Text(entry.message.isEmpty ? entry.stashRef : "\(entry.stashRef): \(entry.message)")
             }
         }
     }
 
-    // MARK: - Header
+    // MARK: - Clean Single Header
 
     private var headerBar: some View {
         HStack(spacing: OrbitSpacing.sm) {
-            Text(OrbitL10n.tr("Git Diff"))
+            Text(OrbitL10n.tr("Git Review"))
                 .font(OrbitTypography.title)
                 .foregroundStyle(palette.fgPrimary)
 
-            Spacer()
-
-            Button {
-                store.hapticLight()
-                store.refreshGitReview()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(OrbitTypography.iconSmall)
-                    .foregroundStyle(palette.fgSecondary)
-                    .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
-                    .contentShape(Rectangle())
+            if isReverifyingDiff || isMutating {
+                OrbitSpinnerRingView(color: palette.fgSecondary, size: 13)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Refresh Git Diff")
+
+            Spacer()
 
             if isModalSheet {
                 Button(action: onClose) {
@@ -275,14 +500,14 @@ private struct GitDiffWorkspacePanel: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Close Git Diff")
+                .accessibilityLabel(OrbitL10n.tr("Close Git Review"))
             }
         }
         .padding(.horizontal, OrbitSpacing.lg)
-        .frame(height: 52)
+        .frame(height: 50)
     }
 
-    // MARK: - Branch + Ahead/Behind + Unstaged/Staged Segmented Toggle
+    // MARK: - Branch + Ahead/Behind + Scope Switcher + Filter
 
     private var branchAndStagedControls: some View {
         VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
@@ -292,7 +517,7 @@ private struct GitDiffWorkspacePanel: View {
                         .font(OrbitTypography.iconMicro)
                         .foregroundStyle(palette.primary)
 
-                    Text(review?.branch ?? store.activeGitBranch ?? "HEAD")
+                    Text(activeReview?.branch ?? store.activeGitBranch ?? "HEAD")
                         .font(OrbitTypography.code(.semibold))
                         .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
@@ -302,7 +527,7 @@ private struct GitDiffWorkspacePanel: View {
                 .background(palette.subtleFill)
                 .clipShape(Capsule())
 
-                if let ahead = review?.ahead, let behind = review?.behind, (ahead > 0 || behind > 0) {
+                if let ahead = activeReview?.ahead, let behind = activeReview?.behind, (ahead > 0 || behind > 0) {
                     HStack(spacing: OrbitSpacing.xs) {
                         if ahead > 0 {
                             Text("↑\(ahead)")
@@ -319,16 +544,17 @@ private struct GitDiffWorkspacePanel: View {
 
                 Spacer()
 
-                Text("Tap line to quote")
+                Text(OrbitL10n.fmt("%d files", effectiveDiffFiles.count))
                     .font(OrbitTypography.meta(.regular))
                     .foregroundStyle(palette.fgMuted)
-                    .lineLimit(1)
+                    .monospacedDigit()
             }
 
             // Segmented Unstaged / Staged / All Changes Toggle
             HStack(spacing: OrbitSpacing.xs) {
                 ForEach(OrbitGitReviewScope.allCases) { scope in
                     stagedSegmentButton(title: scope.label, isSelected: store.gitReviewScope == scope) {
+                        OrbitHaptics.trigger(.selection)
                         store.setGitReviewScope(scope)
                     }
                 }
@@ -341,7 +567,7 @@ private struct GitDiffWorkspacePanel: View {
                     .strokeBorder(palette.hairline, lineWidth: 0.5)
             )
 
-            // Instant File Filter + Collapse All / Expand Code Toggle
+            // File Filter + Collapse/Expand Toggle
             if !effectiveDiffFiles.isEmpty {
                 HStack(spacing: OrbitSpacing.sm) {
                     HStack(spacing: OrbitSpacing.sm) {
@@ -349,7 +575,7 @@ private struct GitDiffWorkspacePanel: View {
                             .font(OrbitTypography.iconSmall)
                             .foregroundStyle(palette.fgMuted)
 
-                        TextField("Filter modified files…", text: $store.diffFileFilterQuery)
+                        TextField(OrbitL10n.tr("Filter modified files…"), text: $store.diffFileFilterQuery)
                             .font(OrbitTypography.subhead(.regular))
                             .foregroundStyle(palette.fgPrimary)
                             .textInputAutocapitalization(.never)
@@ -357,20 +583,21 @@ private struct GitDiffWorkspacePanel: View {
 
                         if !store.diffFileFilterQuery.isEmpty {
                             Button {
-                                store.hapticLight()
+                                OrbitHaptics.trigger(.selection)
                                 store.diffFileFilterQuery = ""
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .font(OrbitTypography.iconSmall)
                                     .foregroundStyle(palette.fgMuted)
-                                    .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                                    .frame(width: 32, height: 32)
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("Clear Diff File Filter")
+                            .accessibilityLabel(OrbitL10n.tr("Clear Diff File Filter"))
                         }
                     }
                     .padding(.leading, OrbitSpacing.md)
+                    .padding(.trailing, OrbitSpacing.xs)
                     .frame(height: 36)
                     .background(palette.subtleFill)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -389,7 +616,7 @@ private struct GitDiffWorkspacePanel: View {
                                     : "rectangle.expand.vertical"
                             )
                             .font(OrbitTypography.iconMicro)
-                            Text(areAnyFilteredFilesExpanded ? "Collapse All" : "Expand Code")
+                            Text(areAnyFilteredFilesExpanded ? OrbitL10n.tr("Collapse") : OrbitL10n.tr("Expand"))
                                 .font(OrbitTypography.meta(.semibold))
                                 .lineLimit(1)
                         }
@@ -402,12 +629,10 @@ private struct GitDiffWorkspacePanel: View {
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .strokeBorder(palette.hairline, lineWidth: 0.5)
                         )
-                        .frame(minHeight: OrbitSpacing.hitTarget)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .fixedSize(horizontal: true, vertical: false)
-                    .accessibilityLabel(areAnyFilteredFilesExpanded ? "Collapse All Diff Files" : "Expand Modified Code Files")
                 }
             }
         }
@@ -424,89 +649,119 @@ private struct GitDiffWorkspacePanel: View {
             Text(title)
                 .font(OrbitTypography.subhead(isSelected ? .semibold : .medium))
                 .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgSecondary)
-                .frame(maxWidth: .infinity, minHeight: 38)
+                .frame(maxWidth: .infinity, minHeight: 36)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(isSelected ? palette.elevated : Color.clear)
                 )
-                .frame(minHeight: OrbitSpacing.hitTarget)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - Git Write Actions Bar (Stage, Commit, Push, Branch, Stash, Create PR)
+    // MARK: - Git Write Actions Strip (Stage/Unstage, Commit, Push, Stash, PR, Branch)
 
     private var gitWriteActionsBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let stashes = scopedStashes
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 if store.gitReviewScope == .staged {
-                    gitActionChip(OrbitL10n.tr("Unstage All"), icon: "minus.circle") {
-                        store.gitUnstage(paths: [], all: true)
+                    gitActionChip(OrbitL10n.tr("Unstage All"), icon: "minus.circle", active: false) {
+                        Task { await stageOrUnstageScoped(paths: [], all: true, unstage: true) }
                     }
+                    .disabled(totalChangedCount == 0)
                 } else {
-                    gitActionChip(OrbitL10n.tr("Stage All"), icon: "plus.circle") {
-                        store.gitStage(paths: [], all: true)
+                    gitActionChip(OrbitL10n.tr("Stage All"), icon: "plus.circle", active: false) {
+                        Task { await stageOrUnstageScoped(paths: [], all: true, unstage: false) }
+                    }
+                    .disabled(totalChangedCount == 0)
+                }
+
+                gitActionChip(
+                    OrbitL10n.tr("Commit"),
+                    icon: "checkmark.circle",
+                    active: activePanel == .commit
+                ) {
+                    togglePanel(.commit)
+                }
+
+                gitActionChip(
+                    OrbitL10n.tr("Push"),
+                    icon: "arrow.up.circle",
+                    active: activePanel == .push
+                ) {
+                    if activePanel != .push && pushBranchInput.isEmpty {
+                        pushBranchInput = activeReview?.branch ?? ""
+                    }
+                    togglePanel(.push)
+                }
+
+                gitActionChip(
+                    stashes.isEmpty ? OrbitL10n.tr("Stash") : "\(OrbitL10n.tr("Stash")) (\(stashes.count))",
+                    icon: "tray.and.arrow.down",
+                    active: activePanel == .stash
+                ) {
+                    togglePanel(.stash)
+                    if activePanel == .stash {
+                        Task { await refreshScopedCollabMetadata() }
                     }
                 }
 
-                gitActionChip(OrbitL10n.tr("Commit"), icon: "checkmark.circle", prominent: true) {
-                    isCommitSheetPresented = true
-                }
-
-                    gitActionChip(OrbitL10n.tr("Push"), icon: "arrow.up.circle") {
-                        onClose()
-                        store.runGitCommandInTerminal("git push")
-                    }
-
-                    Menu {
-                        Button(OrbitL10n.tr("New Branch…")) {
-                            isBranchAlertPresented = true
-                        }
-                        Button(OrbitL10n.tr("Checkout main")) {
-                            store.runGitCommandInTerminal("git checkout main")
-                        }
-                        Button(OrbitL10n.tr("Diff vs main")) {
-                            onClose()
-                            store.runGitCommandInTerminal("git --no-pager diff main...HEAD")
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "arrow.triangle.branch")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(OrbitL10n.tr("Branch"))
-                                .font(OrbitTypography.meta(.semibold))
-                        }
-                        .foregroundStyle(palette.fgPrimary)
-                        .padding(.horizontal, 11)
-                        .frame(minHeight: 36)
-                        .background(palette.subtleFill, in: Capsule())
-                        .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
-                        .frame(minHeight: OrbitSpacing.hitTarget)
-                        .contentShape(Rectangle())
-                    }
-
-                    gitActionChip(
-                        store.gitStashes.isEmpty ? OrbitL10n.tr("Stash") : "\(OrbitL10n.tr("Stash")) (\(store.gitStashes.count))",
-                        icon: "tray.and.arrow.down"
-                    ) {
-                        isStashSheetPresented = true
-                    }
-
-                    gitActionChip(OrbitL10n.tr("Create PR"), icon: "arrow.triangle.pull") {
-                        isPrSheetPresented = true
+                gitActionChip(
+                    OrbitL10n.tr("PR"),
+                    icon: "arrow.triangle.pull",
+                    active: activePanel == .pr
+                ) {
+                    togglePanel(.pr)
+                    if activePanel == .pr {
+                        Task { await refreshScopedCollabMetadata() }
                     }
                 }
-                .padding(.horizontal, OrbitSpacing.lg)
-                .padding(.bottom, OrbitSpacing.sm)
+
+                Menu {
+                    Button(OrbitL10n.tr("New Branch…")) {
+                        isBranchAlertPresented = true
+                    }
+                    Button(OrbitL10n.tr("Checkout main")) {
+                        store.runGitCommandInTerminal("git checkout main")
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text(OrbitL10n.tr("Branch"))
+                            .font(OrbitTypography.meta(.semibold))
+                    }
+                    .foregroundStyle(palette.fgPrimary)
+                    .padding(.horizontal, 11)
+                    .frame(minHeight: 34)
+                    .background(palette.subtleFill, in: Capsule())
+                    .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.5))
+                    .frame(minHeight: OrbitSpacing.hitTarget)
+                    .contentShape(Rectangle())
+                }
             }
-            .disabled(store.gitWriteBusy)
-            .opacity(store.gitWriteBusy ? 0.65 : 1.0)
+            .padding(.horizontal, OrbitSpacing.lg)
+            .padding(.bottom, OrbitSpacing.xs)
         }
+        .disabled(isMutating || store.gitWriteBusy)
+        .opacity((isMutating || store.gitWriteBusy) ? 0.65 : 1.0)
+    }
 
-    private func gitActionChip(_ title: String, icon: String, prominent: Bool = false, action: @escaping () -> Void) -> some View {
+    private func togglePanel(_ target: ActiveInlinePanel) {
+        OrbitHaptics.trigger(.selection)
+        OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
+            activePanel = (activePanel == target) ? nil : target
+        }
+    }
+
+    private func gitActionChip(
+        _ title: String,
+        icon: String,
+        active: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
         Button {
-            store.hapticLight()
             action()
         } label: {
             HStack(spacing: 5) {
@@ -515,17 +770,465 @@ private struct GitDiffWorkspacePanel: View {
                 Text(title)
                     .font(OrbitTypography.meta(.semibold))
             }
-            .foregroundStyle(prominent ? palette.onPrimary : palette.fgPrimary)
+            .foregroundStyle(active ? palette.onPrimary : palette.fgPrimary)
             .padding(.horizontal, 11)
-            .frame(minHeight: 36)
-            .background(prominent ? palette.primary : palette.subtleFill, in: Capsule())
+            .frame(minHeight: 34)
+            .background(active ? palette.primary : palette.subtleFill, in: Capsule())
             .overlay(
-                Capsule().strokeBorder(prominent ? Color.clear : palette.hairline, lineWidth: 0.5)
+                Capsule().strokeBorder(active ? Color.clear : palette.hairline, lineWidth: 0.5)
             )
             .frame(minHeight: OrbitSpacing.hitTarget)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    // MARK: - Inline Action Panels (Push, Typed-Filename Discard, Commit, Stash, PR)
+
+    @ViewBuilder
+    private func inlineActionPanel(_ panel: ActiveInlinePanel) -> some View {
+        switch panel {
+        case .push:
+            pushInlineCard
+        case let .discard(path):
+            discardConfirmationCard(targetPath: path)
+        case .commit:
+            commitInlineCard
+        case .stash:
+            stashInlineCard
+        case .pr:
+            prInlineCard
+        }
+    }
+
+    private var pushInlineCard: some View {
+        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+            HStack {
+                Text(OrbitL10n.tr("Push Commits"))
+                    .font(OrbitTypography.subhead(.semibold))
+                    .foregroundStyle(palette.fgPrimary)
+                Spacer()
+                Button {
+                    activePanel = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.fgMuted)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: OrbitSpacing.sm) {
+                TextField(OrbitL10n.tr("Remote (origin)"), text: $pushRemoteInput)
+                    .font(OrbitTypography.code(.regular))
+                    .foregroundStyle(palette.fgPrimary)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .padding(.horizontal, 10)
+                    .frame(height: 36)
+                    .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                TextField(OrbitL10n.tr("Branch (current)"), text: $pushBranchInput)
+                    .font(OrbitTypography.code(.regular))
+                    .foregroundStyle(palette.fgPrimary)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .padding(.horizontal, 10)
+                    .frame(height: 36)
+                    .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            HStack(spacing: OrbitSpacing.sm) {
+                Toggle(OrbitL10n.tr("Set upstream (-u)"), isOn: $pushSetUpstream)
+                    .font(OrbitTypography.meta(.medium))
+                    .foregroundStyle(palette.fgSecondary)
+                    .tint(palette.direct)
+
+                Button {
+                    Task { await runGitPushScoped() }
+                } label: {
+                    HStack(spacing: 5) {
+                        if isMutating {
+                            OrbitSpinnerRingView(color: palette.onPrimary, size: 12)
+                        }
+                        Text(OrbitL10n.tr("Push"))
+                            .font(OrbitTypography.meta(.semibold))
+                    }
+                    .foregroundStyle(palette.onPrimary)
+                    .padding(.horizontal, OrbitSpacing.md)
+                    .frame(height: 34)
+                    .background(palette.primary, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isMutating)
+            }
+        }
+        .padding(OrbitSpacing.md)
+        .orbitGroupedInsetCard(cornerRadius: 12)
+    }
+
+    private func discardConfirmationCard(targetPath: String) -> some View {
+        let expectedBase = GitDiffHeuristics.exactBasename(targetPath)
+        let matchesExact = GitDiffHeuristics.matchesDiscardConfirmation(
+            targetPath: targetPath,
+            userInput: discardConfirmInput
+        )
+
+        return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+            HStack(spacing: OrbitSpacing.xs) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.danger)
+                Text(OrbitL10n.tr("Discard Local Changes"))
+                    .font(OrbitTypography.subhead(.semibold))
+                    .foregroundStyle(palette.danger)
+                Spacer()
+            }
+
+            Text(OrbitL10n.fmt("Type \"%@\" (exact filename) to permanently discard changes to %@.", expectedBase, targetPath))
+                .font(OrbitTypography.meta(.regular))
+                .foregroundStyle(palette.fgPrimary)
+
+            TextField(expectedBase, text: $discardConfirmInput)
+                .font(OrbitTypography.code(.regular))
+                .foregroundStyle(palette.fgPrimary)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .padding(.horizontal, 10)
+                .frame(height: 38)
+                .background(palette.elevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(matchesExact ? palette.danger : palette.hairline, lineWidth: 1)
+                )
+
+            Toggle(OrbitL10n.tr("Delete untracked file"), isOn: $discardIncludeUntracked)
+                .font(OrbitTypography.meta(.medium))
+                .foregroundStyle(palette.fgSecondary)
+                .tint(palette.danger)
+
+            HStack(spacing: OrbitSpacing.sm) {
+                Spacer()
+                Button {
+                    activePanel = nil
+                    discardConfirmInput = ""
+                    discardIncludeUntracked = false
+                } label: {
+                    Text(OrbitL10n.tr("Cancel"))
+                        .font(OrbitTypography.meta(.medium))
+                        .foregroundStyle(palette.fgSecondary)
+                        .padding(.horizontal, OrbitSpacing.md)
+                        .frame(height: 34)
+                        .background(palette.elevated, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    Task {
+                        await runGitDiscardScoped(
+                            path: targetPath,
+                            includeUntracked: discardIncludeUntracked
+                        )
+                    }
+                } label: {
+                    Text(OrbitL10n.tr("Discard File"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, OrbitSpacing.md)
+                        .frame(height: 34)
+                        .background(
+                            (matchesExact && !isMutating) ? palette.danger : palette.danger.opacity(0.35),
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(!matchesExact || isMutating)
+            }
+        }
+        .padding(OrbitSpacing.md)
+        .background(palette.danger.opacity(palette.isDark ? 0.14 : 0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(palette.danger.opacity(0.35), lineWidth: 0.75)
+        )
+    }
+
+    private var commitInlineCard: some View {
+        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+            HStack {
+                Text(OrbitL10n.tr("Commit Changes"))
+                    .font(OrbitTypography.subhead(.semibold))
+                    .foregroundStyle(palette.fgPrimary)
+                Spacer()
+                Button {
+                    Task { await generateCommitMessageScoped() }
+                } label: {
+                    HStack(spacing: 4) {
+                        if isGeneratingCommitMsg {
+                            OrbitSpinnerRingView(color: palette.primary, size: 11)
+                        } else {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        Text(OrbitL10n.tr("Generate"))
+                            .font(OrbitTypography.meta(.semibold))
+                    }
+                    .foregroundStyle(palette.primary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .background(palette.subtleFill, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isGeneratingCommitMsg || isMutating)
+            }
+
+            TextEditor(text: $commitMessage)
+                .font(OrbitTypography.subhead(.regular))
+                .foregroundStyle(palette.fgPrimary)
+                .scrollContentBackground(.hidden)
+                .frame(minHeight: 72, maxHeight: 120)
+                .padding(8)
+                .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(palette.hairline, lineWidth: 0.5)
+                )
+
+            HStack(spacing: OrbitSpacing.sm) {
+                Toggle(OrbitL10n.tr("Amend"), isOn: $commitAmend)
+                    .font(OrbitTypography.meta(.medium))
+                    .foregroundStyle(palette.fgSecondary)
+                    .tint(palette.primary)
+
+                Button {
+                    Task { await runGitCommitScoped() }
+                } label: {
+                    Text(OrbitL10n.tr("Commit"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.onPrimary)
+                        .padding(.horizontal, OrbitSpacing.md)
+                        .frame(height: 34)
+                        .background(
+                            commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isMutating
+                                ? palette.fgMuted.opacity(0.4)
+                                : palette.primary,
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isMutating)
+            }
+        }
+        .padding(OrbitSpacing.md)
+        .orbitGroupedInsetCard(cornerRadius: 12)
+    }
+
+    private var stashInlineCard: some View {
+        let stashes = scopedStashes
+        return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+            HStack {
+                Text(OrbitL10n.tr("Stash"))
+                    .font(OrbitTypography.subhead(.semibold))
+                    .foregroundStyle(palette.fgPrimary)
+                Spacer()
+                Button {
+                    activePanel = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.fgMuted)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: OrbitSpacing.sm) {
+                TextField(OrbitL10n.tr("Optional stash message"), text: $stashMessageInput)
+                    .font(OrbitTypography.subhead(.regular))
+                    .foregroundStyle(palette.fgPrimary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 36)
+                    .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                Button {
+                    Task { await saveStashScoped() }
+                } label: {
+                    Text(OrbitL10n.tr("Save"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.onPrimary)
+                        .padding(.horizontal, OrbitSpacing.md)
+                        .frame(height: 34)
+                        .background(
+                            (totalChangedCount == 0 || isMutating) ? palette.fgMuted.opacity(0.4) : palette.primary,
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(totalChangedCount == 0 || isMutating)
+            }
+
+            Toggle(OrbitL10n.tr("Include untracked files"), isOn: $stashIncludeUntracked)
+                .font(OrbitTypography.meta(.medium))
+                .foregroundStyle(palette.fgSecondary)
+                .tint(palette.direct)
+
+            if !stashes.isEmpty {
+                OrbitHairline()
+                VStack(spacing: OrbitSpacing.xs) {
+                    ForEach(stashes.prefix(8), id: \.stashRef) { entry in
+                        HStack(spacing: OrbitSpacing.sm) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(entry.message.isEmpty ? entry.stashRef : entry.message)
+                                    .font(OrbitTypography.meta(.semibold))
+                                    .foregroundStyle(palette.fgPrimary)
+                                    .lineLimit(1)
+                                Text(
+                                    (entry.branch ?? "").isEmpty
+                                        ? entry.stashRef
+                                        : "\(entry.stashRef) · \(entry.branch ?? "")"
+                                )
+                                .font(OrbitTypography.code(.regular))
+                                .foregroundStyle(palette.fgMuted)
+                                .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            Button(OrbitL10n.tr("Pop")) {
+                                Task { await applyStashScoped(entry, pop: true) }
+                            }
+                            .font(OrbitTypography.meta(.semibold))
+                            .foregroundStyle(palette.primary)
+                            .buttonStyle(.plain)
+
+                            Button(OrbitL10n.tr("Apply")) {
+                                Task { await applyStashScoped(entry, pop: false) }
+                            }
+                            .font(OrbitTypography.meta(.medium))
+                            .foregroundStyle(palette.fgSecondary)
+                            .buttonStyle(.plain)
+
+                            Button {
+                                dropConfirmEntry = entry
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(palette.danger)
+                                    .frame(width: 28, height: 28)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(OrbitL10n.tr("Drop Stash"))
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+            } else {
+                Text(OrbitL10n.tr("No stashes in this repository."))
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(palette.fgMuted)
+            }
+        }
+        .padding(OrbitSpacing.md)
+        .orbitGroupedInsetCard(cornerRadius: 12)
+    }
+
+    private var prInlineCard: some View {
+        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+            HStack {
+                Text(OrbitL10n.tr("Create Pull Request"))
+                    .font(OrbitTypography.subhead(.semibold))
+                    .foregroundStyle(palette.fgPrimary)
+                Spacer()
+                Button {
+                    activePanel = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.fgMuted)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+            }
+
+            TextField(OrbitL10n.tr("PR title"), text: $prTitleInput)
+                .font(OrbitTypography.subhead(.regular))
+                .foregroundStyle(palette.fgPrimary)
+                .padding(.horizontal, 10)
+                .frame(height: 36)
+                .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            TextField(OrbitL10n.tr("Base branch (e.g. main)"), text: $prBaseBranch)
+                .font(OrbitTypography.code(.regular))
+                .foregroundStyle(palette.fgPrimary)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .padding(.horizontal, 10)
+                .frame(height: 36)
+                .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            TextEditor(text: $prBodyInput)
+                .font(OrbitTypography.meta(.regular))
+                .foregroundStyle(palette.fgPrimary)
+                .scrollContentBackground(.hidden)
+                .frame(minHeight: 64, maxHeight: 110)
+                .padding(8)
+                .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            HStack {
+                Toggle(OrbitL10n.tr("Draft PR"), isOn: $prDraft)
+                    .font(OrbitTypography.meta(.medium))
+                    .foregroundStyle(palette.fgSecondary)
+                    .tint(palette.primary)
+
+                Button {
+                    Task { await createPrScoped() }
+                } label: {
+                    Text(OrbitL10n.tr("Create PR"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.onPrimary)
+                        .padding(.horizontal, OrbitSpacing.md)
+                        .frame(height: 34)
+                        .background(
+                            prTitleInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isMutating
+                                ? palette.fgMuted.opacity(0.4)
+                                : palette.primary,
+                            in: Capsule()
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(prTitleInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isMutating)
+            }
+        }
+        .padding(OrbitSpacing.md)
+        .orbitGroupedInsetCard(cornerRadius: 12)
+    }
+
+    // MARK: - Status Banners
+
+    private func errorBanner(_ err: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11.5))
+                .foregroundStyle(palette.danger)
+            Text(err)
+                .font(OrbitTypography.meta(.regular))
+                .foregroundStyle(palette.danger)
+                .lineLimit(2)
+            Spacer()
+            Button {
+                localError = nil
+                store.gitWriteError = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(palette.fgMuted)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, OrbitSpacing.lg)
+        .padding(.vertical, 6)
+        .background(palette.danger.opacity(0.08))
     }
 
     private func openPrStatusBanner(_ pr: GitPrStatus, number: UInt64) -> some View {
@@ -541,20 +1244,16 @@ private struct GitDiffWorkspacePanel: View {
                     .lineLimit(1)
                 HStack(spacing: 6) {
                     if pr.passingChecks > 0 {
-                        Text("✓\(pr.passingChecks)")
-                            .foregroundStyle(palette.direct)
+                        Text("✓\(pr.passingChecks)").foregroundStyle(palette.direct)
                     }
                     if pr.failingChecks > 0 {
-                        Text("✕\(pr.failingChecks)")
-                            .foregroundStyle(palette.danger)
+                        Text("✕\(pr.failingChecks)").foregroundStyle(palette.danger)
                     }
                     if pr.pendingChecks > 0 {
-                        Text("•\(pr.pendingChecks)")
-                            .foregroundStyle(palette.warning)
+                        Text("•\(pr.pendingChecks)").foregroundStyle(palette.warning)
                     }
                     if let decision = pr.reviewDecision, !decision.isEmpty {
-                        Text(decision)
-                            .foregroundStyle(palette.fgMuted)
+                        Text(decision).foregroundStyle(palette.fgMuted)
                     }
                 }
                 .font(.system(size: 11, weight: .medium))
@@ -563,7 +1262,7 @@ private struct GitDiffWorkspacePanel: View {
             Spacer(minLength: 4)
 
             if let urlStr = pr.url, let url = URL(string: urlStr) {
-                Button("Open") {
+                Button(OrbitL10n.tr("Open")) {
                     UIApplication.shared.open(url)
                 }
                 .font(OrbitTypography.meta(.semibold))
@@ -585,13 +1284,13 @@ private struct GitDiffWorkspacePanel: View {
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.fgPrimary)
             Spacer()
-            Button(OrbitL10n.tr("Continue")) { store.performGitRebaseAction("continue") }
+            Button(OrbitL10n.tr("Continue")) { Task { await performRebaseActionScoped("continue") } }
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.direct)
-            Button(OrbitL10n.tr("Skip")) { store.performGitRebaseAction("skip") }
+            Button(OrbitL10n.tr("Skip")) { Task { await performRebaseActionScoped("skip") } }
                 .font(OrbitTypography.meta(.medium))
                 .foregroundStyle(palette.fgSecondary)
-            Button(OrbitL10n.tr("Abort")) { store.performGitRebaseAction("abort") }
+            Button(OrbitL10n.tr("Abort")) { Task { await performRebaseActionScoped("abort") } }
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.danger)
         }
@@ -601,23 +1300,30 @@ private struct GitDiffWorkspacePanel: View {
     }
 
     private var conflictsBanner: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("\(OrbitL10n.tr("Merge Conflicts")) (\(store.gitConflicts.count))")
+        let conflicts = scopedConflicts
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("\(OrbitL10n.tr("Merge Conflicts")) (\(conflicts.count))")
                 .font(OrbitTypography.meta(.semibold))
                 .foregroundStyle(palette.danger)
-            ForEach(store.gitConflicts.prefix(4), id: \.path) { file in
+            ForEach(conflicts.prefix(4), id: \.path) { file in
                 HStack(spacing: 6) {
-                    Text(OrbitFormatters.shortPath(file.path))
+                    Text(OrbitPathLogic.basename(file.path))
                         .font(OrbitTypography.code(.medium))
                         .foregroundStyle(palette.fgPrimary)
                         .lineLimit(1)
                     Spacer()
-                    Button(OrbitL10n.tr("Keep Ours")) { store.resolveGitConflict(file: file, resolution: .ours) }
-                        .font(.system(size: 11, weight: .semibold)).foregroundStyle(palette.accentSky)
-                    Button(OrbitL10n.tr("Keep Theirs")) { store.resolveGitConflict(file: file, resolution: .theirs) }
-                        .font(.system(size: 11, weight: .semibold)).foregroundStyle(palette.warning)
-                    Button(OrbitL10n.tr("Keep Both")) { store.resolveGitConflict(file: file, resolution: .both) }
-                        .font(.system(size: 11, weight: .medium)).foregroundStyle(palette.fgSecondary)
+                    Button(OrbitL10n.tr("Keep Ours")) {
+                        Task { await resolveConflictScoped(file: file, resolution: .ours) }
+                    }
+                    .font(.system(size: 11, weight: .semibold)).foregroundStyle(palette.accentSky)
+                    Button(OrbitL10n.tr("Keep Theirs")) {
+                        Task { await resolveConflictScoped(file: file, resolution: .theirs) }
+                    }
+                    .font(.system(size: 11, weight: .semibold)).foregroundStyle(palette.warning)
+                    Button(OrbitL10n.tr("Keep Both")) {
+                        Task { await resolveConflictScoped(file: file, resolution: .both) }
+                    }
+                    .font(.system(size: 11, weight: .medium)).foregroundStyle(palette.fgSecondary)
                 }
             }
         }
@@ -626,7 +1332,7 @@ private struct GitDiffWorkspacePanel: View {
         .background(palette.danger.opacity(0.08))
     }
 
-    // MARK: - Horizontal File Jump Pills & Virtualized Diff Stream
+    // MARK: - Virtualized Diff Stream
 
     private var diffScrollBody: some View {
         ScrollViewReader { proxy in
@@ -636,14 +1342,14 @@ private struct GitDiffWorkspacePanel: View {
                         HStack(spacing: OrbitSpacing.xs) {
                             ForEach(filteredDiffFiles, id: \.path) { file in
                                 Button {
-                                    store.hapticLight()
+                                    OrbitHaptics.trigger(.selection)
                                     expandedOverrides[file.path] = true
-                                    withAnimation(.easeInOut(duration: 0.22)) {
+                                    OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
                                         proxy.scrollTo("diff-file-\(file.path)", anchor: .top)
                                     }
                                 } label: {
                                     HStack(spacing: OrbitSpacing.xs) {
-                                        Text(OrbitFormatters.shortPath(file.path))
+                                        Text(OrbitPathLogic.basename(file.path))
                                             .font(OrbitTypography.code(.medium))
                                             .foregroundStyle(palette.fgPrimary)
                                             .lineLimit(1)
@@ -676,7 +1382,17 @@ private struct GitDiffWorkspacePanel: View {
                     OrbitHairline()
                 }
 
-                if effectiveDiffFiles.isEmpty {
+                if isLoadingDiff && effectiveDiffFiles.isEmpty {
+                    VStack(spacing: OrbitSpacing.sm) {
+                        OrbitSpinnerRingView(color: palette.fgSecondary, size: 18)
+                        Text(OrbitL10n.tr("Loading diff…"))
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if diffUnverified && effectiveDiffFiles.isEmpty {
+                    unverifiedDiffState
+                } else if effectiveDiffFiles.isEmpty {
                     cleanTreeZeroState
                 } else if filteredDiffFiles.isEmpty {
                     filteredZeroState
@@ -689,21 +1405,36 @@ private struct GitDiffWorkspacePanel: View {
                                     file: file,
                                     isExpanded: isFileExpanded(file.path),
                                     isAutoCollapsedKind: GitDiffHeuristics.shouldAutoCollapse(path: file.path),
+                                    isStagedScope: store.gitReviewScope == .staged,
                                     onToggleExpand: {
-                                        store.hapticLight()
-                                        withAnimation(.easeInOut(duration: 0.18)) {
+                                        OrbitHaptics.trigger(.selection)
+                                        OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
                                             expandedOverrides[file.path] = !isFileExpanded(file.path)
                                         }
                                     },
                                     onJumpToHunk: { hunkOffset in
-                                        store.hapticLight()
+                                        OrbitHaptics.trigger(.selection)
                                         expandedOverrides[file.path] = true
-                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                        OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
                                             proxy.scrollTo("diff-hunk-\(file.path)-\(hunkOffset)", anchor: .top)
                                         }
                                     },
-                                    onRequestDiscard: store.gitReviewScope == .workingTree ? {
-                                        discardConfirmFilePath = file.path
+                                    onStageToggle: {
+                                        Task {
+                                            await stageOrUnstageScoped(
+                                                paths: [file.path],
+                                                all: false,
+                                                unstage: store.gitReviewScope == .staged
+                                            )
+                                        }
+                                    },
+                                    onRequestDiscard: store.gitReviewScope != .staged ? {
+                                        OrbitHaptics.trigger(.warning)
+                                        discardConfirmInput = ""
+                                        discardIncludeUntracked = isUntrackedPath(file.path)
+                                        OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
+                                            activePanel = .discard(path: file.path)
+                                        }
                                     } : nil
                                 )
                                 .id("diff-file-\(file.path)")
@@ -712,7 +1443,9 @@ private struct GitDiffWorkspacePanel: View {
                         .padding(OrbitSpacing.lg)
                     }
                     .refreshable {
-                        await store.pullToRefreshGitDiff()
+                        OrbitHaptics.trigger(.selection)
+                        await refreshScopedGitReview(triggerRemote: true)
+                        await refreshScopedCollabMetadata()
                     }
                     .onAppear {
                         jumpToRequestedDiffFileIfNeeded(proxy: proxy)
@@ -729,11 +1462,41 @@ private struct GitDiffWorkspacePanel: View {
         guard let jump = store.jumpToDiffFilePath else { return }
         expandedOverrides[jump] = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-            withAnimation(.easeInOut(duration: 0.2)) {
+            OrbitMotion.withResolvedAnimation(OrbitMotion.ui) {
                 proxy.scrollTo("diff-file-\(jump)", anchor: .top)
             }
             store.jumpToDiffFilePath = nil
         }
+    }
+
+    private var unverifiedDiffState: some View {
+        VStack(spacing: OrbitSpacing.sm) {
+            Spacer()
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 24))
+                .foregroundStyle(palette.warning)
+            Text(OrbitL10n.tr("Diff could not be verified"))
+                .font(OrbitTypography.body(.medium))
+                .foregroundStyle(palette.fgPrimary)
+            Text(OrbitL10n.tr("Pull down or tap Retry to refresh git status from host."))
+                .font(OrbitTypography.subhead(.regular))
+                .foregroundStyle(palette.fgMuted)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, OrbitSpacing.xl)
+            Button {
+                Task { await refreshScopedGitReview(triggerRemote: true) }
+            } label: {
+                Text(OrbitL10n.tr("Retry"))
+                    .font(OrbitTypography.subhead(.semibold))
+                    .foregroundStyle(palette.onPrimary)
+                    .padding(.horizontal, OrbitSpacing.lg)
+                    .frame(height: 38)
+                    .background(palette.primary, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var filteredZeroState: some View {
@@ -742,20 +1505,20 @@ private struct GitDiffWorkspacePanel: View {
             Image(systemName: "magnifyingglass")
                 .font(OrbitTypography.title)
                 .foregroundStyle(palette.fgMuted)
-            Text("No matching files")
+            Text(OrbitL10n.tr("No matching files"))
                 .font(OrbitTypography.body(.medium))
                 .foregroundStyle(palette.fgPrimary)
-            Text("No modified files match \"\(trimmedFilterQuery)\".")
+            Text(OrbitL10n.fmt("No modified files match \"%@\".", trimmedFilterQuery))
                 .orbitSubheadStyle()
                 .foregroundStyle(palette.fgMuted)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, OrbitSpacing.xl)
 
             Button {
-                store.hapticLight()
+                OrbitHaptics.trigger(.selection)
                 store.diffFileFilterQuery = ""
             } label: {
-                Text("Clear Filter")
+                Text(OrbitL10n.tr("Clear Filter"))
                     .font(OrbitTypography.subhead(.semibold))
                     .foregroundStyle(palette.primary)
                     .padding(.horizontal, OrbitSpacing.md)
@@ -776,7 +1539,7 @@ private struct GitDiffWorkspacePanel: View {
                     Image(systemName: "checkmark.circle")
                         .font(OrbitTypography.title)
                         .foregroundStyle(palette.direct)
-                    Text("Working tree clean")
+                    Text(OrbitL10n.tr("Working tree clean"))
                         .font(OrbitTypography.body(.medium))
                         .foregroundStyle(palette.fgPrimary)
                     Text(cleanTreeSubtitle)
@@ -789,30 +1552,508 @@ private struct GitDiffWorkspacePanel: View {
                 .frame(minWidth: geo.size.width, minHeight: geo.size.height)
             }
             .refreshable {
-                await store.pullToRefreshGitDiff()
+                OrbitHaptics.trigger(.selection)
+                await refreshScopedGitReview(triggerRemote: true)
+                await refreshScopedCollabMetadata()
             }
         }
     }
 
     private var cleanTreeSubtitle: String {
-        let dir = OrbitFormatters.compactPath(store.activeCwd)
+        let dir = OrbitFormatters.compactPath(scopedCwd.isEmpty ? store.activeCwd : scopedCwd)
         switch store.gitReviewScope {
-        case .staged: return "No staged changes in \(dir)."
-        case .workingTree: return "No unstaged modifications in \(dir)."
-        case .all: return "No pending changes in \(dir)."
+        case .staged: return OrbitL10n.fmt("No staged changes in %@.", dir)
+        case .workingTree: return OrbitL10n.fmt("No unstaged modifications in %@.", dir)
+        case .all: return OrbitL10n.fmt("No pending changes in %@.", dir)
+        }
+    }
+
+    // MARK: - Scoped Race-Guarded Git Review Fetch & Mutations (H-41, H-47)
+
+    private func refreshScopedGitReview(triggerRemote: Bool) async {
+        guard let scope = store.captureHostScope() else { return }
+        let cwd = store.activeCwd
+        scopedCwd = cwd
+        activeScope = scope
+        reviewGeneration &+= 1
+        let expectedGen = reviewGeneration
+        let targetScope = store.gitReviewScope
+
+        if confirmedUnstagedReview == nil && confirmedStagedReview == nil {
+            isLoadingDiff = true
+        }
+        diffUnverified = false
+
+        defer {
+            if expectedGen == reviewGeneration {
+                isLoadingDiff = false
+                isReverifyingDiff = false
+            }
+        }
+
+        if triggerRemote {
+            _ = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+                core.fetchGitStatus(hostId: hid, cwd: cwd)
+                switch targetScope {
+                case .staged:
+                    core.fetchGitDiff(hostId: hid, cwd: cwd, path: nil, staged: true)
+                case .workingTree:
+                    core.fetchGitDiff(hostId: hid, cwd: cwd, path: nil, staged: false)
+                case .all:
+                    core.fetchGitDiff(hostId: hid, cwd: cwd, path: nil, staged: true)
+                    core.fetchGitDiff(hostId: hid, cwd: cwd, path: nil, staged: false)
+                }
+            }
+        }
+
+        // Bounded re-verification loop: guards `statusReverifyPending`, `diffInFlight`, and `cwdIdentityEpoch`
+        // so post-mutation diffs never flash blank or revert to stale snapshots.
+        for attempt in 0..<8 {
+            guard !Task.isCancelled, expectedGen == reviewGeneration, store.isScopeCurrent(scope) else { return }
+
+            let fetchUnstaged = (targetScope == .workingTree || targetScope == .all)
+            let fetchStaged = (targetScope == .staged || targetScope == .all)
+
+            var anyPending = false
+            var anyUnverifiedError = false
+
+            if fetchUnstaged {
+                let outcome = await store.fetchGitReviewForMode(
+                    hostId: scope.hostId,
+                    cwd: cwd,
+                    path: nil,
+                    staged: false
+                )
+                guard !Task.isCancelled, expectedGen == reviewGeneration, store.isScopeCurrent(scope) else { return }
+                if case let .success(snap) = outcome {
+                    let result = applyGuardedSnapshot(snap, staged: false)
+                    if result.pending { anyPending = true }
+                    if result.unverifiedError { anyUnverifiedError = true }
+                }
+            }
+
+            if fetchStaged {
+                let outcome = await store.fetchGitReviewForMode(
+                    hostId: scope.hostId,
+                    cwd: cwd,
+                    path: nil,
+                    staged: true
+                )
+                guard !Task.isCancelled, expectedGen == reviewGeneration, store.isScopeCurrent(scope) else { return }
+                if case let .success(snap) = outcome {
+                    let result = applyGuardedSnapshot(snap, staged: true)
+                    if result.pending { anyPending = true }
+                    if result.unverifiedError { anyUnverifiedError = true }
+                }
+            }
+
+            if !anyPending {
+                diffUnverified = anyUnverifiedError
+                return
+            }
+
+            isReverifyingDiff = true
+            if attempt < 7 {
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                guard !Task.isCancelled else { break }
+            }
+        }
+    }
+
+    private func applyGuardedSnapshot(_ snap: FfiGitReview, staged: Bool) -> (pending: Bool, unverifiedError: Bool) {
+        // Reject snapshots from older cwd epochs
+        if snap.cwdIdentityEpoch < lastConfirmedCwdEpoch {
+            return (pending: true, unverifiedError: false)
+        }
+        if snap.statusReverifyPending || snap.diffInFlight {
+            // Keep existing confirmed snapshot visible while host re-verifies diff
+            return (pending: true, unverifiedError: false)
+        }
+
+        let hasDiffError = snap.lastDiffErrorRevision > snap.diffRevision
+            || (snap.lastDiffErrorStatusRevision > 0 && snap.lastDiffErrorStatusRevision >= snap.statusRevision && snap.diffFiles.isEmpty && !snap.changedFiles.isEmpty)
+        if hasDiffError {
+            return (pending: false, unverifiedError: true)
+        }
+
+        lastConfirmedCwdEpoch = max(lastConfirmedCwdEpoch, snap.cwdIdentityEpoch)
+        if staged {
+            confirmedStagedReview = snap
+        } else {
+            confirmedUnstagedReview = snap
+        }
+        store.applyGitReviewSnapshot(snap, stagedHint: staged)
+        return (pending: false, unverifiedError: false)
+    }
+
+    private func refreshScopedCollabMetadata() async {
+        guard let scope = store.captureHostScope() else { return }
+        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        let outcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+            let pr = try? core.gitPrStatus(hostId: hid, cwd: cwd)
+            let stashes = (try? core.gitStashList(hostId: hid, cwd: cwd))?.entries ?? []
+            let conflicts = (try? core.gitConflicts(hostId: hid, cwd: cwd))?.files ?? []
+            let rebase = try? core.gitRebaseStatus(hostId: hid, cwd: cwd)
+            return (pr, stashes, conflicts, rebase)
+        }
+        guard store.isScopeCurrent(scope) else { return }
+        if case let .success(fetched) = outcome {
+            scopedPrStatus = fetched.0
+            scopedStashes = fetched.1
+            scopedConflicts = fetched.2
+            scopedRebaseStatus = fetched.3
+            store.gitPrStatus = fetched.0
+            store.gitStashes = fetched.1
+            store.gitConflicts = fetched.2
+            store.gitRebaseStatus = fetched.3
+        }
+    }
+
+    private func stageOrUnstageScoped(paths: [String], all: Bool, unstage: Bool) async {
+        guard !isMutating, let scope = store.captureHostScope() else { return }
+        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        isMutating = true
+        localError = nil
+        defer { isMutating = false }
+
+        let outcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+            if unstage {
+                _ = try core.gitUnstagePaths(hostId: hid, cwd: cwd, paths: paths, all: all)
+            } else {
+                _ = try core.gitStagePaths(hostId: hid, cwd: cwd, paths: paths, all: all)
+            }
+        }
+        switch outcome {
+        case .stale:
+            return
+        case let .failure(err):
+            localError = err
+            OrbitHaptics.trigger(.warning)
+        case .success:
+            OrbitHaptics.trigger(.selection)
+            await refreshScopedGitReview(triggerRemote: true)
+        }
+    }
+
+    private func runGitPushScoped() async {
+        guard !isMutating, let scope = store.captureHostScope() else { return }
+        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        let remote = pushRemoteInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let branch = pushBranchInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let setUpstream = pushSetUpstream
+
+        isMutating = true
+        localError = nil
+        defer { isMutating = false }
+
+        let outcome = await store.gitPush(
+            hostId: scope.hostId,
+            cwd: cwd,
+            remote: remote.isEmpty ? nil : remote,
+            branch: branch.isEmpty ? nil : branch,
+            setUpstream: setUpstream
+        )
+        switch outcome {
+        case .stale:
+            return
+        case let .failure(err):
+            localError = err
+            OrbitHaptics.trigger(.warning)
+        case let .success(res):
+            OrbitHaptics.trigger(.success)
+            store.showToast(OrbitL10n.fmt("Pushed %@ to %@", res.branch, res.remote))
+            activePanel = nil
+            await refreshScopedGitReview(triggerRemote: true)
+            await refreshScopedCollabMetadata()
+        }
+    }
+
+    private func runGitDiscardScoped(path: String, includeUntracked: Bool) async {
+        guard !isMutating, let scope = store.captureHostScope() else { return }
+        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+
+        isMutating = true
+        localError = nil
+        defer { isMutating = false }
+
+        let outcome = await store.gitDiscardFiles(
+            hostId: scope.hostId,
+            cwd: cwd,
+            paths: [path],
+            includeUntracked: includeUntracked
+        )
+        switch outcome {
+        case .stale:
+            return
+        case let .failure(err):
+            localError = err
+            OrbitHaptics.trigger(.warning)
+        case .success:
+            OrbitHaptics.trigger(.warning)
+            store.showToast(OrbitL10n.fmt("Discarded %@", GitDiffHeuristics.exactBasename(path)))
+            activePanel = nil
+            discardConfirmInput = ""
+            discardIncludeUntracked = false
+            await refreshScopedGitReview(triggerRemote: true)
+        }
+    }
+
+    private func generateCommitMessageScoped() async {
+        guard !isGeneratingCommitMsg, let scope = store.captureHostScope() else { return }
+        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        let beforeDraft = commitMessage
+        isGeneratingCommitMsg = true
+        localError = nil
+        defer { isGeneratingCommitMsg = false }
+
+        let outcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+            try core.gitGenerateCommitMessage(hostId: hid, cwd: cwd)
+        }
+        switch outcome {
+        case .stale:
+            return
+        case let .failure(err):
+            localError = err
+        case let .success(gen):
+            if commitMessage == beforeDraft {
+                commitMessage = gen.message
+            }
+            OrbitHaptics.trigger(.selection)
+        }
+    }
+
+    private func runGitCommitScoped() async {
+        let cleanMsg = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanMsg.isEmpty, !isMutating, let scope = store.captureHostScope() else { return }
+        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        let amend = commitAmend
+
+        isMutating = true
+        localError = nil
+        defer { isMutating = false }
+
+        let outcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+            try core.gitCommit(hostId: hid, cwd: cwd, message: cleanMsg, amend: amend)
+        }
+        switch outcome {
+        case .stale:
+            return
+        case let .failure(err):
+            localError = err
+            OrbitHaptics.trigger(.warning)
+        case let .success(res):
+            OrbitHaptics.trigger(.success)
+            store.showToast(OrbitL10n.fmt("Committed %@", res.shortSha))
+            commitMessage = ""
+            commitAmend = false
+            activePanel = nil
+            await refreshScopedGitReview(triggerRemote: true)
+            await refreshScopedCollabMetadata()
+        }
+    }
+
+    private func saveStashScoped() async {
+        guard !isMutating, let scope = store.captureHostScope() else { return }
+        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        let cleanMsg = stashMessageInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let includeUntracked = stashIncludeUntracked
+
+        isMutating = true
+        localError = nil
+        defer { isMutating = false }
+
+        let outcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+            _ = try core.gitStashSave(
+                hostId: hid,
+                cwd: cwd,
+                message: cleanMsg.isEmpty ? nil : cleanMsg,
+                includeUntracked: includeUntracked
+            )
+        }
+        switch outcome {
+        case .stale:
+            return
+        case let .failure(err):
+            localError = err
+            OrbitHaptics.trigger(.warning)
+        case .success:
+            OrbitHaptics.trigger(.success)
+            store.showToast(OrbitL10n.tr("Saved stash"))
+            stashMessageInput = ""
+            await refreshScopedGitReview(triggerRemote: true)
+            await refreshScopedCollabMetadata()
+        }
+    }
+
+    private func applyStashScoped(_ entry: GitStashEntry, pop: Bool) async {
+        guard !isMutating, let scope = store.captureHostScope() else { return }
+        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+
+        isMutating = true
+        localError = nil
+        defer { isMutating = false }
+
+        let outcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+            if pop {
+                _ = try core.gitStashPop(hostId: hid, cwd: cwd, stashRef: entry.stashRef, expectedOid: entry.oid)
+            } else {
+                _ = try core.gitStashApply(hostId: hid, cwd: cwd, stashRef: entry.stashRef, expectedOid: entry.oid)
+            }
+        }
+        switch outcome {
+        case .stale:
+            return
+        case let .failure(err):
+            localError = err
+            OrbitHaptics.trigger(.warning)
+        case .success:
+            OrbitHaptics.trigger(.success)
+            store.showToast(pop ? OrbitL10n.tr("Popped stash") : OrbitL10n.tr("Applied stash"))
+            await refreshScopedGitReview(triggerRemote: true)
+            await refreshScopedCollabMetadata()
+        }
+    }
+
+    private func dropStashScoped(_ entry: GitStashEntry) async {
+        guard !isMutating, let scope = store.captureHostScope() else { return }
+        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+
+        isMutating = true
+        localError = nil
+        defer { isMutating = false }
+
+        let outcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+            _ = try core.gitStashDrop(hostId: hid, cwd: cwd, stashRef: entry.stashRef, expectedOid: entry.oid)
+        }
+        switch outcome {
+        case .stale:
+            return
+        case let .failure(err):
+            localError = err
+            OrbitHaptics.trigger(.warning)
+        case .success:
+            OrbitHaptics.trigger(.action)
+            await refreshScopedCollabMetadata()
+        }
+    }
+
+    private func createPrScoped() async {
+        let cleanTitle = prTitleInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty, !isMutating, let scope = store.captureHostScope() else { return }
+        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        let cleanBase = prBaseBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = prBodyInput
+        let draft = prDraft
+
+        isMutating = true
+        localError = nil
+        defer { isMutating = false }
+
+        let outcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+            try core.gitCreatePr(
+                hostId: hid,
+                cwd: cwd,
+                title: cleanTitle,
+                body: body,
+                base: cleanBase.isEmpty ? nil : cleanBase,
+                draft: draft
+            )
+        }
+        switch outcome {
+        case .stale:
+            return
+        case let .failure(err):
+            localError = err
+            OrbitHaptics.trigger(.warning)
+        case .success:
+            OrbitHaptics.trigger(.success)
+            store.showToast(OrbitL10n.tr("PR created"))
+            prTitleInput = ""
+            prBodyInput = ""
+            prDraft = false
+            activePanel = nil
+            await refreshScopedCollabMetadata()
+        }
+    }
+
+    private func resolveConflictScoped(file: GitConflictFile, resolution: GitConflictResolution) async {
+        guard !isMutating, let scope = store.captureHostScope() else { return }
+        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+
+        isMutating = true
+        localError = nil
+        defer { isMutating = false }
+
+        let outcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+            _ = try core.gitResolveConflict(
+                hostId: hid,
+                cwd: cwd,
+                path: file.path,
+                blockIndex: nil,
+                resolution: resolution,
+                autoStage: true,
+                expectedSha256: file.contentSha256
+            )
+        }
+        switch outcome {
+        case .stale:
+            return
+        case let .failure(err):
+            localError = err
+            OrbitHaptics.trigger(.warning)
+        case .success:
+            OrbitHaptics.trigger(.success)
+            await refreshScopedGitReview(triggerRemote: true)
+            await refreshScopedCollabMetadata()
+        }
+    }
+
+    private func performRebaseActionScoped(_ action: String) async {
+        guard !isMutating, let scope = store.captureHostScope() else { return }
+        let cwd = scopedCwd.isEmpty ? store.activeCwd : scopedCwd
+        let expectedStep = scopedRebaseStatus?.currentStep
+
+        isMutating = true
+        localError = nil
+        defer { isMutating = false }
+
+        let outcome = await store.runScopedCoreRpc(hostId: scope.hostId) { core, hid in
+            switch action {
+            case "continue":
+                _ = try core.gitRebaseContinue(hostId: hid, cwd: cwd)
+            case "skip":
+                _ = try core.gitRebaseSkip(hostId: hid, cwd: cwd, expectedStep: expectedStep)
+            case "abort":
+                _ = try core.gitRebaseAbort(hostId: hid, cwd: cwd)
+            default:
+                break
+            }
+        }
+        switch outcome {
+        case .stale:
+            return
+        case let .failure(err):
+            localError = err
+            OrbitHaptics.trigger(.warning)
+        case .success:
+            OrbitHaptics.trigger(.action)
+            await refreshScopedGitReview(triggerRemote: true)
+            await refreshScopedCollabMetadata()
         }
     }
 }
 
-// MARK: - Virtualized & Collapsible File Diff Card (120-Line Cap)
+// MARK: - Virtualized & Collapsible File Diff Card (Sibling Clickable Actions, Zero Button-in-Button)
 
 private struct DiffFileSectionCard: View {
     @ObservedObject var store: OrbitIosStore
     let file: FfiDiffFile
     let isExpanded: Bool
     let isAutoCollapsedKind: Bool
+    let isStagedScope: Bool
     let onToggleExpand: () -> Void
     let onJumpToHunk: (Int) -> Void
+    let onStageToggle: () -> Void
     var onRequestDiscard: (() -> Void)? = nil
 
     @Environment(\.orbitPalette) private var palette
@@ -840,7 +2081,7 @@ private struct DiffFileSectionCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Collapsible File Header (>= 44pt hit target) + Multi-Hunk Stepper
+            // Strict sibling clickable header + action buttons (zero nested button-in-button)
             HStack(spacing: 0) {
                 Button(action: onToggleExpand) {
                     HStack(spacing: OrbitSpacing.sm) {
@@ -858,7 +2099,7 @@ private struct DiffFileSectionCard: View {
                         Spacer(minLength: OrbitSpacing.xs)
 
                         if !isExpanded && isAutoCollapsedKind {
-                            Text("Generated")
+                            Text(OrbitL10n.tr("Generated"))
                                 .font(OrbitTypography.meta(.regular))
                                 .foregroundStyle(palette.fgMuted)
                                 .padding(.horizontal, OrbitSpacing.xs + 2)
@@ -887,47 +2128,39 @@ private struct DiffFileSectionCard: View {
                 }
                 .buttonStyle(.plain)
 
-                // Jump to File Preview
                 Button {
-                    store.hapticLight()
+                    OrbitHaptics.trigger(.selection)
                     store.openWorkspaceFiles(initialPath: file.path)
                 } label: {
                     Image(systemName: "doc.text")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(palette.fgSecondary)
-                        .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                        .frame(width: 38, height: OrbitSpacing.hitTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Open \(OrbitFormatters.shortPath(file.path)) in Files")
+                .accessibilityLabel(OrbitL10n.fmt("Open %@ in Files", OrbitPathLogic.basename(file.path)))
 
-                // Per-file Stage / Unstage button
-                Button {
-                    if store.gitReviewScope == .staged {
-                        store.gitUnstage(paths: [file.path], all: false)
-                    } else {
-                        store.gitStage(paths: [file.path], all: false)
-                    }
-                } label: {
-                    Image(systemName: store.gitReviewScope == .staged ? "minus.circle" : "plus.circle")
+                Button(action: onStageToggle) {
+                    Image(systemName: isStagedScope ? "minus.circle" : "plus.circle")
                         .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(store.gitReviewScope == .staged ? palette.warning : palette.direct)
-                        .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                        .foregroundStyle(isStagedScope ? palette.warning : palette.direct)
+                        .frame(width: 38, height: OrbitSpacing.hitTarget)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(store.gitReviewScope == .staged ? OrbitL10n.tr("Unstage") : OrbitL10n.tr("Stage"))
+                .accessibilityLabel(isStagedScope ? OrbitL10n.tr("Unstage") : OrbitL10n.tr("Stage"))
 
-                if let onRequestDiscard, store.gitReviewScope == .workingTree {
+                if let onRequestDiscard, !isStagedScope {
                     Button(action: onRequestDiscard) {
                         Image(systemName: "arrow.uturn.backward")
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(palette.danger)
-                            .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                            .frame(width: 38, height: OrbitSpacing.hitTarget)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Discard changes to \(OrbitFormatters.shortPath(file.path))")
+                    .accessibilityLabel(OrbitL10n.fmt("Discard changes to %@", OrbitPathLogic.basename(file.path)))
                 }
 
                 if hunkOffsets.count > 1 {
@@ -958,7 +2191,7 @@ private struct DiffFileSectionCard: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Jump Next Hunk (\(hunkOffsets.count) hunks)")
+                    .accessibilityLabel(OrbitL10n.fmt("Jump Next Hunk (%d hunks)", hunkOffsets.count))
                 }
             }
             .background(palette.elevated)
@@ -975,13 +2208,13 @@ private struct DiffFileSectionCard: View {
                     if hasCappedRemainingLines {
                         OrbitHairline()
                         Button {
-                            store.hapticLight()
+                            OrbitHaptics.trigger(.selection)
                             showAllLines = true
                         } label: {
                             HStack(spacing: OrbitSpacing.xs) {
                                 Image(systemName: "arrow.down.to.line")
                                     .font(OrbitTypography.iconMicro)
-                                Text("Show all \(file.lines.count) lines")
+                                Text(OrbitL10n.fmt("Show all %d lines", file.lines.count))
                                     .font(OrbitTypography.subhead(.medium))
                             }
                             .foregroundStyle(palette.primary)
@@ -1015,14 +2248,14 @@ private struct DiffFileSectionCard: View {
                     .font(OrbitTypography.code(.regular).monospacedDigit())
                     .foregroundStyle(palette.fgMuted)
                     .lineLimit(1)
-                    .frame(minWidth: 38, alignment: .trailing)
+                    .frame(minWidth: 36, alignment: .trailing)
                     .fixedSize(horizontal: true, vertical: false)
 
                 Text(line.newLine.map(String.init) ?? "")
                     .font(OrbitTypography.code(.regular).monospacedDigit())
                     .foregroundStyle(palette.fgMuted)
                     .lineLimit(1)
-                    .frame(minWidth: 38, alignment: .trailing)
+                    .frame(minWidth: 36, alignment: .trailing)
                     .fixedSize(horizontal: true, vertical: false)
 
                 Text(linePrefix(line.kind))
@@ -1076,224 +2309,6 @@ private struct DiffFileSectionCard: View {
         case .removed: return palette.removed.opacity(0.12)
         case .hunkHeader: return palette.primary.opacity(0.08)
         case .meta, .context: return Color.clear
-        }
-    }
-}
-
-// MARK: - Git Commit, Stash & Create PR Modals
-
-private struct GitCommitModalSheet: View {
-    @ObservedObject var store: OrbitIosStore
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.orbitPalette) private var palette
-
-    @State private var message: String = ""
-    @State private var amend: Bool = false
-    @State private var isGenerating: Bool = false
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Commit Message") {
-                    TextEditor(text: $message)
-                        .font(OrbitTypography.body(.regular))
-                        .frame(minHeight: 110)
-
-                    Button {
-                        isGenerating = true
-                        Task {
-                            if let generated = await store.generateGitCommitMessage() {
-                                message = generated
-                            }
-                            isGenerating = false
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            if isGenerating {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Image(systemName: "sparkles")
-                            }
-                            Text(OrbitL10n.tr("Generate Message"))
-                        }
-                    }
-                    .disabled(isGenerating || store.gitWriteBusy)
-
-                    Toggle(OrbitL10n.tr("Amend previous commit"), isOn: $amend)
-                }
-            }
-            .navigationTitle(OrbitL10n.tr("Commit Changes"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button(OrbitL10n.tr("Cancel")) { dismiss() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(OrbitL10n.tr("Commit")) {
-                        store.commitGitChanges(message: message, amend: amend) {
-                            dismiss()
-                        }
-                    }
-                    .disabled(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.gitWriteBusy)
-                }
-            }
-        }
-    }
-}
-
-private struct GitCreatePrModalSheet: View {
-    @ObservedObject var store: OrbitIosStore
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var title: String = ""
-    @State private var bodyText: String = ""
-    @State private var baseBranch: String = "main"
-    @State private var isDraft: Bool = false
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section(OrbitL10n.tr("Pull Request")) {
-                    TextField("PR title", text: $title)
-                    TextField("Base branch (e.g. main)", text: $baseBranch)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Toggle(OrbitL10n.tr("Draft PR"), isOn: $isDraft)
-                }
-                Section("Description") {
-                    TextEditor(text: $bodyText)
-                        .frame(minHeight: 120)
-                }
-            }
-            .navigationTitle(OrbitL10n.tr("Create PR"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) { Button(OrbitL10n.tr("Cancel")) { dismiss() } }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(OrbitL10n.tr("Create PR")) {
-                        store.createGitPullRequest(
-                            title: title,
-                            body: bodyText,
-                            base: baseBranch.isEmpty ? nil : baseBranch,
-                            draft: isDraft
-                        ) { _ in
-                            dismiss()
-                        }
-                    }
-                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.gitWriteBusy)
-                }
-            }
-        }
-    }
-}
-
-private struct GitStashManagerSheet: View {
-    @ObservedObject var store: OrbitIosStore
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.orbitPalette) private var palette
-
-    @State private var stashMessage: String = ""
-    @State private var includeUntracked: Bool = true
-    @State private var dropConfirmEntry: GitStashEntry? = nil
-
-    var body: some View {
-        NavigationStack {
-            List {
-                if let err = store.gitWriteError, !err.isEmpty {
-                    Section {
-                        HStack(spacing: 8) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(palette.danger)
-                            Text(err)
-                                .font(OrbitTypography.meta(.regular))
-                                .foregroundStyle(palette.danger)
-                            Spacer()
-                            Button { store.gitWriteError = nil } label: {
-                                Image(systemName: "xmark")
-                                    .foregroundStyle(palette.fgMuted)
-                                    .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-
-                Section(OrbitL10n.tr("Save Stash")) {
-                    TextField("Optional stash message", text: $stashMessage)
-                    Toggle("Include untracked files", isOn: $includeUntracked)
-                    Button(OrbitL10n.tr("Save Stash")) {
-                        store.saveGitStash(message: stashMessage, includeUntracked: includeUntracked)
-                        stashMessage = ""
-                    }
-                    .frame(minHeight: OrbitSpacing.hitTarget)
-                    .disabled(store.gitWriteBusy)
-                }
-
-                Section("Saved Stashes (\(store.gitStashes.count))") {
-                    if store.gitStashes.isEmpty {
-                        Text("No stashes in this repository.")
-                            .foregroundStyle(palette.fgMuted)
-                    } else {
-                        ForEach(store.gitStashes, id: \.stashRef) { entry in
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(entry.message.isEmpty ? entry.stashRef : entry.message)
-                                    .font(OrbitTypography.subhead(.medium))
-                                Text("\(entry.stashRef) · \(entry.branch ?? "")")
-                                    .font(OrbitTypography.code(.regular))
-                                    .foregroundStyle(palette.fgMuted)
-                                HStack(spacing: 10) {
-                                    Button(OrbitL10n.tr("Pop")) { store.applyGitStash(entry, pop: true) }
-                                        .font(OrbitTypography.meta(.semibold))
-                                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-                                        .contentShape(Rectangle())
-                                    Button(OrbitL10n.tr("Apply")) { store.applyGitStash(entry, pop: false) }
-                                        .font(OrbitTypography.meta(.medium))
-                                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-                                        .contentShape(Rectangle())
-                                    Spacer()
-                                    Button(OrbitL10n.tr("Drop"), role: .destructive) { dropConfirmEntry = entry }
-                                        .font(OrbitTypography.meta(.medium))
-                                        .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                            .padding(.vertical, 4)
-                        }
-                    }
-                }
-            }
-            .navigationTitle(OrbitL10n.tr("Stash"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) { Button(OrbitL10n.tr("Done")) { dismiss() } }
-            }
-            .onAppear {
-                store.refreshGitWriteMetadata()
-            }
-            .confirmationDialog(
-                OrbitL10n.tr("Drop this stash permanently?"),
-                isPresented: Binding(
-                    get: { dropConfirmEntry != nil },
-                    set: { if !$0 { dropConfirmEntry = nil } }
-                ),
-                titleVisibility: .visible
-            ) {
-                if let entry = dropConfirmEntry {
-                    Button(OrbitL10n.tr("Drop Stash"), role: .destructive) {
-                        dropConfirmEntry = nil
-                        store.dropGitStash(entry)
-                    }
-                }
-                Button(OrbitL10n.tr("Cancel"), role: .cancel) {
-                    dropConfirmEntry = nil
-                }
-            } message: {
-                if let entry = dropConfirmEntry {
-                    Text(entry.message.isEmpty ? entry.stashRef : "\(entry.stashRef): \(entry.message)")
-                }
-            }
         }
     }
 }

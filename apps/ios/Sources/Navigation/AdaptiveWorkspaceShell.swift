@@ -1,12 +1,73 @@
 import SwiftUI
 
+private enum ShellPresentedModal: Identifiable, Equatable {
+    case destination(OrbitSheetDestination, presentationId: UInt64)
+    case workspaceScripts(hostId: String, workspaceId: String, title: String, presentationId: UInt64)
+    case subagentInspector(OrbitSubagentInspectorTarget, presentationId: UInt64)
+
+    var id: String {
+        switch self {
+        case let .destination(dest, pid):
+            return "dest:\(dest.id):\(pid)"
+        case let .workspaceScripts(hid, wid, _, pid):
+            return "scripts:\(hid):\(wid):\(pid)"
+        case let .subagentInspector(target, pid):
+            return "subagent:\(target.id):\(pid)"
+        }
+    }
+
+    var presentationId: UInt64 {
+        switch self {
+        case let .destination(_, pid): return pid
+        case let .workspaceScripts(_, _, _, pid): return pid
+        case let .subagentInspector(_, pid): return pid
+        }
+    }
+
+    var isFullScreenCover: Bool {
+        switch self {
+        case .destination(.settings, _), .destination(.automations, _):
+            return true
+        default:
+            return false
+        }
+    }
+
+    var storeDestination: OrbitSheetDestination? {
+        if case let .destination(dest, _) = self {
+            return dest
+        }
+        return nil
+    }
+
+    var subagentInspectorTarget: OrbitSubagentInspectorTarget? {
+        if case let .subagentInspector(target, _) = self {
+            return target
+        }
+        return nil
+    }
+}
+
 struct AdaptiveWorkspaceShell: View {
     @ObservedObject var store: OrbitIosStore
     @Binding var appearanceRaw: String
 
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var activeSheetDetent: PresentationDetent = .large
+    @State private var nextPresentationId: UInt64 = 1
+    @State private var activePresentationId: UInt64 = 0
+    @State private var presentedBottomSheetId: UInt64 = 0
+    @State private var presentedFullScreenId: UInt64 = 0
+    @State private var activeBottomSheet: ShellPresentedModal? = nil
+    @State private var activeFullScreenModal: ShellPresentedModal? = nil
+    @State private var queuedModal: ShellPresentedModal? = nil
+
+    @State private var isBriefingRailVisible: Bool = true
+    @State private var isDrawerScrimBlocking: Bool = false
+    @State private var scrimReleaseTask: Task<Void, Never>? = nil
+    @State private var scrimReleaseGeneration: UInt64 = 0
+
     @State private var renamePrimaryField: String = ""
     @State private var renameSecondaryField: String = ""
     @GestureState private var drawerDragTranslation: CGFloat = 0
@@ -19,12 +80,16 @@ struct AdaptiveWorkspaceShell: View {
         GeometryReader { geo in
             let width = geo.size.width
             let isSplitLayout = UIDevice.current.userInterfaceIdiom == .pad && width >= 700
+            let isWideBriefingLayout = isSplitLayout && width >= 1024
             let sidebarOccupied: CGFloat = store.isPadSidebarCollapsed ? 0 : OrbitSpacing.sidebarWidth
             let canShowInlineInspector = isSplitLayout && ((width - sidebarOccupied) >= 780 || width >= 1024)
 
             ZStack(alignment: .top) {
                 if isSplitLayout {
-                    regularSplitShell(canShowInlineInspector: canShowInlineInspector)
+                    regularSplitShell(
+                        canShowInlineInspector: canShowInlineInspector,
+                        isWideBriefingLayout: isWideBriefingLayout
+                    )
                 } else {
                     compactDrawerShell(availableWidth: width)
                 }
@@ -37,44 +102,75 @@ struct AdaptiveWorkspaceShell: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onAppear {
                 store.updateContainerWidth(width)
+                syncIncomingStoreSheet(store.activeSheet)
+                syncIncomingSubagentInspector(store.subagentInspectorTarget)
+                scrimReleaseTask?.cancel()
+                scrimReleaseTask = nil
+                scrimReleaseGeneration &+= 1
+                isDrawerScrimBlocking = store.isDrawerOpen
             }
             .onChange(of: geo.size.width) { newWidth in
                 store.updateContainerWidth(newWidth)
             }
+            .onDisappear {
+                scrimReleaseTask?.cancel()
+                scrimReleaseTask = nil
+                scrimReleaseGeneration &+= 1
+                isDrawerScrimBlocking = store.isDrawerOpen
+                if store.isShellModalPresented {
+                    store.isShellModalPresented = false
+                }
+            }
         }
         .background(palette.canvas.ignoresSafeArea())
         .onChange(of: store.activeSheet) { newDestination in
-            if let dest = newDestination {
-                activeSheetDetent = dest.defaultDetent
-            }
+            syncIncomingStoreSheet(newDestination)
         }
-        .sheet(item: $store.activeSheet, onDismiss: {
-            if let next = store.pendingSheetDestination {
-                store.pendingSheetDestination = nil
-                DispatchQueue.main.async {
-                    store.activeSheet = next
-                }
-            }
-        }) { destination in
-            sheetContent(for: destination)
+        .onChange(of: store.subagentInspectorTarget) { newTarget in
+            syncIncomingSubagentInspector(newTarget)
+        }
+        .sheet(item: $activeBottomSheet, onDismiss: {
+            let closedId = presentedBottomSheetId
+            presentedBottomSheetId = 0
+            handleModalDismissed(closedPresentationId: closedId)
+        }) { modal in
+            modalContent(for: modal)
                 .environment(\.orbitPalette, palette)
                 .preferredColorScheme(appearanceMode.preferredColorScheme)
-                .presentationDetents([.medium, .large], selection: $activeSheetDetent)
+                .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
                 .onAppear {
-                    activeSheetDetent = destination.defaultDetent
+                    presentedBottomSheetId = modal.presentationId
                 }
         }
-        .sheet(item: $store.subagentInspectorTarget) { target in
-            SubagentInspectorSheet(store: store, target: target)
+        .fullScreenCover(item: $activeFullScreenModal, onDismiss: {
+            let closedId = presentedFullScreenId
+            presentedFullScreenId = 0
+            handleModalDismissed(closedPresentationId: closedId)
+        }) { modal in
+            modalContent(for: modal)
                 .environment(\.orbitPalette, palette)
                 .preferredColorScheme(appearanceMode.preferredColorScheme)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+                .onAppear {
+                    presentedFullScreenId = modal.presentationId
+                }
         }
         .onChange(of: store.renameTarget) { target in
-            if target != nil && store.activeSheet != nil {
-                store.activeSheet = nil
+            if target != nil {
+                if store.activeSheet != nil {
+                    store.activeSheet = nil
+                }
+                if store.subagentInspectorTarget != nil {
+                    store.subagentInspectorTarget = nil
+                }
+                if activeBottomSheet != nil {
+                    activeBottomSheet = nil
+                }
+                if activeFullScreenModal != nil {
+                    activeFullScreenModal = nil
+                }
+                queuedModal = nil
+                syncShellModalPresentationFlag()
             }
             switch target {
             case let .agent(_, _, currentTitle, currentHandle):
@@ -99,12 +195,237 @@ struct AdaptiveWorkspaceShell: View {
         ))
     }
 
+    // MARK: - Serialized Single-Modal Router (H-34, H-36, H-48, H-51)
+
+    private func allocatePresentationId() -> UInt64 {
+        let id = nextPresentationId
+        nextPresentationId &+= 1
+        return id
+    }
+
+    private func syncShellModalPresentationFlag() {
+        let presented = activeBottomSheet != nil || activeFullScreenModal != nil || queuedModal != nil
+        if store.isShellModalPresented != presented {
+            store.isShellModalPresented = presented
+        }
+    }
+
+    private func routeModal(_ modal: ShellPresentedModal) {
+        activePresentationId = modal.presentationId
+        if activeBottomSheet == nil && activeFullScreenModal == nil {
+            presentImmediately(modal)
+        } else {
+            queuedModal = modal
+            if activeBottomSheet != nil {
+                activeBottomSheet = nil
+            }
+            if activeFullScreenModal != nil {
+                activeFullScreenModal = nil
+            }
+            syncShellModalPresentationFlag()
+        }
+    }
+
+    private func presentImmediately(_ modal: ShellPresentedModal) {
+        if modal.isFullScreenCover {
+            presentedFullScreenId = modal.presentationId
+            activeFullScreenModal = modal
+        } else {
+            presentedBottomSheetId = modal.presentationId
+            activeBottomSheet = modal
+        }
+        syncShellModalPresentationFlag()
+        switch modal {
+        case let .destination(dest, _):
+            if store.activeSheet != dest {
+                store.activeSheet = dest
+            }
+            if store.subagentInspectorTarget != nil {
+                store.subagentInspectorTarget = nil
+            }
+        case let .subagentInspector(target, _):
+            if store.subagentInspectorTarget != target {
+                store.subagentInspectorTarget = target
+            }
+            if store.activeSheet != nil {
+                store.activeSheet = nil
+            }
+        case .workspaceScripts:
+            if store.activeSheet != nil {
+                store.activeSheet = nil
+            }
+            if store.subagentInspectorTarget != nil {
+                store.subagentInspectorTarget = nil
+            }
+        }
+    }
+
+    private func syncIncomingStoreSheet(_ destination: OrbitSheetDestination?) {
+        if let dest = destination {
+            if activeBottomSheet?.storeDestination == dest || activeFullScreenModal?.storeDestination == dest {
+                return
+            }
+            if queuedModal?.storeDestination == dest {
+                return
+            }
+            let pid = allocatePresentationId()
+            routeModal(.destination(dest, presentationId: pid))
+        } else {
+            if let pending = store.pendingSheetDestination {
+                store.pendingSheetDestination = nil
+                let pid = allocatePresentationId()
+                routeModal(.destination(pending, presentationId: pid))
+                return
+            }
+            if activeBottomSheet?.storeDestination != nil {
+                activeBottomSheet = nil
+            }
+            if activeFullScreenModal?.storeDestination != nil {
+                activeFullScreenModal = nil
+            }
+            if queuedModal?.storeDestination != nil {
+                queuedModal = nil
+            }
+            syncShellModalPresentationFlag()
+        }
+    }
+
+    private func syncIncomingSubagentInspector(_ target: OrbitSubagentInspectorTarget?) {
+        if let target {
+            if activeBottomSheet?.subagentInspectorTarget == target || queuedModal?.subagentInspectorTarget == target {
+                return
+            }
+            let pid = allocatePresentationId()
+            routeModal(.subagentInspector(target, presentationId: pid))
+        } else {
+            if activeBottomSheet?.subagentInspectorTarget != nil {
+                activeBottomSheet = nil
+            }
+            if queuedModal?.subagentInspectorTarget != nil {
+                queuedModal = nil
+            }
+            syncShellModalPresentationFlag()
+        }
+    }
+
+    private func handleModalDismissed(closedPresentationId: UInt64) {
+        if let next = queuedModal {
+            queuedModal = nil
+            DispatchQueue.main.async {
+                guard activePresentationId == next.presentationId else {
+                    syncShellModalPresentationFlag()
+                    return
+                }
+                presentImmediately(next)
+            }
+            return
+        }
+        if let pending = store.pendingSheetDestination {
+            store.pendingSheetDestination = nil
+            let pid = allocatePresentationId()
+            activePresentationId = pid
+            let next = ShellPresentedModal.destination(pending, presentationId: pid)
+            DispatchQueue.main.async {
+                guard activePresentationId == pid else {
+                    syncShellModalPresentationFlag()
+                    return
+                }
+                presentImmediately(next)
+            }
+            return
+        }
+        syncShellModalPresentationFlag()
+        // If no modal is presented or queued, clear any stale subagentInspectorTarget even if
+        // a queued destination sheet was cancelled mid-dismiss (NEW-P2-4).
+        if activeBottomSheet == nil && activeFullScreenModal == nil {
+            if store.subagentInspectorTarget != nil {
+                store.subagentInspectorTarget = nil
+            }
+            // Monotonic presentationId guard: only clear activeSheet when closing the current presentation.
+            if closedPresentationId == 0 || closedPresentationId == activePresentationId {
+                if store.activeSheet != nil {
+                    store.activeSheet = nil
+                }
+            }
+        }
+    }
+
+    private func presentWorkspaceScripts(hostId: String, workspaceId: String, title: String) {
+        OrbitHaptics.trigger(.selection)
+        let pid = allocatePresentationId()
+        routeModal(.workspaceScripts(
+            hostId: hostId,
+            workspaceId: workspaceId,
+            title: title,
+            presentationId: pid
+        ))
+    }
+
+    private func compactActiveAgentContext(agentId: String) {
+        let hostId = store.selectedHostId
+        OrbitHaptics.trigger(.action)
+        Task { @MainActor in
+            let outcome = await store.compactAgentContextScoped(hostId: hostId, agentId: agentId)
+            switch outcome {
+            case .success:
+                OrbitHaptics.trigger(.success)
+                store.showToast(OrbitL10n.tr("Compacting context…"))
+            case .stale:
+                break
+            case let .failure(message):
+                OrbitHaptics.trigger(.warning)
+                store.showToast(message, isWarning: true)
+            }
+        }
+    }
+
+    private func forkActiveConversation(worktree: Bool) {
+        guard let agentId = store.selectedAgentId,
+              let hostId = store.selectedHostId else {
+            return
+        }
+        OrbitHaptics.trigger(.action)
+        Task { @MainActor in
+            let outcome = await store.runScopedCoreRpc(hostId: hostId) { core, hid in
+                try core.forkAgentRequest(
+                    req: FfiForkAgentRequest(
+                        hostId: hid,
+                        sourceAgentId: agentId,
+                        upToSeq: nil,
+                        worktree: worktree,
+                        branch: nil,
+                        baseRef: nil,
+                        title: nil,
+                        initialPrompt: nil
+                    )
+                )
+            }
+            switch outcome {
+            case let .success(result):
+                OrbitHaptics.trigger(.success)
+                store.reloadHostDetail(hostId)
+                store.selectAgent(hostId: hostId, agentId: result.agent.agentId)
+                store.markAgentReadOnCore(hostId: hostId, agentId: result.agent.agentId)
+                store.showToast(
+                    worktree
+                        ? OrbitL10n.tr("Forked in worktree")
+                        : OrbitL10n.tr("Forked conversation")
+                )
+            case .stale:
+                break
+            case let .failure(message):
+                OrbitHaptics.trigger(.warning)
+                store.showToast(message, isWarning: true)
+            }
+        }
+    }
+
     private var renameAlertTitle: String {
         switch store.renameTarget {
-        case .agent: return "Rename Conversation"
-        case .workspace: return "Rename Workspace"
-        case .project: return "Rename Project"
-        case nil: return "Rename"
+        case .agent: return OrbitL10n.tr("Rename Conversation")
+        case .workspace: return OrbitL10n.tr("Rename Workspace")
+        case .project: return OrbitL10n.tr("Rename Project")
+        case nil: return OrbitL10n.tr("Rename")
         }
     }
 
@@ -126,7 +447,24 @@ struct AdaptiveWorkspaceShell: View {
             )
         case let .workspace(hid, wid, _):
             if !title.isEmpty {
-                store.renameWorkspace(hostId: hid, workspaceId: wid, title: title)
+                Task { @MainActor in
+                    let outcome = await store.renameWorkspaceConfirmed(
+                        hostId: hid,
+                        workspaceId: wid,
+                        title: title
+                    )
+                    switch outcome {
+                    case .success:
+                        OrbitHaptics.trigger(.success)
+                        store.reloadHostDetail(hid)
+                        store.showToast(OrbitL10n.fmt("Renamed workspace to %@", title))
+                    case .stale:
+                        break
+                    case let .failure(message):
+                        OrbitHaptics.trigger(.warning)
+                        store.showToast(message, isWarning: true)
+                    }
+                }
             }
         case let .project(pid, _):
             if !title.isEmpty {
@@ -136,10 +474,20 @@ struct AdaptiveWorkspaceShell: View {
         store.renameTarget = nil
     }
 
-    // MARK: - iPad Responsive Split Workspace (>= 700pt)
+    // MARK: - iPad Responsive Split Workspace (>= 700pt) + Wide PA Briefing Rail (>= 1024pt)
 
-    private func regularSplitShell(canShowInlineInspector: Bool) -> some View {
-        HStack(spacing: 0) {
+    private func regularSplitShell(
+        canShowInlineInspector: Bool,
+        isWideBriefingLayout: Bool
+    ) -> some View {
+        let isInspectorOpen = canShowInlineInspector && store.isPadDiffInspectorVisible
+        let showPersistentBriefingRail = isWideBriefingLayout
+            && !store.hosts.isEmpty
+            && !store.isShowingGlobalOverview
+            && !isInspectorOpen
+            && isBriefingRailVisible
+
+        return HStack(spacing: 0) {
             if !store.isPadSidebarCollapsed {
                 FleetDrawerView(store: store, isCompactOverlay: false)
                     .frame(width: OrbitSpacing.sidebarWidth)
@@ -152,27 +500,56 @@ struct AdaptiveWorkspaceShell: View {
                 showSidebarButton: true,
                 isSidebarVisible: !store.isPadSidebarCollapsed,
                 canShowInlineInspector: canShowInlineInspector,
+                isWideBriefingLayout: isWideBriefingLayout,
+                isBriefingRailVisible: showPersistentBriefingRail,
                 onToggleSidebar: {
-                    store.hapticLight()
-                    withAnimation(.easeOut(duration: 0.2)) {
+                    OrbitHaptics.trigger(.selection)
+                    OrbitMotion.withResolvedAnimation(OrbitMotion.panel, reduceMotion: reduceMotion) {
                         store.togglePadSidebarCollapsed()
                     }
-                }
+                },
+                onToggleBriefingRail: {
+                    OrbitHaptics.trigger(.selection)
+                    OrbitMotion.withResolvedAnimation(OrbitMotion.panel, reduceMotion: reduceMotion) {
+                        if store.isPadDiffInspectorVisible {
+                            store.isPadDiffInspectorVisible = false
+                            isBriefingRailVisible = true
+                        } else {
+                            isBriefingRailVisible.toggle()
+                        }
+                    }
+                },
+                onOpenWorkspaceScripts: presentWorkspaceScripts,
+                onForkConversation: forkActiveConversation,
+                onCompactContext: compactActiveAgentContext
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.canvas)
 
-            if canShowInlineInspector && store.isPadDiffInspectorVisible {
+            if isInspectorOpen {
                 OrbitHairline(axis: .vertical)
                 PadMultiTabInspectorView(store: store)
                     .frame(width: OrbitSpacing.inspectorWidth)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
+            } else if showPersistentBriefingRail {
+                OrbitHairline(axis: .vertical)
+                PersonalAgentBriefingRailView(
+                    store: store,
+                    onClose: {
+                        OrbitHaptics.trigger(.selection)
+                        OrbitMotion.withResolvedAnimation(OrbitMotion.panel, reduceMotion: reduceMotion) {
+                            isBriefingRailVisible = false
+                        }
+                    }
+                )
+                .frame(width: OrbitSpacing.briefingRailWidth)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - iPhone Full-Screen Stage + Interactive Left-Edge Drawer
+    // MARK: - iPhone Full-Screen Stage + Interactive Left-Edge Drawer (H-05)
 
     private func compactDrawerWidth(for availableWidth: CGFloat) -> CGFloat {
         min(336, max(280, floor(availableWidth * 0.82)))
@@ -188,11 +565,58 @@ struct AdaptiveWorkspaceShell: View {
         -drawerWidth * (1.0 - compactDrawerProgress(drawerWidth: drawerWidth))
     }
 
+    private func updateDrawerScrimBlocking(isOpen: Bool) {
+        scrimReleaseTask?.cancel()
+        scrimReleaseTask = nil
+        scrimReleaseGeneration &+= 1
+        let generation = scrimReleaseGeneration
+
+        if isOpen {
+            isDrawerScrimBlocking = true
+        } else if reduceMotion || UIAccessibility.isReduceMotionEnabled {
+            isDrawerScrimBlocking = false
+        } else {
+            // Keep scrim blocking hits briefly across the close glide so rapid taps
+            // never bleed through onto Stage controls underneath (H-05), while guaranteeing
+            // termination via a generation-guarded cancellable Task.
+            isDrawerScrimBlocking = true
+            scrimReleaseTask = Task { @MainActor in
+                do {
+                    try await Task.sleep(nanoseconds: 280_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, scrimReleaseGeneration == generation else { return }
+                scrimReleaseTask = nil
+                if !store.isDrawerOpen {
+                    isDrawerScrimBlocking = false
+                }
+            }
+        }
+    }
+
+    private func releaseDrawerScrimBlockingImmediately() {
+        scrimReleaseTask?.cancel()
+        scrimReleaseTask = nil
+        scrimReleaseGeneration &+= 1
+        if !store.isDrawerOpen {
+            isDrawerScrimBlocking = false
+        }
+    }
+
+    private func closeCompactDrawer() {
+        OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
+            store.isDrawerOpen = false
+        }
+    }
+
     private func compactDrawerShell(availableWidth: CGFloat) -> some View {
         let drawerWidth = compactDrawerWidth(for: availableWidth)
         let progress = compactDrawerProgress(drawerWidth: drawerWidth)
         let drawerOffset = compactDrawerOffset(drawerWidth: drawerWidth)
         let stageOffset = drawerWidth * progress
+        let isCloseGlideShieldActive = isDrawerScrimBlocking && scrimReleaseTask != nil
+        let scrimHitBlocking = store.isDrawerOpen || progress > 0.01 || isCloseGlideShieldActive
 
         return ZStack(alignment: .leading) {
             WorkspaceStagePane(
@@ -200,17 +624,23 @@ struct AdaptiveWorkspaceShell: View {
                 showSidebarButton: true,
                 isSidebarVisible: false,
                 canShowInlineInspector: false,
+                isWideBriefingLayout: false,
+                isBriefingRailVisible: false,
                 onToggleSidebar: {
-                    store.hapticLight()
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                    OrbitHaptics.trigger(.selection)
+                    OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
                         store.isDrawerOpen.toggle()
                     }
-                }
+                },
+                onToggleBriefingRail: {},
+                onOpenWorkspaceScripts: presentWorkspaceScripts,
+                onForkConversation: forkActiveConversation,
+                onCompactContext: compactActiveAgentContext
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(palette.canvas.ignoresSafeArea())
             .overlay(alignment: .leading) {
-                if !store.isDrawerOpen {
+                if !store.isDrawerOpen && !isCloseGlideShieldActive {
                     Color.clear
                         .frame(width: 20)
                         .padding(.vertical, 64)
@@ -222,27 +652,36 @@ struct AdaptiveWorkspaceShell: View {
                 if open {
                     store.composerState.requestBlur()
                 }
+                updateDrawerScrimBlocking(isOpen: open)
+            }
+            .onChange(of: drawerDragTranslation) { translation in
+                if !store.isDrawerOpen && translation == 0 && scrimReleaseTask == nil && isDrawerScrimBlocking {
+                    isDrawerScrimBlocking = false
+                }
             }
             .overlay {
-                if progress > 0.001 {
-                    Color.black
-                        .opacity((palette.isDark ? 0.44 : 0.22) * Double(progress))
-                        .ignoresSafeArea()
-                        .onTapGesture {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
-                                store.isDrawerOpen = false
-                            }
+                Color.black
+                    .opacity((palette.isDark ? 0.44 : 0.22) * Double(progress))
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .allowsHitTesting(scrimHitBlocking)
+                    .onTapGesture {
+                        if store.isDrawerOpen {
+                            closeCompactDrawer()
+                        } else {
+                            releaseDrawerScrimBlockingImmediately()
                         }
-                        .gesture(drawerCloseGesture)
-                }
+                    }
+                    .gesture(drawerCloseGesture)
             }
             .offset(x: stageOffset)
 
-            // Full-Height Edge-to-Edge Push-Over Drawer (mounted only while open or dragging)
-            if store.isDrawerOpen || drawerDragTranslation > 0 {
-                compactDrawerPanel(drawerWidth: drawerWidth)
-                    .offset(x: drawerOffset)
-            }
+            // Warm always-mounted overlay drawer (eliminates cold frame-1 mount hitch)
+            compactDrawerPanel(drawerWidth: drawerWidth)
+                .offset(x: drawerOffset)
+                .opacity((progress > 0.001 || isCloseGlideShieldActive || store.isDrawerOpen) ? 1 : 0)
+                .allowsHitTesting(progress > 0.01)
+                .accessibilityHidden(!store.isDrawerOpen)
         }
     }
 
@@ -274,11 +713,11 @@ struct AdaptiveWorkspaceShell: View {
                 let isHorizontal = abs(value.translation.width) > abs(value.translation.height) * 1.6
                 guard isLeftEdge && isHorizontal else { return }
                 let shouldOpen = value.translation.width > 72 || value.predictedEndTranslation.width > 140
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
                     store.isDrawerOpen = shouldOpen
                 }
                 if shouldOpen {
-                    store.hapticLight()
+                    OrbitHaptics.trigger(.selection)
                 }
             }
     }
@@ -293,17 +732,42 @@ struct AdaptiveWorkspaceShell: View {
             }
             .onEnded { value in
                 let isHorizontal = abs(value.translation.width) > abs(value.translation.height) * 1.6
-                guard isHorizontal else { return }
+                guard isHorizontal else {
+                    if !store.isDrawerOpen && scrimReleaseTask == nil {
+                        isDrawerScrimBlocking = false
+                    }
+                    return
+                }
                 let shouldClose = value.translation.width < -64 || value.predictedEndTranslation.width < -130
-                withAnimation(.spring(response: 0.26, dampingFraction: 0.88)) {
+                OrbitMotion.withResolvedAnimation(OrbitMotion.drawerSpring, reduceMotion: reduceMotion) {
                     if shouldClose {
                         store.isDrawerOpen = false
                     }
                 }
+                if !store.isDrawerOpen && !shouldClose && scrimReleaseTask == nil {
+                    isDrawerScrimBlocking = false
+                }
             }
     }
 
-    // MARK: - Sheet Routing
+    // MARK: - Modal Routing
+
+    @ViewBuilder
+    private func modalContent(for modal: ShellPresentedModal) -> some View {
+        switch modal {
+        case let .destination(destination, _):
+            sheetContent(for: destination)
+        case let .workspaceScripts(hostId, workspaceId, title, _):
+            WorkspaceScriptsSheet(
+                store: store,
+                hostId: hostId,
+                workspaceId: workspaceId,
+                workspaceTitle: title
+            )
+        case let .subagentInspector(target, _):
+            SubagentInspectorSheet(store: store, target: target)
+        }
+    }
 
     @ViewBuilder
     private func sheetContent(for destination: OrbitSheetDestination) -> some View {
@@ -484,6 +948,9 @@ private struct WorkspaceHeaderContext {
             return OrbitL10n.tr("Overview")
         }
         if let agent = store.activeAgent {
+            if agent.isPersonalRouter {
+                return OrbitL10n.tr("Personal Agent")
+            }
             let trimmed = agent.title.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 return trimmed
@@ -543,6 +1010,13 @@ private struct WorkspaceHeaderContext {
         }
         let unit = totals.fileCount == 1 ? "file" : "files"
         return "\(totals.fileCount) \(unit)"
+    }
+
+    var subagentCount: Int {
+        let managed = store.activeManagedSubagents.count
+        let provider = store.activeProviderSubagents.count
+        let insight = store.agentStage?.insights.subagents.count ?? 0
+        return max(managed + provider, insight)
     }
 }
 
@@ -634,46 +1108,18 @@ private struct WorkspaceHeaderTitleTrigger: View {
 private func workspaceHeaderMoreMenuItems(
     store: OrbitIosStore,
     canShowInlineInspector: Bool,
-    ctx: WorkspaceHeaderContext
+    ctx: WorkspaceHeaderContext,
+    onOpenWorkspaceScripts: @escaping (String, String, String) -> Void,
+    onForkConversation: @escaping (Bool) -> Void,
+    onCompactContext: @escaping (String) -> Void
 ) -> some View {
-    Section {
-        if store.activeAgent != nil {
-            Button {
-                store.hapticLight()
-                store.isStageFindBarVisible.toggle()
-            } label: {
-                Text(OrbitL10n.tr("Find in Chat"))
-                Image(systemName: "magnifyingglass")
-            }
-
-            Button {
-                store.openSessionOverview()
-            } label: {
-                let bgCount = store.activeRunningBackgroundTaskCount
-                Text(OrbitL10n.tr("Session Overview"))
-                if bgCount > 0 {
-                    Text("\(bgCount) running")
-                }
-                Image(systemName: "sidebar.right")
-            }
-        }
-
-        if let ws = store.activeWorkspace, ws.isCurated || store.activeWorkspacePeers.count > 1 {
-            Button {
-                store.openWorkspaceBoard(workspaceId: ws.workspaceId)
-            } label: {
-                Text("Mission Board")
-                if ws.boardRevision > 0 {
-                    Text("v\(ws.boardRevision)")
-                }
-                Image(systemName: "doc.richtext")
-            }
-        }
-
+    // Group 1: Active Workspace Tools (no duplicates of Sidebar / Settings / Composer)
+    Section(OrbitL10n.tr("Workspace Tools")) {
         Button {
+            OrbitHaptics.trigger(.selection)
             store.openWorkspaceFiles()
         } label: {
-            Text("Files")
+            Text(OrbitL10n.tr("Files"))
             if !store.workspaceFilesList.isEmpty {
                 Text("\(store.workspaceFilesList.count)")
             }
@@ -681,18 +1127,18 @@ private func workspaceHeaderMoreMenuItems(
         }
 
         Button {
-            store.hapticLight()
+            OrbitHaptics.trigger(.selection)
             if canShowInlineInspector {
                 store.refreshGitReview()
                 store.padInspectorTab = .diff
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                OrbitMotion.withResolvedAnimation(OrbitMotion.panel) {
                     store.isPadDiffInspectorVisible = true
                 }
             } else {
                 store.openGitDiff()
             }
         } label: {
-            Text("Diff Review")
+            Text(OrbitL10n.tr("Git Review"))
             if let diffSubtitle = ctx.diffSubtitle {
                 Text(diffSubtitle)
             }
@@ -700,81 +1146,116 @@ private func workspaceHeaderMoreMenuItems(
         }
 
         Button {
-            store.hapticLight()
-            store.activeSheet = .pty
+            OrbitHaptics.trigger(.selection)
+            store.presentSheetSafely(.pty)
         } label: {
-            Text("Terminal")
+            Text(OrbitL10n.tr("Terminal"))
             if ctx.terminalCount > 0 {
                 Text("\(ctx.terminalCount) active")
             }
             Image(systemName: "terminal")
         }
 
-        Button {
-            store.openSideQuestion()
-        } label: {
-            Text(OrbitL10n.tr("Side Question (/btw)"))
-            if !store.activeSideQuestions.isEmpty {
-                Text("\(store.activeSideQuestions.count)")
+        if let ws = store.activeWorkspace {
+            Button {
+                OrbitHaptics.trigger(.selection)
+                store.openWorkspaceBoard(workspaceId: ws.workspaceId)
+            } label: {
+                Text(OrbitL10n.tr("Board"))
+                if ws.boardRevision > 0 {
+                    Text("v\(ws.boardRevision)")
+                }
+                Image(systemName: "doc.richtext")
             }
-            Image(systemName: "bubble.left.and.text.bubble.right")
         }
 
-        Button {
-            store.hapticLight()
-            store.activeSheet = .globalSearch
-        } label: {
-            Label(OrbitL10n.tr("Global Search"), systemImage: "magnifyingglass")
+        if store.activeAgent != nil {
+            Button {
+                OrbitHaptics.trigger(.selection)
+                store.openSessionOverview()
+            } label: {
+                Text(OrbitL10n.tr("Subagents"))
+                if ctx.subagentCount > 0 {
+                    Text("\(ctx.subagentCount)")
+                } else if store.activeRunningBackgroundTaskCount > 0 {
+                    Text("\(store.activeRunningBackgroundTaskCount) running")
+                }
+                Image(systemName: "person.2")
+            }
         }
 
-        Button {
-            store.hapticLight()
-            store.activeSheet = .automations
-        } label: {
-            Label(OrbitL10n.tr("Automations"), systemImage: "clock.arrow.circlepath")
+        if let ws = store.activeWorkspace {
+            Button {
+                OrbitHaptics.trigger(.selection)
+                store.presentSheetSafely(.worktreeHandoff(workspaceId: ws.workspaceId))
+            } label: {
+                Label(OrbitL10n.tr("Worktree Handoff"), systemImage: "arrow.triangle.branch")
+            }
         }
 
-        Button {
-            store.openGlobalOverview()
-        } label: {
-            Label(OrbitL10n.tr("Home Overview"), systemImage: "square.grid.2x2")
+        if let ws = store.activeWorkspace, let hid = store.selectedHostId {
+            Button {
+                onOpenWorkspaceScripts(hid, ws.workspaceId, ws.title)
+            } label: {
+                let runningScripts = store.workspaceScripts(hostId: hid, workspaceId: ws.workspaceId)
+                    .filter { $0.status == .running }
+                    .count
+                Text(OrbitL10n.tr("Dev Scripts"))
+                if runningScripts > 0 {
+                    Text("\(runningScripts) running")
+                }
+                Image(systemName: "play.rectangle")
+            }
         }
     }
 
+    // Group 2: Conversation Actions
     if let agent = store.activeAgent {
-        Section {
+        Section(OrbitL10n.tr("Conversation")) {
             Button {
-                store.hapticLight()
-                store.activeSheet = .transcriptExport
+                onForkConversation(false)
             } label: {
-                Label(OrbitL10n.tr("Export Transcript"), systemImage: "square.and.arrow.up")
+                Label(OrbitL10n.tr("Fork"), systemImage: "tuningfork")
             }
 
-            if let hid = store.selectedHostId {
+            if store.isActiveCwdGitRepo {
                 Button {
-                    store.renameTarget = .agent(
-                        hostId: hid,
-                        agentId: agent.agentId,
-                        currentTitle: agent.title,
-                        currentHandle: agent.handle
-                    )
+                    onForkConversation(true)
                 } label: {
-                    Label("Rename Conversation", systemImage: "pencil")
+                    Label(OrbitL10n.tr("Fork in Worktree"), systemImage: "arrow.triangle.branch")
                 }
             }
 
             Button {
-                store.summarizeAgent(agent.agentId)
+                OrbitHaptics.trigger(.selection)
+                store.presentSheetSafely(.transcriptExport)
             } label: {
-                Label("AI Summarize Session", systemImage: "sparkles")
+                Label(OrbitL10n.tr("Export Transcript"), systemImage: "square.and.arrow.up")
+            }
+
+            Button {
+                OrbitHaptics.trigger(.selection)
+                store.openSideQuestion()
+            } label: {
+                Text(OrbitL10n.tr("Side Question (/btw)"))
+                if !store.activeSideQuestions.isEmpty {
+                    Text("\(store.activeSideQuestions.count)")
+                }
+                Image(systemName: "bubble.left.and.bubble.right")
+            }
+
+            Button {
+                onCompactContext(agent.agentId)
+            } label: {
+                Label(OrbitL10n.tr("Compact Context"), systemImage: "rectangle.compress.vertical")
             }
 
             Button(role: .destructive) {
-                store.hapticLight()
+                OrbitHaptics.trigger(.warning)
                 store.archiveSession(agent.agentId)
             } label: {
                 Label {
-                    Text("Archive")
+                    Text(OrbitL10n.tr("Archive"))
                 } icon: {
                     Image(systemName: "archivebox")
                         .symbolRenderingMode(.palette)
@@ -793,7 +1274,13 @@ private struct WorkspaceStagePane: View {
     let showSidebarButton: Bool
     var isSidebarVisible: Bool = false
     let canShowInlineInspector: Bool
+    var isWideBriefingLayout: Bool = false
+    var isBriefingRailVisible: Bool = false
     let onToggleSidebar: () -> Void
+    var onToggleBriefingRail: () -> Void = {}
+    var onOpenWorkspaceScripts: (String, String, String) -> Void = { _, _, _ in }
+    var onForkConversation: (Bool) -> Void = { _ in }
+    var onCompactContext: (String) -> Void = { _ in }
 
     @Environment(\.orbitPalette) private var palette
 
@@ -806,6 +1293,7 @@ private struct WorkspaceStagePane: View {
             NavigationStack {
                 applyNavigationHeader(StreamStageView(store: store), ctx: ctx)
                     .navigationBarTitleDisplayMode(.inline)
+                    .animation(nil, value: store.selectedAgentId)
                     .toolbar {
                         if showSidebarButton {
                             ToolbarItem(placement: .topBarLeading) {
@@ -834,8 +1322,15 @@ private struct WorkspaceStagePane: View {
                     store: store,
                     showSidebarButton: showSidebarButton,
                     canShowInlineInspector: canShowInlineInspector,
-                    onToggleSidebar: onToggleSidebar
+                    isWideBriefingLayout: isWideBriefingLayout,
+                    isBriefingRailVisible: isBriefingRailVisible,
+                    onToggleSidebar: onToggleSidebar,
+                    onToggleBriefingRail: onToggleBriefingRail,
+                    onOpenWorkspaceScripts: onOpenWorkspaceScripts,
+                    onForkConversation: onForkConversation,
+                    onCompactContext: onCompactContext
                 )
+                .animation(nil, value: store.selectedAgentId)
                 OrbitHairline()
                 StreamStageView(store: store)
             }
@@ -851,8 +1346,8 @@ private struct WorkspaceStagePane: View {
                 if !isSidebarVisible {
                     ToolbarItem(placement: .topBarPinnedTrailing) {
                         Button {
-                            store.hapticLight()
-                            store.activeSheet = .settings
+                            OrbitHaptics.trigger(.selection)
+                            store.presentSheetSafely(.settings)
                         } label: {
                             Label("Settings", systemImage: "gearshape")
                         }
@@ -863,14 +1358,26 @@ private struct WorkspaceStagePane: View {
                     workspaceHeaderMoreMenuItems(
                         store: store,
                         canShowInlineInspector: canShowInlineInspector,
-                        ctx: ctx
+                        ctx: ctx,
+                        onOpenWorkspaceScripts: onOpenWorkspaceScripts,
+                        onForkConversation: onForkConversation,
+                        onCompactContext: onCompactContext
                     )
+                }
+
+                if isWideBriefingLayout && !store.isShowingGlobalOverview {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(action: onToggleBriefingRail) {
+                            Image(systemName: "list.bullet.rectangle.portrait")
+                        }
+                        .accessibilityLabel(OrbitL10n.tr("Personal Agent Briefing"))
+                    }
                 }
 
                 if store.activeAgent != nil {
                     ToolbarItem(placement: .topBarPinnedTrailing) {
                         Button {
-                            store.hapticLight()
+                            OrbitHaptics.trigger(.selection)
                             store.startNewSessionDraft()
                         } label: {
                             Label("New Conversation", systemImage: "square.and.pencil")
@@ -893,8 +1400,8 @@ private struct WorkspaceStagePane: View {
             if !isSidebarVisible {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        store.hapticLight()
-                        store.activeSheet = .settings
+                        OrbitHaptics.trigger(.selection)
+                        store.presentSheetSafely(.settings)
                     } label: {
                         Label("Settings", systemImage: "gearshape")
                     }
@@ -913,6 +1420,22 @@ private struct WorkspaceStagePane: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if store.activeWorkspace == nil && store.activeProjectCuratedWorkspaces.isEmpty == false {
                     StandaloneGroupButton(store: store)
+                }
+
+                if isWideBriefingLayout && !store.isShowingGlobalOverview {
+                    Button(action: onToggleBriefingRail) {
+                        Image(systemName: "list.bullet.rectangle.portrait")
+                            .foregroundStyle(isBriefingRailVisible ? palette.fgPrimary : palette.fgSecondary)
+                            .overlay(alignment: .topTrailing) {
+                                if store.totalPendingApprovals > 0 && !isBriefingRailVisible {
+                                    Circle()
+                                        .fill(palette.warning)
+                                        .frame(width: 6.5, height: 6.5)
+                                        .offset(x: 2, y: -2)
+                                }
+                            }
+                    }
+                    .accessibilityLabel(OrbitL10n.tr("Personal Agent Briefing"))
                 }
 
                 Button {
@@ -934,26 +1457,40 @@ private struct WorkspaceStagePane: View {
                     workspaceHeaderMoreMenuItems(
                         store: store,
                         canShowInlineInspector: canShowInlineInspector,
-                        ctx: ctx
+                        ctx: ctx,
+                        onOpenWorkspaceScripts: onOpenWorkspaceScripts,
+                        onForkConversation: onForkConversation,
+                        onCompactContext: onCompactContext
                     )
                 } label: {
                     Label("More Actions", systemImage: "ellipsis")
                 }
 
                 Button {
-                    store.hapticLight()
+                    OrbitHaptics.trigger(.selection)
                     store.startNewSessionDraft()
                 } label: {
                     Label("New Conversation", systemImage: "square.and.pencil")
                 }
             }
         } else {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if isWideBriefingLayout && !store.isShowingGlobalOverview {
+                    Button(action: onToggleBriefingRail) {
+                        Image(systemName: "list.bullet.rectangle.portrait")
+                            .foregroundStyle(isBriefingRailVisible ? palette.fgPrimary : palette.fgSecondary)
+                    }
+                    .accessibilityLabel(OrbitL10n.tr("Personal Agent Briefing"))
+                }
+
                 Menu {
                     workspaceHeaderMoreMenuItems(
                         store: store,
                         canShowInlineInspector: canShowInlineInspector,
-                        ctx: ctx
+                        ctx: ctx,
+                        onOpenWorkspaceScripts: onOpenWorkspaceScripts,
+                        onForkConversation: onForkConversation,
+                        onCompactContext: onCompactContext
                     )
                 } label: {
                     Label("More Actions", systemImage: "ellipsis")
@@ -1020,7 +1557,13 @@ struct WorkspaceTopBar: View {
     @ObservedObject var store: OrbitIosStore
     let showSidebarButton: Bool
     let canShowInlineInspector: Bool
+    var isWideBriefingLayout: Bool = false
+    var isBriefingRailVisible: Bool = false
     let onToggleSidebar: () -> Void
+    var onToggleBriefingRail: () -> Void = {}
+    var onOpenWorkspaceScripts: (String, String, String) -> Void = { _, _, _ in }
+    var onForkConversation: (Bool) -> Void = { _ in }
+    var onCompactContext: (String) -> Void = { _ in }
 
     @Environment(\.orbitPalette) private var palette
 
@@ -1066,8 +1609,8 @@ struct WorkspaceTopBar: View {
 
             if store.hosts.isEmpty {
                 Button {
-                    store.hapticLight()
-                    store.activeSheet = .settings
+                    OrbitHaptics.trigger(.selection)
+                    store.presentSheetSafely(.settings)
                 } label: {
                     Image(systemName: "gearshape")
                         .font(OrbitTypography.icon)
@@ -1079,6 +1622,27 @@ struct WorkspaceTopBar: View {
                 .accessibilityLabel("Settings")
                 .padding(.trailing, -OrbitSpacing.sm)
             } else {
+                if isWideBriefingLayout && !store.isShowingGlobalOverview {
+                    Button(action: onToggleBriefingRail) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "list.bullet.rectangle.portrait")
+                                .font(OrbitTypography.icon)
+                                .foregroundStyle(isBriefingRailVisible ? palette.fgPrimary : palette.fgSecondary)
+                                .padding(OrbitSpacing.xs)
+                            if store.totalPendingApprovals > 0 && !isBriefingRailVisible {
+                                Circle()
+                                    .fill(palette.warning)
+                                    .frame(width: 6, height: 6)
+                                    .offset(x: 1, y: 1)
+                            }
+                        }
+                        .frame(width: OrbitSpacing.hitTarget, height: OrbitSpacing.hitTarget)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(OrbitL10n.tr("Personal Agent Briefing"))
+                }
+
                 if let agent = store.activeAgent {
                     let overviewColor: Color? = {
                         guard let hid = store.selectedHostId else { return nil }
@@ -1118,7 +1682,10 @@ struct WorkspaceTopBar: View {
                     workspaceHeaderMoreMenuItems(
                         store: store,
                         canShowInlineInspector: canShowInlineInspector,
-                        ctx: ctx
+                        ctx: ctx,
+                        onOpenWorkspaceScripts: onOpenWorkspaceScripts,
+                        onForkConversation: onForkConversation,
+                        onCompactContext: onCompactContext
                     )
                 } label: {
                     Image(systemName: "ellipsis")
@@ -1133,7 +1700,7 @@ struct WorkspaceTopBar: View {
 
                 if store.activeAgent != nil {
                     Button {
-                        store.hapticLight()
+                        OrbitHaptics.trigger(.selection)
                         store.startNewSessionDraft()
                     } label: {
                         Image(systemName: "square.and.pencil")
@@ -1340,6 +1907,1140 @@ private struct OrbitRenameAlertModifier: ViewModifier {
             } else {
                 Text("Enter a new display name.")
             }
+        }
+    }
+}
+
+// MARK: - Wide iPad Persistent 304pt Personal Agent Briefing Rail (H-07, H-08)
+
+private struct PersonalAgentBriefingRailView: View {
+    @ObservedObject var store: OrbitIosStore
+    let onClose: () -> Void
+
+    @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var briefing: FfiPersonalAgentBriefing? = nil
+    @State private var activityEntries: [FfiPersonalAgentActivityEntry] = []
+    @State private var isLoading: Bool = false
+    @State private var awayBannerDismissed: Bool = false
+    @State private var collapsedNeedsYou: Bool = false
+    @State private var collapsedInProgress: Bool = false
+    @State private var collapsedWaiting: Bool = false
+    @State private var collapsedCompleted: Bool = false
+    @State private var collapsedHandled: Bool = false
+    @State private var collapsedHosts: Bool = false
+    @State private var showAllInProgress: Bool = false
+    @State private var showAllWaiting: Bool = false
+    @State private var showAllCompleted: Bool = false
+    @State private var showAllActivity: Bool = false
+    @State private var expandedActivityKeys: Set<String> = []
+    @State private var confirmBatchApprove: Bool = false
+    @State private var isBatchApproving: Bool = false
+    @State private var isArchivingDone: Bool = false
+
+    private static let defaultVisibleWorkers = 5
+    private static let defaultVisibleWaiting = 3
+    private static let defaultVisibleActivity = 5
+
+    private var refreshKey: String {
+        let agents = store.currentHostDetail?.agents ?? []
+        let runningCount = agents.reduce(0) { $0 + ($1.isRunning ? 1 : 0) }
+        let awaitingCount = agents.reduce(0) { $0 + ($1.isAwaitingPermission ? 1 : 0) }
+        let archivedCount = store.currentHostDetail?.archivedAgents.count ?? 0
+        let onlineHosts = store.hosts.reduce(0) { count, host in
+            switch host.connectionState {
+            case .onlineDirect, .onlineRelay: return count + 1
+            case .connectingDirect, .connectingRelay, .disconnected: return count
+            }
+        }
+        return "\(store.selectedHostId ?? "")|\(store.selectedAgentId ?? "")|\(primaryRouterHostId ?? "")|\(store.totalPendingApprovals)|\(store.hosts.count)|\(onlineHosts)|\(agents.count)|\(runningCount)|\(awaitingCount)|\(archivedCount)"
+    }
+
+    private var primaryRouterHostId: String? {
+        store.primaryRouterCandidate?.hostId
+            ?? store.routerHostCandidates.first(where: { $0.routerEnabled })?.hostId
+            ?? store.selectedHostId
+    }
+
+    private var needsYouItems: [FfiBriefingDecision] {
+        briefing?.needsYou ?? []
+    }
+
+    private var batchEligibleItems: [FfiBriefingDecision] {
+        needsYouItems.filter { item in
+            item.batchEligible
+                && !item.humanOnly
+                && item.kind == .permission
+                && !(item.requestId ?? "").isEmpty
+        }
+    }
+
+    private var allWorkers: [FfiBriefingWorker] {
+        guard let b = briefing else { return [] }
+        var seen = Set<String>()
+        var list: [FfiBriefingWorker] = []
+        func appendIfNew(_ worker: FfiBriefingWorker) {
+            let key = "\(worker.hostId)::\(worker.agentId)"
+            if seen.insert(key).inserted {
+                list.append(worker)
+            }
+        }
+        for mission in b.missions {
+            appendIfNew(mission.root)
+            for child in mission.workers {
+                appendIfNew(child)
+            }
+        }
+        for other in b.otherActive {
+            appendIfNew(other)
+        }
+        return list
+    }
+
+    private var inProgressWorkers: [FfiBriefingWorker] {
+        allWorkers.filter { $0.state == .running || $0.state == .awaiting }
+    }
+
+    private var completedWorkers: [FfiBriefingWorker] {
+        allWorkers.filter { $0.state == .done || $0.state == .idle || $0.state == .error }
+    }
+
+    private var waitingItems: [FfiBriefingWaitItem] {
+        briefing?.waiting ?? []
+    }
+
+    private var hostItems: [FfiBriefingHost] {
+        briefing?.hosts ?? []
+    }
+
+    private var avatarAssignments: [String: OrbitSubagentAvatarAsset] {
+        var seeds: [String] = []
+        var seen = Set<String>()
+        func add(_ id: String) {
+            if seen.insert(id).inserted {
+                seeds.append(id)
+            }
+        }
+        for item in needsYouItems { add(item.agentId) }
+        for worker in allWorkers { add(worker.agentId) }
+        return OrbitSubagentAvatarRoster.assign(seeds: seeds)
+    }
+
+    private var hasAnyWorkSection: Bool {
+        !needsYouItems.isEmpty
+            || !inProgressWorkers.isEmpty
+            || !waitingItems.isEmpty
+            || !completedWorkers.isEmpty
+            || !activityEntries.isEmpty
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            headerBar
+            OrbitHairline()
+            ScrollView(.vertical, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: OrbitSpacing.md) {
+                    awayBanner
+                    needsYouSection
+                    inProgressSection
+                    waitingSection
+                    completedSection
+                    handledForYouSection
+
+                    if !hasAnyWorkSection && hostItems.count <= 1 && !isLoading {
+                        Text(OrbitL10n.tr("All quiet"))
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, OrbitSpacing.xl)
+                    }
+
+                    hostsSection
+                }
+                .padding(.horizontal, OrbitSpacing.md)
+                .padding(.vertical, OrbitSpacing.md)
+            }
+            .refreshable {
+                await loadBriefing(showSpinner: false)
+            }
+        }
+        .background(palette.canvas)
+        .task(id: refreshKey) {
+            if briefing != nil {
+                do {
+                    try await Task.sleep(nanoseconds: 180_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+            }
+            await loadBriefing(showSpinner: briefing == nil)
+        }
+        .alert(
+            OrbitL10n.fmt("Approve %d low-risk requests?", batchEligibleItems.count),
+            isPresented: $confirmBatchApprove
+        ) {
+            Button(OrbitL10n.tr("Approve All")) {
+                executeBatchApprove()
+            }
+            Button(OrbitL10n.tr("Cancel"), role: .cancel) {}
+        } message: {
+            Text(OrbitL10n.tr("Plans and high-risk actions always require individual review."))
+        }
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: OrbitSpacing.xs) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(palette.fgPrimary)
+
+            Text(OrbitL10n.tr("Briefing"))
+                .font(OrbitTypography.subhead(.semibold))
+                .foregroundStyle(palette.fgPrimary)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            if isLoading {
+                OrbitSpinnerRingView(color: palette.fgMuted, size: 12)
+                    .padding(.trailing, 4)
+            }
+
+            Button {
+                OrbitHaptics.trigger(.selection)
+                Task { await loadBriefing(showSpinner: true) }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(palette.fgSecondary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(OrbitL10n.tr("Refresh Briefing"))
+
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.fgMuted)
+                    .frame(width: 32, height: 32)
+                    .background(palette.subtleFill, in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(OrbitL10n.tr("Hide Briefing"))
+        }
+        .padding(.horizontal, OrbitSpacing.md)
+        .frame(height: 44)
+        .background(palette.canvas)
+    }
+
+    @ViewBuilder
+    private var awayBanner: some View {
+        if let since = briefing?.sinceLastVisit,
+           !awayBannerDismissed,
+           (since.completed > 0 || since.autoHandled > 0) {
+            let summary: String = {
+                if since.completed > 0 && since.autoHandled > 0 {
+                    return OrbitL10n.fmt("%d completed · %d auto-handled", Int(since.completed), Int(since.autoHandled))
+                } else if since.completed > 0 {
+                    return OrbitL10n.fmt("%d completed while away", Int(since.completed))
+                } else {
+                    return OrbitL10n.fmt("%d auto-handled while away", Int(since.autoHandled))
+                }
+            }()
+
+            HStack(spacing: OrbitSpacing.sm) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(palette.fgPrimary)
+
+                Text(summary)
+                    .font(OrbitTypography.meta(.medium))
+                    .foregroundStyle(palette.fgPrimary)
+                    .lineLimit(2)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    OrbitHaptics.trigger(.selection)
+                    OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
+                        awayBannerDismissed = true
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.fgMuted)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(OrbitL10n.tr("Dismiss"))
+            }
+            .padding(.horizontal, OrbitSpacing.sm + 2)
+            .padding(.vertical, OrbitSpacing.sm)
+            .background(palette.recessed, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+
+    // MARK: - Section 1: Needs You
+
+    @ViewBuilder
+    private var needsYouSection: some View {
+        if !needsYouItems.isEmpty {
+            VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(palette.warning)
+                        .frame(width: 6, height: 6)
+
+                    Text(OrbitL10n.tr("Needs You"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.warning)
+
+                    Text("\(needsYouItems.count)")
+                        .font(OrbitTypography.meta(.medium))
+                        .foregroundStyle(palette.warning.opacity(0.85))
+
+                    Spacer(minLength: 4)
+
+                    if !batchEligibleItems.isEmpty {
+                        Button {
+                            OrbitHaptics.trigger(.action)
+                            confirmBatchApprove = true
+                        } label: {
+                            Text(OrbitL10n.fmt("Approve %d", batchEligibleItems.count))
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(palette.onPrimary)
+                                .padding(.horizontal, 9)
+                                .frame(height: 24)
+                                .background(palette.primary, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isBatchApproving)
+                    }
+
+                    sectionCollapseButton(collapsed: $collapsedNeedsYou)
+                }
+
+                if !collapsedNeedsYou {
+                    let avatars = avatarAssignments
+                    VStack(spacing: OrbitSpacing.sm) {
+                        ForEach(needsYouItems, id: \.key) { decision in
+                            briefingDecisionCard(decision, avatar: avatars[decision.agentId])
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func briefingDecisionCard(
+        _ decision: FfiBriefingDecision,
+        avatar: OrbitSubagentAvatarAsset?
+    ) -> some View {
+        let isDanger = decision.kind == .error
+            || decision.riskLevel?.lowercased() == "high"
+            || decision.riskLevel?.lowercased() == "critical"
+        let liveAgent = resolveLiveAgent(hostId: decision.hostId, agentId: decision.agentId)
+        let catalogs = store.detail(forHostId: decision.hostId)?.providerCatalogs ?? []
+        let modelLabel = OrbitFormatters.compactAgentModelLabel(agent: liveAgent, catalogs: catalogs)
+        let effortLabel = liveAgent?.effort.map(OrbitFormatters.compactEffortLabel)
+        let statusLabel: String = {
+            switch decision.kind {
+            case .plan: return OrbitL10n.tr("Plan Review")
+            case .error: return OrbitL10n.tr("Error")
+            case .permission, .awaiting: return OrbitL10n.tr("Approval required")
+            }
+        }()
+
+        return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+            Button {
+                openSession(hostId: decision.hostId, agentId: decision.agentId)
+            } label: {
+                HStack(spacing: OrbitSpacing.sm) {
+                    OrbitSubagentAvatarView(
+                        seed: decision.agentId,
+                        size: 24,
+                        assetOverride: avatar,
+                        statusDotColor: isDanger ? palette.danger : palette.warning
+                    )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 4) {
+                            Text(decision.agentTitle.isEmpty ? decision.agentId : decision.agentTitle)
+                                .font(OrbitTypography.rowTitle(.medium))
+                                .foregroundStyle(palette.fgPrimary)
+                                .lineLimit(1)
+
+                            Spacer(minLength: 4)
+
+                            let elapsed = OrbitFormatters.briefingElapsedLabel(timestampMs: decision.updatedAtMs)
+                            if !elapsed.isEmpty {
+                                Text(elapsed)
+                                    .font(OrbitTypography.meta(.regular))
+                                    .foregroundStyle(palette.fgFaint)
+                                    .fixedSize()
+                            }
+                        }
+
+                        OrbitAgentMetaLineView(
+                            provider: liveAgent?.provider ?? .claudeCode,
+                            modelLabel: modelLabel,
+                            effortLabel: effortLabel,
+                            fallbackLabel: liveAgent.map(OrbitFormatters.agentFallbackProviderLabel) ?? OrbitL10n.tr("Agent"),
+                            statusText: statusLabel,
+                            statusColor: isDanger ? palette.danger : palette.warning,
+                            statusEmphasis: true,
+                            secondaryMeta: hostItems.count > 1 ? decision.hostName : nil
+                        )
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if !decision.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(decision.summary.trimmingCharacters(in: .whitespacesAndNewlines))
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(palette.fgSecondary)
+                    .lineLimit(2)
+            }
+
+            if let rec = decision.routerRecommendation {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.fgSecondary)
+                        .padding(.top, 1)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(
+                            rec.decision.lowercased() == "deny"
+                                ? OrbitL10n.tr("PA recommends Deny")
+                                : OrbitL10n.tr("PA recommends Allow")
+                        )
+                        .font(OrbitTypography.meta(.medium))
+                        .foregroundStyle(rec.decision.lowercased() == "deny" ? palette.danger : palette.direct)
+
+                        if !rec.reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text(rec.reason.trimmingCharacters(in: .whitespacesAndNewlines))
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.fgMuted)
+                                .lineLimit(2)
+                        }
+                    }
+                }
+                .padding(OrbitSpacing.sm)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            HStack(spacing: 6) {
+                Spacer(minLength: 0)
+
+                if decision.kind == .permission, let reqId = decision.requestId, !reqId.isEmpty {
+                    Button {
+                        OrbitHaptics.trigger(.warning)
+                        store.resolveChildPermission(
+                            childHostId: decision.hostId,
+                            childAgentId: decision.agentId,
+                            requestId: reqId,
+                            decision: "deny"
+                        )
+                        Task { await loadBriefing(showSpinner: false) }
+                    } label: {
+                        Text(OrbitL10n.tr("Deny"))
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(palette.danger)
+                            .padding(.horizontal, 10)
+                            .frame(height: 26)
+                            .background(palette.danger.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        OrbitHaptics.trigger(.success)
+                        store.resolveChildPermission(
+                            childHostId: decision.hostId,
+                            childAgentId: decision.agentId,
+                            requestId: reqId,
+                            decision: "allow"
+                        )
+                        Task { await loadBriefing(showSpinner: false) }
+                    } label: {
+                        Text(OrbitL10n.tr("Allow"))
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(palette.onPrimary)
+                            .padding(.horizontal, 10)
+                            .frame(height: 26)
+                            .background(palette.primary, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    openSession(hostId: decision.hostId, agentId: decision.agentId)
+                } label: {
+                    Text(decision.kind == .plan ? OrbitL10n.tr("Review") : OrbitL10n.tr("View"))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(palette.fgPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 26)
+                        .background(palette.subtleFill, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(OrbitSpacing.md)
+        .orbitGroupedInsetCard(
+            cornerRadius: 12,
+            borderColor: (isDanger ? palette.danger : palette.warning).opacity(0.45),
+            borderWidth: 0.75
+        )
+    }
+
+    // MARK: - Section 2: In Progress
+
+    @ViewBuilder
+    private var inProgressSection: some View {
+        if !inProgressWorkers.isEmpty {
+            VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+                HStack(spacing: 6) {
+                    if collapsedInProgress {
+                        OrbitSpinnerRingView(color: palette.fgSecondary, size: 11)
+                    }
+
+                    Text(OrbitL10n.tr("In Progress"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.fgMuted)
+
+                    Text("\(inProgressWorkers.count)")
+                        .font(OrbitTypography.meta(.regular))
+                        .foregroundStyle(palette.fgFaint)
+
+                    Spacer(minLength: 4)
+
+                    sectionCollapseButton(collapsed: $collapsedInProgress)
+                }
+
+                if !collapsedInProgress {
+                    let avatars = avatarAssignments
+                    let visible = showAllInProgress
+                        ? inProgressWorkers
+                        : Array(inProgressWorkers.prefix(Self.defaultVisibleWorkers))
+                    VStack(spacing: 2) {
+                        ForEach(visible, id: \.self) { worker in
+                            briefingWorkerRow(worker, avatar: avatars[worker.agentId])
+                        }
+                        if inProgressWorkers.count > Self.defaultVisibleWorkers {
+                            showMoreToggle(
+                                expanded: $showAllInProgress,
+                                hiddenCount: inProgressWorkers.count - Self.defaultVisibleWorkers
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Section 3: Waiting
+
+    @ViewBuilder
+    private var waitingSection: some View {
+        if !waitingItems.isEmpty {
+            VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+                HStack(spacing: 6) {
+                    Image(systemName: "alarm")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.accentSky)
+
+                    Text(OrbitL10n.tr("Waiting"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.fgMuted)
+
+                    Text("\(waitingItems.count)")
+                        .font(OrbitTypography.meta(.regular))
+                        .foregroundStyle(palette.fgFaint)
+
+                    Spacer(minLength: 4)
+
+                    sectionCollapseButton(collapsed: $collapsedWaiting)
+                }
+
+                if !collapsedWaiting {
+                    let visible = showAllWaiting
+                        ? waitingItems
+                        : Array(waitingItems.prefix(Self.defaultVisibleWaiting))
+                    VStack(spacing: 4) {
+                        ForEach(visible, id: \.key) { item in
+                            Button {
+                                if let pa = briefing?.personalAgent,
+                                   item.hostId == pa.hostId && item.agentId == pa.agentId {
+                                    OrbitHaptics.trigger(.selection)
+                                    store.presentSheetSafely(.automations)
+                                } else {
+                                    openSession(hostId: item.hostId, agentId: item.agentId)
+                                }
+                            } label: {
+                                HStack(spacing: OrbitSpacing.sm) {
+                                    Image(systemName: waitIconName(item.kind))
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(waitIconColor(item.kind))
+                                        .frame(width: 16)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 4) {
+                                            Text(item.title)
+                                                .font(OrbitTypography.subhead(.medium))
+                                                .foregroundStyle(palette.fgPrimary)
+                                                .lineLimit(1)
+
+                                            Spacer(minLength: 4)
+
+                                            if let due = item.dueAtMs, due > 0 {
+                                                Text(OrbitFormatters.waitCountdownLabel(dueAtMs: due))
+                                                    .font(OrbitTypography.meta(.medium))
+                                                    .foregroundStyle(palette.fgPrimary)
+                                                    .fixedSize()
+                                            }
+                                        }
+
+                                        if !item.detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                            Text(item.detail.trimmingCharacters(in: .whitespacesAndNewlines))
+                                                .font(OrbitTypography.meta(.regular))
+                                                .foregroundStyle(palette.fgMuted)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .frame(minHeight: 40)
+                                .background(palette.recessed, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if waitingItems.count > Self.defaultVisibleWaiting {
+                            showMoreToggle(
+                                expanded: $showAllWaiting,
+                                hiddenCount: waitingItems.count - Self.defaultVisibleWaiting
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Section 4: Completed
+
+    @ViewBuilder
+    private var completedSection: some View {
+        if !completedWorkers.isEmpty {
+            VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+                HStack(spacing: 6) {
+                    Text(OrbitL10n.tr("Completed"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.fgMuted)
+
+                    Text("\(completedWorkers.count)")
+                        .font(OrbitTypography.meta(.regular))
+                        .foregroundStyle(palette.fgFaint)
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        archiveCompletedWorkers()
+                    } label: {
+                        Text(OrbitL10n.tr("Archive Done"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(palette.fgSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isArchivingDone)
+
+                    sectionCollapseButton(collapsed: $collapsedCompleted)
+                }
+
+                if !collapsedCompleted {
+                    let avatars = avatarAssignments
+                    let visible = showAllCompleted
+                        ? completedWorkers
+                        : Array(completedWorkers.prefix(Self.defaultVisibleWorkers))
+                    VStack(spacing: 2) {
+                        ForEach(visible, id: \.self) { worker in
+                            briefingWorkerRow(worker, avatar: avatars[worker.agentId])
+                        }
+                        if completedWorkers.count > Self.defaultVisibleWorkers {
+                            showMoreToggle(
+                                expanded: $showAllCompleted,
+                                hiddenCount: completedWorkers.count - Self.defaultVisibleWorkers
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Section 5: Handled for You
+
+    @ViewBuilder
+    private var handledForYouSection: some View {
+        if !activityEntries.isEmpty {
+            VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+                HStack(spacing: 6) {
+                    Text(OrbitL10n.tr("Handled for You"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.fgMuted)
+
+                    Text("\(activityEntries.count)")
+                        .font(OrbitTypography.meta(.regular))
+                        .foregroundStyle(palette.fgFaint)
+
+                    Spacer(minLength: 4)
+
+                    sectionCollapseButton(collapsed: $collapsedHandled)
+                }
+
+                if !collapsedHandled {
+                    let visible = showAllActivity
+                        ? activityEntries
+                        : Array(activityEntries.prefix(Self.defaultVisibleActivity))
+                    VStack(spacing: 4) {
+                        ForEach(visible, id: \.self) { entry in
+                            let entryKey = "\(entry.seq):\(entry.timestampMs)"
+                            let isExpanded = expandedActivityKeys.contains(entryKey)
+                            let isDenied = entry.decision.lowercased() == "deny"
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Image(systemName: isDenied ? "xmark" : "checkmark")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(isDenied ? palette.danger : palette.direct)
+                                        .padding(.top, 3)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 4) {
+                                            Text(entry.agentTitle)
+                                                .font(OrbitTypography.subhead(.medium))
+                                                .foregroundStyle(palette.fgPrimary)
+                                                .lineLimit(1)
+
+                                            Spacer(minLength: 4)
+
+                                            Text(OrbitFormatters.briefingElapsedLabel(timestampMs: entry.timestampMs))
+                                                .font(OrbitTypography.meta(.regular))
+                                                .foregroundStyle(palette.fgFaint)
+                                                .fixedSize()
+                                        }
+
+                                        Text(entry.summary)
+                                            .font(OrbitTypography.meta(.regular))
+                                            .foregroundStyle(palette.fgSecondary)
+                                            .lineLimit(1)
+
+                                        HStack(spacing: 4) {
+                                            Text(isDenied ? OrbitL10n.tr("Denied") : OrbitL10n.tr("Allowed"))
+                                                .font(OrbitTypography.meta(.medium))
+                                                .foregroundStyle(isDenied ? palette.danger : palette.direct)
+                                            Text("·")
+                                                .font(OrbitTypography.meta(.regular))
+                                                .foregroundStyle(palette.fgFaint)
+                                            Text(actorDisplayLabel(entry.actor))
+                                                .font(OrbitTypography.meta(.regular))
+                                                .foregroundStyle(palette.fgMuted)
+                                                .lineLimit(1)
+                                        }
+                                    }
+
+                                    if let targetAgentId = entry.agentId, !targetAgentId.isEmpty {
+                                        Button {
+                                            let targetHost = (entry.hostId?.isEmpty == false ? entry.hostId : nil)
+                                                ?? primaryRouterHostId
+                                                ?? store.selectedHostId
+                                                ?? ""
+                                            if !targetHost.isEmpty {
+                                                openSession(hostId: targetHost, agentId: targetAgentId)
+                                            }
+                                        } label: {
+                                            Image(systemName: "arrow.up.right")
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundStyle(palette.fgMuted)
+                                                .frame(width: 24, height: 24)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    guard !entry.reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                                        return
+                                    }
+                                    OrbitHaptics.trigger(.selection)
+                                    OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
+                                        if isExpanded {
+                                            expandedActivityKeys.remove(entryKey)
+                                        } else {
+                                            expandedActivityKeys.insert(entryKey)
+                                        }
+                                    }
+                                }
+
+                                if isExpanded && !entry.reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Text(entry.reason.trimmingCharacters(in: .whitespacesAndNewlines))
+                                        .font(OrbitTypography.meta(.regular))
+                                        .foregroundStyle(palette.fgMuted)
+                                        .padding(.leading, 16)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(
+                                isExpanded ? palette.recessed : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            )
+                        }
+
+                        if activityEntries.count > Self.defaultVisibleActivity {
+                            showMoreToggle(
+                                expanded: $showAllActivity,
+                                hiddenCount: activityEntries.count - Self.defaultVisibleActivity
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Section 6: Hosts (multi-host only)
+
+    @ViewBuilder
+    private var hostsSection: some View {
+        if hostItems.count > 1 {
+            VStack(alignment: .leading, spacing: OrbitSpacing.xs) {
+                HStack(spacing: 6) {
+                    Text(OrbitL10n.tr("Hosts"))
+                        .font(OrbitTypography.meta(.semibold))
+                        .foregroundStyle(palette.fgMuted)
+
+                    Spacer(minLength: 4)
+
+                    if let counts = briefing?.counts {
+                        Text("\(counts.hostsOnline)/\(counts.hostsTotal)")
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgSecondary)
+                    }
+
+                    sectionCollapseButton(collapsed: $collapsedHosts)
+                }
+
+                if !collapsedHosts {
+                    OrbitFlowLayout(spacing: 6, rowSpacing: 6, alignment: .leading) {
+                        ForEach(hostItems, id: \.hostId) { host in
+                            Button {
+                                OrbitHaptics.trigger(.selection)
+                                store.selectHost(host.hostId)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(host.online ? palette.direct : palette.fgMuted)
+                                        .frame(width: 6, height: 6)
+                                    Text(host.name)
+                                        .font(OrbitTypography.meta(host.isPersonalAgentHost ? .medium : .regular))
+                                        .foregroundStyle(host.isPersonalAgentHost ? palette.fgPrimary : palette.fgSecondary)
+                                        .lineLimit(1)
+                                    if host.isPersonalAgentHost {
+                                        Image(systemName: "sparkles")
+                                            .font(.system(size: 9.5, weight: .medium))
+                                            .foregroundStyle(palette.fgPrimary)
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(
+                                    host.isPersonalAgentHost ? palette.recessed : palette.elevated,
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(palette.hairline, lineWidth: 0.5)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Shared Row & Helper Builders
+
+    private func briefingWorkerRow(
+        _ worker: FfiBriefingWorker,
+        avatar: OrbitSubagentAvatarAsset?
+    ) -> some View {
+        let liveAgent = resolveLiveAgent(hostId: worker.hostId, agentId: worker.agentId)
+        let catalogs = store.detail(forHostId: worker.hostId)?.providerCatalogs ?? []
+        let modelLabel = OrbitFormatters.compactAgentModelLabel(agent: liveAgent, catalogs: catalogs)
+        let effortLabel = liveAgent?.effort.map(OrbitFormatters.compactEffortLabel)
+        let dotColor: Color? = {
+            switch worker.state {
+            case .awaiting: return palette.warning
+            case .error: return palette.danger
+            case .running: return palette.direct
+            case .done, .idle: return nil
+            }
+        }()
+        let statusInfo: (String, Color, Bool) = {
+            switch worker.state {
+            case .running: return (OrbitL10n.tr("Working"), palette.fgMuted, false)
+            case .awaiting: return (OrbitL10n.tr("Approval required"), palette.warning, true)
+            case .error: return (OrbitL10n.tr("Failed"), palette.danger, true)
+            case .done: return (OrbitL10n.tr("Finished"), palette.fgMuted, false)
+            case .idle: return (OrbitL10n.tr("Idle"), palette.fgMuted, false)
+            }
+        }()
+        let isSelected = !store.isDraftNewSession
+            && store.selectedHostId == worker.hostId
+            && store.selectedAgentId == worker.agentId
+
+        return Button {
+            openSession(hostId: worker.hostId, agentId: worker.agentId)
+        } label: {
+            HStack(spacing: OrbitSpacing.sm) {
+                OrbitSubagentAvatarView(
+                    seed: worker.agentId,
+                    size: 24,
+                    assetOverride: avatar,
+                    statusDotColor: dotColor
+                )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text(worker.title.isEmpty ? worker.agentId : worker.title)
+                            .font(OrbitTypography.rowTitle(.medium))
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 4)
+
+                        let elapsed = OrbitFormatters.briefingElapsedLabel(timestampMs: worker.updatedAtMs)
+                        if !elapsed.isEmpty {
+                            Text(elapsed)
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.fgFaint)
+                                .fixedSize()
+                        }
+                    }
+
+                    OrbitAgentMetaLineView(
+                        provider: liveAgent?.provider ?? worker.provider,
+                        modelLabel: modelLabel,
+                        effortLabel: effortLabel,
+                        fallbackLabel: liveAgent.map(OrbitFormatters.agentFallbackProviderLabel)
+                            ?? OrbitFormatters.providerShortLabel(worker.provider),
+                        statusText: statusInfo.0,
+                        statusColor: statusInfo.1,
+                        statusEmphasis: statusInfo.2,
+                        secondaryMeta: hostItems.count > 1 ? worker.hostName : nil
+                    )
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(minHeight: 40)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(isSelected ? palette.activeRowFill : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func sectionCollapseButton(collapsed: Binding<Bool>) -> some View {
+        Button {
+            OrbitHaptics.trigger(.selection)
+            OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
+                collapsed.wrappedValue.toggle()
+            }
+        } label: {
+            Image(systemName: "chevron.right")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(palette.fgMuted)
+                .rotationEffect(.degrees(collapsed.wrappedValue ? 0 : 90))
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func showMoreToggle(expanded: Binding<Bool>, hiddenCount: Int) -> some View {
+        Button {
+            OrbitHaptics.trigger(.selection)
+            OrbitMotion.withResolvedAnimation(OrbitMotion.fast, reduceMotion: reduceMotion) {
+                expanded.wrappedValue.toggle()
+            }
+        } label: {
+            Text(
+                expanded.wrappedValue
+                    ? OrbitL10n.tr("Show less")
+                    : OrbitL10n.fmt("Show %d more…", hiddenCount)
+            )
+            .font(OrbitTypography.meta(.medium))
+            .foregroundStyle(palette.fgMuted)
+            .padding(.horizontal, 8)
+            .frame(height: 28, alignment: .leading)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func waitIconName(_ kind: FfiBriefingWaitKind) -> String {
+        switch kind {
+        case .timer: return "alarm"
+        case .goal: return "target"
+        case .background: return "clock"
+        }
+    }
+
+    private func waitIconColor(_ kind: FfiBriefingWaitKind) -> Color {
+        switch kind {
+        case .goal: return palette.direct
+        case .timer: return palette.accentSky
+        case .background: return palette.fgMuted
+        }
+    }
+
+    private func actorDisplayLabel(_ actor: String) -> String {
+        switch actor {
+        case "personal_agent": return OrbitL10n.tr("Personal Agent")
+        case "guardian_tier1": return OrbitL10n.tr("Guardian")
+        default: return OrbitL10n.tr("Rule")
+        }
+    }
+
+    private func resolveLiveAgent(hostId: String, agentId: String) -> FfiAgentCard? {
+        store.detail(forHostId: hostId)?.agents.first(where: { $0.agentId == agentId })
+    }
+
+    private func openSession(hostId: String, agentId: String) {
+        OrbitHaptics.trigger(.selection)
+        store.selectAgent(hostId: hostId, agentId: agentId)
+        store.markAgentReadOnCore(hostId: hostId, agentId: agentId)
+    }
+
+    private func loadBriefing(showSpinner: Bool) async {
+        if showSpinner {
+            isLoading = true
+        }
+        let targetRouterHost = primaryRouterHostId
+        let fetchedBriefing = await store.fetchPersonalAgentBriefing(primaryRouterHostId: targetRouterHost)
+        guard !Task.isCancelled else {
+            isLoading = false
+            return
+        }
+        self.briefing = fetchedBriefing
+
+        if let activityHost = fetchedBriefing?.personalAgent?.hostId ?? targetRouterHost,
+           !activityHost.isEmpty {
+            let outcome = await store.fetchPersonalAgentActivity(hostId: activityHost, limit: 30)
+            guard !Task.isCancelled else {
+                isLoading = false
+                return
+            }
+            if case let .success(entries) = outcome {
+                self.activityEntries = entries
+            }
+        }
+        isLoading = false
+    }
+
+    private func archiveCompletedWorkers() {
+        let targets = completedWorkers
+        guard !targets.isEmpty, !isArchivingDone else { return }
+        OrbitHaptics.trigger(.action)
+
+        if targets.count == 1, let only = targets.first {
+            isArchivingDone = true
+            store.archiveSession(only.agentId, hostId: only.hostId)
+            Task { @MainActor in
+                defer { isArchivingDone = false }
+                do {
+                    try await Task.sleep(nanoseconds: 200_000_000)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                await loadBriefing(showSpinner: false)
+            }
+            return
+        }
+
+        guard let coreRef = store.core else { return }
+        isArchivingDone = true
+        let pairs: [(hostId: String, agentId: String)] = targets.map { ($0.hostId, $0.agentId) }
+        let affectedHosts = Set(targets.map(\.hostId))
+        let selectedWasArchived = targets.contains {
+            $0.hostId == store.selectedHostId && $0.agentId == store.selectedAgentId
+        }
+
+        Task { @MainActor in
+            defer { isArchivingDone = false }
+            await Task.detached(priority: .userInitiated) {
+                for pair in pairs {
+                    coreRef.archiveAgent(hostId: pair.hostId, agentId: pair.agentId)
+                }
+            }.value
+            guard !Task.isCancelled else { return }
+            if selectedWasArchived {
+                store.startNewSessionDraft()
+            }
+            for hid in affectedHosts {
+                store.reloadHostDetail(hid)
+            }
+            store.refreshSidebar()
+            OrbitHaptics.trigger(.success)
+            store.showToast(OrbitL10n.fmt("Archived %d sessions", pairs.count))
+            await loadBriefing(showSpinner: false)
+        }
+    }
+
+    private func executeBatchApprove() {
+        let targets = batchEligibleItems
+        guard !targets.isEmpty, !isBatchApproving else { return }
+        isBatchApproving = true
+        let grouped = Dictionary(grouping: targets, by: \.hostId)
+        Task { @MainActor in
+            defer { isBatchApproving = false }
+            var totalResolved: UInt64 = 0
+            for (hid, items) in grouped {
+                let reqIds: [FfiPermissionRequestId] = items.compactMap { item in
+                    guard let rid = item.requestId, !rid.isEmpty else { return nil }
+                    return FfiPermissionRequestId(agentId: item.agentId, permissionRequestId: rid)
+                }
+                guard !reqIds.isEmpty else { continue }
+                let outcome = await store.runScopedCoreRpc(hostId: hid) { core, resolvedHostId in
+                    try core.resolvePermissionsBatch(hostId: resolvedHostId, items: reqIds, decision: "allow")
+                }
+                if case let .success(res) = outcome {
+                    totalResolved += res.resolvedCount
+                }
+            }
+            if totalResolved > 0 {
+                OrbitHaptics.trigger(.success)
+                store.showToast(OrbitL10n.fmt("Approved %d", Int(totalResolved)))
+            }
+            await loadBriefing(showSpinner: false)
         }
     }
 }

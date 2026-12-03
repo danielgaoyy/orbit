@@ -71,6 +71,8 @@ public struct OrbitPalette: Equatable, Sendable {
     public let isDark: Bool
     /// `--surface-base` (`#FCFCFE` light / `#17181E` dark)
     public let canvas: Color
+    /// Grouped inset page backdrop (`#F1F3F6` light / `#111217` dark) behind raised cards (`#FFFFFF` / `#20222B`)
+    public let groupedCanvas: Color
     /// `--surface-recessed` (`#F5F6F8` light / `#121318` dark)
     public let drawer: Color
     /// `--surface-raised` (`#FFFFFF` light / `#20222B` dark)
@@ -115,6 +117,7 @@ public struct OrbitPalette: Equatable, Sendable {
     public static let light = OrbitPalette(
         isDark: false,
         canvas: Color(hex: "#FCFCFE"),
+        groupedCanvas: Color(hex: "#F1F3F6"),
         drawer: Color(hex: "#F5F6F8"),
         elevated: Color(hex: "#FFFFFF"),
         overlay: Color(hex: "#FFFFFF"),
@@ -144,6 +147,7 @@ public struct OrbitPalette: Equatable, Sendable {
     public static let graphiteDark = OrbitPalette(
         isDark: true,
         canvas: Color(hex: "#17181E"),
+        groupedCanvas: Color(hex: "#111217"),
         drawer: Color(hex: "#121318"),
         elevated: Color(hex: "#20222B"),
         overlay: Color(hex: "#272A35"),
@@ -172,6 +176,7 @@ public struct OrbitPalette: Equatable, Sendable {
     public static let oledPure = OrbitPalette(
         isDark: true,
         canvas: Color(hex: "#000000"),
+        groupedCanvas: Color(hex: "#000000"),
         drawer: Color(hex: "#0A0B0F"),
         elevated: Color(hex: "#14161C"),
         overlay: Color(hex: "#1C1F28"),
@@ -270,6 +275,11 @@ public enum OrbitTypography {
         .system(size: 15, weight: weight, design: .default).italic()
     }
 
+    /// Tier 2b: 14pt — Strict 2-line sidebar/list row titles (H-01)
+    public static func rowTitle(_ weight: Font.Weight = .medium) -> Font {
+        .system(size: 14, weight: weight, design: .default)
+    }
+
     /// Tier 3: 13pt — Top bar session title, Settled step summary row, Button labels, Approval header, Drawer subtitles
     public static func subhead(_ weight: Font.Weight = .regular) -> Font {
         .system(size: 13, weight: weight, design: .default)
@@ -327,6 +337,9 @@ public enum OrbitSpacing {
     public static let sidebarWidth: CGFloat = 260
     public static let drawerWidth: CGFloat = 316
     public static let inspectorWidth: CGFloat = 360
+    public static let briefingRailWidth: CGFloat = 304
+    /// Unified 300ms long-press duration across interactive surfaces (H-32)
+    public static let longPressDuration: TimeInterval = 0.30
 }
 
 // MARK: - Typography & Touch Target Modifiers
@@ -415,6 +428,48 @@ public extension View {
             self
         }
     }
+
+    /// Reusable grouped inset card surface (`palette.elevated` + `palette.hairline` over `palette.groupedCanvas`, H-59).
+    func orbitGroupedInsetCard(
+        cornerRadius: CGFloat = 14,
+        borderColor: Color? = nil,
+        borderWidth: CGFloat = 0.5
+    ) -> some View {
+        self.modifier(
+            OrbitGroupedInsetCardModifier(
+                cornerRadius: cornerRadius,
+                borderColor: borderColor,
+                borderWidth: borderWidth
+            )
+        )
+    }
+}
+
+public struct OrbitGroupedInsetCardModifier: ViewModifier {
+    @Environment(\.orbitPalette) private var palette
+    public var cornerRadius: CGFloat
+    public var borderColor: Color?
+    public var borderWidth: CGFloat
+
+    public init(
+        cornerRadius: CGFloat = 14,
+        borderColor: Color? = nil,
+        borderWidth: CGFloat = 0.5
+    ) {
+        self.cornerRadius = cornerRadius
+        self.borderColor = borderColor
+        self.borderWidth = borderWidth
+    }
+
+    public func body(content: Content) -> some View {
+        content
+            .background(palette.elevated)
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(borderColor ?? palette.hairline, lineWidth: borderWidth)
+            )
+    }
 }
 
 public struct OrbitGlassContainer<Content: View>: View {
@@ -439,7 +494,45 @@ public struct OrbitGlassContainer<Content: View>: View {
 
 // MARK: - Shared Components & Formatters
 
-// MARK: - Canonical Motion Tokens & Localization Helper
+// MARK: - Canonical Motion Tokens, Semantic Haptics & Localization Helper
+
+public enum OrbitHapticTier: Sendable {
+    case selection
+    case action
+    case success
+    case warning
+}
+
+/// Unified 4-tier semantic haptics helper (H-36).
+public enum OrbitHaptics {
+    public static func trigger(_ tier: OrbitHapticTier) {
+        let fire: () -> Void = {
+            switch tier {
+            case .selection:
+                let generator = UISelectionFeedbackGenerator()
+                generator.prepare()
+                generator.selectionChanged()
+            case .action:
+                let generator = UIImpactFeedbackGenerator(style: .medium)
+                generator.prepare()
+                generator.impactOccurred()
+            case .success:
+                let generator = UINotificationFeedbackGenerator()
+                generator.prepare()
+                generator.notificationOccurred(.success)
+            case .warning:
+                let generator = UINotificationFeedbackGenerator()
+                generator.prepare()
+                generator.notificationOccurred(.warning)
+            }
+        }
+        if Thread.isMainThread {
+            fire()
+        } else {
+            DispatchQueue.main.async(execute: fire)
+        }
+    }
+}
 
 public enum OrbitMotion {
     /// 110ms — tactile press, micro highlights
@@ -450,6 +543,27 @@ public enum OrbitMotion {
     public static let overlay: Animation = .easeOut(duration: 0.19)
     /// 240ms — structural panes & sheets
     public static let panel: Animation = .spring(response: 0.26, dampingFraction: 0.90)
+    /// Critically-damped physical spring for interactive drawer glide (zero bounce, H-05)
+    public static let drawerSpring: Animation = .spring(response: 0.28, dampingFraction: 1.0)
+
+    /// Returns `nil` when Reduce Motion is enabled, otherwise returns `animation` (H-36).
+    public static func resolve(
+        _ animation: Animation,
+        reduceMotion: Bool? = nil
+    ) -> Animation? {
+        let isReduced = reduceMotion ?? UIAccessibility.isReduceMotionEnabled
+        return isReduced ? nil : animation
+    }
+
+    /// Executes `body` with `OrbitMotion.resolve(...)` so reduced-motion users never get motion sickness.
+    @discardableResult
+    public static func withResolvedAnimation<Result>(
+        _ animation: Animation = ui,
+        reduceMotion: Bool? = nil,
+        _ body: () throws -> Result
+    ) rethrows -> Result {
+        try withAnimation(resolve(animation, reduceMotion: reduceMotion), body)
+    }
 }
 
 public enum OrbitL10n {
@@ -1080,6 +1194,224 @@ public enum OrbitFormatters {
         guard let date = parsed else { return "" }
         let ms = Int64(date.timeIntervalSince1970 * 1000.0)
         return relativeTimeLabel(timestampMs: ms)
+    }
+
+    /// Compact model label aligned with HarmonyOS `resolveCompactAgentModelLabel` (H-01).
+    public static func compactAgentModelLabel(
+        agent: FfiAgentCard?,
+        catalogs: [FfiProviderModelCatalog]
+    ) -> String {
+        guard let agent else { return "" }
+        let rawModel = (agent.model ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawModel.isEmpty, rawModel.lowercased() != "default" else { return "" }
+        if agent.provider == .acp {
+            return rawModel
+        }
+        var formatted = rawModel
+        if let catalog = catalogs.first(where: { $0.provider == agent.provider }),
+           let spec = catalog.models.first(where: { $0.id == rawModel }) {
+            formatted = spec.label
+        }
+        let compact: String
+        if agent.provider == .claudeCode {
+            compact = formatted.replacingOccurrences(
+                of: "^Claude\\s+",
+                with: "",
+                options: [.regularExpression, .caseInsensitive]
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            compact = formatted.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return (!compact.isEmpty && compact.lowercased() != "default") ? compact : ""
+    }
+
+    /// Fallback label when model is unset/default (H-01).
+    public static func agentFallbackProviderLabel(for agent: FfiAgentCard) -> String {
+        if agent.provider == .acp {
+            if let direct = agent.acpAgentId?.trimmingCharacters(in: .whitespacesAndNewlines), !direct.isEmpty {
+                return direct
+            }
+            if let labeled = (agent.labels["orbit.acp_agent_id"] ?? agent.labels["acp_agent_id"])?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !labeled.isEmpty {
+                return labeled
+            }
+            return providerShortLabel(.acp)
+        }
+        return providerShortLabel(agent.provider)
+    }
+
+    public struct CompactAgentStatusBadge: Equatable, Sendable {
+        public let label: String
+        public let isWarning: Bool
+        public let isDanger: Bool
+    }
+
+    /// Non-idle status badge for Line 2 of strict 2-line conversation rows (H-01).
+    public static func compactAgentStatusSummary(for agent: FfiAgentCard) -> CompactAgentStatusBadge? {
+        if agent.isAwaitingPermission {
+            return CompactAgentStatusBadge(
+                label: OrbitL10n.tr("Approval required"),
+                isWarning: true,
+                isDanger: false
+            )
+        }
+        let lower = agent.statusLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains("error") || lower.contains("fail") {
+            return CompactAgentStatusBadge(
+                label: OrbitL10n.tr("Failed"),
+                isWarning: false,
+                isDanger: true
+            )
+        }
+        if agent.isForegroundRunning {
+            return CompactAgentStatusBadge(
+                label: OrbitL10n.tr("Working"),
+                isWarning: false,
+                isDanger: false
+            )
+        }
+        if lower.contains("cancel") || lower.contains("interrupt") || lower.contains("stopped") {
+            return CompactAgentStatusBadge(
+                label: OrbitL10n.tr("Stopped"),
+                isWarning: false,
+                isDanger: false
+            )
+        }
+        return nil
+    }
+
+    /// Compact elapsed label from epoch ms (`now` / `3m` / `2h` / `4d`) for Briefing & Overview rows.
+    public static func briefingElapsedLabel(
+        timestampMs: Int64,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) -> String {
+        guard timestampMs > 0 else { return "" }
+        let diffSec = max(0, Int((nowMs - timestampMs) / 1000))
+        if diffSec < 45 {
+            return "now"
+        } else if diffSec < 3600 {
+            return "\(diffSec / 60)m"
+        } else if diffSec < 86400 {
+            return "\(diffSec / 3600)h"
+        } else {
+            return "\(diffSec / 86400)d"
+        }
+    }
+
+    /// Compact countdown label for armed timers / waits in Briefing Rail.
+    public static func waitCountdownLabel(
+        dueAtMs: Int64,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) -> String {
+        let diffSec = Int((dueAtMs - nowMs) / 1000)
+        if diffSec <= 0 {
+            return OrbitL10n.tr("due")
+        }
+        if diffSec < 60 {
+            return "\(diffSec)s"
+        }
+        let mins = diffSec / 60
+        if mins < 60 {
+            return "\(mins)m"
+        }
+        let hours = mins / 60
+        let remMins = mins % 60
+        return remMins > 0 ? "\(hours)h \(remMins)m" : "\(hours)h"
+    }
+}
+
+/// Shared Line-2 metadata strip for strict 2-line agent rows (`[OrbitProviderIcon 11pt][Model][Effort] · [Status] · [secondaryMeta]`, H-01).
+public struct OrbitAgentMetaLineView: View {
+    public let provider: FfiProviderKind
+    public let modelLabel: String
+    public let effortLabel: String?
+    public let fallbackLabel: String
+    public let statusText: String?
+    public let statusColor: Color?
+    public let statusEmphasis: Bool
+    public let secondaryMeta: String?
+
+    @Environment(\.orbitPalette) private var palette
+
+    public init(
+        provider: FfiProviderKind,
+        modelLabel: String,
+        effortLabel: String? = nil,
+        fallbackLabel: String? = nil,
+        statusText: String? = nil,
+        statusColor: Color? = nil,
+        statusEmphasis: Bool = false,
+        secondaryMeta: String? = nil
+    ) {
+        self.provider = provider
+        self.modelLabel = modelLabel
+        self.effortLabel = effortLabel
+        self.fallbackLabel = fallbackLabel ?? OrbitFormatters.providerShortLabel(provider)
+        self.statusText = statusText
+        self.statusColor = statusColor
+        self.statusEmphasis = statusEmphasis
+        self.secondaryMeta = secondaryMeta
+    }
+
+    private var hasModel: Bool {
+        let trimmed = modelLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && trimmed.lowercased() != "default"
+    }
+
+    public var body: some View {
+        HStack(spacing: 4) {
+            OrbitProviderIcon(provider: provider, size: 11)
+                .frame(width: 11, height: 11)
+                .fixedSize()
+
+            if hasModel {
+                Text(modelLabel.trimmingCharacters(in: .whitespacesAndNewlines))
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(palette.fgMuted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if let effort = effortLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !effort.isEmpty {
+                    Text(effort)
+                        .font(OrbitTypography.meta(.regular))
+                        .foregroundStyle(palette.fgFaint)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            } else {
+                Text(fallbackLabel)
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(palette.fgMuted)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+
+            if let status = statusText?.trimmingCharacters(in: .whitespacesAndNewlines), !status.isEmpty {
+                Text("·")
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(palette.fgFaint)
+                    .fixedSize()
+
+                Text(status)
+                    .font(OrbitTypography.meta(statusEmphasis ? .medium : .regular))
+                    .foregroundStyle(statusColor ?? palette.fgMuted)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+
+            if let secondary = secondaryMeta?.trimmingCharacters(in: .whitespacesAndNewlines), !secondary.isEmpty {
+                Text("·")
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(palette.fgFaint)
+                    .fixedSize()
+
+                Text(secondary)
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(palette.fgMuted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
     }
 }
 

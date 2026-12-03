@@ -1,19 +1,302 @@
 import SwiftUI
+import UIKit
+
+private struct StageBottomDockHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 112
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 {
+            value = next
+        }
+    }
+}
+
+/// Native `UIScrollView` introspector & anchor compensator for seamless 1-screen
+/// auto-prefetch pagination (`H-10`) without calling jumping `proxy.scrollTo(..., anchor: .top)`
+/// and without killing active pan/fling deceleration velocity.
+@MainActor
+final class StageScrollAnchorController: ObservableObject {
+    weak var scrollView: UIScrollView?
+    private var contentOffsetObservation: NSKeyValueObservation?
+    private var contentSizeObservation: NSKeyValueObservation?
+
+    private var lastObservedOffsetY: CGFloat = 0
+    private var prePrependContentHeight: CGFloat = 0
+    private var isPrependCompensationArmed: Bool = false
+    private var isApplyingPrependOffset: Bool = false
+    private var disarmCompensationTask: Task<Void, Never>?
+
+    /// Disarms auto-prefetch after an anchor restore so resting at top never
+    /// infinitely auto-chains without a fresh user upward scroll.
+    var needsFreshUpwardScrollToPrefetch: Bool = false
+
+    var onNearBottomChanged: ((Bool, Bool) -> Void)?
+    var onUserScrollActivityChanged: ((Bool) -> Void)?
+    var onShouldCheckPrefetch: ((CGFloat, CGFloat) -> Void)?
+
+    deinit {
+        disarmCompensationTask?.cancel()
+        contentOffsetObservation?.invalidate()
+        contentSizeObservation?.invalidate()
+    }
+
+    func attach(to scrollView: UIScrollView) {
+        if self.scrollView === scrollView { return }
+        detach()
+        self.scrollView = scrollView
+        self.lastObservedOffsetY = scrollView.contentOffset.y
+
+        contentOffsetObservation = scrollView.observe(\.contentOffset, options: [.new]) { [weak self] sv, _ in
+            if Thread.isMainThread {
+                let isApplying = MainActor.assumeIsolated { self?.isApplyingPrependOffset ?? false }
+                if isApplying { return }
+            }
+            Task { @MainActor [weak self, weak sv] in
+                guard let self, let sv else { return }
+                self.handleContentOffsetDidChange(sv)
+            }
+        }
+
+        contentSizeObservation = scrollView.observe(\.contentSize, options: [.old, .new]) { [weak self] sv, change in
+            let oldHeight = change.oldValue?.height ?? 0
+            let newHeightOpt = change.newValue?.height
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleContentSizeDidChange(
+                        sv,
+                        oldHeight: oldHeight,
+                        newHeight: newHeightOpt ?? sv.contentSize.height
+                    )
+                }
+            } else {
+                Task { @MainActor [weak self, weak sv] in
+                    guard let self, let sv else { return }
+                    self.handleContentSizeDidChange(
+                        sv,
+                        oldHeight: oldHeight,
+                        newHeight: newHeightOpt ?? sv.contentSize.height
+                    )
+                }
+            }
+        }
+    }
+
+    func detach(ifMatching target: UIScrollView? = nil) {
+        if let target, let current = scrollView, current !== target {
+            return
+        }
+        disarmCompensationTask?.cancel()
+        disarmCompensationTask = nil
+        contentOffsetObservation?.invalidate()
+        contentOffsetObservation = nil
+        contentSizeObservation?.invalidate()
+        contentSizeObservation = nil
+        scrollView = nil
+        isPrependCompensationArmed = false
+        isApplyingPrependOffset = false
+    }
+
+    func detachAllAndClearCallbacks() {
+        detach()
+        onNearBottomChanged = nil
+        onUserScrollActivityChanged = nil
+        onShouldCheckPrefetch = nil
+    }
+
+    func resetForSessionSwitch() {
+        disarmCompensationTask?.cancel()
+        disarmCompensationTask = nil
+        isPrependCompensationArmed = false
+        needsFreshUpwardScrollToPrefetch = false
+        prePrependContentHeight = scrollView?.contentSize.height ?? 0
+        lastObservedOffsetY = scrollView?.contentOffset.y ?? 0
+    }
+
+    func armPrependCompensation() {
+        guard let sv = scrollView else { return }
+        disarmCompensationTask?.cancel()
+        prePrependContentHeight = sv.contentSize.height
+        isPrependCompensationArmed = true
+        scheduleCompensationDisarm(afterNanoseconds: 650_000_000)
+    }
+
+    func finishPrependCompensationAfterCommit(addedContent: Bool) {
+        guard isPrependCompensationArmed else { return }
+        if !addedContent {
+            isPrependCompensationArmed = false
+            disarmCompensationTask?.cancel()
+            disarmCompensationTask = nil
+            return
+        }
+        // Allow SwiftUI LazyVStack layout passes (~220ms) to finish settling height
+        // while compensating each incremental height delta smoothly.
+        scheduleCompensationDisarm(afterNanoseconds: 240_000_000)
+    }
+
+    private func scheduleCompensationDisarm(afterNanoseconds ns: UInt64) {
+        disarmCompensationTask?.cancel()
+        disarmCompensationTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: ns)
+            guard !Task.isCancelled, let self else { return }
+            self.isPrependCompensationArmed = false
+        }
+    }
+
+    private func handleContentSizeDidChange(_ sv: UIScrollView, oldHeight: CGFloat, newHeight: CGFloat) {
+        if isPrependCompensationArmed {
+            let baseline = prePrependContentHeight > 0 ? prePrependContentHeight : oldHeight
+            let delta = newHeight - baseline
+            if delta > 0.5 {
+                // Synchronous `contentOffset` adjustment before CoreAnimation commits the frame
+                // eliminates 1-frame prepend flicker while preserving active fling inertia.
+                let nextY = sv.contentOffset.y + delta
+                lastObservedOffsetY = nextY
+                prePrependContentHeight = newHeight
+                needsFreshUpwardScrollToPrefetch = true
+                isApplyingPrependOffset = true
+                defer { isApplyingPrependOffset = false }
+                sv.contentOffset = CGPoint(x: sv.contentOffset.x, y: nextY)
+            }
+        }
+        if onNearBottomChanged != nil {
+            Task { @MainActor [weak self, weak sv] in
+                guard let self, let sv else { return }
+                self.notifyNearBottom(sv)
+            }
+        }
+    }
+
+    private func handleContentOffsetDidChange(_ sv: UIScrollView) {
+        guard !isApplyingPrependOffset else { return }
+        let currentY = sv.contentOffset.y
+        let interacting = sv.isTracking || sv.isDragging || sv.isDecelerating
+        let movedUp = currentY < lastObservedOffsetY - 6
+        let movedDownFar = currentY > lastObservedOffsetY + 24
+        lastObservedOffsetY = currentY
+
+        if interacting {
+            onUserScrollActivityChanged?(true)
+            if movedUp {
+                needsFreshUpwardScrollToPrefetch = false
+            }
+        } else {
+            onUserScrollActivityChanged?(false)
+        }
+
+        if movedDownFar {
+            // User scrolled back down away from top; re-arm for future upward scroll.
+            needsFreshUpwardScrollToPrefetch = false
+        }
+
+        if onNearBottomChanged != nil {
+            notifyNearBottom(sv)
+        }
+
+        if !isPrependCompensationArmed && !needsFreshUpwardScrollToPrefetch {
+            let topThresholdPx = max(sv.bounds.height, 420)
+            if currentY <= topThresholdPx && (interacting || movedUp) {
+                onShouldCheckPrefetch?(currentY, sv.bounds.height)
+            }
+        }
+    }
+
+    private func notifyNearBottom(_ sv: UIScrollView) {
+        guard let onNearBottomChanged else { return }
+        let visibleBottom = sv.contentOffset.y + sv.bounds.height
+        let distanceFromBottom = sv.contentSize.height - visibleBottom
+        let nearBottom = distanceFromBottom <= 64
+        let interacting = sv.isTracking || sv.isDragging || sv.isDecelerating
+        onNearBottomChanged(nearBottom, interacting)
+    }
+}
+
+private struct StageScrollViewBridge: UIViewRepresentable {
+    let controller: StageScrollAnchorController
+
+    func makeUIView(context: Context) -> BridgeView {
+        let view = BridgeView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.controller = controller
+        view.onResolveScrollView = { [weak controller] sv in
+            controller?.attach(to: sv)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: BridgeView, context: Context) {
+        uiView.controller = controller
+        uiView.onResolveScrollView = { [weak controller] sv in
+            controller?.attach(to: sv)
+        }
+        uiView.tryResolveScrollView()
+    }
+
+    static func dismantleUIView(_ uiView: BridgeView, coordinator: ()) {
+        let oldScrollView = uiView.resolvedScrollView
+        let ctrl = uiView.controller
+        uiView.onResolveScrollView = nil
+        uiView.controller = nil
+        uiView.resolvedScrollView = nil
+        if let oldScrollView {
+            ctrl?.detach(ifMatching: oldScrollView)
+        }
+    }
+
+    final class BridgeView: UIView {
+        weak var controller: StageScrollAnchorController?
+        weak var resolvedScrollView: UIScrollView?
+        var onResolveScrollView: (@MainActor (UIScrollView) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            tryResolveScrollView()
+        }
+
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            tryResolveScrollView()
+        }
+
+        func tryResolveScrollView() {
+            var cursor: UIView? = superview
+            while let current = cursor {
+                if let sv = current as? UIScrollView {
+                    resolvedScrollView = sv
+                    onResolveScrollView?(sv)
+                    return
+                }
+                cursor = current.superview
+            }
+        }
+    }
+}
+
+// MARK: - Stream Stage View (Row-Flattened, 1-Screen Auto-Prefetch, Feather Veil, H-09..H-21, H-61)
 
 struct StreamStageView: View {
     @ObservedObject var store: OrbitIosStore
     @ObservedObject private var stageState: OrbitStageStreamState
+    @StateObject private var expansionStore = StageRowExpansionStore()
+    @StateObject private var scrollController = StageScrollAnchorController()
     private let turnActions: StageTurnActions
 
     @Environment(\.orbitPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isBottomAnchorMounted: Bool = true
     @State private var wasPinnedToBottom: Bool = true
     @State private var isUserScrollInteracting: Bool = false
     @State private var lastScrollInteractionTime: CFTimeInterval = 0
     @State private var hasSufficientViewportHeight: Bool = true
-    @State private var lastObservedTailTurnKey: String? = nil
-    @State private var pendingPrependAnchorKey: String? = nil
+    @State private var lastObservedTailRowId: String? = nil
     @State private var lastAutoScrollTime: CFTimeInterval = 0
+    @State private var visibleRowIds: Set<String> = []
+    @State private var scrollOffsetPrefetchNonce: UInt64 = 0
+    @State private var isAutoPrefetchInFlight: Bool = false
+    @State private var autoPrefetchTask: Task<Void, Never>? = nil
+    @State private var autoPrefetchGeneration: UInt64 = 0
+    @State private var lastViewportHeight: CGFloat = 0
+    @State private var bottomDockHeight: CGFloat = 112
     @State private var isProjectPickerPresented: Bool = false
     @State private var isWorkspacePickerPresented: Bool = false
     @State private var isHostPickerPresented: Bool = false
@@ -21,6 +304,8 @@ struct StreamStageView: View {
     @State private var projectSearchQuery: String = ""
     @State private var activeFindMatchIdx: Int = 0
     @State private var pendingScrollTargetTurnKey: String? = nil
+    @State private var rewindRequest: OrbitRewindRequest? = nil
+    @State private var imageGalleryPresentation: PromptImageGalleryPresentation? = nil
 
     init(store: OrbitIosStore) {
         self.store = store
@@ -29,10 +314,6 @@ struct StreamStageView: View {
     }
 
     private let bottomAnchorId = "bottom_anchor"
-
-    private var bottomScrollTargetId: String {
-        turns.last?.key ?? bottomAnchorId
-    }
 
     private var turns: [FfiStageTurn] {
         stageState.agentStage?.turns ?? []
@@ -49,11 +330,48 @@ struct StreamStageView: View {
         !(stageState.agentStage?.insights.backgroundTasks.isEmpty ?? true)
     }
 
-    private var pendingDecisionCount: Int {
-        (stageState.agentStage?.pendingPermissions.count ?? 0)
-            + (stageState.agentStage?.pendingQuestions.count ?? 0)
-            + store.demoPendingPermissions.count
-            + store.demoPendingQuestions.count
+    private var flattenedRows: [StageDisplayRow] {
+        OrbitStageRowBuilder.flatten(
+            turns: turns,
+            isLatestTurnActive: isLatestTurnActive,
+            agentStatusLabel: isLatestTurnActive ? store.activeAgent?.statusLabel : nil,
+            hasLiveBackgroundTasks: isLatestTurnActive && hasLiveBackgroundTasks,
+            coalesceExploration: store.coalesceExploration,
+            isPersonalAgentSession: store.isActiveAgentPersonalAgent
+        )
+    }
+
+    private var bottomScrollTargetId: String {
+        bottomAnchorId
+    }
+
+    private var showFloatingComposerDock: Bool {
+        !store.isShowingGlobalOverview && (!store.hosts.isEmpty || store.hasDemoStageOverlay || store.isDemoChatMode)
+    }
+
+    /// Keyboard avoidance guard (H-61): when a foreground sheet, full-screen cover (Settings /
+    /// Automations / Camera / Gallery), inspector, or popover owns the keyboard, insulate
+    /// background Stage from spurious scroll jumps or keyboard resize.
+    private var isForegroundModalActive: Bool {
+        store.isShellModalPresented
+            || store.activeSheet != nil
+            || store.pendingSheetDestination != nil
+            || store.subagentInspectorTarget != nil
+            || store.isModelPickerPresented
+            || store.renameTarget != nil
+            || store.isComposerModalPresented
+            || rewindRequest != nil
+            || imageGalleryPresentation != nil
+            || isProjectPickerPresented
+            || isWorkspacePickerPresented
+            || isHostPickerPresented
+            || isEnvironmentPickerPresented
+    }
+
+    /// Canvas-matching feather veil (H-19), aligned dynamically with `palette.canvas`
+    /// across Light (`#FCFCFE`), Graphite Dark (`#17181E`), and Pure OLED (`#000000`).
+    private var featherVeilBaseColor: Color {
+        palette.canvas
     }
 
     private var findMatchingTurnKeys: [String] {
@@ -72,71 +390,117 @@ struct StreamStageView: View {
     }
 
     private var showScrollToBottomPill: Bool {
-        !turns.isEmpty && !isBottomAnchorMounted && hasSufficientViewportHeight
-    }
-
-    private func dismissKeyboard() {
-        UIApplication.shared.sendAction(
-            #selector(UIResponder.resignFirstResponder),
-            to: nil,
-            from: nil,
-            for: nil
-        )
+        !flattenedRows.isEmpty && !isBottomAnchorMounted && hasSufficientViewportHeight
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if !store.hosts.isEmpty {
-                ConnectionStatusBannerView(store: store)
-                if !store.isShowingGlobalOverview {
-                    SubagentLineageStripView(store: store)
-                    WorkspacePeerStripView(store: store)
-                }
-            }
-
-            if store.isStageFindBarVisible {
-                findInChatBar
-            }
-
-            Group {
-                if store.isShowingGlobalOverview && !store.hosts.isEmpty {
-                    GlobalOverviewView(store: store)
-                } else if !store.isCoreReady && !store.hasDemoStageOverlay && !store.isDemoChatMode {
-                    VStack {
-                        Spacer()
-                        OrbitSpinnerRingView(color: palette.primary, size: 22)
-                        Spacer()
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                if !store.hosts.isEmpty {
+                    ConnectionStatusBannerView(store: store)
+                    if !store.isShowingGlobalOverview {
+                        SubagentLineageStripView(store: store)
+                        WorkspacePeerStripView(store: store)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if store.hosts.isEmpty && !store.hasDemoStageOverlay && !store.isDemoChatMode {
-                    unpairedZeroState
-                } else if store.isDraftNewSession && turns.isEmpty {
-                    newSessionZeroState
-                } else if turns.isEmpty {
-                    activeEmptyOrHydratingState
-                } else {
-                    turnStreamScrollView
                 }
+
+                if store.isStageFindBarVisible {
+                    findInChatBar
+                }
+
+                Group {
+                    if store.isShowingGlobalOverview && !store.hosts.isEmpty {
+                        GlobalOverviewView(store: store)
+                    } else if !store.isCoreReady && !store.hasDemoStageOverlay && !store.isDemoChatMode {
+                        VStack {
+                            Spacer()
+                            OrbitSpinnerRingView(color: palette.primary, size: 22)
+                            Spacer()
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if store.hosts.isEmpty && !store.hasDemoStageOverlay && !store.isDemoChatMode {
+                        unpairedZeroState
+                    } else if store.isDraftNewSession && turns.isEmpty {
+                        newSessionZeroState
+                    } else if turns.isEmpty {
+                        activeEmptyOrHydratingState
+                    } else {
+                        turnStreamScrollView
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(palette.canvas.ignoresSafeArea())
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !store.isShowingGlobalOverview && (!store.hosts.isEmpty || store.hasDemoStageOverlay || store.isDemoChatMode) {
+
+            // Floating Composer Dock with canvas-matching RGB feather veil (H-19)
+            if showFloatingComposerDock {
                 VStack(spacing: 0) {
-                    SubagentApprovalBanner(store: store)
-                    SubagentsTrackPill(store: store)
                     StickyDecisionDock(store: store)
                     SessionPlanShelfView(store: store)
                     OmniComposerView(store: store)
                 }
+                .background(
+                    GeometryReader { dockGeo in
+                        Color.clear
+                            .preference(key: StageBottomDockHeightKey.self, value: dockGeo.size.height)
+                    }
+                )
+                .background(alignment: .bottom) {
+                    // Canvas-matching RGB feather veil fading cleanly above the floating Composer
+                    VStack(spacing: 0) {
+                        LinearGradient(
+                            colors: [featherVeilBaseColor.opacity(0.0), featherVeilBaseColor],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: 36)
+
+                        featherVeilBaseColor
+                            .ignoresSafeArea(edges: .bottom)
+                    }
+                    .padding(.top, -36)
+                    .allowsHitTesting(false)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(palette.canvas.ignoresSafeArea())
+        .ignoresSafeArea(isForegroundModalActive ? SafeAreaRegions.keyboard : SafeAreaRegions(), edges: .bottom)
+        .onDisappear {
+            autoPrefetchTask?.cancel()
+            autoPrefetchTask = nil
+            autoPrefetchGeneration &+= 1
+            isAutoPrefetchInFlight = false
+            scrollController.detachAllAndClearCallbacks()
+        }
+        .onPreferenceChange(StageBottomDockHeightKey.self) { height in
+            if abs(bottomDockHeight - height) > 1 {
+                bottomDockHeight = height
             }
         }
         .onChange(of: store.jumpToTurnKey) { turnKey in
             guard let turnKey else { return }
             store.jumpToTurnKey = nil
             pendingScrollTargetTurnKey = turnKey
+        }
+        .modifier(OrbitRewindConfirmationModifier(
+            request: $rewindRequest,
+            actions: turnActions
+        ))
+        .fullScreenCover(item: $imageGalleryPresentation) { presentation in
+            PromptImageGalleryView(
+                presentation: presentation,
+                reader: { hostId, cwd, path in
+                    await turnActions.readWorkspaceFile(hostId: hostId, cwd: cwd, path: path)
+                },
+                onOpenFile: { path in
+                    turnActions.openWorkspaceFiles(initialPath: path, line: nil)
+                },
+                onDismiss: {
+                    imageGalleryPresentation = nil
+                }
+            )
+            .environment(\.orbitPalette, palette)
         }
     }
 
@@ -212,7 +576,7 @@ struct StreamStageView: View {
             Spacer(minLength: 24)
             if stageState.isStageHydrating {
                 OrbitSpinnerRingView(color: palette.primary, size: 22)
-                Text("Loading conversation…")
+                Text(OrbitL10n.tr("Loading conversation…"))
                     .font(OrbitTypography.subhead(.medium))
                     .foregroundStyle(palette.fgSecondary)
             } else if let err = stageState.activeStageLoadError, !err.isEmpty {
@@ -224,7 +588,7 @@ struct StreamStageView: View {
                     .foregroundStyle(palette.fgSecondary)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, OrbitSpacing.xl)
-                Button("Retry") {
+                Button(OrbitL10n.tr("Retry")) {
                     if let hid = store.selectedHostId, let aid = store.selectedAgentId {
                         store.reloadAgentStage(hostId: hid, agentId: aid)
                     }
@@ -235,61 +599,105 @@ struct StreamStageView: View {
                 Image(systemName: "text.bubble")
                     .font(.system(size: 24, weight: .medium))
                     .foregroundStyle(palette.fgMuted)
-                Text("Ready — send a message to continue")
+                Text(OrbitL10n.tr("Ready — send a message to continue"))
                     .font(OrbitTypography.subhead(.medium))
                     .foregroundStyle(palette.fgSecondary)
             }
             Spacer(minLength: 24)
         }
+        .padding(.bottom, showFloatingComposerDock ? max(24, bottomDockHeight) : 0)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - Turn Stream ScrollView
+    // MARK: - Row-Flattened Turn Stream ScrollView (H-09, H-10, H-11, H-19, H-61)
 
-    private var loadOlderTurnsBar: some View {
-        HStack {
-            Spacer()
-            Button {
-                store.hapticLight()
-                wasPinnedToBottom = false
-                isBottomAnchorMounted = false
-                pendingPrependAnchorKey = turns.first?.key
-                store.loadOlderStageTurns()
-            } label: {
-                HStack(spacing: 6) {
-                    if store.isLoadingOlderTurns {
-                        ProgressView()
-                            .controlSize(.mini)
-                    } else {
-                        Image(systemName: "arrow.up.circle")
-                            .font(OrbitTypography.iconSmall)
-                    }
-                    Text(store.isLoadingOlderTurns ? "Loading earlier turns…" : "Load earlier turns")
-                        .font(OrbitTypography.meta(.medium))
+    private func resolveVisibleRowWindow(in rows: [StageDisplayRow]) -> (minIdx: Int, maxIdx: Int, span: Int)? {
+        guard !rows.isEmpty, !visibleRowIds.isEmpty else { return nil }
+        var minIdx: Int? = nil
+        var maxIdx: Int? = nil
+        for (idx, row) in rows.enumerated() {
+            if visibleRowIds.contains(row.id) {
+                if minIdx == nil {
+                    minIdx = idx
                 }
-                .foregroundStyle(palette.fgSecondary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(palette.elevated)
-                .clipShape(Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(palette.hairline, lineWidth: 0.5)
-                )
+                maxIdx = idx
             }
-            .buttonStyle(.plain)
-            .disabled(store.isLoadingOlderTurns)
-            .accessibilityIdentifier("orbit.stage.loadOlder")
-            Spacer()
         }
-        .padding(.bottom, 4)
+        guard let first = minIdx, let last = maxIdx else { return nil }
+        return (minIdx: first, maxIdx: last, span: max(1, last - first + 1))
+    }
+
+    private func triggerOlderAutoPrefetchIfNeeded(
+        firstVisibleRowIndex: Int,
+        visibleRowSpan: Int,
+        forceFromScrollOffset: Bool = false
+    ) {
+        guard stageState.effectiveHasOlderHistory else { return }
+        guard !stageState.isLoadingOlderTurns, !isAutoPrefetchInFlight else { return }
+        guard !scrollController.needsFreshUpwardScrollToPrefetch else { return }
+        guard !store.keepStageScrolledToTop else { return }
+
+        let thresholdRows = computeOlderPrefetchThresholdRows(visibleRowSpan: visibleRowSpan)
+        guard forceFromScrollOffset || firstVisibleRowIndex <= thresholdRows else { return }
+
+        autoPrefetchTask?.cancel()
+        autoPrefetchGeneration &+= 1
+        let myGen = autoPrefetchGeneration
+        let capturedAgentId = store.selectedAgentId
+        isAutoPrefetchInFlight = true
+        wasPinnedToBottom = false
+        isBottomAnchorMounted = false
+
+        autoPrefetchTask = Task { @MainActor in
+            defer {
+                if myGen == autoPrefetchGeneration {
+                    isAutoPrefetchInFlight = false
+                    autoPrefetchTask = nil
+                }
+            }
+            let maxTurnZeroMergeContinuations = 3
+            var continuationCount = 0
+
+            while true {
+                guard myGen == autoPrefetchGeneration,
+                      !Task.isCancelled,
+                      store.selectedAgentId == capturedAgentId else {
+                    break
+                }
+                scrollController.armPrependCompensation()
+                let result = await store.loadOlderStagePrependParity(
+                    localPageSize: 8,
+                    remoteEventStep: 48
+                )
+                guard myGen == autoPrefetchGeneration,
+                      !Task.isCancelled,
+                      store.selectedAgentId == capturedAgentId else {
+                    break
+                }
+                scrollController.finishPrependCompensationAfterCommit(
+                    addedContent: result.didPrepend || result.addedTurnCount > 0
+                )
+
+                // If the fetched page merged completely into Turn 0 without prepending visible rows
+                // and `hasOlderHistory` / `outlineProvesOlder` proves more history exists, auto-continue
+                // smoothly without forcing another scroll gesture (H-10).
+                if result.mergedIntoFirstTurnOnly
+                    && (result.hasOlderHistory || stageState.outlineProvesOlder)
+                    && continuationCount < maxTurnZeroMergeContinuations {
+                    continuationCount += 1
+                    continue
+                }
+
+                // Disarm after restore so resting at top never loops infinitely.
+                scrollController.needsFreshUpwardScrollToPrefetch = true
+                break
+            }
+        }
     }
 
     private var turnStreamScrollView: some View {
+        let rows = flattenedRows
         let hostOnline = store.activeHost.map(isHostOnline(_:)) ?? true
-        let firstTurnKey = turns.first?.key
-        let lastTurnKey = turns.last?.key
-        let firstStepBearingTurnKey = turns.first(where: { !$0.foldedSteps.isEmpty })?.key
         let livePendingPermissionIds = Set(
             store.globalPendingDecisions.filter { !$0.isQuestion }.map(\.requestId)
         )
@@ -299,43 +707,60 @@ struct StreamStageView: View {
             },
             uniquingKeysWith: { first, _ in first }
         )
+        let trailingDockClearance: CGFloat = showFloatingComposerDock
+            ? max(96, bottomDockHeight + 20)
+            : OrbitSpacing.xl
 
         return GeometryReader { outerGeo in
             ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: true) {
-                    LazyVStack(alignment: .leading, spacing: 22) {
-                        if stageState.stageHasOlderTurns {
-                            loadOlderTurnsBar
-                        }
-
-                        ForEach(turns, id: \.key) { turn in
-                            let isTurnActive = (turn.key == lastTurnKey) && isLatestTurnActive
-                            StageTurnView(
-                                turn: turn,
-                                isTurnActive: isTurnActive,
-                                agentStatusLabel: isTurnActive ? store.activeAgent?.statusLabel : nil,
-                                hasLiveBackgroundTasks: isTurnActive && hasLiveBackgroundTasks,
-                                isHostOnline: hostOnline,
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(rows, id: \.id) { row in
+                            StageDisplayRowView(
+                                row: row,
                                 activeCwd: store.activeCwd,
                                 selectedHostId: store.selectedHostId,
+                                isHostOnline: hostOnline,
                                 isActiveAgentTurnBusy: store.isActiveAgentTurnBusy,
-                                coalesceExploration: store.coalesceExploration,
                                 expandAllWorkGroupsByDefault: store.expandAllWorkGroupsByDefault,
                                 expandFirstStepByDefault: store.expandFirstStepByDefault,
                                 expandFirstTurnByDefault: store.expandFirstTurnByDefault,
-                                isFirstStepBearingTurn: turn.key == firstStepBearingTurnKey,
-                                isFirstTurn: turn.key == firstTurnKey,
-                                isPersonalAgentSession: store.isActiveAgentPersonalAgent,
                                 livePendingPermissionIds: livePendingPermissionIds,
                                 hostDisplayNames: hostDisplayNames,
-                                actions: turnActions
+                                actions: turnActions,
+                                expansionStore: expansionStore,
+                                onRequestRewind: { seq, promptText in
+                                    rewindRequest = OrbitRewindRequest(seq: seq, promptText: promptText)
+                                },
+                                onOpenImageGallery: { presentation in
+                                    imageGalleryPresentation = presentation
+                                }
                             )
                             .equatable()
-                            .id(turn.key)
+                            .id(row.id)
+                            .onAppear {
+                                visibleRowIds.insert(row.id)
+                                let currentRows = flattenedRows
+                                if let window = resolveVisibleRowWindow(in: currentRows) {
+                                    let threshold = computeOlderPrefetchThresholdRows(visibleRowSpan: window.span)
+                                    if window.minIdx > threshold {
+                                        scrollController.needsFreshUpwardScrollToPrefetch = false
+                                    } else if isUserScrollInteracting || !wasPinnedToBottom {
+                                        triggerOlderAutoPrefetchIfNeeded(
+                                            firstVisibleRowIndex: window.minIdx,
+                                            visibleRowSpan: window.span
+                                        )
+                                    }
+                                }
+                            }
+                            .onDisappear {
+                                visibleRowIds.remove(row.id)
+                            }
                         }
 
+                        // Trailing clearance spacer so final reply & footer scroll cleanly above floating Composer (H-19)
                         Color.clear
-                            .frame(height: 1)
+                            .frame(height: trailingDockClearance)
                             .id(bottomAnchorId)
                             .onAppear {
                                 if #unavailable(iOS 18.0) {
@@ -356,10 +781,11 @@ struct StreamStageView: View {
                     }
                     .padding(.horizontal, OrbitSpacing.lg)
                     .padding(.top, OrbitSpacing.md)
-                    .padding(.bottom, OrbitSpacing.xl)
+                    .background(StageScrollViewBridge(controller: scrollController))
                 }
                 .id(store.selectedAgentId ?? "__draft__")
                 .modifier(StageScrollObserverModifier(
+                    keepStageScrolledToTop: store.keepStageScrolledToTop,
                     isUserScrollInteracting: $isUserScrollInteracting,
                     lastScrollInteractionTime: $lastScrollInteractionTime,
                     isBottomAnchorMounted: $isBottomAnchorMounted,
@@ -374,71 +800,95 @@ struct StreamStageView: View {
                     await store.pullToRefreshStage()
                 }
                 .onAppear {
+                    configureScrollControllerCallbacks()
+                    lastViewportHeight = outerGeo.size.height
                     hasSufficientViewportHeight = outerGeo.size.height >= 140
-                    lastObservedTailTurnKey = turns.last?.key
+                    lastObservedTailRowId = rows.last?.id
                     if store.keepStageScrolledToTop {
                         wasPinnedToBottom = false
                         isBottomAnchorMounted = false
-                        if let firstKey = turns.first?.key {
-                            proxy.scrollTo(firstKey, anchor: .top)
+                        if let firstRowId = rows.first?.id {
+                            proxy.scrollTo(firstRowId, anchor: .top)
                         }
                     } else {
                         wasPinnedToBottom = true
                         isBottomAnchorMounted = true
                         proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
                         DispatchQueue.main.async {
-                            guard !store.keepStageScrolledToTop else { return }
+                            guard !store.keepStageScrolledToTop, !isForegroundModalActive else { return }
                             proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                            guard pendingPrependAnchorKey == nil,
+                            guard !isAutoPrefetchInFlight,
                                   wasPinnedToBottom,
                                   !isUserScrollInteracting,
+                                  !isForegroundModalActive,
                                   !store.keepStageScrolledToTop else { return }
                             proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
                         }
                     }
                 }
                 .onChange(of: outerGeo.size.height) { newHeight in
+                    let previousHeight = lastViewportHeight
+                    lastViewportHeight = newHeight
+                    guard !isForegroundModalActive else { return }
                     let sufficient = newHeight >= 140
                     if hasSufficientViewportHeight != sufficient {
                         hasSufficientViewportHeight = sufficient
                     }
+                    // H-61: Keep latest messages pinned above Composer when keyboard opens while at bottom.
+                    if previousHeight > 0,
+                       newHeight < previousHeight - 24,
+                       wasPinnedToBottom,
+                       !isUserScrollInteracting,
+                       !isAutoPrefetchInFlight,
+                       !stageState.isLoadingOlderTurns,
+                       !store.keepStageScrolledToTop {
+                        let anim: Animation? = reduceMotion ? nil : .easeOut(duration: 0.22)
+                        withAnimation(anim) {
+                            proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
+                        }
+                    }
+                }
+                .onChange(of: stageState.prependCommitVersion) { _ in
+                    let liveIds = Set(flattenedRows.map(\.id))
+                    visibleRowIds = visibleRowIds.intersection(liveIds)
+                }
+                .onChange(of: scrollOffsetPrefetchNonce) { _ in
+                    let currentRows = flattenedRows
+                    let window = resolveVisibleRowWindow(in: currentRows)
+                    triggerOlderAutoPrefetchIfNeeded(
+                        firstVisibleRowIndex: window?.minIdx ?? 0,
+                        visibleRowSpan: window?.span ?? 8,
+                        forceFromScrollOffset: true
+                    )
                 }
                 .onChange(of: pendingScrollTargetTurnKey) { targetKey in
                     guard let key = targetKey else { return }
                     pendingScrollTargetTurnKey = nil
                     wasPinnedToBottom = false
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        proxy.scrollTo(key, anchor: .center)
-                    }
-                }
-                .onChange(of: turns.first?.key) { _ in
-                    guard let anchorKey = pendingPrependAnchorKey else { return }
-                    wasPinnedToBottom = false
-                    isBottomAnchorMounted = false
-                    DispatchQueue.main.async {
-                        proxy.scrollTo(anchorKey, anchor: .top)
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
-                            if pendingPrependAnchorKey == anchorKey {
-                                if !isUserScrollInteracting {
-                                    proxy.scrollTo(anchorKey, anchor: .top)
-                                }
-                                pendingPrependAnchorKey = nil
-                            }
-                        }
+                    let targetRowId = OrbitStageRowBuilder.firstRowId(forTurnKey: key, in: rows) ?? key
+                    let anim: Animation? = reduceMotion ? nil : .easeInOut(duration: 0.2)
+                    withAnimation(anim) {
+                        proxy.scrollTo(targetRowId, anchor: .center)
                     }
                 }
                 .onChange(of: store.selectedAgentId) { _ in
-                    pendingPrependAnchorKey = nil
+                    autoPrefetchTask?.cancel()
+                    autoPrefetchTask = nil
+                    autoPrefetchGeneration &+= 1
+                    expansionStore.reset()
+                    scrollController.resetForSessionSwitch()
+                    visibleRowIds.removeAll()
+                    isAutoPrefetchInFlight = false
                     isUserScrollInteracting = false
-                    lastObservedTailTurnKey = turns.last?.key
+                    lastObservedTailRowId = rows.last?.id
                     if store.keepStageScrolledToTop {
                         wasPinnedToBottom = false
                         isBottomAnchorMounted = false
                         DispatchQueue.main.async {
-                            if let firstKey = turns.first?.key {
-                                proxy.scrollTo(firstKey, anchor: .top)
+                            if let firstRowId = flattenedRows.first?.id {
+                                proxy.scrollTo(firstRowId, anchor: .top)
                             }
                         }
                     } else {
@@ -448,17 +898,19 @@ struct StreamStageView: View {
                             proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                            guard pendingPrependAnchorKey == nil,
+                            guard !isAutoPrefetchInFlight,
                                   wasPinnedToBottom,
                                   !isUserScrollInteracting,
+                                  !isForegroundModalActive,
                                   !store.keepStageScrolledToTop else { return }
                             proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
                         }
                     }
                 }
                 .onChange(of: stageState.agentStage?.latestSeq) { _ in
-                    guard pendingPrependAnchorKey == nil,
+                    guard !isAutoPrefetchInFlight,
                           !stageState.isLoadingOlderTurns,
+                          !isForegroundModalActive,
                           wasPinnedToBottom,
                           !isUserScrollInteracting,
                           CFAbsoluteTimeGetCurrent() - lastScrollInteractionTime >= 0.35,
@@ -466,15 +918,16 @@ struct StreamStageView: View {
                     let now = CFAbsoluteTimeGetCurrent()
                     guard now - lastAutoScrollTime >= 0.12 else { return }
                     lastAutoScrollTime = now
+                    // Programmatic bottom pinning NEVER dismisses keyboard (H-61).
                     proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
                 }
-                .onChange(of: turns.count) { _ in
-                    let nextTailKey = turns.last?.key
-                    let tailAppended = (nextTailKey != nil && nextTailKey != lastObservedTailTurnKey)
-                    lastObservedTailTurnKey = nextTailKey
+                .onChange(of: rows.last?.id) { nextTailId in
+                    let tailAppended = (nextTailId != nil && nextTailId != lastObservedTailRowId)
+                    lastObservedTailRowId = nextTailId
                     guard tailAppended,
                           !stageState.isLoadingOlderTurns,
-                          pendingPrependAnchorKey == nil,
+                          !isAutoPrefetchInFlight,
+                          !isForegroundModalActive,
                           wasPinnedToBottom,
                           !isUserScrollInteracting,
                           CFAbsoluteTimeGetCurrent() - lastScrollInteractionTime >= 0.35,
@@ -482,61 +935,108 @@ struct StreamStageView: View {
                     lastAutoScrollTime = CFAbsoluteTimeGetCurrent()
                     proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
                     DispatchQueue.main.async {
-                        guard pendingPrependAnchorKey == nil,
+                        guard !isAutoPrefetchInFlight,
                               !stageState.isLoadingOlderTurns,
+                              !isForegroundModalActive,
                               wasPinnedToBottom,
                               !isUserScrollInteracting,
                               !store.keepStageScrolledToTop else { return }
                         proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
                     }
                 }
+                // Subtle non-layout-shifting top loading spinner in safe top inset (H-10)
+                .overlay(alignment: .top) {
+                    if stageState.isLoadingOlderTurns {
+                        HStack(spacing: 6) {
+                            OrbitSpinnerRingView(color: palette.primary, size: 13)
+                            Text(OrbitL10n.tr("Loading earlier messages…"))
+                                .font(OrbitTypography.meta(.medium))
+                                .foregroundStyle(palette.fgSecondary)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 28)
+                        .background(palette.elevated.opacity(0.95), in: Capsule())
+                        .overlay(Capsule().strokeBorder(palette.borderDefault, lineWidth: 0.5))
+                        .shadow(color: Color.black.opacity(palette.isDark ? 0.24 : 0.08), radius: 8, y: 2)
+                        .padding(.top, OrbitSpacing.sm)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .allowsHitTesting(false)
+                        .accessibilityIdentifier("orbit.stage.loadingOlderSpinner")
+                    }
+                }
+                // Desktop / Harmony 1:1 Jump-to-Bottom Button (H-11):
+                // 32x32pt raised circle + 16pt arrow.down + concentric 28x28pt rotating arc while running,
+                // centered inside an invisible 48x48pt touch target.
                 .overlay(alignment: .bottom) {
                     if showScrollToBottomPill {
-                        Button {
+                        StageJumpToBottomButton(
+                            isRunning: store.isActiveAgentTurnBusy,
+                            reduceMotion: reduceMotion
+                        ) {
                             store.hapticLight()
                             store.keepStageScrolledToTop = false
                             isUserScrollInteracting = false
                             wasPinnedToBottom = true
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            let anim: Animation? = reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86)
+                            withAnimation(anim) {
                                 isBottomAnchorMounted = true
                                 proxy.scrollTo(bottomScrollTargetId, anchor: .bottom)
                             }
-                        } label: {
-                            Group {
-                                if store.isActiveAgentTurnBusy {
-                                    HStack(spacing: 6) {
-                                        PulsingDotView(color: palette.primary, size: 6)
-                                        Image(systemName: "arrow.down")
-                                            .font(.system(size: 13, weight: .semibold))
-                                            .foregroundStyle(palette.fgPrimary)
-                                    }
-                                    .padding(.horizontal, 12)
-                                    .frame(height: 36)
-                                    .background(palette.elevated)
-                                    .clipShape(Capsule())
-                                    .overlay(Capsule().strokeBorder(palette.hairline, lineWidth: 0.75))
-                                    .shadow(color: Color.black.opacity(palette.isDark ? 0.24 : 0.10), radius: 8, y: 2)
-                                } else {
-                                    Image(systemName: "arrow.down")
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundStyle(palette.fgPrimary)
-                                        .frame(width: 36, height: 36)
-                                        .background(palette.elevated)
-                                        .clipShape(Circle())
-                                        .overlay(Circle().strokeBorder(palette.hairline, lineWidth: 0.75))
-                                        .shadow(color: Color.black.opacity(palette.isDark ? 0.24 : 0.10), radius: 8, y: 2)
-                                }
-                            }
-                            .frame(minWidth: OrbitSpacing.hitTarget, minHeight: OrbitSpacing.hitTarget)
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
-                        .padding(.bottom, 10)
+                        .padding(.bottom, showFloatingComposerDock ? max(12, bottomDockHeight + 4) : 12)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
-                        .accessibilityLabel(store.isActiveAgentRunning ? "Scroll to Streaming Output" : "Scroll to Latest Turn")
+                        .accessibilityLabel(
+                            store.isActiveAgentTurnBusy
+                                ? OrbitL10n.tr("Scroll to Streaming Output")
+                                : OrbitL10n.tr("Scroll to Latest Turn")
+                        )
                     }
                 }
                 .clipped()
+            }
+        }
+    }
+
+    private func configureScrollControllerCallbacks() {
+        let prefetchNonceBinding = $scrollOffsetPrefetchNonce
+        scrollController.onShouldCheckPrefetch = { _, _ in
+            prefetchNonceBinding.wrappedValue &+= 1
+        }
+
+        // On iOS 18+, `StageScrollObserverModifier` (`.onScrollPhaseChange` / `.onScrollGeometryChange`)
+        // is the single authoritative writer for near-bottom and scroll interaction state;
+        // KVO handles only synchronous prepend anchor compensation and upward-scroll prefetch triggers.
+        if #available(iOS 18.0, *) {
+            scrollController.onNearBottomChanged = nil
+            scrollController.onUserScrollActivityChanged = nil
+        } else {
+            let bottomAnchorBinding = $isBottomAnchorMounted
+            let pinnedBinding = $wasPinnedToBottom
+            let interactingBinding = $isUserScrollInteracting
+            let lastInteractionBinding = $lastScrollInteractionTime
+            scrollController.onNearBottomChanged = { [weak store] nearBottom, interacting in
+                if bottomAnchorBinding.wrappedValue != nearBottom {
+                    bottomAnchorBinding.wrappedValue = nearBottom
+                }
+                if store?.keepStageScrolledToTop == true {
+                    if pinnedBinding.wrappedValue {
+                        pinnedBinding.wrappedValue = false
+                    }
+                    return
+                }
+                if nearBottom && !interacting {
+                    pinnedBinding.wrappedValue = true
+                } else if !nearBottom && interacting {
+                    pinnedBinding.wrappedValue = false
+                }
+            }
+            scrollController.onUserScrollActivityChanged = { interacting in
+                if interactingBinding.wrappedValue != interacting {
+                    interactingBinding.wrappedValue = interacting
+                }
+                if interacting {
+                    lastInteractionBinding.wrappedValue = CFAbsoluteTimeGetCurrent()
+                }
             }
         }
     }
@@ -750,7 +1250,7 @@ struct StreamStageView: View {
                     Spacer(minLength: OrbitSpacing.xl)
                 }
                 .padding(.horizontal, OrbitSpacing.lg)
-                .padding(.bottom, 24)
+                .padding(.bottom, showFloatingComposerDock ? max(24, bottomDockHeight + 16) : 24)
                 .frame(minWidth: geo.size.width, minHeight: geo.size.height)
             }
             .orbitSoftScrollEdgeEffect()
@@ -1207,7 +1707,78 @@ struct StreamStageView: View {
     }
 }
 
+// MARK: - Desktop / Harmony 1:1 Jump-to-Bottom Button (H-11)
+
+private struct StageJumpToBottomButton: View {
+    let isRunning: Bool
+    let reduceMotion: Bool
+    let action: () -> Void
+
+    @Environment(\.orbitPalette) private var palette
+    @State private var rotationDegrees: Double = 0
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(palette.elevated)
+                    .frame(width: 32, height: 32)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(palette.borderDefault, lineWidth: 0.5)
+                    )
+                    .shadow(
+                        color: Color.black.opacity(palette.isDark ? 0.28 : 0.10),
+                        radius: 6,
+                        x: 0,
+                        y: 2
+                    )
+
+                if isRunning {
+                    Circle()
+                        .trim(from: 0.08, to: 0.72)
+                        .stroke(
+                            palette.primary,
+                            style: StrokeStyle(lineWidth: 1.75, lineCap: .round)
+                        )
+                        .frame(width: 28, height: 28)
+                        .rotationEffect(.degrees(reduceMotion ? 0 : rotationDegrees))
+                        .onAppear {
+                            guard !reduceMotion else { return }
+                            rotationDegrees = 0
+                            withAnimation(.linear(duration: 0.95).repeatForever(autoreverses: false)) {
+                                rotationDegrees = 360
+                            }
+                        }
+                        .onDisappear {
+                            rotationDegrees = 0
+                        }
+                        .onChange(of: reduceMotion) { reduced in
+                            if reduced {
+                                rotationDegrees = 0
+                            } else {
+                                rotationDegrees = 0
+                                withAnimation(.linear(duration: 0.95).repeatForever(autoreverses: false)) {
+                                    rotationDegrees = 360
+                                }
+                            }
+                        }
+                }
+
+                Image(systemName: "arrow.down")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(palette.fgPrimary)
+            }
+            .frame(width: 48, height: 48)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("orbit.stage.jumpToBottom")
+    }
+}
+
 private struct StageScrollObserverModifier: ViewModifier {
+    let keepStageScrolledToTop: Bool
     @Binding var isUserScrollInteracting: Bool
     @Binding var lastScrollInteractionTime: CFTimeInterval
     @Binding var isBottomAnchorMounted: Bool
@@ -1225,7 +1796,7 @@ private struct StageScrollObserverModifier: ViewModifier {
                             wasPinnedToBottom = false
                         }
                     } else {
-                        wasPinnedToBottom = isBottomAnchorMounted
+                        wasPinnedToBottom = !keepStageScrolledToTop && isBottomAnchorMounted
                     }
                 }
                 .onScrollGeometryChange(for: Bool.self) { geo in
@@ -1234,6 +1805,12 @@ private struct StageScrollObserverModifier: ViewModifier {
                 } action: { _, nearBottom in
                     if isBottomAnchorMounted != nearBottom {
                         isBottomAnchorMounted = nearBottom
+                    }
+                    if keepStageScrolledToTop {
+                        if wasPinnedToBottom {
+                            wasPinnedToBottom = false
+                        }
+                        return
                     }
                     if nearBottom && !isUserScrollInteracting {
                         wasPinnedToBottom = true

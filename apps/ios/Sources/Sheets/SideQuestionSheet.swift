@@ -103,7 +103,7 @@ struct SideQuestionPanel: View {
         VStack(alignment: .leading, spacing: OrbitSpacing.md) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
-                    Image(systemName: "bubble.left.and.text.bubble.right")
+                    Image(systemName: "bubble.left.and.bubble.right")
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(palette.accentSky)
                     Text("Ask a Side Question")

@@ -81,7 +81,7 @@ public enum OrbitPadInspectorTab: String, CaseIterable, Identifiable, Equatable 
         case .diff: return "arrow.left.arrow.right"
         case .board: return "doc.richtext"
         case .files: return "folder"
-        case .sideQuestion: return "bubble.left.and.text.bubble.right"
+        case .sideQuestion: return "bubble.left.and.bubble.right"
         }
     }
 }
@@ -222,7 +222,7 @@ public extension OrbitSlashDirective {
         case "goal": return "target"
         case "review": return "doc.text.magnifyingglass"
         case "diff": return "arrow.left.arrow.right"
-        case "btw": return "bubble.left.and.text.bubble.right"
+        case "btw": return "bubble.left.and.bubble.right"
         case "files": return "folder"
         case "compact": return "rectangle.compress.vertical"
         case "orbit": return "square.3.layers.3d"
@@ -606,7 +606,14 @@ public final class OrbitIosStore: ObservableObject {
     @Published public private(set) var projects: [FfiClientProject] = []
     @Published public private(set) var projectOrder: [String] = []
     @Published public private(set) var totalPendingApprovals: UInt32 = 0
-    @Published public var selectedHostId: String?
+    @Published public var selectedHostId: String? {
+        didSet {
+            if oldValue != selectedHostId {
+                hostSelectionEpoch &+= 1
+            }
+        }
+    }
+    public private(set) var hostSelectionEpoch: UInt64 = 0
     @Published public private(set) var currentHostDetail: FfiHostDetail?
     @Published public private(set) var hostDetailsByHostId: [String: FfiHostDetail] = [:]
     public private(set) var agentStageHostId: String? {
@@ -633,6 +640,8 @@ public final class OrbitIosStore: ObservableObject {
     @Published public private(set) var workspaceFilesList: [String] = []
     @Published public var activeWorkspaceFilePath: String? = nil
     @Published public var activeWorkspaceFileLine: Int? = nil
+    @Published public var activeWorkspaceFileEndLine: Int? = nil
+    @Published public var workspaceFileOpenNonce: UInt64 = 0
     @Published public private(set) var workspaceFileCache: [String: FfiWorkspaceFile] = [:]
     @Published public private(set) var workspaceFileLoadingPath: String? = nil
     @Published public private(set) var workspaceFileError: String? = nil
@@ -791,6 +800,8 @@ public final class OrbitIosStore: ObservableObject {
     @Published public var isPadDiffInspectorVisible: Bool = false
     @Published public var activeSheet: OrbitSheetDestination?
     @Published public var isModelPickerPresented: Bool = false
+    @Published public var isShellModalPresented: Bool = false
+    @Published public var isComposerModalPresented: Bool = false
     @Published public var expandFirstTurnByDefault: Bool = false
     @Published public var expandFirstStepByDefault: Bool = false
     @Published public var expandAllWorkGroupsByDefault: Bool = false
@@ -2824,6 +2835,7 @@ public final class OrbitIosStore: ObservableObject {
             workspaceFilesList = []
             activeWorkspaceFilePath = nil
             activeWorkspaceFileLine = nil
+            activeWorkspaceFileEndLine = nil
             gitReview = nil
             terminalScreen = nil
             if !hasUserCustomizedDraftModel {
@@ -3108,6 +3120,7 @@ public final class OrbitIosStore: ObservableObject {
             draftWorktreeRepoPath = nil
             activeWorkspaceFilePath = nil
             activeWorkspaceFileLine = nil
+            activeWorkspaceFileEndLine = nil
         }
         selectedAgentId = agentId
         UserDefaults.standard.set(agentId, forKey: Self.lastSelectedAgentIdDefaultsKey)
@@ -3453,6 +3466,7 @@ public final class OrbitIosStore: ObservableObject {
         activeStageLoadError = nil
         activeWorkspaceFilePath = nil
         activeWorkspaceFileLine = nil
+        activeWorkspaceFileEndLine = nil
         isDrawerOpen = false
         if isPadDiffInspectorVisible {
             isPadDiffInspectorVisible = false
@@ -5248,11 +5262,14 @@ public final class OrbitIosStore: ObservableObject {
         sourceAgentId: String? = nil,
         direction: FfiWorktreeHandoffDirection,
         mode: FfiWorktreeHandoffMode,
-        includeCommitted: Bool
+        includeCommitted: Bool,
+        branch: String? = nil,
+        allowThreeWayConflicts: Bool = false
     ) async throws -> FfiWorktreeHandoffOutcome {
         guard let core, let hid = selectedHostId else {
             throw OrbitStorageError.applicationSupportUnavailable
         }
+        let cleanBranch = branch?.trimmingCharacters(in: .whitespacesAndNewlines)
         let req = FfiExecuteWorktreeHandoffRequest(
             hostId: hid,
             workspaceId: workspaceId,
@@ -5261,8 +5278,8 @@ public final class OrbitIosStore: ObservableObject {
             mode: mode,
             targetWorkspaceId: nil,
             includeCommitted: includeCommitted,
-            branch: nil,
-            allowThreeWayConflicts: true
+            branch: (cleanBranch?.isEmpty == false) ? cleanBranch : nil,
+            allowThreeWayConflicts: allowThreeWayConflicts
         )
         let outcome = try await Task.detached(priority: .userInitiated) {
             try core.executeWorktreeHandoff(req: req)
@@ -6294,6 +6311,7 @@ public final class OrbitIosStore: ObservableObject {
                         }
                         if attempt < 3 {
                             try? await Task.sleep(nanoseconds: 180_000_000)
+                            guard !Task.isCancelled else { return }
                         }
                     }
                 }
@@ -6697,13 +6715,19 @@ public final class OrbitIosStore: ObservableObject {
         }
     }
 
-    public func openWorkspaceFiles(initialPath: String? = nil, line: Int? = nil) {
+    public func openWorkspaceFiles(
+        initialPath: String? = nil,
+        line: Int? = nil,
+        endLine: Int? = nil
+    ) {
         refreshWorkspaceFiles()
         activeWorkspaceFileLine = line
+        activeWorkspaceFileEndLine = endLine ?? line
+        workspaceFileOpenNonce &+= 1
         if let p = initialPath, !p.isEmpty {
             let resolved = OrbitPathLogic.resolveWorkspaceFilePath(p, rootCwd: activeCwd)
             activeWorkspaceFilePath = resolved
-            loadWorkspaceFile(path: resolved)
+            loadWorkspaceFile(path: resolved, forceRefresh: true)
         }
         hapticLight()
         if canShowInlineDiffInspector {

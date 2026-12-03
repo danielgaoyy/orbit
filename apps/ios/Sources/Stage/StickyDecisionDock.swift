@@ -1,5 +1,50 @@
 import SwiftUI
 
+private enum StickyDecisionQueueEntry: Identifiable {
+    case permission(FfiTimelineItem)
+    case question(FfiTimelineItem)
+    case planApproval(FfiPendingPlanApproval)
+
+    var id: String {
+        switch self {
+        case let .permission(item):
+            if case let .permissionRequest(_, rid, _, _, _, _, _, _) = item { return "perm::\(rid)" }
+            return "perm::\(seq)"
+        case let .question(item):
+            if case let .questionRequest(_, rid, _, _, _) = item { return "q::\(rid)" }
+            return "q::\(seq)"
+        case let .planApproval(plan):
+            return "plan::\(plan.requestId)"
+        }
+    }
+
+    var seq: UInt64 {
+        switch self {
+        case let .permission(item):
+            if case let .permissionRequest(seq, _, _, _, _, _, _, _) = item { return seq }
+            return 0
+        case let .question(item):
+            if case let .questionRequest(seq, _, _, _, _) = item { return seq }
+            return 0
+        case let .planApproval(plan):
+            return plan.seq
+        }
+    }
+
+    var requestId: String? {
+        switch self {
+        case let .permission(item):
+            if case let .permissionRequest(_, rid, _, _, _, _, _, _) = item { return rid }
+            return nil
+        case let .question(item):
+            if case let .questionRequest(_, rid, _, _, _) = item { return rid }
+            return nil
+        case let .planApproval(plan):
+            return plan.requestId
+        }
+    }
+}
+
 struct StickyDecisionDock: View {
     @ObservedObject var store: OrbitIosStore
     @ObservedObject private var stageState: OrbitStageStreamState
@@ -9,6 +54,7 @@ struct StickyDecisionDock: View {
     @State private var submittingRequestIds: Set<String> = []
     @State private var transitionGuardUntil: CFTimeInterval = 0
     @State private var lastFrontRequestId: String? = nil
+    @State private var isSubagentsSheetPresented: Bool = false
 
     init(store: OrbitIosStore) {
         self.store = store
@@ -25,21 +71,76 @@ struct StickyDecisionDock: View {
         return live.isEmpty ? store.demoPendingQuestions : live
     }
 
-    private var combinedQueue: [FfiTimelineItem] {
-        (pendingPermissions + pendingQuestions).sorted { lhs, rhs in
-            itemSeq(lhs) < itemSeq(rhs)
-        }
+    private var pendingSubagentApprovals: [FfiAgentCard] {
+        guard !store.isDraftNewSession else { return [] }
+        return store.activePendingSubagentApprovals
     }
 
-    private func itemSeq(_ item: FfiTimelineItem) -> UInt64 {
-        switch item {
-        case let .permissionRequest(seq, _, _, _, _, _, _, _):
-            return seq
-        case let .questionRequest(seq, _, _, _, _):
-            return seq
-        default:
-            return 0
+    /// Foreground-suppression rule (H-20): suppress non-critical background activity waves
+    /// (background tasks, goals, timers, running subagents without pending permissions) while
+    /// the foreground turn is actively streaming. Awaiting-permission subagents ALWAYS surface.
+    private var shouldSuppressBackgroundWaves: Bool {
+        store.isActiveAgentTurnBusy
+    }
+
+    private var managedSubagents: [FfiAgentCard] {
+        store.visibleManagedSubagents
+    }
+
+    private var providerSubagents: [FfiProviderSubagentDescriptor] {
+        store.visibleProviderSubagents
+    }
+
+    private var totalSubagentCount: Int {
+        managedSubagents.count + providerSubagents.count
+    }
+
+    private var runningSubagentCount: Int {
+        managedSubagents.filter { $0.isForegroundRunning }.count
+            + providerSubagents.filter { $0.status == .running }.count
+    }
+
+    private var activeBackgroundTaskCount: Int {
+        stageState.agentStage?.insights.backgroundTasks.count ?? 0
+    }
+
+    private var activeGoalCount: Int {
+        guard let aid = store.selectedAgentId else { return 0 }
+        return store.goalRuns.filter {
+            $0.agentId == aid && ($0.status == .running || $0.status == .verifying)
+        }.count
+    }
+
+    private var armedTimerCount: Int {
+        guard let aid = store.selectedAgentId else { return 0 }
+        return store.conditionalTimers.filter {
+            $0.agentId == aid && $0.state == .armed
+        }.count
+    }
+
+    private var showBackgroundWaveStrip: Bool {
+        guard !store.isDraftNewSession, !shouldSuppressBackgroundWaves else { return false }
+        return totalSubagentCount > 0 || activeBackgroundTaskCount > 0 || activeGoalCount > 0 || armedTimerCount > 0
+    }
+
+    private var combinedQueue: [StickyDecisionQueueEntry] {
+        var entries: [StickyDecisionQueueEntry] = []
+        var existingPermissionRequestIds: Set<String> = []
+
+        for item in pendingPermissions {
+            if case let .permissionRequest(_, rid, _, _, _, _, _, _) = item {
+                existingPermissionRequestIds.insert(rid)
+            }
+            entries.append(.permission(item))
         }
+        for item in pendingQuestions {
+            entries.append(.question(item))
+        }
+        if let plan = stageState.pendingPlanApproval,
+           !existingPermissionRequestIds.contains(plan.requestId) {
+            entries.append(.planApproval(plan))
+        }
+        return entries.sorted { $0.seq < $1.seq }
     }
 
     private var activeIndex: Int {
@@ -85,135 +186,313 @@ struct StickyDecisionDock: View {
     }
 
     var body: some View {
-        if !combinedQueue.isEmpty {
-            let currentIdx = activeIndex
-            let currentItem = combinedQueue[currentIdx]
-            let totalCount = combinedQueue.count
+        let hasPendingApprovals = !pendingSubagentApprovals.isEmpty
+        let hasDecisionQueue = !combinedQueue.isEmpty
+        let hasBackgroundWaves = showBackgroundWaveStrip
 
-            VStack(spacing: OrbitSpacing.xs) {
-                if safeBatchCandidateDecisions.count >= 2 {
-                    HStack {
-                        Spacer()
-                        Button {
-                            store.approveLowRiskBatch(decisions: safeBatchCandidateDecisions)
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "checkmark.shield")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text(OrbitL10n.fmt("Approve %d Low-Risk", safeBatchCandidateDecisions.count))
-                                    .font(OrbitTypography.meta(.semibold))
-                            }
-                            .foregroundStyle(palette.onPrimary)
-                            .padding(.horizontal, 12)
-                            .frame(height: 28)
-                            .background(palette.primary, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
+        VStack(spacing: 0) {
+            if hasPendingApprovals || hasBackgroundWaves || hasDecisionQueue {
+                VStack(spacing: OrbitSpacing.xs) {
+                // 1. ALWAYS surface awaiting-permission subagents immediately (even while foreground streams, H-20)
+                if hasPendingApprovals {
+                    AwaitingSubagentPermissionsStrip(
+                        store: store,
+                        pendingChildren: pendingSubagentApprovals
+                    )
                 }
 
-                switch currentItem {
-                case let .permissionRequest(_, requestId, title, commandOrPath, detail, allowedDecisions, _, _):
-                    let (toolName, argsJson): (String?, String?) = {
-                        if case let .generic(tn, args) = detail { return (tn, args) }
-                        return (nil, nil)
-                    }()
-                    if let parsedPlan = OrbitPlanApprovalLogic.parsePlanApproval(
-                        requestId: requestId,
-                        title: title,
-                        commandOrPath: commandOrPath,
-                        toolName: toolName,
-                        argumentsJson: argsJson
-                    ) {
-                        PlanReviewCardView(
-                            store: store,
-                            plan: parsedPlan,
-                            queuePosition: currentIdx + 1,
-                            totalQueued: totalCount,
-                            isSubmitting: submittingRequestIds.contains(requestId),
-                            onStepQueue: { delta in
-                                stepQueue(by: delta, total: totalCount)
-                            },
-                            onResolvePlan: { action, editedMd, feedback, mode in
-                                guard !submittingRequestIds.contains(requestId) else { return }
-                                submittingRequestIds.insert(requestId)
-                                scheduleSafetyUnlock(requestId: requestId)
-                                store.resolvePlanApproval(
+                // 2. Non-critical background activity waves & subagent crew pill (suppressed while foreground streams, H-20)
+                if hasBackgroundWaves {
+                    backgroundActivityWaveStrip
+                }
+
+                // 3. Pending permissions, clarifying questions, and Wave 0 pending plan approvals
+                if hasDecisionQueue {
+                    let currentIdx = activeIndex
+                    let currentEntry = combinedQueue[currentIdx]
+                    let totalCount = combinedQueue.count
+
+                    VStack(spacing: OrbitSpacing.xs) {
+                        if safeBatchCandidateDecisions.count >= 2 {
+                            HStack {
+                                Spacer()
+                                Button {
+                                    store.approveLowRiskBatch(decisions: safeBatchCandidateDecisions)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "checkmark.shield")
+                                            .font(.system(size: 11, weight: .semibold))
+                                        Text(OrbitL10n.fmt("Approve %d Low-Risk", safeBatchCandidateDecisions.count))
+                                            .font(OrbitTypography.meta(.semibold))
+                                    }
+                                    .foregroundStyle(palette.onPrimary)
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 28)
+                                    .background(palette.primary, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        switch currentEntry {
+                        case let .planApproval(plan):
+                            let resolvedPlanTitle: String = {
+                                if let pt = plan.planTitle, !pt.isEmpty { return pt }
+                                return plan.title
+                            }()
+                            let parsedPlan = OrbitParsedPlanApproval(
+                                requestId: plan.requestId,
+                                title: resolvedPlanTitle,
+                                planMarkdown: plan.planMarkdown,
+                                planFilePath: plan.planFilePath,
+                                allowedPrompts: plan.allowedPrompts
+                            )
+                            PlanReviewCardView(
+                                store: store,
+                                plan: parsedPlan,
+                                queuePosition: currentIdx + 1,
+                                totalQueued: totalCount,
+                                isSubmitting: submittingRequestIds.contains(plan.requestId),
+                                onStepQueue: { delta in
+                                    stepQueue(by: delta, total: totalCount)
+                                },
+                                onResolvePlan: { action, editedMd, feedback, mode in
+                                    guard !submittingRequestIds.contains(plan.requestId) else { return }
+                                    submittingRequestIds.insert(plan.requestId)
+                                    scheduleSafetyUnlock(requestId: plan.requestId)
+                                    store.resolvePlanApproval(
+                                        requestId: plan.requestId,
+                                        action: action,
+                                        editedPlanMarkdown: editedMd,
+                                        feedback: feedback,
+                                        targetMode: mode
+                                    )
+                                }
+                            )
+
+                        case let .permission(item):
+                            if case let .permissionRequest(_, requestId, title, commandOrPath, detail, allowedDecisions, _, _) = item {
+                                let (toolName, argsJson): (String?, String?) = {
+                                    if case let .generic(tn, args) = detail { return (tn, args) }
+                                    return (nil, nil)
+                                }()
+                                if let parsedPlan = OrbitPlanApprovalLogic.parsePlanApproval(
                                     requestId: requestId,
-                                    action: action,
-                                    editedPlanMarkdown: editedMd,
-                                    feedback: feedback,
-                                    targetMode: mode
+                                    title: title,
+                                    commandOrPath: commandOrPath,
+                                    toolName: toolName,
+                                    argumentsJson: argsJson
+                                ) {
+                                    PlanReviewCardView(
+                                        store: store,
+                                        plan: parsedPlan,
+                                        queuePosition: currentIdx + 1,
+                                        totalQueued: totalCount,
+                                        isSubmitting: submittingRequestIds.contains(requestId),
+                                        onStepQueue: { delta in
+                                            stepQueue(by: delta, total: totalCount)
+                                        },
+                                        onResolvePlan: { action, editedMd, feedback, mode in
+                                            guard !submittingRequestIds.contains(requestId) else { return }
+                                            submittingRequestIds.insert(requestId)
+                                            scheduleSafetyUnlock(requestId: requestId)
+                                            store.resolvePlanApproval(
+                                                requestId: requestId,
+                                                action: action,
+                                                editedPlanMarkdown: editedMd,
+                                                feedback: feedback,
+                                                targetMode: mode
+                                            )
+                                        }
+                                    )
+                                } else {
+                                    PermissionApprovalCard(
+                                        store: store,
+                                        requestId: requestId,
+                                        title: title,
+                                        commandOrPath: commandOrPath,
+                                        detail: detail,
+                                        allowedDecisions: allowedDecisions,
+                                        queuePosition: currentIdx + 1,
+                                        totalQueued: totalCount,
+                                        isSubmitting: submittingRequestIds.contains(requestId)
+                                            || CFAbsoluteTimeGetCurrent() < transitionGuardUntil,
+                                        onResolve: { decision in
+                                            guard CFAbsoluteTimeGetCurrent() >= transitionGuardUntil else { return }
+                                            guard !submittingRequestIds.contains(requestId) else { return }
+                                            submittingRequestIds.insert(requestId)
+                                            scheduleSafetyUnlock(requestId: requestId)
+                                            store.resolvePermission(requestId: requestId, decision: decision) { _, errMsg in
+                                                submittingRequestIds.remove(requestId)
+                                                if let errMsg, !errMsg.isEmpty {
+                                                    store.showToast(OrbitErrorFormatter.humanize(errMsg))
+                                                }
+                                            }
+                                        },
+                                        onStepQueue: { delta in
+                                            stepQueue(by: delta, total: totalCount)
+                                        }
+                                    )
+                                }
+                            }
+
+                        case let .question(item):
+                            if case let .questionRequest(_, requestId, questions, _, _) = item {
+                                QuestionDecisionCard(
+                                    store: store,
+                                    requestId: requestId,
+                                    questions: questions,
+                                    queuePosition: currentIdx + 1,
+                                    totalQueued: totalCount,
+                                    onDidSubmit: {
+                                        transitionGuardUntil = CFAbsoluteTimeGetCurrent() + 0.35
+                                    },
+                                    onStepQueue: { delta in
+                                        stepQueue(by: delta, total: totalCount)
+                                    }
                                 )
                             }
-                        )
-                    } else {
-                        PermissionApprovalCard(
-                            store: store,
-                            requestId: requestId,
-                            title: title,
-                            commandOrPath: commandOrPath,
-                            detail: detail,
-                            allowedDecisions: allowedDecisions,
-                            queuePosition: currentIdx + 1,
-                            totalQueued: totalCount,
-                            isSubmitting: submittingRequestIds.contains(requestId)
-                                || CFAbsoluteTimeGetCurrent() < transitionGuardUntil,
-                            onResolve: { decision in
-                                guard CFAbsoluteTimeGetCurrent() >= transitionGuardUntil else { return }
-                                guard !submittingRequestIds.contains(requestId) else { return }
-                                submittingRequestIds.insert(requestId)
-                                scheduleSafetyUnlock(requestId: requestId)
-                                store.resolvePermission(requestId: requestId, decision: decision) { _, errMsg in
-                                    submittingRequestIds.remove(requestId)
-                                    if let errMsg, !errMsg.isEmpty {
-                                        store.showToast(OrbitErrorFormatter.humanize(errMsg))
-                                    }
-                                }
-                            },
-                            onStepQueue: { delta in
-                                stepQueue(by: delta, total: totalCount)
-                            }
-                        )
-                    }
-
-                case let .questionRequest(_, requestId, questions, _, _):
-                    QuestionDecisionCard(
-                        store: store,
-                        requestId: requestId,
-                        questions: questions,
-                        queuePosition: currentIdx + 1,
-                        totalQueued: totalCount,
-                        onDidSubmit: {
-                            transitionGuardUntil = CFAbsoluteTimeGetCurrent() + 0.35
-                        },
-                        onStepQueue: { delta in
-                            stepQueue(by: delta, total: totalCount)
                         }
-                    )
-
-                default:
-                    EmptyView()
-                }
-            }
-            .padding(.horizontal, OrbitSpacing.md)
-            .padding(.top, OrbitSpacing.sm)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
-            .onChange(of: combinedQueue.count) { newCount in
-                if focusedIndex >= newCount {
-                    focusedIndex = max(0, newCount - 1)
-                }
-                let activeIds = Set(combinedQueue.compactMap { item -> String? in
-                    switch item {
-                    case let .permissionRequest(_, rid, _, _, _, _, _, _),
-                         let .questionRequest(_, rid, _, _, _):
-                        return rid
-                    default:
-                        return nil
                     }
-                })
-                submittingRequestIds = submittingRequestIds.intersection(activeIds)
+                }
+                }
+                .padding(.horizontal, OrbitSpacing.md)
+                .padding(.top, OrbitSpacing.xs)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+        }
+        .onChange(of: combinedQueue.count) { newCount in
+            if focusedIndex >= newCount {
+                focusedIndex = max(0, newCount - 1)
+            }
+            let activeIds = Set(combinedQueue.compactMap(\.requestId))
+            submittingRequestIds = submittingRequestIds.intersection(activeIds)
+        }
+        .sheet(isPresented: $isSubagentsSheetPresented) {
+            SubagentsListSheet(store: store)
+                .environment(\.orbitPalette, palette)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+        }
+    }
+
+    @ViewBuilder
+    private var backgroundActivityWaveStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: OrbitSpacing.xs + 2) {
+                if totalSubagentCount > 0 {
+                    let avatarSeeds: [String] = {
+                        let managedSeeds = managedSubagents.map(\.agentId)
+                        let nativeSeeds = providerSubagents.map(\.subagentId)
+                        return Array((managedSeeds + nativeSeeds).prefix(3))
+                    }()
+
+                    Button {
+                        store.hapticLight()
+                        if let aid = store.selectedAgentId, let firstNative = providerSubagents.first {
+                            store.openProviderSubagentTimeline(parentAgentId: aid, subagentId: firstNative.subagentId)
+                        }
+                        isSubagentsSheetPresented = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            HStack(spacing: -6) {
+                                ForEach(avatarSeeds, id: \.self) { seed in
+                                    OrbitSubagentAvatarView(
+                                        seed: seed,
+                                        size: 20
+                                    )
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(palette.elevated, lineWidth: 1.5)
+                                    )
+                                }
+                            }
+
+                            Text(OrbitL10n.fmt("Subagents · %d", totalSubagentCount))
+                                .font(OrbitTypography.meta(.semibold))
+                                .foregroundStyle(palette.fgPrimary)
+
+                            if runningSubagentCount > 0 {
+                                Text(OrbitL10n.fmt("%d running", runningSubagentCount))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(palette.primary)
+                            }
+
+                            Image(systemName: "chevron.up")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(palette.fgMuted)
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .background(palette.elevated, in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(palette.borderDefault, lineWidth: 0.5)
+                        )
+                        .shadow(color: Color.black.opacity(palette.isDark ? 0.16 : 0.06), radius: 6, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if activeBackgroundTaskCount > 0 {
+                    Button {
+                        store.hapticLight()
+                        store.activeSheet = .sessionOverview
+                    } label: {
+                        HStack(spacing: 5) {
+                            OrbitSpinnerRingView(color: palette.primary, size: 11)
+                            Text(
+                                activeBackgroundTaskCount == 1
+                                    ? OrbitL10n.tr("1 background task")
+                                    : OrbitL10n.fmt("%d background tasks", activeBackgroundTaskCount)
+                            )
+                            .font(OrbitTypography.meta(.medium))
+                            .foregroundStyle(palette.fgSecondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .background(palette.elevated, in: Capsule())
+                        .overlay(Capsule().strokeBorder(palette.borderDefault, lineWidth: 0.5))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if activeGoalCount > 0 || armedTimerCount > 0 {
+                    Button {
+                        store.hapticLight()
+                        store.activeSheet = .automations
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: activeGoalCount > 0 ? "target" : "timer")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(palette.accentViolet)
+                            let label: String = {
+                                var parts: [String] = []
+                                if activeGoalCount > 0 {
+                                    parts.append(activeGoalCount == 1
+                                        ? OrbitL10n.tr("1 goal")
+                                        : OrbitL10n.fmt("%d goals", activeGoalCount))
+                                }
+                                if armedTimerCount > 0 {
+                                    parts.append(armedTimerCount == 1
+                                        ? OrbitL10n.tr("1 timer")
+                                        : OrbitL10n.fmt("%d timers", armedTimerCount))
+                                }
+                                return parts.joined(separator: " · ")
+                            }()
+                            Text(label)
+                                .font(OrbitTypography.meta(.medium))
+                                .foregroundStyle(palette.fgSecondary)
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .background(palette.elevated, in: Capsule())
+                        .overlay(Capsule().strokeBorder(palette.borderDefault, lineWidth: 0.5))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 2)
         }
     }
 
@@ -757,5 +1036,83 @@ private struct QuestionDecisionCard: View {
         }
         onDidSubmit()
         store.answerQuestion(requestId: requestId, answers: payload)
+    }
+}
+
+// MARK: - Always-Visible Awaiting-Permission Subagents Strip (H-20)
+
+private struct AwaitingSubagentPermissionsStrip: View {
+    @ObservedObject var store: OrbitIosStore
+    let pendingChildren: [FfiAgentCard]
+
+    @Environment(\.orbitPalette) private var palette
+
+    var body: some View {
+        VStack(spacing: 6) {
+            ForEach(pendingChildren, id: \.agentId) { child in
+                HStack(spacing: OrbitSpacing.sm) {
+                    OrbitSubagentAvatarView(
+                        seed: child.agentId,
+                        size: 28,
+                        statusDotColor: palette.warning
+                    )
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(child.title.isEmpty ? OrbitL10n.tr("Subagent awaiting approval") : child.title)
+                            .font(OrbitTypography.meta(.semibold))
+                            .foregroundStyle(palette.fgPrimary)
+                            .lineLimit(1)
+                        Text(OrbitL10n.fmt("%@ · Needs permission", child.providerLabel))
+                            .font(.system(size: 11, weight: .regular))
+                            .foregroundStyle(palette.warning)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        store.hapticLight()
+                        store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
+                            hostId: store.selectedHostId ?? "",
+                            parentAgentId: store.selectedAgentId ?? "",
+                            childAgentId: child.agentId,
+                            title: child.title.isEmpty ? OrbitL10n.tr("Subagent") : child.title
+                        )
+                    } label: {
+                        Text(OrbitL10n.tr("Inspect"))
+                            .font(OrbitTypography.meta(.semibold))
+                            .foregroundStyle(palette.fgPrimary)
+                            .padding(.horizontal, 10)
+                            .frame(height: 26)
+                            .background(palette.subtleFill, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        store.hapticLight()
+                        if let hid = store.selectedHostId {
+                            store.selectAgent(hostId: hid, agentId: child.agentId)
+                        }
+                    } label: {
+                        Text(OrbitL10n.tr("Open"))
+                            .font(OrbitTypography.meta(.semibold))
+                            .foregroundStyle(palette.warning)
+                            .padding(.horizontal, 10)
+                            .frame(height: 26)
+                            .background(palette.warning.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, OrbitSpacing.md)
+                .padding(.vertical, 8)
+                .background(palette.elevated)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(palette.warning.opacity(0.45), lineWidth: 0.75)
+                )
+                .shadow(color: Color.black.opacity(palette.isDark ? 0.22 : 0.08), radius: 8, y: 2)
+            }
+        }
     }
 }

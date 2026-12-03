@@ -6,7 +6,10 @@
 2. **XcodeGen 项目文件管理**：`project.yml` 是 Xcode 工程真实定义；增删 Swift 文件、修改版本号（`MARKETING_VERSION` / `CURRENT_PROJECT_VERSION`）或构建配置后，执行 `cd apps/ios && xcodegen generate`；不要手改生成的 `.pbxproj` 脱离 `project.yml`。
 3. **数据存储安全**：数据库与 sidecar 路径必须经由 `OrbitStorageProtection`（如 `prepareProtectedDatabaseURL`）配置备份排除与文件保护，禁止弱化保护等级。
 4. **签名与发布**：云端 TestFlight 签名流程遵循 [`deploy/TESTFLIGHT.md`](../../deploy/TESTFLIGHT.md)，严禁将个人 Apple 证书、描述文件或 API Key 提交进仓库。
-5. **本地验证（macOS arm64 Simulator）**：
+5. **移动端 1:1 交互契约与共享生成资产**：
+   - 保持与 HarmonyOS / Desktop 一致的交互规范：单段 `.presentationDetents([.large])` 底部工具抽屉、独立全屏 `.fullScreenCover` 承载 4 组 15 项 Settings（带三语 `.searchable` 与 `.refreshable`）及极简 Automations、行级扁平化虚拟 Stage 与 1 屏自动预拉防跳锚点、单槽 `32pt` 圆形 Composer 按钮 + `300ms` 长按送达/停机菜单、纯只读移动端 File Preview（`openNonce` 自动拉新 + `>2 MiB` 透明流式续载 + 视口 160 行高亮）、轻量内联 `~ / Code / orbit` 面包屑（无左上 `<` 返回键）、`OrbitPalette.groupedCanvas`（`#F1F3F6` / `#111217`）与原生 SF Symbols + 静态子代理头像（由 `node scripts/gen-mobile-avatars.mjs` 生成并以 `--check` 校验）。
+   - 新增 UniFFI 跨端扩展接口均收敛于 `Sources/Store/OrbitIosStore+HarmonyParity.swift` 并强制使用 `OrbitHostRequestScope` / `OrbitScopedOutcome` 防跨主机串台。
+6. **本地验证（macOS arm64 Simulator）**：
    ```bash
    ./apps/ios/scripts/build-rust-xcframework.sh
    cd apps/ios && xcodegen generate

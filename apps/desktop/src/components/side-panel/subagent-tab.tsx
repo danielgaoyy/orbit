@@ -158,17 +158,29 @@ export const SubagentTab = memo(function SubagentTab({ tab }: { tab: SidePanelTa
   );
   const isNetworkOffline = connectionState === "disconnected";
   const hostConnected = connectionState === "online_direct" || connectionState === "online_relay";
-  const childAgent = useOrbitSelector((s) =>
-    hostId && tab.childAgentId
-      ? (s.hostDetails[hostId]?.agents.find((a) => a.agent_id === tab.childAgentId) ?? null)
-      : null,
-  );
-  const cwd = tab.cwd || childAgent?.cwd || "~";
   const childStage = useOrbitSelector((s) =>
     hostId && tab.childAgentId
       ? (s.stages[`${hostId}::${tab.childAgentId}`] ?? null)
       : null,
   );
+  const childAgent = useOrbitSelector((s) =>
+    hostId && tab.childAgentId
+      ? (s.hostDetails[hostId]?.agents.find((a) => a.agent_id === tab.childAgentId) ??
+          s.stages[`${hostId}::${tab.childAgentId}`]?.agent ??
+          null)
+      : null,
+  );
+  const isChildArchived = useOrbitSelector((s) =>
+    Boolean(
+      hostId &&
+        tab.childAgentId &&
+        (s.archivedThreads[`${hostId}::${tab.childAgentId}`] ||
+          s.hostDetails[hostId]?.agents.find((a) => a.agent_id === tab.childAgentId)
+            ?.archived_at_rfc3339 ||
+          s.stages[`${hostId}::${tab.childAgentId}`]?.agent?.archived_at_rfc3339),
+    ),
+  );
+  const cwd = tab.cwd || childAgent?.cwd || "~";
   const childArmedTimersCount = useOrbitSelector((s) =>
     isManaged && hostId && tab.childAgentId
       ? selectArmedTimerCountForAgent(s.hostDetails[hostId], tab.childAgentId)
@@ -197,7 +209,7 @@ export const SubagentTab = memo(function SubagentTab({ tab }: { tab: SidePanelTa
 
   const selectedHostId = useOrbitSelector((s) => s.selectedHostId);
   const selectedAgentId = useOrbitSelector((s) => s.selectedAgentId);
-  const status: AgentListItemStatus = childAgent
+  const rawStatus: AgentListItemStatus = childAgent
     ? childAgent.parent_agent_id
       ? mapManagedStatus(childAgent)
       : mapAgentCardToItemStatus(childAgent)
@@ -214,6 +226,10 @@ export const SubagentTab = memo(function SubagentTab({ tab }: { tab: SidePanelTa
         : parentSubagent?.status === "failed" || parentSubagent?.status === "denied"
           ? "failed"
           : "completed";
+  const status: AgentListItemStatus =
+    isChildArchived && (rawStatus === "running" || rawStatus === "awaiting_permission")
+      ? "completed"
+      : rawStatus;
 
   const resolvedPrompt = tab.subagentPrompt || providerSubagent?.subtitle || "";
   const providerKey = providerId && parentHostId && parentAgentId

@@ -1,9 +1,12 @@
 //! One host's in-memory replica. JS owns the socket and encrypted IndexedDB transactions.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
-use orbit_client_core::{catalog, contract, personal_agent, stage, viewmodel::*};
+use orbit_client_core::{catalog, contract, personal_agent, stage, subagents, viewmodel::*};
 use orbit_crypto::PairingOffer;
-use orbit_protocol::{PROTOCOL_VERSION, TimelineEvent, TimelineOutlinePrompt, WireMessage};
+use orbit_protocol::{
+    AgentStatus, PROTOCOL_VERSION, ProviderSubagentStatus, TimelineEvent, TimelineOutlinePrompt,
+    TimelinePayload, WireMessage,
+};
 use wasm_bindgen::prelude::*;
 
 use super::{error, from_js, js};
@@ -137,7 +140,14 @@ impl WasmHost {
                 h.agents = agents
                     .iter()
                     .map(|a| project_agent_card(a, 0, false, false, false))
-                    .collect()
+                    .collect();
+                h.provider_subagents.retain(|parent_id, _| {
+                    h.agents.iter().any(|ag| {
+                        &ag.agent_id == parent_id
+                            && ag.archived_at_rfc3339.is_none()
+                            && !matches!(ag.status, AgentStatus::Closed)
+                    })
+                });
             }
             AgentCreated { agent, .. } | AgentUpdated { agent } | AgentForked { agent, .. } => {
                 h.agents.retain(|a| a.agent_id != agent.agent_id);
@@ -146,6 +156,8 @@ impl WasmHost {
             }
             AgentDeleted { agent_id } => {
                 h.agents.retain(|a| a.agent_id != agent_id);
+                h.provider_subagents.remove(&agent_id);
+                h.conditional_timers.retain(|t| t.agent_id != agent_id);
                 self.timelines.remove(&agent_id);
             }
             WorkspacesSnapshot { workspaces, .. } => h.workspaces = workspaces,
@@ -208,6 +220,27 @@ impl WasmHost {
                     h.conditional_timers.insert(0, timer);
                 }
             }
+            ProviderSubagentsSnapshot {
+                parent_agent_id,
+                subagents,
+                ..
+            } => {
+                h.provider_subagents.insert(parent_agent_id, subagents);
+            }
+            ProviderSubagentUpdated { subagent } => {
+                let list = h
+                    .provider_subagents
+                    .entry(subagent.parent_agent_id.clone())
+                    .or_default();
+                if let Some(slot) = list
+                    .iter_mut()
+                    .find(|existing| existing.subagent_id == subagent.subagent_id)
+                {
+                    *slot = subagent;
+                } else {
+                    list.push(subagent);
+                }
+            }
             GoalRunsSnapshot { goals, .. } => h.goal_runs = goals,
             GoalRunUpdated { goal, .. } | GoalRunEvent { goal } => {
                 if let Some(slot) = h
@@ -234,6 +267,11 @@ impl WasmHost {
             }
             TimelineLive { event } => {
                 changed.clone_from(&event.agent_id);
+                if let TimelinePayload::StatusChanged { ref status } = event.payload
+                    && let Some(card) = h.agents.iter_mut().find(|a| a.agent_id == changed)
+                {
+                    apply_live_status_to_card(card, status);
+                }
                 self.timelines
                     .entry(changed.clone())
                     .or_default()
@@ -282,6 +320,7 @@ impl WasmHost {
             }
             _ => return Ok(None),
         }
+        reconcile_agent_runtime_flags(h);
         h.revision += 1;
         h.host.agent_count = h.agents.len() as u32;
         h.host.workspace_count = h.workspaces.len() as u32;
@@ -385,6 +424,23 @@ impl WasmHost {
             session_turn_diffs,
             mut insights,
         ) = stage::collect_stage_auxiliary_state(&items, cwd, agent, &self.detail.agents, subs);
+        let fleet_nodes: Vec<subagents::FleetAgentNodeRef> = self
+            .detail
+            .agents
+            .iter()
+            .map(|ag| subagents::FleetAgentNodeRef {
+                host_id: self.detail.host.host_id.clone(),
+                host_name: self.detail.host.display_name.clone(),
+                agent: ag.clone(),
+            })
+            .collect();
+        let root_title = agent.map_or(agent_id, |a| a.title.as_str());
+        insights.apply_fleet_subagent_lineage(
+            &self.detail.host.host_id,
+            agent_id,
+            root_title,
+            &fleet_nodes,
+        );
         if let Some(t) = self.timelines.get(agent_id) {
             insights.merge_outline(&t.outline);
         }
@@ -425,6 +481,124 @@ impl WasmHost {
             .get(agent)
             .map(|t| t.events.values().cloned().collect())
             .unwrap_or_default()
+    }
+}
+
+fn agent_card_is_active_subagent(card: &AgentCardView) -> bool {
+    matches!(
+        card.status,
+        AgentStatus::Initializing
+            | AgentStatus::Running { .. }
+            | AgentStatus::AwaitingPermission { .. }
+    ) || matches!(
+        &card.status,
+        AgentStatus::AutonomousWakeup { source, .. } if !source.trim().starts_with("waiting:")
+    )
+}
+
+fn apply_live_status_to_card(card: &mut AgentCardView, status: &AgentStatus) {
+    let (status_label, is_running, has_background_tasks, is_awaiting_permission) = match status {
+        AgentStatus::Initializing => ("Starting".to_string(), true, false, false),
+        AgentStatus::Idle => ("Idle".to_string(), false, false, false),
+        AgentStatus::Running { .. } => ("Working".to_string(), true, false, false),
+        AgentStatus::AutonomousWakeup { source, .. } => {
+            if let Some(rest) = source.trim().strip_prefix("waiting:") {
+                let desc = rest.trim();
+                let label = if desc.is_empty() {
+                    "Waiting for background tasks".to_string()
+                } else if desc.to_ascii_lowercase().starts_with("waiting") {
+                    desc.to_string()
+                } else {
+                    format!("Waiting for {desc}")
+                };
+                (label, false, true, false)
+            } else {
+                (format!("Waking ({source})"), true, false, false)
+            }
+        }
+        AgentStatus::AwaitingPermission { .. } => {
+            ("Needs approval".to_string(), false, false, true)
+        }
+        AgentStatus::Error { .. } => ("Error".to_string(), false, false, false),
+        AgentStatus::Closed => ("Closed".to_string(), false, false, false),
+    };
+    let is_background_waiting = has_background_tasks
+        || status_label
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("waiting");
+    card.status = status.clone();
+    card.status_label = status_label;
+    card.is_running = is_running;
+    card.is_background_waiting = is_background_waiting;
+    card.is_foreground_running = is_running && !is_background_waiting;
+    card.has_background_tasks = has_background_tasks;
+    card.is_awaiting_permission = is_awaiting_permission;
+}
+
+fn reconcile_agent_runtime_flags(h: &mut HostDetailView) {
+    let host_id = h.host.host_id.clone();
+    let armed_timer_agents: HashSet<&str> = h
+        .conditional_timers
+        .iter()
+        .filter(|t| t.state.is_armed())
+        .map(|t| t.agent_id.as_str())
+        .collect();
+
+    let mut active_parents: HashSet<(String, String)> = HashSet::new();
+    let mut parent_by_agent: HashMap<(String, String), (String, String)> = HashMap::new();
+    for ag in &h.agents {
+        if ag.archived_at_rfc3339.is_some() {
+            continue;
+        }
+        if let Some(pid) = ag
+            .parent_agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let target_host = ag
+                .parent_host_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(host_id.as_str());
+            parent_by_agent.insert(
+                (host_id.clone(), ag.agent_id.clone()),
+                (target_host.to_string(), pid.to_string()),
+            );
+            if agent_card_is_active_subagent(ag) {
+                active_parents.insert((target_host.to_string(), pid.to_string()));
+            }
+        }
+    }
+    for (parent_agent_id, subs) in &h.provider_subagents {
+        let parent_inactive = h
+            .agents
+            .iter()
+            .find(|ag| &ag.agent_id == parent_agent_id)
+            .is_some_and(|ag| {
+                ag.archived_at_rfc3339.is_some()
+                    || matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
+            });
+        if !parent_inactive
+            && subs
+                .iter()
+                .any(|ps| ps.status == ProviderSubagentStatus::Running)
+        {
+            active_parents.insert((host_id.clone(), parent_agent_id.clone()));
+        }
+    }
+    let active_ancestors = subagents::propagate_active_ancestors(active_parents, &parent_by_agent);
+
+    for ag in &mut h.agents {
+        let is_archived = ag.archived_at_rfc3339.is_some();
+        let is_closed = matches!(ag.status, AgentStatus::Closed);
+        ag.has_running_subagents =
+            !is_archived && active_ancestors.contains(&(host_id.clone(), ag.agent_id.clone()));
+        ag.has_armed_timers = !is_archived
+            && !is_closed
+            && (ag.has_background_tasks || armed_timer_agents.contains(ag.agent_id.as_str()));
     }
 }
 

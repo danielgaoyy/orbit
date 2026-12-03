@@ -1,6 +1,9 @@
 import { LengthMetrics } from '@kit.ArkUI';
 import { HighlightedLineDto, HighlightedTokenDto } from '../../model/OrbitTypes';
-import { OrbitInlineSpanModel } from '../../model/viewmodels/OrbitStageModels';
+import {
+  OrbitInlineSpanModel,
+  resolveInlineMathCapsulePiece
+} from '../../model/viewmodels/OrbitStageModels';
 import { OrbitTokens } from '../../theme/OrbitTokens';
 
 const CODE_STYLED_CACHE_LIMIT: number = 96;
@@ -354,7 +357,9 @@ export function buildOrGetInlineStyledString(
     const sp = spans[i];
     if (isInlineMath(sp)) {
       if (sp.mathComplex) {
-        const piece = ' 公式 ';
+        const piece = sp.mathCapsulePiece.length > 0
+          ? sp.mathCapsulePiece
+          : resolveInlineMathCapsulePiece();
         chunks.push(piece);
         overlayStyles.push({
           start: offset,

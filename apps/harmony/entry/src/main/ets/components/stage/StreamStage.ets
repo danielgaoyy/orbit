@@ -216,6 +216,8 @@ export struct StreamStage {
     const _rev =
       this.stageStore.activeRevision +
       this.store.panelDataRevision +
+      this.fleetStore.hostDetailRevision +
+      this.store.archivedSubagentKeys.length +
       this.store.stageSubagents.length +
       this.store.conditionalTimers.length +
       this.store.goalRuns.length;
@@ -224,7 +226,10 @@ export struct StreamStage {
     }
     let awaitingSubagents = 0;
     let runningSubagents = 0;
-    const subs = this.store.stageSubagents;
+    const subs = this.store.getScopedSubagentsForSession(
+      this.store.selectedHostId,
+      this.store.selectedAgentId
+    );
     for (let i = 0; i < subs.length; i++) {
       const st = subs[i].status.toLowerCase();
       if (st === 'awaiting_permission') {
@@ -1146,7 +1151,7 @@ export struct StreamStage {
         }
         .width('100%')
 
-        Button('Discover Local Daemon')
+        Button($r('app.string.stage_discover_local_daemon'))
           .attributeModifier(orbitButtonSubhead(this.store.palette.fgSecondary, Color.Transparent))
           .height(OrbitTokens.HIT_MIN)
           .onClick(() => {
@@ -1231,7 +1236,7 @@ export struct StreamStage {
           this.renderMenuAction({
             icon: $r('app.media.ic_lucide_folder_plus'),
             iconColor: this.store.palette.accentPrimary,
-            label: 'Browse Directories…',
+            label: $r('app.string.stage_browse_directories'),
             labelColor: this.store.palette.accentPrimary
           });
         })
@@ -1286,7 +1291,7 @@ export struct StreamStage {
     Menu() {
       MenuItemGroup() {
         MenuItem(() => {
-          this.renderMenuHeader('Execution Environment', true);
+          this.renderMenuHeader($r('app.string.stage_exec_env_header'), true);
         })
           .attributeModifier(orbitMenuHeaderItem(true))
 
@@ -1294,8 +1299,8 @@ export struct StreamStage {
           this.renderMenuAction({
             icon: $r('app.media.ic_lucide_laptop'),
             iconColor: this.store.palette.iconPrimary,
-            label: 'Local',
-            labelInfo: 'Current directory',
+            label: $r('app.string.common_local'),
+            labelInfo: $r('app.string.stage_exec_env_local_hint'),
             selected: !this.store.draftUseWorktree
           });
         })
@@ -1308,8 +1313,8 @@ export struct StreamStage {
           this.renderMenuAction({
             icon: $r('app.media.ic_lucide_git_branch'),
             iconColor: this.store.palette.iconPrimary,
-            label: 'Worktree',
-            labelInfo: 'Isolated git worktree',
+            label: $r('app.string.handoff_capsule'),
+            labelInfo: $r('app.string.stage_exec_env_worktree_hint'),
             selected: this.store.draftUseWorktree
           });
         })
@@ -1362,7 +1367,7 @@ export struct StreamStage {
         .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
         .margin(OrbitTokens.SPACE_XS)
         .backgroundColor(this.store.palette.subtleSurface)
-        .accessibilityText(`Project: ${this.activeProjectLabel}`)
+        .accessibilityText($r('app.string.a11y_stage_project', this.activeProjectLabel))
         .bindMenu(this.renderProjectPickerMenu())
 
         if (this.store.hosts.length > 1 && this.activeHostCard !== null) {
@@ -1390,7 +1395,7 @@ export struct StreamStage {
           .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
           .margin(OrbitTokens.SPACE_XS)
           .backgroundColor(this.store.palette.subtleSurface)
-          .accessibilityText(`Host: ${this.activeHostCard.display_name}`)
+          .accessibilityText($r('app.string.a11y_stage_host', this.activeHostCard.display_name))
           .bindMenu(this.renderHostPickerMenu())
         }
 
@@ -1404,7 +1409,11 @@ export struct StreamStage {
                 iconSize: 14,
                 iconColor: this.store.palette.iconSecondary
               })
-              Text(this.store.draftUseWorktree ? 'Worktree' : 'Local')
+              Text(
+                this.store.draftUseWorktree
+                  ? $r('app.string.handoff_capsule')
+                  : $r('app.string.common_local')
+              )
                 .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
                 .maxLines(1)
               OrbitIcon({
@@ -1458,7 +1467,7 @@ export struct StreamStage {
           })
           Text(
             this.store.draftUseWorktree
-              ? `Worktree from ${this.store.activeGitBranch()}`
+              ? $r('app.string.stage_worktree_from_branch', this.store.activeGitBranch())
               : this.store.activeGitBranch()
           )
             .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))

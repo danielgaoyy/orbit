@@ -133,6 +133,40 @@ function stabilizeRecord<T>(
   return reusedAny ? merged : next;
 }
 
+function stabilizeArrayByKey<T>(
+  prev: readonly T[],
+  next: readonly T[],
+  keyOf: (item: T) => string,
+): T[] {
+  if (prev === next) return prev as T[];
+  if (prev.length === 0 || next.length === 0) {
+    return prev.length === next.length ? (prev as T[]) : (next as T[]);
+  }
+  const prevByKey = new Map<string, T>();
+  for (let i = 0; i < prev.length; i += 1) {
+    prevByKey.set(keyOf(prev[i]), prev[i]);
+  }
+  let allSameOrderAndRef = prev.length === next.length;
+  let reusedAny = false;
+  const merged = new Array<T>(next.length);
+  for (let i = 0; i < next.length; i += 1) {
+    const item = next[i];
+    const prevItem = prevByKey.get(keyOf(item));
+    if (prevItem !== undefined && deepEqualJson(prevItem, item)) {
+      merged[i] = prevItem;
+      reusedAny = true;
+      if (prev[i] !== prevItem) {
+        allSameOrderAndRef = false;
+      }
+    } else {
+      merged[i] = item;
+      allSameOrderAndRef = false;
+    }
+  }
+  if (allSameOrderAndRef) return prev as T[];
+  return reusedAny ? merged : (next as T[]);
+}
+
 /**
  * Structural-sharing stabilizer for JSON-deserialized `HostDetailView` snapshots.
  * Reuses `prev.<field>` references whenever a sub-field is structurally identical across
@@ -161,10 +195,8 @@ export function stabilizeHostDetail(
   const models_by_provider = deepEqualJson(prev.models_by_provider, next.models_by_provider)
     ? prev.models_by_provider
     : next.models_by_provider;
-  const workspaces = deepEqualJson(prev.workspaces, next.workspaces)
-    ? prev.workspaces
-    : next.workspaces;
-  const agents = deepEqualJson(prev.agents, next.agents) ? prev.agents : next.agents;
+  const workspaces = stabilizeArrayByKey(prev.workspaces, next.workspaces, (w) => w.workspace_id);
+  const agents = stabilizeArrayByKey(prev.agents, next.agents, (a) => a.agent_id);
   const replaced_optimistic_agents = deepEqualJson(
     prev.replaced_optimistic_agents,
     next.replaced_optimistic_agents,
@@ -175,12 +207,13 @@ export function stabilizeHostDetail(
   const provider_catalogs = deepEqualJson(prev.provider_catalogs, next.provider_catalogs)
     ? prev.provider_catalogs
     : next.provider_catalogs;
-  const terminals = deepEqualJson(prev.terminals, next.terminals) ? prev.terminals : next.terminals;
+  const terminals = stabilizeArrayByKey(prev.terminals, next.terminals, (t) => t.terminal_id);
   const profiles = deepEqualJson(prev.profiles, next.profiles) ? prev.profiles : next.profiles;
   const schedules = deepEqualJson(prev.schedules, next.schedules) ? prev.schedules : next.schedules;
-  const conditional_timers = deepEqualJson(prev.conditional_timers, next.conditional_timers)
-    ? prev.conditional_timers
-    : next.conditional_timers;
+  const conditional_timers =
+    prev.conditional_timers && next.conditional_timers
+      ? stabilizeArrayByKey(prev.conditional_timers, next.conditional_timers, (t) => t.timer_id)
+      : next.conditional_timers;
   const connected_hosts = deepEqualJson(prev.connected_hosts, next.connected_hosts)
     ? prev.connected_hosts
     : next.connected_hosts;
@@ -616,20 +649,42 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
     },
 
 
-    async reloadFleetAndHosts(initialBootstrap = false): Promise<void> {
+    async reloadFleetAndHosts(
+      initialBootstrap = false,
+      fleetOverviewOnly = false,
+    ): Promise<void> {
+      const prevBeforeFetch = getState();
+      const prevFleetByHost = new Map(
+        (prevBeforeFetch.fleet?.hosts ?? []).map((h) => [h.host_id, h] as const),
+      );
       const snap = await orbitIpc.getFleetOverview();
 
       const detailEntries = await Promise.all(
         snap.hosts.map(async (h) => {
+          const prevDetail = prevBeforeFetch.hostDetails[h.host_id];
+          const prevHost = prevFleetByHost.get(h.host_id);
+          const canReuseHydratedDetail =
+            fleetOverviewOnly &&
+            !initialBootstrap &&
+            prevBeforeFetch.fleetHydrated &&
+            Boolean(prevDetail) &&
+            prevHost?.connection_state === h.connection_state &&
+            prevHost?.daemon_version === h.daemon_version &&
+            prevHost?.agent_count === h.agent_count &&
+            prevHost?.workspace_count === h.workspace_count &&
+            prevHost?.pending_approval_count === h.pending_approval_count;
+          if (canReuseHydratedDetail && prevDetail) {
+            return [h.host_id, null, false] as const;
+          }
           const d = await orbitIpc.getHostDetail(h.host_id);
-          return [h.host_id, d] as const;
+          return [h.host_id, d, true] as const;
         }),
       );
 
-      const rawDetails: Record<string, HostDetailView> = {};
-      for (const [hid, d] of detailEntries) {
-        if (d) {
-          rawDetails[hid] = d;
+      const freshDetails: Record<string, HostDetailView> = {};
+      for (const [hid, d, fetchedFresh] of detailEntries) {
+        if (fetchedFresh && d) {
+          freshDetails[hid] = d;
           // Fleet reload already fetched fresh host detail for `hid`; cancel redundant
           // same-frame per-host sync scheduled by a paired `HostChanged` notification.
           const hGate = hostSyncGates.get(hid);
@@ -649,23 +704,41 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
         previewTargetHostId && snap.hosts.some((h) => h.host_id === previewTargetHostId)
           ? previewTargetHostId
           : (snap.hosts[0]?.host_id ?? null);
+      const previewActiveDetail = previewActiveHostId
+        ? (freshDetails[previewActiveHostId] ?? prevSnap.hostDetails[previewActiveHostId])
+        : undefined;
       const previewNextDraftProvider = resolveAvailableDraftProvider(
-        previewActiveHostId ? rawDetails[previewActiveHostId] : undefined,
+        previewActiveDetail,
         prevSnap.draftProvider,
       );
       const shouldPersistPrefs = previewNextDraftProvider !== prevSnap.draftProvider;
 
       setState((s) => {
         const nextDetails: Record<string, HostDetailView> = {};
-        const prevDetailKeys = Object.keys(s.hostDetails);
-        const rawDetailKeys = Object.keys(rawDetails);
-        let allDetailsSame = prevDetailKeys.length === rawDetailKeys.length;
-        for (const hid of rawDetailKeys) {
+        for (const h of snap.hosts) {
+          const hid = h.host_id;
           const prevDetail = s.hostDetails[hid];
-          const stabilized = stabilizeHostDetail(prevDetail, rawDetails[hid]);
-          nextDetails[hid] = stabilized;
-          if (stabilized !== prevDetail) {
-            allDetailsSame = false;
+          if (Object.prototype.hasOwnProperty.call(freshDetails, hid)) {
+            nextDetails[hid] = stabilizeHostDetail(prevDetail, freshDetails[hid]);
+          } else if (prevDetail) {
+            nextDetails[hid] = stabilizeHostDetail(prevDetail, {
+              ...prevDetail,
+              host: h,
+            });
+          }
+        }
+        const prevDetailKeys = Object.keys(s.hostDetails);
+        const nextDetailKeys = Object.keys(nextDetails);
+        let allDetailsSame = prevDetailKeys.length === nextDetailKeys.length;
+        if (allDetailsSame) {
+          for (const hid of nextDetailKeys) {
+            if (
+              !Object.prototype.hasOwnProperty.call(s.hostDetails, hid) ||
+              nextDetails[hid] !== s.hostDetails[hid]
+            ) {
+              allDetailsSame = false;
+              break;
+            }
           }
         }
         const resolvedDetails = allDetailsSame ? s.hostDetails : nextDetails;

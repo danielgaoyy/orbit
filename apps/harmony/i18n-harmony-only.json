@@ -5573,5 +5573,155 @@
     "en": "Tool name (e.g. github_*)",
     "zh-CN": "工具名称（例如 github_*）",
     "ja": "ツール名（例：github_*）"
+  },
+  "context_occupancy_title": {
+    "en": "Context window",
+    "zh-CN": "上下文窗口",
+    "ja": "コンテキストウィンドウ"
+  },
+  "context_occupancy_tokens_ratio": {
+    "en": "%1$s / %2$s tokens",
+    "zh-CN": "%1$s / %2$s tokens",
+    "ja": "%1$s / %2$s トークン"
+  },
+  "context_occupancy_compacting": {
+    "en": "Compacting…",
+    "zh-CN": "正在压缩…",
+    "ja": "圧縮中…"
+  },
+  "context_occupancy_compact_now": {
+    "en": "/compact Context Now",
+    "zh-CN": "立即执行 /compact 压缩",
+    "ja": "今すぐ /compact で圧縮"
+  },
+  "context_occupancy_compact": {
+    "en": "/compact Context",
+    "zh-CN": "/compact 压缩上下文",
+    "ja": "/compact で圧縮"
+  },
+  "a11y_context_occupancy": {
+    "en": "Context window %d%% used",
+    "zh-CN": "上下文窗口已使用 %d%%",
+    "ja": "コンテキストウィンドウ %d%% 使用中"
+  },
+  "context_seg_system_tools": {
+    "en": "System & tools",
+    "zh-CN": "系统与工具",
+    "ja": "システムとツール"
+  },
+  "context_seg_instructions": {
+    "en": "Instructions",
+    "zh-CN": "项目指令",
+    "ja": "プロジェクト指示"
+  },
+  "context_seg_rules": {
+    "en": "Rules",
+    "zh-CN": "规则",
+    "ja": "ルール"
+  },
+  "context_seg_skills": {
+    "en": "Skills",
+    "zh-CN": "技能",
+    "ja": "スキル"
+  },
+  "context_seg_history": {
+    "en": "History",
+    "zh-CN": "对话历史",
+    "ja": "会話履歴"
+  },
+  "context_seg_tool_outputs": {
+    "en": "Tool outputs",
+    "zh-CN": "工具输出",
+    "ja": "ツール出力"
+  },
+  "context_seg_reasoning": {
+    "en": "Reasoning",
+    "zh-CN": "思考过程",
+    "ja": "思考"
+  },
+  "context_seg_free": {
+    "en": "Free",
+    "zh-CN": "可用空间",
+    "ja": "空き"
+  },
+  "context_compact_resolve_approval_toast": {
+    "en": "Resolve pending approval before compacting context",
+    "zh-CN": "请先处理待审批项再压缩上下文",
+    "ja": "コンテキストを圧縮する前に保留中の承認を処理してください"
+  },
+  "context_compacting_toast": {
+    "en": "Compacting context…",
+    "zh-CN": "正在压缩上下文…",
+    "ja": "コンテキストを圧縮中…"
+  },
+  "context_compact_failed_toast": {
+    "en": "Context compaction failed",
+    "zh-CN": "上下文压缩失败",
+    "ja": "コンテキストの圧縮に失敗しました"
+  },
+  "stage_discover_local_daemon": {
+    "en": "Discover Local Daemon",
+    "zh-CN": "发现本机守护进程",
+    "ja": "ローカルデーモンを検出"
+  },
+  "stage_browse_directories": {
+    "en": "Browse Directories…",
+    "zh-CN": "浏览目录…",
+    "ja": "ディレクトリを参照…"
+  },
+  "stage_exec_env_header": {
+    "en": "Execution Environment",
+    "zh-CN": "执行环境",
+    "ja": "実行環境"
+  },
+  "stage_exec_env_local_hint": {
+    "en": "Current directory",
+    "zh-CN": "当前目录",
+    "ja": "現在のディレクトリ"
+  },
+  "stage_exec_env_worktree_hint": {
+    "en": "Isolated git worktree",
+    "zh-CN": "隔离的 Git 工作树",
+    "ja": "分離された Git ワークツリー"
+  },
+  "a11y_stage_project": {
+    "en": "Project: %s",
+    "zh-CN": "项目：%s",
+    "ja": "プロジェクト：%s"
+  },
+  "a11y_stage_host": {
+    "en": "Host: %s",
+    "zh-CN": "主机：%s",
+    "ja": "ホスト：%s"
+  },
+  "stage_worktree_from_branch": {
+    "en": "Worktree from %s",
+    "zh-CN": "基于 %s 的工作树",
+    "ja": "%s からのワークツリー"
+  },
+  "stage_copied_link": {
+    "en": "Copied link",
+    "zh-CN": "已复制链接",
+    "ja": "リンクをコピーしました"
+  },
+  "code_block_line_count": {
+    "en": "%d lines",
+    "zh-CN": "%d 行",
+    "ja": "%d 行"
+  },
+  "a11y_hide_line_numbers": {
+    "en": "Hide line numbers",
+    "zh-CN": "隐藏行号",
+    "ja": "行番号を非表示"
+  },
+  "a11y_show_line_numbers": {
+    "en": "Show line numbers",
+    "zh-CN": "显示行号",
+    "ja": "行番号を表示"
+  },
+  "math_complex_formula": {
+    "en": "Complex formula",
+    "zh-CN": "复杂公式",
+    "ja": "複雑な数式"
   }
 }

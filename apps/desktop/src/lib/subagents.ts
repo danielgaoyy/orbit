@@ -11,6 +11,7 @@ import type {
   SubagentLineageStepView,
   TimelineItemView,
 } from "./orbit-ipc.ts";
+import { isAgentForegroundRunning } from "./agent-status.ts";
 import {
   formatCatalogModelLabel,
   formatProviderDisplayName,
@@ -19,21 +20,6 @@ import {
 } from "./model-metadata.ts";
 
 export const MAX_SUBAGENT_LINEAGE_DEPTH = 8;
-
-function isAgentForegroundRunningLocal(
-  agent: Pick<AgentCardView, "is_running" | "has_background_tasks" | "status_label">,
-): boolean {
-  if (!agent.is_running) return false;
-  if (typeof agent.has_background_tasks === "boolean") {
-    return !agent.has_background_tasks;
-  }
-  const lbl = agent.status_label.trim();
-  return !(
-    /^waiting\b/i.test(lbl) ||
-    /^running\s*\(.*background task/i.test(lbl) ||
-    /^background task$/i.test(lbl)
-  );
-}
 
 export type ResolvedSubagentStatus =
   | "awaiting_permission"
@@ -207,7 +193,7 @@ export function mapManagedStatus(
     (state === "initializing" ||
       state === "running" ||
       state === "autonomous_wakeup" ||
-      isAgentForegroundRunningLocal(agent))
+      isAgentForegroundRunning(agent))
   ) {
     return "running";
   }
@@ -367,8 +353,9 @@ export function resolveSessionSubagents(params: {
   insightsSubagents: readonly SessionSubagentEntryView[];
   hostDetails: Record<string, HostDetailView>;
   fleetHosts: readonly HostCardView[];
+  archivedThreads?: Readonly<Record<string, unknown>>;
 }): ResolvedSubagentItem[] {
-  const { hostId, agentId, insightsSubagents, hostDetails, fleetHosts } = params;
+  const { hostId, agentId, insightsSubagents, hostDetails, fleetHosts, archivedThreads } = params;
   if (!hostId || !agentId) return [];
 
   const hostNameById = buildHostNameMap(fleetHosts, hostDetails);
@@ -384,6 +371,7 @@ export function resolveSessionSubagents(params: {
   const allAgentsById = new Map<string, ManagedNode>();
   const childrenByParent = new Map<string, ManagedNode[]>();
   const parentAgent = hostDetails[hostId]?.agents.find((a) => a.agent_id === agentId) ?? null;
+  const parentSettled = parentAgent !== null && !isAgentForegroundRunning(parentAgent);
   const parentProvider = parentAgent?.provider ?? null;
   const parentAcpAgentId = parentProvider === "acp" ? (parentAgent?.acp_agent_id ?? null) : null;
   const rootNode = {
@@ -475,7 +463,7 @@ export function resolveSessionSubagents(params: {
     };
     const nextLineage = [...parentLineage, step];
 
-    if (node.agent.archived_at_rfc3339 && !isSubagentActiveStatus(node.run.status)) {
+    if (node.agent.archived_at_rfc3339 || archivedThreads?.[composite]) {
       archivedManagedIds.add(node.agent.agent_id);
     } else {
       managedById.set(node.agent.agent_id, {
@@ -646,12 +634,14 @@ export function resolveSessionSubagents(params: {
       callId: sa.id,
       title: sa.role || "Subagent",
       promptPreview: sa.prompt_preview || "",
-      status: sa.child_agent_id?.startsWith("ag_") && sa.status === "completed"
-        ? "running" : mapInsightStatus(sa.status),
+      status:
+        !parentSettled && sa.child_agent_id?.startsWith("ag_") && sa.status === "completed"
+          ? "running"
+          : mapInsightStatus(sa.status),
       isManaged: false,
       childHostId: insightHostId,
       remoteHostName: insightRemoteHost,
-      childAgentId: null,
+      childAgentId: sa.child_agent_id ?? null,
       childProvider: parentProvider,
       childAcpAgentId: parentAcpAgentId,
       childModel: null,
@@ -812,8 +802,8 @@ export function isSubagentActiveStatus(status: ResolvedSubagentStatus): boolean 
 }
 
 /**
- * Filters a resolved session subagent list for UI presentation, keeping all active
- * subagents visible regardless of `archivedSubagents` while hiding archived settled ones.
+ * Filters a resolved session subagent list for UI presentation, hiding explicitly archived
+ * subagents (`archivedSubagents` / `archivedThreads`) before checking active status.
  */
 export function filterVisibleSubagents<
   T extends Pick<
@@ -830,7 +820,6 @@ export function filterVisibleSubagents<
   if (!hostId || !agentId) return [];
   const prefix = `${hostId}::${agentId}::`;
   return subagents.filter((sa) => {
-    if (isSubagentActiveStatus(sa.status)) return true;
     if (sa.callId && archivedSubagents[`${prefix}${sa.callId}`]) return false;
     if (sa.providerSubagentId && archivedSubagents[`${prefix}${sa.providerSubagentId}`]) {
       return false;
@@ -843,6 +832,7 @@ export function filterVisibleSubagents<
     ) {
       return false;
     }
+    if (isSubagentActiveStatus(sa.status)) return true;
     return true;
   });
 }

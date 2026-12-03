@@ -1,5 +1,5 @@
 import { LengthMetrics } from '@kit.ArkUI';
-import { PromptBadgeDto } from '../../model/OrbitTypes';
+import { PromptBadgeDto, nonBlankPath } from '../../model/OrbitTypes';
 import { OrbitHarmonyStore } from '../../model/OrbitHarmonyStore';
 import { OrbitTheme } from '../../theme/OrbitTheme';
 import {
@@ -72,11 +72,12 @@ struct OrbitPromptImageThumbnail {
   }
 
   private resolveEffectiveCwd(): string {
-    const clean = this.cwd.trim();
+    const clean = nonBlankPath(this.cwd);
     if (clean.length > 0) {
       return clean;
     }
-    return this.store.activeCwd.trim().length > 0 ? this.store.activeCwd.trim() : '~';
+    const active = nonBlankPath(this.store.activeCwd);
+    return active.length > 0 ? active : '~';
   }
 
   private resolveAndLoad(skipLocalSeed: boolean): void {
@@ -85,15 +86,13 @@ struct OrbitPromptImageThumbnail {
     const effHost = this.resolveEffectiveHostId();
     const effCwd = this.resolveEffectiveCwd();
     const effAgent = this.agentId.trim().length > 0 ? this.agentId.trim() : null;
-    const rawBadgePath = this.badge.path !== undefined && this.badge.path !== null
-      ? this.badge.path.trim()
-      : '';
+    const rawBadgePath = nonBlankPath(this.badge.path);
     const recent = rawBadgePath.length === 0
       ? lookupRecentSentTurnImage(effHost, effAgent, this.cleanText, this.imageIndex, this.badge.label)
       : null;
     const effPath = rawBadgePath.length > 0
       ? rawBadgePath
-      : (recent !== null && recent.path !== null ? recent.path.trim() : '');
+      : (recent !== null ? nonBlankPath(recent.path) : '');
 
     if (effPath.length > 0 && effHost.length > 0) {
       const cached = getCachedPromptImage(effHost, effPath);
@@ -448,22 +447,21 @@ export struct StagePromptBubble {
     if (badge.kind !== 'file' && badge.kind !== 'quote') {
       return false;
     }
-    const target = badge.path !== undefined && badge.path !== null && badge.path.trim().length > 0
-      ? badge.path.trim()
-      : badge.label.trim();
+    const byPath = nonBlankPath(badge.path);
+    const target = byPath.length > 0 ? byPath : nonBlankPath(badge.label);
     return target.length > 0;
   }
 
   private openAttachmentBadge(badge: PromptBadgeDto): void {
-    const target = badge.path !== undefined && badge.path !== null && badge.path.trim().length > 0
-      ? badge.path.trim()
-      : badge.label.trim();
+    const byPath = nonBlankPath(badge.path);
+    const target = byPath.length > 0 ? byPath : nonBlankPath(badge.label);
     if (target.length === 0) {
       return;
     }
     const cleanTarget = target.startsWith('@') ? target.substring(1) : target;
     const effHost = this.hostId.trim().length > 0 ? this.hostId.trim() : this.store.selectedHostId.trim();
-    const effCwd = this.cwd.trim().length > 0 ? this.cwd.trim() : this.store.activeCwd.trim();
+    const byPropCwd = nonBlankPath(this.cwd);
+    const effCwd = byPropCwd.length > 0 ? byPropCwd : nonBlankPath(this.store.activeCwd);
     if (effHost.length > 0) {
       this.store.openSidePanelFileTab(effHost, effCwd.length > 0 ? effCwd : '~', cleanTarget);
       this.store.triggerHapticPreset('selection');
@@ -709,7 +707,7 @@ export struct StagePromptBubble {
             if (this.copyPayload.length > 0) {
               OrbitCopyIconButton({
                 content: this.copyPayload,
-                toastLabel: 'Copied prompt',
+                toastLabel: $r('app.string.stage_copied_prompt'),
                 accessibilityLabel: $r('app.string.action_copy'),
                 buttonSize: 22,
                 iconSize: 13,

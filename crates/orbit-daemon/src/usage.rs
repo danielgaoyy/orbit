@@ -24,11 +24,21 @@ pub struct ModelPricing {
     pub context_window_tokens: u64,
 }
 
+/// Effective auto-compaction context ceiling enforced by Antigravity (`agy`) for Gemini models.
+pub const ANTIGRAVITY_GEMINI_CONTEXT_WINDOW: u64 = 512_000;
+
 /// Resolve pricing & context window parameters for a `(provider, model)` pair.
 pub fn pricing_for_model(provider: &str, model: &str) -> ModelPricing {
     let m = model.trim().to_ascii_lowercase();
     let p = provider.trim().to_ascii_lowercase();
     let is_1m = m.contains("1m") || m.contains("[1m]");
+    let is_agy = matches!(p.as_str(), "antigravity" | "agy");
+    let gemini_window = if is_agy && !is_1m {
+        ANTIGRAVITY_GEMINI_CONTEXT_WINDOW
+    } else {
+        1_000_000
+    };
+    let claude_window = if is_1m { 1_000_000 } else { 200_000 };
 
     let rate = |input, output, read, write, window| ModelPricing {
         input_per_mtok: input,
@@ -44,22 +54,15 @@ pub fn pricing_for_model(provider: &str, model: &str) -> ModelPricing {
         return rate(0., 0., 0., 0., 128_000);
     }
     let version = m.replace('.', "-");
-    if version.contains("opus-4-5") || version.contains("opus-4-6") || version.contains("opus-4-7")
+    if version.contains("opus-4-5")
+        || version.contains("opus-4-6")
+        || version.contains("opus-4-7")
+        || version.contains("opus-5")
     {
-        return rate(
-            5.,
-            25.,
-            0.5,
-            6.25,
-            if is_1m || version.contains("4-6") || version.contains("4-7") {
-                1_000_000
-            } else {
-                200_000
-            },
-        );
+        return rate(5., 25., 0.5, 6.25, claude_window);
     }
-    if version.contains("sonnet-4-6") {
-        return rate(3., 15., 0.3, 3.75, 1_000_000);
+    if version.contains("sonnet-4-6") || version.contains("sonnet-5") {
+        return rate(3., 15., 0.3, 3.75, claude_window);
     }
     if m.contains("gpt-5.4") && !m.contains("mini") && !m.contains("nano") {
         return rate(2.5, 15., 0.25, 2.5, 1_050_000);
@@ -80,10 +83,10 @@ pub fn pricing_for_model(provider: &str, model: &str) -> ModelPricing {
         return rate(1.75, 14., 0.175, 1.75, 400_000);
     }
     if m.contains("gemini-3") && m.contains("flash") {
-        return rate(0.5, 3., 0.05, 0.5, 1_000_000);
+        return rate(0.5, 3., 0.05, 0.5, gemini_window);
     }
     if m.contains("gemini-3") && m.contains("pro") {
-        return rate(2., 12., 0.2, 2., 1_000_000);
+        return rate(2., 12., 0.2, 2., gemini_window);
     }
     if m.contains("deepseek-v4-pro") {
         return rate(1.32, 3.96, 0.044, 1.32, 1_000_000);
@@ -183,7 +186,7 @@ pub fn pricing_for_model(provider: &str, model: &str) -> ModelPricing {
             output_per_mtok: 2.50,
             cache_read_per_mtok: 0.075,
             cache_write_per_mtok: 0.30,
-            context_window_tokens: 1_000_000,
+            context_window_tokens: gemini_window,
         };
     }
     if m.contains("gemini") {
@@ -192,7 +195,7 @@ pub fn pricing_for_model(provider: &str, model: &str) -> ModelPricing {
             output_per_mtok: 10.0,
             cache_read_per_mtok: 0.3125,
             cache_write_per_mtok: 1.25,
-            context_window_tokens: 1_000_000,
+            context_window_tokens: gemini_window,
         };
     }
 
@@ -256,7 +259,14 @@ pub fn pricing_for_model(provider: &str, model: &str) -> ModelPricing {
             cache_write_per_mtok: 2.50,
             context_window_tokens: 272_000,
         },
-        "antigravity" | "agy" | "gemini_cli" | "gemini" => ModelPricing {
+        "antigravity" | "agy" => ModelPricing {
+            input_per_mtok: 1.25,
+            output_per_mtok: 10.0,
+            cache_read_per_mtok: 0.3125,
+            cache_write_per_mtok: 1.25,
+            context_window_tokens: ANTIGRAVITY_GEMINI_CONTEXT_WINDOW,
+        },
+        "gemini_cli" | "gemini" => ModelPricing {
             input_per_mtok: 1.25,
             output_per_mtok: 10.0,
             cache_read_per_mtok: 0.3125,
@@ -629,6 +639,7 @@ pub fn build_usage_insights_snapshot(
                 input_tokens: 0,
                 output_tokens: 0,
                 cache_read_tokens: 0,
+                cache_write_tokens: 0,
                 cost_usd: 0.0,
                 turns: 0,
             },
@@ -643,6 +654,7 @@ pub fn build_usage_insights_snapshot(
     let mut total_input_tokens = 0u64;
     let mut total_output_tokens = 0u64;
     let mut total_cache_read_tokens = 0u64;
+    let mut total_cache_write_tokens = 0u64;
     let mut total_turns = 0u32;
 
     for e in &entries {
@@ -653,6 +665,7 @@ pub fn build_usage_insights_snapshot(
         total_input_tokens = total_input_tokens.saturating_add(e.input_tokens);
         total_output_tokens = total_output_tokens.saturating_add(e.output_tokens);
         total_cache_read_tokens = total_cache_read_tokens.saturating_add(e.cache_read_tokens);
+        total_cache_write_tokens = total_cache_write_tokens.saturating_add(e.cache_write_tokens);
         total_turns = total_turns.saturating_add(1);
 
         let date_key = DateTime::from_timestamp_millis(e.recorded_at_ms)
@@ -665,6 +678,7 @@ pub fn build_usage_insights_snapshot(
                 input_tokens: 0,
                 output_tokens: 0,
                 cache_read_tokens: 0,
+                cache_write_tokens: 0,
                 cost_usd: 0.0,
                 turns: 0,
             });
@@ -673,6 +687,9 @@ pub fn build_usage_insights_snapshot(
         day_bucket.cache_read_tokens = day_bucket
             .cache_read_tokens
             .saturating_add(e.cache_read_tokens);
+        day_bucket.cache_write_tokens = day_bucket
+            .cache_write_tokens
+            .saturating_add(e.cache_write_tokens);
         day_bucket.cost_usd += entry_cost;
         day_bucket.turns = day_bucket.turns.saturating_add(1);
 
@@ -689,6 +706,7 @@ pub fn build_usage_insights_snapshot(
                 input_tokens: 0,
                 output_tokens: 0,
                 cache_read_tokens: 0,
+                cache_write_tokens: 0,
                 cost_usd: 0.0,
                 turns: 0,
             });
@@ -697,6 +715,9 @@ pub fn build_usage_insights_snapshot(
         model_bucket.cache_read_tokens = model_bucket
             .cache_read_tokens
             .saturating_add(e.cache_read_tokens);
+        model_bucket.cache_write_tokens = model_bucket
+            .cache_write_tokens
+            .saturating_add(e.cache_write_tokens);
         model_bucket.cost_usd += entry_cost;
         model_bucket.turns = model_bucket.turns.saturating_add(1);
 
@@ -716,7 +737,8 @@ pub fn build_usage_insights_snapshot(
         let entry_tokens = e
             .input_tokens
             .saturating_add(e.output_tokens)
-            .saturating_add(e.cache_read_tokens);
+            .saturating_add(e.cache_read_tokens)
+            .saturating_add(e.cache_write_tokens);
         proj_bucket.cost_usd += entry_cost;
         proj_bucket.total_tokens = proj_bucket.total_tokens.saturating_add(entry_tokens);
         proj_bucket.turns = proj_bucket.turns.saturating_add(1);
@@ -724,13 +746,15 @@ pub fn build_usage_insights_snapshot(
 
     let mut by_model: Vec<UsageModelBreakdown> = by_model_map.into_values().collect();
     by_model.sort_by(|a, b| {
+        let total_toks = |m: &UsageModelBreakdown| {
+            m.input_tokens
+                .saturating_add(m.output_tokens)
+                .saturating_add(m.cache_read_tokens)
+                .saturating_add(m.cache_write_tokens)
+        };
         b.cost_usd
             .total_cmp(&a.cost_usd)
-            .then_with(|| {
-                b.input_tokens
-                    .saturating_add(b.output_tokens)
-                    .cmp(&a.input_tokens.saturating_add(a.output_tokens))
-            })
+            .then_with(|| total_toks(b).cmp(&total_toks(a)))
             .then_with(|| a.model.cmp(&b.model))
     });
 
@@ -754,6 +778,7 @@ pub fn build_usage_insights_snapshot(
         total_input_tokens,
         total_output_tokens,
         total_cache_read_tokens,
+        total_cache_write_tokens,
         total_turns,
         daily: daily_map.into_values().collect(),
         by_model,
@@ -805,15 +830,39 @@ fn estimate_tool_detail_tokens(detail: &ToolCallDetail) -> u64 {
     }
 }
 
+fn latest_compaction_notice(events: &[TimelineEvent]) -> Option<(usize, i64)> {
+    events
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, ev)| match &ev.payload {
+            TimelinePayload::Notice { message, .. } => {
+                let lower = message.to_ascii_lowercase();
+                (lower.contains("context compacted") || lower.contains("conversation compacted"))
+                    .then_some((idx + 1, ev.timestamp.timestamp_millis()))
+            }
+            _ => None,
+        })
+}
+
 /// Estimate the just-completed turn's `(input_tokens, output_tokens)` from recent timeline events
 /// as a fallback when a provider CLI does not report native token usage telemetry.
 pub fn estimate_fallback_turn_tokens(events: &[TimelineEvent]) -> (u64, u64) {
+    let compaction_idx = latest_compaction_notice(events)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let events = &events[compaction_idx..];
     if events.is_empty() {
         return (0, 0);
     }
     let last_prompt_idx = events
         .iter()
-        .rposition(|ev| matches!(ev.payload, TimelinePayload::UserPrompt { .. }))
+        .rposition(|ev| {
+            matches!(
+                ev.payload,
+                TimelinePayload::UserPrompt { .. } | TimelinePayload::AgentMessage { .. }
+            )
+        })
         .unwrap_or(0);
 
     let mut input_tokens = 0u64;
@@ -888,29 +937,23 @@ pub fn build_context_occupancy_breakdown(
         .unwrap_or_else(|| context_window_for_model(provider, model))
         .max(1);
 
-    // Only count events after the latest explicit context compaction notice.
-    let latest_compaction =
-        events
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(idx, ev)| match &ev.payload {
-                TimelinePayload::Notice { message, .. } => {
-                    let lower = message.to_ascii_lowercase();
-                    (lower.contains("context compacted")
-                        || lower.contains("conversation compacted"))
-                    .then_some((idx + 1, ev.timestamp.timestamp_millis()))
-                }
-                _ => None,
-            });
+    // Only count events after the latest explicit context compaction notice (or after an explicit
+    // `prompt_tokens == 0` compaction telemetry reset when no compaction notice row was emitted).
+    let latest_compaction = latest_compaction_notice(events);
     let compaction_idx = latest_compaction.map(|(i, _)| i).unwrap_or(0);
     let compaction_ts_ms = latest_compaction.map(|(_, ts)| ts);
+    let compaction_telemetry_ts_ms = reported_telemetry
+        .filter(|t| t.prompt_tokens == 0 && t.recorded_at_ms > 0)
+        .map(|t| t.recorded_at_ms);
 
     let mut history_tokens = 0u64;
     let mut tool_output_tokens = 0u64;
     let mut reasoning_tokens = 0u64;
 
     for ev in &events[compaction_idx..] {
+        if compaction_telemetry_ts_ms.is_some_and(|cts| ev.timestamp.timestamp_millis() <= cts) {
+            continue;
+        }
         match &ev.payload {
             TimelinePayload::UserPrompt { text, .. }
             | TimelinePayload::AssistantMessage { text, .. }
@@ -1060,7 +1103,22 @@ pub fn compute_context_occupancy(
         .ok_or_else(|| anyhow::anyhow!("agent `{agent_id}` not found"))?;
 
     let effective_telemetry = match last_call_telemetry {
-        Some(t) => Some(t),
+        Some(t) => {
+            if t.context_window_tokens.is_some() {
+                Some(t)
+            } else {
+                let persisted_win = store
+                    .get_agent_context_telemetry(agent_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|p| p.context_window_tokens)
+                    .filter(|&w| w > 0);
+                Some(AgentContextTelemetry {
+                    context_window_tokens: persisted_win,
+                    ..t
+                })
+            }
+        }
         None => store.get_agent_context_telemetry(agent_id).ok().flatten(),
     };
 
@@ -1222,6 +1280,10 @@ mod tests {
             200_000
         );
         assert_eq!(
+            context_window_for_model("claude_code", "claude-opus-4-6"),
+            200_000
+        );
+        assert_eq!(
             context_window_for_model("claude_code", "claude-opus-4-6[1m]"),
             1_000_000
         );
@@ -1251,6 +1313,14 @@ mod tests {
         assert!((gem_saved - 2.25).abs() < 1e-6, "gemini saved={gem_saved}");
         assert_eq!(
             context_window_for_model("antigravity", "gemini-2.5-pro"),
+            512_000
+        );
+        assert_eq!(
+            context_window_for_model("antigravity", "gemini-4-carbon-high"),
+            512_000
+        );
+        assert_eq!(
+            context_window_for_model("gemini_cli", "gemini-2.5-pro"),
             1_000_000
         );
     }
@@ -1868,10 +1938,173 @@ mod tests {
         let snap = build_usage_insights_snapshot(&store, 7, now).expect("build snapshot");
         assert!(snap.total_cost_usd.is_finite());
         assert!(snap.total_cache_savings_usd.is_finite());
-        // Project total_tokens matches top-level KPI (excludes cache_write_tokens consistently)
-        assert_eq!(snap.by_project[0].total_tokens, 1_500);
+        // Project total_tokens matches top-level KPI (including cache_write_tokens)
+        assert_eq!(snap.total_cache_write_tokens, 1_000);
+        assert_eq!(snap.by_model[0].cache_write_tokens, 1_000);
+        assert_eq!(snap.by_project[0].total_tokens, 2_500);
         // Serializes cleanly via serde_json (NaN/Infinity would fail or emit null)
         let encoded = serde_json::to_string(&snap).expect("serialize snapshot");
         assert!(!encoded.contains("NaN"));
+    }
+
+    #[test]
+    fn zero_prompt_telemetry_compaction_resets_occupancy_and_preserves_window() {
+        let t_pre = Utc
+            .with_ymd_and_hms(2026, 11, 22, 14, 0, 0)
+            .single()
+            .expect("valid timestamp");
+        let t_compact = t_pre + Duration::minutes(3);
+        let t_post = t_compact + Duration::seconds(30);
+
+        let events = vec![
+            TimelineEvent {
+                seq: 1,
+                epoch: 1,
+                agent_id: "ag_z".into(),
+                turn_id: Some("t1".into()),
+                timestamp: t_pre,
+                payload: TimelinePayload::UserPrompt {
+                    message_id: "m1".into(),
+                    text: "Pre-compaction conversation ".repeat(600),
+                    badges: Vec::new(),
+                },
+            },
+            TimelineEvent {
+                seq: 2,
+                epoch: 1,
+                agent_id: "ag_z".into(),
+                turn_id: None,
+                timestamp: t_compact,
+                payload: TimelinePayload::Notice {
+                    level: "compaction_live".into(),
+                    message: "Compacting context…".into(),
+                },
+            },
+        ];
+
+        // Even without a completed `"Context compacted"` notice yet, `prompt_tokens == 0`
+        // recorded at `t_compact` zeroes pre-compaction history while preserving 1M window.
+        let right_after_compact = build_context_occupancy_breakdown(
+            "ag_z",
+            "claude_code",
+            "claude-opus-4-6",
+            1_500,
+            0,
+            0,
+            &events,
+            Some(AgentContextTelemetry {
+                prompt_tokens: 0,
+                context_window_tokens: Some(1_000_000),
+                recorded_at_ms: t_compact.timestamp_millis(),
+            }),
+        );
+        assert_eq!(right_after_compact.context_window_tokens, 1_000_000);
+        assert_eq!(right_after_compact.total_used_tokens, 1_500);
+
+        // Post-compaction events strictly after `recorded_at_ms` ARE counted.
+        let mut with_followup = events;
+        with_followup.push(TimelineEvent {
+            seq: 3,
+            epoch: 1,
+            agent_id: "ag_z".into(),
+            turn_id: Some("t2".into()),
+            timestamp: t_post,
+            payload: TimelinePayload::UserPrompt {
+                message_id: "m2".into(),
+                text: "Next question after compaction".into(),
+                badges: Vec::new(),
+            },
+        });
+        let post_breakdown = build_context_occupancy_breakdown(
+            "ag_z",
+            "claude_code",
+            "claude-opus-4-6",
+            1_500,
+            0,
+            0,
+            &with_followup,
+            Some(AgentContextTelemetry {
+                prompt_tokens: 0,
+                context_window_tokens: Some(1_000_000),
+                recorded_at_ms: t_compact.timestamp_millis(),
+            }),
+        );
+        assert!(post_breakdown.total_used_tokens > 1_500);
+        assert!(post_breakdown.total_used_tokens < 2_000);
+    }
+
+    #[test]
+    fn fallback_turn_tokens_slices_past_compaction_and_handles_agent_message() {
+        let now = Utc::now();
+        let events = vec![
+            TimelineEvent {
+                seq: 1,
+                epoch: 1,
+                agent_id: "ag_fb".into(),
+                turn_id: Some("t1".into()),
+                timestamp: now,
+                payload: TimelinePayload::UserPrompt {
+                    message_id: "m1".into(),
+                    text: "Huge pre-compaction history ".repeat(400),
+                    badges: Vec::new(),
+                },
+            },
+            TimelineEvent {
+                seq: 2,
+                epoch: 1,
+                agent_id: "ag_fb".into(),
+                turn_id: None,
+                timestamp: now,
+                payload: TimelinePayload::Notice {
+                    level: "compaction".into(),
+                    message: "Conversation compacted".into(),
+                },
+            },
+            TimelineEvent {
+                seq: 3,
+                epoch: 1,
+                agent_id: "ag_fb".into(),
+                turn_id: Some("t2".into()),
+                timestamp: now,
+                payload: TimelinePayload::AgentMessage {
+                    message_id: "am1".into(),
+                    kind: orbit_protocol::AgentMessageKind::DirectMessage,
+                    source_agent_id: Some("peer_1".into()),
+                    source_host_id: None,
+                    source_title: Some("Peer".into()),
+                    event: None,
+                    text: "Please check the test result.".into(),
+                    permission_context: None,
+                    delivery_status: None,
+                    delivery_turn_id: None,
+                    blocking_turn_id: None,
+                    queued_at_ms: None,
+                    dispatched_at_ms: None,
+                    settled_at_ms: None,
+                },
+            },
+            TimelineEvent {
+                seq: 4,
+                epoch: 1,
+                agent_id: "ag_fb".into(),
+                turn_id: Some("t2".into()),
+                timestamp: now,
+                payload: TimelinePayload::AssistantMessage {
+                    item_id: "a2".into(),
+                    text: "All tests passed cleanly!".into(),
+                    streaming: false,
+                },
+            },
+        ];
+
+        let (inp, out) = estimate_fallback_turn_tokens(&events);
+        assert!(
+            inp < 50,
+            "pre-compaction history must be excluded and AssistantMessage after AgentMessage must be output, got inp={inp}"
+        );
+        assert!(
+            out > 0,
+            "AssistantMessage after AgentMessage must count as output"
+        );
     }
 }

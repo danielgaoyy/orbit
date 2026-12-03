@@ -17,6 +17,7 @@ struct OmniComposerView: View {
     @State private var isCameraPickerPresented: Bool = false
     @State private var isFileImporterPresented: Bool = false
     @State private var isPermissionPickerPresented: Bool = false
+    @State private var isContextOccupancyPresented: Bool = false
     @State private var isExtraDirsSheetPresented: Bool = false
     @State private var extraDirDraft: String = ""
     @State private var cachedSlashCommands: [FfiSlashCommand] = []
@@ -33,11 +34,21 @@ struct OmniComposerView: View {
     }
 
     private var isRunningWithDraft: Bool {
-        !store.isActiveAgentPersonalAgent && store.isActiveAgentTurnBusy && store.canSubmitComposer && store.selectedAgentId != nil
+        !store.isActiveAgentPersonalAgent && store.isActiveAgentTurnBusy && store.hasComposerPayload && store.selectedAgentId != nil
     }
 
     private var showPrimaryStopButton: Bool {
-        !store.isActiveAgentPersonalAgent && store.isActiveAgentTurnBusy && !store.canSubmitComposer
+        !store.isActiveAgentPersonalAgent && store.isActiveAgentTurnBusy && !store.hasComposerPayload
+    }
+
+    private var isSteerDisabled: Bool {
+        store.isActiveAgentAwaitingDecision
+            || composer.slashDirective == .compact
+            || OrbitComposerLogic.matchesLeadingSlashCommand(composer.text, command: "/compact")
+    }
+
+    private var effectiveBusyMode: OrbitBusySubmitMode {
+        isSteerDisabled ? .queue : composer.busySubmitMode
     }
 
     private var placeholderText: String {
@@ -799,7 +810,11 @@ struct OmniComposerView: View {
 
                 Spacer(minLength: OrbitSpacing.xs)
 
-                // [Access Permissions] Compact Popover (hidden on minimalist Personal Agent chat)
+                // [Context Occupancy Ring + Access Permissions] Compact Popovers (hidden on minimalist Personal Agent chat)
+                if !store.isDraftNewSession && !store.isActiveAgentPersonalAgent && store.selectedAgentId != nil {
+                    contextOccupancyTriggerButton
+                }
+
                 if !store.isActiveAgentPersonalAgent {
                     Button {
                         composer.requestBlur()
@@ -899,22 +914,25 @@ struct OmniComposerView: View {
                 // Borderless Steer/Queue toggle + Stop action when typing during active run
                 if isRunningWithDraft {
                     Button {
+                        guard !isSteerDisabled else { return }
                         store.hapticLight()
                         composer.busySubmitMode = (composer.busySubmitMode == .queue) ? .steer : .queue
                     } label: {
-                        Text(composer.busySubmitMode == .steer ? "Steer" : "Queue")
+                        Text(effectiveBusyMode == .steer ? "Steer" : "Queue")
                             .font(OrbitTypography.meta(.semibold))
                             .lineLimit(1)
-                            .foregroundStyle(composer.busySubmitMode == .steer ? palette.warning : palette.fgSecondary)
+                            .foregroundStyle(effectiveBusyMode == .steer ? palette.warning : palette.fgSecondary)
                             .padding(.horizontal, 8)
                             .frame(height: 26)
                             .background(
-                                composer.busySubmitMode == .steer ? palette.warning.opacity(0.14) : palette.subtleFill,
+                                effectiveBusyMode == .steer ? palette.warning.opacity(0.14) : palette.subtleFill,
                                 in: Capsule()
                             )
+                            .opacity(isSteerDisabled ? 0.65 : 1.0)
                             .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(.plain)
+                    .disabled(isSteerDisabled)
                     .accessibilityLabel("Toggle Queue or Steer Mode")
 
                     Button {
@@ -978,7 +996,7 @@ struct OmniComposerView: View {
                     .accessibilityIdentifier("orbit.composer.primaryAction")
                 } else if isRunningWithDraft {
                     Button {
-                        if composer.busySubmitMode == .steer {
+                        if effectiveBusyMode == .steer {
                             store.submitComposer()
                         } else {
                             store.enqueueComposerPrompt()
@@ -986,17 +1004,19 @@ struct OmniComposerView: View {
                     } label: {
                         ZStack {
                             Circle()
-                                .fill(composer.busySubmitMode == .steer ? palette.warning : palette.primary)
+                                .fill(effectiveBusyMode == .steer ? palette.warning : palette.primary)
                                 .frame(width: 32, height: 32)
-                            Image(systemName: composer.busySubmitMode == .steer ? "arrow.up.right" : "arrow.up.to.line")
+                            Image(systemName: effectiveBusyMode == .steer ? "arrow.up.right" : "arrow.up.to.line")
                                 .font(OrbitTypography.iconSmall)
                                 .foregroundStyle(palette.onPrimary)
                         }
+                        .opacity(store.canSubmitComposer ? 1.0 : 0.45)
                         .frame(width: 36, height: Self.controlBarHeight)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(composer.busySubmitMode == .steer ? OrbitL10n.tr("Steer Now") : OrbitL10n.tr("Queue Next Prompt"))
+                    .disabled(!store.canSubmitComposer)
+                    .accessibilityLabel(effectiveBusyMode == .steer ? OrbitL10n.tr("Steer Now") : OrbitL10n.tr("Queue Next Prompt"))
                     .accessibilityIdentifier("orbit.composer.primaryAction")
                 } else if store.canSubmitComposer {
                     Button {
@@ -1309,6 +1329,225 @@ struct OmniComposerView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Remove \(filename)")
         }
+    }
+
+    // MARK: - Context Occupancy Ring & Popover
+
+    private var contextOccupancyTriggerButton: some View {
+        let occupancy = store.activeContextOccupancy
+        let pct = min(100.0, max(0.0, occupancy?.occupancyPercent ?? 0.0))
+        let ringColor = occupancyToneColor(percent: pct)
+        let fraction = CGFloat(pct / 100.0)
+
+        return Button {
+            composer.requestBlur()
+            store.hapticLight()
+            store.refreshContextOccupancy(force: true)
+            isContextOccupancyPresented.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                ZStack {
+                    Circle()
+                        .stroke(palette.hairline, lineWidth: 2)
+                    Circle()
+                        .trim(from: 0, to: max(pct > 0 ? 0.04 : 0.0, fraction))
+                        .stroke(
+                            ringColor,
+                            style: StrokeStyle(lineWidth: 2, lineCap: .round)
+                        )
+                        .rotationEffect(.degrees(-90))
+                }
+                .frame(width: 14, height: 14)
+
+                if !isRunningWithDraft, occupancy != nil {
+                    Text("\(Int(pct.rounded()))%")
+                        .font(OrbitTypography.code(.medium))
+                        .foregroundStyle(pct >= 75 ? ringColor : palette.fgSecondary)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            }
+            .padding(.horizontal, isRunningWithDraft ? 6 : 8)
+            .frame(minHeight: Self.controlBarHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Context Occupancy: \(Int(pct.rounded())) percent")
+        .accessibilityIdentifier("orbit.composer.contextOccupancy")
+        .onAppear {
+            if store.activeContextOccupancy == nil {
+                store.refreshContextOccupancy()
+            }
+        }
+        .orbitCompactPopover(
+            isPresented: $isContextOccupancyPresented,
+            arrowEdge: .bottom,
+            palette: palette
+        ) {
+            contextOccupancyPopoverContent(occupancy: occupancy, pct: pct, ringColor: ringColor)
+        }
+    }
+
+    @ViewBuilder
+    private func contextOccupancyPopoverContent(
+        occupancy: FfiContextOccupancyBreakdown?,
+        pct: Double,
+        ringColor: Color
+    ) -> some View {
+        let nonFreeSegments = (occupancy?.segments ?? []).filter {
+            $0.category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "free" && $0.tokens > 0
+        }
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text("Context Window")
+                    .font(OrbitTypography.meta(.semibold))
+                    .foregroundStyle(palette.fgMuted)
+
+                Spacer()
+
+                if occupancy != nil {
+                    Text(String(format: "%.1f%%", pct))
+                        .font(OrbitTypography.code(.semibold))
+                        .foregroundStyle(ringColor)
+                }
+            }
+
+            if let occupancy, occupancy.contextWindowTokens > 0 {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(Self.formatCompactTokens(occupancy.totalUsedTokens))
+                            .font(.system(size: 16, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(palette.fgPrimary)
+                        Text("/ \(Self.formatCompactTokens(occupancy.contextWindowTokens)) tokens")
+                            .font(OrbitTypography.code(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                        Spacer(minLength: 4)
+                    }
+
+                    if !occupancy.model.isEmpty {
+                        Text(occupancy.model)
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+
+                    GeometryReader { geo in
+                        let totalWidth = max(1, geo.size.width)
+                        let windowTokens = Double(max(1, occupancy.contextWindowTokens))
+                        HStack(spacing: 1) {
+                            ForEach(Array(nonFreeSegments.enumerated()), id: \.offset) { idx, seg in
+                                let segFraction = min(1.0, max(0.0, Double(seg.tokens) / windowTokens))
+                                Rectangle()
+                                    .fill(segmentColor(category: seg.category, index: idx))
+                                    .frame(width: max(2, totalWidth * segFraction))
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                        .background(palette.subtleFill)
+                        .clipShape(Capsule())
+                    }
+                    .frame(height: 6)
+                }
+
+                if !nonFreeSegments.isEmpty {
+                    OrbitHairline()
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(nonFreeSegments.enumerated()), id: \.offset) { idx, seg in
+                            HStack(spacing: 7) {
+                                Circle()
+                                    .fill(segmentColor(category: seg.category, index: idx))
+                                    .frame(width: 6.5, height: 6.5)
+
+                                Text(seg.label.isEmpty ? seg.category.capitalized : seg.label)
+                                    .font(OrbitTypography.meta(.regular))
+                                    .foregroundStyle(palette.fgSecondary)
+                                    .lineLimit(1)
+
+                                Spacer(minLength: 6)
+
+                                Text(Self.formatCompactTokens(seg.tokens))
+                                    .font(OrbitTypography.code(.medium))
+                                    .foregroundStyle(palette.fgPrimary)
+
+                                Text(seg.percent < 1.0 ? "<1%" : String(format: "%.0f%%", seg.percent))
+                                    .font(OrbitTypography.code(.regular))
+                                    .foregroundStyle(palette.fgMuted)
+                                    .frame(width: 34, alignment: .trailing)
+                            }
+                        }
+                    }
+                }
+            } else {
+                Text("Estimating context window usage…")
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(palette.fgMuted)
+                    .padding(.vertical, 4)
+            }
+
+            OrbitHairline()
+
+            Button {
+                isContextOccupancyPresented = false
+                store.compactActiveSessionContext()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Text("Compact Context")
+                        .font(OrbitTypography.subhead(.medium))
+                    Spacer()
+                    Text("/compact")
+                        .font(OrbitTypography.code(.regular))
+                        .foregroundStyle(palette.fgMuted)
+                }
+                .foregroundStyle(palette.fgPrimary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(palette.subtleFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(store.selectedAgentId?.hasPrefix("opt_") == true)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 12)
+        .frame(width: 288)
+    }
+
+    private func occupancyToneColor(percent: Double) -> Color {
+        if percent >= 90 { return palette.danger }
+        if percent >= 75 { return palette.warning }
+        return palette.fgSecondary
+    }
+
+    private func segmentColor(category: String, index: Int) -> Color {
+        switch category.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "system", "instructions":
+            return palette.accentViolet
+        case "user", "messages", "conversation", "history":
+            return palette.accentSky
+        case "tools", "tool_results", "mcp":
+            return palette.direct
+        case "thinking", "reasoning":
+            return palette.warning
+        default:
+            let fallbacks = [palette.accentSky, palette.accentViolet, palette.direct, palette.fgSecondary]
+            return fallbacks[index % fallbacks.count]
+        }
+    }
+
+    private static func formatCompactTokens(_ tokens: UInt64) -> String {
+        if tokens >= 1_000_000 {
+            return String(format: "%.1fM", Double(tokens) / 1_000_000.0)
+        }
+        if tokens >= 1_000 {
+            return String(format: "%.1fk", Double(tokens) / 1_000.0)
+        }
+        return "\(tokens)"
     }
 
     private func removableChip(

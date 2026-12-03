@@ -28,6 +28,29 @@ function formatCompactTokens(tokens: number): string {
   return `${tokens}`;
 }
 
+function resolveOccupancySegmentLabel(seg: ContextOccupancySegmentDto): ResourceStr {
+  switch (seg.category) {
+    case 'system_tools':
+      return $r('app.string.context_seg_system_tools');
+    case 'instructions':
+      return $r('app.string.context_seg_instructions');
+    case 'rules':
+      return $r('app.string.context_seg_rules');
+    case 'skills':
+      return $r('app.string.context_seg_skills');
+    case 'history':
+      return $r('app.string.context_seg_history');
+    case 'tool_outputs':
+      return $r('app.string.context_seg_tool_outputs');
+    case 'reasoning':
+      return $r('app.string.context_seg_reasoning');
+    case 'free':
+      return $r('app.string.context_seg_free');
+    default:
+      return seg.label;
+  }
+}
+
 @ComponentV2
 export struct ContextOccupancyPill {
   @Local private showBreakdownPopup: boolean = false;
@@ -36,25 +59,80 @@ export struct ContextOccupancyPill {
   @Local private stageStore: OrbitStageStore = OrbitHarmonyStore.getInstance().stageStore;
 
   private pollTimerId: number = -1;
+  private wasActiveRunning: boolean = false;
+  private lastSessionKey: string = '';
+  private lastModel: string = '';
+  private lastSettledSeq: number = -1;
 
   aboutToAppear(): void {
-    void this.store.refreshContextOccupancy();
-    this.syncPollTimer();
+    const hostId = this.store.selectedHostId;
+    const agentId = this.store.isNewSessionDraft ? '' : this.store.selectedAgentId;
+    const hasSession = !this.store.isNewSessionDraft && hostId.length > 0 && agentId.length > 0;
+    const running = hasSession && this.store.isActiveAgentRunning();
+    this.lastSessionKey = `${hostId}::${agentId}`;
+    this.lastModel = this.store.composerModel;
+    this.lastSettledSeq = this.store.currentAgent?.latest_seq ?? -1;
+    this.wasActiveRunning = running;
+    this.syncPollTimerForState(running);
+    if (hasSession) {
+      void this.store.refreshContextOccupancy();
+    }
   }
 
   aboutToDisappear(): void {
     this.clearPollTimer();
   }
 
-  @Monitor('fleetStore.selectedHostId', 'store.selectedAgentId', 'store.composerModel', 'stageStore.activeRevision')
+  @Monitor(
+    'fleetStore.selectedHostId',
+    'store.selectedAgentId',
+    'store.isNewSessionDraft',
+    'store.composerModel',
+    'stageStore.activeRevision',
+    'store.currentAgent'
+  )
   onSessionContextChanged(_mon: IMonitor): void {
-    if (
-      this.store.contextOccupancyHostId !== this.store.selectedHostId ||
-      this.store.contextOccupancyAgentId !== this.store.selectedAgentId
-    ) {
+    const hostId = this.store.selectedHostId;
+    const agentId = this.store.isNewSessionDraft ? '' : this.store.selectedAgentId;
+    const nextSessionKey = `${hostId}::${agentId}`;
+    const hasSession = !this.store.isNewSessionDraft && hostId.length > 0 && agentId.length > 0;
+    const running = hasSession && this.store.isActiveAgentRunning();
+    const currentSeq = this.store.currentAgent?.latest_seq ?? -1;
+    const currentModel = this.store.composerModel;
+
+    if (nextSessionKey !== this.lastSessionKey) {
+      this.lastSessionKey = nextSessionKey;
       this.showBreakdownPopup = false;
+      this.wasActiveRunning = running;
+      this.lastModel = currentModel;
+      this.lastSettledSeq = currentSeq;
+      this.syncPollTimerForState(running);
+      if (hasSession) {
+        void this.store.refreshContextOccupancy();
+      }
+      return;
     }
-    this.syncPollTimer();
+
+    const justSettled = this.wasActiveRunning && !running;
+    this.wasActiveRunning = running;
+    this.syncPollTimerForState(running);
+
+    if (!hasSession) {
+      this.showBreakdownPopup = false;
+      this.lastModel = currentModel;
+      this.lastSettledSeq = currentSeq;
+      return;
+    }
+
+    const modelChanged = currentModel !== this.lastModel;
+    const settledAdvanced = !running && (justSettled || currentSeq !== this.lastSettledSeq);
+    this.lastModel = currentModel;
+    if (!running) {
+      this.lastSettledSeq = currentSeq;
+    }
+    if (modelChanged || settledAdvanced) {
+      void this.store.refreshContextOccupancy();
+    }
   }
 
   private clearPollTimer(): void {
@@ -64,14 +142,14 @@ export struct ContextOccupancyPill {
     }
   }
 
-  private syncPollTimer(): void {
-    if (this.store.isActiveAgentRunning() && this.store.selectedAgentId.length > 0) {
+  private syncPollTimerForState(running: boolean): void {
+    if (running) {
       if (this.pollTimerId === -1) {
         this.pollTimerId = setInterval(() => {
           if (this.store.isActiveAgentRunning()) {
             void this.store.refreshContextOccupancy();
           }
-        }, 20_000);
+        }, 10_000);
       }
     } else {
       this.clearPollTimer();
@@ -89,6 +167,22 @@ export struct ContextOccupancyPill {
       return null;
     }
     return occ;
+  }
+
+  @Computed
+  get visibleSegments(): ContextOccupancySegmentDto[] {
+    if (this.occupancy === null) {
+      return [];
+    }
+    const out: ContextOccupancySegmentDto[] = [];
+    const list = this.occupancy.segments;
+    for (let i = 0; i < list.length; i++) {
+      const seg = list[i];
+      if (seg.category !== 'free' && seg.tokens > 0) {
+        out.push(seg);
+      }
+    }
+    return out;
   }
 
   @Computed
@@ -133,7 +227,7 @@ export struct ContextOccupancyPill {
     if (this.occupancy !== null) {
       Column({ space: OrbitTokens.SPACE_SM }) {
         Row({ space: OrbitTokens.SPACE_SM }) {
-          Text('Context Window')
+          Text($r('app.string.context_occupancy_title'))
             .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
             .layoutWeight(1)
           Text(`${this.roundedPercent}%`)
@@ -152,18 +246,22 @@ export struct ContextOccupancyPill {
           .height(6)
 
         Text(
-          `${formatCompactTokens(this.occupancy.total_used_tokens)} / ${formatCompactTokens(this.occupancy.context_window_tokens)} tokens`
+          $r(
+            'app.string.context_occupancy_tokens_ratio',
+            formatCompactTokens(this.occupancy.total_used_tokens),
+            formatCompactTokens(this.occupancy.context_window_tokens)
+          )
         )
           .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
           .width('100%')
 
-        if (this.occupancy.segments.length > 0) {
+        if (this.visibleSegments.length > 0) {
           Column({ space: 4 }) {
             ForEach(
-              this.occupancy.segments,
+              this.visibleSegments,
               (seg: ContextOccupancySegmentDto) => {
                 Row({ space: OrbitTokens.SPACE_SM }) {
-                  Text(seg.label)
+                  Text(resolveOccupancySegmentLabel(seg))
                     .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
                     .layoutWeight(1)
                     .maxLines(1)
@@ -181,7 +279,9 @@ export struct ContextOccupancyPill {
 
         if (this.level === 'critical') {
           Button(
-            this.store.compactContextBusy ? 'Compacting…' : '/compact Context Now',
+            this.store.compactContextBusy
+              ? $r('app.string.context_occupancy_compacting')
+              : $r('app.string.context_occupancy_compact_now'),
             { type: ButtonType.Capsule, stateEffect: true }
           )
             .attributeModifier(
@@ -198,7 +298,9 @@ export struct ContextOccupancyPill {
             })
         } else if (this.level === 'warning') {
           Button(
-            this.store.compactContextBusy ? 'Compacting…' : '/compact Context',
+            this.store.compactContextBusy
+              ? $r('app.string.context_occupancy_compacting')
+              : $r('app.string.context_occupancy_compact'),
             { type: ButtonType.Capsule, stateEffect: true }
           )
             .attributeModifier(
@@ -246,7 +348,7 @@ export struct ContextOccupancyPill {
       .height(24)
       .padding({ left: 7, right: 7 })
       .backgroundColor(this.pillBgColor())
-      .accessibilityText(`Context occupancy ${this.roundedPercent}%`)
+      .accessibilityText($r('app.string.a11y_context_occupancy', this.roundedPercent))
       .bindPopup(this.showBreakdownPopup, {
         builder: this.buildBreakdownPopover(),
         placement: Placement.Top,

@@ -87,7 +87,7 @@ type SettledPhase = "running" | "idle" | "awaiting_permission" | "error" | "none
 
 const OPEN_DELAY_MS = 140;
 const CLOSE_DELAY_MS = 180;
-const RUNNING_REFRESH_MS = 20_000;
+const RUNNING_REFRESH_MS = 10_000;
 
 /**
  * Minimalist context window ring in the active session composer (`34px` uniform rhythm).
@@ -104,9 +104,9 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
   const agentId = useOrbitSelector((s) => s.selectedAgentId);
   const agentContextKey = useOrbitSelector((s): string => {
     if (s.isDraftNewSession || !s.selectedHostId || !s.selectedAgentId) return "none\0";
-    const ag = s.hostDetails[s.selectedHostId]?.agents.find(
-      (a) => a.agent_id === s.selectedAgentId,
-    );
+    const detail = s.hostDetails[s.selectedHostId];
+    const ag = detail?.agents.find((a) => a.agent_id === s.selectedAgentId);
+    const stageSeq = s.stages[`${s.selectedHostId}::${s.selectedAgentId}`]?.latest_seq ?? 0;
     if (!ag) return "none\0";
     let phase: SettledPhase = "idle";
     if (ag.is_running) phase = "running";
@@ -115,17 +115,31 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
       const lower = ag.status_label.toLowerCase();
       if (lower.includes("error") || lower.includes("failed")) phase = "error";
     }
-    return `${phase}\0${ag.model ?? ""}`;
+    const connState =
+      detail?.host.connection_state ??
+      s.fleet.hosts.find((h) => h.host_id === s.selectedHostId)?.connection_state;
+    const hostOnline =
+      connState === "online_direct" || connState === "online_relay" ? "1" : "0";
+    const effectiveSeq = Math.max(ag.latest_seq ?? 0, stageSeq);
+    return `${phase}\0${ag.model ?? ""}\0${effectiveSeq}\0${hostOnline}`;
   });
 
-  const [agentPhaseRaw, activeModelRaw] = agentContextKey.split("\0");
+  const [agentPhaseRaw, activeModelRaw, latestSeqRaw, hostOnlineRaw] =
+    agentContextKey.split("\0");
   const agentPhase = (agentPhaseRaw || "none") as SettledPhase;
+  const latestSeq = Number(latestSeqRaw) || 0;
+  const hostOnline = hostOnlineRaw === "1";
+  const currentScopeKey = !isDraft && hostId && agentId ? `${hostId}::${agentId}` : null;
 
   const [hoverOpen, setHoverOpen] = useState(false);
   const [pinnedOpen, setPinnedOpen] = useState(false);
   const [breakdown, setBreakdown] = useState<ContextOccupancyBreakdown | null>(null);
-  const [loadFailed, setLoadFailed] = useState(false);
+  const [failedScopeKey, setFailedScopeKey] = useState<string | null>(null);
   const [hoveredCategory, setHoveredCategory] = useState<string | null>(null);
+
+  const activeBreakdown =
+    currentScopeKey !== null && breakdown?.agent_id === agentId ? breakdown : null;
+  const loadFailed = currentScopeKey !== null && failedScopeKey === currentScopeKey;
 
   const open = pinnedOpen || hoverOpen;
   const openTimerRef = useRef<number | null>(null);
@@ -138,6 +152,8 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
   activeScopeRef.current = { hostId, agentId };
   const prevPhaseRef = useRef<SettledPhase>(agentPhase);
   const prevModelRef = useRef<string>(activeModelRaw ?? "");
+  const prevSeqRef = useRef<number>(latestSeq);
+  const prevOnlineRef = useRef<boolean>(hostOnline);
 
   const clearTimers = useCallback(() => {
     if (openTimerRef.current !== null) {
@@ -154,9 +170,10 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
     async (targetHostId: string | null, targetAgentId: string | null) => {
       if (!targetHostId || !targetAgentId || targetAgentId.startsWith("opt_")) {
         setBreakdown(null);
-        setLoadFailed(false);
+        setFailedScopeKey(null);
         return;
       }
+      const targetScopeKey = `${targetHostId}::${targetAgentId}`;
       const seq = ++reqSeqRef.current;
       try {
         const next = await orbitActions.getContextOccupancy(targetHostId, targetAgentId);
@@ -169,14 +186,14 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
           return;
         }
         setBreakdown(next);
-        setLoadFailed(false);
+        setFailedScopeKey(null);
       } catch {
         if (
           reqSeqRef.current === seq &&
           activeScopeRef.current.hostId === targetHostId &&
           activeScopeRef.current.agentId === targetAgentId
         ) {
-          setLoadFailed(true);
+          setFailedScopeKey(targetScopeKey);
         }
       }
     },
@@ -190,12 +207,14 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
     reqSeqRef.current += 1;
     clearTimers();
     setBreakdown(null);
-    setLoadFailed(false);
+    setFailedScopeKey(null);
     setHoverOpen(false);
     setPinnedOpen(false);
     setHoveredCategory(null);
     prevPhaseRef.current = agentPhase;
     prevModelRef.current = activeModelRaw ?? "";
+    prevSeqRef.current = latestSeq;
+    prevOnlineRef.current = hostOnline;
     if (isDraft || !hostId || !agentId) {
       return;
     }
@@ -203,22 +222,38 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isDraft, hostId, agentId, fetchBreakdown, clearTimers]);
 
-  // Refresh quietly when an agent settles after a turn OR switches models mid-session.
+  // Refresh quietly when an agent settles after a turn, advances settled/stage seq (e.g. `/compact`),
+  // switches models mid-session, OR when its host reconnects.
   useEffect(() => {
     const prevPhase = prevPhaseRef.current;
     const prevModel = prevModelRef.current;
+    const prevSeq = prevSeqRef.current;
+    const prevOnline = prevOnlineRef.current;
     prevPhaseRef.current = agentPhase;
     prevModelRef.current = activeModelRaw ?? "";
+    prevSeqRef.current = latestSeq;
+    prevOnlineRef.current = hostOnline;
     if (isDraft || !hostId || !agentId) return;
     const isSettled =
       agentPhase === "idle" ||
       agentPhase === "awaiting_permission" ||
       agentPhase === "error";
     const modelChanged = prevModel !== (activeModelRaw ?? "");
-    if ((prevPhase !== agentPhase && isSettled) || modelChanged) {
+    const reconnected = !prevOnline && hostOnline;
+    const settledAdvanced = isSettled && (prevPhase !== agentPhase || prevSeq !== latestSeq);
+    if (settledAdvanced || modelChanged || reconnected) {
       void fetchBreakdown(hostId, agentId);
     }
-  }, [agentPhase, activeModelRaw, isDraft, hostId, agentId, fetchBreakdown]);
+  }, [
+    agentPhase,
+    activeModelRaw,
+    latestSeq,
+    hostOnline,
+    isDraft,
+    hostId,
+    agentId,
+    fetchBreakdown,
+  ]);
 
   // Gentle throttled refresh while a long multi-step turn is running so high occupancy surfaces early.
   useEffect(() => {
@@ -266,7 +301,7 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
   }
 
   // Reserve exact `size-8.5` ring slot while loading so toolbar never jumps horizontally
-  if (!breakdown && !loadFailed) {
+  if (!activeBreakdown && !loadFailed) {
     return (
       <span
         aria-label={t("composer.contextLoadingAria")}
@@ -287,7 +322,7 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
     );
   }
 
-  if (!breakdown && loadFailed) {
+  if (!activeBreakdown && loadFailed) {
     return (
       <Popover
         open={pinnedOpen}
@@ -321,7 +356,7 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
               variant="outline"
               size="xs"
               onClick={() => {
-                setLoadFailed(false);
+                setFailedScopeKey(null);
                 void fetchBreakdown(hostId, agentId);
               }}
               className="h-[28px] w-full gap-1.5 text-[13px]"
@@ -335,16 +370,25 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
     );
   }
 
-  // TypeScript narrow guard (`breakdown` is guaranteed non-null below)
-  if (!breakdown) return null;
+  // TypeScript narrow guard (`activeBreakdown` is guaranteed non-null below)
+  if (!activeBreakdown) return null;
 
-  const pct = Math.min(100, Math.max(0, breakdown.occupancy_percent));
+  const rawOccupancyPct = Number.isFinite(activeBreakdown.occupancy_percent)
+    ? activeBreakdown.occupancy_percent
+    : 0;
+  const pct = Math.min(100, Math.max(0, rawOccupancyPct));
   const roundedPct = Math.round(pct);
   const isWarning = pct >= 70 && pct < 90;
   const isCritical = pct >= 90;
   const showCompactPct = pct >= 75;
-  const remainingTokens = Math.max(0, breakdown.context_window_tokens - breakdown.total_used_tokens);
-  const visibleSegments = breakdown.segments.filter(
+  const windowTokens = Number.isFinite(activeBreakdown.context_window_tokens)
+    ? activeBreakdown.context_window_tokens
+    : 0;
+  const usedTokens = Number.isFinite(activeBreakdown.total_used_tokens)
+    ? activeBreakdown.total_used_tokens
+    : 0;
+  const remainingTokens = Math.max(0, windowTokens - usedTokens);
+  const visibleSegments = activeBreakdown.segments.filter(
     (seg) => seg.category !== "free" && seg.tokens > 0,
   );
 
@@ -473,10 +517,11 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
             <div className="bg-surface-recessed flex h-[4px] w-full gap-[1.5px] overflow-hidden rounded-full">
               {visibleSegments.map((seg) => {
                 const dimmed = hoveredCategory !== null && hoveredCategory !== seg.category;
+                const safeSegPct = Number.isFinite(seg.percent) ? seg.percent : 0;
                 return (
                   <div
                     key={seg.category}
-                    style={{ width: `${Math.max(1, seg.percent)}%` }}
+                    style={{ width: `${Math.max(1, safeSegPct)}%` }}
                     className={cn(
                       "h-full transition-opacity duration-150",
                       segmentBarTone(seg.category),
@@ -488,8 +533,8 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
             </div>
             <div className="text-ink-muted tabular-nums flex items-center justify-between font-mono text-[11px]">
               <span>
-                {formatTokenShort(breakdown.total_used_tokens)} /{" "}
-                {formatTokenShort(breakdown.context_window_tokens)}
+                {formatTokenShort(usedTokens)} /{" "}
+                {formatTokenShort(windowTokens)}
               </span>
               <span>
                 {t("composer.contextLeft", { remaining: formatTokenShort(remainingTokens) })}
@@ -504,7 +549,8 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
               onMouseLeave={() => setHoveredCategory(null)}
             >
               {visibleSegments.map((seg) => {
-                const segPct = seg.percent >= 1 ? `${Math.round(seg.percent)}%` : "<1%";
+                const safePct = Number.isFinite(seg.percent) ? seg.percent : 0;
+                const segPct = safePct >= 1 ? `${Math.round(safePct)}%` : "<1%";
                 const active = hoveredCategory === seg.category;
                 return (
                   <div

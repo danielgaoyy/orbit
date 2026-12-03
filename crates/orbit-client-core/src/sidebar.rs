@@ -136,24 +136,41 @@ pub struct FleetSidebarParams<'a> {
     pub active_cwd: Option<&'a str>,
 }
 
+pub(crate) fn is_windows_drive_root(norm: &str) -> bool {
+    norm.len() == 3 && norm.as_bytes()[0].is_ascii_alphabetic() && &norm[1..] == ":/"
+}
+
+pub(crate) fn is_windows_style_path(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.starts_with("\\\\")
+        || s.starts_with("\\??\\")
+        || s.starts_with("//?/")
+        || s.starts_with("~\\")
+    {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
 pub fn normalize_project_path(raw: &str) -> String {
     if raw.trim().is_empty() || raw == "~" {
         return "~".to_string();
     }
-    if raw == "/" {
-        return "/".to_string();
-    }
-    let clean = raw.trim_end_matches('/');
-    if clean.is_empty() {
+    let norm = crate::viewmodel::normalize_cwd_trim(raw);
+    if norm.is_empty() {
         "/".to_string()
     } else {
-        clean.to_string()
+        norm
     }
 }
 
 pub fn basename_of_project_path(raw: &str) -> String {
     let clean = normalize_project_path(raw);
-    if clean == "~" || clean == "/" {
+    if clean == "~" || clean == "/" || clean == "//" || is_windows_drive_root(&clean) {
         return clean;
     }
     clean
@@ -166,13 +183,23 @@ pub fn basename_of_project_path(raw: &str) -> String {
 
 pub fn is_bare_home_dir(raw: &str) -> bool {
     let norm = normalize_project_path(raw);
-    if norm == "~" || norm == "/" || norm == "/root" {
+    if norm == "~" || norm == "/" || norm == "//" || norm == "/root" || is_windows_drive_root(&norm)
+    {
         return true;
     }
     if let Some(rest) = norm.strip_prefix("/Users/") {
         return !rest.is_empty() && !rest.contains('/');
     }
     if let Some(rest) = norm.strip_prefix("/home/") {
+        return !rest.is_empty() && !rest.contains('/');
+    }
+    if norm.len() > 9
+        && norm.as_bytes()[0].is_ascii_alphabetic()
+        && norm[1..].starts_with(":/")
+        && norm.is_char_boundary(9)
+        && norm[3..9].eq_ignore_ascii_case("Users/")
+    {
+        let rest = &norm[9..];
         return !rest.is_empty() && !rest.contains('/');
     }
     false
@@ -300,14 +327,14 @@ fn resolve_git_capability_for_path(
 
 fn resolve_worktree_base_path(raw_path: &str, known_repo_bases: &[String]) -> String {
     let clean = normalize_project_path(raw_path);
-    if clean == "~" || clean == "/" {
+    if clean == "~" || clean == "/" || clean == "//" || is_windows_drive_root(&clean) {
         return clean;
     }
-    if let Some(exact_parent) = known_repo_bases
-        .iter()
-        .find(|base| clean == **base || clean.starts_with(&format!("{base}/")))
-    {
-        return exact_parent.clone();
+    if let Some(exact_parent) = known_repo_bases.iter().find(|base| {
+        let norm_base = normalize_project_path(base);
+        clean == norm_base || clean.starts_with(&format!("{norm_base}/"))
+    }) {
+        return normalize_project_path(exact_parent);
     }
     if let Some(idx) = clean.find("/worktrees/") {
         let after = &clean[idx + "/worktrees/".len()..];
@@ -318,7 +345,7 @@ fn resolve_worktree_base_path(raw_path: &str, known_repo_bases: &[String]) -> St
                 seg == repo_name || seg.starts_with(&format!("{repo_name}-"))
             })
         {
-            return matched.clone();
+            return normalize_project_path(matched);
         }
     }
     clean
@@ -1533,8 +1560,8 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
 
             // 4c. Discovered directories on this host (excluding bare home & worktrees).
             for dp in host.discovered_projects {
-                if !is_bare_home_dir(&dp.path) && !dp.path.contains("/worktrees/") {
-                    let clean_dp = normalize_project_path(&dp.path);
+                let clean_dp = normalize_project_path(&dp.path);
+                if !is_bare_home_dir(&clean_dp) && !clean_dp.contains("/worktrees/") {
                     push_lp(
                         &mut host_lp,
                         format!("{host_id}::{clean_dp}"),
@@ -1548,18 +1575,18 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
             // 4d. Currently selected active directory if not already represented.
             if let Some(a_cwd) = params.active_cwd
                 && !a_cwd.trim().is_empty()
-                && !is_bare_home_dir(a_cwd)
-                && !a_cwd.contains("/worktrees/")
             {
                 let clean_active = normalize_project_path(a_cwd);
-                let proj_name = project_name_for_path(&clean_active);
-                push_lp(
-                    &mut host_lp,
-                    format!("{host_id}::{clean_active}"),
-                    &proj_name,
-                    &clean_active,
-                    host.active_git_branch.clone(),
-                );
+                if !is_bare_home_dir(&clean_active) && !clean_active.contains("/worktrees/") {
+                    let proj_name = project_name_for_path(&clean_active);
+                    push_lp(
+                        &mut host_lp,
+                        format!("{host_id}::{clean_active}"),
+                        &proj_name,
+                        &clean_active,
+                        host.active_git_branch.clone(),
+                    );
+                }
             }
 
             if host_lp.is_empty()
@@ -3526,6 +3553,53 @@ mod tests {
             unfiled_ids,
             vec!["u_prompted", "u_tie_a", "u_tie_b", "u_legacy_fallback"],
             "unclassified must sort by last_human_prompt_at DESC, deterministic tie-break by agent_id ASC (ignoring latest_seq), and stable created_at fallback (ignoring updated_at)"
+        );
+    }
+
+    #[test]
+    fn windows_drive_verbatim_unc_and_worktree_paths_normalize_and_group_cleanly() {
+        assert_eq!(
+            normalize_project_path(r"C:\Users\alice\workspace\my-app"),
+            "C:/Users/alice/workspace/my-app"
+        );
+        assert_eq!(
+            normalize_project_path(r"\\?\C:\Users\alice\workspace\my-app\"),
+            "C:/Users/alice/workspace/my-app"
+        );
+        assert_eq!(
+            normalize_project_path(r"\\server\share\my-app\"),
+            "//server/share/my-app"
+        );
+        assert_eq!(
+            normalize_project_path(r"\\?\UNC\server\share\my-app\"),
+            "//server/share/my-app"
+        );
+        assert_eq!(normalize_project_path(r"C:\"), "C:/");
+        assert_eq!(
+            basename_of_project_path(r"C:\Users\alice\workspace\my-app"),
+            "my-app"
+        );
+        assert_eq!(basename_of_project_path(r"C:\"), "C:/");
+        assert!(is_bare_home_dir(r"C:\"));
+        assert!(is_bare_home_dir(r"C:\Users\alice"));
+        assert!(!is_bare_home_dir(r"C:\Users\alice\workspace\my-app"));
+
+        let repo_dirs = vec![r"C:\Users\alice\workspace\my-app".to_string()];
+        assert!(matches_project_directory(
+            &repo_dirs,
+            r"C:\Users\alice\workspace\my-app"
+        ));
+        assert!(matches_project_directory(
+            &repo_dirs,
+            r"c:\Users\alice\workspace\my-app\"
+        ));
+        assert!(matches_project_directory(
+            &repo_dirs,
+            r"C:\Users\alice\.orbit\worktrees\my-app-feat"
+        ));
+        assert_eq!(
+            resolve_worktree_base_path(r"C:\Users\alice\.orbit\worktrees\my-app-feat", &repo_dirs,),
+            "C:/Users/alice/workspace/my-app"
         );
     }
 }

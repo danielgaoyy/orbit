@@ -146,6 +146,7 @@ Thread metadata (`seen_seq`, `is_pinned`, `pinned_order`, `updated_at_ms`) is pe
 | Stage projection & coalescing | `stage.rs` (`agent_stage_delta`, delivery status fold & progress timestamps) | Applies `changed_turns` delta + live stall/queue banner | Applies `changed_turns` delta + delivery pills | Applies `changed_turns` delta | Applies `changed_turns` delta |
 | Side questions (`/btw`) | `ask_side_question` stream | `SideQuestionPanel` | Contract v2 wired in store | Contract v2 wired in store | Scoped `side_question` panel + `source: 'auto'` unread |
 | Native diagrams (Mermaid / DOT / SVG) | `diagram.rs` (`mermaid-rs-renderer` + `layout-rs` + SVG sanitizer + LRU) | `DiagramBlock` + GPU lightbox | `DiagramBlockView` (`WKWebView`) + `fullScreenCover` | `DiagramBlockSurface` (`WebView`) + `Dialog` | `DiagramBlockView` (`Image` + 48-entry SVG cache, 0 inline `<Web>`) + unified `OrbitModalContentRouter` full-screen Lightbox lazily mounting sole `OrbitWebviewHost` (`@kit.ArkWeb`, `javaScriptAccess(false)`) |
+| Context occupancy & Usage Insights | `get_context_occupancy` + `get_usage_insights` (including `cache_write_tokens` & live `ContextTelemetry`) | `ContextOccupancyPill` + `HostUsageSection` | `OrbitMobileCore.getContextOccupancy` / `getUsageInsights` | `OrbitMobileCore.getContextOccupancy` / `getUsageInsights` | `OrbitHarmonyCore.getContextOccupancy` / `getUsageInsights` |
 | GPU Layout Animations | N/A | GPU `translate3d` push/pull shell | Native SwiftUI Navigation/Sheet | Compose AnimatedVisibility | ArkUI Sheet / Sidebar Motion |
 
 ---

@@ -2287,9 +2287,12 @@ export function StreamStage() {
               stageView !== null &&
               (stageView.agent?.latest_seq ?? 0) === 0 &&
               !isAgentRunning && (() => {
-                const cleanDir = (effectiveCwd || "").replace(/\/+$/, "");
+                const rawDir = (effectiveCwd || "").trim();
+                const cleanDir = /^[A-Za-z]:[\\/]*$/.test(rawDir)
+                  ? `${rawDir[0].toUpperCase()}:/`
+                  : rawDir.replace(/[\\/]+$/, "");
                 const folderLabel =
-                  cleanDir && cleanDir !== "~" ? cleanDir.split("/").pop() || cleanDir : null;
+                  cleanDir && cleanDir !== "~" ? cleanDir.split(/[\\/]/).pop() || cleanDir : null;
                 const wsBranch = currentWorkspaceBranch;
                 return (
                   <div className="flex flex-1 flex-col items-center justify-center pb-12 text-center select-none">

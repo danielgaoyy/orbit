@@ -1908,7 +1908,8 @@ struct StepRailListView: View {
             item: item,
             autoExpandOnAppear: expandFirstToolStep && (seq == firstToolCallSeq),
             autoExpandError: autoExpandErrors,
-            isActivelyThinking: isActivelyThinking
+            isActivelyThinking: isActivelyThinking,
+            isLiveActive: isLiveActive
         )
     }
 
@@ -1963,6 +1964,7 @@ struct StepRowView: View {
     var autoExpandOnAppear: Bool = false
     var autoExpandError: Bool = false
     var isActivelyThinking: Bool = false
+    var isLiveActive: Bool = false
 
     @Environment(\.orbitPalette) private var palette
     @State private var isDetailExpanded = false
@@ -2249,7 +2251,7 @@ struct StepRowView: View {
         let target = descriptor?.target ?? summaryTitle
         let isFailed = descriptor?.isFailed ?? (status == .failed)
         let isDenied = descriptor?.isDenied ?? (status == .denied)
-        let isRunning = descriptor?.isRunning ?? (status == .running)
+        let isRunning = isLiveActive && (descriptor?.isRunning ?? (status == .running))
         let isError = isFailed || isDenied
         let additions = descriptor?.additions ?? 0
         let deletions = descriptor?.deletions ?? 0

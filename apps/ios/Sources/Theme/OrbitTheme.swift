@@ -758,29 +758,50 @@ public enum OrbitFormatters {
     }
 
     public static func shortPath(_ rawPath: String) -> String {
-        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "~" }
-        if trimmed == "~" || trimmed == "/" { return trimmed }
-        let parts = trimmed.split(separator: "/").map(String.init)
+        let normalized = rawPath
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        guard !normalized.isEmpty else { return "~" }
+        if normalized == "~" || normalized == "/" { return normalized }
+        if normalized.count <= 3,
+           normalized.count >= 2,
+           normalized.first?.isLetter == true,
+           normalized.dropFirst().first == ":" {
+            return normalized.hasSuffix("/") ? String(normalized.dropLast()) : normalized
+        }
+        let parts = normalized.split(separator: "/").map(String.init)
         if let last = parts.last, !last.isEmpty {
             return last
         }
-        return trimmed
+        return normalized
     }
 
     public static func compactPath(_ rawPath: String) -> String {
-        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "~" }
-        let parts = trimmed.split(separator: "/").map(String.init)
-        if parts.count >= 2, parts[0] == "Users" {
+        var normalized = rawPath
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        while normalized.contains("//") {
+            normalized = normalized.replacingOccurrences(of: "//", with: "/")
+        }
+        guard !normalized.isEmpty else { return "~" }
+        let parts = normalized.split(separator: "/").map(String.init)
+        if parts.count >= 2, parts[0].caseInsensitiveCompare("Users") == .orderedSame, normalized.hasPrefix("/") {
             let rest = parts.dropFirst(2)
             return rest.isEmpty ? "~" : "~/" + rest.joined(separator: "/")
         }
-        if parts.count >= 2, parts[0] == "home" {
+        if parts.count >= 3,
+           parts[0].count == 2,
+           parts[0].first?.isLetter == true,
+           parts[0].last == ":",
+           parts[1].caseInsensitiveCompare("Users") == .orderedSame {
+            let rest = parts.dropFirst(3)
+            return rest.isEmpty ? "~" : "~/" + rest.joined(separator: "/")
+        }
+        if parts.count >= 2, parts[0] == "home", normalized.hasPrefix("/") {
             let rest = parts.dropFirst(2)
             return rest.isEmpty ? "~" : "~/" + rest.joined(separator: "/")
         }
-        return trimmed
+        return normalized
     }
 
     public static func arePathsEquivalent(_ lhs: String, _ rhs: String) -> Bool {

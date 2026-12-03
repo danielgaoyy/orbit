@@ -5,6 +5,10 @@ import {
   formatEffortLabel,
   formatProviderLabel
 } from './OrbitTypes';
+import {
+  isAgentBackgroundWaiting,
+  isAgentForegroundRunning
+} from '../components/composer/ComposerDispatchLogic';
 
 export type OrbitAgentListItemVariant = 'row' | 'card';
 
@@ -55,17 +59,45 @@ function isAgentStatusFailed(agent: AgentCardDto | null | undefined): boolean {
   return state === 'error' || lower.includes('error') || lower.includes('fail');
 }
 
+export function isAgentTimerOrBackgroundWaiting(agent: AgentCardDto | null | undefined): boolean {
+  if (agent === null || agent === undefined) {
+    return false;
+  }
+  const state = agent.status?.state ?? '';
+  const isWakeupWaiting =
+    state === 'autonomous_wakeup' &&
+    typeof agent.status?.source === 'string' &&
+    agent.status.source.trim().startsWith('waiting:');
+  return (
+    agent.has_armed_timers === true ||
+    agent.is_background_waiting === true ||
+    isWakeupWaiting ||
+    isAgentBackgroundWaiting(agent.has_background_tasks, agent.status_label)
+  );
+}
+
 export function mapAgentCardToListStatus(agent: AgentCardDto): string {
   const state = agent.status?.state ?? '';
   if (agent.is_awaiting_permission || state === 'awaiting_permission') {
     return 'awaiting_permission';
   }
-  if (
-    (agent.is_running && agent.has_background_tasks !== true) ||
-    state === 'initializing' ||
-    state === 'running' ||
-    (state === 'autonomous_wakeup' && agent.has_background_tasks !== true)
-  ) {
+  const isWakeupWaiting =
+    state === 'autonomous_wakeup' &&
+    typeof agent.status?.source === 'string' &&
+    agent.status.source.trim().startsWith('waiting:');
+  const isBgWaiting =
+    agent.is_background_waiting === true ||
+    isAgentBackgroundWaiting(agent.has_background_tasks, agent.status_label);
+  const fgRunning =
+    !isWakeupWaiting &&
+    (typeof agent.is_foreground_running === 'boolean'
+      ? agent.is_foreground_running
+      : !isBgWaiting &&
+        (isAgentForegroundRunning(agent.is_running, agent.has_background_tasks, agent.status_label) ||
+          state === 'initializing' ||
+          state === 'running' ||
+          state === 'autonomous_wakeup'));
+  if (fgRunning) {
     return 'running';
   }
   if (isAgentStatusFailed(agent)) {

@@ -3,8 +3,8 @@ import type {
   FleetSidebarView,
   HostCardView,
   HostDetailView,
-} from "@/lib/orbit-ipc";
-import { stripWindowsVerbatimPrefix } from "@/lib/stage-cache";
+} from "./orbit-ipc.ts";
+import { stripWindowsVerbatimPrefix } from "./stage-cache.ts";
 
 export function basenameOfProjectPath(path: string): string {
   if (!path || path === "~") return "~";
@@ -21,9 +21,21 @@ export function normalizeProjectPath(path: string): string {
   if (!path || path === "~") return "~";
   const clean = stripWindowsVerbatimPrefix(path.trim());
   if (!clean) return "~";
-  if (clean === "/" || clean === "\\") return clean;
-  if (/^[A-Za-z]:[\\/]+$/.test(clean)) {
-    return `${clean.slice(0, 2)}${clean[2]}`;
+  if (clean === "/" || clean === "\\") return "/";
+  if (/^[A-Za-z]:[\\/]*$/.test(clean)) {
+    return `${clean[0].toUpperCase()}:/`;
+  }
+  if (clean.startsWith("\\\\") || clean.startsWith("//")) {
+    const rest = clean.slice(2).replace(/\\/g, "/").replace(/\/+$/, "");
+    return rest ? `//${rest}` : "/";
+  }
+  if (
+    /^[A-Za-z]:[\\/]/.test(clean) ||
+    clean.startsWith("~\\") ||
+    clean.startsWith("~/") ||
+    (clean.includes("\\") && !clean.includes("/"))
+  ) {
+    return clean.replace(/\\/g, "/").replace(/\/+$/, "");
   }
   return clean.replace(/[\\/]+$/, "") || "/";
 }
@@ -62,14 +74,15 @@ export function isAgentInGitRepo(
   const rawRoot = activeWs?.project_root || activeWs?.source_cwd || activeWs?.cwd || agent.cwd || "";
   if (!rawRoot.trim()) return false;
   const normRoot = normalizeProjectPath(rawRoot);
+  const cmpRoot = /^[A-Za-z]:\//.test(normRoot) ? normRoot.toLowerCase() : normRoot;
   return Boolean(
     hostDetail?.discovered_projects.some((p) => {
       if (!p.is_git_repo) return false;
       const normProj = normalizeProjectPath(p.path);
-      return (
-        normProj === normRoot ||
-        (normProj !== "/" && normProj !== "~" && normRoot.startsWith(`${normProj}/`))
-      );
+      const cmpProj = /^[A-Za-z]:\//.test(normProj) ? normProj.toLowerCase() : normProj;
+      const isBareRoot =
+        normProj === "/" || normProj === "~" || /^[A-Za-z]:\/?$/.test(normProj);
+      return cmpProj === cmpRoot || (!isBareRoot && cmpRoot.startsWith(`${cmpProj}/`));
     }),
   );
 }
@@ -80,13 +93,22 @@ export interface FilterableProject {
 }
 
 export function isPathProjectQuery(query: string): boolean {
-  return query.trim().includes("/");
+  const trimmed = query.trim();
+  return trimmed.includes("/") || trimmed.includes("\\");
 }
 
 function isSegmentBoundary(originalText: string, index: number): boolean {
   if (index <= 0) return true;
   const prev = originalText[index - 1];
-  if (prev === "-" || prev === "_" || prev === "." || prev === "/" || prev === " ") {
+  if (
+    prev === "-" ||
+    prev === "_" ||
+    prev === "." ||
+    prev === "/" ||
+    prev === "\\" ||
+    prev === ":" ||
+    prev === " "
+  ) {
     return true;
   }
   const curr = originalText[index];
@@ -125,11 +147,12 @@ export function scoreProjectMatch(project: FilterableProject, rawQuery: string):
   const tokens = q.split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return 0;
 
-  if (q.includes("/")) {
+  if (q.includes("/") || q.includes("\\")) {
     const normPath = normalizeProjectPath(project.path);
     const tildePath = formatTildeProjectPath(project.path);
     let worstRank = 0;
-    for (const token of tokens) {
+    for (const rawToken of tokens) {
+      const token = rawToken.replace(/\\/g, "/");
       const tildeRank = scoreTokenInText(tildePath, token);
       const normRank = scoreTokenInText(normPath, token);
       const best =

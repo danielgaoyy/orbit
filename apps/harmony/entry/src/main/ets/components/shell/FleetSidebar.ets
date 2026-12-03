@@ -35,6 +35,7 @@ import {
 } from '../common/OrbitCommonControls';
 import {
   OrbitAgentListItem,
+  isAgentTimerOrBackgroundWaiting,
   mapAgentCardToListStatus,
   resolveAgentEffortDisplay,
   resolveAgentFallbackLabel,
@@ -105,11 +106,12 @@ struct OrbitSidebarProjectRow {
         ag.archived_at_rfc3339 !== undefined &&
         ag.archived_at_rfc3339 !== null &&
         ag.archived_at_rfc3339.length > 0;
+      const isTimerOrBgWaiting = isAgentTimerOrBackgroundWaiting(ag);
       if (
         !archived &&
         (mapAgentCardToListStatus(ag) === 'running' ||
           ag.is_awaiting_permission ||
-          ag.has_running_subagents === true)
+          (!isTimerOrBgWaiting && ag.has_running_subagents === true))
       ) {
         runningCount += 1;
       }
@@ -279,7 +281,11 @@ struct OrbitSidebarProjectRow {
     const list = this.projectGroup.conversations;
     for (let i = 0; i < list.length; i++) {
       const ag = list[i].agent;
-      if (mapAgentCardToListStatus(ag) === 'running' || ag.has_running_subagents === true) {
+      const isTimerOrBgWaiting = isAgentTimerOrBackgroundWaiting(ag);
+      if (
+        mapAgentCardToListStatus(ag) === 'running' ||
+        (!isTimerOrBgWaiting && ag.has_running_subagents === true)
+      ) {
         return true;
       }
     }
@@ -310,7 +316,7 @@ struct OrbitSidebarProjectRow {
     }
     const list = this.projectGroup.conversations;
     for (let i = 0; i < list.length; i++) {
-      if (list[i].agent.has_armed_timers === true) {
+      if (isAgentTimerOrBackgroundWaiting(list[i].agent)) {
         return true;
       }
     }
@@ -667,7 +673,7 @@ struct OrbitSidebarConversationRow {
         secondaryMeta: this.showWorkspaceHint ? basenameOfPath(this.conv.agent.cwd) : '',
         titleTrailingText: this.resolveConversationRelativeTime(),
         isUnread: this.conv.is_unread,
-        hasArmedTimers: this.conv.agent.has_armed_timers === true,
+        hasArmedTimers: isAgentTimerOrBackgroundWaiting(this.conv.agent),
         isWorktree: this.conv.is_worktree,
         isSelected: !this.store.isNewSessionDraft &&
           !this.store.showPersonalAgentSetup &&

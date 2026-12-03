@@ -30,8 +30,10 @@ const EMPTY_TERMINALS: readonly TerminalSummary[] = [];
 
 function shortDir(p: string): string {
   if (!p || p === "~") return "~";
-  const clean = p.replace(/\/+$/, "");
-  return clean.split("/").pop() || clean;
+  if (/^[A-Za-z]:[\\/]*$/.test(p)) return `${p[0].toUpperCase()}:/`;
+  const clean = p.replace(/[\\/]+$/, "");
+  if (!clean) return "/";
+  return clean.split(/[\\/]/).pop() || clean;
 }
 
 /**

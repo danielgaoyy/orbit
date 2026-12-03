@@ -875,7 +875,11 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_artifact(
     ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_context_occupancy(
+    ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_tool_call_diff(
+    ): Int
+    external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_usage_insights(
     ): Int
     external fun uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_git_repos_inspection(
     ): Int
@@ -1373,7 +1377,11 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_artifact(`ptr`: Long,`hostId`: RustBuffer.ByValue,`artifactId`: RustBuffer.ByValue,`version`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_context_occupancy(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_tool_call_diff(`ptr`: Long,`hostId`: RustBuffer.ByValue,`agentId`: RustBuffer.ByValue,`seq`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_usage_insights(`ptr`: Long,`hostId`: RustBuffer.ByValue,`days`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_git_repos_inspection(`ptr`: Long,`hostId`: RustBuffer.ByValue,`path`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -2058,7 +2066,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_artifact() and 0xFFFF) != 65066) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_context_occupancy() and 0xFFFF) != 59962) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_tool_call_diff() and 0xFFFF) != 27316) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_get_usage_insights() and 0xFFFF) != 41594) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_git_repos_inspection() and 0xFFFF) != 62271) {
@@ -3561,7 +3575,11 @@ public interface OrbitMobileCoreInterface {
     
     fun `getArtifact`(`hostId`: kotlin.String, `artifactId`: kotlin.String, `version`: kotlin.UInt?): FfiArtifactDetail
     
+    fun `getContextOccupancy`(`hostId`: kotlin.String, `agentId`: kotlin.String): FfiContextOccupancyBreakdown
+    
     fun `getToolCallDiff`(`hostId`: kotlin.String, `agentId`: kotlin.String, `seq`: kotlin.ULong): List<FfiDiffFile>
+    
+    fun `getUsageInsights`(`hostId`: kotlin.String, `days`: kotlin.UInt): FfiUsageInsightsSnapshot
     
     fun `gitReposInspection`(`hostId`: kotlin.String, `path`: kotlin.String): FfiGitReposInspection?
     
@@ -5019,6 +5037,22 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
     }
     
 
+    
+    @Throws(FfiOrbitException::class)override fun `getContextOccupancy`(`hostId`: kotlin.String, `agentId`: kotlin.String): FfiContextOccupancyBreakdown {
+            return FfiConverterTypeFfiContextOccupancyBreakdown.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_context_occupancy(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterString.lower(`agentId`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `getToolCallDiff`(`hostId`: kotlin.String, `agentId`: kotlin.String, `seq`: kotlin.ULong): List<FfiDiffFile> {
             return FfiConverterSequenceTypeFfiDiffFile.lift(
     callWithHandle {
@@ -5029,6 +5063,22 @@ open class OrbitMobileCore: Disposable, AutoCloseable, OrbitMobileCoreInterface
         FfiConverterString.lower(`hostId`),
         FfiConverterString.lower(`agentId`),
         FfiConverterULong.lower(`seq`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiOrbitException::class)override fun `getUsageInsights`(`hostId`: kotlin.String, `days`: kotlin.UInt): FfiUsageInsightsSnapshot {
+            return FfiConverterTypeFfiUsageInsightsSnapshot.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiOrbitException) { _status ->
+    UniffiLib.uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_get_usage_insights(
+        it,
+        
+        FfiConverterString.lower(`hostId`),
+        FfiConverterUInt.lower(`days`),_status)
 }
     }
     )
@@ -10146,6 +10196,112 @@ public object FfiConverterTypeFfiConditionalTimerRecord: FfiConverterRustBuffer<
 
 
 
+data class FfiContextOccupancyBreakdown (
+    var `agentId`: kotlin.String
+    , 
+    var `model`: kotlin.String
+    , 
+    var `contextWindowTokens`: kotlin.ULong
+    , 
+    var `totalUsedTokens`: kotlin.ULong
+    , 
+    var `occupancyPercent`: kotlin.Double
+    , 
+    var `segments`: List<FfiContextSegment>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiContextOccupancyBreakdown: FfiConverterRustBuffer<FfiContextOccupancyBreakdown> {
+    override fun read(buf: ByteBuffer): FfiContextOccupancyBreakdown {
+        return FfiContextOccupancyBreakdown(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterSequenceTypeFfiContextSegment.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiContextOccupancyBreakdown) = (
+            FfiConverterString.allocationSize(value.`agentId`) +
+            FfiConverterString.allocationSize(value.`model`) +
+            FfiConverterULong.allocationSize(value.`contextWindowTokens`) +
+            FfiConverterULong.allocationSize(value.`totalUsedTokens`) +
+            FfiConverterDouble.allocationSize(value.`occupancyPercent`) +
+            FfiConverterSequenceTypeFfiContextSegment.allocationSize(value.`segments`)
+    )
+
+    override fun write(value: FfiContextOccupancyBreakdown, buf: ByteBuffer) {
+            FfiConverterString.write(value.`agentId`, buf)
+            FfiConverterString.write(value.`model`, buf)
+            FfiConverterULong.write(value.`contextWindowTokens`, buf)
+            FfiConverterULong.write(value.`totalUsedTokens`, buf)
+            FfiConverterDouble.write(value.`occupancyPercent`, buf)
+            FfiConverterSequenceTypeFfiContextSegment.write(value.`segments`, buf)
+    }
+}
+
+
+
+data class FfiContextSegment (
+    var `category`: kotlin.String
+    , 
+    var `label`: kotlin.String
+    , 
+    var `tokens`: kotlin.ULong
+    , 
+    var `percent`: kotlin.Double
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiContextSegment: FfiConverterRustBuffer<FfiContextSegment> {
+    override fun read(buf: ByteBuffer): FfiContextSegment {
+        return FfiContextSegment(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterDouble.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiContextSegment) = (
+            FfiConverterString.allocationSize(value.`category`) +
+            FfiConverterString.allocationSize(value.`label`) +
+            FfiConverterULong.allocationSize(value.`tokens`) +
+            FfiConverterDouble.allocationSize(value.`percent`)
+    )
+
+    override fun write(value: FfiContextSegment, buf: ByteBuffer) {
+            FfiConverterString.write(value.`category`, buf)
+            FfiConverterString.write(value.`label`, buf)
+            FfiConverterULong.write(value.`tokens`, buf)
+            FfiConverterDouble.write(value.`percent`, buf)
+    }
+}
+
+
+
 data class FfiConversationSearchHit (
     var `hostId`: kotlin.String
     , 
@@ -13372,6 +13528,69 @@ public object FfiConverterTypeFfiQueuedPrompt: FfiConverterRustBuffer<FfiQueuedP
 
 
 
+data class FfiQuotaDepletionForecast (
+    var `provider`: kotlin.String
+    , 
+    var `windowLabel`: kotlin.String
+    , 
+    var `remainingPercent`: kotlin.Double
+    , 
+    var `burnRatePctPerHour`: kotlin.Double
+    , 
+    var `estimatedDepletionSecs`: kotlin.ULong?
+    , 
+    var `resetsInSecs`: kotlin.ULong?
+    , 
+    var `likelyToExhaustBeforeReset`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiQuotaDepletionForecast: FfiConverterRustBuffer<FfiQuotaDepletionForecast> {
+    override fun read(buf: ByteBuffer): FfiQuotaDepletionForecast {
+        return FfiQuotaDepletionForecast(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiQuotaDepletionForecast) = (
+            FfiConverterString.allocationSize(value.`provider`) +
+            FfiConverterString.allocationSize(value.`windowLabel`) +
+            FfiConverterDouble.allocationSize(value.`remainingPercent`) +
+            FfiConverterDouble.allocationSize(value.`burnRatePctPerHour`) +
+            FfiConverterOptionalULong.allocationSize(value.`estimatedDepletionSecs`) +
+            FfiConverterOptionalULong.allocationSize(value.`resetsInSecs`) +
+            FfiConverterBoolean.allocationSize(value.`likelyToExhaustBeforeReset`)
+    )
+
+    override fun write(value: FfiQuotaDepletionForecast, buf: ByteBuffer) {
+            FfiConverterString.write(value.`provider`, buf)
+            FfiConverterString.write(value.`windowLabel`, buf)
+            FfiConverterDouble.write(value.`remainingPercent`, buf)
+            FfiConverterDouble.write(value.`burnRatePctPerHour`, buf)
+            FfiConverterOptionalULong.write(value.`estimatedDepletionSecs`, buf)
+            FfiConverterOptionalULong.write(value.`resetsInSecs`, buf)
+            FfiConverterBoolean.write(value.`likelyToExhaustBeforeReset`, buf)
+    }
+}
+
+
+
 data class FfiQuotaWindow (
     var `label`: kotlin.String
     , 
@@ -15773,6 +15992,273 @@ public object FfiConverterTypeFfiUpsertArtifactRequest: FfiConverterRustBuffer<F
             FfiConverterOptionalString.write(value.`resourceUri`, buf)
             FfiConverterString.write(value.`content`, buf)
             FfiConverterOptionalString.write(value.`summaryNote`, buf)
+    }
+}
+
+
+
+data class FfiUsageDailyPoint (
+    var `date`: kotlin.String
+    , 
+    var `inputTokens`: kotlin.ULong
+    , 
+    var `outputTokens`: kotlin.ULong
+    , 
+    var `cacheReadTokens`: kotlin.ULong
+    , 
+    var `cacheWriteTokens`: kotlin.ULong
+    , 
+    var `costUsd`: kotlin.Double
+    , 
+    var `turns`: kotlin.UInt
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiUsageDailyPoint: FfiConverterRustBuffer<FfiUsageDailyPoint> {
+    override fun read(buf: ByteBuffer): FfiUsageDailyPoint {
+        return FfiUsageDailyPoint(
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiUsageDailyPoint) = (
+            FfiConverterString.allocationSize(value.`date`) +
+            FfiConverterULong.allocationSize(value.`inputTokens`) +
+            FfiConverterULong.allocationSize(value.`outputTokens`) +
+            FfiConverterULong.allocationSize(value.`cacheReadTokens`) +
+            FfiConverterULong.allocationSize(value.`cacheWriteTokens`) +
+            FfiConverterDouble.allocationSize(value.`costUsd`) +
+            FfiConverterUInt.allocationSize(value.`turns`)
+    )
+
+    override fun write(value: FfiUsageDailyPoint, buf: ByteBuffer) {
+            FfiConverterString.write(value.`date`, buf)
+            FfiConverterULong.write(value.`inputTokens`, buf)
+            FfiConverterULong.write(value.`outputTokens`, buf)
+            FfiConverterULong.write(value.`cacheReadTokens`, buf)
+            FfiConverterULong.write(value.`cacheWriteTokens`, buf)
+            FfiConverterDouble.write(value.`costUsd`, buf)
+            FfiConverterUInt.write(value.`turns`, buf)
+    }
+}
+
+
+
+data class FfiUsageInsightsSnapshot (
+    var `days`: kotlin.UInt
+    , 
+    var `totalCostUsd`: kotlin.Double
+    , 
+    var `totalCacheSavingsUsd`: kotlin.Double
+    , 
+    var `totalInputTokens`: kotlin.ULong
+    , 
+    var `totalOutputTokens`: kotlin.ULong
+    , 
+    var `totalCacheReadTokens`: kotlin.ULong
+    , 
+    var `totalCacheWriteTokens`: kotlin.ULong
+    , 
+    var `totalTurns`: kotlin.UInt
+    , 
+    var `daily`: List<FfiUsageDailyPoint>
+    , 
+    var `byModel`: List<FfiUsageModelBreakdown>
+    , 
+    var `byProject`: List<FfiUsageProjectBreakdown>
+    , 
+    var `forecasts`: List<FfiQuotaDepletionForecast>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiUsageInsightsSnapshot: FfiConverterRustBuffer<FfiUsageInsightsSnapshot> {
+    override fun read(buf: ByteBuffer): FfiUsageInsightsSnapshot {
+        return FfiUsageInsightsSnapshot(
+            FfiConverterUInt.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterSequenceTypeFfiUsageDailyPoint.read(buf),
+            FfiConverterSequenceTypeFfiUsageModelBreakdown.read(buf),
+            FfiConverterSequenceTypeFfiUsageProjectBreakdown.read(buf),
+            FfiConverterSequenceTypeFfiQuotaDepletionForecast.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiUsageInsightsSnapshot) = (
+            FfiConverterUInt.allocationSize(value.`days`) +
+            FfiConverterDouble.allocationSize(value.`totalCostUsd`) +
+            FfiConverterDouble.allocationSize(value.`totalCacheSavingsUsd`) +
+            FfiConverterULong.allocationSize(value.`totalInputTokens`) +
+            FfiConverterULong.allocationSize(value.`totalOutputTokens`) +
+            FfiConverterULong.allocationSize(value.`totalCacheReadTokens`) +
+            FfiConverterULong.allocationSize(value.`totalCacheWriteTokens`) +
+            FfiConverterUInt.allocationSize(value.`totalTurns`) +
+            FfiConverterSequenceTypeFfiUsageDailyPoint.allocationSize(value.`daily`) +
+            FfiConverterSequenceTypeFfiUsageModelBreakdown.allocationSize(value.`byModel`) +
+            FfiConverterSequenceTypeFfiUsageProjectBreakdown.allocationSize(value.`byProject`) +
+            FfiConverterSequenceTypeFfiQuotaDepletionForecast.allocationSize(value.`forecasts`)
+    )
+
+    override fun write(value: FfiUsageInsightsSnapshot, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`days`, buf)
+            FfiConverterDouble.write(value.`totalCostUsd`, buf)
+            FfiConverterDouble.write(value.`totalCacheSavingsUsd`, buf)
+            FfiConverterULong.write(value.`totalInputTokens`, buf)
+            FfiConverterULong.write(value.`totalOutputTokens`, buf)
+            FfiConverterULong.write(value.`totalCacheReadTokens`, buf)
+            FfiConverterULong.write(value.`totalCacheWriteTokens`, buf)
+            FfiConverterUInt.write(value.`totalTurns`, buf)
+            FfiConverterSequenceTypeFfiUsageDailyPoint.write(value.`daily`, buf)
+            FfiConverterSequenceTypeFfiUsageModelBreakdown.write(value.`byModel`, buf)
+            FfiConverterSequenceTypeFfiUsageProjectBreakdown.write(value.`byProject`, buf)
+            FfiConverterSequenceTypeFfiQuotaDepletionForecast.write(value.`forecasts`, buf)
+    }
+}
+
+
+
+data class FfiUsageModelBreakdown (
+    var `provider`: kotlin.String
+    , 
+    var `model`: kotlin.String
+    , 
+    var `inputTokens`: kotlin.ULong
+    , 
+    var `outputTokens`: kotlin.ULong
+    , 
+    var `cacheReadTokens`: kotlin.ULong
+    , 
+    var `cacheWriteTokens`: kotlin.ULong
+    , 
+    var `costUsd`: kotlin.Double
+    , 
+    var `turns`: kotlin.UInt
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiUsageModelBreakdown: FfiConverterRustBuffer<FfiUsageModelBreakdown> {
+    override fun read(buf: ByteBuffer): FfiUsageModelBreakdown {
+        return FfiUsageModelBreakdown(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiUsageModelBreakdown) = (
+            FfiConverterString.allocationSize(value.`provider`) +
+            FfiConverterString.allocationSize(value.`model`) +
+            FfiConverterULong.allocationSize(value.`inputTokens`) +
+            FfiConverterULong.allocationSize(value.`outputTokens`) +
+            FfiConverterULong.allocationSize(value.`cacheReadTokens`) +
+            FfiConverterULong.allocationSize(value.`cacheWriteTokens`) +
+            FfiConverterDouble.allocationSize(value.`costUsd`) +
+            FfiConverterUInt.allocationSize(value.`turns`)
+    )
+
+    override fun write(value: FfiUsageModelBreakdown, buf: ByteBuffer) {
+            FfiConverterString.write(value.`provider`, buf)
+            FfiConverterString.write(value.`model`, buf)
+            FfiConverterULong.write(value.`inputTokens`, buf)
+            FfiConverterULong.write(value.`outputTokens`, buf)
+            FfiConverterULong.write(value.`cacheReadTokens`, buf)
+            FfiConverterULong.write(value.`cacheWriteTokens`, buf)
+            FfiConverterDouble.write(value.`costUsd`, buf)
+            FfiConverterUInt.write(value.`turns`, buf)
+    }
+}
+
+
+
+data class FfiUsageProjectBreakdown (
+    var `workspaceCwd`: kotlin.String
+    , 
+    var `costUsd`: kotlin.Double
+    , 
+    var `totalTokens`: kotlin.ULong
+    , 
+    var `turns`: kotlin.UInt
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiUsageProjectBreakdown: FfiConverterRustBuffer<FfiUsageProjectBreakdown> {
+    override fun read(buf: ByteBuffer): FfiUsageProjectBreakdown {
+        return FfiUsageProjectBreakdown(
+            FfiConverterString.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiUsageProjectBreakdown) = (
+            FfiConverterString.allocationSize(value.`workspaceCwd`) +
+            FfiConverterDouble.allocationSize(value.`costUsd`) +
+            FfiConverterULong.allocationSize(value.`totalTokens`) +
+            FfiConverterUInt.allocationSize(value.`turns`)
+    )
+
+    override fun write(value: FfiUsageProjectBreakdown, buf: ByteBuffer) {
+            FfiConverterString.write(value.`workspaceCwd`, buf)
+            FfiConverterDouble.write(value.`costUsd`, buf)
+            FfiConverterULong.write(value.`totalTokens`, buf)
+            FfiConverterUInt.write(value.`turns`, buf)
     }
 }
 
@@ -26225,6 +26711,34 @@ public object FfiConverterSequenceTypeFfiConditionalTimerRecord: FfiConverterRus
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeFfiContextSegment: FfiConverterRustBuffer<List<FfiContextSegment>> {
+    override fun read(buf: ByteBuffer): List<FfiContextSegment> {
+        val len = buf.getInt()
+        return List<FfiContextSegment>(len) {
+            FfiConverterTypeFfiContextSegment.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiContextSegment>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiContextSegment.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiContextSegment>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiContextSegment.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeFfiConversationSearchHit: FfiConverterRustBuffer<List<FfiConversationSearchHit>> {
     override fun read(buf: ByteBuffer): List<FfiConversationSearchHit> {
         val len = buf.getInt()
@@ -27009,6 +27523,34 @@ public object FfiConverterSequenceTypeFfiQueuedPrompt: FfiConverterRustBuffer<Li
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeFfiQuotaDepletionForecast: FfiConverterRustBuffer<List<FfiQuotaDepletionForecast>> {
+    override fun read(buf: ByteBuffer): List<FfiQuotaDepletionForecast> {
+        val len = buf.getInt()
+        return List<FfiQuotaDepletionForecast>(len) {
+            FfiConverterTypeFfiQuotaDepletionForecast.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiQuotaDepletionForecast>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiQuotaDepletionForecast.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiQuotaDepletionForecast>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiQuotaDepletionForecast.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeFfiQuotaWindow: FfiConverterRustBuffer<List<FfiQuotaWindow>> {
     override fun read(buf: ByteBuffer): List<FfiQuotaWindow> {
         val len = buf.getInt()
@@ -27559,6 +28101,90 @@ public object FfiConverterSequenceTypeFfiTurnFileDiffSummary: FfiConverterRustBu
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiTurnFileDiffSummary.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiUsageDailyPoint: FfiConverterRustBuffer<List<FfiUsageDailyPoint>> {
+    override fun read(buf: ByteBuffer): List<FfiUsageDailyPoint> {
+        val len = buf.getInt()
+        return List<FfiUsageDailyPoint>(len) {
+            FfiConverterTypeFfiUsageDailyPoint.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiUsageDailyPoint>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiUsageDailyPoint.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiUsageDailyPoint>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiUsageDailyPoint.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiUsageModelBreakdown: FfiConverterRustBuffer<List<FfiUsageModelBreakdown>> {
+    override fun read(buf: ByteBuffer): List<FfiUsageModelBreakdown> {
+        val len = buf.getInt()
+        return List<FfiUsageModelBreakdown>(len) {
+            FfiConverterTypeFfiUsageModelBreakdown.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiUsageModelBreakdown>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiUsageModelBreakdown.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiUsageModelBreakdown>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiUsageModelBreakdown.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiUsageProjectBreakdown: FfiConverterRustBuffer<List<FfiUsageProjectBreakdown>> {
+    override fun read(buf: ByteBuffer): List<FfiUsageProjectBreakdown> {
+        val len = buf.getInt()
+        return List<FfiUsageProjectBreakdown>(len) {
+            FfiConverterTypeFfiUsageProjectBreakdown.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiUsageProjectBreakdown>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiUsageProjectBreakdown.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiUsageProjectBreakdown>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiUsageProjectBreakdown.write(it, buf)
         }
     }
 }

@@ -1289,18 +1289,37 @@ export struct OrbitAutomationsPage {
   @Computed
   get resolvedHostId(): string {
     if (this.targetHostId.trim().length > 0) {
+      const cleanTarget = this.targetHostId.trim();
+      if (this.store.hosts.length === 0) {
+        return cleanTarget;
+      }
       for (let i = 0; i < this.store.hosts.length; i++) {
-        if (this.store.hosts[i].host_id === this.targetHostId) {
-          return this.targetHostId;
+        if (this.store.hosts[i].host_id === cleanTarget) {
+          return cleanTarget;
         }
       }
-      return this.targetHostId.trim();
     }
     if (this.initialHostId.trim().length > 0) {
-      return this.initialHostId.trim();
+      const cleanInit = this.initialHostId.trim();
+      if (this.store.hosts.length === 0) {
+        return cleanInit;
+      }
+      for (let i = 0; i < this.store.hosts.length; i++) {
+        if (this.store.hosts[i].host_id === cleanInit) {
+          return cleanInit;
+        }
+      }
     }
     if (this.store.selectedHostId.trim().length > 0) {
-      return this.store.selectedHostId.trim();
+      const cleanSel = this.store.selectedHostId.trim();
+      if (this.store.hosts.length === 0) {
+        return cleanSel;
+      }
+      for (let i = 0; i < this.store.hosts.length; i++) {
+        if (this.store.hosts[i].host_id === cleanSel) {
+          return cleanSel;
+        }
+      }
     }
     return this.store.hosts.length > 0 ? this.store.hosts[0].host_id : '';
   }
@@ -1328,24 +1347,29 @@ export struct OrbitAutomationsPage {
       return null;
     }
     if (this.initialCwd !== null && this.initialCwd.trim().length > 0) {
-      return this.initialCwd.trim();
+      return this.initialCwd;
     }
     if (
       this.resolvedHostId === this.store.selectedHostId.trim() &&
       this.store.activeCwd.trim().length > 0
     ) {
-      return this.store.activeCwd.trim();
+      return this.store.activeCwd;
     }
     return null;
   }
 
-  private currentTargetKey(): string {
+  @Computed
+  get targetKey(): string {
     return encodeSidePanelKeyTuple([
       'automations_page',
       this.resolvedHostId,
       this.resolvedAgentId ?? '',
       this.resolvedCwd ?? ''
     ]);
+  }
+
+  private currentTargetKey(): string {
+    return this.targetKey;
   }
 
   private submitLockKey(kind: OrbitAutomationFormKind): string {
@@ -1640,9 +1664,9 @@ export struct OrbitAutomationsPage {
     this.workflowEditVersion += 1;
   }
 
-  @Monitor('targetHostId', 'initialHostId')
+  @Monitor('targetKey')
   onTargetHostChanged(_mon: IMonitor): void {
-    const nextKey = this.currentTargetKey();
+    const nextKey = this.targetKey;
     if (nextKey === this.lastTargetKey) {
       return;
     }

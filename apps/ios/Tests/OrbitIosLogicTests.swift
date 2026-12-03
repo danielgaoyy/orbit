@@ -112,6 +112,8 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
         try checkEqual(OrbitPathLogic.normalizePath("/"), "/")
         try checkEqual(OrbitPathLogic.normalizePath("C:\\repo\\src\\main.rs"), "C:/repo/src/main.rs")
         try checkEqual(OrbitPathLogic.compactPath("/Users/murphy/go/src/orbit"), "~/go/src/orbit")
+        try checkEqual(OrbitPathLogic.compactPath("C:\\Users\\murphy\\go\\src\\orbit"), "~/go/src/orbit")
+        try checkEqual(OrbitPathLogic.compactPath("C:\\Users\\murphy"), "~")
         try checkEqual(OrbitPathLogic.compactPath("/home/ubuntu"), "~")
         try checkEqual(OrbitPathLogic.compactPath("/var/log/orbit.log"), "/var/log/orbit.log")
     }
@@ -253,6 +255,9 @@ final class OrbitIosLogicTests: OrbitLogicTestCase {
     func testAgentForegroundRunningVsBackgroundWaiting() throws {
         try checkFalse(
             OrbitAgentLogic.isAgentForegroundRunning(statusRaw: "waiting_background", hasActiveTurn: false)
+        )
+        try checkFalse(
+            OrbitAgentLogic.isAgentForegroundRunning(statusRaw: "waiting", hasActiveTurn: false)
         )
         try checkFalse(
             OrbitAgentLogic.isAgentForegroundRunning(statusRaw: "Waiting for 2 background tasks", hasActiveTurn: false)

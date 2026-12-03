@@ -52,9 +52,14 @@ interface HeroProjectOption {
 
 function formatCompactParentDir(path: string): string {
   const clean = normalizeProjectPath(path);
-  const idx = clean.lastIndexOf("/");
+  if (/^[A-Za-z]:\/?$/.test(clean)) return clean;
+  const idx = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
   if (idx <= 0) return clean;
   const parent = clean.slice(0, idx);
+  if (/^[A-Za-z]:$/.test(parent)) return `${parent}/`;
+  if (/^[A-Za-z]:[\\/]Users[\\/][^\\/]+/i.test(parent)) {
+    return parent.replace(/^[A-Za-z]:[\\/]Users[\\/][^\\/]+/i, "~");
+  }
   return parent.replace(/^\/(?:Users|home)\/[^/]+/, "~");
 }
 
@@ -150,7 +155,7 @@ export const ComposerHeroHeader = memo(function ComposerHeroHeader() {
     for (const lp of sidebarView?.launchpad_projects ?? []) {
       if (selectedHostId && lp.host_id !== selectedHostId) continue;
       const clean = normalizeProjectPath(lp.path);
-      if (isBareHomeDir(clean) || clean.includes("/worktrees/")) continue;
+      if (isBareHomeDir(clean) || clean.replace(/\\/g, "/").includes("/worktrees/")) continue;
       const hiddenKey = `${lp.host_id}::${clean}`;
       const matchedSidebar = sidebarProjByPath.get(clean);
       const hasConvs = Boolean(matchedSidebar && matchedSidebar.conversations.length > 0);

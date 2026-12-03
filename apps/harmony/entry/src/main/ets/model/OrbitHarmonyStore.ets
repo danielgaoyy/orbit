@@ -992,6 +992,7 @@ export class OrbitHarmonyStore {
   @Trace public sidePanelGitCommitDirty: boolean = false;
   @Trace public sidePanelBoardDirty: boolean = false;
   private fileViewerBackHandler: (() => boolean) | null = null;
+  private automationsBackHandler: (() => boolean) | null = null;
   private fileEditDrafts: Map<string, string> = new Map<string, string>();
   private gitCommitMessageDrafts: Map<string, string> = new Map<string, string>();
   private terminalLineInputDrafts: Map<string, string> = new Map<string, string>();
@@ -1101,7 +1102,7 @@ export class OrbitHarmonyStore {
     this.pendingFocusDecisionSeq = 0;
   }
 
-  private resolveResourceText(res: Resource, fallback: string): string {
+  public resolveResourceText(res: Resource, fallback: string = ''): string {
     if (this.abilityContext === undefined) {
       return fallback;
     }
@@ -1261,6 +1262,17 @@ export class OrbitHarmonyStore {
   public tryConsumeFileViewerBack(): boolean {
     if (this.fileViewerBackHandler !== null) {
       return this.fileViewerBackHandler();
+    }
+    return false;
+  }
+
+  public registerAutomationsBackHandler(handler: (() => boolean) | null): void {
+    this.automationsBackHandler = handler;
+  }
+
+  public tryConsumeAutomationsBack(): boolean {
+    if (this.automationsBackHandler !== null) {
+      return this.automationsBackHandler();
     }
     return false;
   }
@@ -3344,6 +3356,11 @@ export class OrbitHarmonyStore {
     const sidePanelIsSheet = this.shellStore.breakpoint === 'sm' || !layout.sidePanelInline;
     if (this.sidePanelStore.isOpen && this.fileViewerBackHandler !== null) {
       if (this.fileViewerBackHandler()) {
+        return true;
+      }
+    }
+    if (this.sidePanelStore.isOpen && this.automationsBackHandler !== null) {
+      if (this.automationsBackHandler()) {
         return true;
       }
     }
@@ -15999,7 +16016,10 @@ export class OrbitHarmonyStore {
 
   // --- Scoped Automations Helpers (Full Parity for All 5 Automation Kinds — P1-8) ---
 
-  public async loadScopedAutomations(hostId: string): Promise<OrbitScopedAutomationsData> {
+  public async loadScopedAutomations(
+    hostId: string,
+    refreshHostDetail: boolean = false
+  ): Promise<OrbitScopedAutomationsData> {
     const cleanHost = hostId.trim();
     const empty: OrbitScopedAutomationsData = {
       schedules: [],
@@ -16012,8 +16032,11 @@ export class OrbitHarmonyStore {
       return empty;
     }
     try {
-      this.ensureScopedHostDetailAsync(cleanHost);
-      const detail = this.getScopedHostDetail(cleanHost);
+      const existingDetail = this.getScopedHostDetail(cleanHost);
+      if (refreshHostDetail || existingDetail === null) {
+        this.ensureScopedHostDetailAsync(cleanHost);
+      }
+      const detail = existingDetail ?? this.getScopedHostDetail(cleanHost);
       const schedules: ScheduleSpecDto[] = detail !== null && detail.schedules !== undefined
         ? detail.schedules
         : [];
@@ -16059,7 +16082,7 @@ export class OrbitHarmonyStore {
     const cleanCron = cronExpr.trim();
     const cleanPrompt = prompt.trim();
     if (this.bridge === null || cleanHost.length === 0 || cleanName.length === 0 || cleanCron.length === 0 || cleanPrompt.length === 0) {
-      this.showToast('Name, cron expression, and prompt are required', true);
+      this.showToastResource($r('app.string.automations_toast_schedule_required'), true);
       return false;
     }
     const modelSnap = this.resolveModelSnapshotForScope(cleanHost, null);
@@ -16081,7 +16104,7 @@ export class OrbitHarmonyStore {
       this.bridge.createScheduleJson(JSON.stringify(payload));
       this.bridge.refreshHost(cleanHost);
       this.reloadHostAsync(cleanHost);
-      this.showToast(`Created schedule "${cleanName}"`, false);
+      this.showToastResource($r('app.string.automations_toast_schedule_created', cleanName), false);
       this.triggerHapticPreset('success');
       return true;
     } catch (err) {
@@ -16099,7 +16122,7 @@ export class OrbitHarmonyStore {
     try {
       this.bridge.pauseSchedule(cleanHost, scheduleId);
       this.reloadHostAsync(cleanHost);
-      this.showToast('Schedule paused', false);
+      this.showToastResource($r('app.string.automations_toast_schedule_paused'), false);
       this.triggerHapticPreset('selection');
     } catch (err) {
       this.showToast((err as Error).message || 'Failed to pause schedule', true);
@@ -16114,7 +16137,7 @@ export class OrbitHarmonyStore {
     try {
       this.bridge.resumeSchedule(cleanHost, scheduleId);
       this.reloadHostAsync(cleanHost);
-      this.showToast('Schedule resumed', false);
+      this.showToastResource($r('app.string.automations_toast_schedule_resumed'), false);
       this.triggerHapticPreset('selection');
     } catch (err) {
       this.showToast((err as Error).message || 'Failed to resume schedule', true);
@@ -16128,7 +16151,7 @@ export class OrbitHarmonyStore {
     }
     try {
       this.bridge.runScheduleOnce(cleanHost, scheduleId);
-      this.showToast('Triggered schedule run', false);
+      this.showToastResource($r('app.string.automations_toast_schedule_triggered'), false);
       this.triggerHapticPreset('action');
     } catch (err) {
       this.showToast((err as Error).message || 'Failed to trigger schedule', true);
@@ -16143,7 +16166,7 @@ export class OrbitHarmonyStore {
     try {
       this.bridge.deleteSchedule(cleanHost, scheduleId);
       this.reloadHostAsync(cleanHost);
-      this.showToast('Schedule deleted', false);
+      this.showToastResource($r('app.string.automations_toast_schedule_deleted'), false);
       this.triggerHapticPreset('warning');
     } catch (err) {
       this.showToast((err as Error).message || 'Failed to delete schedule', true);
@@ -16176,7 +16199,7 @@ export class OrbitHarmonyStore {
     const cleanAgent = agentId !== null ? agentId.trim() : '';
     const cleanPrompt = prompt.trim();
     if (this.bridge === null || cleanHost.length === 0 || cleanAgent.length === 0 || cleanPrompt.length === 0) {
-      this.showToast('Requires an active session and prompt to arm a timer', true);
+      this.showToastResource($r('app.string.automations_toast_timer_required'), true);
       return false;
     }
     try {
@@ -16188,7 +16211,7 @@ export class OrbitHarmonyStore {
         cleanPrompt,
         JSON.stringify(condObj)
       );
-      this.showToast('Conditional timer armed', false);
+      this.showToastResource($r('app.string.automations_toast_timer_armed'), false);
       this.triggerHapticPreset('action');
       return true;
     } catch (err) {
@@ -16204,7 +16227,7 @@ export class OrbitHarmonyStore {
     }
     try {
       await this.bridge.cancelConditionalTimerJson(cleanHost, timerId);
-      this.showToast('Timer canceled', false);
+      this.showToastResource($r('app.string.automations_toast_timer_canceled'), false);
       this.triggerHapticPreset('warning');
       return true;
     } catch (err) {
@@ -16220,7 +16243,7 @@ export class OrbitHarmonyStore {
     }
     try {
       await this.bridge.fireConditionalTimerNowJson(cleanHost, timerId);
-      this.showToast('Timer fired', false);
+      this.showToastResource($r('app.string.automations_toast_timer_fired'), false);
       this.triggerHapticPreset('action');
       return true;
     } catch (err) {
@@ -16240,7 +16263,7 @@ export class OrbitHarmonyStore {
     const cleanAgent = agentId !== null ? agentId.trim() : '';
     const cleanObj = objective.trim();
     if (this.bridge === null || cleanHost.length === 0 || cleanAgent.length === 0 || cleanObj.length === 0) {
-      this.showToast('Requires an active session and objective to start a goal', true);
+      this.showToastResource($r('app.string.automations_toast_goal_required'), true);
       return false;
     }
     try {
@@ -16254,7 +16277,7 @@ export class OrbitHarmonyStore {
         max_duration_secs: 7200
       };
       await this.bridge.startGoalJson(JSON.stringify(req));
-      this.showToast('Goal loop started', false);
+      this.showToastResource($r('app.string.automations_toast_goal_started'), false);
       this.triggerHapticPreset('action');
       return true;
     } catch (err) {
@@ -16275,10 +16298,14 @@ export class OrbitHarmonyStore {
         action: action
       };
       await this.bridge.controlGoalRunJson(JSON.stringify(req));
-      const label = action === 'pause'
-        ? 'Goal paused'
-        : (action === 'resume' ? 'Goal resumed' : (action === 'cancel' ? 'Goal stopped' : 'Goal verifying'));
-      this.showToast(label, false);
+      const labelRes: Resource = action === 'pause'
+        ? $r('app.string.automations_toast_goal_paused')
+        : (action === 'resume'
+          ? $r('app.string.automations_toast_goal_resumed')
+          : (action === 'cancel'
+            ? $r('app.string.automations_toast_goal_stopped')
+            : $r('app.string.automations_toast_goal_verifying')));
+      this.showToastResource(labelRes, false);
       this.triggerHapticPreset('warning');
       return true;
     } catch (err) {
@@ -16306,7 +16333,7 @@ export class OrbitHarmonyStore {
       cleanName.length === 0 ||
       cleanTarget.length === 0
     ) {
-      this.showToast('Requires an active session, name, and target', true);
+      this.showToastResource($r('app.string.automations_toast_monitor_required'), true);
       return false;
     }
     try {
@@ -16322,7 +16349,7 @@ export class OrbitHarmonyStore {
         expires_in_secs: 3600
       };
       await this.bridge.createMonitorJson(JSON.stringify(req));
-      this.showToast('Monitor watch started', false);
+      this.showToastResource($r('app.string.automations_toast_monitor_started'), false);
       this.triggerHapticPreset('action');
       return true;
     } catch (err) {
@@ -16342,7 +16369,7 @@ export class OrbitHarmonyStore {
         monitor_id: monitorId
       };
       await this.bridge.stopMonitorWatchJson(JSON.stringify(req));
-      this.showToast('Monitor stopped', false);
+      this.showToastResource($r('app.string.automations_toast_monitor_stopped'), false);
       this.triggerHapticPreset('warning');
       return true;
     } catch (err) {
@@ -16361,6 +16388,7 @@ export class OrbitHarmonyStore {
     const cleanName = name.trim();
     const cleanPrompt = stepPrompt.trim();
     if (this.bridge === null || cleanHost.length === 0 || cleanName.length === 0 || cleanPrompt.length === 0) {
+      this.showToastResource($r('app.string.automations_toast_workflow_required'), true);
       return false;
     }
     try {
@@ -16381,7 +16409,7 @@ export class OrbitHarmonyStore {
         max_concurrency: 2
       };
       await this.bridge.startWorkflowJson(JSON.stringify(req));
-      this.showToast('Workflow started', false);
+      this.showToastResource($r('app.string.automations_toast_workflow_started'), false);
       this.triggerHapticPreset('action');
       return true;
     } catch (err) {
@@ -16401,7 +16429,7 @@ export class OrbitHarmonyStore {
         run_id: runId
       };
       await this.bridge.cancelWorkflowRunJson(JSON.stringify(req));
-      this.showToast('Workflow canceled', false);
+      this.showToastResource($r('app.string.automations_toast_workflow_canceled'), false);
       this.triggerHapticPreset('warning');
       return true;
     } catch (err) {

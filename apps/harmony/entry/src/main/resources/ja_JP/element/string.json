@@ -285,8 +285,16 @@
       "value": "実行をキャンセル"
     },
     {
+      "name": "automations_action_delete_schedule",
+      "value": "定期タスクを削除"
+    },
+    {
       "name": "automations_action_fire_now",
       "value": "今すぐ実行"
+    },
+    {
+      "name": "automations_action_new",
+      "value": "新規"
     },
     {
       "name": "automations_action_pause",
@@ -301,6 +309,10 @@
       "value": "実行"
     },
     {
+      "name": "automations_action_run_now",
+      "value": "今すぐ実行"
+    },
+    {
       "name": "automations_action_runs",
       "value": "履歴"
     },
@@ -313,12 +325,100 @@
       "value": "スケジュールを作成"
     },
     {
+      "name": "automations_create_title",
+      "value": "新規自動化"
+    },
+    {
+      "name": "automations_create_type_label",
+      "value": "種類"
+    },
+    {
+      "name": "automations_criteria_progress",
+      "value": "%d/%d 条件達成"
+    },
+    {
+      "name": "automations_cron_custom",
+      "value": "カスタム"
+    },
+    {
+      "name": "automations_cron_daily_time",
+      "value": "毎日 %s"
+    },
+    {
+      "name": "automations_cron_every_15m",
+      "value": "15分ごと"
+    },
+    {
+      "name": "automations_cron_every_30m",
+      "value": "30分ごと"
+    },
+    {
+      "name": "automations_cron_every_n_hr",
+      "value": "%d時間ごと"
+    },
+    {
+      "name": "automations_cron_every_n_min",
+      "value": "%d分ごと"
+    },
+    {
+      "name": "automations_cron_hourly",
+      "value": "毎時"
+    },
+    {
+      "name": "automations_cron_weekdays_time",
+      "value": "平日 %s"
+    },
+    {
+      "name": "automations_cron_weekly_mon_time",
+      "value": "毎週月曜 %s"
+    },
+    {
       "name": "automations_delete_schedule_message",
       "value": "このホストからスケジュールを削除し、今後の実行を停止します。"
     },
     {
       "name": "automations_delete_schedule_title",
       "value": "スケジュール「%s」を削除しますか？"
+    },
+    {
+      "name": "automations_detail_back",
+      "value": "戻る"
+    },
+    {
+      "name": "automations_detail_goal",
+      "value": "ゴール"
+    },
+    {
+      "name": "automations_detail_monitor",
+      "value": "監視"
+    },
+    {
+      "name": "automations_detail_schedule",
+      "value": "定期タスク"
+    },
+    {
+      "name": "automations_detail_timer",
+      "value": "タイマー"
+    },
+    {
+      "name": "automations_detail_workflow",
+      "value": "ワークフロー"
+    },
+    {
+      "name": "automations_duration_mins",
+      "value": "%d 分"
+    },
+    {
+      "name": "automations_duration_secs",
+      "value": "%d 秒"
+    },
+    {
+      "name": "automations_empty_all_sub",
+      "value": "このホストで定期チェックや自律ループを作成できます。"
+    },
+    {
+      "name": "automations_empty_all_title",
+      "value": "自動化タスクはまだありません"
     },
     {
       "name": "automations_empty_goals_sub",
@@ -361,6 +461,118 @@
       "value": "ワークフロー実行はありません"
     },
     {
+      "name": "automations_enabled_label",
+      "value": "有効"
+    },
+    {
+      "name": "automations_exit_code",
+      "value": "終了コード %d"
+    },
+    {
+      "name": "automations_field_cadence",
+      "value": "実行頻度"
+    },
+    {
+      "name": "automations_field_condition",
+      "value": "トリガー条件"
+    },
+    {
+      "name": "automations_field_criteria",
+      "value": "完了条件"
+    },
+    {
+      "name": "automations_field_cron",
+      "value": "Cron 式"
+    },
+    {
+      "name": "automations_field_duration",
+      "value": "待機時間"
+    },
+    {
+      "name": "automations_field_last_event",
+      "value": "最新イベント"
+    },
+    {
+      "name": "automations_field_max_iter",
+      "value": "最大反復回数"
+    },
+    {
+      "name": "automations_field_monitor_kind",
+      "value": "監視方式"
+    },
+    {
+      "name": "automations_field_monitor_target",
+      "value": "監視対象"
+    },
+    {
+      "name": "automations_field_name",
+      "value": "名前"
+    },
+    {
+      "name": "automations_field_objective",
+      "value": "目標"
+    },
+    {
+      "name": "automations_field_options",
+      "value": "オプション"
+    },
+    {
+      "name": "automations_field_pattern",
+      "value": "一致パターン"
+    },
+    {
+      "name": "automations_field_prompt",
+      "value": "指示内容"
+    },
+    {
+      "name": "automations_field_run_count",
+      "value": "累計実行"
+    },
+    {
+      "name": "automations_field_runs",
+      "value": "実行履歴"
+    },
+    {
+      "name": "automations_field_status",
+      "value": "状態"
+    },
+    {
+      "name": "automations_field_steps",
+      "value": "ステップ"
+    },
+    {
+      "name": "automations_field_target_dir",
+      "value": "作業ディレクトリ"
+    },
+    {
+      "name": "automations_field_verify",
+      "value": "検証コマンド"
+    },
+    {
+      "name": "automations_filter_all",
+      "value": "すべて"
+    },
+    {
+      "name": "automations_filter_goals",
+      "value": "ゴール"
+    },
+    {
+      "name": "automations_filter_monitors",
+      "value": "監視"
+    },
+    {
+      "name": "automations_filter_schedules",
+      "value": "定期"
+    },
+    {
+      "name": "automations_filter_timers",
+      "value": "タイマー"
+    },
+    {
+      "name": "automations_filter_workflows",
+      "value": "ワークフロー"
+    },
+    {
       "name": "automations_goal_iteration",
       "value": "イテレーション %d / %d"
     },
@@ -375,6 +587,26 @@
     {
       "name": "automations_goals_count",
       "value": "%d 件のゴール"
+    },
+    {
+      "name": "automations_history_count",
+      "value": "%d 件"
+    },
+    {
+      "name": "automations_idle_summary",
+      "value": "稼働中のタスクなし"
+    },
+    {
+      "name": "automations_idle_with_schedules",
+      "value": "定期タスク %d 件"
+    },
+    {
+      "name": "automations_live_summary",
+      "value": "稼働中 %d 件"
+    },
+    {
+      "name": "automations_matches_count",
+      "value": "%d 件一致"
     },
     {
       "name": "automations_monitor_kind_cmd",
@@ -473,6 +705,14 @@
       "value": "オートメーションを更新"
     },
     {
+      "name": "automations_requires_session_hint",
+      "value": "この種別を作成するにはアクティブなセッションが必要です。"
+    },
+    {
+      "name": "automations_run_count_meta",
+      "value": "%d 回実行"
+    },
+    {
       "name": "automations_run_in_worktree",
       "value": "隔離された Git ワークツリーで実行"
     },
@@ -487,6 +727,22 @@
     {
       "name": "automations_schedules_count",
       "value": "%d 件設定済み"
+    },
+    {
+      "name": "automations_section_active",
+      "value": "実行中"
+    },
+    {
+      "name": "automations_section_history",
+      "value": "履歴"
+    },
+    {
+      "name": "automations_section_templates",
+      "value": "テンプレート"
+    },
+    {
+      "name": "automations_show_more_history",
+      "value": "さらに %d 件を表示"
     },
     {
       "name": "automations_status_active",
@@ -537,6 +793,10 @@
       "value": "検証中"
     },
     {
+      "name": "automations_steps_progress",
+      "value": "%d/%d ステップ"
+    },
+    {
       "name": "automations_summary_counts",
       "value": "定期 %d · タイマー %d · ゴール %d · 監視 %d · WF %d"
     },
@@ -557,6 +817,38 @@
       "value": "残り %d 分 %d 秒"
     },
     {
+      "name": "automations_timer_preset_15m",
+      "value": "15分"
+    },
+    {
+      "name": "automations_timer_preset_1m",
+      "value": "1分"
+    },
+    {
+      "name": "automations_timer_preset_30m",
+      "value": "30分"
+    },
+    {
+      "name": "automations_timer_preset_5m",
+      "value": "5分"
+    },
+    {
+      "name": "automations_timer_preset_custom",
+      "value": "カスタム"
+    },
+    {
+      "name": "automations_timer_reason_elapsed",
+      "value": "タイマー満了により実行"
+    },
+    {
+      "name": "automations_timer_reason_manual",
+      "value": "手動でキャンセル"
+    },
+    {
+      "name": "automations_timer_reason_message",
+      "value": "新着メッセージによりキャンセル"
+    },
+    {
       "name": "automations_timer_secs_left",
       "value": "残り %d 秒"
     },
@@ -575,6 +867,130 @@
     {
       "name": "automations_title",
       "value": "オートメーション"
+    },
+    {
+      "name": "automations_toast_goal_paused",
+      "value": "ゴールを一時停止しました"
+    },
+    {
+      "name": "automations_toast_goal_required",
+      "value": "セッションと目標を入力してください"
+    },
+    {
+      "name": "automations_toast_goal_resumed",
+      "value": "ゴールを再開しました"
+    },
+    {
+      "name": "automations_toast_goal_started",
+      "value": "ゴールループを開始しました"
+    },
+    {
+      "name": "automations_toast_goal_stopped",
+      "value": "ゴールを停止しました"
+    },
+    {
+      "name": "automations_toast_goal_verifying",
+      "value": "検証を開始しました"
+    },
+    {
+      "name": "automations_toast_monitor_required",
+      "value": "セッション・名前・監視対象が必要です"
+    },
+    {
+      "name": "automations_toast_monitor_started",
+      "value": "監視を開始しました"
+    },
+    {
+      "name": "automations_toast_monitor_stopped",
+      "value": "監視を停止しました"
+    },
+    {
+      "name": "automations_toast_schedule_created",
+      "value": "定期タスク「%s」を作成しました"
+    },
+    {
+      "name": "automations_toast_schedule_deleted",
+      "value": "定期タスクを削除しました"
+    },
+    {
+      "name": "automations_toast_schedule_paused",
+      "value": "定期タスクを一時停止しました"
+    },
+    {
+      "name": "automations_toast_schedule_required",
+      "value": "名前・実行頻度・指示内容を入力してください"
+    },
+    {
+      "name": "automations_toast_schedule_resumed",
+      "value": "定期タスクを再開しました"
+    },
+    {
+      "name": "automations_toast_schedule_triggered",
+      "value": "今すぐ実行を開始しました"
+    },
+    {
+      "name": "automations_toast_timer_armed",
+      "value": "タイマーを設定しました"
+    },
+    {
+      "name": "automations_toast_timer_canceled",
+      "value": "タイマーをキャンセルしました"
+    },
+    {
+      "name": "automations_toast_timer_fired",
+      "value": "タイマーを実行しました"
+    },
+    {
+      "name": "automations_toast_timer_required",
+      "value": "セッションとプロンプトが必要です"
+    },
+    {
+      "name": "automations_toast_workflow_canceled",
+      "value": "ワークフローをキャンセルしました"
+    },
+    {
+      "name": "automations_toast_workflow_required",
+      "value": "名前とステップ指示を入力してください"
+    },
+    {
+      "name": "automations_toast_workflow_started",
+      "value": "ワークフローを開始しました"
+    },
+    {
+      "name": "automations_tpl_daily_brief_desc",
+      "value": "最近のコミット・ブランチ・次の手順を要約"
+    },
+    {
+      "name": "automations_tpl_daily_brief_prompt",
+      "value": "このリポジトリの最近のGitコミット、ブランチ状態、未コミットの変更を確認し、簡潔な状況サマリーと次のアクションを提案してください。"
+    },
+    {
+      "name": "automations_tpl_daily_brief_title",
+      "value": "日次リポジトリ要約"
+    },
+    {
+      "name": "automations_tpl_diff_audit_desc",
+      "value": "未コミット変更のバグや境界条件を検査"
+    },
+    {
+      "name": "automations_tpl_diff_audit_prompt",
+      "value": "現在の作業ツリーの未コミット変更を監査し、バグ・エッジケース・規約違反と修正案を報告してください。"
+    },
+    {
+      "name": "automations_tpl_diff_audit_title",
+      "value": "差分レビュー"
+    },
+    {
+      "name": "automations_tpl_quality_gate_desc",
+      "value": "静的解析と単体テストを実行し失敗を診断"
+    },
+    {
+      "name": "automations_tpl_quality_gate_prompt",
+      "value": "プロジェクト標準のLint・型チェック・テストを実行し、警告や失敗と具体的な修正案を報告してください。"
+    },
+    {
+      "name": "automations_tpl_quality_gate_title",
+      "value": "ビルド・テスト点検"
     },
     {
       "name": "automations_verify_now",

@@ -285,8 +285,16 @@
       "value": "Cancel Run"
     },
     {
+      "name": "automations_action_delete_schedule",
+      "value": "Delete schedule"
+    },
+    {
       "name": "automations_action_fire_now",
       "value": "Fire Now"
+    },
+    {
+      "name": "automations_action_new",
+      "value": "New"
     },
     {
       "name": "automations_action_pause",
@@ -301,6 +309,10 @@
       "value": "Run"
     },
     {
+      "name": "automations_action_run_now",
+      "value": "Run now"
+    },
+    {
       "name": "automations_action_runs",
       "value": "History"
     },
@@ -313,12 +325,100 @@
       "value": "Create Schedule"
     },
     {
+      "name": "automations_create_title",
+      "value": "New Automation"
+    },
+    {
+      "name": "automations_create_type_label",
+      "value": "Type"
+    },
+    {
+      "name": "automations_criteria_progress",
+      "value": "%d/%d passed"
+    },
+    {
+      "name": "automations_cron_custom",
+      "value": "Custom"
+    },
+    {
+      "name": "automations_cron_daily_time",
+      "value": "Daily · %s"
+    },
+    {
+      "name": "automations_cron_every_15m",
+      "value": "Every 15 min"
+    },
+    {
+      "name": "automations_cron_every_30m",
+      "value": "Every 30 min"
+    },
+    {
+      "name": "automations_cron_every_n_hr",
+      "value": "Every %d hr"
+    },
+    {
+      "name": "automations_cron_every_n_min",
+      "value": "Every %d min"
+    },
+    {
+      "name": "automations_cron_hourly",
+      "value": "Hourly"
+    },
+    {
+      "name": "automations_cron_weekdays_time",
+      "value": "Weekdays · %s"
+    },
+    {
+      "name": "automations_cron_weekly_mon_time",
+      "value": "Mondays · %s"
+    },
+    {
       "name": "automations_delete_schedule_message",
       "value": "This will remove the schedule from this host and stop future runs."
     },
     {
       "name": "automations_delete_schedule_title",
       "value": "Delete schedule \"%s\"?"
+    },
+    {
+      "name": "automations_detail_back",
+      "value": "Back"
+    },
+    {
+      "name": "automations_detail_goal",
+      "value": "Goal"
+    },
+    {
+      "name": "automations_detail_monitor",
+      "value": "Monitor"
+    },
+    {
+      "name": "automations_detail_schedule",
+      "value": "Schedule"
+    },
+    {
+      "name": "automations_detail_timer",
+      "value": "Timer"
+    },
+    {
+      "name": "automations_detail_workflow",
+      "value": "Workflow"
+    },
+    {
+      "name": "automations_duration_mins",
+      "value": "%d min"
+    },
+    {
+      "name": "automations_duration_secs",
+      "value": "%d sec"
+    },
+    {
+      "name": "automations_empty_all_sub",
+      "value": "Schedule recurring checks or start autonomous loops on this host."
+    },
+    {
+      "name": "automations_empty_all_title",
+      "value": "No automations yet"
     },
     {
       "name": "automations_empty_goals_sub",
@@ -361,6 +461,118 @@
       "value": "No workflow runs"
     },
     {
+      "name": "automations_enabled_label",
+      "value": "Enabled"
+    },
+    {
+      "name": "automations_exit_code",
+      "value": "exit %d"
+    },
+    {
+      "name": "automations_field_cadence",
+      "value": "Frequency"
+    },
+    {
+      "name": "automations_field_condition",
+      "value": "Trigger rule"
+    },
+    {
+      "name": "automations_field_criteria",
+      "value": "Exit criteria"
+    },
+    {
+      "name": "automations_field_cron",
+      "value": "Cron expression"
+    },
+    {
+      "name": "automations_field_duration",
+      "value": "Duration"
+    },
+    {
+      "name": "automations_field_last_event",
+      "value": "Latest event"
+    },
+    {
+      "name": "automations_field_max_iter",
+      "value": "Max iterations"
+    },
+    {
+      "name": "automations_field_monitor_kind",
+      "value": "Source"
+    },
+    {
+      "name": "automations_field_monitor_target",
+      "value": "Target"
+    },
+    {
+      "name": "automations_field_name",
+      "value": "Name"
+    },
+    {
+      "name": "automations_field_objective",
+      "value": "Objective"
+    },
+    {
+      "name": "automations_field_options",
+      "value": "Options"
+    },
+    {
+      "name": "automations_field_pattern",
+      "value": "Match pattern"
+    },
+    {
+      "name": "automations_field_prompt",
+      "value": "Instructions"
+    },
+    {
+      "name": "automations_field_run_count",
+      "value": "Total runs"
+    },
+    {
+      "name": "automations_field_runs",
+      "value": "Run history"
+    },
+    {
+      "name": "automations_field_status",
+      "value": "Status"
+    },
+    {
+      "name": "automations_field_steps",
+      "value": "Steps"
+    },
+    {
+      "name": "automations_field_target_dir",
+      "value": "Directory"
+    },
+    {
+      "name": "automations_field_verify",
+      "value": "Verification"
+    },
+    {
+      "name": "automations_filter_all",
+      "value": "All"
+    },
+    {
+      "name": "automations_filter_goals",
+      "value": "Goals"
+    },
+    {
+      "name": "automations_filter_monitors",
+      "value": "Monitors"
+    },
+    {
+      "name": "automations_filter_schedules",
+      "value": "Schedules"
+    },
+    {
+      "name": "automations_filter_timers",
+      "value": "Timers"
+    },
+    {
+      "name": "automations_filter_workflows",
+      "value": "Workflows"
+    },
+    {
       "name": "automations_goal_iteration",
       "value": "Iteration %d / %d"
     },
@@ -375,6 +587,26 @@
     {
       "name": "automations_goals_count",
       "value": "%d goal(s)"
+    },
+    {
+      "name": "automations_history_count",
+      "value": "%d items"
+    },
+    {
+      "name": "automations_idle_summary",
+      "value": "All quiet"
+    },
+    {
+      "name": "automations_idle_with_schedules",
+      "value": "%d scheduled"
+    },
+    {
+      "name": "automations_live_summary",
+      "value": "%d active"
+    },
+    {
+      "name": "automations_matches_count",
+      "value": "%d matches"
     },
     {
       "name": "automations_monitor_kind_cmd",
@@ -473,6 +705,14 @@
       "value": "Refresh automations"
     },
     {
+      "name": "automations_requires_session_hint",
+      "value": "Open an active conversation to attach this automation."
+    },
+    {
+      "name": "automations_run_count_meta",
+      "value": "%d runs"
+    },
+    {
       "name": "automations_run_in_worktree",
       "value": "Run in isolated git worktree"
     },
@@ -487,6 +727,22 @@
     {
       "name": "automations_schedules_count",
       "value": "%d configured"
+    },
+    {
+      "name": "automations_section_active",
+      "value": "Active"
+    },
+    {
+      "name": "automations_section_history",
+      "value": "History"
+    },
+    {
+      "name": "automations_section_templates",
+      "value": "Quick templates"
+    },
+    {
+      "name": "automations_show_more_history",
+      "value": "Show %d more"
     },
     {
       "name": "automations_status_active",
@@ -537,6 +793,10 @@
       "value": "Verifying"
     },
     {
+      "name": "automations_steps_progress",
+      "value": "%d/%d steps"
+    },
+    {
       "name": "automations_summary_counts",
       "value": "%d sched · %d timer · %d goal · %d mon · %d wf"
     },
@@ -557,6 +817,38 @@
       "value": "%dm %ds left"
     },
     {
+      "name": "automations_timer_preset_15m",
+      "value": "15 min"
+    },
+    {
+      "name": "automations_timer_preset_1m",
+      "value": "1 min"
+    },
+    {
+      "name": "automations_timer_preset_30m",
+      "value": "30 min"
+    },
+    {
+      "name": "automations_timer_preset_5m",
+      "value": "5 min"
+    },
+    {
+      "name": "automations_timer_preset_custom",
+      "value": "Custom"
+    },
+    {
+      "name": "automations_timer_reason_elapsed",
+      "value": "Timer elapsed"
+    },
+    {
+      "name": "automations_timer_reason_manual",
+      "value": "Canceled manually"
+    },
+    {
+      "name": "automations_timer_reason_message",
+      "value": "Canceled by new message"
+    },
+    {
       "name": "automations_timer_secs_left",
       "value": "%ds left"
     },
@@ -575,6 +867,130 @@
     {
       "name": "automations_title",
       "value": "Automations"
+    },
+    {
+      "name": "automations_toast_goal_paused",
+      "value": "Goal paused"
+    },
+    {
+      "name": "automations_toast_goal_required",
+      "value": "An active session and objective are required."
+    },
+    {
+      "name": "automations_toast_goal_resumed",
+      "value": "Goal resumed"
+    },
+    {
+      "name": "automations_toast_goal_started",
+      "value": "Goal loop started"
+    },
+    {
+      "name": "automations_toast_goal_stopped",
+      "value": "Goal stopped"
+    },
+    {
+      "name": "automations_toast_goal_verifying",
+      "value": "Verification triggered"
+    },
+    {
+      "name": "automations_toast_monitor_required",
+      "value": "Session, name, and target are required."
+    },
+    {
+      "name": "automations_toast_monitor_started",
+      "value": "Monitor started"
+    },
+    {
+      "name": "automations_toast_monitor_stopped",
+      "value": "Monitor stopped"
+    },
+    {
+      "name": "automations_toast_schedule_created",
+      "value": "Schedule \"%s\" created"
+    },
+    {
+      "name": "automations_toast_schedule_deleted",
+      "value": "Schedule deleted"
+    },
+    {
+      "name": "automations_toast_schedule_paused",
+      "value": "Schedule paused"
+    },
+    {
+      "name": "automations_toast_schedule_required",
+      "value": "Name, frequency, and instructions are required."
+    },
+    {
+      "name": "automations_toast_schedule_resumed",
+      "value": "Schedule resumed"
+    },
+    {
+      "name": "automations_toast_schedule_triggered",
+      "value": "Schedule run triggered"
+    },
+    {
+      "name": "automations_toast_timer_armed",
+      "value": "Timer armed"
+    },
+    {
+      "name": "automations_toast_timer_canceled",
+      "value": "Timer canceled"
+    },
+    {
+      "name": "automations_toast_timer_fired",
+      "value": "Timer triggered"
+    },
+    {
+      "name": "automations_toast_timer_required",
+      "value": "An active session and prompt are required."
+    },
+    {
+      "name": "automations_toast_workflow_canceled",
+      "value": "Workflow canceled"
+    },
+    {
+      "name": "automations_toast_workflow_required",
+      "value": "Name and step instructions are required."
+    },
+    {
+      "name": "automations_toast_workflow_started",
+      "value": "Workflow started"
+    },
+    {
+      "name": "automations_tpl_daily_brief_desc",
+      "value": "Summarize commits, branches & next steps"
+    },
+    {
+      "name": "automations_tpl_daily_brief_prompt",
+      "value": "Inspect recent git commits, branch status, and uncommitted changes in this repository, then give me a concise engineering status brief and suggested next steps."
+    },
+    {
+      "name": "automations_tpl_daily_brief_title",
+      "value": "Daily Repository Brief"
+    },
+    {
+      "name": "automations_tpl_diff_audit_desc",
+      "value": "Check uncommitted changes for bugs & drift"
+    },
+    {
+      "name": "automations_tpl_diff_audit_prompt",
+      "value": "Audit the current working tree changes for correctness bugs, edge cases, and adherence to project conventions."
+    },
+    {
+      "name": "automations_tpl_diff_audit_title",
+      "value": "Working Tree Diff Audit"
+    },
+    {
+      "name": "automations_tpl_quality_gate_desc",
+      "value": "Run lint, typecheck & tests on the host"
+    },
+    {
+      "name": "automations_tpl_quality_gate_prompt",
+      "value": "Run the project standard lint, typecheck, and test commands, and report any warnings or failures with concrete fixes."
+    },
+    {
+      "name": "automations_tpl_quality_gate_title",
+      "value": "Build & Test Check"
     },
     {
       "name": "automations_verify_now",

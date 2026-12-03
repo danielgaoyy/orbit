@@ -1,0 +1,3108 @@
+//! Warm, resident, read-only `/btw` Side Session runtime across all Orbit provider families.
+//!
+//! Architecture invariants:
+//! - **Zero main-thread interference**: Side sessions NEVER share the parent agent's `orbit-shim`
+//!   socket or turn locks, preserving every `R14–R43` shim replay & reattach invariant.
+//! - **Maximum KV Prompt Cache reuse**:
+//!   - **Claude Code**: `--resume=<parent_sid> --fork-session --no-session-persistence` over
+//!     bidirectional `stream-json`, preserving the parent's tool definitions, `--mcp-config`,
+//!     `--model`, and system prompt prefix verbatim (no `--tools ""`, no `--append-system-prompt`)
+//!     while enforcing read-only safety deterministically in the `stdio` `can_use_tool` gate.
+//!   - **Codex**: One host-shared warm `codex app-server --stdio` multiplexing concurrent
+//!     `ephemeral: true` threads via `thread/fork` (`excludeTurns: true`, `sandbox: "read-only"`,
+//!     `approvalPolicy: "never"`) with ~20–50ms fork latency and zero disk rollout files.
+//!   - **Antigravity & 34+ ACP providers**: Warm ACP stdio workers (zero `argv` prompt truncation
+//!     or credential exposure), probing native `session/fork` when advertised, coordinating
+//!     Antigravity startup auth via a process-wide mutex, and enforcing read-only boundaries via
+//!     `AcpCallbackHost` + `session/request_permission`.
+//!   - **Pi**: Warm `pi --mode rpc --no-session` resident worker with `abort` cancellation.
+//! - **Real end-to-end cancellation** (`interrupt` / `turn/interrupt` / `session/cancel` / `abort`)
+//!   and isolated process groups with `-- -<pgid>` safe Unix termination (`pitfall_07`).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use orbit_protocol::{
+    AcpAgentSpec, ProviderKind, ReasoningEffort, SideQuestionContextStrategy, SideQuestionStepKind,
+    SideQuestionStepRecord, SideQuestionStepStatus, SideQuestionUsage,
+    SideQuestionWriteBlockNotice,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use crate::acp_callbacks::{AcpCallbackHost, AcpCallbackOutcome, JSONRPC_PERMISSION_DENIED};
+use crate::acp_providers::acp_spawn_args;
+use crate::side_question::validate_cli_model_name;
+
+const MAX_STDERR_BYTES: usize = 24 * 1024;
+const MAX_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+const INTERRUPT_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
+
+static AGY_SIDE_STARTUP_LOCK: std::sync::LazyLock<Mutex<()>> =
+    std::sync::LazyLock::new(|| Mutex::new(()));
+
+/// Policy gate evaluated on every tool / permission callback inside a `/btw` side session.
+pub trait SideReadOnlyPolicy: Send + Sync {
+    /// Returns `Ok(())` when the tool call is strictly read-only and safe to auto-allow with zero
+    /// user approval prompts, or `Err(reason)` when it must be deterministically blocked.
+    fn check_tool(&self, tool_name: &str, input: &Value, cwd: &Path) -> Result<(), String>;
+}
+
+/// Conservative standalone read-only policy used when no Guardian evaluator is injected.
+#[derive(Debug, Default)]
+pub struct DefaultSideReadOnlyPolicy;
+
+impl SideReadOnlyPolicy for DefaultSideReadOnlyPolicy {
+    fn check_tool(&self, tool_name: &str, input: &Value, _cwd: &Path) -> Result<(), String> {
+        let lower = tool_name.trim().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "read"
+                | "read_file"
+                | "file_read"
+                | "view_file"
+                | "grep"
+                | "grep_search"
+                | "glob"
+                | "find_by_name"
+                | "ls"
+                | "list_dir"
+                | "websearch"
+                | "web_search"
+                | "webfetch"
+                | "web_fetch"
+                | "search_web"
+                | "read_url_content"
+                | "mcp__orbit__workspace_peers"
+        ) {
+            if contains_sensitive_path_hint(input) {
+                return Err(format!(
+                    "Read-only /btw blocked sensitive path access in `{tool_name}`"
+                ));
+            }
+            return Ok(());
+        }
+        if lower == "mcp__orbit__workspace_board"
+            && input
+                .get("action")
+                .and_then(Value::as_str)
+                .is_none_or(|a| a.eq_ignore_ascii_case("read"))
+        {
+            return Ok(());
+        }
+        if lower == "mcp__orbit__orbit_memory"
+            && input
+                .get("action")
+                .and_then(Value::as_str)
+                .is_some_and(|a| a.eq_ignore_ascii_case("recall"))
+        {
+            return Ok(());
+        }
+        if lower == "mcp__orbit__orbit_tool_search"
+            && input
+                .get("action")
+                .and_then(Value::as_str)
+                .is_some_and(|a| a.eq_ignore_ascii_case("search"))
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "Read-only /btw session: `{tool_name}` is disabled. Promote this side thread to a full session to edit files or run mutating commands."
+        ))
+    }
+}
+
+fn contains_sensitive_path_hint(input: &Value) -> bool {
+    for key in ["file_path", "path", "target_file", "directory", "cwd"] {
+        if let Some(raw) = input.get(key).and_then(Value::as_str) {
+            let lower = raw.to_ascii_lowercase();
+            if lower.contains("/.ssh/")
+                || lower.ends_with("/.ssh")
+                || lower.contains("/.aws/")
+                || lower.contains("/.gnupg/")
+                || lower.ends_with("/.env")
+                || lower == ".env"
+                || lower.contains("/.env.")
+                || lower.contains("id_rsa")
+                || lower.contains("id_ed25519")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Launch configuration for provisioning a warm resident `/btw` side session.
+#[derive(Clone)]
+pub struct WarmSideLaunchConfig {
+    pub provider: ProviderKind,
+    pub acp_agent_id: Option<String>,
+    pub acp_spec: Option<AcpAgentSpec>,
+    pub executable: PathBuf,
+    pub cwd: PathBuf,
+    pub extra_dirs: Vec<PathBuf>,
+    pub model: Option<String>,
+    pub effort: Option<ReasoningEffort>,
+    pub fast_mode: bool,
+    /// Optional parent upstream session ID for native fork (`--resume --fork-session`,
+    /// `thread/fork`, or ACP `session/fork`).
+    pub fork_from_session_id: Option<String>,
+    /// Optional Claude MCP config file mirroring the parent session's MCP tool definitions
+    /// so Anthropic's `[Tools + System + Messages]` Prompt Cache prefix matches byte-for-byte.
+    pub claude_mcp_config_path: Option<PathBuf>,
+    /// Ephemeral temp files (such as per-worker `0600` MCP config) removed automatically on drop.
+    pub cleanup_paths: Vec<PathBuf>,
+    /// Whether this side session belongs to an existing conversation vs a draft new session.
+    pub has_parent_agent: bool,
+    /// Deterministic read-only gate evaluated for every tool / permission callback.
+    pub read_only_policy: Arc<dyn SideReadOnlyPolicy>,
+}
+
+/// Per-turn request sent into a warm resident `/btw` side session.
+#[derive(Debug, Clone)]
+pub struct WarmSideTurnRequest {
+    pub prompt: String,
+    pub attachment_paths: Vec<PathBuf>,
+    pub model: Option<String>,
+    pub effort: Option<ReasoningEffort>,
+    pub timeout: Duration,
+}
+
+/// Structured live event emitted during a `/btw` side turn.
+#[derive(Debug, Clone)]
+pub enum SideTurnEvent {
+    ThinkingDelta(String),
+    StepStarted(SideQuestionStepRecord),
+    StepUpdated(SideQuestionStepRecord),
+    TextDelta(String),
+    WriteBlocked(SideQuestionWriteBlockNotice),
+}
+
+/// Terminal result of a single `/btw` turn.
+#[derive(Debug, Clone)]
+pub struct SideTurnOutcome {
+    pub full_text: String,
+    pub cancelled: bool,
+    pub usage: Option<SideQuestionUsage>,
+}
+
+/// Metadata describing a live resident `/btw` side worker.
+#[derive(Debug, Clone)]
+pub struct WarmSideMetadata {
+    pub strategy: SideQuestionContextStrategy,
+    pub cache_eligible: bool,
+    pub effective_provider: ProviderKind,
+    pub effective_acp_agent_id: Option<String>,
+    pub effective_model: Option<String>,
+}
+
+enum WorkerCommand {
+    RunTurn {
+        req: WarmSideTurnRequest,
+        event_tx: mpsc::UnboundedSender<SideTurnEvent>,
+        reply_tx: oneshot::Sender<Result<SideTurnOutcome, String>>,
+    },
+    Shutdown,
+}
+
+/// Handle to a warm resident `/btw` side session (Claude, Codex ephemeral thread, ACP, or Pi).
+pub struct WarmSideSessionHandle {
+    pub meta: WarmSideMetadata,
+    cmd_tx: mpsc::Sender<WorkerCommand>,
+    cancel_notify: Arc<Notify>,
+    alive: Arc<AtomicBool>,
+    child_pgid: Option<u32>,
+    codex_cleanup: Option<(Arc<SharedCodexSideServer>, String)>,
+    cleanup_paths: Vec<PathBuf>,
+}
+
+impl WarmSideSessionHandle {
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire) && !self.cmd_tx.is_closed()
+    }
+
+    /// Trigger non-blocking real cancellation of any currently running turn.
+    pub fn cancel_active(&self) {
+        self.cancel_notify.notify_one();
+    }
+
+    /// Execute one turn on this warm resident side session and stream structured events.
+    pub async fn run_turn(
+        &self,
+        req: WarmSideTurnRequest,
+        event_tx: mpsc::UnboundedSender<SideTurnEvent>,
+    ) -> Result<SideTurnOutcome, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(WorkerCommand::RunTurn {
+                req,
+                event_tx,
+                reply_tx,
+            })
+            .await
+            .map_err(|_| "Warm side session closed before accepting turn".to_string())?;
+        reply_rx
+            .await
+            .map_err(|_| "Warm side session terminated unexpectedly during turn".to_string())?
+    }
+
+    /// Gracefully shut down the resident worker and reap its process group / ephemeral thread.
+    pub async fn shutdown(mut self) {
+        self.alive.store(false, Ordering::Release);
+        let _ = self.cmd_tx.try_send(WorkerCommand::Shutdown);
+        if let Some((srv, tid)) = self.codex_cleanup.take() {
+            srv.unsubscribe_thread(&tid).await;
+        }
+        if let Some(pgid) = self.child_pgid.take() {
+            terminate_process_group_best_effort(pgid);
+        }
+        for path in self.cleanup_paths.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for WarmSideSessionHandle {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        let _ = self.cmd_tx.try_send(WorkerCommand::Shutdown);
+        if let Some(pgid) = self.child_pgid.take() {
+            terminate_process_group_best_effort(pgid);
+        }
+        for path in self.cleanup_paths.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Spawn a warm resident `/btw` side session for the requested provider.
+///
+/// For `ProviderKind::Codex`, pass `codex_pool` so all Codex side threads multiplex cleanly onto
+/// one shared resident `codex app-server --stdio` per host (zero extra process spawns).
+pub async fn spawn_warm_side_session(
+    cfg: WarmSideLaunchConfig,
+    codex_server: Option<Arc<SharedCodexSideServer>>,
+) -> Result<WarmSideSessionHandle, String> {
+    match cfg.provider {
+        ProviderKind::ClaudeCode => spawn_claude_warm_side_session(cfg).await,
+        ProviderKind::Codex => {
+            let server = match codex_server {
+                Some(existing) if existing.is_alive() => existing,
+                _ => Arc::new(SharedCodexSideServer::spawn(&cfg.executable, &cfg.cwd).await?),
+            };
+            spawn_codex_warm_side_session(cfg, server).await
+        }
+        ProviderKind::Pi => spawn_pi_warm_side_session(cfg).await,
+        ProviderKind::Antigravity
+        | ProviderKind::Acp
+        | ProviderKind::OpenCode
+        | ProviderKind::GeminiCli
+        | ProviderKind::CursorAgent
+        | ProviderKind::Copilot
+        | ProviderKind::Goose
+        | ProviderKind::Kimi
+        | ProviderKind::Cline
+        | ProviderKind::MistralVibe
+        | ProviderKind::Augment => spawn_acp_warm_side_session(cfg).await,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Process group isolation & safe termination (pitfall_07 compliant)
+// ---------------------------------------------------------------------------
+
+fn configure_isolated_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        // CREATE_NEW_PROCESS_GROUP (0x200) | CREATE_NO_WINDOW (0x0800_0000)
+        cmd.creation_flags(0x0000_0200 | 0x0800_0000);
+    }
+}
+
+#[cfg(unix)]
+fn build_unix_kill_pgid_args(pgid: u32, signal: &str) -> Option<[String; 4]> {
+    if pgid <= 1 {
+        return None;
+    }
+    let sig = signal.trim().trim_start_matches('-');
+    if sig.is_empty() {
+        return None;
+    }
+    Some([
+        "-s".to_string(),
+        sig.to_string(),
+        "--".to_string(),
+        format!("-{pgid}"),
+    ])
+}
+
+fn terminate_process_group_best_effort(pgid: u32) {
+    #[cfg(unix)]
+    {
+        let Some(term_args) = build_unix_kill_pgid_args(pgid, "TERM") else {
+            return;
+        };
+        for bin in ["/bin/kill", "/usr/bin/kill", "kill"] {
+            if std::process::Command::new(bin)
+                .args(&term_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok()
+            {
+                break;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pgid;
+    }
+}
+
+fn strip_orbit_secret_env(cmd: &mut Command, keep_mcp_token: bool) {
+    for key in [
+        "ORBIT_PAIRING_SECRET",
+        "ORBIT_RELAY_TOKEN",
+        "ORBIT_HOOK_ORIGIN_TOKEN",
+    ] {
+        cmd.env_remove(key);
+    }
+    if !keep_mcp_token {
+        cmd.env_remove("ORBIT_MCP_TOKEN");
+    }
+}
+
+fn spawn_bounded_stderr_drain(
+    stderr: Option<tokio::process::ChildStderr>,
+) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        let Some(mut pipe) = stderr else {
+            return String::new();
+        };
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match pipe.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let rem = MAX_STDERR_BYTES.saturating_sub(captured.len());
+                    if rem > 0 {
+                        captured.extend_from_slice(&buf[..n.min(rem)]);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&captured).trim().to_string()
+    })
+}
+
+async fn write_ndjson_line(stdin: &mut ChildStdin, payload: &str) -> Result<(), String> {
+    stdin
+        .write_all(payload.as_bytes())
+        .await
+        .map_err(|e| format!("Failed writing side session stdin: {e}"))?;
+    stdin
+        .write_all(b"\n")
+        .await
+        .map_err(|e| format!("Failed writing side session newline: {e}"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|e| format!("Failed flushing side session stdin: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// Step classification & attachment encoding helpers
+// ---------------------------------------------------------------------------
+
+pub fn classify_side_step(
+    tool_name: &str,
+    input: &Value,
+    step_id: String,
+    status: SideQuestionStepStatus,
+) -> SideQuestionStepRecord {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    let path = input
+        .get("file_path")
+        .or_else(|| input.get("path"))
+        .or_else(|| input.get("target_file"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let command = input
+        .get("command")
+        .or_else(|| input.get("cmd"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let pattern = input
+        .get("pattern")
+        .or_else(|| input.get("query"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+
+    let (kind, label) = if matches!(
+        lower.as_str(),
+        "read" | "read_file" | "file_read" | "view_file"
+    ) {
+        let short = path
+            .as_deref()
+            .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+            .unwrap_or("file");
+        (SideQuestionStepKind::Read, format!("Read {short}"))
+    } else if matches!(
+        lower.as_str(),
+        "grep" | "grep_search" | "glob" | "find_by_name" | "ls" | "list_dir"
+    ) {
+        let label = match pattern.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(q) => format!("Search `{}`", truncate_label(q, 48)),
+            None => format!("List {}", path.as_deref().unwrap_or("workspace")),
+        };
+        (SideQuestionStepKind::Search, label)
+    } else if matches!(
+        lower.as_str(),
+        "bash" | "shell" | "run_command" | "commandexecution" | "command_execution"
+    ) {
+        let label = match command.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(c) => format!("Run `{}`", truncate_label(c, 52)),
+            None => "Run read-only command".to_string(),
+        };
+        (SideQuestionStepKind::Shell, label)
+    } else if matches!(
+        lower.as_str(),
+        "websearch" | "web_search" | "webfetch" | "web_fetch" | "search_web" | "read_url_content"
+    ) {
+        let label = match pattern
+            .as_deref()
+            .or_else(|| input.get("url").and_then(Value::as_str))
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(q) => format!("Web: {}", truncate_label(q, 52)),
+            None => "Web lookup".to_string(),
+        };
+        (SideQuestionStepKind::Web, label)
+    } else if lower.starts_with("mcp__") {
+        let short = tool_name
+            .strip_prefix("mcp__orbit__")
+            .unwrap_or(tool_name)
+            .replace('_', " ");
+        (SideQuestionStepKind::Mcp, format!("Orbit {short}"))
+    } else {
+        (SideQuestionStepKind::Tool, tool_name.to_string())
+    };
+
+    SideQuestionStepRecord {
+        step_id,
+        kind,
+        label,
+        path,
+        command,
+        detail: pattern,
+        status,
+    }
+}
+
+fn truncate_label(raw: &str, max_chars: usize) -> String {
+    let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.chars().count() <= max_chars {
+        return single;
+    }
+    let mut out: String = single.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+fn detect_image_mime(path: &Path) -> Option<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn build_claude_content_blocks(prompt: &str, attachment_paths: &[PathBuf]) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    let mut non_image_refs = Vec::new();
+    for path in attachment_paths {
+        if let Some(mime) = detect_image_mime(path)
+            && let Ok(meta) = std::fs::metadata(path)
+            && meta.len() as usize <= MAX_INLINE_IMAGE_BYTES
+            && let Ok(bytes) = std::fs::read(path)
+        {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            blocks.push(json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": mime,
+                    "data": b64
+                }
+            }));
+        } else {
+            non_image_refs.push(path.to_string_lossy().to_string());
+        }
+    }
+    let mut text = prompt.to_string();
+    if !non_image_refs.is_empty() {
+        text.push_str("\n\n<ATTACHED_FILES>\n");
+        for p in non_image_refs {
+            text.push_str("- ");
+            text.push_str(&p);
+            text.push('\n');
+        }
+        text.push_str("</ATTACHED_FILES>");
+    }
+    blocks.push(json!({
+        "type": "text",
+        "text": text
+    }));
+    blocks
+}
+
+// ---------------------------------------------------------------------------
+// 1. Claude Code Warm Side Worker (Prompt Cache Preserving Native Fork)
+// ---------------------------------------------------------------------------
+
+/// Build CLI args for a warm Claude `/btw` side worker.
+///
+/// Intentionally keeps the parent's tool definitions, `--mcp-config`, `--model`, `--add-dir`,
+/// and system prompt untouched (no `--tools ""`, no `--append-system-prompt`) so Anthropic's
+/// Prompt Cache prefix `[Tools + System + Messages 1..N]` hits directly on Turn 1.
+fn effort_cli_slug(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::Off | ReasoningEffort::Low => "low",
+        ReasoningEffort::Medium => "medium",
+        ReasoningEffort::High => "high",
+        ReasoningEffort::Xhigh => "xhigh",
+        ReasoningEffort::Max | ReasoningEffort::Ultra => "max",
+    }
+}
+
+pub fn build_claude_side_worker_args(
+    cfg: &WarmSideLaunchConfig,
+    use_native_fork: bool,
+) -> Result<Vec<String>, String> {
+    let mut args = vec![
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--verbose".to_string(),
+        "--input-format".to_string(),
+        "stream-json".to_string(),
+        "--permission-prompt-tool".to_string(),
+        "stdio".to_string(),
+        "--include-partial-messages".to_string(),
+        "--permission-mode".to_string(),
+        "default".to_string(),
+        "--no-session-persistence".to_string(),
+    ];
+
+    if use_native_fork
+        && let Some(ref sid) = cfg
+            .fork_from_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        args.push(format!("--resume={sid}"));
+        args.push("--fork-session".to_string());
+    }
+
+    if let Some(ref m) = cfg.model
+        && !m.trim().is_empty()
+    {
+        let validated = validate_cli_model_name(m)?;
+        args.push("--model".to_string());
+        args.push(validated);
+    }
+
+    if let Some(effort) = cfg.effort {
+        args.push("--effort".to_string());
+        args.push(effort_cli_slug(effort).to_string());
+    }
+
+    for extra in &cfg.extra_dirs {
+        args.push("--add-dir".to_string());
+        args.push(extra.to_string_lossy().to_string());
+    }
+
+    if let Some(ref mcp_path) = cfg.claude_mcp_config_path {
+        args.push("--mcp-config".to_string());
+        args.push(mcp_path.to_string_lossy().to_string());
+    }
+
+    Ok(args)
+}
+
+struct SpawnedClaudeProcess {
+    child: Child,
+    stdin: ChildStdin,
+    stdout_lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    stderr_task: tokio::task::JoinHandle<String>,
+    pgid: Option<u32>,
+    session_id: String,
+    model_id: Option<String>,
+}
+
+async fn boot_claude_side_process(
+    cfg: &WarmSideLaunchConfig,
+    use_native_fork: bool,
+) -> Result<SpawnedClaudeProcess, String> {
+    let args = build_claude_side_worker_args(cfg, use_native_fork)?;
+    let mut cmd = crate::headless_tokio_command(&cfg.executable);
+    cmd.args(&args)
+        .current_dir(&cfg.cwd)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    configure_isolated_process_group(&mut cmd);
+    crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+    strip_orbit_secret_env(&mut cmd, cfg.claude_mcp_config_path.is_some());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn warm Claude side worker: {e}"))?;
+    let pgid = child.id();
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Claude side worker stdin unavailable".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Claude side worker stdout unavailable".to_string())?;
+    let stderr_task = spawn_bounded_stderr_drain(child.stderr.take());
+    let mut stdout_lines = BufReader::new(stdout).lines();
+
+    let init_req = json!({
+        "request_id": "side_init_1",
+        "type": "control_request",
+        "request": {
+            "subtype": "initialize"
+        }
+    })
+    .to_string();
+    write_ndjson_line(&mut stdin, &init_req).await?;
+
+    let mut session_id = String::new();
+    let mut model_id = cfg.model.clone();
+    let boot_res = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        while let Some(line) = stdout_lines
+            .next_line()
+            .await
+            .map_err(|e| format!("Claude side init read failed: {e}"))?
+        {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind == "system" && v.get("subtype").and_then(Value::as_str) == Some("init") {
+                if let Some(sid) = v.get("session_id").and_then(Value::as_str) {
+                    session_id = sid.to_string();
+                }
+                if let Some(m) = v.get("model").and_then(Value::as_str)
+                    && !m.trim().is_empty()
+                {
+                    model_id = Some(m.to_string());
+                }
+                return Ok::<(), String>(());
+            }
+            if kind == "control_response"
+                && v.pointer("/response/request_id").and_then(Value::as_str) == Some("side_init_1")
+            {
+                if v.pointer("/response/subtype").and_then(Value::as_str) == Some("error") {
+                    let msg = v
+                        .pointer("/response/error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Claude initialize failed");
+                    return Err(msg.to_string());
+                }
+                if let Some(sid) = v
+                    .pointer("/response/response/session_id")
+                    .and_then(Value::as_str)
+                {
+                    session_id = sid.to_string();
+                }
+                return Ok(());
+            }
+        }
+        Err("Claude side worker exited before init completed".to_string())
+    })
+    .await;
+
+    match boot_res {
+        Ok(Ok(())) => {
+            // Safety guard: never claim NativeFork without a verified non-parent forked session ID!
+            if use_native_fork
+                && let Some(ref parent_sid) = cfg.fork_from_session_id
+                && (session_id.trim().is_empty() || session_id == *parent_sid)
+            {
+                if let Some(p) = pgid {
+                    terminate_process_group_best_effort(p);
+                }
+                let _ = child.kill().await;
+                let reason = if session_id.trim().is_empty() {
+                    "Claude --fork-session did not emit a forked session_id; falling back"
+                } else {
+                    "Claude --fork-session returned parent session_id; aborted to protect parent"
+                };
+                return Err(reason.to_string());
+            }
+            Ok(SpawnedClaudeProcess {
+                child,
+                stdin,
+                stdout_lines,
+                stderr_task,
+                pgid,
+                session_id,
+                model_id,
+            })
+        }
+        other => {
+            if let Some(p) = pgid {
+                terminate_process_group_best_effort(p);
+            }
+            let _ = child.kill().await;
+            let err_out = stderr_task.await.unwrap_or_default();
+            let base = match other {
+                Ok(Err(e)) => e,
+                Err(_) => "Claude side worker handshake timed out".to_string(),
+                Ok(Ok(())) => unreachable!(),
+            };
+            if err_out.is_empty() {
+                Err(base)
+            } else {
+                Err(format!("{base}: {err_out}"))
+            }
+        }
+    }
+}
+
+async fn spawn_claude_warm_side_session(
+    cfg: WarmSideLaunchConfig,
+) -> Result<WarmSideSessionHandle, String> {
+    let want_fork = cfg
+        .fork_from_session_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+
+    let (proc, strategy, cache_eligible) = if want_fork {
+        match boot_claude_side_process(&cfg, true).await {
+            Ok(p) => (p, SideQuestionContextStrategy::NativeFork, true),
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "Claude native /btw fork unavailable; falling back to warm context snapshot"
+                );
+                let fresh = boot_claude_side_process(&cfg, false).await?;
+                let strat = if cfg.has_parent_agent {
+                    SideQuestionContextStrategy::ContextSnapshot
+                } else {
+                    SideQuestionContextStrategy::WorkspaceOnly
+                };
+                (fresh, strat, false)
+            }
+        }
+    } else {
+        let fresh = boot_claude_side_process(&cfg, false).await?;
+        let strat = if cfg.has_parent_agent {
+            SideQuestionContextStrategy::ContextSnapshot
+        } else {
+            SideQuestionContextStrategy::WorkspaceOnly
+        };
+        (fresh, strat, false)
+    };
+
+    let meta = WarmSideMetadata {
+        strategy,
+        cache_eligible,
+        effective_provider: ProviderKind::ClaudeCode,
+        effective_acp_agent_id: None,
+        effective_model: proc.model_id.clone().or_else(|| cfg.model.clone()),
+    };
+
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<WorkerCommand>(4);
+    let cancel_notify = Arc::new(Notify::new());
+    let alive = Arc::new(AtomicBool::new(true));
+    let pgid = proc.pgid;
+
+    let cancel_bg = Arc::clone(&cancel_notify);
+    let alive_bg = Arc::clone(&alive);
+    let cwd_bg = cfg.cwd.clone();
+    let policy_bg = Arc::clone(&cfg.read_only_policy);
+    let mut child = proc.child;
+    let mut stdin = proc.stdin;
+    let mut stdout_lines = proc.stdout_lines;
+    let stderr_task = proc.stderr_task;
+    let mut session_id = proc.session_id;
+
+    tokio::spawn(async move {
+        let mut ctrl_seq = 1u64;
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                WorkerCommand::Shutdown => break,
+                WorkerCommand::RunTurn {
+                    req,
+                    event_tx,
+                    reply_tx,
+                } => {
+                    let blocks = build_claude_content_blocks(&req.prompt, &req.attachment_paths);
+                    let mut user_obj = serde_json::Map::new();
+                    user_obj.insert("type".into(), Value::String("user".into()));
+                    if !session_id.is_empty() {
+                        user_obj.insert("session_id".into(), Value::String(session_id.clone()));
+                    }
+                    user_obj.insert("parent_tool_use_id".into(), Value::Null);
+                    user_obj.insert("uuid".into(), Value::String(Uuid::new_v4().to_string()));
+                    user_obj.insert(
+                        "message".into(),
+                        json!({ "role": "user", "content": blocks }),
+                    );
+                    let frame = Value::Object(user_obj).to_string();
+                    if let Err(err) = write_ndjson_line(&mut stdin, &frame).await {
+                        alive_bg.store(false, Ordering::Release);
+                        let _ = reply_tx.send(Err(err));
+                        break;
+                    }
+
+                    let outcome = run_claude_single_turn(
+                        &mut stdin,
+                        &mut stdout_lines,
+                        &mut session_id,
+                        &mut ctrl_seq,
+                        &cwd_bg,
+                        &policy_bg,
+                        &cancel_bg,
+                        &event_tx,
+                        req.timeout,
+                    )
+                    .await;
+
+                    let fatal = outcome.is_err();
+                    let _ = reply_tx.send(outcome);
+                    if fatal {
+                        alive_bg.store(false, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+        }
+        alive_bg.store(false, Ordering::Release);
+        if let Some(p) = pgid {
+            terminate_process_group_best_effort(p);
+        }
+        let _ = child.kill().await;
+        stderr_task.abort();
+    });
+
+    Ok(WarmSideSessionHandle {
+        meta,
+        cmd_tx,
+        cancel_notify,
+        alive,
+        child_pgid: pgid,
+        codex_cleanup: None,
+        cleanup_paths: cfg.cleanup_paths,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_claude_single_turn(
+    stdin: &mut ChildStdin,
+    stdout_lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    session_id: &mut String,
+    ctrl_seq: &mut u64,
+    cwd: &Path,
+    policy: &Arc<dyn SideReadOnlyPolicy>,
+    cancel_notify: &Arc<Notify>,
+    event_tx: &mpsc::UnboundedSender<SideTurnEvent>,
+    timeout: Duration,
+) -> Result<SideTurnOutcome, String> {
+    let mut accumulated = String::new();
+    let mut streamed_any = false;
+    let mut fallback_final: Option<String> = None;
+    let mut usage: Option<SideQuestionUsage> = None;
+    let mut active_steps: HashMap<String, SideQuestionStepRecord> = HashMap::new();
+    let mut cancelled = false;
+    let mut cancel_deadline: Option<tokio::time::Instant> = None;
+    let turn_deadline = tokio::time::Instant::now() + timeout;
+
+    loop {
+        let effective_deadline = match cancel_deadline {
+            Some(cd) => cd.min(turn_deadline),
+            None => turn_deadline,
+        };
+        let sleep_fut = tokio::time::sleep_until(effective_deadline);
+        tokio::pin!(sleep_fut);
+
+        tokio::select! {
+            biased;
+            _ = cancel_notify.notified(), if !cancelled => {
+                cancelled = true;
+                *ctrl_seq = ctrl_seq.saturating_add(1);
+                let interrupt_req = json!({
+                    "request_id": format!("side_int_{ctrl_seq}"),
+                    "type": "control_request",
+                    "request": {
+                        "subtype": "interrupt",
+                        "cancel_queued": false
+                    }
+                }).to_string();
+                let _ = write_ndjson_line(stdin, &interrupt_req).await;
+                cancel_deadline = Some(tokio::time::Instant::now() + INTERRUPT_GRACE_TIMEOUT);
+            }
+            _ = &mut sleep_fut => {
+                if cancelled {
+                    return Ok(SideTurnOutcome {
+                        full_text: accumulated,
+                        cancelled: true,
+                        usage,
+                    });
+                }
+                return Err(format!("Side question timed out after {}s", timeout.as_secs()));
+            }
+            next = stdout_lines.next_line() => {
+                let line = match next {
+                    Ok(Some(l)) => l,
+                    Ok(None) => {
+                        if cancelled {
+                            return Ok(SideTurnOutcome {
+                                full_text: accumulated,
+                                cancelled: true,
+                                usage,
+                            });
+                        }
+                        return Err("Claude side worker exited unexpectedly".to_string());
+                    }
+                    Err(e) => return Err(format!("Claude side worker stdout error: {e}")),
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if let Some(sid) = v.get("session_id").and_then(Value::as_str)
+                    && !sid.trim().is_empty()
+                    && session_id.is_empty()
+                {
+                    *session_id = sid.to_string();
+                }
+
+                let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+                match kind {
+                    "stream_event" => {
+                        if let Some(ev) = v.get("event") {
+                            let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+                            if ev_type == "content_block_delta"
+                                && let Some(delta) = ev.get("delta")
+                            {
+                                let d_type =
+                                    delta.get("type").and_then(Value::as_str).unwrap_or("");
+                                if d_type == "text_delta"
+                                    && let Some(text) = delta.get("text").and_then(Value::as_str)
+                                    && !text.is_empty()
+                                {
+                                    streamed_any = true;
+                                    accumulated.push_str(text);
+                                    let _ = event_tx
+                                        .send(SideTurnEvent::TextDelta(text.to_string()));
+                                } else if d_type == "thinking_delta"
+                                    && let Some(thinking) =
+                                        delta.get("thinking").and_then(Value::as_str)
+                                    && !thinking.is_empty()
+                                {
+                                    let _ = event_tx
+                                        .send(SideTurnEvent::ThinkingDelta(thinking.to_string()));
+                                }
+                            } else if ev_type == "content_block_start"
+                                && let Some(block) = ev.get("content_block")
+                                && block.get("type").and_then(Value::as_str) == Some("tool_use")
+                            {
+                                let step_id = block
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("tool")
+                                    .to_string();
+                                let tool_name = block
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Tool");
+                                let input = block.get("input").unwrap_or(&Value::Null);
+                                let step = classify_side_step(
+                                    tool_name,
+                                    input,
+                                    step_id.clone(),
+                                    SideQuestionStepStatus::Running,
+                                );
+                                active_steps.insert(step_id, step.clone());
+                                let _ = event_tx.send(SideTurnEvent::StepStarted(step));
+                            }
+                        }
+                    }
+                    "assistant" => {
+                        if let Some(blocks) = v
+                            .pointer("/message/content")
+                            .and_then(Value::as_array)
+                        {
+                            let mut combined = String::new();
+                            for block in blocks {
+                                let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+                                if btype == "text"
+                                    && let Some(t) = block.get("text").and_then(Value::as_str)
+                                {
+                                    combined.push_str(t);
+                                } else if btype == "tool_use" {
+                                    let step_id = block
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("tool")
+                                        .to_string();
+                                    let tool_name = block
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("Tool");
+                                    let input = block.get("input").unwrap_or(&Value::Null);
+                                    let step = classify_side_step(
+                                        tool_name,
+                                        input,
+                                        step_id.clone(),
+                                        SideQuestionStepStatus::Running,
+                                    );
+                                    let existed = active_steps.contains_key(&step_id);
+                                    active_steps.insert(step_id, step.clone());
+                                    if existed {
+                                        let _ = event_tx.send(SideTurnEvent::StepUpdated(step));
+                                    } else {
+                                        let _ = event_tx.send(SideTurnEvent::StepStarted(step));
+                                    }
+                                }
+                            }
+                            if !combined.is_empty() {
+                                fallback_final = Some(combined);
+                            }
+                        }
+                    }
+                    "user" => {
+                        if let Some(blocks) = v
+                            .pointer("/message/content")
+                            .and_then(Value::as_array)
+                        {
+                            for block in blocks {
+                                if block.get("type").and_then(Value::as_str) == Some("tool_result")
+                                    && let Some(tid) =
+                                        block.get("tool_use_id").and_then(Value::as_str)
+                                    && let Some(step) = active_steps.get_mut(tid)
+                                    && step.status != SideQuestionStepStatus::Blocked
+                                {
+                                    let is_err = block
+                                        .get("is_error")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    step.status = if is_err {
+                                        SideQuestionStepStatus::Failed
+                                    } else {
+                                        SideQuestionStepStatus::Completed
+                                    };
+                                    let _ = event_tx.send(SideTurnEvent::StepUpdated(step.clone()));
+                                }
+                            }
+                        }
+                    }
+                    "control_request" => {
+                        let req_id = v.get("request_id").and_then(Value::as_str).unwrap_or("");
+                        let subtype = v
+                            .pointer("/request/subtype")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if subtype == "can_use_tool" && !req_id.is_empty() {
+                            let tool_name = v
+                                .pointer("/request/tool_name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Tool");
+                            let tool_use_id = v
+                                .pointer("/request/tool_use_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let input = v
+                                .pointer("/request/input")
+                                .cloned()
+                                .unwrap_or_else(|| json!({}));
+
+                            match policy.check_tool(tool_name, &input, cwd) {
+                                Ok(()) => {
+                                    let allow = json!({
+                                        "type": "control_response",
+                                        "response": {
+                                            "subtype": "success",
+                                            "request_id": req_id,
+                                            "response": {
+                                                "behavior": "allow",
+                                                "updatedInput": input,
+                                                "updatedPermissions": json!([]),
+                                                "toolUseID": tool_use_id,
+                                                "decisionClassification": "user_temporary"
+                                            }
+                                        }
+                                    })
+                                    .to_string();
+                                    let _ = write_ndjson_line(stdin, &allow).await;
+                                }
+                                Err(reason) => {
+                                    let deny = json!({
+                                        "type": "control_response",
+                                        "response": {
+                                            "subtype": "success",
+                                            "request_id": req_id,
+                                            "response": {
+                                                "behavior": "deny",
+                                                "message": reason,
+                                                "toolUseID": tool_use_id
+                                            }
+                                        }
+                                    })
+                                    .to_string();
+                                    let _ = write_ndjson_line(stdin, &deny).await;
+                                    let _ = event_tx.send(SideTurnEvent::WriteBlocked(
+                                        SideQuestionWriteBlockNotice {
+                                            tool_name: tool_name.to_string(),
+                                            reason: reason.clone(),
+                                        },
+                                    ));
+                                    if !tool_use_id.is_empty()
+                                        && let Some(step) = active_steps.get_mut(tool_use_id)
+                                    {
+                                        step.status = SideQuestionStepStatus::Blocked;
+                                        step.detail = Some(reason);
+                                        let _ =
+                                            event_tx.send(SideTurnEvent::StepUpdated(step.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "result" => {
+                        usage = parse_claude_usage(&v);
+                        if v.get("is_error").and_then(Value::as_bool) == Some(true) && !cancelled {
+                            let msg = v
+                                .get("result")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Claude side question returned an error")
+                                .to_string();
+                            return Err(msg);
+                        }
+                        if !streamed_any {
+                            let final_text = v
+                                .get("result")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                                .or(fallback_final);
+                            if let Some(txt) = final_text {
+                                accumulated = txt.clone();
+                                let _ = event_tx.send(SideTurnEvent::TextDelta(txt));
+                            }
+                        }
+                        return Ok(SideTurnOutcome {
+                            full_text: accumulated,
+                            cancelled,
+                            usage,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn parse_claude_usage(v: &Value) -> Option<SideQuestionUsage> {
+    let u = v.get("usage")?;
+    let parsed = SideQuestionUsage {
+        input_tokens: u.get("input_tokens").and_then(Value::as_u64),
+        output_tokens: u.get("output_tokens").and_then(Value::as_u64),
+        cache_read_tokens: u.get("cache_read_input_tokens").and_then(Value::as_u64),
+        cache_creation_tokens: u.get("cache_creation_input_tokens").and_then(Value::as_u64),
+    };
+    if parsed.input_tokens.is_some()
+        || parsed.output_tokens.is_some()
+        || parsed.cache_read_tokens.is_some()
+        || parsed.cache_creation_tokens.is_some()
+    {
+        Some(parsed)
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Host-Shared Warm Codex App-Server (Ephemeral `thread/fork` Multiplexer)
+// ---------------------------------------------------------------------------
+
+struct ActiveCodexTurnState {
+    event_tx: mpsc::UnboundedSender<SideTurnEvent>,
+    done_tx: Option<oneshot::Sender<Result<SideTurnOutcome, String>>>,
+    turn_id: Option<String>,
+    accumulated: String,
+    streamed_any: bool,
+    usage: Option<SideQuestionUsage>,
+    steps: HashMap<String, SideQuestionStepRecord>,
+    cancelled: bool,
+}
+
+type PendingRpcMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+
+/// One lightweight resident `codex app-server --stdio` shared across all Codex `/btw` threads on
+/// the same host. Completely isolated from main-agent `orbit-shim` instances.
+pub struct SharedCodexSideServer {
+    stdin: Arc<Mutex<ChildStdin>>,
+    next_id: AtomicU64,
+    pending_rpcs: PendingRpcMap,
+    active_turns: Arc<Mutex<HashMap<String, ActiveCodexTurnState>>>,
+    alive: Arc<AtomicBool>,
+    pgid: Option<u32>,
+    last_used: Mutex<Instant>,
+    _reader_task: tokio::task::AbortHandle,
+    _stderr_task: tokio::task::AbortHandle,
+}
+
+/// Build the JSON-RPC `thread/fork` params used for Codex `/btw` ephemeral forks.
+pub fn build_codex_ephemeral_fork_params(
+    parent_thread_id: &str,
+    cwd: &Path,
+    model: Option<&str>,
+    fast_mode: bool,
+) -> Value {
+    let mut params = json!({
+        "threadId": parent_thread_id,
+        "cwd": cwd.to_string_lossy(),
+        "ephemeral": true,
+        "excludeTurns": true,
+        "sandbox": "read-only",
+        "approvalPolicy": "never",
+        "approvalsReviewer": "user"
+    });
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        params["model"] = Value::String(m.to_string());
+    }
+    if fast_mode {
+        params["serviceTier"] = Value::String("fast".to_string());
+    }
+    params
+}
+
+/// Build the JSON-RPC `thread/start` params used when Codex `/btw` runs without a forkable parent.
+pub fn build_codex_ephemeral_start_params(
+    cwd: &Path,
+    model: Option<&str>,
+    fast_mode: bool,
+) -> Value {
+    let mut params = json!({
+        "cwd": cwd.to_string_lossy(),
+        "ephemeral": true,
+        "sandbox": "read-only",
+        "approvalPolicy": "never",
+        "approvalsReviewer": "user"
+    });
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        params["model"] = Value::String(m.to_string());
+    }
+    if fast_mode {
+        params["serviceTier"] = Value::String("fast".to_string());
+    }
+    params
+}
+
+impl SharedCodexSideServer {
+    pub async fn spawn(executable: &Path, cwd: &Path) -> Result<Self, String> {
+        let mut cmd = crate::headless_tokio_command(executable);
+        cmd.args(["app-server", "--stdio"])
+            .current_dir(cwd)
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        configure_isolated_process_group(&mut cmd);
+        crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+        strip_orbit_secret_env(&mut cmd, false);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn shared Codex side app-server: {e}"))?;
+        let pgid = child.id();
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Codex side app-server stdin unavailable".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Codex side app-server stdout unavailable".to_string())?;
+        let stderr_handle = spawn_bounded_stderr_drain(child.stderr.take());
+
+        let stdin = Arc::new(Mutex::new(stdin));
+        let pending_rpcs: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
+        let active_turns: Arc<Mutex<HashMap<String, ActiveCodexTurnState>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let stdin_bg = Arc::clone(&stdin);
+        let pending_bg = Arc::clone(&pending_rpcs);
+        let turns_bg = Arc::clone(&active_turns);
+        let alive_bg = Arc::clone(&alive);
+
+        let reader = tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+
+                // JSON-RPC response to one of our client->server requests
+                if let Some(id) = v.get("id").and_then(Value::as_u64)
+                    && v.get("method").is_none()
+                {
+                    if let Some(tx) = pending_bg.lock().await.remove(&id) {
+                        if let Some(err) = v.get("error") {
+                            let msg = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("Codex app-server RPC error")
+                                .to_string();
+                            let _ = tx.send(Err(msg));
+                        } else {
+                            let _ = tx.send(Ok(v.get("result").cloned().unwrap_or(Value::Null)));
+                        }
+                    }
+                    continue;
+                }
+
+                // Server->client approval request (defensive read-only guard despite approvalPolicy=never)
+                if let Some(req_id) = v.get("id")
+                    && let Some(method) = v.get("method").and_then(Value::as_str)
+                {
+                    let tid = v
+                        .pointer("/params/threadId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let decline = json!({
+                        "id": req_id,
+                        "result": { "decision": "decline" }
+                    })
+                    .to_string();
+                    let _ = write_ndjson_line(&mut *stdin_bg.lock().await, &decline).await;
+                    if !tid.is_empty()
+                        && let Some(turn) = turns_bg.lock().await.get(tid)
+                    {
+                        let _ = turn.event_tx.send(SideTurnEvent::WriteBlocked(
+                            SideQuestionWriteBlockNotice {
+                                tool_name: method.to_string(),
+                                reason: "Read-only /btw session blocked a write/approval request."
+                                    .to_string(),
+                            },
+                        ));
+                    }
+                    continue;
+                }
+
+                // Server notification routed by `params.threadId`
+                let Some(method) = v.get("method").and_then(Value::as_str) else {
+                    continue;
+                };
+                let params = v.get("params").unwrap_or(&Value::Null);
+                let tid = params
+                    .get("threadId")
+                    .or_else(|| params.pointer("/thread/id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if tid.is_empty() {
+                    continue;
+                }
+                dispatch_codex_side_notification(method, params, tid, &turns_bg).await;
+            }
+
+            alive_bg.store(false, Ordering::Release);
+            let _ = child.kill().await;
+            for (_, tx) in pending_bg.lock().await.drain() {
+                let _ = tx.send(Err("Codex side app-server disconnected".to_string()));
+            }
+            for (_, mut st) in turns_bg.lock().await.drain() {
+                if let Some(done_tx) = st.done_tx.take() {
+                    let _ = done_tx.send(Err("Codex side app-server disconnected".to_string()));
+                }
+            }
+        });
+
+        let server = Self {
+            stdin,
+            next_id: AtomicU64::new(1),
+            pending_rpcs,
+            active_turns,
+            alive,
+            pgid,
+            last_used: Mutex::new(Instant::now()),
+            _reader_task: reader.abort_handle(),
+            _stderr_task: stderr_handle.abort_handle(),
+        };
+
+        // Handshake: initialize + initialized notification
+        let init_res = server
+            .rpc_call(
+                "initialize",
+                json!({
+                    "clientInfo": {
+                        "name": "orbit-side-session",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "capabilities": {
+                        "experimentalApi": true
+                    }
+                }),
+            )
+            .await;
+        if let Err(err) = init_res {
+            server.shutdown_now();
+            return Err(format!("Codex side app-server initialize failed: {err}"));
+        }
+        let _ = server
+            .send_notification("initialized", Value::Object(serde_json::Map::new()))
+            .await;
+        Ok(server)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub async fn last_used_elapsed(&self) -> Duration {
+        self.last_used.lock().await.elapsed()
+    }
+
+    pub async fn touch(&self) {
+        *self.last_used.lock().await = Instant::now();
+    }
+
+    pub fn shutdown_now(&self) {
+        self.alive.store(false, Ordering::Release);
+        self._reader_task.abort();
+        self._stderr_task.abort();
+        if let Some(p) = self.pgid {
+            terminate_process_group_best_effort(p);
+        }
+    }
+
+    async fn rpc_call(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.touch().await;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending_rpcs.lock().await.insert(id, tx);
+        let frame = json!({
+            "id": id,
+            "method": method,
+            "params": params
+        })
+        .to_string();
+        if let Err(e) = write_ndjson_line(&mut *self.stdin.lock().await, &frame).await {
+            self.pending_rpcs.lock().await.remove(&id);
+            return Err(e);
+        }
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(format!("Codex side RPC `{method}` channel closed")),
+            Err(_) => {
+                self.pending_rpcs.lock().await.remove(&id);
+                Err(format!("Codex side RPC `{method}` timed out"))
+            }
+        }
+    }
+
+    async fn send_notification(&self, method: &str, params: Value) -> Result<(), String> {
+        let frame = json!({
+            "method": method,
+            "params": params
+        })
+        .to_string();
+        write_ndjson_line(&mut *self.stdin.lock().await, &frame).await
+    }
+
+    pub async fn unsubscribe_thread(&self, thread_id: &str) {
+        if !self.is_alive() || thread_id.is_empty() {
+            return;
+        }
+        let _ = self
+            .rpc_call("thread/unsubscribe", json!({ "threadId": thread_id }))
+            .await;
+    }
+
+    async fn interrupt_turn(&self, thread_id: &str) {
+        if !self.is_alive() {
+            return;
+        }
+        let turn_id = {
+            let mut guard = self.active_turns.lock().await;
+            guard.get_mut(thread_id).and_then(|st| {
+                st.cancelled = true;
+                st.turn_id.clone()
+            })
+        };
+        let mut params = json!({ "threadId": thread_id });
+        if let Some(tid) = turn_id {
+            params["turnId"] = Value::String(tid);
+        }
+        let _ = self.rpc_call("turn/interrupt", params).await;
+    }
+}
+
+impl Drop for SharedCodexSideServer {
+    fn drop(&mut self) {
+        self.shutdown_now();
+    }
+}
+
+async fn dispatch_codex_side_notification(
+    method: &str,
+    params: &Value,
+    thread_id: &str,
+    turns: &Arc<Mutex<HashMap<String, ActiveCodexTurnState>>>,
+) {
+    let mut guard = turns.lock().await;
+    let Some(st) = guard.get_mut(thread_id) else {
+        return;
+    };
+
+    match method {
+        "turn/started" => {
+            if let Some(tid) = params.pointer("/turn/id").and_then(Value::as_str) {
+                st.turn_id = Some(tid.to_string());
+            }
+        }
+        "item/agentMessage/delta" => {
+            if let Some(delta) = params.get("delta").and_then(Value::as_str)
+                && !delta.is_empty()
+            {
+                st.streamed_any = true;
+                st.accumulated.push_str(delta);
+                let _ = st
+                    .event_tx
+                    .send(SideTurnEvent::TextDelta(delta.to_string()));
+            }
+        }
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+            if let Some(delta) = params.get("delta").and_then(Value::as_str)
+                && !delta.is_empty()
+            {
+                let _ = st
+                    .event_tx
+                    .send(SideTurnEvent::ThinkingDelta(delta.to_string()));
+            }
+        }
+        "item/started" | "item/completed" => {
+            if let Some(item) = params.get("item") {
+                let itype = item.get("type").and_then(Value::as_str).unwrap_or("");
+                let item_id = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("step")
+                    .to_string();
+                let is_completed = method == "item/completed";
+                if matches!(itype, "agentMessage" | "agent_message") {
+                    if is_completed
+                        && !st.streamed_any
+                        && let Some(txt) = item.get("text").and_then(Value::as_str)
+                        && !txt.is_empty()
+                    {
+                        st.accumulated = txt.to_string();
+                        let _ = st.event_tx.send(SideTurnEvent::TextDelta(txt.to_string()));
+                    }
+                } else if matches!(
+                    itype,
+                    "commandExecution" | "mcpToolCall" | "webSearch" | "fileRead"
+                ) {
+                    let status = if is_completed {
+                        let failed = item
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("failed"));
+                        if failed {
+                            SideQuestionStepStatus::Failed
+                        } else {
+                            SideQuestionStepStatus::Completed
+                        }
+                    } else {
+                        SideQuestionStepStatus::Running
+                    };
+                    let step = classify_side_step(itype, item, item_id.clone(), status);
+                    let existed = st.steps.contains_key(&item_id);
+                    st.steps.insert(item_id, step.clone());
+                    if existed || is_completed {
+                        let _ = st.event_tx.send(SideTurnEvent::StepUpdated(step));
+                    } else {
+                        let _ = st.event_tx.send(SideTurnEvent::StepStarted(step));
+                    }
+                }
+            }
+        }
+        "thread/tokenUsage/updated" => {
+            if let Some(last) = params.pointer("/tokenUsage/last") {
+                st.usage = Some(SideQuestionUsage {
+                    input_tokens: last.get("inputTokens").and_then(Value::as_u64),
+                    output_tokens: last.get("outputTokens").and_then(Value::as_u64),
+                    cache_read_tokens: last.get("cachedInputTokens").and_then(Value::as_u64),
+                    cache_creation_tokens: None,
+                });
+            }
+        }
+        "turn/completed" => {
+            let status_str = params
+                .pointer("/turn/status")
+                .and_then(Value::as_str)
+                .unwrap_or("completed");
+            let err_msg = params
+                .pointer("/turn/error/message")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let done_tx = st.done_tx.take();
+            let outcome = if status_str == "failed" && !st.cancelled {
+                Err(err_msg.unwrap_or_else(|| "Codex side turn failed".to_string()))
+            } else {
+                Ok(SideTurnOutcome {
+                    full_text: st.accumulated.clone(),
+                    cancelled: st.cancelled || status_str == "interrupted",
+                    usage: st.usage.clone(),
+                })
+            };
+            guard.remove(thread_id);
+            if let Some(tx) = done_tx {
+                let _ = tx.send(outcome);
+            }
+        }
+        "error" => {
+            let msg = params
+                .pointer("/error/message")
+                .or_else(|| params.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("Codex side error")
+                .to_string();
+            let will_retry = params
+                .get("willRetry")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !will_retry {
+                let done_tx = st.done_tx.take();
+                guard.remove(thread_id);
+                if let Some(tx) = done_tx {
+                    let _ = tx.send(Err(msg));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn spawn_codex_warm_side_session(
+    cfg: WarmSideLaunchConfig,
+    server: Arc<SharedCodexSideServer>,
+) -> Result<WarmSideSessionHandle, String> {
+    let want_fork = cfg
+        .fork_from_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (thread_id, resolved_model, strategy, cache_eligible) = if let Some(parent_tid) = want_fork
+    {
+        let fork_params = build_codex_ephemeral_fork_params(
+            parent_tid,
+            &cfg.cwd,
+            cfg.model.as_deref(),
+            cfg.fast_mode,
+        );
+        match server.rpc_call("thread/fork", fork_params).await {
+            Ok(res)
+                if res
+                    .pointer("/thread/id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|tid| !tid.is_empty() && tid != parent_tid) =>
+            {
+                let tid = res
+                    .pointer("/thread/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let m = res
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .or_else(|| cfg.model.clone());
+                (tid, m, SideQuestionContextStrategy::NativeFork, true)
+            }
+            other => {
+                debug!(
+                    ?other,
+                    "Codex ephemeral thread/fork unavailable; falling back to ephemeral thread/start"
+                );
+                let start_params = build_codex_ephemeral_start_params(
+                    &cfg.cwd,
+                    cfg.model.as_deref(),
+                    cfg.fast_mode,
+                );
+                let res = server.rpc_call("thread/start", start_params).await?;
+                let tid = res
+                    .pointer("/thread/id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Codex thread/start returned empty thread.id".to_string())?
+                    .to_string();
+                let m = res
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+                    .or_else(|| cfg.model.clone());
+                let strat = if cfg.has_parent_agent {
+                    SideQuestionContextStrategy::ContextSnapshot
+                } else {
+                    SideQuestionContextStrategy::WorkspaceOnly
+                };
+                (tid, m, strat, false)
+            }
+        }
+    } else {
+        let start_params =
+            build_codex_ephemeral_start_params(&cfg.cwd, cfg.model.as_deref(), cfg.fast_mode);
+        let res = server.rpc_call("thread/start", start_params).await?;
+        let tid = res
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Codex thread/start returned empty thread.id".to_string())?
+            .to_string();
+        let m = res
+            .get("model")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .or_else(|| cfg.model.clone());
+        let strat = if cfg.has_parent_agent {
+            SideQuestionContextStrategy::ContextSnapshot
+        } else {
+            SideQuestionContextStrategy::WorkspaceOnly
+        };
+        (tid, m, strat, false)
+    };
+
+    let meta = WarmSideMetadata {
+        strategy,
+        cache_eligible,
+        effective_provider: ProviderKind::Codex,
+        effective_acp_agent_id: None,
+        effective_model: resolved_model,
+    };
+
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<WorkerCommand>(4);
+    let cancel_notify = Arc::new(Notify::new());
+    let alive = Arc::new(AtomicBool::new(true));
+
+    let srv_bg = Arc::clone(&server);
+    let tid_bg = thread_id.clone();
+    let cancel_bg = Arc::clone(&cancel_notify);
+    let alive_bg = Arc::clone(&alive);
+    let default_effort = cfg.effort;
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                WorkerCommand::Shutdown => break,
+                WorkerCommand::RunTurn {
+                    req,
+                    event_tx,
+                    reply_tx,
+                } => {
+                    if !srv_bg.is_alive() {
+                        alive_bg.store(false, Ordering::Release);
+                        let _ = reply_tx.send(Err("Codex side app-server is not alive".into()));
+                        break;
+                    }
+                    let (done_tx, mut done_rx) = oneshot::channel();
+                    srv_bg.active_turns.lock().await.insert(
+                        tid_bg.clone(),
+                        ActiveCodexTurnState {
+                            event_tx,
+                            done_tx: Some(done_tx),
+                            turn_id: None,
+                            accumulated: String::new(),
+                            streamed_any: false,
+                            usage: None,
+                            steps: HashMap::new(),
+                            cancelled: false,
+                        },
+                    );
+
+                    let mut inputs = vec![json!({ "type": "text", "text": req.prompt })];
+                    for path in &req.attachment_paths {
+                        if detect_image_mime(path).is_some() {
+                            inputs.push(json!({
+                                "type": "localImage",
+                                "path": path.to_string_lossy()
+                            }));
+                        }
+                    }
+                    let mut start_params = json!({
+                        "threadId": tid_bg,
+                        "input": inputs,
+                        "approvalPolicy": "never",
+                        "sandboxPolicy": {
+                            "type": "readOnly",
+                            "networkAccess": false
+                        }
+                    });
+                    if let Some(ref m) = req.model {
+                        start_params["model"] = Value::String(m.clone());
+                    }
+                    if let Some(eff) = req.effort.or(default_effort) {
+                        start_params["effort"] = Value::String(effort_cli_slug(eff).to_string());
+                    }
+
+                    match srv_bg.rpc_call("turn/start", start_params).await {
+                        Ok(res) => {
+                            if let Some(turn_id) = res.pointer("/turn/id").and_then(Value::as_str)
+                                && let Some(st) = srv_bg.active_turns.lock().await.get_mut(&tid_bg)
+                            {
+                                st.turn_id = Some(turn_id.to_string());
+                            }
+                        }
+                        Err(err) => {
+                            srv_bg.active_turns.lock().await.remove(&tid_bg);
+                            let _ = reply_tx.send(Err(err));
+                            continue;
+                        }
+                    }
+
+                    let turn_deadline = tokio::time::Instant::now() + req.timeout;
+                    let mut cancel_sent = false;
+                    let mut cancel_deadline: Option<tokio::time::Instant> = None;
+
+                    let outcome = loop {
+                        let dl = match cancel_deadline {
+                            Some(cd) => cd.min(turn_deadline),
+                            None => turn_deadline,
+                        };
+                        let timer = tokio::time::sleep_until(dl);
+                        tokio::pin!(timer);
+
+                        tokio::select! {
+                            biased;
+                            _ = cancel_bg.notified(), if !cancel_sent => {
+                                cancel_sent = true;
+                                srv_bg.interrupt_turn(&tid_bg).await;
+                                cancel_deadline = Some(
+                                    tokio::time::Instant::now() + INTERRUPT_GRACE_TIMEOUT,
+                                );
+                            }
+                            res = &mut done_rx => {
+                                break match res {
+                                    Ok(o) => o,
+                                    Err(_) => Err("Codex side turn channel closed".into()),
+                                };
+                            }
+                            _ = &mut timer => {
+                                let removed = srv_bg.active_turns.lock().await.remove(&tid_bg);
+                                if cancel_sent {
+                                    break Ok(SideTurnOutcome {
+                                        full_text: removed
+                                            .map(|s| s.accumulated)
+                                            .unwrap_or_default(),
+                                        cancelled: true,
+                                        usage: None,
+                                    });
+                                }
+                                srv_bg.interrupt_turn(&tid_bg).await;
+                                break Err(format!(
+                                    "Codex side question timed out after {}s",
+                                    req.timeout.as_secs()
+                                ));
+                            }
+                        }
+                    };
+                    let _ = reply_tx.send(outcome);
+                }
+            }
+        }
+        alive_bg.store(false, Ordering::Release);
+    });
+
+    Ok(WarmSideSessionHandle {
+        meta,
+        cmd_tx,
+        cancel_notify,
+        alive,
+        child_pgid: None,
+        codex_cleanup: Some((server, thread_id)),
+        cleanup_paths: Vec::new(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 3. Antigravity & Universal ACP Warm Side Worker (Zero argv exposure)
+// ---------------------------------------------------------------------------
+
+fn acp_side_spawn_args(cfg: &WarmSideLaunchConfig) -> Vec<String> {
+    if cfg.provider == ProviderKind::Antigravity {
+        vec!["acp".to_string(), "--stdio".to_string()]
+    } else if cfg.provider == ProviderKind::Acp {
+        cfg.acp_spec
+            .as_ref()
+            .map(|s| s.args.clone())
+            .unwrap_or_else(|| vec!["acp".to_string()])
+    } else {
+        acp_spawn_args(cfg.provider, &cfg.executable)
+    }
+}
+
+fn acp_init_supports_fork(init_val: &Value) -> bool {
+    for ptr in [
+        "/agentCapabilities/sessionCapabilities/fork",
+        "/agentCapabilities/session/fork",
+        "/capabilities/session/fork",
+    ] {
+        if let Some(v) = init_val.pointer(ptr)
+            && (v.is_object() || v.as_bool() == Some(true))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn spawn_acp_warm_side_session(
+    cfg: WarmSideLaunchConfig,
+) -> Result<WarmSideSessionHandle, String> {
+    // Serialize Antigravity ACP startup handshakes to avoid OAuth token refresh races.
+    let _agy_guard = if cfg.provider == ProviderKind::Antigravity {
+        Some(AGY_SIDE_STARTUP_LOCK.lock().await)
+    } else {
+        None
+    };
+
+    let spawn_args = acp_side_spawn_args(&cfg);
+    let mut cmd = crate::headless_tokio_command(&cfg.executable);
+    cmd.args(&spawn_args)
+        .current_dir(&cfg.cwd)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    configure_isolated_process_group(&mut cmd);
+    crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+    strip_orbit_secret_env(&mut cmd, false);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "Failed to spawn warm {} ACP side worker: {e}",
+            cfg.provider.display_name()
+        )
+    })?;
+    let pgid = child.id();
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "ACP side worker stdin unavailable".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ACP side worker stdout unavailable".to_string())?;
+    let stderr_task = spawn_bounded_stderr_drain(child.stderr.take());
+    let mut stdout_lines = BufReader::new(stdout).lines();
+
+    let (mut cb_host, mut cb_rx) = AcpCallbackHost::new(cfg.cwd.clone());
+    let mut next_rpc_id = 1i64;
+
+    // 1. ACP initialize advertising strictly read-only client capabilities
+    let init_id = next_rpc_id;
+    next_rpc_id += 1;
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": init_id,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": {
+                    "readTextFile": true,
+                    "writeTextFile": false
+                },
+                "terminal": false
+            },
+            "clientInfo": {
+                "name": "orbit-side-session",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }
+    })
+    .to_string();
+    write_ndjson_line(&mut stdin, &init_req).await?;
+
+    let init_val = match wait_acp_rpc_response(&mut stdout_lines, init_id).await {
+        Ok(v) => v,
+        Err(err) => {
+            if let Some(p) = pgid {
+                terminate_process_group_best_effort(p);
+            }
+            let _ = child.kill().await;
+            stderr_task.abort();
+            return Err(format!("ACP side initialize failed: {err}"));
+        }
+    };
+
+    // 2. Open session via `session/fork` (if advertised & parent sid available) or `session/new`
+    let want_fork = cfg
+        .fork_from_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (session_id, sess_val, strategy, cache_eligible) = if let Some(parent_sid) = want_fork
+        && acp_init_supports_fork(&init_val)
+    {
+        let fork_id = next_rpc_id;
+        next_rpc_id += 1;
+        let fork_req = json!({
+            "jsonrpc": "2.0",
+            "id": fork_id,
+            "method": "session/fork",
+            "params": {
+                "sessionId": parent_sid,
+                "cwd": cfg.cwd.to_string_lossy(),
+                "mcpServers": []
+            }
+        })
+        .to_string();
+        let _ = write_ndjson_line(&mut stdin, &fork_req).await;
+        match wait_acp_rpc_response(&mut stdout_lines, fork_id).await {
+            Ok(val)
+                if val
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|sid| !sid.is_empty() && sid != parent_sid) =>
+            {
+                let sid = val
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                (sid, val, SideQuestionContextStrategy::NativeFork, true)
+            }
+            other => {
+                debug!(
+                    ?other,
+                    "ACP native session/fork unavailable; opening fresh side session"
+                );
+                let (sid, val) = open_fresh_acp_side_session(
+                    &mut stdin,
+                    &mut stdout_lines,
+                    &mut next_rpc_id,
+                    &cfg.cwd,
+                )
+                .await
+                .inspect_err(|_| {
+                    if let Some(p) = pgid {
+                        terminate_process_group_best_effort(p);
+                    }
+                })?;
+                let strat = if cfg.has_parent_agent {
+                    SideQuestionContextStrategy::ContextSnapshot
+                } else {
+                    SideQuestionContextStrategy::WorkspaceOnly
+                };
+                (sid, val, strat, false)
+            }
+        }
+    } else {
+        let (sid, val) =
+            open_fresh_acp_side_session(&mut stdin, &mut stdout_lines, &mut next_rpc_id, &cfg.cwd)
+                .await
+                .inspect_err(|_| {
+                    if let Some(p) = pgid {
+                        terminate_process_group_best_effort(p);
+                    }
+                })?;
+        let strat = if cfg.has_parent_agent {
+            SideQuestionContextStrategy::ContextSnapshot
+        } else {
+            SideQuestionContextStrategy::WorkspaceOnly
+        };
+        (sid, val, strat, false)
+    };
+
+    // 3. Best-effort set `plan` mode & requested model on the side session
+    if let Some(modes) = sess_val
+        .pointer("/modes/availableModes")
+        .and_then(Value::as_array)
+        && modes
+            .iter()
+            .any(|m| m.get("id").and_then(Value::as_str) == Some("plan"))
+    {
+        let mid = next_rpc_id;
+        next_rpc_id += 1;
+        let set_mode = json!({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "method": "session/set_mode",
+            "params": { "sessionId": session_id, "modeId": "plan" }
+        })
+        .to_string();
+        let _ = write_ndjson_line(&mut stdin, &set_mode).await;
+        let _ = wait_acp_rpc_response(&mut stdout_lines, mid).await;
+    }
+
+    if let Some(ref model) = cfg.model
+        && !model.trim().is_empty()
+    {
+        let mid = next_rpc_id;
+        next_rpc_id += 1;
+        let set_model = json!({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "method": "session/set_model",
+            "params": { "sessionId": session_id, "modelId": model }
+        })
+        .to_string();
+        let _ = write_ndjson_line(&mut stdin, &set_model).await;
+        let _ = wait_acp_rpc_response(&mut stdout_lines, mid).await;
+    }
+
+    drop(_agy_guard);
+
+    let effective_model = cfg.model.clone().or_else(|| {
+        sess_val
+            .pointer("/models/currentModelId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+    });
+
+    let meta = WarmSideMetadata {
+        strategy,
+        cache_eligible,
+        effective_provider: cfg.provider,
+        effective_acp_agent_id: cfg.acp_agent_id.clone(),
+        effective_model,
+    };
+
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<WorkerCommand>(4);
+    let cancel_notify = Arc::new(Notify::new());
+    let alive = Arc::new(AtomicBool::new(true));
+
+    let cancel_bg = Arc::clone(&cancel_notify);
+    let alive_bg = Arc::clone(&alive);
+    let cwd_bg = cfg.cwd.clone();
+    let policy_bg = Arc::clone(&cfg.read_only_policy);
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                WorkerCommand::Shutdown => break,
+                WorkerCommand::RunTurn {
+                    req,
+                    event_tx,
+                    reply_tx,
+                } => {
+                    let prompt_id = next_rpc_id;
+                    next_rpc_id += 1;
+                    let mut prompt_blocks = vec![json!({ "type": "text", "text": req.prompt })];
+                    for path in &req.attachment_paths {
+                        if let Some(mime) = detect_image_mime(path)
+                            && let Ok(meta) = std::fs::metadata(path)
+                            && meta.len() as usize <= MAX_INLINE_IMAGE_BYTES
+                            && let Ok(bytes) = std::fs::read(path)
+                        {
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                            prompt_blocks.push(json!({
+                                "type": "image",
+                                "mimeType": mime,
+                                "data": b64
+                            }));
+                        }
+                    }
+                    let frame = json!({
+                        "jsonrpc": "2.0",
+                        "id": prompt_id,
+                        "method": "session/prompt",
+                        "params": {
+                            "sessionId": session_id,
+                            "prompt": prompt_blocks
+                        }
+                    })
+                    .to_string();
+                    if let Err(err) = write_ndjson_line(&mut stdin, &frame).await {
+                        alive_bg.store(false, Ordering::Release);
+                        let _ = reply_tx.send(Err(err));
+                        break;
+                    }
+
+                    let outcome = run_acp_single_turn(
+                        &mut stdin,
+                        &mut stdout_lines,
+                        &mut cb_host,
+                        &mut cb_rx,
+                        &session_id,
+                        prompt_id,
+                        &cwd_bg,
+                        &policy_bg,
+                        &cancel_bg,
+                        &event_tx,
+                        req.timeout,
+                    )
+                    .await;
+                    let fatal = outcome.is_err();
+                    let _ = reply_tx.send(outcome);
+                    if fatal {
+                        alive_bg.store(false, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+        }
+        alive_bg.store(false, Ordering::Release);
+        if let Some(p) = pgid {
+            terminate_process_group_best_effort(p);
+        }
+        let _ = child.kill().await;
+        stderr_task.abort();
+    });
+
+    Ok(WarmSideSessionHandle {
+        meta,
+        cmd_tx,
+        cancel_notify,
+        alive,
+        child_pgid: pgid,
+        codex_cleanup: None,
+        cleanup_paths: cfg.cleanup_paths,
+    })
+}
+
+async fn open_fresh_acp_side_session(
+    stdin: &mut ChildStdin,
+    stdout_lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    next_rpc_id: &mut i64,
+    cwd: &Path,
+) -> Result<(String, Value), String> {
+    let new_id = *next_rpc_id;
+    *next_rpc_id += 1;
+    let new_req = json!({
+        "jsonrpc": "2.0",
+        "id": new_id,
+        "method": "session/new",
+        "params": {
+            "cwd": cwd.to_string_lossy(),
+            "mcpServers": []
+        }
+    })
+    .to_string();
+    write_ndjson_line(stdin, &new_req).await?;
+    let val = wait_acp_rpc_response(stdout_lines, new_id).await?;
+    let sid = val
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "ACP session/new returned empty sessionId".to_string())?
+        .to_string();
+    Ok((sid, val))
+}
+
+async fn wait_acp_rpc_response(
+    stdout_lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    expected_id: i64,
+) -> Result<Value, String> {
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        while let Some(line) = stdout_lines
+            .next_line()
+            .await
+            .map_err(|e| format!("ACP stdout read failed: {e}"))?
+        {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if v.get("id").and_then(Value::as_i64) == Some(expected_id) && v.get("method").is_none()
+            {
+                if let Some(err) = v.get("error") {
+                    let msg = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("ACP RPC error");
+                    return Err(msg.to_string());
+                }
+                return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+            }
+        }
+        Err("ACP side worker exited during handshake".to_string())
+    })
+    .await
+    .map_err(|_| "ACP side handshake timed out".to_string())?
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_acp_single_turn(
+    stdin: &mut ChildStdin,
+    stdout_lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    cb_host: &mut AcpCallbackHost,
+    cb_rx: &mut mpsc::Receiver<String>,
+    session_id: &str,
+    prompt_rpc_id: i64,
+    cwd: &Path,
+    policy: &Arc<dyn SideReadOnlyPolicy>,
+    cancel_notify: &Arc<Notify>,
+    event_tx: &mpsc::UnboundedSender<SideTurnEvent>,
+    timeout: Duration,
+) -> Result<SideTurnOutcome, String> {
+    let mut accumulated = String::new();
+    let mut active_steps: HashMap<String, SideQuestionStepRecord> = HashMap::new();
+    let mut cancelled = false;
+    let mut cancel_deadline: Option<tokio::time::Instant> = None;
+    let turn_deadline = tokio::time::Instant::now() + timeout;
+
+    loop {
+        let dl = match cancel_deadline {
+            Some(cd) => cd.min(turn_deadline),
+            None => turn_deadline,
+        };
+        let sleep_fut = tokio::time::sleep_until(dl);
+        tokio::pin!(sleep_fut);
+
+        tokio::select! {
+            biased;
+            _ = cancel_notify.notified(), if !cancelled => {
+                cancelled = true;
+                let cancel_notif = json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/cancel",
+                    "params": { "sessionId": session_id }
+                }).to_string();
+                let _ = write_ndjson_line(stdin, &cancel_notif).await;
+                cancel_deadline = Some(tokio::time::Instant::now() + INTERRUPT_GRACE_TIMEOUT);
+            }
+            Some(cb_reply) = cb_rx.recv() => {
+                let _ = write_ndjson_line(stdin, &cb_reply).await;
+            }
+            _ = &mut sleep_fut => {
+                if cancelled {
+                    return Ok(SideTurnOutcome {
+                        full_text: accumulated,
+                        cancelled: true,
+                        usage: None,
+                    });
+                }
+                return Err(format!("ACP side question timed out after {}s", timeout.as_secs()));
+            }
+            next = stdout_lines.next_line() => {
+                let line = match next {
+                    Ok(Some(l)) => l,
+                    Ok(None) => {
+                        if cancelled {
+                            return Ok(SideTurnOutcome {
+                                full_text: accumulated,
+                                cancelled: true,
+                                usage: None,
+                            });
+                        }
+                        return Err("ACP side worker exited unexpectedly".to_string());
+                    }
+                    Err(e) => return Err(format!("ACP side worker stdout error: {e}")),
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+
+                // Terminal response to our `session/prompt` request
+                if v.get("id").and_then(Value::as_i64) == Some(prompt_rpc_id)
+                    && v.get("method").is_none()
+                {
+                    if let Some(err) = v.get("error") && !cancelled {
+                        let msg = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("ACP side prompt failed")
+                            .to_string();
+                        return Err(msg);
+                    }
+                    return Ok(SideTurnOutcome {
+                        full_text: accumulated,
+                        cancelled,
+                        usage: None,
+                    });
+                }
+
+                // Incoming server->client RPC requests (`fs/*`, `terminal/*`, `session/request_permission`)
+                if let Some(req_id) = v.get("id")
+                    && let Some(method) = v.get("method").and_then(Value::as_str)
+                {
+                    let params = v.get("params").unwrap_or(&Value::Null);
+                    match method {
+                        "fs/write_text_file" => {
+                            let reason =
+                                "Read-only /btw session: file writes are disabled.".to_string();
+                            let err_resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": JSONRPC_PERMISSION_DENIED,
+                                    "message": reason
+                                }
+                            })
+                            .to_string();
+                            let _ = write_ndjson_line(stdin, &err_resp).await;
+                            let _ = event_tx.send(SideTurnEvent::WriteBlocked(
+                                SideQuestionWriteBlockNotice {
+                                    tool_name: "Write".into(),
+                                    reason,
+                                },
+                            ));
+                        }
+                        "fs/read_text_file" => {
+                            if let Err(reason) = policy.check_tool("Read", params, cwd) {
+                                let err_resp = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": {
+                                        "code": JSONRPC_PERMISSION_DENIED,
+                                        "message": reason
+                                    }
+                                })
+                                .to_string();
+                                let _ = write_ndjson_line(stdin, &err_resp).await;
+                                let _ = event_tx.send(SideTurnEvent::WriteBlocked(
+                                    SideQuestionWriteBlockNotice {
+                                        tool_name: "Read".into(),
+                                        reason,
+                                    },
+                                ));
+                            } else if let AcpCallbackOutcome::Reply(reply) =
+                                cb_host.handle_request(req_id, method, params).await
+                            {
+                                let _ = write_ndjson_line(stdin, &reply).await;
+                            }
+                        }
+                        "session/request_permission" => {
+                            handle_acp_side_permission(
+                                stdin, req_id, params, cwd, policy, event_tx,
+                            )
+                            .await;
+                        }
+                        other if other.starts_with("terminal/") => {
+                            let reason =
+                                "Read-only /btw session: ACP terminal execution is disabled."
+                                    .to_string();
+                            let err_resp = json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": JSONRPC_PERMISSION_DENIED,
+                                    "message": reason
+                                }
+                            })
+                            .to_string();
+                            let _ = write_ndjson_line(stdin, &err_resp).await;
+                            let _ = event_tx.send(SideTurnEvent::WriteBlocked(
+                                SideQuestionWriteBlockNotice {
+                                    tool_name: "Terminal".into(),
+                                    reason,
+                                },
+                            ));
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+
+                // Streaming `session/update` notifications
+                if v.get("method").and_then(Value::as_str) == Some("session/update")
+                    && let Some(update) = v.pointer("/params/update")
+                {
+                    let utype = update
+                        .get("sessionUpdate")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    match utype {
+                        "agent_message_chunk" => {
+                            if let Some(txt) = update
+                                .pointer("/content/text")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                accumulated.push_str(txt);
+                                let _ = event_tx.send(SideTurnEvent::TextDelta(txt.to_string()));
+                            }
+                        }
+                        "agent_thought_chunk" => {
+                            if let Some(txt) = update
+                                .pointer("/content/text")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                let _ =
+                                    event_tx.send(SideTurnEvent::ThinkingDelta(txt.to_string()));
+                            }
+                        }
+                        "tool_call" | "tool_call_update" => {
+                            let step_id = update
+                                .get("toolCallId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("acp_tool")
+                                .to_string();
+                            let title = update
+                                .get("title")
+                                .or_else(|| update.get("kind"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("Tool");
+                            let raw_input = update.get("rawInput").unwrap_or(&Value::Null);
+                            let status = match update
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("in_progress")
+                            {
+                                "completed" => SideQuestionStepStatus::Completed,
+                                "failed" => SideQuestionStepStatus::Failed,
+                                _ => SideQuestionStepStatus::Running,
+                            };
+                            let step =
+                                classify_side_step(title, raw_input, step_id.clone(), status);
+                            let existed = active_steps.contains_key(&step_id);
+                            active_steps.insert(step_id, step.clone());
+                            if existed {
+                                let _ = event_tx.send(SideTurnEvent::StepUpdated(step));
+                            } else {
+                                let _ = event_tx.send(SideTurnEvent::StepStarted(step));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn handle_acp_side_permission(
+    stdin: &mut ChildStdin,
+    req_id: &Value,
+    params: &Value,
+    cwd: &Path,
+    policy: &Arc<dyn SideReadOnlyPolicy>,
+    event_tx: &mpsc::UnboundedSender<SideTurnEvent>,
+) {
+    let tool_kind = params
+        .pointer("/toolCall/kind")
+        .or_else(|| params.pointer("/toolCall/title"))
+        .and_then(Value::as_str)
+        .unwrap_or("tool");
+    let raw_input = params
+        .pointer("/toolCall/rawInput")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let mapped_name = match tool_kind.to_ascii_lowercase().as_str() {
+        "read" => "Read",
+        "search" => "Grep",
+        "fetch" => "WebFetch",
+        "execute" | "shell" => "Bash",
+        "edit" | "write" | "delete" | "move" => "Edit",
+        _ => tool_kind,
+    };
+
+    let options = params
+        .get("options")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let allow_id = options
+        .iter()
+        .find(|o| {
+            matches!(
+                o.get("kind").and_then(Value::as_str),
+                Some("allow_once" | "allow_always")
+            )
+        })
+        .and_then(|o| o.get("optionId").and_then(Value::as_str));
+    let reject_id = options
+        .iter()
+        .find(|o| {
+            matches!(
+                o.get("kind").and_then(Value::as_str),
+                Some("reject_once" | "reject_always")
+            )
+        })
+        .and_then(|o| o.get("optionId").and_then(Value::as_str));
+
+    match policy.check_tool(mapped_name, &raw_input, cwd) {
+        Ok(()) if allow_id.is_some() => {
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "outcome": {
+                        "outcome": "selected",
+                        "optionId": allow_id.unwrap_or("allow_once")
+                    }
+                }
+            })
+            .to_string();
+            let _ = write_ndjson_line(stdin, &resp).await;
+        }
+        Ok(()) => {
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "outcome": { "outcome": "cancelled" } }
+            })
+            .to_string();
+            let _ = write_ndjson_line(stdin, &resp).await;
+        }
+        Err(reason) => {
+            let outcome = if let Some(rid) = reject_id {
+                json!({ "outcome": "selected", "optionId": rid })
+            } else {
+                json!({ "outcome": "cancelled" })
+            };
+            let resp = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "outcome": outcome }
+            })
+            .to_string();
+            let _ = write_ndjson_line(stdin, &resp).await;
+            let _ = event_tx.send(SideTurnEvent::WriteBlocked(SideQuestionWriteBlockNotice {
+                tool_name: mapped_name.to_string(),
+                reason,
+            }));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Pi Warm Side Worker (`pi --mode rpc --no-session`)
+// ---------------------------------------------------------------------------
+
+async fn spawn_pi_warm_side_session(
+    cfg: WarmSideLaunchConfig,
+) -> Result<WarmSideSessionHandle, String> {
+    let mut cmd = crate::headless_tokio_command(&cfg.executable);
+    cmd.args([
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--tools",
+        "read,grep,find,ls",
+    ]);
+    if let Some(ref m) = cfg.model
+        && !m.trim().is_empty()
+    {
+        let validated = validate_cli_model_name(m)?;
+        cmd.args(["--model", &validated]);
+    }
+    cmd.current_dir(&cfg.cwd)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    configure_isolated_process_group(&mut cmd);
+    crate::shell_snapshot::apply_cached_shell_env(&mut cmd);
+    strip_orbit_secret_env(&mut cmd, false);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn warm Pi side worker: {e}"))?;
+    let pgid = child.id();
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Pi side worker stdin unavailable".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Pi side worker stdout unavailable".to_string())?;
+    let stderr_task = spawn_bounded_stderr_drain(child.stderr.take());
+    let mut stdout_lines = BufReader::new(stdout).lines();
+
+    let strategy = if cfg.has_parent_agent {
+        SideQuestionContextStrategy::ContextSnapshot
+    } else {
+        SideQuestionContextStrategy::WorkspaceOnly
+    };
+    let meta = WarmSideMetadata {
+        strategy,
+        cache_eligible: false,
+        effective_provider: ProviderKind::Pi,
+        effective_acp_agent_id: None,
+        effective_model: cfg.model.clone(),
+    };
+
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<WorkerCommand>(4);
+    let cancel_notify = Arc::new(Notify::new());
+    let alive = Arc::new(AtomicBool::new(true));
+
+    let cancel_bg = Arc::clone(&cancel_notify);
+    let alive_bg = Arc::clone(&alive);
+
+    tokio::spawn(async move {
+        let mut req_seq = 1u64;
+        while let Some(cmd) = cmd_rx.recv().await {
+            match cmd {
+                WorkerCommand::Shutdown => break,
+                WorkerCommand::RunTurn {
+                    req,
+                    event_tx,
+                    reply_tx,
+                } => {
+                    req_seq = req_seq.saturating_add(1);
+                    let frame = json!({
+                        "id": format!("side_pi_{req_seq}"),
+                        "type": "prompt",
+                        "message": req.prompt
+                    })
+                    .to_string();
+                    if let Err(err) = write_ndjson_line(&mut stdin, &frame).await {
+                        alive_bg.store(false, Ordering::Release);
+                        let _ = reply_tx.send(Err(err));
+                        break;
+                    }
+
+                    let outcome = run_pi_single_turn(
+                        &mut stdin,
+                        &mut stdout_lines,
+                        &cancel_bg,
+                        &event_tx,
+                        req.timeout,
+                    )
+                    .await;
+                    let fatal = outcome.is_err();
+                    let _ = reply_tx.send(outcome);
+                    if fatal {
+                        alive_bg.store(false, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+        }
+        alive_bg.store(false, Ordering::Release);
+        if let Some(p) = pgid {
+            terminate_process_group_best_effort(p);
+        }
+        let _ = child.kill().await;
+        stderr_task.abort();
+    });
+
+    Ok(WarmSideSessionHandle {
+        meta,
+        cmd_tx,
+        cancel_notify,
+        alive,
+        child_pgid: pgid,
+        codex_cleanup: None,
+        cleanup_paths: cfg.cleanup_paths,
+    })
+}
+
+async fn run_pi_single_turn(
+    stdin: &mut ChildStdin,
+    stdout_lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    cancel_notify: &Arc<Notify>,
+    event_tx: &mpsc::UnboundedSender<SideTurnEvent>,
+    timeout: Duration,
+) -> Result<SideTurnOutcome, String> {
+    let mut accumulated = String::new();
+    let mut cancelled = false;
+    let mut cancel_deadline: Option<tokio::time::Instant> = None;
+    let turn_deadline = tokio::time::Instant::now() + timeout;
+
+    loop {
+        let dl = match cancel_deadline {
+            Some(cd) => cd.min(turn_deadline),
+            None => turn_deadline,
+        };
+        let sleep_fut = tokio::time::sleep_until(dl);
+        tokio::pin!(sleep_fut);
+
+        tokio::select! {
+            biased;
+            _ = cancel_notify.notified(), if !cancelled => {
+                cancelled = true;
+                let abort_frame = json!({ "type": "abort" }).to_string();
+                let _ = write_ndjson_line(stdin, &abort_frame).await;
+                cancel_deadline = Some(tokio::time::Instant::now() + INTERRUPT_GRACE_TIMEOUT);
+            }
+            _ = &mut sleep_fut => {
+                if cancelled {
+                    return Ok(SideTurnOutcome {
+                        full_text: accumulated,
+                        cancelled: true,
+                        usage: None,
+                    });
+                }
+                return Err(format!("Pi side question timed out after {}s", timeout.as_secs()));
+            }
+            next = stdout_lines.next_line() => {
+                let line = match next {
+                    Ok(Some(l)) => l,
+                    Ok(None) => {
+                        if cancelled {
+                            return Ok(SideTurnOutcome {
+                                full_text: accumulated,
+                                cancelled: true,
+                                usage: None,
+                            });
+                        }
+                        return Err("Pi side worker exited unexpectedly".to_string());
+                    }
+                    Err(e) => return Err(format!("Pi side worker stdout error: {e}")),
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+                match kind {
+                    "message_update" => {
+                        let ev_type = v
+                            .pointer("/assistantMessageEvent/type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if ev_type == "text_delta"
+                            && let Some(delta) = v
+                                .pointer("/assistantMessageEvent/delta")
+                                .and_then(Value::as_str)
+                            && !delta.is_empty()
+                        {
+                            accumulated.push_str(delta);
+                            let _ = event_tx.send(SideTurnEvent::TextDelta(delta.to_string()));
+                        } else if ev_type == "thinking_delta"
+                            && let Some(delta) = v
+                                .pointer("/assistantMessageEvent/delta")
+                                .and_then(Value::as_str)
+                            && !delta.is_empty()
+                        {
+                            let _ = event_tx.send(SideTurnEvent::ThinkingDelta(delta.to_string()));
+                        }
+                    }
+                    "tool_execution_start" => {
+                        let step_id = v
+                            .get("toolCallId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pi_tool")
+                            .to_string();
+                        let name = v.get("toolName").and_then(Value::as_str).unwrap_or("Tool");
+                        let args = v.get("args").unwrap_or(&Value::Null);
+                        let step = classify_side_step(
+                            name,
+                            args,
+                            step_id,
+                            SideQuestionStepStatus::Running,
+                        );
+                        let _ = event_tx.send(SideTurnEvent::StepStarted(step));
+                    }
+                    "tool_execution_end" => {
+                        let step_id = v
+                            .get("toolCallId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pi_tool")
+                            .to_string();
+                        let name = v.get("toolName").and_then(Value::as_str).unwrap_or("Tool");
+                        let is_err = v.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                        let status = if is_err {
+                            SideQuestionStepStatus::Failed
+                        } else {
+                            SideQuestionStepStatus::Completed
+                        };
+                        let step = classify_side_step(name, &Value::Null, step_id, status);
+                        let _ = event_tx.send(SideTurnEvent::StepUpdated(step));
+                    }
+                    "agent_end" => {
+                        return Ok(SideTurnOutcome {
+                            full_text: accumulated,
+                            cancelled,
+                            usage: None,
+                        });
+                    }
+                    "response"
+                        if !cancelled
+                            && v.get("success").and_then(Value::as_bool) == Some(false) =>
+                    {
+                        let msg = v
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Pi side request failed")
+                            .to_string();
+                        return Err(msg);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_cfg(fork_sid: Option<&str>) -> WarmSideLaunchConfig {
+        WarmSideLaunchConfig {
+            provider: ProviderKind::ClaudeCode,
+            acp_agent_id: None,
+            acp_spec: None,
+            executable: PathBuf::from("/usr/local/bin/claude"),
+            cwd: PathBuf::from("/tmp/repo"),
+            extra_dirs: vec![PathBuf::from("/tmp/shared")],
+            model: Some("claude-sonnet-4-6".into()),
+            effort: Some(ReasoningEffort::Medium),
+            fast_mode: true,
+            fork_from_session_id: fork_sid.map(ToOwned::to_owned),
+            claude_mcp_config_path: Some(PathBuf::from("/tmp/claude-mcp.json")),
+            cleanup_paths: Vec::new(),
+            has_parent_agent: true,
+            read_only_policy: Arc::new(DefaultSideReadOnlyPolicy),
+        }
+    }
+
+    #[test]
+    fn claude_side_args_preserve_prompt_cache_prefix_and_no_session_persistence() {
+        let cfg = sample_cfg(Some("sess_parent_123"));
+        let args = build_claude_side_worker_args(&cfg, true).expect("build args");
+        assert!(args.contains(&"--resume=sess_parent_123".to_string()));
+        assert!(args.contains(&"--fork-session".to_string()));
+        assert!(args.contains(&"--no-session-persistence".to_string()));
+        assert!(args.contains(&"--permission-prompt-tool".to_string()));
+        assert!(args.contains(&"--mcp-config".to_string()));
+        assert!(
+            !args.contains(&"--tools".to_string()),
+            "Must NOT pass --tools \"\" which invalidates Anthropic Prompt Cache tool prefix"
+        );
+        assert!(
+            !args.contains(&"--append-system-prompt".to_string()),
+            "Must NOT mutate system prompt which invalidates Anthropic Prompt Cache prefix"
+        );
+    }
+
+    #[test]
+    fn codex_ephemeral_fork_params_enforce_read_only_and_ephemeral() {
+        let params = build_codex_ephemeral_fork_params(
+            "thr_parent_99",
+            Path::new("/tmp/repo"),
+            Some("gpt-5.4"),
+            true,
+        );
+        assert_eq!(params["threadId"], "thr_parent_99");
+        assert_eq!(params["ephemeral"], true);
+        assert_eq!(params["excludeTurns"], true);
+        assert_eq!(params["sandbox"], "read-only");
+        assert_eq!(params["approvalPolicy"], "never");
+        assert_eq!(params["serviceTier"], "fast");
+    }
+
+    #[test]
+    fn default_read_only_policy_allows_reads_and_blocks_writes_and_secrets() {
+        let policy = DefaultSideReadOnlyPolicy;
+        let cwd = Path::new("/tmp/repo");
+        assert!(
+            policy
+                .check_tool("Read", &json!({ "file_path": "src/main.rs" }), cwd)
+                .is_ok()
+        );
+        assert!(
+            policy
+                .check_tool("Grep", &json!({ "pattern": "ask_side_question" }), cwd)
+                .is_ok()
+        );
+        assert!(
+            policy
+                .check_tool(
+                    "mcp__orbit__workspace_board",
+                    &json!({ "action": "read" }),
+                    cwd
+                )
+                .is_ok()
+        );
+        assert!(
+            policy
+                .check_tool(
+                    "mcp__orbit__workspace_board",
+                    &json!({ "action": "update", "content": "x" }),
+                    cwd
+                )
+                .is_err()
+        );
+        assert!(
+            policy
+                .check_tool("Read", &json!({ "file_path": "/home/user/.env" }), cwd)
+                .is_err()
+        );
+        assert!(
+            policy
+                .check_tool("Edit", &json!({ "file_path": "src/main.rs" }), cwd)
+                .is_err()
+        );
+        assert!(
+            policy
+                .check_tool("Bash", &json!({ "command": "rm -rf ." }), cwd)
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_kill_pgid_args_always_include_option_terminator() {
+        assert_eq!(build_unix_kill_pgid_args(0, "TERM"), None);
+        assert_eq!(build_unix_kill_pgid_args(1, "TERM"), None);
+        assert_eq!(
+            build_unix_kill_pgid_args(123456, "TERM"),
+            Some([
+                "-s".to_string(),
+                "TERM".to_string(),
+                "--".to_string(),
+                "-123456".to_string()
+            ])
+        );
+    }
+}

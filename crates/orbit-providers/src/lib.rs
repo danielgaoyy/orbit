@@ -18,6 +18,7 @@ pub mod plan_approval;
 pub mod readiness;
 pub mod shell_snapshot;
 pub mod side_question;
+pub mod side_session;
 
 use std::collections::{HashMap, HashSet};
 use std::env;

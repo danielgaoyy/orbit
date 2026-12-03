@@ -13,6 +13,9 @@ export interface ConversationComposerProps {
   onChange: (next: string) => void;
   onSubmit: () => void;
   onInterrupt?: () => void;
+  onEscapeWhenIdle?: () => void;
+  onPasteFiles?: (files: FileList) => void;
+  allowSubmitWhenEmpty?: boolean;
   isBusy?: boolean;
   enterToSend?: boolean;
   placeholder?: string;
@@ -35,6 +38,9 @@ export const ConversationComposer = memo(function ConversationComposer({
   onChange,
   onSubmit,
   onInterrupt,
+  onEscapeWhenIdle,
+  onPasteFiles,
+  allowSubmitWhenEmpty = false,
   isBusy = false,
   enterToSend = true,
   placeholder,
@@ -124,7 +130,7 @@ export const ConversationComposer = memo(function ConversationComposer({
     el.style.overflowY = measured > maxHeight ? "auto" : "hidden";
   }, [value, minHeight, maxHeight, widthTick, typographyKey]);
 
-  const canSend = value.trim().length > 0 && !isBusy;
+  const canSend = (value.trim().length > 0 || allowSubmitWhenEmpty) && !isBusy;
   const showStop = isBusy && Boolean(onInterrupt) && !canSend;
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -153,6 +159,13 @@ export const ConversationComposer = memo(function ConversationComposer({
       } else {
         lastEscTimeRef.current = now;
       }
+      return;
+    }
+
+    if (e.key === "Escape" && !isBusy && value.trim().length === 0 && onEscapeWhenIdle) {
+      e.preventDefault();
+      textareaRef.current?.blur();
+      onEscapeWhenIdle();
       return;
     }
 
@@ -235,6 +248,12 @@ export const ConversationComposer = memo(function ConversationComposer({
             }}
             {...ime.compositionProps}
             onKeyDown={handleKeyDown}
+            onPaste={(e) => {
+              if (onPasteFiles && e.clipboardData?.files && e.clipboardData.files.length > 0) {
+                e.preventDefault();
+                onPasteFiles(e.clipboardData.files);
+              }
+            }}
             placeholder={effectivePlaceholder}
             style={{ minHeight: `${minHeight}px`, maxHeight: `${maxHeight}px` }}
             className={cn(

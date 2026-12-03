@@ -36,9 +36,10 @@ use orbit_client_core::app_core::{
     ClientThreadPref, CoreEventSubscriber, CoreNotification, CreateAgentRequest, FleetOverviewView,
     GitReviewView, GuardianConfigSnapshotView, HostCardView, HostDetailView,
     ImChannelTestResultView, ImChannelsSnapshotView, ImportManagedSkillRequest,
-    ManagedSkillContentView, OrbitAppCore, PushDevicesSnapshotView, PushTestResultView,
-    RegisterPushDeviceRequest, RewindAgentResultView, SideQuestionStreamEvent, SubscribeOptions,
-    UpdatePushPreferencesRequest, UpsertImChannelRequest, UpsertManagedSkillRequest,
+    ManagedSkillContentView, OrbitAppCore, PromoteSideQuestionRequest, PushDevicesSnapshotView,
+    PushTestResultView, RegisterPushDeviceRequest, RewindAgentResultView, SideQuestionStreamEvent,
+    SideQuestionThreadView, SubscribeOptions, UpdatePushPreferencesRequest, UpsertImChannelRequest,
+    UpsertManagedSkillRequest, WarmSideSessionRequest, WarmSideSessionResultView,
     WorkspaceFileView,
 };
 use orbit_client_core::catalog::ResolvedModelSelectionView;
@@ -84,7 +85,7 @@ use orbit_protocol::{
     AcpAgentAvailability, AcpAgentSpec, AcpProbeResult, ActiveTurnBehavior, AgentProfile,
     ArtifactDetail, ArtifactSummary, AuditChainVerification, ConditionalTimerRecord,
     ContextOccupancyBreakdown, EventTriggerDelivery, ExternalMcpServerRecord, FimConfig,
-    GitCommitResult, GitConflictListResult, GitConflictResolution, GitCreatePrResult,
+    ForkTarget, GitCommitResult, GitConflictListResult, GitConflictResolution, GitCreatePrResult,
     GitGeneratedCommitMessage, GitMutationOutcome, GitPrStatus, GitPushResult,
     GitRebaseActionResult, GitRebaseStatus, GitResolveConflictResult, GitStashListResult,
     GitStashMutationResult, GuardianPolicyConfig, HookExecutionRecord, HookScope, InlineEditInput,
@@ -95,11 +96,11 @@ use orbit_protocol::{
     OrbitPluginUiSlot, OrbitPluginUiSpec, OrchestrationConfig, PermissionRuleRecord,
     PrPatrolReport, ProjectMemoryItem, ProjectMemorySearchHit, PromptBadge, ProviderKind,
     ProviderModelCatalog, ProviderSubagentEvent, ReasoningEffort, ResolvePermissionsBatchResult,
-    SandboxPolicy, ScheduleRunRecord, ScheduleTarget, SessionMode, SkillWriteScope, TimerCondition,
-    UpsertPermissionRuleInput, UsageInsightsSnapshot, VoiceApprovalSafety, VoiceConfig,
-    VoiceConfigState, VoiceSpeechResult, VoiceTranscriptionResult, WorkspaceBoardSnapshot,
-    WorkspaceEventRecord, WorkspaceIsolation, WorktreeCreateMode, WorktreeHandoffOutcome,
-    WorktreeHandoffPreview,
+    SandboxPolicy, ScheduleRunRecord, ScheduleTarget, SessionMode, SideQuestionAttachment,
+    SideQuestionQuote, SkillWriteScope, TimerCondition, UpsertPermissionRuleInput,
+    UsageInsightsSnapshot, VoiceApprovalSafety, VoiceConfig, VoiceConfigState, VoiceSpeechResult,
+    VoiceTranscriptionResult, WorkspaceBoardSnapshot, WorkspaceEventRecord, WorkspaceIsolation,
+    WorktreeCreateMode, WorktreeHandoffOutcome, WorktreeHandoffPreview,
 };
 use orbit_providers::{
     ProviderReadinessInfo, SideQuestionSpec,
@@ -4115,11 +4116,19 @@ async fn ask_side_question(
     agent_id: Option<String>,
     cwd: String,
     provider: ProviderKind,
+    acp_agent_id: Option<String>,
     model: Option<String>,
+    effort: Option<ReasoningEffort>,
+    fast_mode: Option<bool>,
     question: String,
-    context_summary: String,
+    context_summary: Option<String>,
+    attachments: Option<Vec<SideQuestionAttachment>>,
+    quotes: Option<Vec<SideQuestionQuote>>,
+    force_fresh_fork: Option<bool>,
+    entry_id: Option<String>,
     on_event: Channel<SideQuestionStreamEvent>,
 ) -> Result<String, String> {
+    let context_summary = context_summary.unwrap_or_default();
     let is_local = state.core.is_local_host(&host_id);
     let fallback_payload = is_local.then(|| {
         (
@@ -4139,9 +4148,16 @@ async fn ask_side_question(
                 agent_id,
                 cwd,
                 provider,
+                acp_agent_id,
                 model,
+                effort,
+                fast_mode,
                 question,
                 context_summary,
+                attachments: attachments.unwrap_or_default(),
+                quotes: quotes.unwrap_or_default(),
+                force_fresh_fork: force_fresh_fork.unwrap_or(false),
+                entry_id,
             },
             ev_tx,
         )
@@ -4206,15 +4222,28 @@ async fn ask_side_question(
 
                 let _ = forward.await;
                 let done_ev = match result {
-                    Ok(full_text) => SideQuestionStreamEvent::Done {
-                        request_id: req_id_bg,
-                        full_text,
-                        error: None,
-                    },
+                    Ok(full_text) => {
+                        let blocks = if full_text.trim().is_empty() {
+                            Vec::new()
+                        } else {
+                            parse_markdown_blocks(&full_text, false)
+                        };
+                        SideQuestionStreamEvent::Done {
+                            request_id: req_id_bg,
+                            full_text,
+                            error: None,
+                            cancelled: false,
+                            usage: None,
+                            blocks,
+                        }
+                    }
                     Err(err) => SideQuestionStreamEvent::Done {
                         request_id: req_id_bg,
                         full_text: String::new(),
                         error: Some(err),
+                        cancelled: false,
+                        usage: None,
+                        blocks: Vec::new(),
                     },
                 };
                 let _ = on_event.send(done_ev);
@@ -4222,6 +4251,104 @@ async fn ask_side_question(
             Ok(req_id)
         }
     }
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn warm_side_session(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    agent_id: Option<String>,
+    cwd: String,
+    provider: ProviderKind,
+    acp_agent_id: Option<String>,
+    model: Option<String>,
+    effort: Option<ReasoningEffort>,
+    fast_mode: Option<bool>,
+) -> Result<WarmSideSessionResultView, String> {
+    state
+        .core
+        .warm_side_session_on_host(WarmSideSessionRequest {
+            host_id,
+            agent_id,
+            cwd,
+            provider,
+            acp_agent_id,
+            model,
+            effort,
+            fast_mode,
+        })
+        .await
+}
+
+#[tauri::command]
+async fn cancel_side_question(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    request_id: String,
+) -> Result<(), String> {
+    state
+        .core
+        .cancel_side_question_on_host(&host_id, &request_id)
+        .await
+}
+
+#[tauri::command]
+async fn get_side_question_thread(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    agent_id: Option<String>,
+    cwd: String,
+) -> Result<Option<SideQuestionThreadView>, String> {
+    state
+        .core
+        .get_side_question_thread_on_host(&host_id, agent_id, cwd)
+        .await
+}
+
+#[tauri::command]
+async fn reset_side_question_thread(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    agent_id: Option<String>,
+    cwd: String,
+    clear_history: bool,
+) -> Result<(), String> {
+    state
+        .core
+        .reset_side_question_thread_on_host(&host_id, agent_id, cwd, clear_history)
+        .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn promote_side_question_to_session(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    agent_id: Option<String>,
+    cwd: String,
+    worktree: Option<bool>,
+    branch: Option<String>,
+    base_ref: Option<String>,
+    title: Option<String>,
+    initial_prompt: Option<String>,
+) -> Result<ForkAgentResultView, String> {
+    let target = if worktree.unwrap_or(false) || branch.is_some() || base_ref.is_some() {
+        ForkTarget::NewWorktree { branch, base_ref }
+    } else {
+        ForkTarget::SameDirectory
+    };
+    state
+        .core
+        .promote_side_question_to_session_on_host(PromoteSideQuestionRequest {
+            host_id,
+            agent_id,
+            cwd,
+            target,
+            title,
+            initial_prompt,
+        })
+        .await
 }
 
 #[tauri::command]
@@ -5690,6 +5817,11 @@ pub fn run() {
             select_best_of_n_winner,
             highlight_workspace_code,
             ask_side_question,
+            warm_side_session,
+            cancel_side_question,
+            get_side_question_thread,
+            reset_side_question_thread,
+            promote_side_question_to_session,
             render_diagram,
             parse_markdown_preview,
             open_browser_popout_window,

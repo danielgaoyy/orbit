@@ -596,6 +596,44 @@ export function promoteDraftSidePanelScope(
     };
     delete nextSideQuestionDrafts[draftKey];
   }
+  let nextSideQuestionMeta = s.sideQuestionMetaByScope;
+  if (s.sideQuestionMetaByScope[draftKey] && !s.sideQuestionMetaByScope[targetKey]) {
+    nextSideQuestionMeta = {
+      ...s.sideQuestionMetaByScope,
+      [targetKey]: s.sideQuestionMetaByScope[draftKey],
+    };
+    delete nextSideQuestionMeta[draftKey];
+  }
+  let nextSideQuestionOverrides = s.sideQuestionModelOverrideByScope;
+  if (
+    s.sideQuestionModelOverrideByScope[draftKey] !== undefined &&
+    s.sideQuestionModelOverrideByScope[targetKey] === undefined
+  ) {
+    nextSideQuestionOverrides = {
+      ...s.sideQuestionModelOverrideByScope,
+      [targetKey]: s.sideQuestionModelOverrideByScope[draftKey],
+    };
+    delete nextSideQuestionOverrides[draftKey];
+  }
+  let nextSideQuestionQuotes = s.sideQuestionQuotesByScope;
+  if (s.sideQuestionQuotesByScope[draftKey]?.length && !s.sideQuestionQuotesByScope[targetKey]?.length) {
+    nextSideQuestionQuotes = {
+      ...s.sideQuestionQuotesByScope,
+      [targetKey]: s.sideQuestionQuotesByScope[draftKey],
+    };
+    delete nextSideQuestionQuotes[draftKey];
+  }
+  let nextSideQuestionAttachments = s.sideQuestionAttachmentsByScope;
+  if (
+    s.sideQuestionAttachmentsByScope[draftKey]?.length &&
+    !s.sideQuestionAttachmentsByScope[targetKey]?.length
+  ) {
+    nextSideQuestionAttachments = {
+      ...s.sideQuestionAttachmentsByScope,
+      [targetKey]: s.sideQuestionAttachmentsByScope[draftKey],
+    };
+    delete nextSideQuestionAttachments[draftKey];
+  }
 
   void now;
   return {
@@ -608,6 +646,10 @@ export function promoteDraftSidePanelScope(
     sidePanelClosedTabs: promotedClosed,
     sideQuestionsByScope: nextSideQuestionsByScope,
     sideQuestionDrafts: nextSideQuestionDrafts,
+    sideQuestionMetaByScope: nextSideQuestionMeta,
+    sideQuestionModelOverrideByScope: nextSideQuestionOverrides,
+    sideQuestionQuotesByScope: nextSideQuestionQuotes,
+    sideQuestionAttachmentsByScope: nextSideQuestionAttachments,
   };
 }
 

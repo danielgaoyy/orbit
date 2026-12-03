@@ -23,10 +23,24 @@ pub(crate) struct OhosAskSideQuestionPayload {
     pub(crate) cwd: String,
     pub(crate) provider: String,
     #[serde(default)]
+    pub(crate) acp_agent_id: Option<String>,
+    #[serde(default)]
     pub(crate) model: Option<String>,
+    #[serde(default)]
+    pub(crate) effort: Option<String>,
+    #[serde(default)]
+    pub(crate) fast_mode: Option<bool>,
     pub(crate) question: String,
     #[serde(default)]
     pub(crate) context_summary: Option<String>,
+    #[serde(default)]
+    pub(crate) attachments: Vec<orbit_protocol::SideQuestionAttachment>,
+    #[serde(default)]
+    pub(crate) quotes: Vec<orbit_protocol::SideQuestionQuote>,
+    #[serde(default)]
+    pub(crate) force_fresh_fork: bool,
+    #[serde(default)]
+    pub(crate) entry_id: Option<String>,
 }
 
 fn default_true_bool() -> bool {
@@ -174,6 +188,23 @@ pub(crate) struct OhosCreateWorkspaceV2Payload {
     pub(crate) base_ref: Option<String>,
     #[serde(default)]
     pub(crate) pr_number: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct OhosWarmSideSessionPayload {
+    pub(crate) host_id: String,
+    #[serde(default)]
+    pub(crate) agent_id: Option<String>,
+    pub(crate) cwd: String,
+    pub(crate) provider: String,
+    #[serde(default)]
+    pub(crate) acp_agent_id: Option<String>,
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    #[serde(default)]
+    pub(crate) effort: Option<String>,
+    #[serde(default)]
+    pub(crate) fast_mode: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

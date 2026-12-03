@@ -140,6 +140,8 @@ pub struct HostCardView {
     #[serde(default)]
     pub composer_draft_sync_supported: bool,
     #[serde(default)]
+    pub supports_rich_side_sessions: bool,
+    #[serde(default)]
     pub is_local: bool,
     #[serde(default = "default_true")]
     pub mesh_participate: bool,
@@ -175,6 +177,7 @@ impl Default for HostCardView {
             supports_safe_queue_flush: false,
             board_cas_supported: false,
             composer_draft_sync_supported: false,
+            supports_rich_side_sessions: false,
             is_local: false,
             mesh_participate: true,
         }
@@ -551,10 +554,183 @@ pub struct AskSideQuestionRequest {
     pub cwd: String,
     pub provider: ProviderKind,
     #[serde(default)]
+    pub acp_agent_id: Option<String>,
+    #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub fast_mode: Option<bool>,
     pub question: String,
     #[serde(default)]
     pub context_summary: String,
+    #[serde(default)]
+    pub attachments: Vec<SideQuestionAttachment>,
+    #[serde(default)]
+    pub quotes: Vec<SideQuestionQuote>,
+    #[serde(default)]
+    pub force_fresh_fork: bool,
+    #[serde(default)]
+    pub entry_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WarmSideSessionRequest {
+    pub host_id: String,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    pub cwd: String,
+    pub provider: ProviderKind,
+    #[serde(default)]
+    pub acp_agent_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub fast_mode: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WarmSideSessionResultView {
+    pub scope_key: String,
+    pub strategy: SideQuestionContextStrategy,
+    pub synced_parent_seq: u64,
+    pub warm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromoteSideQuestionRequest {
+    pub host_id: String,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    pub cwd: String,
+    #[serde(default)]
+    pub target: ForkTarget,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub initial_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SideQuestionEntryView {
+    pub entry_id: String,
+    pub seq: u64,
+    pub question: String,
+    #[serde(default)]
+    pub attachments: Vec<SideQuestionAttachment>,
+    #[serde(default)]
+    pub quotes: Vec<SideQuestionQuote>,
+    #[serde(default)]
+    pub answer: String,
+    #[serde(default)]
+    pub blocks: Vec<RichBlockView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default)]
+    pub steps: Vec<SideQuestionStepRecord>,
+    #[serde(default)]
+    pub write_blocks: Vec<SideQuestionWriteBlockNotice>,
+    #[serde(default)]
+    pub status: SideQuestionEntryStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub provider: ProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent_id: Option<String>,
+    pub provider_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub strategy: SideQuestionContextStrategy,
+    #[serde(default)]
+    pub synced_parent_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<SideQuestionUsage>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SideQuestionThreadView {
+    pub side_thread_id: String,
+    pub scope_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_agent_id: Option<String>,
+    pub cwd: String,
+    pub provider: ProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ReasoningEffort>,
+    #[serde(default)]
+    pub strategy: SideQuestionContextStrategy,
+    #[serde(default)]
+    pub synced_parent_seq: u64,
+    #[serde(default)]
+    pub parent_latest_seq: u64,
+    #[serde(default)]
+    pub warm: bool,
+    #[serde(default)]
+    pub entries: Vec<SideQuestionEntryView>,
+    pub updated_at_ms: i64,
+}
+
+pub fn project_side_question_thread(snap: SideQuestionThreadSnapshot) -> SideQuestionThreadView {
+    let entries = snap
+        .entries
+        .into_iter()
+        .map(|e| {
+            let streaming = e.status == SideQuestionEntryStatus::Streaming;
+            let blocks = if e.answer.trim().is_empty() {
+                Vec::new()
+            } else {
+                parse_markdown_blocks(&e.answer, streaming)
+            };
+            SideQuestionEntryView {
+                entry_id: e.entry_id,
+                seq: e.seq,
+                question: e.question,
+                attachments: e.attachments,
+                quotes: e.quotes,
+                answer: e.answer,
+                blocks,
+                thinking: e.thinking,
+                steps: e.steps,
+                write_blocks: e.write_blocks,
+                status: e.status,
+                error: e.error,
+                provider: e.provider,
+                acp_agent_id: e.acp_agent_id,
+                provider_label: e.provider_label,
+                model: e.model,
+                strategy: e.strategy,
+                synced_parent_seq: e.synced_parent_seq,
+                usage: e.usage,
+                created_at_ms: e.created_at_ms,
+                updated_at_ms: e.updated_at_ms,
+            }
+        })
+        .collect();
+    SideQuestionThreadView {
+        side_thread_id: snap.side_thread_id,
+        scope_key: snap.scope_key,
+        parent_agent_id: snap.parent_agent_id,
+        cwd: snap.cwd,
+        provider: snap.provider,
+        acp_agent_id: snap.acp_agent_id,
+        model: snap.model,
+        effort: snap.effort,
+        strategy: snap.strategy,
+        synced_parent_seq: snap.synced_parent_seq,
+        parent_latest_seq: snap.parent_latest_seq,
+        warm: snap.warm,
+        entries,
+        updated_at_ms: snap.updated_at_ms,
+    }
 }
 
 pub(crate) fn collapse_forward_slashes(raw: &str) -> String {

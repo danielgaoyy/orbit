@@ -25,11 +25,28 @@ struct SideQuestionSheet: View {
             .toolbar {
                 if !store.activeSideQuestions.isEmpty {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button("Clear") {
-                            store.clearSideQuestions()
+                        HStack(spacing: 12) {
+                            Button("Clear") {
+                                store.clearSideQuestions()
+                            }
+                            .font(OrbitTypography.meta(.medium))
+                            .foregroundStyle(palette.fgSecondary)
+
+                            Menu {
+                                Button("Same Directory") {
+                                    dismiss()
+                                    store.promoteSideQuestionToSession(worktree: false)
+                                }
+                                Button("New Git Worktree") {
+                                    dismiss()
+                                    store.promoteSideQuestionToSession(worktree: true)
+                                }
+                            } label: {
+                                Label("Promote", systemImage: "arrow.up.right.square")
+                                    .font(OrbitTypography.meta(.medium))
+                                    .foregroundStyle(palette.primary)
+                            }
                         }
-                        .font(OrbitTypography.meta(.medium))
-                        .foregroundStyle(palette.fgSecondary)
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -93,6 +110,7 @@ struct SideQuestionPanel: View {
         .background(palette.canvas.ignoresSafeArea())
         .onAppear {
             draftInput = store.sideQuestionDraft(for: store.activeSideQuestionScopeKey)
+            store.hydrateAndWarmSideQuestion()
         }
         .onChange(of: draftInput) { val in
             store.setSideQuestionDraft(val, for: store.activeSideQuestionScopeKey)
@@ -171,6 +189,30 @@ struct SideQuestionPanel: View {
 
             OrbitHairline()
 
+            if !entry.steps.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(entry.steps) { step in
+                        HStack(spacing: 6) {
+                            if step.status == "running" {
+                                OrbitSpinnerRingView(color: palette.accentSky, size: 10)
+                            } else if step.status == "failed" {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(palette.danger)
+                            } else {
+                                Image(systemName: step.status == "blocked" ? "shield.slash" : "checkmark.circle")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(step.status == "blocked" ? palette.warning : palette.fgMuted)
+                            }
+                            Text(step.label)
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.fgSecondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+
             if !entry.answer.isEmpty {
                 let blocks = parseMarkdownPreview(markdown: entry.answer, streaming: entry.isStreaming)
                 RichMarkdownView(
@@ -196,6 +238,36 @@ struct SideQuestionPanel: View {
                         .foregroundStyle(palette.fgMuted)
                 }
                 .padding(.vertical, 4)
+            }
+
+            if !entry.writeBlocks.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "shield.lefthalf.filled")
+                            .font(.system(size: 12))
+                            .foregroundStyle(palette.warning)
+                        Text(entry.writeBlocks.joined(separator: " · "))
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgSecondary)
+                    }
+                    Button {
+                        store.promoteSideQuestionToSession(worktree: false)
+                    } label: {
+                        Label("Promote to Session to Edit", systemImage: "arrow.up.right")
+                            .font(OrbitTypography.meta(.semibold))
+                            .foregroundStyle(palette.primary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(8)
+                .background(palette.subtleFill)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            if entry.isCancelled {
+                Text("Stopped")
+                    .font(OrbitTypography.meta(.regular))
+                    .foregroundStyle(palette.fgMuted)
             }
 
             if let err = entry.error, !err.isEmpty {
@@ -248,7 +320,8 @@ struct SideQuestionPanel: View {
     }
 
     private var inputBar: some View {
-        let canSend = !draftInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let isStreaming = entries.contains(where: { $0.isStreaming })
+        let canSend = !draftInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isStreaming
         return HStack(spacing: OrbitSpacing.sm) {
             TextField("Ask a read-only side question…", text: $draftInput, axis: .vertical)
                 .lineLimit(1...4)
@@ -259,23 +332,39 @@ struct SideQuestionPanel: View {
                 .background(palette.subtleFill)
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 
-            Button {
-                let q = draftInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !q.isEmpty else { return }
-                draftInput = ""
-                store.submitSideQuestion(q)
-            } label: {
-                ZStack {
-                    Circle()
-                        .fill(canSend ? palette.primary : palette.subtleFill)
-                        .frame(width: 34, height: 34)
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(canSend ? palette.onPrimary : palette.fgMuted)
+            if isStreaming {
+                Button {
+                    store.cancelSideQuestion()
+                } label: {
+                    ZStack {
+                        Circle()
+                            .fill(palette.subtleFill)
+                            .frame(width: 34, height: 34)
+                        RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                            .fill(palette.danger)
+                            .frame(width: 11, height: 11)
+                    }
                 }
+                .buttonStyle(.plain)
+            } else {
+                Button {
+                    let q = draftInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !q.isEmpty else { return }
+                    draftInput = ""
+                    store.submitSideQuestion(q)
+                } label: {
+                    ZStack {
+                        Circle()
+                            .fill(canSend ? palette.primary : palette.subtleFill)
+                            .frame(width: 34, height: 34)
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(canSend ? palette.onPrimary : palette.fgMuted)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
             }
-            .buttonStyle(.plain)
-            .disabled(!canSend)
         }
         .padding(.horizontal, OrbitSpacing.lg)
         .padding(.vertical, OrbitSpacing.sm)

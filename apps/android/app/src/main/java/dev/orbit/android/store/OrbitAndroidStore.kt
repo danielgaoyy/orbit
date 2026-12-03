@@ -20,7 +20,9 @@ import dev.orbit.android.notifications.OrbitPushRouter
 import dev.orbit.android.notifications.PendingDeepLinkConfirmation
 import dev.orbit.android.notifications.PendingDeepLinkKind
 import dev.orbit.android.ui.sheets.SideQuestionEntry
+import dev.orbit.android.ui.sheets.SideQuestionStepItem
 import dev.orbit.android.ui.theme.OrbitAppearanceMode
+import org.json.JSONObject
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -4480,6 +4482,188 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
     // --- Side Question (`/btw`) ---
 
+    private val cancelledSideQuestionEntryIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    private val isPromotingSideQuestion = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun wireEffortSlug(effort: FfiReasoningEffort): String = when (effort) {
+        FfiReasoningEffort.OFF -> "off"
+        FfiReasoningEffort.LOW -> "low"
+        FfiReasoningEffort.MEDIUM -> "medium"
+        FfiReasoningEffort.HIGH -> "high"
+        FfiReasoningEffort.XHIGH -> "xhigh"
+        FfiReasoningEffort.MAX -> "max"
+        FfiReasoningEffort.ULTRA -> "ultra"
+    }
+
+    private fun wireProviderSlug(provider: FfiProviderKind): String = when (provider) {
+        FfiProviderKind.ANTIGRAVITY -> "antigravity"
+        FfiProviderKind.CODEX -> "codex"
+        FfiProviderKind.CLAUDE_CODE -> "claude_code"
+        FfiProviderKind.OPEN_CODE -> "opencode"
+        FfiProviderKind.GEMINI_CLI -> "gemini_cli"
+        FfiProviderKind.CURSOR_AGENT -> "cursor_agent"
+        FfiProviderKind.COPILOT -> "copilot"
+        FfiProviderKind.GOOSE -> "goose"
+        FfiProviderKind.PI -> "pi"
+        FfiProviderKind.KIMI -> "kimi"
+        FfiProviderKind.CLINE -> "cline"
+        FfiProviderKind.MISTRAL_VIBE -> "mistral_vibe"
+        FfiProviderKind.AUGMENT -> "augment"
+        FfiProviderKind.ACP -> "acp"
+    }
+
+    fun hydrateAndWarmSideQuestion() {
+        val cur = _state.value
+        val hostId = cur.selectedHostId ?: return
+        val scopeKey = cur.activeSideQuestionScopeKey
+        val agentId = cur.selectedAgentId?.takeIf { !cur.isNewSessionMode }
+        val cwd = cur.activeCwd.ifBlank { "~" }
+        val provider = cur.activeAgent?.provider ?: cur.composer.provider
+        val acpAgentId = cur.activeAgent?.acpAgentId
+        val model = cur.activeAgent?.model ?: cur.composer.model
+        val effort = cur.activeAgent?.effort ?: cur.composer.effort
+        val fastMode = cur.activeAgent?.fastMode ?: cur.composer.fastMode
+
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val raw = core?.getSideQuestionThreadJson(hostId, agentId, cwd) ?: return@runCatching
+                val obj = JSONObject(raw)
+                val arr = obj.optJSONArray("entries") ?: return@runCatching
+                val parsed = buildList {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val eid = item.optString("entry_id")
+                        val q = item.optString("question")
+                        if (eid.isBlank()) continue
+                        val status = item.optString("status", "done")
+                        val stepsArr = item.optJSONArray("steps")
+                        val steps = buildList {
+                            if (stepsArr != null) {
+                                for (j in 0 until stepsArr.length()) {
+                                    val st = stepsArr.optJSONObject(j) ?: continue
+                                    val sid = st.optString("step_id")
+                                    val lbl = st.optString("label")
+                                    if (sid.isNotBlank() && lbl.isNotBlank()) {
+                                        add(SideQuestionStepItem(sid, lbl, st.optString("status", "completed")))
+                                    }
+                                }
+                            }
+                        }
+                        val wbArr = item.optJSONArray("write_blocks")
+                        val writeBlocks = buildList {
+                            if (wbArr != null) {
+                                for (j in 0 until wbArr.length()) {
+                                    val wb = wbArr.optJSONObject(j) ?: continue
+                                    val tn = wb.optString("tool_name")
+                                    val r = wb.optString("reason")
+                                    if (tn.isNotBlank()) add("$tn: $r")
+                                }
+                            }
+                        }
+                        add(
+                            SideQuestionEntry(
+                                id = eid,
+                                question = q,
+                                answer = item.optString("answer", ""),
+                                isStreaming = status == "streaming",
+                                isCancelled = status == "cancelled",
+                                error = item.optString("error").takeIf { it.isNotBlank() },
+                                steps = steps,
+                                writeBlocks = writeBlocks,
+                                strategy = item.optString("strategy").takeIf { it.isNotBlank() },
+                            ),
+                        )
+                    }
+                }
+                _state.update { prev ->
+                    val existingStreaming = prev.sideQuestionsByScope[scopeKey].orEmpty().filter { it.isStreaming }
+                    val parsedIds = parsed.map { it.id }.toSet()
+                    val merged = parsed + existingStreaming.filter { it.id !in parsedIds }
+                    prev.copy(sideQuestionsByScope = prev.sideQuestionsByScope + (scopeKey to merged))
+                }
+            }
+
+            runCatching {
+                val warmReq = JSONObject().apply {
+                    put("host_id", hostId)
+                    if (agentId != null) put("agent_id", agentId)
+                    put("cwd", cwd)
+                    put("provider", wireProviderSlug(provider))
+                    if (acpAgentId != null) put("acp_agent_id", acpAgentId)
+                    if (model != null) put("model", model)
+                    if (effort != null) put("effort", wireEffortSlug(effort))
+                    put("fast_mode", fastMode)
+                }
+                core?.warmSideSessionJson(warmReq.toString())
+            }
+        }
+    }
+
+    fun cancelSideQuestion() {
+        val cur = _state.value
+        val hostId = cur.selectedHostId ?: return
+        val scopeKey = cur.activeSideQuestionScopeKey
+        val streaming = cur.sideQuestionsByScope[scopeKey].orEmpty().filter { it.isStreaming }
+        if (streaming.isEmpty()) return
+        val toCancel = mutableListOf<String>()
+        for (item in streaming) {
+            cancelledSideQuestionEntryIds.add(item.id)
+            if (item.requestId.isNotBlank()) {
+                toCancel.add(item.requestId)
+            }
+        }
+        _state.update { prev ->
+            val list = prev.sideQuestionsByScope[scopeKey].orEmpty().map { item ->
+                if (item.isStreaming) item.copy(isStreaming = false, isCancelled = true) else item
+            }
+            prev.copy(sideQuestionsByScope = prev.sideQuestionsByScope + (scopeKey to list))
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            for (reqId in toCancel) {
+                runCatching { core?.cancelSideQuestion(hostId, reqId) }
+            }
+        }
+    }
+
+    fun promoteSideQuestionToSession(worktree: Boolean = false) {
+        if (!isPromotingSideQuestion.compareAndSet(false, true)) return
+        val cur = _state.value
+        val hostId = cur.selectedHostId ?: run {
+            isPromotingSideQuestion.set(false)
+            return
+        }
+        val agentId = cur.selectedAgentId?.takeIf { !cur.isNewSessionMode }
+        val cwd = cur.activeCwd.ifBlank { "~" }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                runCatching {
+                    val payload = JSONObject().apply {
+                        put("host_id", hostId)
+                        if (agentId != null) put("agent_id", agentId)
+                        put("cwd", cwd)
+                        put(
+                            "target",
+                            JSONObject().put("kind", if (worktree) "new_worktree" else "same_directory"),
+                        )
+                    }
+                    val raw = core?.promoteSideQuestionToSessionJson(payload.toString())
+                        ?: throw IllegalStateException("Orbit core not ready")
+                    val res = JSONObject(raw)
+                    val newAgentId = res.optJSONObject("agent")?.optString("agent_id").orEmpty()
+                    reloadHostDetailInternal(hostId)
+                    if (newAgentId.isNotBlank()) {
+                        selectAgent(newAgentId)
+                    }
+                    postToast(if (worktree) "Promoted in new Git worktree" else "Promoted to session")
+                }.onFailure { err ->
+                    postToast(extractErrorMessage(err, "Failed to promote side question"))
+                }
+            } finally {
+                isPromotingSideQuestion.set(false)
+            }
+        }
+    }
+
     fun setSideQuestionDraft(text: String) {
         val scopeKey = _state.value.activeSideQuestionScopeKey
         _state.update { prev ->
@@ -4488,9 +4672,25 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
     }
 
     fun clearSideQuestions() {
-        val scopeKey = _state.value.activeSideQuestionScopeKey
+        val cur = _state.value
+        val hostId = cur.selectedHostId
+        val agentId = cur.selectedAgentId?.takeIf { !cur.isNewSessionMode }
+        val cwd = cur.activeCwd.ifBlank { "~" }
+        val scopeKey = cur.activeSideQuestionScopeKey
+        val streamingReqIds = cur.sideQuestionsByScope[scopeKey]
+            .orEmpty()
+            .filter { it.isStreaming && it.requestId.isNotBlank() }
+            .map { it.requestId }
         _state.update { prev ->
             prev.copy(sideQuestionsByScope = prev.sideQuestionsByScope - scopeKey)
+        }
+        if (hostId != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                for (reqId in streamingReqIds) {
+                    runCatching { core?.cancelSideQuestion(hostId, reqId) }
+                }
+                runCatching { core?.resetSideQuestionThread(hostId, agentId, cwd, true) }
+            }
         }
     }
 
@@ -4526,17 +4726,23 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         val agentId = cur.selectedAgentId?.takeIf { !cur.isNewSessionMode }
         val cwd = cur.activeCwd.ifBlank { "~" }
         val provider = cur.activeAgent?.provider ?: cur.composer.provider
+        val acpAgentId = cur.activeAgent?.acpAgentId
         val model = cur.activeAgent?.model ?: cur.composer.model
+        val effort = cur.activeAgent?.effort ?: cur.composer.effort
+        val fastMode = cur.activeAgent?.fastMode ?: cur.composer.fastMode
 
         viewModelScope.launch(Dispatchers.IO) {
             val sideListener = object : SideQuestionListener {
                 override fun onSideQuestionEvent(event: FfiSideQuestionEvent) {
+                    if (cancelledSideQuestionEntryIds.contains(entryId) && event !is FfiSideQuestionEvent.Done) {
+                        return
+                    }
                     when (event) {
                         is FfiSideQuestionEvent.Delta -> {
                             _state.update { prev ->
                                 val list = prev.sideQuestionsByScope[scopeKey].orEmpty().map { item ->
-                                    if (item.id == entryId) {
-                                        item.copy(answer = item.answer + event.textDelta, isStreaming = true)
+                                    if (item.id == entryId && item.isStreaming && !item.isCancelled) {
+                                        item.copy(answer = item.answer + event.textDelta)
                                     } else {
                                         item
                                     }
@@ -4544,14 +4750,79 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                                 prev.copy(sideQuestionsByScope = prev.sideQuestionsByScope + (scopeKey to list))
                             }
                         }
+                        is FfiSideQuestionEvent.Rich -> {
+                            runCatching {
+                                val obj = JSONObject(event.eventJson)
+                                when (obj.optString("kind")) {
+                                    "session_meta" -> {
+                                        val strat = obj.optString("strategy").takeIf { it.isNotBlank() }
+                                        if (strat != null) {
+                                            _state.update { prev ->
+                                                val list = prev.sideQuestionsByScope[scopeKey].orEmpty().map { item ->
+                                                    if (item.id == entryId) item.copy(strategy = strat) else item
+                                                }
+                                                prev.copy(sideQuestionsByScope = prev.sideQuestionsByScope + (scopeKey to list))
+                                            }
+                                        }
+                                    }
+                                    "step_started", "step_updated" -> {
+                                        val st = obj.optJSONObject("step") ?: return@runCatching
+                                        val sid = st.optString("step_id")
+                                        val lbl = st.optString("label")
+                                        val status = st.optString("status", "running")
+                                        if (sid.isNotBlank() && lbl.isNotBlank()) {
+                                            _state.update { prev ->
+                                                val list = prev.sideQuestionsByScope[scopeKey].orEmpty().map { item ->
+                                                    if (item.id == entryId) {
+                                                        val exists = item.steps.any { it.stepId == sid }
+                                                        val nextSteps = if (exists) {
+                                                            item.steps.map { s ->
+                                                                if (s.stepId == sid) s.copy(label = lbl, status = status) else s
+                                                            }
+                                                        } else {
+                                                            item.steps + SideQuestionStepItem(sid, lbl, status)
+                                                        }
+                                                        item.copy(steps = nextSteps)
+                                                    } else {
+                                                        item
+                                                    }
+                                                }
+                                                prev.copy(sideQuestionsByScope = prev.sideQuestionsByScope + (scopeKey to list))
+                                            }
+                                        }
+                                    }
+                                    "write_blocked" -> {
+                                        val notice = obj.optJSONObject("notice") ?: return@runCatching
+                                        val tn = notice.optString("tool_name")
+                                        val reason = notice.optString("reason")
+                                        if (tn.isNotBlank()) {
+                                            val text = "$tn: $reason"
+                                            _state.update { prev ->
+                                                val list = prev.sideQuestionsByScope[scopeKey].orEmpty().map { item ->
+                                                    if (item.id == entryId && text !in item.writeBlocks) {
+                                                        item.copy(writeBlocks = item.writeBlocks + text)
+                                                    } else {
+                                                        item
+                                                    }
+                                                }
+                                                prev.copy(sideQuestionsByScope = prev.sideQuestionsByScope + (scopeKey to list))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         is FfiSideQuestionEvent.Done -> {
+                            cancelledSideQuestionEntryIds.remove(entryId)
                             _state.update { prev ->
                                 val list = prev.sideQuestionsByScope[scopeKey].orEmpty().map { item ->
                                     if (item.id == entryId) {
+                                        val isCancelled = event.cancelled || item.isCancelled
                                         item.copy(
                                             answer = event.fullText.ifBlank { item.answer },
                                             isStreaming = false,
-                                            error = event.error?.takeIf { it.isNotBlank() },
+                                            isCancelled = isCancelled,
+                                            error = if (isCancelled) null else event.error?.takeIf { it.isNotBlank() },
                                         )
                                     } else {
                                         item
@@ -4565,33 +4836,37 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             }
 
             try {
-                val contextSummary = if (agentId != null) {
-                    runCatching { core?.buildSideQuestionContext(hostId, agentId, 3000u) }.getOrNull().orEmpty()
-                } else {
-                    ""
-                }
-                val answer = core?.askSideQuestion(
+                val reqId = core?.askSideQuestion(
                     FfiAskSideQuestionRequest(
                         hostId = hostId,
                         agentId = agentId,
                         cwd = cwd,
                         provider = provider,
+                        acpAgentId = acpAgentId,
                         model = model,
+                        effort = effort,
+                        fastMode = fastMode,
                         question = trimmed,
-                        contextSummary = contextSummary,
+                        contextSummary = "",
+                        forceFreshFork = false,
+                        entryId = entryId,
                     ),
                     sideListener,
                 )
-                if (answer != null) {
-                    _state.update { prev ->
-                        val list = prev.sideQuestionsByScope[scopeKey].orEmpty().map { item ->
-                            if (item.id == entryId) {
-                                item.copy(answer = answer.ifBlank { item.answer }, isStreaming = false)
-                            } else {
-                                item
+                if (!reqId.isNullOrBlank()) {
+                    if (cancelledSideQuestionEntryIds.remove(entryId)) {
+                        runCatching { core?.cancelSideQuestion(hostId, reqId) }
+                    } else {
+                        _state.update { prev ->
+                            val list = prev.sideQuestionsByScope[scopeKey].orEmpty().map { item ->
+                                if (item.id == entryId) {
+                                    item.copy(requestId = reqId)
+                                } else {
+                                    item
+                                }
                             }
+                            prev.copy(sideQuestionsByScope = prev.sideQuestionsByScope + (scopeKey to list))
                         }
-                        prev.copy(sideQuestionsByScope = prev.sideQuestionsByScope + (scopeKey to list))
                     }
                 }
             } catch (t: Throwable) {

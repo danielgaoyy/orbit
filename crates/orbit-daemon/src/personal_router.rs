@@ -1997,6 +1997,7 @@ mod tests {
                 supports_safe_queue_flush: true,
                 board_cas_supported: true,
                 composer_draft_sync_supported: true,
+                supports_rich_side_sessions: true,
             };
             let listen_port = Arc::new(RwLock::new(6868));
             let orch_cfg = Arc::new(RwLock::new(orbit_protocol::OrchestrationConfig::default()));

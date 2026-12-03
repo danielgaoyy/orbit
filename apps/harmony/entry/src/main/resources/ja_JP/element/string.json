@@ -4089,6 +4089,22 @@
       "value": "推定コスト"
     },
     {
+      "name": "sideQuestion_promoteAction",
+      "value": "セッション昇格"
+    },
+    {
+      "name": "sideQuestion_promoteToEdit",
+      "value": "編集するためセッションに昇格"
+    },
+    {
+      "name": "sideQuestion_stoppedLabel",
+      "value": "停止済み"
+    },
+    {
+      "name": "sideQuestion_thinkingLabel",
+      "value": "思考中…"
+    },
+    {
       "name": "side_panel_launchpad_subtitle",
       "value": "各会話は開いているタブを個別に記憶します。"
     },

@@ -295,6 +295,59 @@ impl OrbitHarmonyCore {
     }
 
     #[napi]
+    pub fn warm_side_session_json(&self, req_json: String) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.warm_side_session_json(&req_json)
+        })
+    }
+
+    #[napi]
+    pub fn cancel_side_question(
+        &self,
+        host_id: String,
+        request_id: String,
+    ) -> AsyncTask<MobileRpcTask<()>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.cancel_side_question(&host_id, &request_id)
+        })
+    }
+
+    #[napi]
+    pub fn get_side_question_thread_json(
+        &self,
+        host_id: String,
+        agent_id: Option<String>,
+        cwd: String,
+    ) -> AsyncTask<MobileRpcTask<Option<String>>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.get_side_question_thread_json(&host_id, agent_id.as_deref(), &cwd)
+        })
+    }
+
+    #[napi]
+    pub fn reset_side_question_thread(
+        &self,
+        host_id: String,
+        agent_id: Option<String>,
+        cwd: String,
+        clear_history: bool,
+    ) -> AsyncTask<MobileRpcTask<()>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.reset_side_question_thread(&host_id, agent_id.as_deref(), &cwd, clear_history)
+        })
+    }
+
+    #[napi]
+    pub fn promote_side_question_to_session_json(
+        &self,
+        req_json: String,
+    ) -> AsyncTask<MobileRpcTask<String>> {
+        run_mobile_job(&self.facade, move |facade| {
+            facade.promote_side_question_to_session_json(&req_json)
+        })
+    }
+
+    #[napi]
     pub fn sync_composer_draft_json(&self, req_json: String) -> Result<()> {
         self.facade
             .sync_composer_draft_json(&req_json)

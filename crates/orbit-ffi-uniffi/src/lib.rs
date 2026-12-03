@@ -4299,9 +4299,14 @@ pub struct FfiAskSideQuestionRequest {
     pub agent_id: Option<String>,
     pub cwd: String,
     pub provider: FfiProviderKind,
+    pub acp_agent_id: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<FfiReasoningEffort>,
+    pub fast_mode: Option<bool>,
     pub question: String,
     pub context_summary: String,
+    pub force_fresh_fork: bool,
+    pub entry_id: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Enum)]
@@ -4314,6 +4319,11 @@ pub enum FfiSideQuestionEvent {
         request_id: String,
         full_text: String,
         error: Option<String>,
+        cancelled: bool,
+    },
+    Rich {
+        request_id: String,
+        event_json: String,
     },
 }
 
@@ -4331,11 +4341,31 @@ impl From<SideQuestionStreamEvent> for FfiSideQuestionEvent {
                 request_id,
                 full_text,
                 error,
+                cancelled,
+                ..
             } => Self::Done {
                 request_id,
                 full_text,
                 error,
+                cancelled,
             },
+            other => {
+                let request_id = match &other {
+                    SideQuestionStreamEvent::SessionMeta { request_id, .. }
+                    | SideQuestionStreamEvent::ThinkingDelta { request_id, .. }
+                    | SideQuestionStreamEvent::StepStarted { request_id, .. }
+                    | SideQuestionStreamEvent::StepUpdated { request_id, .. }
+                    | SideQuestionStreamEvent::WriteBlocked { request_id, .. }
+                    | SideQuestionStreamEvent::Blocks { request_id, .. } => request_id.clone(),
+                    SideQuestionStreamEvent::Delta { request_id, .. }
+                    | SideQuestionStreamEvent::Done { request_id, .. } => request_id.clone(),
+                };
+                let event_json = serde_json::to_string(&other).unwrap_or_else(|_| "{}".to_string());
+                Self::Rich {
+                    request_id,
+                    event_json,
+                }
+            }
         }
     }
 }
@@ -6291,15 +6321,93 @@ impl OrbitMobileCore {
                     agent_id: req.agent_id,
                     cwd: req.cwd,
                     provider: req.provider.into(),
+                    acp_agent_id: req.acp_agent_id,
                     model: req.model,
+                    effort: req.effort.map(Into::into),
+                    fast_mode: req.fast_mode,
                     question: req.question,
                     context_summary,
+                    attachments: Vec::new(),
+                    quotes: Vec::new(),
+                    force_fresh_fork: req.force_fresh_fork,
+                    entry_id: req.entry_id,
                 },
                 move |ev| {
                     listener.on_side_question_event(ev.into());
                 },
             )
             .map_err(|detail| FfiOrbitError::Core { detail })
+    }
+
+    pub fn cancel_side_question(
+        &self,
+        host_id: String,
+        request_id: String,
+    ) -> Result<(), FfiOrbitError> {
+        self.inner
+            .cancel_side_question_blocking(&host_id, &request_id)
+            .map_err(|detail| FfiOrbitError::Core { detail })
+    }
+
+    pub fn warm_side_session_json(&self, req_json: String) -> Result<String, FfiOrbitError> {
+        let req: orbit_client_core::app_core::WarmSideSessionRequest =
+            serde_json::from_str(&req_json).map_err(|e| FfiOrbitError::Core {
+                detail: e.to_string(),
+            })?;
+        let res = self
+            .inner
+            .warm_side_session_blocking(req)
+            .map_err(|detail| FfiOrbitError::Core { detail })?;
+        serde_json::to_string(&res).map_err(|e| FfiOrbitError::Core {
+            detail: e.to_string(),
+        })
+    }
+
+    pub fn get_side_question_thread_json(
+        &self,
+        host_id: String,
+        agent_id: Option<String>,
+        cwd: String,
+    ) -> Result<Option<String>, FfiOrbitError> {
+        let res = self
+            .inner
+            .get_side_question_thread_blocking(&host_id, agent_id, cwd)
+            .map_err(|detail| FfiOrbitError::Core { detail })?;
+        res.map(|t| {
+            serde_json::to_string(&t).map_err(|e| FfiOrbitError::Core {
+                detail: e.to_string(),
+            })
+        })
+        .transpose()
+    }
+
+    pub fn reset_side_question_thread(
+        &self,
+        host_id: String,
+        agent_id: Option<String>,
+        cwd: String,
+        clear_history: bool,
+    ) -> Result<(), FfiOrbitError> {
+        self.inner
+            .reset_side_question_thread_blocking(&host_id, agent_id, cwd, clear_history)
+            .map_err(|detail| FfiOrbitError::Core { detail })
+    }
+
+    pub fn promote_side_question_to_session_json(
+        &self,
+        req_json: String,
+    ) -> Result<String, FfiOrbitError> {
+        let req: orbit_client_core::app_core::PromoteSideQuestionRequest =
+            serde_json::from_str(&req_json).map_err(|e| FfiOrbitError::Core {
+                detail: e.to_string(),
+            })?;
+        let res = self
+            .inner
+            .promote_side_question_to_session_blocking(req)
+            .map_err(|detail| FfiOrbitError::Core { detail })?;
+        serde_json::to_string(&res).map_err(|e| FfiOrbitError::Core {
+            detail: e.to_string(),
+        })
     }
 
     pub fn on_app_foreground(&self) {

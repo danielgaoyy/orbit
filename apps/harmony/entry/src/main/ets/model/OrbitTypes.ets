@@ -100,6 +100,7 @@ export interface HostCardDto {
   supports_safe_queue_flush?: boolean;
   board_cas_supported?: boolean;
   composer_draft_sync_supported?: boolean;
+  supports_rich_side_sessions?: boolean;
   is_local?: boolean;
   mesh_participate?: boolean;
 }
@@ -1641,21 +1642,103 @@ export function orbitTextHashSig(text: string): string {
   return `${text.length}:${hash.toString(16)}`;
 }
 
+export interface SideQuestionStepDto {
+  step_id: string;
+  kind?: string;
+  label: string;
+  path?: string | null;
+  command?: string | null;
+  detail?: string | null;
+  status: string;
+}
+
+export interface SideQuestionWriteBlockDto {
+  tool_name: string;
+  reason: string;
+}
+
+export interface SideQuestionEntryDto {
+  entry_id: string;
+  seq: number;
+  question: string;
+  answer: string;
+  thinking?: string | null;
+  steps?: SideQuestionStepDto[];
+  write_blocks?: SideQuestionWriteBlockDto[];
+  status: string;
+  error?: string | null;
+  provider: string;
+  acp_agent_id?: string | null;
+  provider_label: string;
+  model?: string | null;
+  strategy?: string;
+  synced_parent_seq?: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface SideQuestionThreadDto {
+  side_thread_id: string;
+  scope_key: string;
+  parent_agent_id?: string | null;
+  cwd: string;
+  provider: string;
+  acp_agent_id?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  strategy?: string;
+  synced_parent_seq?: number;
+  parent_latest_seq?: number;
+  warm?: boolean;
+  entries: SideQuestionEntryDto[];
+  updated_at_ms: number;
+}
+
+export interface WarmSideSessionRequestDto {
+  host_id: string;
+  agent_id: string | null;
+  cwd: string;
+  provider: string;
+  acp_agent_id?: string | null;
+  model: string | null;
+  effort?: string | null;
+  fast_mode?: boolean | null;
+}
+
+export interface PromoteSideQuestionRequestDto {
+  host_id: string;
+  agent_id: string | null;
+  cwd: string;
+  target: ForkTargetDto;
+  title?: string | null;
+  initial_prompt?: string | null;
+}
+
 export interface AskSideQuestionRequestDto {
   host_id: string;
   agent_id: string | null;
   cwd: string;
   provider: string;
+  acp_agent_id?: string | null;
   model: string | null;
+  effort?: string | null;
+  fast_mode?: boolean | null;
   question: string;
   context_summary: string | null;
+  force_fresh_fork?: boolean;
+  entry_id?: string | null;
 }
 
 export interface SideQuestionEventDto {
+  kind?: string;
   request_id?: string;
   text_delta?: string;
   full_text?: string;
   error?: string | null;
+  cancelled?: boolean;
+  strategy?: string;
+  step?: SideQuestionStepDto;
+  notice?: SideQuestionWriteBlockDto;
 }
 
 export interface RenderDiagramRequestDto {

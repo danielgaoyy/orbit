@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::VoiceRpcError;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -87,7 +87,9 @@ use crate::contract::{GitReposInspectionView, SpawnWorkspacePeerRequest};
 use crate::viewmodel::*;
 pub use crate::viewmodel::{
     AgentCardView, AskSideQuestionRequest, ClientProjectView, DirectoryListingView,
-    FleetOverviewView, GitReviewView, HostCardView, HostDetailView, TimelineItemView,
+    FleetOverviewView, GitReviewView, HostCardView, HostDetailView, PromoteSideQuestionRequest,
+    SideQuestionEntryView, SideQuestionThreadView, TimelineItemView, WarmSideSessionRequest,
+    WarmSideSessionResultView,
 };
 
 use crate::desktop_ops::{
@@ -526,6 +528,7 @@ fn upsert_pending_config_guard(
 
 fn reset_host_composer_draft_session_state(h: &mut HostMemoryState) {
     h.composer_draft_sync_supported = false;
+    h.supports_rich_side_sessions = false;
     h.last_sent_composer_draft.clear();
     // Reset cached revision watermarks while keeping scopes in `synced_composer_drafts` so the
     // reconnect `ComposerDraftsSnapshot` still diffs removed scopes AND post-restart daemon
@@ -1037,6 +1040,43 @@ pub struct WorkspaceFileView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SideQuestionStreamEvent {
+    SessionMeta {
+        request_id: String,
+        scope_key: String,
+        side_thread_id: String,
+        entry_id: String,
+        strategy: orbit_protocol::SideQuestionContextStrategy,
+        synced_parent_seq: u64,
+        parent_latest_seq: u64,
+        cache_eligible: bool,
+        effective_provider: ProviderKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_acp_agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_model: Option<String>,
+        #[serde(default)]
+        warm_reused: bool,
+    },
+    ThinkingDelta {
+        request_id: String,
+        text_delta: String,
+    },
+    StepStarted {
+        request_id: String,
+        step: orbit_protocol::SideQuestionStepRecord,
+    },
+    StepUpdated {
+        request_id: String,
+        step: orbit_protocol::SideQuestionStepRecord,
+    },
+    WriteBlocked {
+        request_id: String,
+        notice: orbit_protocol::SideQuestionWriteBlockNotice,
+    },
+    Blocks {
+        request_id: String,
+        blocks: Vec<RichBlockView>,
+    },
     Delta {
         request_id: String,
         text_delta: String,
@@ -1045,7 +1085,78 @@ pub enum SideQuestionStreamEvent {
         request_id: String,
         full_text: String,
         error: Option<String>,
+        #[serde(default)]
+        cancelled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<orbit_protocol::SideQuestionUsage>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blocks: Vec<RichBlockView>,
     },
+}
+
+struct PendingSideQuestionStream {
+    tx: tokio::sync::mpsc::UnboundedSender<SideQuestionStreamEvent>,
+    accumulated: String,
+    last_blocks_at: Option<Instant>,
+}
+
+impl PendingSideQuestionStream {
+    fn new(tx: tokio::sync::mpsc::UnboundedSender<SideQuestionStreamEvent>) -> Self {
+        Self {
+            tx,
+            accumulated: String::new(),
+            last_blocks_at: None,
+        }
+    }
+
+    fn push_text_delta(&mut self, request_id: &str, text_delta: String) {
+        self.accumulated.push_str(&text_delta);
+        let _ = self.tx.send(SideQuestionStreamEvent::Delta {
+            request_id: request_id.to_string(),
+            text_delta,
+        });
+        let should_parse = self
+            .last_blocks_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(85));
+        if should_parse && !self.accumulated.trim().is_empty() {
+            self.last_blocks_at = Some(Instant::now());
+            let blocks = parse_markdown_blocks(&self.accumulated, true);
+            if !blocks.is_empty() {
+                let _ = self.tx.send(SideQuestionStreamEvent::Blocks {
+                    request_id: request_id.to_string(),
+                    blocks,
+                });
+            }
+        }
+    }
+
+    fn finish(
+        self,
+        request_id: &str,
+        full_text: String,
+        error: Option<String>,
+        cancelled: bool,
+        usage: Option<orbit_protocol::SideQuestionUsage>,
+    ) {
+        let effective_text = if full_text.is_empty() {
+            self.accumulated
+        } else {
+            full_text
+        };
+        let blocks = if effective_text.trim().is_empty() {
+            Vec::new()
+        } else {
+            parse_markdown_blocks(&effective_text, false)
+        };
+        let _ = self.tx.send(SideQuestionStreamEvent::Done {
+            request_id: request_id.to_string(),
+            full_text: effective_text,
+            error,
+            cancelled,
+            usage,
+            blocks,
+        });
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1355,6 +1466,7 @@ struct HostMemoryState {
     daemon_protocol_version: Option<u32>,
     supports_safe_queue_flush: bool,
     composer_draft_sync_supported: bool,
+    supports_rich_side_sessions: bool,
     synced_composer_drafts: HashMap<String, orbit_protocol::ComposerDraftState>,
     composer_draft_client_seq: HashMap<String, u64>,
     last_sent_composer_draft:
@@ -1410,8 +1522,7 @@ struct HostMemoryState {
         HashMap<Uuid, tokio::sync::oneshot::Sender<Result<InstructionFileContentView, String>>>,
     pending_instruction_saves:
         HashMap<Uuid, tokio::sync::oneshot::Sender<Result<InstructionFileSavedView, String>>>,
-    pending_side_questions:
-        HashMap<Uuid, tokio::sync::mpsc::UnboundedSender<SideQuestionStreamEvent>>,
+    pending_side_questions: HashMap<Uuid, PendingSideQuestionStream>,
     pending_rewinds:
         HashMap<Uuid, tokio::sync::oneshot::Sender<Result<RewindAgentResultView, String>>>,
     pending_rewind_previews: HashMap<
@@ -1681,6 +1792,7 @@ impl HostMemoryState {
             daemon_protocol_version: None,
             supports_safe_queue_flush: false,
             composer_draft_sync_supported: false,
+            supports_rich_side_sessions: false,
             synced_composer_drafts: HashMap::new(),
             composer_draft_client_seq: HashMap::new(),
             last_sent_composer_draft: HashMap::new(),
@@ -2415,6 +2527,7 @@ impl HostMemoryState {
             supports_safe_queue_flush: self.supports_safe_queue_flush,
             board_cas_supported: self.board_cas_supported,
             composer_draft_sync_supported: self.composer_draft_sync_supported,
+            supports_rich_side_sessions: self.supports_rich_side_sessions,
             is_local: self.is_local,
             mesh_participate: self.profile.mesh_participate,
         }
@@ -5965,7 +6078,7 @@ impl OrbitAppCore {
             git_status.as_ref(),
         );
         match max_chars {
-            Some(limit) if summary.len() > limit => truncate_utf8_prefix(&summary, limit),
+            Some(limit) if summary.len() > limit => truncate_utf8_tail(&summary, limit),
             _ => summary,
         }
     }
@@ -7447,6 +7560,9 @@ impl OrbitAppCore {
                     h.composer_draft_sync_supported = welcome_host
                         .as_ref()
                         .is_some_and(|host_info| host_info.composer_draft_sync_supported);
+                    h.supports_rich_side_sessions = welcome_host
+                        .as_ref()
+                        .is_some_and(|host_info| host_info.supports_rich_side_sessions);
                     h.last_sent_composer_draft.clear();
                     for draft in h.synced_composer_drafts.values_mut() {
                         draft.revision = 0;
@@ -8245,6 +8361,7 @@ impl OrbitAppCore {
                     state.supports_safe_queue_flush = host.supports_safe_queue_flush;
                     state.board_cas_supported = host.board_cas_supported;
                     state.composer_draft_sync_supported = host.composer_draft_sync_supported;
+                    state.supports_rich_side_sessions = host.supports_rich_side_sessions;
                     state.os_arch = Some(format!("{} / {}", host.os, host.arch));
                     if !host.available_providers.is_empty() {
                         state.available_providers = host.available_providers;
@@ -11655,15 +11772,97 @@ impl OrbitAppCore {
                     upsert_cached_workflow_run(&mut state.workflow_runs, run);
                     notify_host = true;
                 }
+                WireMessage::SideQuestionEvent {
+                    request_id,
+                    scope_key,
+                    side_thread_id,
+                    entry_id,
+                    event,
+                } => {
+                    let req_id_str = request_id.to_string();
+                    match event {
+                        orbit_protocol::SideQuestionEventPayload::SessionMeta {
+                            strategy,
+                            synced_parent_seq,
+                            parent_latest_seq,
+                            cache_eligible,
+                            effective_provider,
+                            effective_acp_agent_id,
+                            effective_model,
+                            warm_reused,
+                        } => {
+                            if let Some(st) = state.pending_side_questions.get(&request_id) {
+                                let _ = st.tx.send(SideQuestionStreamEvent::SessionMeta {
+                                    request_id: req_id_str,
+                                    scope_key,
+                                    side_thread_id,
+                                    entry_id,
+                                    strategy,
+                                    synced_parent_seq,
+                                    parent_latest_seq,
+                                    cache_eligible,
+                                    effective_provider,
+                                    effective_acp_agent_id,
+                                    effective_model,
+                                    warm_reused,
+                                });
+                            }
+                        }
+                        orbit_protocol::SideQuestionEventPayload::ThinkingDelta { text_delta } => {
+                            if let Some(st) = state.pending_side_questions.get(&request_id) {
+                                let _ = st.tx.send(SideQuestionStreamEvent::ThinkingDelta {
+                                    request_id: req_id_str,
+                                    text_delta,
+                                });
+                            }
+                        }
+                        orbit_protocol::SideQuestionEventPayload::StepStarted { step } => {
+                            if let Some(st) = state.pending_side_questions.get(&request_id) {
+                                let _ = st.tx.send(SideQuestionStreamEvent::StepStarted {
+                                    request_id: req_id_str,
+                                    step,
+                                });
+                            }
+                        }
+                        orbit_protocol::SideQuestionEventPayload::StepUpdated { step } => {
+                            if let Some(st) = state.pending_side_questions.get(&request_id) {
+                                let _ = st.tx.send(SideQuestionStreamEvent::StepUpdated {
+                                    request_id: req_id_str,
+                                    step,
+                                });
+                            }
+                        }
+                        orbit_protocol::SideQuestionEventPayload::WriteBlocked { notice } => {
+                            if let Some(st) = state.pending_side_questions.get(&request_id) {
+                                let _ = st.tx.send(SideQuestionStreamEvent::WriteBlocked {
+                                    request_id: req_id_str,
+                                    notice,
+                                });
+                            }
+                        }
+                        orbit_protocol::SideQuestionEventPayload::TextDelta { text_delta } => {
+                            if let Some(st) = state.pending_side_questions.get_mut(&request_id) {
+                                st.push_text_delta(&req_id_str, text_delta);
+                            }
+                        }
+                        orbit_protocol::SideQuestionEventPayload::Done {
+                            full_text,
+                            error,
+                            cancelled,
+                            usage,
+                        } => {
+                            if let Some(st) = state.pending_side_questions.remove(&request_id) {
+                                st.finish(&req_id_str, full_text, error, cancelled, usage);
+                            }
+                        }
+                    }
+                }
                 WireMessage::SideQuestionDelta {
                     request_id,
                     text_delta,
                 } => {
-                    if let Some(tx) = state.pending_side_questions.get(&request_id) {
-                        let _ = tx.send(SideQuestionStreamEvent::Delta {
-                            request_id: request_id.to_string(),
-                            text_delta,
-                        });
+                    if let Some(st) = state.pending_side_questions.get_mut(&request_id) {
+                        st.push_text_delta(&request_id.to_string(), text_delta);
                     }
                 }
                 WireMessage::SideQuestionDone {
@@ -11671,12 +11870,8 @@ impl OrbitAppCore {
                     full_text,
                     error,
                 } => {
-                    if let Some(tx) = state.pending_side_questions.remove(&request_id) {
-                        let _ = tx.send(SideQuestionStreamEvent::Done {
-                            request_id: request_id.to_string(),
-                            full_text,
-                            error,
-                        });
+                    if let Some(st) = state.pending_side_questions.remove(&request_id) {
+                        st.finish(&request_id.to_string(), full_text, error, false, None);
                     }
                 }
                 WireMessage::TerminalsSnapshot { terminals, .. } => {
@@ -12404,13 +12599,15 @@ impl OrbitAppCore {
                     {
                         let _ = tx.send(Err(formatted_err));
                     } else if let Some(req_id) = request_id
-                        && let Some(tx) = state.pending_side_questions.remove(&req_id)
+                        && let Some(st) = state.pending_side_questions.remove(&req_id)
                     {
-                        let _ = tx.send(SideQuestionStreamEvent::Done {
-                            request_id: req_id.to_string(),
-                            full_text: String::new(),
-                            error: Some(formatted_err),
-                        });
+                        st.finish(
+                            &req_id.to_string(),
+                            String::new(),
+                            Some(formatted_err),
+                            false,
+                            None,
+                        );
                     } else if code.starts_with("voice_") {
                         // Voice RPC fallback/control errors are correlated directly by request_id;
                         // do not overwrite host-level `last_error`.
@@ -29137,17 +29334,22 @@ impl OrbitAppCore {
             let req_id = Uuid::new_v4();
             let req_id_str = req_id.to_string();
 
-            let register_err = {
+            let (register_err, rich_events) = {
                 match core.hosts.write() {
                     Ok(mut guard) => match guard.get_mut(&req.host_id) {
                         Some(h) if h.session.is_some() => {
-                            h.pending_side_questions.insert(req_id, event_tx);
-                            None
+                            let rich = h.supports_rich_side_sessions;
+                            h.pending_side_questions
+                                .insert(req_id, PendingSideQuestionStream::new(event_tx));
+                            (None, rich)
                         }
-                        Some(_) => Some("Host disconnected before sending side question".into()),
-                        None => Some(format!("host `{}` removed", req.host_id)),
+                        Some(_) => (
+                            Some("Host disconnected before sending side question".into()),
+                            false,
+                        ),
+                        None => (Some(format!("host `{}` removed", req.host_id)), false),
                     },
-                    Err(_) => Some("host state lock poisoned".into()),
+                    Err(_) => (Some("host state lock poisoned".into()), false),
                 }
             };
 
@@ -29161,9 +29363,17 @@ impl OrbitAppCore {
                 agent_id: req.agent_id,
                 cwd: req.cwd,
                 provider: req.provider,
+                acp_agent_id: req.acp_agent_id,
                 model: req.model,
+                effort: req.effort,
+                fast_mode: req.fast_mode,
                 question: req.question,
                 context_summary: req.context_summary,
+                attachments: req.attachments,
+                quotes: req.quotes,
+                force_fresh_fork: req.force_fresh_fork,
+                entry_id: req.entry_id,
+                rich_events,
             };
 
             if let Err(e) = session.send_wire(wire_msg).await {
@@ -29182,19 +29392,21 @@ impl OrbitAppCore {
             let host_for_timeout = req.host_id;
             let core_for_timeout = Arc::clone(&core);
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(105)).await;
+                tokio::time::sleep(Duration::from_secs(135)).await;
                 if let Ok(mut guard) = core_for_timeout.hosts.write()
                     && let Some(h) = guard.get_mut(&host_for_timeout)
-                    && let Some(tx) = h.pending_side_questions.remove(&req_id)
+                    && let Some(st) = h.pending_side_questions.remove(&req_id)
                 {
-                    let _ = tx.send(SideQuestionStreamEvent::Done {
-                        request_id: req_id.to_string(),
-                        full_text: String::new(),
-                        error: Some(
+                    st.finish(
+                        &req_id.to_string(),
+                        String::new(),
+                        Some(
                             "Timed out waiting for side question response (ensure remote orbit daemon is up to date)"
                                 .to_string(),
                         ),
-                    });
+                        false,
+                        None,
+                    );
                 }
             });
         });
@@ -29607,6 +29819,333 @@ impl OrbitAppCore {
             }
         });
         Ok(request_id)
+    }
+
+    /// Predictively pre-warm the host's resident `/btw` side worker (0 LLM tokens consumed).
+    pub async fn warm_side_session_on_host(
+        &self,
+        req: WarmSideSessionRequest,
+    ) -> Result<WarmSideSessionResultView, String> {
+        let supported = self
+            .hosts
+            .read()
+            .ok()
+            .and_then(|g| g.get(&req.host_id).map(|h| h.supports_rich_side_sessions))
+            .unwrap_or(false);
+        if !supported {
+            return Ok(WarmSideSessionResultView {
+                scope_key: orbit_protocol::canonical_side_question_scope_key(
+                    req.agent_id.as_deref(),
+                    &req.cwd,
+                ),
+                strategy: orbit_protocol::SideQuestionContextStrategy::ContextSnapshot,
+                synced_parent_seq: 0,
+                warm: false,
+            });
+        }
+        let request_id = Uuid::new_v4();
+        match self
+            .correlated_host_rpc(
+                &req.host_id,
+                request_id,
+                WireMessage::WarmSideSession {
+                    request_id,
+                    agent_id: req.agent_id,
+                    cwd: req.cwd,
+                    provider: req.provider,
+                    acp_agent_id: req.acp_agent_id,
+                    model: req.model,
+                    effort: req.effort,
+                    fast_mode: req.fast_mode,
+                },
+                Duration::from_secs(20),
+                move |m| {
+                    matches!(
+                        m,
+                        WireMessage::SideSessionWarmed { request_id: rid, .. } if *rid == request_id
+                    )
+                },
+            )
+            .await?
+        {
+            WireMessage::SideSessionWarmed {
+                scope_key,
+                strategy,
+                synced_parent_seq,
+                warm,
+                ..
+            } => Ok(WarmSideSessionResultView {
+                scope_key,
+                strategy,
+                synced_parent_seq,
+                warm,
+            }),
+            _ => Err("unexpected daemon reply for warm_side_session".into()),
+        }
+    }
+
+    pub fn warm_side_session_blocking(
+        &self,
+        req: WarmSideSessionRequest,
+    ) -> Result<WarmSideSessionResultView, String> {
+        self.runtime.block_on(self.warm_side_session_on_host(req))
+    }
+
+    /// Cancel an active `/btw` request on the remote/local host daemon in real time.
+    pub async fn cancel_side_question_on_host(
+        &self,
+        host_id: &str,
+        target_request_id: &str,
+    ) -> Result<(), String> {
+        let Ok(target_uuid) = Uuid::parse_str(target_request_id.trim()) else {
+            return Ok(());
+        };
+        let supported = self
+            .hosts
+            .read()
+            .ok()
+            .and_then(|g| g.get(host_id).map(|h| h.supports_rich_side_sessions))
+            .unwrap_or(false);
+        if !supported {
+            if let Ok(mut guard) = self.hosts.write()
+                && let Some(h) = guard.get_mut(host_id)
+                && let Some(st) = h.pending_side_questions.remove(&target_uuid)
+            {
+                st.finish(&target_uuid.to_string(), String::new(), None, true, None);
+            }
+            return Ok(());
+        }
+        let request_id = Uuid::new_v4();
+        match self
+            .correlated_host_rpc(
+                host_id,
+                request_id,
+                WireMessage::CancelSideQuestion {
+                    request_id,
+                    target_request_id: target_uuid,
+                },
+                Duration::from_secs(8),
+                move |m| matches!(m, WireMessage::Ack { request_id: rid } if *rid == request_id),
+            )
+            .await?
+        {
+            WireMessage::Ack { .. } => Ok(()),
+            _ => Err("unexpected daemon reply for cancel_side_question".into()),
+        }
+    }
+
+    pub fn cancel_side_question_blocking(
+        &self,
+        host_id: &str,
+        target_request_id: &str,
+    ) -> Result<(), String> {
+        self.runtime
+            .block_on(self.cancel_side_question_on_host(host_id, target_request_id))
+    }
+
+    /// Load the daemon-persisted `/btw` side thread snapshot (projected with native Markdown blocks).
+    pub async fn get_side_question_thread_on_host(
+        &self,
+        host_id: &str,
+        agent_id: Option<String>,
+        cwd: String,
+    ) -> Result<Option<SideQuestionThreadView>, String> {
+        let supported = self
+            .hosts
+            .read()
+            .ok()
+            .and_then(|g| g.get(host_id).map(|h| h.supports_rich_side_sessions))
+            .unwrap_or(false);
+        if !supported {
+            return Ok(None);
+        }
+        let request_id = Uuid::new_v4();
+        match self
+            .correlated_host_rpc(
+                host_id,
+                request_id,
+                WireMessage::GetSideQuestionThread {
+                    request_id,
+                    agent_id,
+                    cwd,
+                },
+                Duration::from_secs(10),
+                move |m| {
+                    matches!(
+                        m,
+                        WireMessage::SideQuestionThreadLoaded { request_id: rid, .. }
+                            if *rid == request_id
+                    )
+                },
+            )
+            .await?
+        {
+            WireMessage::SideQuestionThreadLoaded { thread, .. } => {
+                Ok(thread.map(project_side_question_thread))
+            }
+            _ => Err("unexpected daemon reply for get_side_question_thread".into()),
+        }
+    }
+
+    pub fn get_side_question_thread_blocking(
+        &self,
+        host_id: &str,
+        agent_id: Option<String>,
+        cwd: String,
+    ) -> Result<Option<SideQuestionThreadView>, String> {
+        self.runtime
+            .block_on(self.get_side_question_thread_on_host(host_id, agent_id, cwd))
+    }
+
+    /// Reset the warm `/btw` side worker (re-fork fresh on next turn) and optionally clear persisted history.
+    pub async fn reset_side_question_thread_on_host(
+        &self,
+        host_id: &str,
+        agent_id: Option<String>,
+        cwd: String,
+        clear_history: bool,
+    ) -> Result<(), String> {
+        let supported = self
+            .hosts
+            .read()
+            .ok()
+            .and_then(|g| g.get(host_id).map(|h| h.supports_rich_side_sessions))
+            .unwrap_or(false);
+        if !supported {
+            return Ok(());
+        }
+        let request_id = Uuid::new_v4();
+        match self
+            .correlated_host_rpc(
+                host_id,
+                request_id,
+                WireMessage::ResetSideQuestionThread {
+                    request_id,
+                    agent_id,
+                    cwd,
+                    clear_history,
+                },
+                Duration::from_secs(10),
+                move |m| matches!(m, WireMessage::Ack { request_id: rid } if *rid == request_id),
+            )
+            .await?
+        {
+            WireMessage::Ack { .. } => Ok(()),
+            _ => Err("unexpected daemon reply for reset_side_question_thread".into()),
+        }
+    }
+
+    pub fn reset_side_question_thread_blocking(
+        &self,
+        host_id: &str,
+        agent_id: Option<String>,
+        cwd: String,
+        clear_history: bool,
+    ) -> Result<(), String> {
+        self.runtime
+            .block_on(self.reset_side_question_thread_on_host(
+                host_id,
+                agent_id,
+                cwd,
+                clear_history,
+            ))
+    }
+
+    /// Promote a `/btw` side thread into a full read-write Orbit session (same directory or new git worktree).
+    pub async fn promote_side_question_to_session_on_host(
+        self: &Arc<Self>,
+        req: PromoteSideQuestionRequest,
+    ) -> Result<ForkAgentResultView, String> {
+        let session = {
+            let guard = self
+                .hosts
+                .read()
+                .map_err(|_| "host state lock poisoned".to_string())?;
+            let h = guard
+                .get(&req.host_id)
+                .ok_or_else(|| format!("host `{}` not found", req.host_id))?;
+            if !h.supports_rich_side_sessions {
+                return Err(
+                    "Remote daemon does not yet support promoting /btw threads (upgrade orbit daemon)"
+                        .into(),
+                );
+            }
+            h.session.clone()
+        };
+        let Some(session) = session else {
+            return Err("Host is disconnected; reconnect to promote this side thread".into());
+        };
+
+        let core = Arc::clone(self);
+        let owned_host_id = req.host_id.clone();
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+
+        self.runtime.spawn(async move {
+            let req_id = Uuid::new_v4();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+
+            let register_err = {
+                match core.hosts.write() {
+                    Ok(mut guard) => match guard.get_mut(&owned_host_id) {
+                        Some(h) if h.session.is_some() => {
+                            h.pending_forks.insert(req_id, ack_tx);
+                            None
+                        }
+                        Some(_) => Some("Host disconnected before promoting side thread".into()),
+                        None => Some(format!("host `{owned_host_id}` removed")),
+                    },
+                    Err(_) => Some("host state lock poisoned".into()),
+                }
+            };
+            if let Some(err) = register_err {
+                let _ = res_tx.send(Err(err));
+                return;
+            }
+
+            let wire_msg = WireMessage::PromoteSideQuestionToSession {
+                request_id: req_id,
+                agent_id: req.agent_id,
+                cwd: req.cwd,
+                target: req.target,
+                title: req.title,
+                initial_prompt: req.initial_prompt,
+            };
+            if let Err(e) = session.send_wire(wire_msg).await {
+                if let Ok(mut guard) = core.hosts.write()
+                    && let Some(h) = guard.get_mut(&owned_host_id)
+                {
+                    h.pending_forks.remove(&req_id);
+                }
+                let _ = res_tx.send(Err(format!("failed to promote side thread: {e}")));
+                return;
+            }
+
+            let outcome = match tokio::time::timeout(Duration::from_secs(30), ack_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err("Host disconnected while promoting side thread".into()),
+                Err(_) => {
+                    if let Ok(mut guard) = core.hosts.write()
+                        && let Some(h) = guard.get_mut(&owned_host_id)
+                    {
+                        h.pending_forks.remove(&req_id);
+                    }
+                    Err("Timed out waiting for side thread promotion".into())
+                }
+            };
+            let _ = res_tx.send(outcome);
+        });
+
+        res_rx
+            .await
+            .map_err(|_| "promote side question task aborted".to_string())?
+    }
+
+    pub fn promote_side_question_to_session_blocking(
+        self: &Arc<Self>,
+        req: PromoteSideQuestionRequest,
+    ) -> Result<ForkAgentResultView, String> {
+        self.runtime
+            .block_on(self.promote_side_question_to_session_on_host(req))
     }
 
     // --- Zero-Server E2EE Cloud Sync (GitHub Device Flow + Secret Gist) ---
@@ -32419,12 +32958,14 @@ fn fail_pending_host_requests(h: &mut HostMemoryState, reason: &str) {
     for (_, tx) in h.pending_hermes_bridge_exports.drain() {
         let _ = tx.send(Err(reason.to_string()));
     }
-    for (req_id, tx) in h.pending_side_questions.drain() {
-        let _ = tx.send(SideQuestionStreamEvent::Done {
-            request_id: req_id.to_string(),
-            full_text: String::new(),
-            error: Some(reason.to_string()),
-        });
+    for (req_id, st) in h.pending_side_questions.drain() {
+        st.finish(
+            &req_id.to_string(),
+            String::new(),
+            Some(reason.to_string()),
+            false,
+            None,
+        );
     }
     // Dropping pending daemon-upgrade ack senders lets `upgrade_host_daemon_over_wire` observe
     // `RecvError` immediately when the remote daemon disconnects to hot-restart.
@@ -37154,6 +37695,7 @@ mod tests {
                     board_cas_supported: true,
                     supports_safe_queue_flush: false,
                     composer_draft_sync_supported: false,
+                    supports_rich_side_sessions: false,
                 },
             },
         );
@@ -42653,6 +43195,7 @@ mod tests {
                     supports_safe_queue_flush: false,
                     board_cas_supported: false,
                     composer_draft_sync_supported: false,
+                    supports_rich_side_sessions: false,
                 },
             },
         );
@@ -42850,6 +43393,7 @@ mod tests {
                     supports_safe_queue_flush: false,
                     board_cas_supported: false,
                     composer_draft_sync_supported: false,
+                    supports_rich_side_sessions: false,
                 },
             },
         );
@@ -43522,6 +44066,7 @@ mod tests {
                     supports_safe_queue_flush: false,
                     board_cas_supported: false,
                     composer_draft_sync_supported: false,
+                    supports_rich_side_sessions: false,
                 },
             },
         );
@@ -43775,6 +44320,7 @@ mod tests {
                     supports_safe_queue_flush: true,
                     board_cas_supported: false,
                     composer_draft_sync_supported: false,
+                    supports_rich_side_sessions: false,
                 },
             },
         );
@@ -43823,6 +44369,7 @@ mod tests {
                     supports_safe_queue_flush: true,
                     board_cas_supported: false,
                     composer_draft_sync_supported: false,
+                    supports_rich_side_sessions: false,
                 },
             },
         );
@@ -46309,6 +46856,7 @@ mod tests {
                     supports_safe_queue_flush: true,
                     board_cas_supported: false,
                     composer_draft_sync_supported: false,
+                    supports_rich_side_sessions: false,
                 },
             },
         );
@@ -46481,6 +47029,7 @@ mod tests {
             supports_safe_queue_flush: true,
             board_cas_supported: false,
             composer_draft_sync_supported: false,
+            supports_rich_side_sessions: false,
         };
         core.handle_inbound_wire_for_gen(
             &hid,
@@ -54071,6 +54620,7 @@ mod tests {
                     board_cas_supported: false,
                     supports_safe_queue_flush: false,
                     composer_draft_sync_supported: false,
+                    supports_rich_side_sessions: false,
                 },
             },
         );

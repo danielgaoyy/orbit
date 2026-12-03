@@ -47,6 +47,12 @@ import type {
   RichBlockView,
   SessionMode,
   SessionPullRequestView,
+  SideQuestionAttachment,
+  SideQuestionContextStrategy,
+  SideQuestionQuote,
+  SideQuestionStepRecord,
+  SideQuestionUsage,
+  SideQuestionWriteBlockNotice,
   SlashCommandView,
   SlashDirective,
   SshHostItem,
@@ -388,13 +394,47 @@ export interface PendingUnsavedFileAction {
 
 export interface SideQuestionEntry {
   id: string;
+  requestId?: string | null;
   question: string;
   answer: string;
   blocks: RichBlockView[];
-  status: "streaming" | "done" | "error";
+  status: "streaming" | "done" | "error" | "cancelled";
   error: string | null;
   createdAtMs: number;
   providerLabel: string;
+  thinking?: string;
+  steps?: SideQuestionStepRecord[];
+  writeBlocks?: SideQuestionWriteBlockNotice[];
+  attachments?: SideQuestionAttachment[];
+  quotes?: SideQuestionQuote[];
+  provider?: ProviderKind;
+  acpAgentId?: string | null;
+  model?: string | null;
+  strategy?: SideQuestionContextStrategy;
+  syncedParentSeq?: number;
+  usage?: SideQuestionUsage | null;
+}
+
+export interface SideQuestionScopeMeta {
+  sideThreadId?: string | null;
+  strategy: SideQuestionContextStrategy;
+  syncedParentSeq: number;
+  parentLatestSeq: number;
+  warm: boolean;
+  cacheEligible: boolean;
+  provider?: ProviderKind | null;
+  acpAgentId?: string | null;
+  model?: string | null;
+  effort?: ReasoningEffort | null;
+  hydrated: boolean;
+}
+
+export interface SideQuestionModelOverride {
+  provider: ProviderKind;
+  acpAgentId?: string | null;
+  model: string | null;
+  effort?: ReasoningEffort | null;
+  fastMode?: boolean | null;
 }
 
 export type OverviewSectionId =
@@ -567,6 +607,10 @@ export interface OrbitUiState {
   pendingUnsavedFileAction: PendingUnsavedFileAction | null;
   sideQuestionsByScope: Record<string, SideQuestionEntry[]>;
   sideQuestionDrafts: Record<string, string>;
+  sideQuestionMetaByScope: Record<string, SideQuestionScopeMeta>;
+  sideQuestionModelOverrideByScope: Record<string, SideQuestionModelOverride | null>;
+  sideQuestionQuotesByScope: Record<string, SideQuestionQuote[]>;
+  sideQuestionAttachmentsByScope: Record<string, SideQuestionAttachment[]>;
   sideQuestionFocusNonce: number;
   sidePanelLaunchpadFocusNonce: number;
 

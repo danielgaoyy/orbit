@@ -320,13 +320,25 @@ describe("personal-agent-briefing-model", () => {
       "canceled",
     );
 
-    // AutonomousWakeup waiting:* -> idle (not running)
+    //AutonomousWakeup waiting:* or idle pending async work (Goal/FinishSub/grace) -> idle (not completed)
     assert.equal(
       resolveEffectiveBriefingWorkerStatus(
         makeWorker({ state: "idle" }),
         makeLiveAgent({
           status: { state: "autonomous_wakeup", source: "waiting:CI job" },
           has_background_tasks: true,
+        }),
+      ),
+      "idle",
+    );
+    assert.equal(
+      resolveEffectiveBriefingWorkerStatus(
+        makeWorker({ state: "done" }),
+        makeLiveAgent({
+          is_running: false,
+          latest_seq: 12,
+          status: { state: "idle" },
+          has_pending_async_work: true,
         }),
       ),
       "idle",

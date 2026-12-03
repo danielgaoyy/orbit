@@ -119,6 +119,7 @@ import dev.orbit.android.store.StageDeltaReducer
 import dev.orbit.android.store.StagePrependOutcome
 import dev.orbit.android.store.highlightWorkspaceCode
 import dev.orbit.android.store.isForegroundRunning
+import dev.orbit.android.store.isSessionInFlight
 import dev.orbit.android.store.loadOlderStagePrependParity
 import dev.orbit.android.store.readWorkspaceFileChunk
 import dev.orbit.android.ui.composer.OmniComposer
@@ -323,7 +324,7 @@ fun StreamStageScreen(
         childSubagents.filter { it.isAwaitingPermission }
     }
     val runningSubagents = remember(childSubagents) {
-        childSubagents.filter { it.isForegroundRunning() && !it.isAwaitingPermission }
+        childSubagents.filter { it.isSessionInFlight() && !it.isAwaitingPermission }
     }
     val armedTimersCount = remember(ui.hostDetail?.conditionalTimers, currentAgentId) {
         if (currentAgentId.isBlank()) 0

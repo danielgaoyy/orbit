@@ -424,6 +424,29 @@ impl From<TimelineOutlinePrompt> for SessionOutlinePromptView {
     }
 }
 
+fn managed_subagent_tool_status(agent: &AgentCardView) -> ToolCallStatus {
+    if agent.is_awaiting_permission
+        || matches!(
+            agent.status,
+            orbit_protocol::AgentStatus::AwaitingPermission { .. }
+        )
+    {
+        ToolCallStatus::Running
+    } else if matches!(agent.status, orbit_protocol::AgentStatus::Error { .. }) {
+        ToolCallStatus::Failed
+    } else if matches!(agent.status, orbit_protocol::AgentStatus::Closed) {
+        ToolCallStatus::Completed
+    } else if agent.is_session_in_flight() {
+        ToolCallStatus::Running
+    } else if contains_ascii_case_insensitive(&agent.status_label, "error")
+        || contains_ascii_case_insensitive(&agent.status_label, "fail")
+    {
+        ToolCallStatus::Failed
+    } else {
+        ToolCallStatus::Completed
+    }
+}
+
 impl SessionInsightsView {
     pub fn merge_outline(&mut self, full: &[TimelineOutlinePrompt]) {
         if full.is_empty() {
@@ -453,7 +476,7 @@ impl SessionInsightsView {
         let root_settled = fleet_nodes
             .iter()
             .find(|n| n.host_id == root_host_id && n.agent.agent_id == root_agent_id)
-            .is_some_and(|n| !n.agent.is_foreground_running);
+            .is_some_and(|n| !n.agent.is_session_in_flight() && !n.agent.is_awaiting_permission);
         let reconcile_unclaimed = |entry: &mut SessionSubagentEntryView| {
             if entry.depth == 0 {
                 entry.depth = 1;
@@ -472,15 +495,7 @@ impl SessionInsightsView {
                             };
                     }
                 } else {
-                    entry.status = if node.agent.is_foreground_running
-                        || node.agent.is_awaiting_permission
-                    {
-                        ToolCallStatus::Running
-                    } else if contains_ascii_case_insensitive(&node.agent.status_label, "error") {
-                        ToolCallStatus::Failed
-                    } else {
-                        ToolCallStatus::Completed
-                    };
+                    entry.status = managed_subagent_tool_status(&node.agent);
                     if entry.host_id.is_none() {
                         entry.host_id = Some(node.host_id.clone());
                     }
@@ -525,13 +540,7 @@ impl SessionInsightsView {
         for desc in descendants {
             let cid = desc.agent.agent_id.clone();
             claimed_child_ids.insert(cid.clone());
-            let status = if desc.agent.is_foreground_running || desc.agent.is_awaiting_permission {
-                ToolCallStatus::Running
-            } else if contains_ascii_case_insensitive(&desc.agent.status_label, "error") {
-                ToolCallStatus::Failed
-            } else {
-                ToolCallStatus::Completed
-            };
+            let status = managed_subagent_tool_status(&desc.agent);
 
             if let Some(mut existing) = existing_by_child_id.remove(&cid) {
                 existing.status = status;
@@ -6139,13 +6148,8 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
     let mut pr_map: HashMap<String, SessionPullRequestView> = HashMap::new();
     let mut link_map: HashMap<String, SessionLinkView> = HashMap::new();
 
-    let agent_has_live_work = current_agent.is_some_and(|a| {
-        a.is_running
-            || a.has_background_tasks
-            || a.is_background_waiting
-            || a.has_armed_timers
-            || a.is_awaiting_permission
-    });
+    let agent_has_live_work =
+        current_agent.is_some_and(|a| a.is_session_in_flight() || a.is_awaiting_permission);
 
     for (index, raw_item_entry) in items.iter().enumerate() {
         let item = raw_item_entry.borrow();
@@ -6498,13 +6502,7 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
                 continue;
             }
             if ag.parent_agent_id.as_deref() == Some(cur.agent_id.as_str()) {
-                let status = if ag.is_foreground_running || ag.is_awaiting_permission {
-                    ToolCallStatus::Running
-                } else if contains_ascii_case_insensitive(&ag.status_label, "error") {
-                    ToolCallStatus::Failed
-                } else {
-                    ToolCallStatus::Completed
-                };
+                let status = managed_subagent_tool_status(ag);
                 if let Some(existing) = subagent_map.get_mut(&ag.agent_id) {
                     existing.status = status;
                     existing.child_agent_id = Some(ag.agent_id.clone());
@@ -10992,5 +10990,150 @@ Log: file:///tmp/spoofed.log\n";
                 "stale Running provider subagent must not spin when parent is archived/closed/errored"
             );
         }
+    }
+
+    #[test]
+    fn managed_subagents_with_pending_async_work_stay_running_in_session_insights() {
+        use orbit_protocol::AgentStatus;
+        let mk_card = |agent_id: &str,
+                       parent_id: Option<&str>,
+                       status: AgentStatus,
+                       status_label: &str| AgentCardView {
+            agent_id: agent_id.into(),
+            workspace_id: "ws_1".into(),
+            cwd: "/repo".into(),
+            title: agent_id.into(),
+            provider: orbit_protocol::ProviderKind::ClaudeCode,
+            provider_label: "Claude Code".into(),
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: orbit_protocol::SessionMode::AcceptEdits,
+            status,
+            status_label: status_label.into(),
+            is_running: false,
+            is_foreground_running: false,
+            is_background_waiting: false,
+            supports_fast_mode: false,
+            has_background_tasks: false,
+            has_armed_timers: false,
+            has_running_subagents: false,
+            has_pending_async_work: false,
+            is_awaiting_permission: false,
+            parent_agent_id: parent_id.map(ToOwned::to_owned),
+            parent_host_id: None,
+            profile_id: None,
+            background: false,
+            auto_archive: false,
+            attention: orbit_protocol::AttentionState::None,
+            archived_at_rfc3339: None,
+            labels: std::collections::HashMap::new(),
+            latest_seq: 12,
+            created_at_rfc3339: None,
+            last_human_prompt_at_rfc3339: None,
+            updated_at_rfc3339: "2026-12-03T00:00:00Z".into(),
+            is_pinned: false,
+            seen_seq: 0,
+            read_seq: 0,
+            is_unread: false,
+            queued_prompts: Vec::new(),
+            rejected_queue_ids: Vec::new(),
+            handle: None,
+            cluster_suggestion: None,
+            worktree_branch: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+        };
+
+        let mut parent = mk_card("ag_parent", None, AgentStatus::Idle, "Idle");
+        parent.has_running_subagents = true;
+        parent.has_pending_async_work = true;
+
+        let mut bg_child = mk_card(
+            "ag_child_bg",
+            Some("ag_parent"),
+            AgentStatus::AutonomousWakeup {
+                turn_id: "t_bg".into(),
+                source: "waiting:cargo test fail_fast".into(),
+            },
+            "Waiting (cargo test fail_fast)",
+        );
+        bg_child.is_background_waiting = true;
+        bg_child.has_background_tasks = true;
+        bg_child.has_pending_async_work = true;
+
+        let mut timer_child = mk_card(
+            "ag_child_timer",
+            Some("ag_parent"),
+            AgentStatus::Idle,
+            "Idle",
+        );
+        timer_child.has_armed_timers = true;
+        timer_child.has_pending_async_work = true;
+
+        let mut grace_child = mk_card(
+            "ag_child_grace",
+            Some("ag_parent"),
+            AgentStatus::Idle,
+            "Idle",
+        );
+        grace_child.has_pending_async_work = true;
+
+        let mut err_timer_child = mk_card(
+            "ag_child_err",
+            Some("ag_parent"),
+            AgentStatus::Error {
+                message: "boom".into(),
+                recoverable: true,
+            },
+            "Error",
+        );
+        err_timer_child.has_armed_timers = true;
+
+        let settled_child = mk_card(
+            "ag_child_done",
+            Some("ag_parent"),
+            AgentStatus::Idle,
+            "Idle",
+        );
+
+        let host_agents = vec![
+            parent.clone(),
+            bg_child,
+            timer_child,
+            grace_child,
+            err_timer_child,
+            settled_child,
+        ];
+        let mut insights = derive_session_insights_borrowed::<TimelineItemView>(
+            &[],
+            Some(&parent.cwd),
+            Some(&parent),
+            &host_agents,
+            &[],
+        );
+        let fleet_nodes: Vec<FleetAgentNodeRef> = host_agents
+            .iter()
+            .cloned()
+            .map(|agent| FleetAgentNodeRef {
+                host_id: "h1".into(),
+                host_name: "Host 1".into(),
+                agent,
+            })
+            .collect();
+        insights.apply_fleet_subagent_lineage("h1", "ag_parent", "Parent", &fleet_nodes);
+
+        let by_id: std::collections::HashMap<String, ToolCallStatus> = insights
+            .subagents
+            .into_iter()
+            .map(|s| (s.id, s.status))
+            .collect();
+        assert_eq!(by_id.get("ag_child_bg"), Some(&ToolCallStatus::Running));
+        assert_eq!(by_id.get("ag_child_timer"), Some(&ToolCallStatus::Running));
+        assert_eq!(by_id.get("ag_child_grace"), Some(&ToolCallStatus::Running));
+        assert_eq!(by_id.get("ag_child_err"), Some(&ToolCallStatus::Failed));
+        assert_eq!(by_id.get("ag_child_done"), Some(&ToolCallStatus::Completed));
     }
 }

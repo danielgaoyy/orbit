@@ -314,6 +314,38 @@ impl AgentCardView {
         self.session_tier() == SessionTier::Subagent
     }
 
+    /// True when the agent has an armed timer/schedule while not running in the foreground.
+    #[must_use]
+    pub fn is_timer_waiting(&self) -> bool {
+        !self.is_foreground_running && self.has_armed_timers
+    }
+
+    /// True when the agent has active non-timer asynchronous work in flight (running subagents,
+    /// blocking background command tasks, cross-host finish subscriptions, active goals, or the
+    /// daemon's post-subagent handoff grace window).
+    #[must_use]
+    pub fn is_async_work_running(&self) -> bool {
+        if self.has_running_subagents {
+            return true;
+        }
+        if self.has_background_tasks && !self.has_armed_timers {
+            return true;
+        }
+        self.has_pending_async_work && !self.has_armed_timers
+    }
+
+    /// True while the session is logically still in flight and has NOT settled yet — covering
+    /// foreground turns, running subagents, background command tasks, armed timers, active goals,
+    /// cross-host finish subscriptions, and the handoff coalescing grace window.
+    #[must_use]
+    pub fn is_session_in_flight(&self) -> bool {
+        self.is_foreground_running
+            || self.has_running_subagents
+            || self.has_background_tasks
+            || self.has_armed_timers
+            || self.has_pending_async_work
+    }
+
     /// True if this session is a user-visible primary `Conversation`.
     pub fn is_primary_conversation(&self) -> bool {
         self.session_tier() == SessionTier::Conversation

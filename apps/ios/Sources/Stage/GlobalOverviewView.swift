@@ -436,7 +436,7 @@ struct GlobalOverviewView: View {
                                 size: 18,
                                 statusDotColor: child.isAwaitingPermission
                                     ? palette.warning
-                                    : (child.isForegroundRunning ? palette.direct : nil)
+                                    : (child.isSessionInFlight ? palette.direct : nil)
                             )
                         }
                     }

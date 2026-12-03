@@ -1,24 +1,67 @@
 package dev.orbit.android.ui.stage
 
-import androidx.compose.foundation.*
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.orbit.android.R
-import dev.orbit.android.store.*
+import dev.orbit.android.store.OrbitAndroidStore
+import dev.orbit.android.store.OrbitUiState
+import dev.orbit.android.store.PlanApprovalSpec
+import dev.orbit.android.store.isForegroundRunning
+import dev.orbit.android.ui.theme.OrbitLucideIcon
+import dev.orbit.android.ui.theme.OrbitLucideIcons
+import dev.orbit.android.ui.theme.OrbitSpacing
+import dev.orbit.android.ui.theme.OrbitSubagentAvatar
 import dev.orbit.android.ui.theme.OrbitTheme
-import uniffi.orbit_ffi_uniffi.*
+import kotlinx.coroutines.delay
+import uniffi.orbit_ffi_uniffi.FfiAgentMessageDeliveryStatus
+import uniffi.orbit_ffi_uniffi.FfiAgentMessageKind
+import uniffi.orbit_ffi_uniffi.FfiProviderSubagentEvent
+import uniffi.orbit_ffi_uniffi.FfiTimelineItem
+import uniffi.orbit_ffi_uniffi.FfiToolStatus
+import uniffi.orbit_ffi_uniffi.PlanApprovalAction
+import uniffi.orbit_ffi_uniffi.SessionMode
 
 @Composable
 internal fun StageLineage(ui: OrbitUiState, store: OrbitAndroidStore) {
     val agent = ui.activeAgent ?: return
     val host = ui.selectedHostId ?: return
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
     val members = ui.hostDetail?.agents.orEmpty().filter { it.agentId != agent.agentId }
     val children =
         members.filter { it.parentAgentId == agent.agentId && (it.parentHostId ?: host) == host }
@@ -35,28 +78,60 @@ internal fun StageLineage(ui: OrbitUiState, store: OrbitAndroidStore) {
         }
     var selectedProviderChild by remember { mutableStateOf<String?>(null) }
     selectedProviderChild?.let { id ->
-        var events by remember(id) { mutableStateOf<List<FfiProviderSubagentEvent>>(emptyList()) }
-        var error by remember(id) { mutableStateOf<String?>(null) }
-        var opened by remember(id) { mutableStateOf(false) }
-        LaunchedEffect(id, ui.hostDetail?.revision, ui.agentStage?.revision) {
+        val activeSubagent = providerChildren.firstOrNull { it.providerSubagentId == id }
+        val isSubagentRunning = activeSubagent?.status == FfiToolStatus.RUNNING
+        val subagentLastSeq = activeSubagent?.lastSeq ?: 0uL
+        var events by remember(host, agent.agentId, id) {
+            mutableStateOf<List<FfiProviderSubagentEvent>>(emptyList())
+        }
+        var error by remember(host, agent.agentId, id) { mutableStateOf<String?>(null) }
+        var opened by remember(host, agent.agentId, id) { mutableStateOf(false) }
+
+        // Key ONLY on subagent-specific state (never parent agentStage.revision) with debounce (`P1-5`).
+        LaunchedEffect(host, agent.agentId, id, activeSubagent?.status, subagentLastSeq) {
+            if (opened) {
+                delay(500L)
+            }
             try {
                 val shouldOpen = !opened
                 events = store.providerTimeline(host, agent.agentId, id, shouldOpen)
                 opened = true
+                error = null
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
                 error = e.localizedMessage
             }
         }
+
+        // Calm periodic refresh while the provider subagent is actively running.
+        LaunchedEffect(host, agent.agentId, id, isSubagentRunning) {
+            if (!isSubagentRunning) return@LaunchedEffect
+            while (true) {
+                delay(3_000L)
+                try {
+                    events = store.providerTimeline(host, agent.agentId, id, false)
+                    error = null
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    error = e.localizedMessage
+                }
+            }
+        }
         dev.orbit.android.ui.sheets.ToolSheet(
             R.string.stage_lineage_subagents,
             { selectedProviderChild = null },
         ) {
-            error?.let { Text(it) }
-            androidx.compose.foundation.lazy.LazyColumn {
+            error?.let { Text(it, color = colors.dangerRemoved) }
+            LazyColumn {
                 items(events.size) { i ->
-                    Text(events[i].summaryText, style = OrbitTheme.typography.body)
+                    Text(
+                        events[i].summaryText,
+                        style = typography.body,
+                        color = colors.fgPrimary,
+                        modifier = Modifier.padding(vertical = 4.dp),
+                    )
                 }
             }
         }
@@ -66,33 +141,109 @@ internal fun StageLineage(ui: OrbitUiState, store: OrbitAndroidStore) {
             peers.isEmpty() &&
             providerChildren.isEmpty() &&
             agent.parentAgentId == null
-    )
+    ) {
         return
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-        providerChildren.forEach { child ->
-            TextButton(onClick = { selectedProviderChild = child.providerSubagentId }) {
-                Text(
-                    stringResource(R.string.stage_lineage_subagents) +
-                        " · " +
-                        child.role.ifBlank { child.id }
-                )
-            }
-        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = OrbitSpacing.lg, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         agent.parentAgentId?.let { parent ->
-            TextButton(onClick = { store.selectHostAndAgent(agent.parentHostId ?: host, parent) }) {
+            val parentCard = members.find { it.agentId == parent }
+            val pillShape = CircleShape
+            Row(
+                modifier = Modifier
+                    .clip(pillShape)
+                    .background(colors.subtleFill, pillShape)
+                    .border(OrbitSpacing.hairline, colors.hairline, pillShape)
+                    .clickable { store.selectHostAndAgent(agent.parentHostId ?: host, parent) }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                OrbitLucideIcon(
+                    iconRes = OrbitLucideIcons.CornerDownRight,
+                    contentDescription = null,
+                    tint = colors.fgMuted,
+                    size = 12.dp,
+                )
                 Text(
-                    stringResource(R.string.stage_lineage_parent) +
+                    text = stringResource(R.string.stage_lineage_parent) +
                         " · " +
-                        (members.find { it.agentId == parent }?.title ?: parent)
+                        (parentCard?.title?.ifBlank { parentCard.providerLabel } ?: parent),
+                    style = typography.metaMedium,
+                    color = colors.fgSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
+
+        providerChildren.forEach { child ->
+            val pillShape = CircleShape
+            Row(
+                modifier = Modifier
+                    .clip(pillShape)
+                    .background(colors.subtleFill, pillShape)
+                    .border(OrbitSpacing.hairline, colors.hairline, pillShape)
+                    .clickable { selectedProviderChild = child.providerSubagentId }
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                OrbitSubagentAvatar(seed = child.id, size = 18.dp)
+                Text(
+                    text = child.role.ifBlank { child.id },
+                    style = typography.metaMedium,
+                    color = colors.fgSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
         listOf(R.string.stage_lineage_subagents to children, R.string.stage_lineage_peers to peers)
             .forEach { (label, rows) ->
                 rows.forEach { row ->
-                    TextButton(onClick = { store.selectHostAndAgent(host, row.agentId) }) {
+                    val statusDot = when {
+                        row.isAwaitingPermission -> colors.warning
+                        row.isForegroundRunning() -> colors.primary
+                        else -> null
+                    }
+                    val borderCol = if (row.isAwaitingPermission) {
+                        colors.warning.copy(alpha = 0.55f)
+                    } else {
+                        colors.hairline
+                    }
+                    val pillShape = CircleShape
+                    Row(
+                        modifier = Modifier
+                            .clip(pillShape)
+                            .background(colors.subtleFill, pillShape)
+                            .border(OrbitSpacing.hairline, borderCol, pillShape)
+                            .clickable { store.selectHostAndAgent(host, row.agentId) }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        OrbitSubagentAvatar(
+                            seed = row.agentId,
+                            size = 18.dp,
+                            statusDotColor = statusDot,
+                        )
                         Text(
-                            stringResource(label) + " · " + row.title.ifBlank { row.providerLabel }
+                            text = row.title.ifBlank {
+                                stringResource(label) + " · " + row.providerLabel
+                            },
+                            style = typography.metaMedium,
+                            color = if (row.isAwaitingPermission) colors.warning else colors.fgSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -104,39 +255,76 @@ internal fun StageLineage(ui: OrbitUiState, store: OrbitAndroidStore) {
 internal fun AgentMessageBody(
     message: FfiTimelineItem.AgentMessage,
     onInterruptDeliver: (() -> Unit)? = null,
+    onOpenSourceAgent: ((hostId: String, agentId: String) -> Unit)? = null,
+    currentHostId: String? = null,
 ) {
-    MarkdownBlocks(blocks = message.blocks, fallbackText = message.text)
-    message.deliveryStatus?.let { status ->
-        val label =
-            when (status) {
+    // Delegated incoming direct message with source title -> right-aligned "From <source>" bubble (`H-12`)
+    if (message.kind == FfiAgentMessageKind.DIRECT_MESSAGE && !message.sourceTitle.isNullOrBlank()) {
+        DelegatedPromptBubbleRow(
+            message = message,
+            onOpenSourceAgent = onOpenSourceAgent,
+            currentHostId = currentHostId,
+            onInterruptDeliver = onInterruptDeliver,
+        )
+        return
+    }
+
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+    ) {
+        val sourceTitle = message.sourceTitle?.takeIf { it.isNotBlank() }
+        if (sourceTitle != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                OrbitLucideIcon(
+                    iconRes = OrbitLucideIcons.Bot,
+                    contentDescription = null,
+                    tint = colors.fgMuted,
+                    size = 12.dp,
+                )
+                Text(
+                    text = stringResource(R.string.stage_w1_from_source, sourceTitle),
+                    style = typography.metaMedium,
+                    color = colors.fgMuted,
+                )
+            }
+        }
+        MarkdownBlocks(blocks = message.blocks, fallbackText = message.text)
+        message.deliveryStatus?.let { status ->
+            val label = when (status) {
                 FfiAgentMessageDeliveryStatus.QUEUED -> R.string.stage_delivery_queued
                 FfiAgentMessageDeliveryStatus.DISPATCHED -> R.string.stage_delivery_dispatched
                 FfiAgentMessageDeliveryStatus.SETTLED -> R.string.stage_delivery_settled
                 FfiAgentMessageDeliveryStatus.DROPPED -> R.string.stage_delivery_dropped
             }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                stringResource(label),
-                Modifier.border(0.5.dp, OrbitTheme.colors.hairline, RoundedCornerShape(6.dp))
-                    .padding(horizontal = 8.dp, vertical = 2.dp),
-                style = OrbitTheme.typography.meta,
-                color =
-                    if (status == FfiAgentMessageDeliveryStatus.DROPPED) OrbitTheme.colors.dangerRemoved
-                    else OrbitTheme.colors.fgSecondary,
-            )
-            if (status == FfiAgentMessageDeliveryStatus.QUEUED && onInterruptDeliver != null) {
-                TextButton(
-                    onClick = onInterruptDeliver,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                ) {
-                    Text(
-                        stringResource(R.string.stage_interrupt_deliver),
-                        style = OrbitTheme.typography.metaMedium,
-                        color = OrbitTheme.colors.primary,
-                    )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    stringResource(label),
+                    Modifier
+                        .border(0.5.dp, colors.hairline, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                    style = typography.meta,
+                    color = if (status == FfiAgentMessageDeliveryStatus.DROPPED) colors.dangerRemoved else colors.fgSecondary,
+                )
+                if (status == FfiAgentMessageDeliveryStatus.QUEUED && onInterruptDeliver != null) {
+                    TextButton(
+                        onClick = onInterruptDeliver,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                        Text(
+                            stringResource(R.string.stage_interrupt_deliver),
+                            style = typography.metaMedium,
+                            color = colors.primary,
+                        )
+                    }
                 }
             }
         }
@@ -174,7 +362,7 @@ internal fun PlanReview(plan: PlanApprovalSpec, store: OrbitAndroidStore) =
                         .orEmpty()
                         .trimStart('#', ' '),
                     maxLines = 1,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    overflow = TextOverflow.Ellipsis,
                     style = OrbitTheme.typography.meta,
                     color = OrbitTheme.colors.fgSecondary,
                 )

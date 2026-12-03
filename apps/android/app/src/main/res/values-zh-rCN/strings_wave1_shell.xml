@@ -1,0 +1,127 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Wave 1 Shell, TopBar, Overflow Menu & Haptics -->
+    <string name="wave1_shell_menu_workspace_tools">工作区工具</string>
+    <string name="wave1_shell_menu_conversation_actions">当前对话</string>
+    <string name="wave1_shell_menu_subagents">子代理</string>
+    <string name="wave1_shell_menu_worktree_handoff">Worktree 交接</string>
+    <string name="wave1_shell_menu_dev_scripts">开发脚本</string>
+    <string name="wave1_shell_menu_compact_context">压缩上下文</string>
+    <string name="wave1_shell_toast_compacted">已请求压缩上下文</string>
+    <string name="wave1_shell_toast_compact_failed">压缩上下文失败</string>
+    <string name="wave1_shell_toast_copied_path">已复制路径</string>
+    <string name="wave1_shell_toast_copied_terminal">已复制终端输出</string>
+    <string name="wave1_shell_toast_copied_answer">已复制回答</string>
+    <string name="wave1_shell_topbar_no_host_paired">尚未配对主机</string>
+    <string name="wave1_shell_topbar_collapse_sidebar">收起主机侧栏</string>
+    <string name="wave1_shell_topbar_expand_sidebar">展开主机侧栏</string>
+    <string name="wave1_shell_topbar_show_briefing">显示个人代理简报</string>
+    <string name="wave1_shell_topbar_hide_briefing">隐藏个人代理简报</string>
+    <string name="wave1_shell_files_count_one">1 个文件</string>
+    <string name="wave1_shell_files_count_many">%1$d 个文件</string>
+    <string name="wave1_shell_active_count">%1$d 个运行中</string>
+
+    <!-- Wave 1 Sidebar Tree, Global Nav, Project Menus & Bottom Dock -->
+    <string name="wave1_shell_sidebar_projects">项目</string>
+    <string name="wave1_shell_sidebar_needs_attention">需要处理</string>
+    <string name="wave1_shell_sidebar_pinned">已置顶</string>
+    <string name="wave1_shell_sidebar_sort_by">排序方式</string>
+    <string name="wave1_shell_sidebar_show">显示范围</string>
+    <string name="wave1_shell_sidebar_sort_filter_a11y">排序与筛选对话</string>
+    <string name="wave1_shell_sidebar_add_workspace_a11y">添加工作区目录</string>
+    <string name="wave1_shell_sidebar_clear_search">清除搜索</string>
+    <string name="wave1_shell_sidebar_show_all">显示全部对话</string>
+    <string name="wave1_shell_sidebar_no_matching">没有匹配的项目或对话。</string>
+    <string name="wave1_shell_sidebar_no_active_unread">暂无运行中或未读对话。</string>
+    <string name="wave1_shell_sidebar_no_projects">暂未发现仓库。</string>
+    <string name="wave1_shell_sidebar_show_less">收起</string>
+    <string name="wave1_shell_sidebar_show_more">展开其余 %1$d 项…</string>
+    <string name="wave1_shell_sidebar_no_hosts_title">尚未配对主机</string>
+    <string name="wave1_shell_sidebar_no_hosts_body">通过二维码配对远程 Orbit 守护进程，或连接本地守护进程以浏览仓库与会话。</string>
+    <string name="wave1_shell_sidebar_pair_remote">配对远程主机 (QR / URI)</string>
+    <string name="wave1_shell_sidebar_hosts">主机列表</string>
+    <string name="wave1_shell_sidebar_no_host_short">无主机</string>
+    <string name="wave1_shell_sidebar_tap_to_pair">点击配对主机</string>
+    <string name="wave1_shell_sidebar_switch_host_a11y">切换主机</string>
+    <string name="wave1_shell_sidebar_pair_new_host">配对新主机</string>
+    <string name="wave1_shell_sidebar_connect_local_host">连接本地主机</string>
+    <string name="wave1_shell_sidebar_new_session_here">在此新建会话</string>
+    <string name="wave1_shell_sidebar_select_workspace">选择工作区</string>
+    <string name="wave1_shell_sidebar_create_workspace">创建工作区</string>
+    <string name="wave1_shell_sidebar_rename_project">重命名项目</string>
+    <string name="wave1_shell_sidebar_workspaces_section">工作区</string>
+    <string name="wave1_shell_sidebar_archived_workspaces_section">已归档工作区</string>
+    <string name="wave1_shell_sidebar_archive_workspace">归档 %1$s</string>
+    <string name="wave1_shell_sidebar_restore_workspace">恢复 %1$s</string>
+    <string name="wave1_shell_sidebar_pin_project">固定项目</string>
+    <string name="wave1_shell_sidebar_unpin_project">取消固定项目</string>
+    <string name="wave1_shell_sidebar_remove_project">移除项目</string>
+    <string name="wave1_shell_sidebar_remove_project_title">移除项目？</string>
+    <string name="wave1_shell_sidebar_remove_project_body">确定要从侧栏移除“%1$s”吗？磁盘上的文件不会被删除。</string>
+    <string name="wave1_shell_sidebar_remove_project_running_body">确定要从侧栏移除“%1$s”吗？该项目仍有 %2$d 个活跃会话。磁盘文件不会被删除。</string>
+    <string name="wave1_shell_sidebar_rename_placeholder">项目名称</string>
+    <string name="wave1_shell_sidebar_rename_action">重命名</string>
+    <string name="wave1_shell_sidebar_renamed_toast">已重命名为 %1$s</string>
+    <string name="wave1_shell_sidebar_create_ws_title">创建工作区</string>
+    <string name="wave1_shell_sidebar_create_ws_name_hint">工作区名称（可选）</string>
+    <string name="wave1_shell_sidebar_create_ws_worktree">使用独立 Git Worktree</string>
+    <string name="wave1_shell_sidebar_create_ws_branch_hint">分支名称（可选）</string>
+    <string name="wave1_shell_sidebar_create_ws_action">创建</string>
+    <string name="wave1_shell_sidebar_ws_created_toast">工作区已创建</string>
+    <string name="wave1_shell_sidebar_ws_archived_toast">工作区已归档</string>
+    <string name="wave1_shell_sidebar_ws_restored_toast">工作区已恢复</string>
+    <string name="wave1_shell_sidebar_pin_conv">置顶对话</string>
+    <string name="wave1_shell_sidebar_unpin_conv">取消置顶对话</string>
+    <string name="wave1_shell_sidebar_mark_read">标为已读</string>
+    <string name="wave1_shell_sidebar_mark_unread">标为未读</string>
+    <string name="wave1_shell_sidebar_archive_session">归档会话</string>
+    <string name="wave1_shell_sidebar_status_approval">等待审批</string>
+    <string name="wave1_shell_sidebar_status_running">运行中</string>
+    <string name="wave1_shell_sidebar_status_error">错误</string>
+    <string name="wave1_shell_sidebar_status_stopped">已停止</string>
+
+    <!-- Wave 1 Wide Personal Agent Briefing Rail -->
+    <string name="wave1_shell_briefing_title">简报</string>
+    <string name="wave1_shell_briefing_needs_you">需要你处理</string>
+    <string name="wave1_shell_briefing_in_progress">进行中</string>
+    <string name="wave1_shell_briefing_waiting">等待中</string>
+    <string name="wave1_shell_briefing_completed">已完成</string>
+    <string name="wave1_shell_briefing_hosts">主机</string>
+    <string name="wave1_shell_briefing_all_quiet">所有主机一切安静。</string>
+    <string name="wave1_shell_briefing_while_away">离开期间：%1$d 项已完成 · %2$d 项已自动处理</string>
+    <string name="wave1_shell_briefing_allow">允许</string>
+    <string name="wave1_shell_briefing_deny">拒绝</string>
+    <string name="wave1_shell_briefing_open">打开</string>
+    <string name="wave1_shell_briefing_pa_recommends_allow">个人代理建议允许</string>
+    <string name="wave1_shell_briefing_pa_recommends_deny">个人代理建议拒绝</string>
+    <string name="wave1_shell_briefing_online">在线</string>
+    <string name="wave1_shell_briefing_offline">离线</string>
+
+    <!-- Wave 1 Archived Sessions Sheet -->
+    <string name="wave1_shell_archived_subtitle_count">共 %1$d 个已归档会话</string>
+    <string name="wave1_shell_archived_search_placeholder">搜索已归档会话…</string>
+    <string name="wave1_shell_archived_empty_title">暂无已归档会话</string>
+    <string name="wave1_shell_archived_empty_hint">已归档的对话会显示在此处，随时可恢复或永久删除。</string>
+    <string name="wave1_shell_archived_no_matches">没有匹配的会话</string>
+    <string name="wave1_shell_archived_restore">恢复</string>
+    <string name="wave1_shell_archived_delete_title">永久删除？</string>
+    <string name="wave1_shell_archived_delete_body">这将从主机守护进程中永久删除“%1$s”，且无法撤销。</string>
+    <string name="wave1_shell_archived_delete_forever">永久删除</string>
+    <string name="wave1_shell_untitled_session">未命名会话</string>
+
+    <!-- Wave 1 Workspace Dev Scripts, Worktree Handoff & Subagents Hooks -->
+    <string name="wave1_shell_scripts_empty">当前工作区尚未配置开发脚本。</string>
+    <string name="wave1_shell_scripts_start">启动</string>
+    <string name="wave1_shell_scripts_stop">停止</string>
+    <string name="wave1_shell_scripts_running">运行中</string>
+    <string name="wave1_shell_scripts_failed">失败</string>
+    <string name="wave1_shell_scripts_stopped">已停止</string>
+    <string name="wave1_shell_handoff_loading">正在检查 Worktree 变更…</string>
+    <string name="wave1_shell_handoff_no_workspace">当前没有可用于交接的工作区。</string>
+    <string name="wave1_shell_handoff_apply">应用到本地</string>
+    <string name="wave1_shell_handoff_move">迁移到本地</string>
+    <string name="wave1_shell_handoff_summary_stats">%1$d 个文件 · +%2$d -%3$d</string>
+    <string name="wave1_shell_handoff_no_changes">当前没有待交接的 Worktree 变更。</string>
+    <string name="wave1_shell_handoff_done">交接已完成</string>
+    <string name="wave1_shell_subagents_empty">当前会话暂无子代理。</string>
+</resources>

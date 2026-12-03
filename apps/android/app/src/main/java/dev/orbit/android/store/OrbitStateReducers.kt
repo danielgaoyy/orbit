@@ -1,15 +1,25 @@
 package dev.orbit.android.store
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import uniffi.orbit_ffi_uniffi.FfiAgentStage
 import uniffi.orbit_ffi_uniffi.FfiAgentStageDelta
+import uniffi.orbit_ffi_uniffi.FfiAgentStagePrependDelta
+import uniffi.orbit_ffi_uniffi.FfiAgentStagePrependRequest
 import uniffi.orbit_ffi_uniffi.FfiConnectionState
 import uniffi.orbit_ffi_uniffi.FfiHostCard
+import uniffi.orbit_ffi_uniffi.FfiPendingPlanApproval
 import uniffi.orbit_ffi_uniffi.FfiProviderKind
 import uniffi.orbit_ffi_uniffi.FfiPushPreferences
 import uniffi.orbit_ffi_uniffi.FfiReasoningEffort
+import uniffi.orbit_ffi_uniffi.FfiRewindAgentResult
+import uniffi.orbit_ffi_uniffi.FfiRewindPreview
 import uniffi.orbit_ffi_uniffi.FfiSessionMode
+import uniffi.orbit_ffi_uniffi.FfiStageTurn
 import uniffi.orbit_ffi_uniffi.FfiTimelineItem
 import uniffi.orbit_ffi_uniffi.FfiToolCallDetail
+import uniffi.orbit_ffi_uniffi.FfiTurnLiveSegment
 import uniffi.orbit_ffi_uniffi.GuardianAssessment
 import uniffi.orbit_ffi_uniffi.GuardianRiskLevel
 import uniffi.orbit_ffi_uniffi.GuardianDecision
@@ -57,9 +67,125 @@ data class StageMergeOutcome(
     val hasOlderTurns: Boolean,
     val oldestLoadedSeq: ULong,
     val auxRevision: ULong,
+    val hasOlderHistory: Boolean = hasOlderTurns,
+    val activeTurnKey: String? = null,
+    val pendingPlanApproval: FfiPendingPlanApproval? = null,
 )
 
+/**
+ * Pure incremental prepend-delta merge outcome for 1-screen older-history pagination (`H-10`).
+ */
+data class StagePrependOutcome(
+    val stage: FfiAgentStage,
+    val hasOlderTurns: Boolean,
+    val hasOlderHistory: Boolean,
+    val oldestLoadedSeq: ULong,
+    val auxRevision: ULong,
+    val prependedTurnCount: Int,
+    val replacedHeadCount: Int,
+    val activeTurnKey: String? = null,
+    val pendingPlanApproval: FfiPendingPlanApproval? = null,
+) {
+    /** True when the prepend delta actually prepended new turns or updated head turn(s). */
+    val madeHeadProgress: Boolean
+        get() = prependedTurnCount > 0 || replacedHeadCount > 0
+}
+
+/**
+ * Outcome of invoking `loadOlderStagePrependParity`: distinguishes synchronous prepend merges
+ * from asynchronous remote daemon page loads that arrive via `TimelineChanged`.
+ */
+data class StageLoadOlderParityResult(
+    val outcome: StagePrependOutcome?,
+    val requestedRemoteLoad: Boolean,
+    val usedFallbackFull: Boolean,
+) {
+    /**
+     * True when `loadOlderAgentTimeline` dispatched an async remote daemon fetch whose events
+     * have not yet arrived in `outcome` (`P0-2` — callers must wait rather than spinning).
+     */
+    val isAwaitingRemoteTimeline: Boolean
+        get() = requestedRemoteLoad && (outcome == null || !outcome.madeHeadProgress)
+}
+
 object StageDeltaReducer {
+    /**
+     * Returns the earliest timeline sequence present in [turn] (`> 0`), or `0uL` when empty.
+     */
+    fun earliestSeqInTurn(turn: FfiStageTurn): ULong {
+        var best = ULong.MAX_VALUE
+        fun record(seq: ULong) {
+            if (seq > 0uL && seq < best) best = seq
+        }
+        fun recordItem(item: FfiTimelineItem?) {
+            when (item) {
+                is FfiTimelineItem.UserPrompt -> record(item.seq)
+                is FfiTimelineItem.AssistantThinking -> record(item.seq)
+                is FfiTimelineItem.AssistantMessage -> record(item.seq)
+                is FfiTimelineItem.ToolCall -> record(item.seq)
+                is FfiTimelineItem.PermissionRequest -> record(item.seq)
+                is FfiTimelineItem.QuestionRequest -> record(item.seq)
+                is FfiTimelineItem.Notice -> record(item.seq)
+                is FfiTimelineItem.AgentMessage -> record(item.seq)
+                null -> Unit
+            }
+        }
+        if (turn.anchorSeq > 0uL) record(turn.anchorSeq)
+        recordItem(turn.userPrompt)
+        recordItem(turn.agentMessage)
+        recordItem(turn.foldedSteps.firstOrNull())
+        recordItem(turn.terminalReply)
+        recordItem(turn.notices.firstOrNull())
+        turn.compactions.firstOrNull()?.let { record(it.seq) }
+        val segs = turn.displaySegments ?: turn.liveSegments
+        for (seg in segs) {
+            when (seg) {
+                is FfiTurnLiveSegment.StepGroup -> {
+                    record(seg.firstSeq)
+                    recordItem(seg.items.firstOrNull())
+                }
+                is FfiTurnLiveSegment.AssistantMessage -> recordItem(seg.item)
+                is FfiTurnLiveSegment.AgentMessage -> recordItem(seg.item)
+                is FfiTurnLiveSegment.Notice -> recordItem(seg.item)
+                is FfiTurnLiveSegment.Compaction,
+                is FfiTurnLiveSegment.Wakeup,
+                -> Unit
+            }
+        }
+        return if (best == ULong.MAX_VALUE) 0uL else best
+    }
+
+    /**
+     * True when the full-session outline proves earlier prompts exist before the earliest loaded seq
+     * (`outline_proves_older` parity with HarmonyOS & iOS `OrbitStageStreamState.outlineProvesOlder`).
+     */
+    fun outlineProvesOlder(
+        stage: FfiAgentStage?,
+        oldestLoadedSeq: ULong,
+    ): Boolean {
+        if (stage == null) return false
+        val prompts = stage.insights.outlinePrompts
+        if (prompts.isEmpty()) return false
+        val effectiveOldest = if (oldestLoadedSeq > 0uL) {
+            oldestLoadedSeq
+        } else {
+            stage.turns.firstOrNull()?.let { earliestSeqInTurn(it) } ?: 0uL
+        }
+        if (effectiveOldest <= 1uL) return false
+        if (prompts.any { it.seq > 0uL && it.seq < effectiveOldest }) return true
+        return prompts.size > stage.turns.size
+    }
+
+    /**
+     * Authoritative older-history flag combining local windowed turns and remote/replica origin
+     * proofs (`timeline_reached_origin` / `outline_proves_older`).
+     */
+    fun hasOlderHistory(
+        hasOlderTurns: Boolean,
+        hasOlderHistory: Boolean,
+        outlineProvesOlder: Boolean = false,
+    ): Boolean = hasOlderTurns || hasOlderHistory || outlineProvesOlder
+
     fun merge(
         prevStage: FfiAgentStage?,
         hostId: String,
@@ -83,11 +209,77 @@ object StageDeltaReducer {
             insights = aux?.insights ?: delta.insights,
             latestSeq = delta.latestSeq,
         )
+        val outlineOlder = outlineProvesOlder(mergedStage, delta.oldestLoadedSeq)
+        val effectiveOlderHistory = hasOlderHistory(delta.hasOlderTurns, delta.hasOlderHistory, outlineOlder)
         return StageMergeOutcome(
             stage = mergedStage,
-            hasOlderTurns = delta.hasOlderTurns,
+            hasOlderTurns = effectiveOlderHistory,
             oldestLoadedSeq = delta.oldestLoadedSeq,
             auxRevision = delta.auxRevision,
+            hasOlderHistory = effectiveOlderHistory,
+            activeTurnKey = delta.activeTurnKey,
+            pendingPlanApproval = delta.pendingPlanApproval,
+        )
+    }
+
+    /**
+     * Applies an incremental `FfiAgentStagePrependDelta` onto `prevStage`, preserving unchanged
+     * suffix turns and `sessionTurnDiffs` (when `omitSessionDiffs = true`).
+     * Returns `null` when `delta.fallbackFull` is true so callers can fall back to full delta reload.
+     */
+    fun applyStagePrependDelta(
+        prevStage: FfiAgentStage?,
+        hostId: String,
+        agentId: String,
+        delta: FfiAgentStagePrependDelta,
+    ): StagePrependOutcome? {
+        if (delta.fallbackFull) return null
+        val sameStage = prevStage != null &&
+            prevStage.hostId == hostId &&
+            (prevStage.agent?.agentId ?: agentId) == agentId
+        val baseTurns = if (sameStage) prevStage!!.turns else emptyList()
+        val replaceHead = delta.replaceHeadCount.toInt().coerceIn(0, baseTurns.size)
+        val afterHead = if (delta.prependedTurns.isNotEmpty() || replaceHead > 0) {
+            delta.prependedTurns + baseTurns.drop(replaceHead)
+        } else {
+            baseTurns
+        }
+        val mergedTurns = if (delta.tailChangedTurns.isNotEmpty()) {
+            val tailFrom = delta.tailReplaceFromTurnIndex.toInt().coerceIn(0, afterHead.size)
+            afterHead.take(tailFrom) + delta.tailChangedTurns
+        } else {
+            afterHead
+        }
+        val aux = prevStage.takeIf { sameStage && delta.auxUnchanged }
+        val preservedSessionDiffs = when {
+            aux != null -> aux.sessionTurnDiffs
+            delta.sessionTurnDiffs.isNotEmpty() -> delta.sessionTurnDiffs
+            sameStage -> prevStage!!.sessionTurnDiffs
+            else -> emptyList()
+        }
+        val mergedStage = FfiAgentStage(
+            revision = delta.revision,
+            hostId = delta.hostId,
+            agent = delta.agent ?: prevStage?.takeIf { sameStage }?.agent,
+            turns = mergedTurns,
+            pendingPermissions = aux?.pendingPermissions ?: delta.pendingPermissions,
+            pendingQuestions = aux?.pendingQuestions ?: delta.pendingQuestions,
+            sessionTurnDiffs = preservedSessionDiffs,
+            insights = aux?.insights ?: delta.insights,
+            latestSeq = delta.latestSeq,
+        )
+        val outlineOlder = outlineProvesOlder(mergedStage, delta.oldestLoadedSeq)
+        val effectiveOlder = hasOlderHistory(delta.hasOlderTurns, delta.hasOlderHistory, outlineOlder)
+        return StagePrependOutcome(
+            stage = mergedStage,
+            hasOlderTurns = delta.hasOlderTurns,
+            hasOlderHistory = effectiveOlder,
+            oldestLoadedSeq = delta.oldestLoadedSeq,
+            auxRevision = delta.auxRevision,
+            prependedTurnCount = delta.prependedTurns.size,
+            replacedHeadCount = replaceHead,
+            activeTurnKey = delta.activeTurnKey,
+            pendingPlanApproval = delta.pendingPlanApproval,
         )
     }
 
@@ -107,6 +299,116 @@ object StageDeltaReducer {
         }
         return fallbackPrependDelta.coerceIn(0, newTurnKeys.lastIndex)
     }
+}
+
+/**
+ * Loads one screen (~48 events) of older timeline history using `agent_stage_prepend_delta`
+ * with `omitSessionDiffs = true` and `knownLatestSeq` so active tails and session diffs are
+ * never redundantly re-serialized on scroll-up pagination (`H-10`).
+ */
+suspend fun OrbitAndroidStore.loadOlderStagePrependParity(
+    hostId: String,
+    agentId: String,
+    currentStage: FfiAgentStage,
+    sinceAuxRevision: ULong?,
+    limitEvents: UInt = 48u,
+): StageLoadOlderParityResult {
+    val activeCore = core ?: coreReady.await()
+        ?: return StageLoadOlderParityResult(
+            outcome = null,
+            requestedRemoteLoad = false,
+            usedFallbackFull = false,
+        )
+    val requestedRemote = try {
+        withContext(Dispatchers.IO) {
+            activeCore.loadOlderAgentTimeline(hostId, agentId, limitEvents)
+        }
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (_: Throwable) {
+        false
+    }
+    val turns = currentStage.turns
+    val req = FfiAgentStagePrependRequest(
+        hostId = hostId,
+        agentId = agentId,
+        sinceRevision = currentStage.revision,
+        sinceAuxRevision = sinceAuxRevision?.takeIf { it > 0uL },
+        knownFirstTurnKey = turns.firstOrNull()?.key.orEmpty(),
+        knownSecondTurnKey = turns.getOrNull(1)?.key.orEmpty(),
+        knownTailTurnKey = turns.lastOrNull()?.key.orEmpty(),
+        knownTurnCount = turns.size.toUInt(),
+        knownLatestSeq = currentStage.latestSeq.takeIf { it > 0uL },
+        omitSessionDiffs = true,
+    )
+    val delta = try {
+        fetchStagePrependDelta(req)
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (_: Throwable) {
+        null
+    }
+    if (delta == null) {
+        return StageLoadOlderParityResult(
+            outcome = null,
+            requestedRemoteLoad = requestedRemote,
+            usedFallbackFull = true,
+        )
+    }
+    val applied = StageDeltaReducer.applyStagePrependDelta(currentStage, hostId, agentId, delta)
+    val result = StageLoadOlderParityResult(
+        outcome = applied,
+        requestedRemoteLoad = requestedRemote,
+        usedFallbackFull = delta.fallbackFull,
+    )
+    if (result.isAwaitingRemoteTimeline) {
+        markAwaitingRemoteOlderPrepend(hostId, agentId)
+    } else if (applied != null && applied.madeHeadProgress) {
+        clearAwaitingRemoteOlderPrepend(hostId, agentId)
+    }
+    return result
+}
+
+/** Convenience parity alias for windowed turn slice retrieval (`H-10`). */
+suspend fun OrbitAndroidStore.agentStageTurnsSliceParity(
+    hostId: String,
+    agentId: String,
+    startTurnIndex: UInt,
+    count: UInt,
+): List<FfiStageTurn> = fetchStageTurnsSlice(
+    hostId = hostId,
+    agentId = agentId,
+    startTurnIndex = startTurnIndex,
+    count = count,
+)
+
+/** Convenience parity alias for host-scoped rewind file preview (`H-15`). */
+suspend fun OrbitAndroidStore.previewRewindAgentParity(
+    hostId: String? = null,
+    agentId: String,
+    toSeq: ULong,
+): OrbitScopedOutcome<FfiRewindPreview> = previewRewindAgent(
+    hostId = hostId,
+    agentId = agentId,
+    toSeq = toSeq,
+)
+
+/** Executes a host-scoped rewind to right before `toBeforeSeq` (`H-15`). */
+suspend fun OrbitAndroidStore.rewindAgentParity(
+    hostId: String? = null,
+    agentId: String,
+    toBeforeSeq: ULong,
+    restoreFiles: Boolean,
+): OrbitScopedOutcome<FfiRewindAgentResult> = runScopedCoreRpc(
+    hostId = hostId,
+    fallbackError = "Failed to rewind conversation",
+) { activeCore, hid ->
+    activeCore.rewindAgent(
+        hostId = hid,
+        agentId = agentId,
+        toBeforeSeq = toBeforeSeq,
+        restoreFiles = restoreFiles,
+    )
 }
 
 /**

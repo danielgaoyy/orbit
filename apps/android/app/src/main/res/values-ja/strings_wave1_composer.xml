@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Wave 1 コンポーザー送信モード & 300ms 長押しメニュー -->
+    <string name="composer_delivery_header">送信モード</string>
+    <string name="composer_delivery_waiting_queue">キュー待機中</string>
+    <string name="composer_delivery_queue_title">キューに追加</string>
+    <string name="composer_delivery_queue_hint">現在のターン終了後に自動送信</string>
+    <string name="composer_delivery_steer_title">ステア送信</string>
+    <string name="composer_delivery_steer_hint">中断せずに実行中の方向を誘導</string>
+    <string name="composer_delivery_interrupt_title">中断して送信</string>
+    <string name="composer_delivery_interrupt_hint">現在の出力を中断して即座に適用</string>
+    <string name="composer_delivery_stop_only">生成を停止</string>
+    <string name="composer_delivery_stop_only_hint">実行を停止し下書きを保持</string>
+    <string name="composer_delivery_long_press_a11y">送信モードを選択または生成を停止</string>
+    <string name="composer_delivery_steering_toast">実行中ターンに指示を送信しました</string>
+    <string name="composer_delivery_interrupting_toast">中断して送信しました</string>
+
+    <!-- 添付・高速モード・アクセス権限 -->
+    <string name="composer_attach_header">添付</string>
+    <string name="composer_perm_header">アクセス権限</string>
+    <string name="composer_perm_always_ask">毎回確認</string>
+    <string name="composer_perm_always_ask_hint">編集やコマンド実行のたびに確認</string>
+    <string name="composer_perm_auto">自動 (Guardian)</string>
+    <string name="composer_perm_auto_hint">ワークスペース規則とガーディアン方針に従う</string>
+    <string name="composer_perm_accept_edits">編集を自動承認</string>
+    <string name="composer_perm_accept_edits_hint">ファイル編集を自動許可し、コマンド実行前に確認</string>
+    <string name="composer_perm_full_access">フルアクセス</string>
+    <string name="composer_perm_full_access_hint">確認なしで編集とコマンドをすべて許可</string>
+    <string name="composer_fast_mode_on_a11y">高速モード：オン</string>
+    <string name="composer_fast_mode_off_a11y">高速モード：オフ</string>
+    <string name="composer_fast_mode_label">高速モード</string>
+
+    <!-- キュー済みプロンプトバー -->
+    <string name="composer_queue_header">キュー（%1$d）</string>
+    <string name="composer_queue_waiting">待機中</string>
+    <string name="composer_queue_steer">誘導</string>
+    <string name="composer_queue_send">送信</string>
+    <string name="composer_queue_edit">編集</string>
+    <string name="composer_queue_edit_a11y">キュー内のメッセージを編集</string>
+    <string name="composer_queue_remove_a11y">キュー内のメッセージを削除</string>
+    <string name="composer_mentions_empty">一致するワークスペースファイルがありません</string>
+
+    <!-- モデルピッカー & 思考レベル -->
+    <string name="model_picker_refresh_a11y">モデル一覧を更新</string>
+    <string name="model_picker_default_badge">標準</string>
+    <string name="model_picker_selected_a11y">選択済み</string>
+    <string name="model_picker_thinking">思考</string>
+    <string name="model_picker_reasoning_effort">推論レベル</string>
+    <string name="model_picker_auto">自動</string>
+    <string name="model_picker_effort_off">オフ</string>
+    <string name="model_picker_effort_low">低</string>
+    <string name="model_picker_effort_medium">中</string>
+    <string name="model_picker_effort_medium_short">中</string>
+    <string name="model_picker_effort_high">高</string>
+    <string name="model_picker_effort_xhigh">特高</string>
+    <string name="model_picker_effort_xhigh_short">特高</string>
+    <string name="model_picker_effort_max">最大</string>
+    <string name="model_picker_effort_ultra">ウルトラ</string>
+    <string name="model_picker_effort_desc_off">拡張思考を無効にして直接応答</string>
+    <string name="model_picker_effort_desc_low">軽量な推論で高速応答</string>
+    <string name="model_picker_effort_desc_medium">速度と推論深度のバランス</string>
+    <string name="model_picker_effort_desc_high">複雑なタスク向けの深い推論</string>
+    <string name="model_picker_effort_desc_xhigh">超高レベルの推論深度</string>
+    <string name="model_picker_effort_desc_max">利用可能な最大の推論深度</string>
+    <string name="model_picker_effort_desc_ultra">超深度推論モード</string>
+
+    <!-- コンポーザーゴールシェルフ -->
+    <string name="goal_shelf_status_active">ゴール</string>
+    <string name="goal_shelf_status_verifying">検証中</string>
+    <string name="goal_shelf_status_paused">一時停止</string>
+    <string name="goal_shelf_status_complete">ゴール完了</string>
+    <string name="goal_shelf_action_pause">一時停止</string>
+    <string name="goal_shelf_action_resume">再開</string>
+    <string name="goal_shelf_action_stop">停止</string>
+    <string name="goal_shelf_expand_a11y">ゴール詳細を展開</string>
+    <string name="goal_shelf_collapse_a11y">ゴール詳細を折りたたむ</string>
+    <string name="goal_shelf_dismiss_a11y">ゴールシェルフを閉じる</string>
+    <string name="goal_shelf_iteration_badge">#%1$d/%2$d</string>
+
+    <!-- コンテキスト占有ピル & 内訳シート -->
+    <string name="context_occupancy_a11y">コンテキスト使用率 %1$d%%</string>
+    <string name="context_occupancy_sheet_title">コンテキストウィンドウ</string>
+    <string name="context_occupancy_tokens_summary">%1$s / %2$s トークン</string>
+    <string name="context_occupancy_segment_value">%1$s (%2$d%%)</string>
+    <string name="context_occupancy_compact_cta">コンテキストを圧縮</string>
+    <string name="context_occupancy_compact_urgent_cta">今すぐコンテキストを圧縮</string>
+    <string name="context_occupancy_compacting">圧縮中…</string>
+    <string name="context_occupancy_compact_started_toast">コンテキストを圧縮中…</string>
+    <string name="context_occupancy_breakdown_empty">セグメント内訳はまだありません。</string>
+</resources>

@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Wave 1 输入框投递模式与 300ms 长按菜单 -->
+    <string name="composer_delivery_header">消息发送方式</string>
+    <string name="composer_delivery_waiting_queue">已排队</string>
+    <string name="composer_delivery_queue_title">排队发送</string>
+    <string name="composer_delivery_queue_hint">等当前轮次完成后自动发送</string>
+    <string name="composer_delivery_steer_title">引导追问</string>
+    <string name="composer_delivery_steer_hint">不中断运行，引导当前方向</string>
+    <string name="composer_delivery_interrupt_title">中断并发送</string>
+    <string name="composer_delivery_interrupt_hint">打断当前输出并立即处理</string>
+    <string name="composer_delivery_stop_only">仅停止生成</string>
+    <string name="composer_delivery_stop_only_hint">停止当前运行并保留草稿</string>
+    <string name="composer_delivery_long_press_a11y">选择发送方式或停止生成</string>
+    <string name="composer_delivery_steering_toast">已引导当前运行</string>
+    <string name="composer_delivery_interrupting_toast">已中断并立即发送</string>
+
+    <!-- 输入框附件、极速模式与访问权限 -->
+    <string name="composer_attach_header">添加附件</string>
+    <string name="composer_perm_header">访问权限</string>
+    <string name="composer_perm_always_ask">每次询问</string>
+    <string name="composer_perm_always_ask_hint">每次编辑文件或执行命令前都需要确认</string>
+    <string name="composer_perm_auto">自动 (Guardian)</string>
+    <string name="composer_perm_auto_hint">按工作区规则与守护策略自动判断</string>
+    <string name="composer_perm_accept_edits">自动接受编辑</string>
+    <string name="composer_perm_accept_edits_hint">自动允许编辑文件，执行命令前询问</string>
+    <string name="composer_perm_full_access">完全访问</string>
+    <string name="composer_perm_full_access_hint">无需询问，直接允许全部编辑与命令</string>
+    <string name="composer_fast_mode_on_a11y">快速模式已开启</string>
+    <string name="composer_fast_mode_off_a11y">快速模式已关闭</string>
+    <string name="composer_fast_mode_label">快速模式</string>
+
+    <!-- 排队提示条 -->
+    <string name="composer_queue_header">排队中（%1$d）</string>
+    <string name="composer_queue_waiting">等待中</string>
+    <string name="composer_queue_steer">引导</string>
+    <string name="composer_queue_send">发送</string>
+    <string name="composer_queue_edit">编辑</string>
+    <string name="composer_queue_edit_a11y">编辑排队消息</string>
+    <string name="composer_queue_remove_a11y">移除排队消息</string>
+    <string name="composer_mentions_empty">未找到匹配的工作区文件</string>
+
+    <!-- 模型选择器与思考深度 -->
+    <string name="model_picker_refresh_a11y">刷新模型目录</string>
+    <string name="model_picker_default_badge">默认</string>
+    <string name="model_picker_selected_a11y">已选</string>
+    <string name="model_picker_thinking">思考深度</string>
+    <string name="model_picker_reasoning_effort">推理深度</string>
+    <string name="model_picker_auto">自动</string>
+    <string name="model_picker_effort_off">关闭</string>
+    <string name="model_picker_effort_low">低</string>
+    <string name="model_picker_effort_medium">中</string>
+    <string name="model_picker_effort_medium_short">中</string>
+    <string name="model_picker_effort_high">高</string>
+    <string name="model_picker_effort_xhigh">超高</string>
+    <string name="model_picker_effort_xhigh_short">超高</string>
+    <string name="model_picker_effort_max">极高</string>
+    <string name="model_picker_effort_ultra">极致</string>
+    <string name="model_picker_effort_desc_off">关闭扩展思考，直接作答</string>
+    <string name="model_picker_effort_desc_low">轻度思考，响应更快</string>
+    <string name="model_picker_effort_desc_medium">速度与推理深度均衡</string>
+    <string name="model_picker_effort_desc_high">更深入的多步推理，适合复杂任务</string>
+    <string name="model_picker_effort_desc_xhigh">超高推理深度</string>
+    <string name="model_picker_effort_desc_max">最高推理深度与预算</string>
+    <string name="model_picker_effort_desc_ultra">超深度推理，适合极难问题</string>
+
+    <!-- 目标货架 -->
+    <string name="goal_shelf_status_active">目标</string>
+    <string name="goal_shelf_status_verifying">验证中</string>
+    <string name="goal_shelf_status_paused">已暂停</string>
+    <string name="goal_shelf_status_complete">目标已完成</string>
+    <string name="goal_shelf_action_pause">暂停</string>
+    <string name="goal_shelf_action_resume">继续</string>
+    <string name="goal_shelf_action_stop">停止</string>
+    <string name="goal_shelf_expand_a11y">展开目标详情</string>
+    <string name="goal_shelf_collapse_a11y">收起目标详情</string>
+    <string name="goal_shelf_dismiss_a11y">隐藏目标货架</string>
+    <string name="goal_shelf_iteration_badge">#%1$d/%2$d</string>
+
+    <!-- 上下文占用胶囊与明细弹窗 -->
+    <string name="context_occupancy_a11y">上下文占用 %1$d%%</string>
+    <string name="context_occupancy_sheet_title">上下文窗口</string>
+    <string name="context_occupancy_tokens_summary">%1$s / %2$s tokens</string>
+    <string name="context_occupancy_segment_value">%1$s（%2$d%%）</string>
+    <string name="context_occupancy_compact_cta">压缩上下文</string>
+    <string name="context_occupancy_compact_urgent_cta">立即压缩上下文</string>
+    <string name="context_occupancy_compacting">正在压缩…</string>
+    <string name="context_occupancy_compact_started_toast">正在压缩上下文…</string>
+    <string name="context_occupancy_breakdown_empty">暂无上下文分段明细。</string>
+</resources>

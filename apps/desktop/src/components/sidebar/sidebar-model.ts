@@ -1,4 +1,9 @@
-import { isAgentForegroundRunning } from "../../lib/agent-status.ts";
+import {
+  isAgentBackgroundWaiting,
+  isAgentForegroundRunning,
+  isAgentSessionInFlight,
+  isAgentTimerWaiting,
+} from "../../lib/agent-status.ts";
 import { fuzzyMatch } from "../../lib/fuzzy-match.ts";
 import type {
   AgentCardView,
@@ -252,7 +257,11 @@ export function buildRunningParentThreadKeys(
       ) {
         continue;
       }
-      if (isForegroundRunning(ag) || ag.is_awaiting_permission) {
+      if (
+        isForegroundRunning(ag) ||
+        ag.is_awaiting_permission ||
+        (isAgentBackgroundWaiting(ag) && !isAgentTimerWaiting(ag))
+      ) {
         const parentHostId = ag.parent_host_id?.trim() || hid;
         addWithAncestors(threadKey(parentHostId, ag.parent_agent_id));
       }
@@ -923,6 +932,7 @@ export function isSidebarConversationUnread(
     isDraftNewSession: boolean;
     selectedHostId: string | null;
     selectedAgentId: string | null;
+    hasRunningSubagents?: boolean;
   },
 ): boolean {
   const isSelected =
@@ -930,7 +940,15 @@ export function isSidebarConversationUnread(
     !opts.isDraftNewSession &&
     opts.selectedHostId === conv.host_id &&
     opts.selectedAgentId === conv.agent.agent_id;
-  if (isSelected || isForegroundRunning(conv.agent)) return false;
+  if (isSelected || isForegroundRunning(conv.agent) || conv.agent.is_awaiting_permission) {
+    return false;
+  }
+  if (conv.agent.attention === "manual_unread" || conv.agent.attention === "error") {
+    return true;
+  }
+  if (isAgentSessionInFlight(conv.agent, Boolean(opts.hasRunningSubagents))) {
+    return false;
+  }
   if (conv.agent.attention && conv.agent.attention !== "none") return true;
   return conv.is_unread;
 }

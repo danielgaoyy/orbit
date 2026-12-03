@@ -59,6 +59,76 @@ function isAgentStatusFailed(agent: AgentCardDto | null | undefined): boolean {
   return state === 'error' || lower.includes('error') || lower.includes('fail');
 }
 
+export function isAgentTimerOnlyWaiting(agent: AgentCardDto | null | undefined): boolean {
+  if (agent === null || agent === undefined) {
+    return false;
+  }
+  if (mapAgentCardToListStatus(agent) === 'running') {
+    return false;
+  }
+  if (typeof agent.has_armed_timers === 'boolean') {
+    return agent.has_armed_timers;
+  }
+  const lbl = (agent.status_label ?? '').trim();
+  return /^waiting\b.*\btimers?\b/i.test(lbl);
+}
+
+export function isAgentAsyncWorkRunning(agent: AgentCardDto | null | undefined): boolean {
+  if (agent === null || agent === undefined) {
+    return false;
+  }
+  const timerWaiting = isAgentTimerOnlyWaiting(agent);
+  if (agent.has_running_subagents === true) {
+    return true;
+  }
+  const bgWaiting = isAgentBackgroundWaiting(agent.has_background_tasks, agent.status_label);
+  if (bgWaiting && !timerWaiting) {
+    return true;
+  }
+  return agent.has_pending_async_work === true && !timerWaiting;
+}
+
+export function isAgentSessionInFlight(agent: AgentCardDto | null | undefined): boolean {
+  if (agent === null || agent === undefined) {
+    return false;
+  }
+  return (
+    mapAgentCardToListStatus(agent) === 'running' ||
+    agent.has_running_subagents === true ||
+    isAgentBackgroundWaiting(agent.has_background_tasks, agent.status_label) ||
+    isAgentTimerOnlyWaiting(agent) ||
+    agent.has_pending_async_work === true
+  );
+}
+
+export function isSidebarConversationEffectiveUnread(
+  agent: AgentCardDto,
+  convUnread: boolean,
+  isSelected: boolean
+): boolean {
+  if (isSelected || mapAgentCardToListStatus(agent) === 'running' || agent.is_awaiting_permission) {
+    return false;
+  }
+  if (agent.attention === 'manual_unread' || agent.attention === 'error') {
+    return true;
+  }
+  if (isAgentSessionInFlight(agent)) {
+    return false;
+  }
+  return convUnread;
+}
+
+export function mapAgentCardToSidebarRowStatus(agent: AgentCardDto): string {
+  const base = mapAgentCardToListStatus(agent);
+  if (base === 'awaiting_permission' || base === 'failed' || base === 'running') {
+    return base;
+  }
+  if (isAgentAsyncWorkRunning(agent)) {
+    return 'running';
+  }
+  return base;
+}
+
 export function isAgentTimerOrBackgroundWaiting(agent: AgentCardDto | null | undefined): boolean {
   if (agent === null || agent === undefined) {
     return false;

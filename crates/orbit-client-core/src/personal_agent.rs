@@ -1043,6 +1043,7 @@ fn classify_worker_own_state(agent: &AgentCardView, has_pending_perm: bool) -> B
     if matches!(agent.status, AgentStatus::Closed)
         || (!agent.has_background_tasks
             && !agent.has_armed_timers
+            && !agent.has_pending_async_work
             && matches!(agent.status, AgentStatus::Idle)
             && agent.latest_seq > 0)
     {
@@ -1211,6 +1212,7 @@ mod tests {
             has_background_tasks,
             has_armed_timers: has_background_tasks,
             has_running_subagents: false,
+            has_pending_async_work: has_background_tasks,
             is_awaiting_permission,
             parent_agent_id: None,
             parent_host_id: None,

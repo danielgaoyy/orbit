@@ -4737,10 +4737,11 @@ public struct AgentSummary: Equatable, Hashable {
     public var forkedFromAgentId: String?
     public var forkedAtSeq: UInt64?
     public var acpAgentId: String?
+    public var hasPendingAsyncWork: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: ProviderKind, model: String?, effort: ReasoningEffort?, fastMode: Bool, mode: SessionMode, status: AgentStatus, parentAgentId: String?, parentHostId: String?, latestSeq: UInt64, timelineEpoch: UInt64, createdAt: Rfc3339Timestamp, updatedAt: Rfc3339Timestamp, archivedAt: Rfc3339Timestamp?, background: Bool, autoArchive: Bool, profileId: String?, labels: [String: String], attention: AttentionState, lastActivityAt: Rfc3339Timestamp?, lastHumanPromptAt: Rfc3339Timestamp?, queuedPrompts: [QueuedPromptView], readSeq: UInt64, isPinned: Bool, pinnedOrder: Int64, handle: String?, clusterSuggestion: WorkspaceClusterSuggestion?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?) {
+    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: ProviderKind, model: String?, effort: ReasoningEffort?, fastMode: Bool, mode: SessionMode, status: AgentStatus, parentAgentId: String?, parentHostId: String?, latestSeq: UInt64, timelineEpoch: UInt64, createdAt: Rfc3339Timestamp, updatedAt: Rfc3339Timestamp, archivedAt: Rfc3339Timestamp?, background: Bool, autoArchive: Bool, profileId: String?, labels: [String: String], attention: AttentionState, lastActivityAt: Rfc3339Timestamp?, lastHumanPromptAt: Rfc3339Timestamp?, queuedPrompts: [QueuedPromptView], readSeq: UInt64, isPinned: Bool, pinnedOrder: Int64, handle: String?, clusterSuggestion: WorkspaceClusterSuggestion?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?, hasPendingAsyncWork: Bool) {
         self.agentId = agentId
         self.workspaceId = workspaceId
         self.cwd = cwd
@@ -4775,6 +4776,7 @@ public struct AgentSummary: Equatable, Hashable {
         self.forkedFromAgentId = forkedFromAgentId
         self.forkedAtSeq = forkedAtSeq
         self.acpAgentId = acpAgentId
+        self.hasPendingAsyncWork = hasPendingAsyncWork
     }
 
     
@@ -4826,7 +4828,8 @@ public struct FfiConverterTypeAgentSummary: FfiConverterRustBuffer {
                 taskSummary: FfiConverterOptionString.read(from: &buf), 
                 forkedFromAgentId: FfiConverterOptionString.read(from: &buf), 
                 forkedAtSeq: FfiConverterOptionUInt64.read(from: &buf), 
-                acpAgentId: FfiConverterOptionString.read(from: &buf)
+                acpAgentId: FfiConverterOptionString.read(from: &buf), 
+                hasPendingAsyncWork: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -4865,6 +4868,7 @@ public struct FfiConverterTypeAgentSummary: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.forkedFromAgentId, into: &buf)
         FfiConverterOptionUInt64.write(value.forkedAtSeq, into: &buf)
         FfiConverterOptionString.write(value.acpAgentId, into: &buf)
+        FfiConverterBool.write(value.hasPendingAsyncWork, into: &buf)
     }
 }
 
@@ -5515,6 +5519,8 @@ public struct FfiAgentCard: Equatable, Hashable {
     public var isRunning: Bool
     public var hasBackgroundTasks: Bool
     public var hasArmedTimers: Bool
+    public var hasRunningSubagents: Bool
+    public var hasPendingAsyncWork: Bool
     public var isAwaitingPermission: Bool
     public var parentAgentId: String?
     public var parentHostId: String?
@@ -5540,7 +5546,7 @@ public struct FfiAgentCard: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: FfiProviderKind, providerLabel: String, model: String?, effort: FfiReasoningEffort?, fastMode: Bool, mode: FfiSessionMode, statusLabel: String, isRunning: Bool, hasBackgroundTasks: Bool, hasArmedTimers: Bool, isAwaitingPermission: Bool, parentAgentId: String?, parentHostId: String?, archivedAtRfc3339: String?, handle: String?, clusterSuggestion: FfiWorkspaceClusterSuggestion?, worktreeBranch: String?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?, attentionLabel: String?, latestSeq: UInt64, createdAtRfc3339: String?, lastHumanPromptAtRfc3339: String?, updatedAtRfc3339: String, isPinned: Bool, seenSeq: UInt64, isUnread: Bool, queuedPrompts: [FfiQueuedPrompt], labels: [String: String], isPersonalRouter: Bool) {
+    public init(agentId: String, workspaceId: String, cwd: String, title: String, provider: FfiProviderKind, providerLabel: String, model: String?, effort: FfiReasoningEffort?, fastMode: Bool, mode: FfiSessionMode, statusLabel: String, isRunning: Bool, hasBackgroundTasks: Bool, hasArmedTimers: Bool, hasRunningSubagents: Bool, hasPendingAsyncWork: Bool, isAwaitingPermission: Bool, parentAgentId: String?, parentHostId: String?, archivedAtRfc3339: String?, handle: String?, clusterSuggestion: FfiWorkspaceClusterSuggestion?, worktreeBranch: String?, taskSummary: String?, forkedFromAgentId: String?, forkedAtSeq: UInt64?, acpAgentId: String?, attentionLabel: String?, latestSeq: UInt64, createdAtRfc3339: String?, lastHumanPromptAtRfc3339: String?, updatedAtRfc3339: String, isPinned: Bool, seenSeq: UInt64, isUnread: Bool, queuedPrompts: [FfiQueuedPrompt], labels: [String: String], isPersonalRouter: Bool) {
         self.agentId = agentId
         self.workspaceId = workspaceId
         self.cwd = cwd
@@ -5555,6 +5561,8 @@ public struct FfiAgentCard: Equatable, Hashable {
         self.isRunning = isRunning
         self.hasBackgroundTasks = hasBackgroundTasks
         self.hasArmedTimers = hasArmedTimers
+        self.hasRunningSubagents = hasRunningSubagents
+        self.hasPendingAsyncWork = hasPendingAsyncWork
         self.isAwaitingPermission = isAwaitingPermission
         self.parentAgentId = parentAgentId
         self.parentHostId = parentHostId
@@ -5609,6 +5617,8 @@ public struct FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer {
                 isRunning: FfiConverterBool.read(from: &buf), 
                 hasBackgroundTasks: FfiConverterBool.read(from: &buf), 
                 hasArmedTimers: FfiConverterBool.read(from: &buf), 
+                hasRunningSubagents: FfiConverterBool.read(from: &buf), 
+                hasPendingAsyncWork: FfiConverterBool.read(from: &buf), 
                 isAwaitingPermission: FfiConverterBool.read(from: &buf), 
                 parentAgentId: FfiConverterOptionString.read(from: &buf), 
                 parentHostId: FfiConverterOptionString.read(from: &buf), 
@@ -5649,6 +5659,8 @@ public struct FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer {
         FfiConverterBool.write(value.isRunning, into: &buf)
         FfiConverterBool.write(value.hasBackgroundTasks, into: &buf)
         FfiConverterBool.write(value.hasArmedTimers, into: &buf)
+        FfiConverterBool.write(value.hasRunningSubagents, into: &buf)
+        FfiConverterBool.write(value.hasPendingAsyncWork, into: &buf)
         FfiConverterBool.write(value.isAwaitingPermission, into: &buf)
         FfiConverterOptionString.write(value.parentAgentId, into: &buf)
         FfiConverterOptionString.write(value.parentHostId, into: &buf)

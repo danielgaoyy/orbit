@@ -14,9 +14,14 @@ import {
 
 export {
   OrbitAgentListItemVariant,
+  isAgentAsyncWorkRunning,
   isAgentListItemActiveStatus,
+  isAgentSessionInFlight,
+  isAgentTimerOnlyWaiting,
   isAgentTimerOrBackgroundWaiting,
+  isSidebarConversationEffectiveUnread,
   mapAgentCardToListStatus,
+  mapAgentCardToSidebarRowStatus,
   mapBriefingStateToListStatus,
   mapCrewSubagentStatus,
   resolveAgentEffortDisplay,
@@ -61,6 +66,7 @@ export struct OrbitAgentListItem {
   @Param diffAdditions: number = 0;
   @Param diffDeletions: number = 0;
   @Param isUnread: boolean = false;
+  @Param isManualUnread: boolean = false;
   @Param hasArmedTimers: boolean = false;
   @Param isWorktree: boolean = false;
 
@@ -191,7 +197,7 @@ export struct OrbitAgentListItem {
             spinnerSize: 13,
             tone: 'secondary'
           })
-        } else if (this.isUnread) {
+        } else if (this.isUnread && this.isManualUnread) {
           Row()
             .width(OrbitTokens.DOT_SIZE)
             .height(OrbitTokens.DOT_SIZE)
@@ -203,6 +209,12 @@ export struct OrbitAgentListItem {
             iconSize: 12,
             iconColor: this.store.palette.fgFaint
           })
+        } else if (this.isUnread) {
+          Row()
+            .width(OrbitTokens.DOT_SIZE)
+            .height(OrbitTokens.DOT_SIZE)
+            .borderRadius(3)
+            .backgroundColor(this.store.palette.unreadBadge)
         } else if (this.isWorktree) {
           OrbitIcon({
             icon: $r('app.media.ic_lucide_git_branch'),

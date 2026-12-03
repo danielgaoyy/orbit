@@ -16,6 +16,7 @@ import {
   type SidebarConversationView,
   type SidebarProjectGroupView,
   type WorkspaceOrganizeEvent,
+  isAgentAsyncWorkRunning,
   isAgentForegroundRunning,
   isAgentTimerWaiting,
   orbitIpc,
@@ -177,19 +178,21 @@ const SidebarWorkspaceGroup = memo(function SidebarWorkspaceGroup({
   };
 
   const wsCollapsed = ws.wsCollapsed;
-  const wsHasRunning = ws.visiblePeers.some(
-    (c) =>
-      isAgentForegroundRunning(c.agent) ||
-      (!isAgentTimerWaiting(c.agent) &&
-        (Boolean(c.agent.has_running_subagents) ||
-          runningParentThreadKeys.has(threadScopeKey(proj.host_id, c.agent.agent_id)))),
-  );
+  const wsHasRunning = ws.visiblePeers.some((c) => {
+    const hasSub =
+      Boolean(c.agent.has_running_subagents) ||
+      runningParentThreadKeys.has(threadScopeKey(proj.host_id, c.agent.agent_id));
+    return isAgentForegroundRunning(c.agent) || isAgentAsyncWorkRunning(c.agent, hasSub);
+  });
   const wsHasUnread = ws.visiblePeers.some((c) =>
     isSidebarConversationUnread(c, {
       workspacePanel,
       isDraftNewSession,
       selectedHostId,
       selectedAgentId,
+      hasRunningSubagents:
+        Boolean(c.agent.has_running_subagents) ||
+        runningParentThreadKeys.has(threadScopeKey(proj.host_id, c.agent.agent_id)),
     }),
   );
   const wsHasTimer = ws.visiblePeers.some((c) => isAgentTimerWaiting(c.agent));
@@ -370,11 +373,14 @@ const SidebarWorkspaceGroup = memo(function SidebarWorkspaceGroup({
                     !isDraftNewSession &&
                     selectedHostId === proj.host_id &&
                     selectedAgentId === ag.agent_id;
+                  const hasRunningSubagents =
+                    Boolean(ag.has_running_subagents) || runningParentThreadKeys.has(tKey);
                   const unread = isSidebarConversationUnread(conv, {
                     workspacePanel,
                     isDraftNewSession,
                     selectedHostId,
                     selectedAgentId,
+                    hasRunningSubagents,
                   });
                   const effectiveTitle = threadCustomTitles[tKey] || ag.title;
 
@@ -668,13 +674,12 @@ export const SidebarProjectSection = memo(function SidebarProjectSection({
   const hasCollapsedRunning =
     collapsed &&
     !hasCollapsedApproval &&
-    visibleConversations.some(
-      (c) =>
-        isAgentForegroundRunning(c.agent) ||
-        (!isAgentTimerWaiting(c.agent) &&
-          (Boolean(c.agent.has_running_subagents) ||
-            runningParentThreadKeys.has(threadScopeKey(proj.host_id, c.agent.agent_id)))),
-    );
+    visibleConversations.some((c) => {
+      const hasSub =
+        Boolean(c.agent.has_running_subagents) ||
+        runningParentThreadKeys.has(threadScopeKey(proj.host_id, c.agent.agent_id));
+      return isAgentForegroundRunning(c.agent) || isAgentAsyncWorkRunning(c.agent, hasSub);
+    });
   const hasCollapsedUnread =
     collapsed &&
     !hasCollapsedApproval &&
@@ -685,6 +690,9 @@ export const SidebarProjectSection = memo(function SidebarProjectSection({
         isDraftNewSession,
         selectedHostId,
         selectedAgentId,
+        hasRunningSubagents:
+          Boolean(c.agent.has_running_subagents) ||
+          runningParentThreadKeys.has(threadScopeKey(proj.host_id, c.agent.agent_id)),
       }),
     );
   const hasCollapsedTimer =
@@ -727,11 +735,14 @@ export const SidebarProjectSection = memo(function SidebarProjectSection({
       !isDraftNewSession &&
       selectedHostId === proj.host_id &&
       selectedAgentId === ag.agent_id;
+    const hasRunningSubagents =
+      Boolean(ag.has_running_subagents) || runningParentThreadKeys.has(tKey);
     const unread = isSidebarConversationUnread(conv, {
       workspacePanel,
       isDraftNewSession,
       selectedHostId,
       selectedAgentId,
+      hasRunningSubagents,
     });
     const effectiveTitle = threadCustomTitles[tKey] || ag.title;
 

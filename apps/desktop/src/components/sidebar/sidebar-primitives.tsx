@@ -133,7 +133,7 @@ export const ConversationStatusGlyph = memo(function ConversationStatusGlyph({
       />
     );
   }
-  if (isUnread) {
+  if (isUnread && agent.attention === "manual_unread") {
     return <span className="bg-signal-info size-[6px] shrink-0 rounded-full" />;
   }
   if (isAgentTimerWaiting(agent)) {
@@ -148,6 +148,9 @@ export const ConversationStatusGlyph = memo(function ConversationStatusGlyph({
         />
       </span>
     );
+  }
+  if (isUnread) {
+    return <span className="bg-signal-info size-[6px] shrink-0 rounded-full" />;
   }
   if (isWorktree) {
     return (

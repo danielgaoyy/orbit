@@ -534,6 +534,9 @@ impl ConditionalTimerEngine {
             .orchestrator
             .broadcast_tx
             .send(DaemonBroadcast::ConditionalTimerEvent(timer.clone()));
+        self.orchestrator
+            .refresh_ancestors_async_work_flag(&timer.agent_id)
+            .await;
 
         info!(
             timer_id = %timer.timer_id,
@@ -907,6 +910,9 @@ impl ConditionalTimerEngine {
                 .orchestrator
                 .broadcast_tx
                 .send(DaemonBroadcast::ConditionalTimerEvent(record.clone()));
+            self.orchestrator
+                .notify_ancestors_async_dependency_settled(&record.agent_id)
+                .await;
             Ok(Some(record))
         } else {
             Ok(None)
@@ -942,6 +948,9 @@ impl ConditionalTimerEngine {
                 .orchestrator
                 .broadcast_tx
                 .send(DaemonBroadcast::ConditionalTimerEvent(record.clone()));
+            self.orchestrator
+                .notify_ancestors_async_dependency_settled(&record.agent_id)
+                .await;
             Ok(Some(record))
         } else {
             Ok(None)
@@ -992,6 +1001,9 @@ impl ConditionalTimerEngine {
                 "Failed to dispatch file-changed early wakeup"
             );
         }
+        self.orchestrator
+            .notify_ancestors_async_dependency_settled(&record.agent_id)
+            .await;
         Ok(Some(record))
     }
 
@@ -1042,6 +1054,9 @@ impl ConditionalTimerEngine {
                 "Failed to dispatch conditional timer wakeup"
             );
         }
+        self.orchestrator
+            .notify_ancestors_async_dependency_settled(&record.agent_id)
+            .await;
         Ok(Some(record))
     }
 }
@@ -1125,6 +1140,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         }
     }
 

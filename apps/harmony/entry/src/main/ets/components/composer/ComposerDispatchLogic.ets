@@ -55,9 +55,21 @@ export interface ResolvePromptDispatchInput {
   isVoice?: boolean;
 }
 
+function isLegacyTimerWaitingLabel(lbl: string): boolean {
+  return /^waiting\b.*\btimers?\b/i.test(lbl);
+}
+
+function isLegacyAnyWaitingLabel(lbl: string): boolean {
+  return (
+    /^waiting\b/i.test(lbl) ||
+    /^running\s*\(.*background task/i.test(lbl) ||
+    /^background task$/i.test(lbl)
+  );
+}
+
 /**
  * Exact HarmonyOS port of desktop `isAgentBackgroundWaiting`
- * (`apps/desktop/src/lib/orbit-ipc.ts:1518-1531`).
+ * (`apps/desktop/src/lib/agent-status.ts`).
  * Includes the legacy `status_label` fallback for older daemons that omit `has_background_tasks`.
  */
 export function isAgentBackgroundWaiting(
@@ -71,23 +83,25 @@ export function isAgentBackgroundWaiting(
   if (lbl.length === 0) {
     return false;
   }
-  return (
-    /^waiting\b/i.test(lbl) ||
-    /^running\s*\(.*background task/i.test(lbl) ||
-    /^background task$/i.test(lbl)
-  );
+  return isLegacyAnyWaitingLabel(lbl) && !isLegacyTimerWaitingLabel(lbl);
 }
 
 /**
  * Exact HarmonyOS port of desktop `isAgentForegroundRunning`
- * (`apps/desktop/src/lib/orbit-ipc.ts:1537-1545`).
+ * (`apps/desktop/src/lib/agent-status.ts`).
  */
 export function isAgentForegroundRunning(
   isRunning: boolean,
   hasBackgroundTasks: boolean | null | undefined,
   statusLabel?: string
 ): boolean {
-  return isRunning && !isAgentBackgroundWaiting(hasBackgroundTasks, statusLabel);
+  if (!isRunning) {
+    return false;
+  }
+  if (isAgentBackgroundWaiting(hasBackgroundTasks, statusLabel)) {
+    return false;
+  }
+  return !isLegacyAnyWaitingLabel((statusLabel ?? '').trim());
 }
 
 /**

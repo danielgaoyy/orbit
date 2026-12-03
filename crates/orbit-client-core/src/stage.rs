@@ -6139,8 +6139,13 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
     let mut pr_map: HashMap<String, SessionPullRequestView> = HashMap::new();
     let mut link_map: HashMap<String, SessionLinkView> = HashMap::new();
 
-    let agent_has_live_work = current_agent
-        .is_some_and(|a| a.is_running || a.has_background_tasks || a.is_awaiting_permission);
+    let agent_has_live_work = current_agent.is_some_and(|a| {
+        a.is_running
+            || a.has_background_tasks
+            || a.is_background_waiting
+            || a.has_armed_timers
+            || a.is_awaiting_permission
+    });
 
     for (index, raw_item_entry) in items.iter().enumerate() {
         let item = raw_item_entry.borrow();
@@ -6662,11 +6667,12 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
     // is already surfaced for the session.
     if background_tasks.is_empty()
         && let Some(cur) = current_agent
-        && (cur.is_running || cur.has_background_tasks)
+        && (cur.is_running || cur.has_background_tasks || cur.is_background_waiting)
     {
         let trimmed = cur.status_label.trim_start();
-        let is_waiting_bg =
-            cur.has_background_tasks || contains_ascii_case_insensitive(trimmed, "background task");
+        let is_waiting_bg = cur.has_background_tasks
+            || cur.is_background_waiting
+            || contains_ascii_case_insensitive(trimmed, "background task");
         let is_waking = starts_with_ignore_ascii_case(trimmed, "waking")
             && trimmed["waking".len()..].trim_start().starts_with('(');
         if is_waiting_bg || is_waking {
@@ -7743,6 +7749,7 @@ mod tests {
             has_background_tasks: false,
             has_armed_timers: false,
             has_running_subagents: false,
+            has_pending_async_work: false,
             is_awaiting_permission: false,
             parent_agent_id: None,
             parent_host_id: None,
@@ -7927,6 +7934,7 @@ Log: file:///tmp/spoofed.log\n";
             has_background_tasks: false,
             has_armed_timers: false,
             has_running_subagents: false,
+            has_pending_async_work: false,
             is_awaiting_permission: false,
             parent_agent_id: parent.map(ToOwned::to_owned),
             parent_host_id: None,
@@ -8184,6 +8192,7 @@ Log: file:///tmp/spoofed.log\n";
             has_background_tasks: false,
             has_armed_timers: false,
             has_running_subagents: false,
+            has_pending_async_work: false,
             is_awaiting_permission: false,
             parent_agent_id: None,
             parent_host_id: None,
@@ -8440,8 +8449,9 @@ Log: file:///tmp/spoofed.log\n";
             is_background_waiting: true,
             supports_fast_mode: false,
             has_background_tasks: true,
-            has_armed_timers: true,
+            has_armed_timers: false,
             has_running_subagents: false,
+            has_pending_async_work: true,
             is_awaiting_permission: false,
             parent_agent_id: None,
             parent_host_id: None,
@@ -10600,9 +10610,10 @@ Log: file:///tmp/spoofed.log\n";
             is_background_waiting: is_bg_waiting,
             supports_fast_mode: false,
             is_awaiting_permission: false,
-            has_background_tasks: is_bg_waiting,
+            has_background_tasks: false,
             has_armed_timers: is_bg_waiting,
             has_running_subagents: false,
+            has_pending_async_work: is_bg_waiting,
             attention: orbit_protocol::AttentionState::None,
             latest_seq: 11,
             seen_seq: 11,
@@ -10738,6 +10749,7 @@ Log: file:///tmp/spoofed.log\n";
             has_background_tasks: false,
             has_armed_timers: false,
             has_running_subagents: false,
+            has_pending_async_work: false,
             attention: orbit_protocol::AttentionState::None,
             latest_seq: 2,
             seen_seq: 2,
@@ -10925,6 +10937,7 @@ Log: file:///tmp/spoofed.log\n";
             has_background_tasks: false,
             has_armed_timers: false,
             has_running_subagents: false,
+            has_pending_async_work: false,
             is_awaiting_permission: false,
             parent_agent_id: None,
             parent_host_id: None,

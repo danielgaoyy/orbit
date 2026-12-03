@@ -503,13 +503,36 @@ pub enum AgentStatus {
 
 impl AgentStatus {
     /// Returns `true` when the foreground turn has completed and the session is only
-    /// keeping track of asynchronous background tasks (ready for new user prompts immediately).
+    /// keeping track of asynchronous background tasks or timers (ready for new user prompts immediately).
     pub fn is_background_waiting(&self) -> bool {
         matches!(
             self,
             AgentStatus::AutonomousWakeup { source, .. }
                 if source.trim().starts_with("waiting:")
         )
+    }
+
+    /// Returns `true` when `is_background_waiting()` represents exclusively timer/schedule waits
+    /// (e.g. `"waiting:1 timer"`, `"waiting:2 timers"`) rather than active non-daemon shell/task
+    /// execution.
+    pub fn is_timer_only_waiting(&self) -> bool {
+        let AgentStatus::AutonomousWakeup { source, .. } = self else {
+            return false;
+        };
+        let Some(rest) = source.trim().strip_prefix("waiting:") else {
+            return false;
+        };
+        let lower = rest.trim().to_ascii_lowercase();
+        lower == "timer"
+            || lower == "timers"
+            || lower.ends_with(" timer")
+            || lower.ends_with(" timers")
+    }
+
+    /// Returns `true` when `is_background_waiting()` represents active non-daemon background work
+    /// (e.g. a running build/test command) rather than a quiet timer wait.
+    pub fn is_non_timer_background_waiting(&self) -> bool {
+        self.is_background_waiting() && !self.is_timer_only_waiting()
     }
 
     /// Returns `true` when a foreground turn or active autonomous wakeup is actively executing.
@@ -859,6 +882,12 @@ pub struct AgentSummary {
     /// Optional ACP registry agent ID when `provider == ProviderKind::Acp` (e.g. `"opencode"`, `"gemini-cli"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_agent_id: Option<String>,
+    /// Daemon-authoritative live flag indicating this session still has in-flight asynchronous
+    /// dependencies (active managed/provider subagents, pending finish subscriptions, blocking
+    /// non-daemon background tasks, armed conditional timers, active running/verifying GoalRun,
+    /// or an active handoff grace window) and should not yet be treated as finally settled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_pending_async_work: bool,
 }
 
 impl AgentSummary {
@@ -5881,6 +5910,7 @@ mod tests {
                 forked_from_agent_id: None,
                 forked_at_seq: None,
                 acp_agent_id: None,
+                has_pending_async_work: false,
             },
             to_before_seq: 42,
             events: Vec::new(),
@@ -6063,6 +6093,7 @@ mod tests {
                 forked_from_agent_id: Some("ag_source".into()),
                 forked_at_seq: Some(15),
                 acp_agent_id: None,
+                has_pending_async_work: false,
             },
             workspace: Some(WorkspaceSummary {
                 workspace_id: "ws_wt".into(),

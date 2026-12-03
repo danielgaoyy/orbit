@@ -667,6 +667,7 @@ impl Drop for AbortOnDrop {
 /// Unified pure-Rust Goal verification loop and streaming Monitor engine.
 pub struct GoalMonitorEngine {
     home_dir: std::sync::OnceLock<PathBuf>,
+    orchestrator: std::sync::OnceLock<Weak<AgentOrchestrator>>,
     store: Arc<OrbitStore>,
     broadcast_tx: broadcast::Sender<DaemonBroadcast>,
     keep_awake: Arc<KeepAwakeManager>,
@@ -700,6 +701,7 @@ impl GoalMonitorEngine {
             EngineConfig::default(),
         );
         let _ = engine.home_dir.set(orchestrator.home_dir().into());
+        let _ = engine.orchestrator.set(Arc::downgrade(orchestrator));
         engine
     }
 
@@ -712,6 +714,7 @@ impl GoalMonitorEngine {
     ) -> Arc<Self> {
         Arc::new(Self {
             home_dir: Default::default(),
+            orchestrator: Default::default(),
             store,
             broadcast_tx,
             keep_awake,
@@ -2868,6 +2871,19 @@ impl GoalMonitorEngine {
         let _ = self
             .broadcast_tx
             .send(DaemonBroadcast::GoalRunEvent(goal.clone()));
+        if let Some(orch) = self.orchestrator.get().and_then(Weak::upgrade)
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let aid = goal.agent_id.clone();
+            let is_active = matches!(goal.status, GoalStatus::Running | GoalStatus::Verifying);
+            handle.spawn(async move {
+                if is_active {
+                    orch.refresh_ancestors_async_work_flag(&aid).await;
+                } else {
+                    orch.notify_ancestors_async_dependency_settled(&aid).await;
+                }
+            });
+        }
     }
 
     fn emit_monitor_event(&self, watch: &MonitorWatchRecord) {
@@ -4124,6 +4140,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )

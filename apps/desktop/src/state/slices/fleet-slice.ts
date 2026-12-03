@@ -46,6 +46,7 @@ import {
   type SidebarProjectGroupView,
   isAgentBackgroundWaiting,
   isAgentForegroundRunning,
+  isAgentSessionInFlight,
   orbitIpc,
 } from "@/lib/orbit-ipc";
 import {
@@ -954,10 +955,19 @@ export function createFleetSlice(ctx: OrbitStoreContext) {
 
       for (const nextAg of detail.agents) {
         const prevAg = prevAgents.find((p) => p.agent_id === nextAg.agent_id);
+        const isTopLevelSession = !nextAg.parent_agent_id && !nextAg.background;
+        const prevInFlight = isAgentSessionInFlight(prevAg);
+        const nextInFlight = isAgentSessionInFlight(nextAg);
+        const settledWithCompletion =
+          nextAg.attention === "finished" ||
+          // Legacy fallback for older remote daemons that don't emit `attention`
+          (nextAg.attention === undefined && isAgentForegroundRunning(prevAg));
         if (
           getState().notifyOnTurnComplete &&
-          isAgentForegroundRunning(prevAg) &&
-          !isAgentForegroundRunning(nextAg) &&
+          isTopLevelSession &&
+          prevInFlight &&
+          !nextInFlight &&
+          settledWithCompletion &&
           !nextAg.is_awaiting_permission &&
           !isAgentErrorState(nextAg)
         ) {

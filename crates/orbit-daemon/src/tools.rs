@@ -7591,6 +7591,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -7739,6 +7740,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -7919,6 +7921,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -8284,6 +8287,7 @@ mod tests {
                 forked_from_agent_id: None,
                 forked_at_seq: None,
                 acp_agent_id: None,
+                has_pending_async_work: false,
             }
         };
 
@@ -8579,6 +8583,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: Some("hermes".into()),
+            has_pending_async_work: false,
         };
         rt.store.upsert_agent(&router, None).expect("upsert router");
 
@@ -8695,6 +8700,7 @@ mod tests {
                 forked_from_agent_id: None,
                 forked_at_seq: None,
                 acp_agent_id: None,
+                has_pending_async_work: false,
             }
         };
 
@@ -8885,6 +8891,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )

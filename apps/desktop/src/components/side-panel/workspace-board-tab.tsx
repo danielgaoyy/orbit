@@ -367,6 +367,8 @@ function sameBoardPeers(prev: readonly AgentCardView[], next: readonly AgentCard
       a.is_awaiting_permission !== b.is_awaiting_permission ||
       a.has_background_tasks !== b.has_background_tasks ||
       a.has_armed_timers !== b.has_armed_timers ||
+      a.has_running_subagents !== b.has_running_subagents ||
+      a.has_pending_async_work !== b.has_pending_async_work ||
       a.worktree_branch !== b.worktree_branch ||
       a.updated_at_rfc3339 !== b.updated_at_rfc3339
     ) {

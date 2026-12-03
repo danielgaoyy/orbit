@@ -140,7 +140,7 @@ impl WasmHost {
             AgentsSnapshot { agents, .. } => {
                 h.agents = agents
                     .iter()
-                    .map(|a| project_agent_card(a, 0, false, false, false))
+                    .map(|a| project_agent_card(a, 0, false, false, false, false))
                     .collect();
                 h.provider_subagents.retain(|parent_id, _| {
                     h.agents.iter().any(|ag| {
@@ -153,7 +153,7 @@ impl WasmHost {
             AgentCreated { agent, .. } | AgentUpdated { agent } | AgentForked { agent, .. } => {
                 h.agents.retain(|a| a.agent_id != agent.agent_id);
                 h.agents
-                    .push(project_agent_card(&agent, 0, false, false, false));
+                    .push(project_agent_card(&agent, 0, false, false, false, false));
             }
             AgentDeleted { agent_id } => {
                 h.agents.retain(|a| a.agent_id != agent_id);
@@ -317,7 +317,7 @@ impl WasmHost {
                 self.timelines.insert(changed.clone(), timeline);
                 h.agents.retain(|a| a.agent_id != changed);
                 h.agents
-                    .push(project_agent_card(&agent, 0, false, false, false));
+                    .push(project_agent_card(&agent, 0, false, false, false, false));
             }
             _ => return Ok(None),
         }
@@ -498,10 +498,16 @@ fn agent_card_is_active_subagent(card: &AgentCardView) -> bool {
 }
 
 fn apply_live_status_to_card(card: &mut AgentCardView, status: &AgentStatus) {
-    let (status_label, is_running, has_background_tasks, is_awaiting_permission) = match status {
-        AgentStatus::Initializing => ("Starting".to_string(), true, false, false),
-        AgentStatus::Idle => ("Idle".to_string(), false, false, false),
-        AgentStatus::Running { .. } => ("Working".to_string(), true, false, false),
+    let (
+        status_label,
+        is_running,
+        has_background_tasks,
+        has_provider_timer_wait,
+        is_awaiting_permission,
+    ) = match status {
+        AgentStatus::Initializing => ("Starting".to_string(), true, false, false, false),
+        AgentStatus::Idle => ("Idle".to_string(), false, false, false, false),
+        AgentStatus::Running { .. } => ("Working".to_string(), true, false, false, false),
         AgentStatus::AutonomousWakeup { source, .. } => {
             if let Some(rest) = source.trim().strip_prefix("waiting:") {
                 let desc = rest.trim();
@@ -512,18 +518,23 @@ fn apply_live_status_to_card(card: &mut AgentCardView, status: &AgentStatus) {
                 } else {
                     format!("Waiting for {desc}")
                 };
-                (label, false, true, false)
+                if status.is_timer_only_waiting() {
+                    (label, false, false, true, false)
+                } else {
+                    (label, false, true, false, false)
+                }
             } else {
-                (format!("Waking ({source})"), true, false, false)
+                (format!("Waking ({source})"), true, false, false, false)
             }
         }
         AgentStatus::AwaitingPermission { .. } => {
-            ("Needs approval".to_string(), false, false, true)
+            ("Needs approval".to_string(), false, false, false, true)
         }
-        AgentStatus::Error { .. } => ("Error".to_string(), false, false, false),
-        AgentStatus::Closed => ("Closed".to_string(), false, false, false),
+        AgentStatus::Error { .. } => ("Error".to_string(), false, false, false, false),
+        AgentStatus::Closed => ("Closed".to_string(), false, false, false, false),
     };
     let is_background_waiting = has_background_tasks
+        || has_provider_timer_wait
         || status_label
             .trim()
             .to_ascii_lowercase()
@@ -534,6 +545,7 @@ fn apply_live_status_to_card(card: &mut AgentCardView, status: &AgentStatus) {
     card.is_background_waiting = is_background_waiting;
     card.is_foreground_running = is_running && !is_background_waiting;
     card.has_background_tasks = has_background_tasks;
+    card.has_armed_timers = has_provider_timer_wait;
     card.is_awaiting_permission = is_awaiting_permission;
 }
 
@@ -592,14 +604,44 @@ fn reconcile_agent_runtime_flags(h: &mut HostDetailView) {
     }
     let active_ancestors = subagents::propagate_active_ancestors(active_parents, &parent_by_agent);
 
+    let active_goal_agents: HashSet<&str> = h
+        .goal_runs
+        .iter()
+        .filter(|g| {
+            matches!(
+                g.status,
+                orbit_protocol::GoalStatus::Running | orbit_protocol::GoalStatus::Verifying
+            )
+        })
+        .map(|g| g.agent_id.as_str())
+        .collect();
+
     for ag in &mut h.agents {
         let is_archived = ag.archived_at_rfc3339.is_some();
-        let is_closed = matches!(ag.status, AgentStatus::Closed);
+        let is_closed_or_err = matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. });
+        let has_provider_timer = ag.status.is_timer_only_waiting();
         ag.has_running_subagents =
             !is_archived && active_ancestors.contains(&(host_id.clone(), ag.agent_id.clone()));
         ag.has_armed_timers = !is_archived
-            && !is_closed
-            && (ag.has_background_tasks || armed_timer_agents.contains(ag.agent_id.as_str()));
+            && !is_closed_or_err
+            && (has_provider_timer || armed_timer_agents.contains(ag.agent_id.as_str()));
+        ag.has_pending_async_work = !is_archived
+            && !is_closed_or_err
+            && (ag.has_pending_async_work
+                || ag.has_running_subagents
+                || ag.has_background_tasks
+                || ag.has_armed_timers
+                || active_goal_agents.contains(ag.agent_id.as_str()));
+        if ag.has_pending_async_work
+            && !matches!(
+                ag.attention,
+                orbit_protocol::AttentionState::ManualUnread
+                    | orbit_protocol::AttentionState::Error
+                    | orbit_protocol::AttentionState::Permission
+            )
+        {
+            ag.is_unread = false;
+        }
     }
 }
 

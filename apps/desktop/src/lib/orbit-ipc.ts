@@ -1490,6 +1490,7 @@ export interface AgentCardView {
   has_background_tasks?: boolean;
   has_armed_timers?: boolean;
   has_running_subagents?: boolean;
+  has_pending_async_work?: boolean;
   is_awaiting_permission: boolean;
   parent_agent_id: string | null;
   parent_host_id?: string | null;
@@ -1518,8 +1519,10 @@ export interface AgentCardView {
 
 export {
   type PromptDispatchMode,
+  isAgentAsyncWorkRunning,
   isAgentBackgroundWaiting,
   isAgentForegroundRunning,
+  isAgentSessionInFlight,
   isAgentTimerWaiting,
   isAgentTurnBusy,
   resolvePromptDispatchMode,

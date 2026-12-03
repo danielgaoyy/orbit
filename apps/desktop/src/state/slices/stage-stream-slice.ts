@@ -403,6 +403,7 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
               Boolean(prevAgent.has_background_tasks) !== Boolean(nextAgent.has_background_tasks) ||
               Boolean(prevAgent.has_armed_timers) !== Boolean(nextAgent.has_armed_timers) ||
               Boolean(prevAgent.has_running_subagents) !== Boolean(nextAgent.has_running_subagents) ||
+              Boolean(prevAgent.has_pending_async_work) !== Boolean(nextAgent.has_pending_async_work) ||
               prevAgent.is_awaiting_permission !== nextAgent.is_awaiting_permission ||
               (prevAgent.queued_prompts?.length ?? 0) !== (nextAgent.queued_prompts?.length ?? 0) ||
               (prevAgent.queued_prompts ?? []).some(

@@ -2586,6 +2586,7 @@ mod fork_rpc_tests {
                 forked_from_agent_id: Some("ag_src".into()),
                 forked_at_seq: Some(1),
                 acp_agent_id: None,
+                has_pending_async_work: false,
             },
             workspace: None,
         };

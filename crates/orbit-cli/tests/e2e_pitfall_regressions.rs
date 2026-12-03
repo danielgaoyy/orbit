@@ -1639,6 +1639,7 @@ fn make_seed_agent(agent_id: &str, ws_id: &str, cwd: &str, title: &str) -> Agent
         forked_from_agent_id: None,
         forked_at_seq: None,
         acp_agent_id: None,
+        has_pending_async_work: false,
     }
 }
 
@@ -4502,7 +4503,7 @@ async fn pitfall_11_antigravity_open_rpc_background_wait_settles_and_wakes_witho
     core.open_agent_timeline(&host_id, &agent_id);
 
     // Phase 1: While `session/prompt` stays open, Orbit must finalize the initial reply and
-    // transition into `Waiting for 1 timer` (`!is_running && has_background_tasks`).
+    // transition into `Waiting for 1 timer` (`!is_running && !has_background_tasks && has_armed_timers && has_pending_async_work`).
     assert!(
         wait_until(Duration::from_secs(15), || {
             let c = Arc::clone(&core);
@@ -4514,7 +4515,11 @@ async fn pitfall_11_antigravity_open_rpc_background_wait_settles_and_wakes_witho
                     .and_then(|d| d.agents.into_iter().find(|a| a.agent_id == aid))
                     .is_some_and(|a| {
                         !a.is_running
-                            && a.has_background_tasks
+                            && !a.has_background_tasks
+                            && a.has_armed_timers
+                            && a.is_background_waiting
+                            && a.has_pending_async_work
+                            && !a.is_unread
                             && a.status_label == "Waiting for 1 timer"
                     });
                 let st = c.agent_stage(&hid, &aid);

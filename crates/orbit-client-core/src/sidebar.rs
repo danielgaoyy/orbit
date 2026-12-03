@@ -471,7 +471,9 @@ fn matches_conversation_filter(
         SidebarThreadFilter::ActiveUnread => {
             conv.agent.is_running
                 || conv.agent.has_background_tasks
+                || conv.agent.has_armed_timers
                 || conv.agent.has_running_subagents
+                || conv.agent.has_pending_async_work
                 || conv.agent.is_awaiting_permission
                 || conv.is_unread
         }
@@ -850,6 +852,17 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
             let is_selected = params.active_host_id == Some(host_id)
                 && params.active_agent_id == Some(agent.agent_id.as_str());
             if is_selected || agent.is_running || agent.is_awaiting_permission {
+                agent.is_unread = false;
+            } else if matches!(
+                agent.attention,
+                AttentionState::ManualUnread | AttentionState::Error | AttentionState::Permission
+            ) {
+                agent.is_unread = true;
+            } else if agent.has_pending_async_work
+                || agent.has_running_subagents
+                || agent.has_background_tasks
+                || agent.has_armed_timers
+            {
                 agent.is_unread = false;
             } else if agent.attention != AttentionState::None {
                 agent.is_unread = true;
@@ -1719,6 +1732,7 @@ mod tests {
             has_background_tasks: false,
             has_armed_timers: false,
             has_running_subagents: false,
+            has_pending_async_work: false,
             is_awaiting_permission,
             parent_agent_id: None,
             parent_host_id: None,
@@ -3600,6 +3614,114 @@ mod tests {
         assert_eq!(
             resolve_worktree_base_path(r"C:\Users\alice\.orbit\worktrees\my-app-feat", &repo_dirs,),
             "C:/Users/alice/workspace/my-app"
+        );
+    }
+
+    #[test]
+    fn build_fleet_sidebar_suppresses_unread_for_pending_async_work_and_keeps_active_filter() {
+        let mut pending = sample_agent(
+            "ag_pending",
+            "/repo",
+            "2026-12-03T10:00:00Z",
+            false,
+            true,
+            false,
+            false,
+        );
+        pending.attention = AttentionState::Finished;
+        pending.has_pending_async_work = true;
+
+        let mut manual_timer = sample_agent(
+            "ag_manual_timer",
+            "/repo",
+            "2026-12-03T09:59:00Z",
+            false,
+            true,
+            false,
+            false,
+        );
+        manual_timer.attention = AttentionState::ManualUnread;
+        manual_timer.has_armed_timers = true;
+        manual_timer.has_pending_async_work = true;
+
+        let mut settled = sample_agent(
+            "ag_settled",
+            "/repo",
+            "2026-12-03T09:58:00Z",
+            false,
+            true,
+            false,
+            false,
+        );
+        settled.attention = AttentionState::Finished;
+
+        let mut errored_with_timer = sample_agent(
+            "ag_err_timer",
+            "/repo",
+            "2026-12-03T09:57:00Z",
+            false,
+            true,
+            false,
+            false,
+        );
+        errored_with_timer.attention = AttentionState::Error;
+        errored_with_timer.has_armed_timers = true;
+        errored_with_timer.has_pending_async_work = true;
+
+        let empty_git_repos = HashMap::new();
+        let empty_conflicts = HashSet::new();
+        let view = build_fleet_sidebar(FleetSidebarParams {
+            revision: 1,
+            hosts: vec![SidebarHostInput {
+                host_id: "h1",
+                host_name: "Mac",
+                workspaces: &[],
+                discovered_projects: &[],
+                agents: vec![
+                    (pending, 0),
+                    (manual_timer, 0),
+                    (settled, 0),
+                    (errored_with_timer, 0),
+                ],
+                active_git_branch: None,
+                git_repos_by_cwd: &empty_git_repos,
+                workspace_conflict_ids: &empty_conflicts,
+            }],
+            pinned_projects: &[],
+            project_order: &[],
+            sort: SidebarProjectSort::Recent,
+            filter: SidebarThreadFilter::ActiveUnread,
+            query: "",
+            active_host_id: None,
+            active_agent_id: None,
+            active_cwd: None,
+        });
+
+        let convs: HashMap<&str, &SidebarConversationView> = view
+            .projects
+            .iter()
+            .flat_map(|p| p.conversations.iter())
+            .map(|c| (c.agent.agent_id.as_str(), c))
+            .collect();
+        assert!(
+            convs.contains_key("ag_pending"),
+            "ActiveUnread filter must retain threads with has_pending_async_work"
+        );
+        assert!(
+            !convs["ag_pending"].is_unread,
+            "has_pending_async_work must suppress automatic unread blue dot"
+        );
+        assert!(
+            convs["ag_manual_timer"].is_unread,
+            "explicit ManualUnread must be preserved even when timer-waiting"
+        );
+        assert!(
+            convs["ag_settled"].is_unread,
+            "genuinely settled thread must remain unread"
+        );
+        assert!(
+            convs["ag_err_timer"].is_unread,
+            "AttentionState::Error must never be suppressed behind armed timers or async work"
         );
     }
 }

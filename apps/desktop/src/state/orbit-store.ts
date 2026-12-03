@@ -15,6 +15,7 @@ import {
   type FleetOverviewView,
   type HostDetailView,
   compareSemver,
+  isAgentBackgroundWaiting,
   isAgentForegroundRunning,
   isLinuxDesktop,
   isMacDesktop,
@@ -819,7 +820,10 @@ function syncAttentionIndicators(
   let runningCount = 0;
   for (const detail of Object.values(details)) {
     for (const ag of detail.agents) {
-      if (!ag.archived_at_rfc3339 && isAgentForegroundRunning(ag)) {
+      if (
+        !ag.archived_at_rfc3339 &&
+        (isAgentForegroundRunning(ag) || isAgentBackgroundWaiting(ag))
+      ) {
         runningCount += 1;
       }
     }

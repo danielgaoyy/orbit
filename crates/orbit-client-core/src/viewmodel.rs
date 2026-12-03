@@ -247,6 +247,8 @@ pub struct AgentCardView {
     pub has_armed_timers: bool,
     #[serde(default)]
     pub has_running_subagents: bool,
+    #[serde(default)]
+    pub has_pending_async_work: bool,
     pub is_awaiting_permission: bool,
     pub parent_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1870,11 +1872,18 @@ pub fn project_agent_card(
     local_pin: bool,
     has_running_subagents: bool,
     has_armed_conditional_timer: bool,
+    has_active_goal: bool,
 ) -> AgentCardView {
-    let (status_label, is_running, has_background_tasks, is_awaiting_permission) = match &a.status {
-        AgentStatus::Initializing => ("Starting".to_string(), true, false, false),
-        AgentStatus::Idle => ("Idle".to_string(), false, false, false),
-        AgentStatus::Running { .. } => ("Working".to_string(), true, false, false),
+    let (
+        status_label,
+        is_running,
+        has_background_tasks,
+        has_provider_timer_wait,
+        is_awaiting_permission,
+    ) = match &a.status {
+        AgentStatus::Initializing => ("Starting".to_string(), true, false, false, false),
+        AgentStatus::Idle => ("Idle".to_string(), false, false, false, false),
+        AgentStatus::Running { .. } => ("Working".to_string(), true, false, false, false),
         AgentStatus::AutonomousWakeup { source, .. } => {
             if let Some(rest) = source.trim().strip_prefix("waiting:") {
                 let desc = rest.trim();
@@ -1885,24 +1894,42 @@ pub fn project_agent_card(
                 } else {
                     format!("Waiting for {desc}")
                 };
-                (label, false, true, false)
+                if a.status.is_timer_only_waiting() {
+                    (label, false, false, true, false)
+                } else {
+                    (label, false, true, false, false)
+                }
             } else {
-                (format!("Waking ({source})"), true, false, false)
+                (format!("Waking ({source})"), true, false, false, false)
             }
         }
         AgentStatus::AwaitingPermission { .. } => {
-            ("Needs approval".to_string(), false, false, true)
+            ("Needs approval".to_string(), false, false, false, true)
         }
-        AgentStatus::Error { .. } => ("Error".to_string(), false, false, false),
-        AgentStatus::Closed => ("Closed".to_string(), false, false, false),
+        AgentStatus::Error { .. } => ("Error".to_string(), false, false, false, false),
+        AgentStatus::Closed => ("Closed".to_string(), false, false, false, false),
     };
-    let has_armed_timers = has_background_tasks || has_armed_conditional_timer;
+    let is_terminal_or_archived = a.archived_at.is_some()
+        || matches!(a.status, AgentStatus::Closed | AgentStatus::Error { .. });
+    let has_armed_timers =
+        !is_terminal_or_archived && (has_provider_timer_wait || has_armed_conditional_timer);
+    let has_pending_async_work = !is_terminal_or_archived
+        && (a.has_pending_async_work
+            || has_running_subagents
+            || has_background_tasks
+            || has_armed_timers
+            || has_active_goal);
     let effective_seen_seq = a.read_seq.max(local_seen_seq);
     let is_pinned = a.is_pinned || local_pin;
+    let preserve_unread_attention = matches!(
+        a.attention,
+        AttentionState::ManualUnread | AttentionState::Error | AttentionState::Permission
+    );
+    let is_auto_unread = a.attention != AttentionState::None
+        || (a.latest_seq > 0 && a.latest_seq > effective_seen_seq);
     let is_unread = !a.agent_id.starts_with("opt_")
         && !is_running
-        && (a.attention != AttentionState::None
-            || (a.latest_seq > 0 && a.latest_seq > effective_seen_seq));
+        && (preserve_unread_attention || (!has_pending_async_work && is_auto_unread));
     let worktree_branch = a.labels.get("orbit.worktree_branch").cloned();
     let provider_label = if a.provider == ProviderKind::Acp {
         a.acp_agent_id
@@ -1912,6 +1939,7 @@ pub fn project_agent_card(
         a.provider.display_name().to_string()
     };
     let is_background_waiting = has_background_tasks
+        || has_provider_timer_wait
         || status_label
             .trim()
             .to_ascii_lowercase()
@@ -1940,6 +1968,7 @@ pub fn project_agent_card(
         has_background_tasks,
         has_armed_timers,
         has_running_subagents,
+        has_pending_async_work,
         is_awaiting_permission,
         parent_agent_id: a.parent_agent_id.clone(),
         parent_host_id: a.parent_host_id.clone(),
@@ -2385,5 +2414,113 @@ pub fn project_git_review_for_mode_with_meta(
         last_diff_error_status_revision,
         raw_diff: capped_raw_diff,
         diff_files,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use orbit_protocol::{AgentStatus, AgentSummary, AttentionState, ProviderKind, SessionMode};
+
+    fn make_agent(status: AgentStatus) -> AgentSummary {
+        let now = Utc::now();
+        AgentSummary {
+            agent_id: "ag_vm".into(),
+            workspace_id: "ws_1".into(),
+            cwd: "/repo".into(),
+            title: "VM Session".into(),
+            provider: ProviderKind::ClaudeCode,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::Auto,
+            status,
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 12,
+            timeline_epoch: 1,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::Finished,
+            last_activity_at: Some(now),
+            last_human_prompt_at: Some(now),
+            queued_prompts: vec![],
+            read_seq: 5,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+            has_pending_async_work: false,
+        }
+    }
+
+    #[test]
+    fn project_agent_card_splits_timer_and_bg_tasks_and_suppresses_premature_unread() {
+        // 1. Timer-only wait: has_armed_timers=true, has_background_tasks=false, is_unread=false
+        let timer_ag = make_agent(AgentStatus::AutonomousWakeup {
+            turn_id: "bgwait_t".into(),
+            source: "waiting:1 timer".into(),
+        });
+        let timer_card = project_agent_card(&timer_ag, 5, false, false, false, false);
+        assert!(!timer_card.is_running);
+        assert!(!timer_card.has_background_tasks);
+        assert!(timer_card.has_armed_timers);
+        assert!(timer_card.is_background_waiting);
+        assert!(timer_card.has_pending_async_work);
+        assert!(!timer_card.is_unread);
+
+        // 2. Blocking background command: has_background_tasks=true, has_armed_timers=false, is_unread=false
+        let bg_ag = make_agent(AgentStatus::AutonomousWakeup {
+            turn_id: "bgwait_c".into(),
+            source: "waiting:1 background task".into(),
+        });
+        let bg_card = project_agent_card(&bg_ag, 5, false, false, false, false);
+        assert!(!bg_card.is_running);
+        assert!(bg_card.has_background_tasks);
+        assert!(!bg_card.has_armed_timers);
+        assert!(bg_card.is_background_waiting);
+        assert!(bg_card.has_pending_async_work);
+        assert!(!bg_card.is_unread);
+
+        // 3. Idle with daemon has_pending_async_work (grace window / FinishSubscription) or active goal -> suppressed unread
+        let mut grace_ag = make_agent(AgentStatus::Idle);
+        grace_ag.has_pending_async_work = true;
+        let grace_card = project_agent_card(&grace_ag, 5, false, false, false, false);
+        assert!(grace_card.has_pending_async_work);
+        assert!(!grace_card.is_unread);
+
+        let goal_card =
+            project_agent_card(&make_agent(AgentStatus::Idle), 5, false, false, false, true);
+        assert!(goal_card.has_pending_async_work);
+        assert!(!goal_card.is_unread);
+
+        // 4. ManualUnread is preserved even while timer-waiting
+        let mut manual_timer = timer_ag;
+        manual_timer.attention = AttentionState::ManualUnread;
+        let manual_card = project_agent_card(&manual_timer, 12, false, false, false, false);
+        assert!(manual_card.has_armed_timers);
+        assert!(manual_card.is_unread);
+
+        // 5. Genuinely settled Idle thread -> is_unread=true
+        let settled_card = project_agent_card(
+            &make_agent(AgentStatus::Idle),
+            5,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(!settled_card.has_pending_async_work);
+        assert!(settled_card.is_unread);
     }
 }

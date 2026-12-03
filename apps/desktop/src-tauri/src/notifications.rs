@@ -469,20 +469,20 @@ $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNoti
 $notifier.Show($toast)
 "#;
 
-    let status = tokio::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            ps_script,
-        ])
-        .env("ORBIT_TOAST_XML", toast_xml)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .await;
+    let mut cmd = tokio::process::Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-Command",
+        ps_script,
+    ])
+    .env("ORBIT_TOAST_XML", toast_xml)
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .creation_flags(0x0800_0000);
+    let status = cmd.status().await;
 
     NativeNotificationDispatchResult {
         delivered: status.is_ok_and(|s| s.success()),

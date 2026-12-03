@@ -59,11 +59,46 @@ function RemoteFolderPickerModal({ hostId }: { hostId: string }) {
   const pinnedProjects = useOrbitSelector((s) => s.fleet.projects ?? EMPTY_PROJECTS);
 
   const breadcrumbs = useMemo(() => {
-    const currentPath = hostDetail?.directory_listing?.current_path;
-    if (!currentPath || currentPath === "/") {
+    const rawCurrentPath = hostDetail?.directory_listing?.current_path?.trim();
+    if (!rawCurrentPath || rawCurrentPath === "/" || rawCurrentPath === "\\") {
       return [{ label: "/", path: "/" }];
     }
-    const parts = currentPath.split("/").filter(Boolean);
+    const cleanPath = rawCurrentPath.startsWith("\\\\?\\UNC\\")
+      ? `\\\\${rawCurrentPath.slice(8)}`
+      : rawCurrentPath.startsWith("\\\\?\\")
+        ? rawCurrentPath.slice(4)
+        : rawCurrentPath;
+
+    const driveMatch = /^([A-Za-z]:)(?:[\\/](.*))?$/.exec(cleanPath);
+    if (driveMatch) {
+      const sep = cleanPath.includes("\\") ? "\\" : "/";
+      const driveRoot = `${driveMatch[1]}${sep}`;
+      const items: { label: string; path: string }[] = [{ label: driveRoot, path: driveRoot }];
+      const parts = (driveMatch[2] ?? "").split(/[\\/]+/).filter(Boolean);
+      let acc = driveMatch[1];
+      for (const seg of parts) {
+        acc += `${sep}${seg}`;
+        items.push({ label: seg, path: acc });
+      }
+      return items;
+    }
+
+    if (cleanPath.startsWith("\\\\") || cleanPath.startsWith("//")) {
+      const sep = cleanPath.startsWith("\\\\") ? "\\" : "/";
+      const parts = cleanPath.slice(2).split(/[\\/]+/).filter(Boolean);
+      if (parts.length >= 2) {
+        const shareRoot = `${sep}${sep}${parts[0]}${sep}${parts[1]}`;
+        const items: { label: string; path: string }[] = [{ label: shareRoot, path: shareRoot }];
+        let acc = shareRoot;
+        for (let i = 2; i < parts.length; i += 1) {
+          acc += `${sep}${parts[i]}`;
+          items.push({ label: parts[i], path: acc });
+        }
+        return items;
+      }
+    }
+
+    const parts = cleanPath.split("/").filter(Boolean);
     const items: { label: string; path: string }[] = [{ label: "/", path: "/" }];
     let acc = "";
     for (const seg of parts) {

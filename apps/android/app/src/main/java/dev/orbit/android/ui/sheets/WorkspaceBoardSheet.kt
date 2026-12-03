@@ -36,6 +36,7 @@ import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.PersonAdd
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.TrackChanges
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
@@ -63,6 +64,8 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.orbit.android.store.OrbitFormatters
+import dev.orbit.android.store.isBackgroundWaiting
+import dev.orbit.android.store.isForegroundRunning
 import dev.orbit.android.ui.stage.MarkdownBlocks
 import dev.orbit.android.ui.theme.OrbitProviderIcon
 import dev.orbit.android.ui.theme.OrbitSpacing
@@ -128,7 +131,9 @@ fun WorkspaceBoardSheet(
             allAgents.filter { ag ->
                 ag.workspaceId == selectedWorkspaceId &&
                     ag.archivedAtRfc3339 == null &&
-                    !(ag.parentAgentId != null && ag.parentHostId == null)
+                    ag.parentAgentId == null &&
+                    ag.labels["orbit.session_tier"] != "subagent" &&
+                    !ag.isPersonalRouter
             }
         }
     }
@@ -593,7 +598,7 @@ fun WorkspaceBoardSheet(
                                 val isCurrent = peer.agentId == selectedAgentId
                                 val statusDot = when {
                                     peer.isAwaitingPermission -> colors.warning
-                                    peer.isRunning -> colors.directAdded
+                                    peer.isForegroundRunning() -> colors.directAdded
                                     else -> colors.fgMuted
                                 }
                                 Row(
@@ -611,16 +616,22 @@ fun WorkspaceBoardSheet(
                                 ) {
                                     Box(modifier = Modifier.size(18.dp), contentAlignment = Alignment.Center) {
                                         when {
-                                            peer.isRunning -> CircularProgressIndicator(
-                                                modifier = Modifier.size(13.dp),
-                                                strokeWidth = 1.8.dp,
-                                                color = colors.primary,
-                                            )
                                             peer.isAwaitingPermission -> Box(
                                                 modifier = Modifier
                                                     .size(8.dp)
                                                     .clip(CircleShape)
                                                     .background(colors.warning),
+                                            )
+                                            peer.isForegroundRunning() -> CircularProgressIndicator(
+                                                modifier = Modifier.size(13.dp),
+                                                strokeWidth = 1.8.dp,
+                                                color = colors.primary,
+                                            )
+                                            (peer.isBackgroundWaiting() || peer.hasArmedTimers) -> Icon(
+                                                imageVector = Icons.Outlined.Schedule,
+                                                contentDescription = "Waiting",
+                                                tint = colors.fgMuted,
+                                                modifier = Modifier.size(14.dp),
                                             )
                                             else -> OrbitProviderIcon(provider = peer.provider, size = 15.dp)
                                         }

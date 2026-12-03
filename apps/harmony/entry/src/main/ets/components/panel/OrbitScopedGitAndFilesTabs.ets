@@ -3140,7 +3140,9 @@ export struct OrbitScopedFileViewerTabView {
           Column() {
             RichMarkdownView({
               blocks: this.fileView.markdown_blocks,
-              fallbackText: this.fileView.content
+              fallbackText: this.fileView.content,
+              hostId: this.tab.hostId,
+              cwd: this.tab.cwd ?? ''
             })
           }
           .width('100%')

@@ -113,6 +113,7 @@ use tauri::{
 struct DesktopAppState {
     core: Arc<OrbitAppCore>,
     window_terminal_subs: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    window_theme_override: Mutex<Option<tauri::Theme>>,
 }
 
 impl DesktopAppState {
@@ -120,6 +121,7 @@ impl DesktopAppState {
         Self {
             core,
             window_terminal_subs: Arc::new(Mutex::new(HashMap::new())),
+            window_theme_override: Mutex::new(None),
         }
     }
 
@@ -592,24 +594,45 @@ fn on_network_changed(state: State<'_, DesktopAppState>) {
 }
 
 #[tauri::command]
-fn get_agent_timeline(
-    state: State<'_, DesktopAppState>,
-    host_id: String,
-    agent_id: String,
-) -> AgentTimelineView {
-    state.core.agent_timeline(&host_id, &agent_id)
+fn set_window_theme(app: AppHandle, state: State<'_, DesktopAppState>, theme: Option<String>) {
+    let target = match theme.as_deref() {
+        Some("dark") => Some(tauri::Theme::Dark),
+        Some("light") => Some(tauri::Theme::Light),
+        _ => None,
+    };
+    if let Ok(mut guard) = state.window_theme_override.lock() {
+        *guard = target;
+    }
+    for win in app.webview_windows().values() {
+        let _ = win.set_theme(target);
+    }
 }
 
 #[tauri::command]
-fn get_agent_timeline_delta(
+async fn get_agent_timeline(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    agent_id: String,
+) -> Result<AgentTimelineView, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || core.agent_timeline(&host_id, &agent_id))
+        .await
+        .map_err(|e| format!("agent timeline task error: {e}"))
+}
+
+#[tauri::command]
+async fn get_agent_timeline_delta(
     state: State<'_, DesktopAppState>,
     host_id: String,
     agent_id: String,
     since_seq: u64,
-) -> AgentTimelineDeltaView {
-    state
-        .core
-        .agent_timeline_delta(&host_id, &agent_id, since_seq)
+) -> Result<AgentTimelineDeltaView, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        core.agent_timeline_delta(&host_id, &agent_id, since_seq)
+    })
+    .await
+    .map_err(|e| format!("agent timeline delta task error: {e}"))
 }
 
 #[tauri::command]
@@ -2673,8 +2696,14 @@ async fn open_detached_terminal_window(
 
     let app_url =
         build_detached_terminal_url(trimmed_host, trimmed_tid, &effective_title, cwd.as_deref());
+    let explicit_theme = state
+        .window_theme_override
+        .lock()
+        .ok()
+        .and_then(|guard| *guard);
     let builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(PathBuf::from(app_url)))
         .title(&effective_title)
+        .theme(explicit_theme)
         .inner_size(860.0, 540.0)
         .min_inner_size(460.0, 300.0);
 
@@ -5397,6 +5426,7 @@ pub fn run() {
             on_app_foreground,
             on_app_background,
             on_network_changed,
+            set_window_theme,
             get_agent_timeline,
             get_agent_timeline_delta,
             get_git_review,

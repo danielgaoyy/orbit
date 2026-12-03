@@ -86,7 +86,13 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
       }
       const nextTheme: ThemeMode = fresh.theme ?? cur.theme;
       const nextResolved = resolveTheme(nextTheme);
-      applyDocumentTheme(nextResolved);
+      applyDocumentTheme(nextResolved, nextTheme, (unlockedResolved) => {
+        if (getState().theme === "system" && getState().resolvedTheme !== unlockedResolved) {
+          setState((s) =>
+            s.theme === "system" ? { ...s, resolvedTheme: unlockedResolved } : s,
+          );
+        }
+      });
 
       const nextConversationFontSize = normalizeConversationFontSize(
         fresh.conversationFontSize ?? cur.conversationFontSize,
@@ -253,7 +259,13 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
 
     setTheme(theme: ThemeMode): void {
       const resolved = resolveTheme(theme);
-      applyDocumentTheme(resolved);
+      applyDocumentTheme(resolved, theme, (unlockedResolved) => {
+        if (getState().theme === "system" && getState().resolvedTheme !== unlockedResolved) {
+          setState((s) =>
+            s.theme === "system" ? { ...s, resolvedTheme: unlockedResolved } : s,
+          );
+        }
+      });
       setState((s) => ({ ...s, theme, resolvedTheme: resolved }), true);
       void pushCloudPrefPatch({ theme });
     },
@@ -529,7 +541,14 @@ export function createPreferencesSlice(ctx: OrbitStoreContext) {
           nextTheme = prefs.theme;
         }
         if (nextTheme) {
-          applyDocumentTheme(resolveTheme(nextTheme));
+          const syncedTheme = nextTheme;
+          applyDocumentTheme(resolveTheme(syncedTheme), syncedTheme, (unlockedResolved) => {
+            if (getState().theme === "system" && getState().resolvedTheme !== unlockedResolved) {
+              setState((s) =>
+                s.theme === "system" ? { ...s, resolvedTheme: unlockedResolved } : s,
+              );
+            }
+          });
         }
         setState(
           (s) => ({

@@ -32,8 +32,9 @@ struct SubagentApprovalBanner: View {
                         Spacer(minLength: 4)
 
                         Button {
+                            let childHostId = store.hostIdForManagedChild(child.agentId) ?? store.selectedHostId ?? ""
                             store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
-                                hostId: store.selectedHostId ?? "",
+                                hostId: childHostId,
                                 parentAgentId: store.selectedAgentId ?? "",
                                 childAgentId: child.agentId,
                                 title: child.title.isEmpty ? "Subagent" : child.title
@@ -49,7 +50,7 @@ struct SubagentApprovalBanner: View {
                         .buttonStyle(.plain)
 
                         Button {
-                            if let hid = store.selectedHostId {
+                            if let hid = store.hostIdForManagedChild(child.agentId) {
                                 store.selectAgent(hostId: hid, agentId: child.agentId)
                             }
                         } label: {
@@ -181,7 +182,7 @@ struct SubagentsTrackPill: View {
 
     private var runningCount: Int {
         managed.filter { $0.isForegroundRunning }.count
-            + native.filter { $0.status == .running }.count
+            + (store.isActiveAgentTurnBusy ? native.filter { $0.status == .running }.count : 0)
     }
 
     private var awaitingCount: Int {
@@ -276,7 +277,7 @@ struct SubagentsListSheet: View {
 
     private var hasFinished: Bool {
         managed.contains { !$0.isForegroundRunning && !$0.isAwaitingPermission }
-            || native.contains { $0.status != .running }
+            || native.contains { !(store.isActiveAgentTurnBusy && $0.status == .running) }
     }
 
     var body: some View {
@@ -382,8 +383,9 @@ struct SubagentsListSheet: View {
                 Spacer(minLength: 4)
 
                 Button {
+                    let childHostId = store.hostIdForManagedChild(child.agentId) ?? store.selectedHostId ?? ""
                     localInspectorTarget = OrbitSubagentInspectorTarget(
-                        hostId: store.selectedHostId ?? "",
+                        hostId: childHostId,
                         parentAgentId: store.selectedAgentId ?? "",
                         childAgentId: child.agentId,
                         title: child.title.isEmpty ? "Subagent" : child.title
@@ -399,8 +401,9 @@ struct SubagentsListSheet: View {
                 .buttonStyle(.plain)
 
                 Button {
+                    let childHostId = store.hostIdForManagedChild(child.agentId) ?? store.selectedHostId ?? ""
                     dismiss()
-                    store.selectAgent(child.agentId)
+                    store.selectAgent(hostId: childHostId, agentId: child.agentId)
                 } label: {
                     Text("Open")
                         .font(OrbitTypography.meta(.semibold))
@@ -413,9 +416,10 @@ struct SubagentsListSheet: View {
             }
 
             HStack(spacing: OrbitSpacing.sm) {
+                let childHostId = store.hostIdForManagedChild(child.agentId)
                 if child.isForegroundRunning || child.isAwaitingPermission {
                     Button {
-                        store.interruptAgent(agentId: child.agentId, hostId: store.selectedHostId)
+                        store.interruptAgent(agentId: child.agentId, hostId: childHostId)
                     } label: {
                         Label(OrbitL10n.tr("Stop"), systemImage: "stop.circle")
                             .font(OrbitTypography.meta(.semibold))
@@ -426,7 +430,7 @@ struct SubagentsListSheet: View {
                 }
 
                 Button {
-                    store.detachAgent(child.agentId)
+                    store.detachAgent(child.agentId, hostId: childHostId)
                 } label: {
                     Label("Detach", systemImage: "arrow.up.right.square")
                         .font(OrbitTypography.meta(.medium))
@@ -506,7 +510,7 @@ struct SubagentsListSheet: View {
                 }
                 .buttonStyle(.plain)
 
-                if sub.status == .running {
+                if store.isActiveAgentTurnBusy && sub.status == .running {
                     Button {
                         store.interruptActiveAgent()
                     } label: {
@@ -590,7 +594,13 @@ struct SubagentsListSheet: View {
     private func statusBadge(_ status: FfiProviderSubagentStatus) -> some View {
         switch status {
         case .running:
-            OrbitSpinnerRingView(color: palette.primary, size: 12.5)
+            if store.isActiveAgentTurnBusy {
+                OrbitSpinnerRingView(color: palette.primary, size: 12.5)
+            } else {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.fgMuted)
+            }
         case .completed:
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 13))
@@ -680,9 +690,10 @@ struct SubagentLineageStripView: View {
                             ForEach(childSubagents.prefix(6), id: \.agentId) { child in
                                 Button {
                                     store.hapticLight()
-                                    if let hid = store.selectedHostId, let pid = store.selectedAgentId {
+                                    if let pid = store.selectedAgentId {
+                                        let childHostId = store.hostIdForManagedChild(child.agentId) ?? store.selectedHostId ?? ""
                                         store.subagentInspectorTarget = OrbitSubagentInspectorTarget(
-                                            hostId: hid,
+                                            hostId: childHostId,
                                             parentAgentId: pid,
                                             childAgentId: child.agentId,
                                             title: child.title.isEmpty ? OrbitL10n.tr("Subagents") : child.title

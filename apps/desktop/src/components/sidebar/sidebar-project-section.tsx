@@ -180,8 +180,9 @@ const SidebarWorkspaceGroup = memo(function SidebarWorkspaceGroup({
   const wsHasRunning = ws.visiblePeers.some(
     (c) =>
       isAgentForegroundRunning(c.agent) ||
-      Boolean(c.agent.has_running_subagents) ||
-      runningParentThreadKeys.has(threadScopeKey(proj.host_id, c.agent.agent_id)),
+      (!isAgentTimerWaiting(c.agent) &&
+        (Boolean(c.agent.has_running_subagents) ||
+          runningParentThreadKeys.has(threadScopeKey(proj.host_id, c.agent.agent_id)))),
   );
   const wsHasUnread = ws.visiblePeers.some((c) =>
     isSidebarConversationUnread(c, {
@@ -670,8 +671,9 @@ export const SidebarProjectSection = memo(function SidebarProjectSection({
     visibleConversations.some(
       (c) =>
         isAgentForegroundRunning(c.agent) ||
-        Boolean(c.agent.has_running_subagents) ||
-        runningParentThreadKeys.has(threadScopeKey(proj.host_id, c.agent.agent_id)),
+        (!isAgentTimerWaiting(c.agent) &&
+          (Boolean(c.agent.has_running_subagents) ||
+            runningParentThreadKeys.has(threadScopeKey(proj.host_id, c.agent.agent_id)))),
     );
   const hasCollapsedUnread =
     collapsed &&

@@ -195,7 +195,11 @@ function usageRow(model: UsageModelBreakdown, label: string): BreakdownRow {
     label,
     provider: model.provider,
     cost: model.cost_usd,
-    tokens: model.input_tokens + model.output_tokens + model.cache_read_tokens,
+    tokens:
+      model.input_tokens +
+      model.output_tokens +
+      model.cache_read_tokens +
+      (model.cache_write_tokens ?? 0),
     turns: model.turns,
   };
 }

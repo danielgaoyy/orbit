@@ -59,14 +59,14 @@ describe("filterVisibleSubagents", () => {
     );
   });
 
-  it("always shows running and awaiting_permission subagents even when previously archived", () => {
-    const revivedRunning = makeSubagent({
-      key: "provider:sub-revived",
+  it("hides explicitly archived subagents and archivedThreads even when status was running or awaiting_permission", () => {
+    const archivedRunning = makeSubagent({
+      key: "provider:sub-archived-running",
       callId: "call-revived",
       providerSubagentId: "sub-revived",
       status: "running",
     });
-    const revivedAwaiting = makeSubagent({
+    const archivedThreadAwaiting = makeSubagent({
       key: "managed:host-a:child-9",
       callId: "call-9",
       isManaged: true,
@@ -74,18 +74,18 @@ describe("filterVisibleSubagents", () => {
       providerSubagentId: null,
       status: "awaiting_permission",
     });
-    const archivedFailed = makeSubagent({
-      key: "provider:sub-failed",
-      callId: "call-failed",
-      providerSubagentId: "sub-failed",
-      status: "failed",
+    const unarchivedRunning = makeSubagent({
+      key: "provider:sub-live",
+      callId: "call-live",
+      providerSubagentId: "sub-live",
+      status: "running",
     });
 
     const archivedMap: Record<string, true> = {
       "host-a::parent-1::sub-revived": true,
-      "host-a::parent-1::call-revived": true,
-      "host-a::parent-1::child-9": true,
-      "host-a::parent-1::sub-failed": true,
+    };
+    const archivedThreads = {
+      "host-a::child-9": { archivedAt: Date.now() },
     };
 
     assert.equal(isSubagentActiveStatus("running"), true);
@@ -95,15 +95,114 @@ describe("filterVisibleSubagents", () => {
     assert.equal(isSubagentActiveStatus("canceled"), false);
 
     const result = filterVisibleSubagents(
-      [revivedRunning, revivedAwaiting, archivedFailed],
+      [archivedRunning, archivedThreadAwaiting, unarchivedRunning],
       archivedMap,
       "host-a",
       "parent-1",
+      archivedThreads,
     );
     assert.deepEqual(
       result.map((item) => item.key),
-      ["provider:sub-revived", "managed:host-a:child-9"],
+      ["provider:sub-live"],
     );
+  });
+
+  it("never resurrects archived children or promotes ag_* completed dispatches when parent is settled", () => {
+    const parentIdle = {
+      agent_id: "parent-1",
+      title: "Parent",
+      status: { state: "idle" },
+      status_label: "Idle",
+      is_running: false,
+      has_background_tasks: false,
+      is_awaiting_permission: false,
+      latest_seq: 10,
+      updated_at_rfc3339: "2026-12-03T00:00:00Z",
+    } as unknown as AgentCardView;
+    const parentRunning = {
+      ...parentIdle,
+      status: { state: "running", turn_id: "t1" },
+      status_label: "Working",
+      is_running: true,
+    } as unknown as AgentCardView;
+    const archivedRunningChild = {
+      agent_id: "ag_child_arch",
+      parent_agent_id: "parent-1",
+      title: "Archived Child",
+      status: { state: "running", turn_id: "t_c" },
+      status_label: "Working",
+      is_running: true,
+      is_awaiting_permission: false,
+      archived_at_rfc3339: "2026-12-03T00:01:00Z",
+      latest_seq: 5,
+      updated_at_rfc3339: "2026-12-03T00:01:00Z",
+    } as unknown as AgentCardView;
+    const localArchivedChild = {
+      ...archivedRunningChild,
+      agent_id: "ag_child_local_arch",
+      archived_at_rfc3339: null,
+    } as unknown as AgentCardView;
+    const insights: SessionSubagentEntryView[] = [
+      {
+        id: "call_arch",
+        role: "Archived Child",
+        prompt_preview: "Do work",
+        status: "completed",
+        child_agent_id: "ag_child_arch",
+        last_seq: 3,
+      },
+      {
+        id: "call_local_arch",
+        role: "Local Archived",
+        prompt_preview: "Do work",
+        status: "completed",
+        child_agent_id: "ag_child_local_arch",
+        last_seq: 4,
+      },
+      {
+        id: "call_missing",
+        role: "Deleted Child",
+        prompt_preview: "Old task",
+        status: "completed",
+        child_agent_id: "ag_deleted",
+        last_seq: 5,
+      },
+    ];
+
+    const settledResolved = resolveSessionSubagents({
+      hostId: "host-a",
+      agentId: "parent-1",
+      insightsSubagents: insights,
+      hostDetails: {
+        "host-a": {
+          host: { host_id: "host-a" },
+          agents: [parentIdle, archivedRunningChild, localArchivedChild],
+        } as HostDetailView,
+      },
+      fleetHosts: [],
+      archivedThreads: { "host-a::ag_child_local_arch": { archivedAt: 1 } },
+    });
+    assert.equal(settledResolved.length, 1);
+    assert.equal(settledResolved[0].callId, "call_missing");
+    assert.equal(settledResolved[0].status, "completed");
+    assert.equal(settledResolved[0].childAgentId, "ag_deleted");
+
+    // While parent is foreground-running (or not yet hydrated), an unhydrated `ag_*` spawn stays `"running"`.
+    const runningResolved = resolveSessionSubagents({
+      hostId: "host-a",
+      agentId: "parent-1",
+      insightsSubagents: [insights[2]],
+      hostDetails: {
+        "host-a": {
+          host: { host_id: "host-a" },
+          agents: [parentRunning],
+        } as HostDetailView,
+      },
+      fleetHosts: [],
+    });
+    assert.equal(runningResolved.length, 1);
+    assert.equal(runningResolved[0].status, "running");
+    assert.equal(runningResolved[0].childAgentId, "ag_deleted");
   });
 });
 
@@ -193,7 +292,7 @@ describe("managed child lifecycle", () => {
       [{ status_label: "Interrupted" }, "canceled"], [{ status_label: "Canceled" }, "canceled"],
       [{ status_label: "Launch failed" }, "failed"], [{ status_label: "Error" }, "failed"],
     ] as const) assert.equal(resolve("legacy", [card("", overrides)])[0].status, expected);
-    assert.equal(resolve("states", [card("running", { archived_at_rfc3339: new Date(created).toISOString() })])[0].status, "running");
+    assert.equal(resolve("states", [card("running", { archived_at_rfc3339: new Date(created).toISOString() })]).length, 0);
     assert.equal(
       mapManagedStatus(
         card("closed", {
@@ -646,6 +745,116 @@ describe("subagent runtime agent & model metadata", () => {
         ...resolved.slice(1),
       ]),
       false,
+    );
+  });
+
+  it("unconditionally excludes archived children and never promotes missing ag_* children to running on settled parents", () => {
+    const settledParentHostDetails: Record<string, HostDetailView> = {
+      "host-1": {
+        host: { host_id: "host-1", display_name: "Local" },
+        agents: [
+          {
+            agent_id: "ag_parent_done",
+            parent_agent_id: null,
+            title: "Main",
+            provider: "claude_code",
+            status_label: "Idle",
+            is_running: false,
+            is_awaiting_permission: false,
+            updated_at_rfc3339: "2026-11-26T00:05:00Z",
+            latest_seq: 50,
+          },
+          {
+            agent_id: "ag_local_archived",
+            parent_agent_id: "ag_parent_done",
+            title: "Archived Worker",
+            provider: "codex",
+            status_label: "Running",
+            is_running: true,
+            is_awaiting_permission: false,
+            updated_at_rfc3339: "2026-11-26T00:05:00Z",
+            latest_seq: 10,
+          },
+        ],
+        provider_subagents: {},
+      } as unknown as HostDetailView,
+    };
+
+    const insights: SessionSubagentEntryView[] = [
+      {
+        id: "call_missing_child",
+        role: "Researcher",
+        prompt_preview: "Inspect repo",
+        status: "completed",
+        child_agent_id: "ag_missing_deleted",
+        provider_subagent_id: null,
+        seq: 12,
+      } as unknown as SessionSubagentEntryView,
+    ];
+
+    const onSettledParent = resolveSessionSubagents({
+      hostId: "host-1",
+      agentId: "ag_parent_done",
+      insightsSubagents: insights,
+      hostDetails: settledParentHostDetails,
+      fleetHosts: [],
+      archivedThreads: { "host-1::ag_local_archived": true },
+    });
+    assert.equal(
+      onSettledParent.some((sa) => sa.childAgentId === "ag_local_archived"),
+      false,
+    );
+    const missingOnSettled = onSettledParent.find((sa) => sa.callId === "call_missing_child");
+    assert.ok(missingOnSettled);
+    assert.equal(missingOnSettled.status, "completed");
+    assert.equal(missingOnSettled.childAgentId, "ag_missing_deleted");
+
+    // When parent IS foreground-running, an asynchronous ag_* launch whose tool call returned
+    // "completed" before AgentCreated arrives promotes to "running" cleanly.
+    const runningParentHostDetails: Record<string, HostDetailView> = {
+      "host-1": {
+        ...settledParentHostDetails["host-1"],
+        agents: [
+          {
+            ...settledParentHostDetails["host-1"].agents[0],
+            is_running: true,
+            status_label: "Running",
+          },
+        ],
+      } as unknown as HostDetailView,
+    };
+    const onRunningParent = resolveSessionSubagents({
+      hostId: "host-1",
+      agentId: "ag_parent_done",
+      insightsSubagents: insights,
+      hostDetails: runningParentHostDetails,
+      fleetHosts: [],
+    });
+    assert.equal(onRunningParent[0]?.status, "running");
+    assert.equal(onRunningParent[0]?.childAgentId, "ag_missing_deleted");
+
+    // filterVisibleSubagents checks archivedSubagents and archivedThreads BEFORE active status.
+    const activeItem = makeSubagent({
+      key: "managed:ag_active_arch",
+      callId: "managed:ag_active_arch",
+      status: "running",
+      isManaged: true,
+      childHostId: "host-1",
+      childAgentId: "ag_active_arch",
+    });
+    assert.equal(
+      filterVisibleSubagents([activeItem], {}, "host-1", "ag_parent", { "host-1::ag_active_arch": true }).length,
+      0,
+    );
+    assert.equal(
+      filterVisibleSubagents(
+        [activeItem],
+        { "host-1::ag_parent::ag_active_arch": true },
+        "host-1",
+        "ag_parent",
+        {},
+      ).length,
+      0,
     );
   });
 });

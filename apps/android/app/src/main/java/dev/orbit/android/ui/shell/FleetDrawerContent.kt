@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.Check
@@ -78,6 +79,7 @@ import dev.orbit.android.store.OrbitFormatters
 import dev.orbit.android.store.OrbitSidebarProjectSort
 import dev.orbit.android.store.OrbitSidebarThreadFilter
 import dev.orbit.android.store.OrbitUiState
+import dev.orbit.android.store.isBackgroundWaiting
 import dev.orbit.android.store.isForegroundRunning
 import dev.orbit.android.ui.theme.OrbitCompactDropdownMenu
 import dev.orbit.android.ui.theme.OrbitComposeIcon
@@ -160,7 +162,9 @@ fun FleetDrawerContent(
         if (hostId == null) {
             emptyList()
         } else {
-            ui.sidebarView?.projects.orEmpty().filter { it.hostId == hostId }
+            ui.sidebarView?.projects.orEmpty().filter {
+                it.hostId == hostId && !(it.isHomeWorkspace && it.conversations.isEmpty())
+            }
         }
     }
 
@@ -364,6 +368,7 @@ fun FleetDrawerContent(
                             selected = isSelected,
                             isUnread = conv.isUnread && !isSelected && !agent.isForegroundRunning(),
                             isPinned = conv.isPinned,
+                            isWorktree = conv.isWorktree,
                             showWorkspaceHint = true,
                             indentStart = 12.dp,
                             onSelect = { onSelectAgent(agent.agentId) },
@@ -396,6 +401,7 @@ fun FleetDrawerContent(
                             selected = isSelected,
                             isUnread = conv.isUnread && !isSelected && !agent.isForegroundRunning(),
                             isPinned = true,
+                            isWorktree = conv.isWorktree,
                             showWorkspaceHint = true,
                             indentStart = 12.dp,
                             onSelect = { onSelectAgent(agent.agentId) },
@@ -594,6 +600,7 @@ fun FleetDrawerContent(
                                     selected = isSelected,
                                     isUnread = conv.isUnread && !isSelected && !agent.isForegroundRunning(),
                                     isPinned = conv.isPinned,
+                                    isWorktree = conv.isWorktree,
                                     showWorkspaceHint = false,
                                     indentStart = 20.dp,
                                     onSelect = { onSelectAgent(agent.agentId) },
@@ -930,6 +937,10 @@ private fun ProjectTreeHeaderRow(
     val typography = OrbitTheme.typography
     val haptics = LocalHapticFeedback.current
     var menuExpanded by remember { mutableStateOf(false) }
+    val unreadBlue = if (colors.isDark) Color(0xFF60A5FA) else Color(0xFF2563EB)
+    val hasCollapsedApproval = isCollapsed && group.conversations.any { it.agent.isAwaitingPermission }
+    val hasCollapsedRunning = isCollapsed && !hasCollapsedApproval && group.conversations.any { it.agent.isForegroundRunning() }
+    val hasCollapsedUnread = isCollapsed && !hasCollapsedApproval && !hasCollapsedRunning && group.conversations.any { it.isUnread }
 
     Box(modifier = Modifier.padding(horizontal = OrbitSpacing.sm, vertical = 1.dp)) {
         Row(
@@ -973,6 +984,31 @@ private fun ProjectTreeHeaderRow(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            when {
+                hasCollapsedApproval -> {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(colors.warning),
+                    )
+                }
+                hasCollapsedRunning -> {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        strokeWidth = 1.7.dp,
+                        color = colors.fgSecondary,
+                    )
+                }
+                hasCollapsedUnread -> {
+                    Box(
+                        modifier = Modifier
+                            .size(6.5.dp)
+                            .clip(CircleShape)
+                            .background(unreadBlue),
+                    )
+                }
+            }
             Box(
                 modifier = Modifier
                     .size(44.dp)
@@ -1104,6 +1140,7 @@ private fun ConversationTreeRow(
     selected: Boolean,
     isUnread: Boolean,
     isPinned: Boolean,
+    isWorktree: Boolean = false,
     showWorkspaceHint: Boolean,
     indentStart: androidx.compose.ui.unit.Dp,
     onSelect: () -> Unit,
@@ -1121,6 +1158,12 @@ private fun ConversationTreeRow(
     var menuExpanded by remember { mutableStateOf(false) }
 
     val unreadBlue = if (colors.isDark) Color(0xFF60A5FA) else Color(0xFF2563EB)
+    val hasWorktree = isWorktree || !agent.worktreeBranch.isNullOrBlank()
+    val gutterOccupiedByStatus = agent.isAwaitingPermission ||
+        agent.isForegroundRunning() ||
+        isUnread ||
+        agent.isBackgroundWaiting() ||
+        agent.hasArmedTimers
 
     Box(modifier = Modifier.padding(horizontal = OrbitSpacing.sm, vertical = 1.dp)) {
         Row(
@@ -1143,7 +1186,7 @@ private fun ConversationTreeRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            // 4-state left gutter: Waiting Approval | Running | Unread Blue Dot | Empty (zero idle dots)
+            // 5-state left gutter: Waiting Approval | Running | Unread Blue Dot | Armed Timer | Worktree | Empty
             Box(
                 modifier = Modifier.width(16.dp),
                 contentAlignment = Alignment.Center,
@@ -1175,6 +1218,24 @@ private fun ConversationTreeRow(
                         )
                     }
 
+                    (agent.isBackgroundWaiting() || agent.hasArmedTimers) -> {
+                        Icon(
+                            imageVector = Icons.Outlined.Schedule,
+                            contentDescription = "Timer armed",
+                            tint = colors.fgMuted,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+
+                    hasWorktree -> {
+                        Icon(
+                            imageVector = Icons.Outlined.AccountTree,
+                            contentDescription = "Git worktree",
+                            tint = colors.fgMuted,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
+
                     else -> Spacer(modifier = Modifier.size(1.dp))
                 }
             }
@@ -1196,6 +1257,15 @@ private fun ConversationTreeRow(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+            }
+
+            if (hasWorktree && gutterOccupiedByStatus) {
+                Icon(
+                    imageVector = Icons.Outlined.AccountTree,
+                    contentDescription = "Git worktree",
+                    tint = colors.fgMuted,
+                    modifier = Modifier.size(12.dp),
+                )
             }
 
             val compactTime = remember(agent.updatedAtRfc3339) {

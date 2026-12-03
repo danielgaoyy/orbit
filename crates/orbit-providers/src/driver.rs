@@ -7555,6 +7555,12 @@ pub enum DriverEvent {
     /// Settle stale historical `Running` background-task tool calls in place without appending
     /// out-of-order cards to the latest turn.
     ReconcileBackgroundTasks(Vec<(String, ToolCallStatus)>),
+    /// Live single-call context occupancy telemetry observed mid-turn, on attach, or on compaction
+    /// (`prompt_tokens == 0` clears stale pre-compaction occupancy) without recording a ledger row.
+    ContextTelemetry {
+        prompt_tokens: u64,
+        context_window_tokens: Option<u64>,
+    },
     /// Provider-reported token telemetry for a completed turn.
     TurnUsage {
         input_tokens: u64,
@@ -7566,6 +7572,18 @@ pub enum DriverEvent {
         last_call_prompt_tokens: Option<u64>,
         /// Authoritative model context window size reported by the provider, when available.
         context_window_tokens: Option<u64>,
+        model: Option<String>,
+    },
+    /// Provider-reported token telemetry for a native subagent or auxiliary model call,
+    /// recorded in `usage_ledger` without altering parent `turn_usage_recorded` or context ring.
+    SubagentTurnUsage {
+        subagent_id: String,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+        #[serde(default)]
+        last_call_prompt_tokens: Option<u64>,
         model: Option<String>,
     },
     /// Authoritative delivery lifecycle transition for queued/dispatched/settled/dropped

@@ -97,9 +97,13 @@ export function ModeIcon({ mode, className }: { mode: SessionMode; className?: s
 }
 
 export function basenameOfCwd(cwd: string): string {
-  const trimmed = cwd.replace(/\/+$/, "");
-  if (!trimmed || trimmed === "~") return "~";
-  const idx = trimmed.lastIndexOf("/");
+  if (!cwd || cwd === "~") return "~";
+  if (/^[A-Za-z]:[\\/]*$/.test(cwd)) return `${cwd[0].toUpperCase()}:/`;
+  const trimmed = cwd.replace(/[\\/]+$/, "");
+  if (!trimmed || trimmed === "~") {
+    return cwd.startsWith("/") || cwd.startsWith("\\") ? "/" : "~";
+  }
+  const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
   return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
 }
 

@@ -534,6 +534,10 @@ fun StreamStageScreen(
                             onExportTranscript = onExportTranscript,
                         )
                     },
+                    contextOccupancy = ui.contextOccupancy,
+                    isPersonalAgent = ui.isActiveAgentPersonalAgent,
+                    onRefreshContextOccupancy = { store.refreshContextOccupancy(force = true) },
+                    onCompactContext = { store.submitSlashCompact("") },
                 )
             }
             if (tabletop != null) {

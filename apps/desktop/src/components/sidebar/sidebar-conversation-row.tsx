@@ -4,6 +4,7 @@ import {
   type AgentCardView,
   type HostCardView,
   isAgentForegroundRunning,
+  isAgentTimerWaiting,
   isGenericHarnessHandle,
 } from "@/lib/orbit-ipc";
 import { useImeCompositionGuard } from "@/lib/ime";
@@ -225,7 +226,8 @@ export const SidebarConversationRow = memo(function SidebarConversationRow({
   const { t } = useI18n();
 
   const isForegroundRunning = isAgentForegroundRunning(agent);
-  const isRunning = isForegroundRunning || hasRunningSubagents;
+  const isTimerWaiting = isAgentTimerWaiting(agent);
+  const isRunning = isForegroundRunning || (!isTimerWaiting && hasRunningSubagents);
   const allowQuickArchive = canQuickArchiveThread(agent);
   const hasUnsentDraft = useHasThreadDraft(threadKey, !selected);
 

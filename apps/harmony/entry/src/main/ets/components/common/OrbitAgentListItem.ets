@@ -15,6 +15,7 @@ import {
 export {
   OrbitAgentListItemVariant,
   isAgentListItemActiveStatus,
+  isAgentTimerOrBackgroundWaiting,
   mapAgentCardToListStatus,
   mapBriefingStateToListStatus,
   mapCrewSubagentStatus,

@@ -683,7 +683,7 @@ extension OrbitIosStore {
     }
 
     public func refreshActiveSessionUsage() {
-        guard let core, let hid = selectedHostId, let aid = selectedAgentId else {
+        guard let core, let hid = selectedHostId, let aid = selectedAgentId, !aid.hasPrefix("opt_") else {
             activeSessionUsage = nil
             return
         }
@@ -693,6 +693,211 @@ extension OrbitIosStore {
             }.value
             guard let self, self.selectedHostId == hid, self.selectedAgentId == aid else { return }
             self.activeSessionUsage = usage
+        }
+    }
+
+    // MARK: - Context Occupancy & Host Usage Insights
+
+    internal func resetActiveSessionOccupancyState(clearInsights: Bool) {
+        activeSessionUsage = nil
+        activeContextOccupancy = nil
+        contextOccupancyFetchEpoch &+= 1
+        contextOccupancyPollTask?.cancel()
+        contextOccupancyPollTask = nil
+        lastOccupancyLatestSeq = 0
+        lastOccupancyRunningState = false
+        lastOccupancyFetchAtMs = 0
+        if clearInsights {
+            usageInsights = nil
+            usageInsightsFetchEpoch &+= 1
+        }
+    }
+
+    internal func observeActiveAgentOccupancySignals() {
+        syncContextOccupancyPolling()
+        guard let aid = selectedAgentId, !aid.isEmpty, !aid.hasPrefix("opt_") else {
+            return
+        }
+        let nowRunning = isActiveAgentRunning
+        let nowSeq = max(agentStage?.latestSeq ?? 0, activeAgent?.latestSeq ?? 0)
+        let settledTransition = lastOccupancyRunningState && !nowRunning
+        let seqChanged = nowSeq != lastOccupancyLatestSeq
+        lastOccupancyRunningState = nowRunning
+        lastOccupancyLatestSeq = nowSeq
+
+        if settledTransition {
+            refreshContextOccupancy(force: true)
+            if activeSessionUsage != nil {
+                refreshActiveSessionUsage()
+            }
+        } else if seqChanged {
+            refreshContextOccupancy(force: !nowRunning)
+        }
+    }
+
+    internal func syncContextOccupancyPolling() {
+        let shouldPoll = isActiveAgentRunning
+            && selectedHostId != nil
+            && (selectedAgentId?.isEmpty == false)
+            && !(selectedAgentId?.hasPrefix("opt_") ?? true)
+            && !isActiveAgentPersonalAgent
+        if shouldPoll {
+            guard contextOccupancyPollTask == nil else { return }
+            contextOccupancyPollTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 10_000_000_000)
+                    guard let self, !Task.isCancelled else { break }
+                    guard self.isActiveAgentRunning,
+                          let aid = self.selectedAgentId,
+                          !aid.isEmpty,
+                          !aid.hasPrefix("opt_") else {
+                        self.contextOccupancyPollTask = nil
+                        break
+                    }
+                    self.refreshContextOccupancy(force: true)
+                }
+            }
+        } else {
+            contextOccupancyPollTask?.cancel()
+            contextOccupancyPollTask = nil
+        }
+    }
+
+    public func refreshContextOccupancy(force: Bool = false) {
+        guard let core,
+              let hid = selectedHostId,
+              let aid = selectedAgentId,
+              !aid.isEmpty,
+              !aid.hasPrefix("opt_") else {
+            if selectedAgentId == nil {
+                activeContextOccupancy = nil
+            }
+            return
+        }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        if !force && (nowMs - lastOccupancyFetchAtMs) < 2_500 {
+            return
+        }
+        lastOccupancyFetchAtMs = nowMs
+        contextOccupancyFetchEpoch &+= 1
+        let epoch = contextOccupancyFetchEpoch
+        Task { @MainActor [weak self] in
+            let breakdown: FfiContextOccupancyBreakdown? = await Task.detached(priority: .utility) {
+                try? core.getContextOccupancy(hostId: hid, agentId: aid)
+            }.value
+            guard let self,
+                  self.contextOccupancyFetchEpoch == epoch,
+                  self.selectedHostId == hid,
+                  self.selectedAgentId == aid else {
+                return
+            }
+            if let breakdown, self.activeContextOccupancy != breakdown {
+                self.activeContextOccupancy = breakdown
+            }
+        }
+    }
+
+    public func setUsageInsightsDays(_ days: UInt32) {
+        let clamped: UInt32 = (days == 7) ? 7 : 30
+        if usageInsightsDays != clamped {
+            usageInsightsDays = clamped
+        }
+        refreshUsageInsights(days: clamped)
+    }
+
+    public func refreshUsageInsights(days: UInt32? = nil) {
+        let targetDays: UInt32 = (days ?? usageInsightsDays) == 7 ? 7 : 30
+        if usageInsightsDays != targetDays {
+            usageInsightsDays = targetDays
+        }
+        guard let core, let hid = selectedHostId, !hid.isEmpty else {
+            usageInsights = nil
+            return
+        }
+        usageInsightsFetchEpoch &+= 1
+        let epoch = usageInsightsFetchEpoch
+        Task { @MainActor [weak self] in
+            let snapshot: FfiUsageInsightsSnapshot? = await Task.detached(priority: .utility) {
+                try? core.getUsageInsights(hostId: hid, days: targetDays)
+            }.value
+            guard let self,
+                  self.usageInsightsFetchEpoch == epoch,
+                  self.selectedHostId == hid,
+                  self.usageInsightsDays == targetDays else {
+                return
+            }
+            if let snapshot, self.usageInsights != snapshot {
+                self.usageInsights = snapshot
+            }
+        }
+    }
+
+    public func compactActiveSessionContext() {
+        guard let core, let hid = selectedHostId, let aid = selectedAgentId, !aid.hasPrefix("opt_") else {
+            hapticWarning()
+            showToast("Start a session first to compact context")
+            return
+        }
+        let providerSnap = selectedProvider
+        let cwdSnap = activeCwd
+        let busySnap = isActiveAgentTurnBusy
+        let useServerQueue = currentHostDetail?.host.supportsServerQueue == true
+        hapticLight()
+        coreWriteQueue.async { [weak self] in
+            let composed = core.composePrompt(
+                req: FfiComposePromptRequest(
+                    provider: providerSnap,
+                    rawText: "/compact",
+                    explicitDirective: .compact,
+                    hostId: hid,
+                    cwd: cwdSnap,
+                    contexts: [],
+                    quotes: [],
+                    pastes: []
+                )
+            )
+            guard !composed.isEmpty else { return }
+            if busySnap {
+                let item = QueuedPromptItem(
+                    text: "/compact",
+                    slashDirective: .compact,
+                    attachedContexts: [],
+                    quotedDiffSnippets: []
+                )
+                if useServerQueue {
+                    _ = core.enqueuePrompt(
+                        hostId: hid,
+                        agentId: aid,
+                        prompt: composed.wirePrompt,
+                        displayPrompt: composed.displayPrompt,
+                        badges: composed.badges,
+                        queueId: item.id
+                    )
+                }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let key = "\(hid)::\(aid)"
+                    var queue = self.queuedPromptsByAgent[key] ?? []
+                    queue.append(item)
+                    self.queuedPromptsByAgent[key] = queue
+                    self.showToast("Queued /compact after current turn")
+                }
+            } else {
+                core.sendPromptWithMeta(
+                    hostId: hid,
+                    agentId: aid,
+                    prompt: composed.wirePrompt,
+                    displayPrompt: composed.displayPrompt,
+                    badges: composed.badges
+                )
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if aid == self.selectedAgentId {
+                        self.reloadAgentStage(hostId: hid, agentId: aid)
+                    }
+                    self.showToast("Compacting context…")
+                }
+            }
         }
     }
 

@@ -141,10 +141,7 @@ pub fn collect_descendant_subagents(
 ) -> Vec<ResolvedDescendantSubagent> {
     let mut children_by_parent: HashMap<(String, String), Vec<&FleetAgentNodeRef>> = HashMap::new();
     for node in fleet_nodes {
-        let is_active = node.agent.is_running
-            || node.agent.is_awaiting_permission
-            || node.agent.has_running_subagents;
-        if node.agent.archived_at_rfc3339.is_some() && !is_active {
+        if node.agent.archived_at_rfc3339.is_some() {
             continue;
         }
         if let Some(pkey) = parent_key_of(node) {
@@ -158,7 +155,7 @@ pub fn collect_descendant_subagents(
             let rank = |ag: &AgentCardView| -> u8 {
                 if ag.is_awaiting_permission {
                     0
-                } else if ag.is_running || ag.has_running_subagents {
+                } else if ag.is_foreground_running || ag.has_running_subagents {
                     1
                 } else {
                     2
@@ -453,5 +450,70 @@ mod tests {
             deep_desc.last().map(|d| d.depth),
             Some(MAX_SUBAGENT_LINEAGE_DEPTH)
         );
+    }
+
+    #[test]
+    fn archived_and_absent_managed_subagents_settle_when_parent_stops() {
+        use crate::stage::{SessionInsightsView, SessionSubagentEntryView};
+        use orbit_protocol::ToolCallStatus;
+
+        let root_node = mk_node("h1", "H1", "ag_root", "Root", None, None, false);
+        let mut archived_child = mk_node(
+            "h1",
+            "H1",
+            "ag_arch",
+            "Archived Worker",
+            Some("h1"),
+            Some("ag_root"),
+            true,
+        );
+        archived_child.agent.archived_at_rfc3339 = Some("2026-12-03T06:00:00Z".into());
+
+        let nodes = vec![root_node, archived_child];
+        assert!(
+            collect_descendant_subagents("h1", "ag_root", "Root", &nodes).is_empty(),
+            "archived descendants must not be projected as active running children"
+        );
+
+        let mut insights = SessionInsightsView {
+            subagents: vec![
+                SessionSubagentEntryView {
+                    id: "call_1".into(),
+                    role: "Worker 1".into(),
+                    prompt_preview: "Run task 1".into(),
+                    status: ToolCallStatus::Running,
+                    child_agent_id: Some("ag_arch".into()),
+                    provider_subagent_id: None,
+                    last_seq: 10,
+                    host_id: Some("h1".into()),
+                    host_name: Some("H1".into()),
+                    parent_agent_id: Some("ag_root".into()),
+                    parent_host_id: Some("h1".into()),
+                    depth: 1,
+                    lineage: Vec::new(),
+                },
+                SessionSubagentEntryView {
+                    id: "call_2".into(),
+                    role: "Worker 2".into(),
+                    prompt_preview: "Run task 2".into(),
+                    status: ToolCallStatus::Running,
+                    child_agent_id: Some("ag_gone_from_snapshot".into()),
+                    provider_subagent_id: None,
+                    last_seq: 12,
+                    host_id: Some("h1".into()),
+                    host_name: Some("H1".into()),
+                    parent_agent_id: Some("ag_root".into()),
+                    parent_host_id: Some("h1".into()),
+                    depth: 1,
+                    lineage: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        insights.apply_fleet_subagent_lineage("h1", "ag_root", "Root", &nodes);
+        assert_eq!(insights.subagents.len(), 2);
+        assert_eq!(insights.subagents[0].status, ToolCallStatus::Completed);
+        assert_eq!(insights.subagents[1].status, ToolCallStatus::Completed);
     }
 }

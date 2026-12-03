@@ -45,7 +45,6 @@ impl ServiceRole {
         }
     }
 
-    #[cfg(not(windows))]
     pub fn pid_file(self, home_dir: &Path) -> PathBuf {
         home_dir.join(format!("{}.pid", self.subcommand_arg()))
     }

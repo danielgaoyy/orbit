@@ -1486,7 +1486,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         desired: FfiReasoningEffort?,
         catalogDefault: FfiReasoningEffort?,
     ): FfiReasoningEffort? {
-        val supported = spec?.supportedEfforts.orEmpty()
+        val supported = spec?.thinkingOptions?.map { it.effort }.orEmpty()
         if (supported.isEmpty()) return null
         if (desired != null && desired in supported) return desired
         val modelDefault = spec?.defaultEffort

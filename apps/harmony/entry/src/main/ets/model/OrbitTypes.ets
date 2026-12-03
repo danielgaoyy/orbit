@@ -1367,6 +1367,7 @@ export interface AgentStageDeltaDto {
 export interface FleetSidebarRequestDto {
   sort: string;
   filter: string;
+  use_persisted_prefs?: boolean;
   query: string;
   active_host_id: string | null;
   active_agent_id: string | null;
@@ -1392,16 +1393,54 @@ export interface SidebarProjectGroupDto {
   pinned_project_id: string | null;
   is_home_workspace: boolean;
   sort_weight_ms: number;
+  scope_key?: string;
+  is_collapsed?: boolean;
   conversations: SidebarConversationDto[];
   workspace_ids?: string[];
 }
 
 export interface FleetSidebarDto {
   revision: number;
+  sort?: string;
+  filter?: string;
   projects: SidebarProjectGroupDto[];
   launchpad_projects: LaunchpadProjectDto[];
   needs_attention: SidebarConversationDto[];
   pinned_conversations: SidebarConversationDto[];
+}
+
+export interface ClientUiPreferencesDto {
+  revision: number;
+  updated_at_ms: number;
+  sidebar_sort_mode: string;
+  sidebar_filter_mode: string;
+  collapsed_project_ids: string[];
+  collapsed_workspace_ids: string[];
+  hidden_project_keys: string[];
+  thread_manual_order: Record<string, string[]>;
+  active_turn_send_behavior: string;
+  coalesce_exploration: boolean;
+  default_session_mode: string;
+  default_provider?: string | null;
+  default_model_by_provider: Record<string, string>;
+  default_effort_by_provider: Record<string, string>;
+  default_fast_mode_by_provider: Record<string, boolean>;
+  default_use_worktree: boolean;
+  worktree_branch_prefix: string;
+  theme_mode: string;
+  locale: string;
+  enter_to_send: boolean;
+  notify_on_approval: boolean;
+  notify_on_turn_complete: boolean;
+  notify_on_agent_error: boolean;
+  notify_on_goal_finished: boolean;
+  notify_sound_enabled: boolean;
+  notify_quiet_hours_enabled: boolean;
+  notify_quiet_start_hour: number;
+  notify_quiet_end_hour: number;
+  pa_last_visit_ms: Record<string, number>;
+  dismissed_goal_ids: string[];
+  custom_keybindings: Record<string, string>;
 }
 
 export interface ThreadPrefSeedDto {

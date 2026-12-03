@@ -19,6 +19,42 @@ import type {
 } from "../../lib/orbit-ipc.ts";
 import type { ArchivedThreadEntry, WindowedAgentStageView } from "../../state/store-types.ts";
 
+export const PA_LAST_VISIT_STORAGE_KEY = "orbit.desktop.pa.last_visit_ms.v1";
+
+export function readStoredPaLastVisitMap(): Record<string, number> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(PA_LAST_VISIT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, number>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export function mergeSyncedPaLastVisitMs(synced: Readonly<Record<string, number>>): void {
+  if (typeof window === "undefined") return;
+  const entries = Object.entries(synced);
+  if (entries.length === 0) return;
+  try {
+    const map = readStoredPaLastVisitMap();
+    let changed = false;
+    for (const [scopeKey, tsMs] of entries) {
+      if (!scopeKey || typeof tsMs !== "number" || !Number.isFinite(tsMs) || tsMs <= 0) continue;
+      if ((map[scopeKey] ?? 0) < tsMs) {
+        map[scopeKey] = Math.trunc(tsMs);
+        changed = true;
+      }
+    }
+    if (changed) {
+      window.localStorage.setItem(PA_LAST_VISIT_STORAGE_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // Ignore storage quota / privacy errors
+  }
+}
+
 export interface PersonalAgentIdentity {
   readonly hostId: string;
   readonly agentId: string;

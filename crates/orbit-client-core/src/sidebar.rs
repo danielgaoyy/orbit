@@ -1,11 +1,12 @@
 //! Unified Fleet Sidebar project tree, Launchpad workspace candidates, Attention & Pinned lists
 //! shared across Desktop, iOS, Android, and HarmonyOS.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::DateTime;
 use orbit_protocol::{
-    AttentionState, DiscoveredProject, GitStatusSnapshot, NestedGitRepo, WorkspaceSummary,
+    AttentionState, DiscoveredProject, GitStatusSnapshot, NestedGitRepo, SidebarFilterMode,
+    SidebarSortMode, WorkspaceSummary,
 };
 use serde::{Deserialize, Serialize};
 
@@ -21,12 +22,50 @@ pub enum SidebarProjectSort {
     Manual,
 }
 
+impl From<SidebarSortMode> for SidebarProjectSort {
+    fn from(v: SidebarSortMode) -> Self {
+        match v {
+            SidebarSortMode::Recent => Self::Recent,
+            SidebarSortMode::Alphabetical => Self::Alphabetical,
+            SidebarSortMode::Manual => Self::Manual,
+        }
+    }
+}
+
+impl From<SidebarProjectSort> for SidebarSortMode {
+    fn from(v: SidebarProjectSort) -> Self {
+        match v {
+            SidebarProjectSort::Recent => Self::Recent,
+            SidebarProjectSort::Alphabetical => Self::Alphabetical,
+            SidebarProjectSort::Manual => Self::Manual,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SidebarThreadFilter {
     #[default]
     All,
     ActiveUnread,
+}
+
+impl From<SidebarFilterMode> for SidebarThreadFilter {
+    fn from(v: SidebarFilterMode) -> Self {
+        match v {
+            SidebarFilterMode::All => Self::All,
+            SidebarFilterMode::ActiveUnread => Self::ActiveUnread,
+        }
+    }
+}
+
+impl From<SidebarThreadFilter> for SidebarFilterMode {
+    fn from(v: SidebarThreadFilter) -> Self {
+        match v {
+            SidebarThreadFilter::All => Self::All,
+            SidebarThreadFilter::ActiveUnread => Self::ActiveUnread,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +98,12 @@ pub struct SidebarWorkspaceGroupView {
     pub is_multi_agent: bool,
     #[serde(default)]
     pub is_curated: bool,
+    /// Canonical scope key (`ws:{host_id}::{workspace_id}`) used for manual thread ordering.
+    #[serde(default)]
+    pub scope_key: String,
+    /// Effective collapsed state (automatically forced `false` while search/filter is active).
+    #[serde(default)]
+    pub is_collapsed: bool,
     pub conversations: Vec<SidebarConversationView>,
 }
 
@@ -79,6 +124,12 @@ pub struct SidebarProjectGroupView {
     pub sort_weight_ms: i64,
     #[serde(default)]
     pub sort_order_key: String,
+    /// Canonical scope key (`proj:{host_id}::{norm_primary_cwd}`) used for manual thread ordering.
+    #[serde(default)]
+    pub scope_key: String,
+    /// Effective collapsed state (automatically forced `false` while search/filter is active).
+    #[serde(default)]
+    pub is_collapsed: bool,
     pub conversations: Vec<SidebarConversationView>,
     #[serde(default)]
     pub workspaces: Vec<SidebarWorkspaceGroupView>,
@@ -106,10 +157,23 @@ pub struct LaunchpadProjectView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FleetSidebarView {
     pub revision: u64,
+    #[serde(default)]
+    pub sort: SidebarProjectSort,
+    #[serde(default)]
+    pub filter: SidebarThreadFilter,
     pub projects: Vec<SidebarProjectGroupView>,
     pub launchpad_projects: Vec<LaunchpadProjectView>,
     pub needs_attention: Vec<SidebarConversationView>,
     pub pinned_conversations: Vec<SidebarConversationView>,
+}
+
+/// Optional synced UI state applied centrally by `build_fleet_sidebar_with_ui_prefs`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SidebarUiStateOverlay<'a> {
+    pub hidden_project_keys: Option<&'a HashSet<String>>,
+    pub collapsed_project_ids: Option<&'a HashSet<String>>,
+    pub collapsed_workspace_ids: Option<&'a HashSet<String>>,
+    pub thread_manual_order: Option<&'a BTreeMap<String, Vec<String>>>,
 }
 
 pub struct SidebarHostInput<'a> {
@@ -650,8 +714,58 @@ fn matches_project_query(
     })
 }
 
+fn apply_manual_thread_order(
+    list: &mut Vec<SidebarConversationView>,
+    manual_ids: Option<&Vec<String>>,
+) {
+    let Some(ids) = manual_ids else {
+        return;
+    };
+    if ids.is_empty() || list.len() <= 1 {
+        return;
+    }
+    let rank: HashMap<&str, usize> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i))
+        .collect();
+    let mut unordered: Vec<SidebarConversationView> = Vec::new();
+    let mut ordered: Vec<(usize, SidebarConversationView)> = Vec::new();
+    for item in list.drain(..) {
+        if let Some(&idx) = rank.get(item.agent.agent_id.as_str()) {
+            ordered.push((idx, item));
+        } else {
+            unordered.push(item);
+        }
+    }
+    ordered.sort_by_key(|(idx, _)| *idx);
+    list.extend(unordered);
+    list.extend(ordered.into_iter().map(|(_, item)| item));
+}
+
+fn project_hidden_lookup_key(host_id: &str, primary_cwd: &str) -> String {
+    format!("{host_id}::{}", normalize_project_path(primary_cwd))
+}
+
+fn project_thread_scope_key(host_id: &str, primary_cwd: &str) -> String {
+    format!("proj:{host_id}::{}", normalize_project_path(primary_cwd))
+}
+
+fn workspace_thread_scope_key(host_id: &str, workspace_id: &str) -> String {
+    format!("ws:{host_id}::{workspace_id}")
+}
+
 pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
+    build_fleet_sidebar_with_ui_prefs(params, SidebarUiStateOverlay::default())
+}
+
+pub fn build_fleet_sidebar_with_ui_prefs(
+    params: FleetSidebarParams<'_>,
+    overlay: SidebarUiStateOverlay<'_>,
+) -> FleetSidebarView {
     let parsed_query = ParsedSidebarQuery::parse(params.query);
+    let force_expanded =
+        !parsed_query.is_empty() || params.filter == SidebarThreadFilter::ActiveUnread;
     let mut all_groups: Vec<SidebarProjectGroupView> = Vec::new();
     let mut fallback_discovered_groups: Vec<(String, SidebarProjectGroupView)> = Vec::new();
     let mut has_any_real_project = false;
@@ -818,6 +932,7 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
                 host.workspaces,
                 &primary,
             );
+            let scope_key = project_thread_scope_key(host_id, &primary);
             let group = SidebarProjectGroupView {
                 id: proj.project_id.clone(),
                 host_id: host_id.to_string(),
@@ -831,6 +946,8 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
                 pinned_project_id: Some(proj.project_id.clone()),
                 sort_weight_ms: proj.updated_at_ms.max(1),
                 sort_order_key: proj.project_id.clone(),
+                scope_key,
+                is_collapsed: false,
                 conversations: Vec::new(),
                 workspaces: Vec::new(),
                 workspace_ids: Vec::new(),
@@ -1040,6 +1157,7 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
                             basename_of_project_path(&clean_repo)
                         };
                         let idx = host_groups.len();
+                        let scope_key = project_thread_scope_key(host_id, &clean_repo);
                         group_idx_by_id.insert(id.clone(), idx);
                         host_groups.push(SidebarProjectGroupView {
                             id: id.clone(),
@@ -1054,6 +1172,8 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
                             pinned_project_id: None,
                             sort_weight_ms: 0,
                             sort_order_key: id,
+                            scope_key,
+                            is_collapsed: false,
                             conversations: Vec::new(),
                             workspaces: Vec::new(),
                             workspace_ids: Vec::new(),
@@ -1091,6 +1211,7 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
                         basename_of_project_path(&clean_cwd)
                     };
                     let idx = host_groups.len();
+                    let scope_key = project_thread_scope_key(host_id, &clean_cwd);
                     group_idx_by_id.insert(id.clone(), idx);
                     host_groups.push(SidebarProjectGroupView {
                         id: id.clone(),
@@ -1105,6 +1226,8 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
                         pinned_project_id: None,
                         sort_weight_ms: 0,
                         sort_order_key: id,
+                        scope_key,
+                        is_collapsed: false,
                         conversations: Vec::new(),
                         workspaces: Vec::new(),
                         workspace_ids: Vec::new(),
@@ -1165,6 +1288,7 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
                         basename_of_project_path(&clean_root)
                     };
                     let idx = host_groups.len();
+                    let scope_key = project_thread_scope_key(host_id, &clean_root);
                     group_idx_by_id.insert(id.clone(), idx);
                     host_groups.push(SidebarProjectGroupView {
                         id: id.clone(),
@@ -1179,6 +1303,8 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
                         pinned_project_id: None,
                         sort_weight_ms: ws.updated_at.timestamp_millis(),
                         sort_order_key: id,
+                        scope_key,
+                        is_collapsed: false,
                         conversations: Vec::new(),
                         workspaces: Vec::new(),
                         workspace_ids: Vec::new(),
@@ -1243,6 +1369,7 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
                     dp.name.clone()
                 };
                 group_idx_by_id.insert(id.clone(), fallback_discovered_groups.len());
+                let scope_key = project_thread_scope_key(host_id, &clean_path);
                 fallback_discovered_groups.push((
                     host_name.to_string(),
                     SidebarProjectGroupView {
@@ -1258,6 +1385,8 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
                         pinned_project_id: None,
                         sort_weight_ms: dp.last_modified_unix * 1000,
                         sort_order_key: id,
+                        scope_key,
+                        is_collapsed: false,
                         conversations: Vec::new(),
                         workspaces: Vec::new(),
                         workspace_ids: Vec::new(),
@@ -1367,6 +1496,15 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
                 }
             }
             group.unclassified_conversations = unclassified;
+            if params.sort == SidebarProjectSort::Manual
+                && let Some(manual_map) = overlay.thread_manual_order
+            {
+                let order = manual_map
+                    .get(group.scope_key.as_str())
+                    .or_else(|| manual_map.get(group.id.as_str()));
+                apply_manual_thread_order(&mut group.unclassified_conversations, order);
+                apply_manual_thread_order(&mut group.conversations, order);
+            }
 
             // Include ALL curated workspaces belonging to this project (0, 1, or N conversations!)
             let mut all_curated_ids: Vec<String> = Vec::new();
@@ -1382,7 +1520,16 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
             }
 
             for ws_id in all_curated_ids {
-                let convs = curated_ws_buckets.remove(&ws_id).unwrap_or_default();
+                let mut convs = curated_ws_buckets.remove(&ws_id).unwrap_or_default();
+                let ws_scope_key = workspace_thread_scope_key(host_id, &ws_id);
+                if params.sort == SidebarProjectSort::Manual
+                    && let Some(manual_map) = overlay.thread_manual_order
+                {
+                    let order = manual_map
+                        .get(ws_scope_key.as_str())
+                        .or_else(|| manual_map.get(ws_id.as_str()));
+                    apply_manual_thread_order(&mut convs, order);
+                }
                 let ws_meta = ws_by_id.get(ws_id.as_str()).copied();
                 if params.filter == SidebarThreadFilter::ActiveUnread && convs.is_empty() {
                     continue;
@@ -1420,6 +1567,10 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
                     .map(|c| effective_human_prompt_sort_ms(&c.agent))
                     .max()
                     .unwrap_or(0);
+                let ws_is_collapsed = !force_expanded
+                    && overlay
+                        .collapsed_workspace_ids
+                        .is_some_and(|set| set.contains(ws_id.as_str()));
                 curated_ws_list.push((
                     sort_ts,
                     SidebarWorkspaceGroupView {
@@ -1439,6 +1590,8 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
                         unread_count,
                         is_multi_agent: peer_count > 1,
                         is_curated: true,
+                        scope_key: ws_scope_key,
+                        is_collapsed: ws_is_collapsed,
                         conversations: convs,
                     },
                 ));
@@ -1457,6 +1610,28 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
                 }
             });
             group.workspaces = curated_ws_list.into_iter().map(|(_, w)| w).collect();
+
+            let is_active_target = params.active_host_id == Some(host_id)
+                && params
+                    .active_cwd
+                    .is_some_and(|cwd| matches_project_directory(&group.directories, cwd));
+            let hidden_key = project_hidden_lookup_key(host_id, &group.primary_cwd);
+            let is_hidden_empty = group.conversations.is_empty()
+                && group.workspaces.is_empty()
+                && group.pinned_project_id.is_none()
+                && !is_active_target
+                && overlay.hidden_project_keys.is_some_and(|set| {
+                    set.contains(hidden_key.as_str())
+                        || set.contains(group.id.as_str())
+                        || set.contains(group.scope_key.as_str())
+                });
+            if is_hidden_empty {
+                continue;
+            }
+            group.is_collapsed = !force_expanded
+                && overlay
+                    .collapsed_project_ids
+                    .is_some_and(|set| set.contains(group.id.as_str()));
 
             all_groups.push(group);
         }
@@ -1619,12 +1794,30 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
     }
 
     if !has_any_real_project && params.filter == SidebarThreadFilter::All {
-        for (fb_host_name, group) in fallback_discovered_groups {
+        for (fb_host_name, mut group) in fallback_discovered_groups {
             if !parsed_query.is_empty()
                 && !matches_project_query(&parsed_query, &group.host_id, &fb_host_name, &group, &[])
             {
                 continue;
             }
+            let hidden_key = project_hidden_lookup_key(&group.host_id, &group.primary_cwd);
+            let is_active_target = params.active_host_id == Some(group.host_id.as_str())
+                && params
+                    .active_cwd
+                    .is_some_and(|cwd| matches_project_directory(&group.directories, cwd));
+            if !is_active_target
+                && overlay.hidden_project_keys.is_some_and(|set| {
+                    set.contains(hidden_key.as_str())
+                        || set.contains(group.id.as_str())
+                        || set.contains(group.scope_key.as_str())
+                })
+            {
+                continue;
+            }
+            group.is_collapsed = !force_expanded
+                && overlay
+                    .collapsed_project_ids
+                    .is_some_and(|set| set.contains(group.id.as_str()));
             all_groups.push(group);
         }
     }
@@ -1684,6 +1877,8 @@ pub fn build_fleet_sidebar(params: FleetSidebarParams<'_>) -> FleetSidebarView {
 
     FleetSidebarView {
         revision: params.revision,
+        sort: params.sort,
+        filter: params.filter,
         projects: all_groups,
         launchpad_projects,
         needs_attention,
@@ -3722,6 +3917,133 @@ mod tests {
         assert!(
             convs["ag_err_timer"].is_unread,
             "AttentionState::Error must never be suppressed behind armed timers or async work"
+        );
+    }
+
+    #[test]
+    fn ui_prefs_overlay_applies_manual_thread_order_hidden_projects_and_collapse_auto_expand() {
+        let ag_a = sample_agent(
+            "ag_a",
+            "/repo-a",
+            "2026-12-03T10:00:00Z",
+            false,
+            false,
+            false,
+            false,
+        );
+        let ag_b = sample_agent(
+            "ag_b",
+            "/repo-a",
+            "2026-12-03T09:59:00Z",
+            false,
+            false,
+            false,
+            false,
+        );
+        let ag_c = sample_agent(
+            "ag_c",
+            "/repo-a",
+            "2026-12-03T09:58:00Z",
+            true,
+            true,
+            false,
+            false,
+        );
+        let discovered_hidden = vec![DiscoveredProject {
+            name: "repo-hidden".into(),
+            path: "/repo-hidden".into(),
+            git_branch: Some("main".into()),
+            is_git_repo: true,
+            last_modified_unix: 0,
+            nested_git_repos: Vec::new(),
+        }];
+
+        let empty_git_repos = HashMap::new();
+        let empty_conflicts = HashSet::new();
+
+        let scope_key = project_thread_scope_key("h1", "/repo-a");
+        let mut collapsed_projects = HashSet::new();
+        collapsed_projects.insert("h1::/repo-a".to_string());
+        let collapsed_workspaces = HashSet::new();
+        let mut hidden_project_keys = HashSet::new();
+        hidden_project_keys.insert("h1::/repo-hidden".to_string());
+        let mut thread_manual_order = std::collections::BTreeMap::new();
+        // Desktop parity: unordered threads stay at the top (`ag_c`), followed by explicitly ordered (`ag_b`, `ag_a`)
+        thread_manual_order.insert(scope_key.clone(), vec!["ag_b".into(), "ag_a".into()]);
+
+        let overlay = SidebarUiStateOverlay {
+            collapsed_project_ids: Some(&collapsed_projects),
+            collapsed_workspace_ids: Some(&collapsed_workspaces),
+            hidden_project_keys: Some(&hidden_project_keys),
+            thread_manual_order: Some(&thread_manual_order),
+        };
+
+        let make_params = |filter: SidebarThreadFilter, query: &'static str| FleetSidebarParams {
+            revision: 1,
+            hosts: vec![SidebarHostInput {
+                host_id: "h1",
+                host_name: "Mac",
+                workspaces: &[],
+                discovered_projects: &discovered_hidden,
+                agents: vec![(ag_a.clone(), 0), (ag_b.clone(), 0), (ag_c.clone(), 0)],
+                active_git_branch: None,
+                git_repos_by_cwd: &empty_git_repos,
+                workspace_conflict_ids: &empty_conflicts,
+            }],
+            pinned_projects: &[],
+            project_order: &[],
+            sort: SidebarProjectSort::Manual,
+            filter,
+            query,
+            active_host_id: None,
+            active_agent_id: None,
+            active_cwd: None,
+        };
+
+        let normal =
+            build_fleet_sidebar_with_ui_prefs(make_params(SidebarThreadFilter::All, ""), overlay);
+        assert_eq!(normal.sort, SidebarProjectSort::Manual);
+        assert_eq!(normal.filter, SidebarThreadFilter::All);
+        assert_eq!(
+            normal.projects.len(),
+            1,
+            "hidden project /repo-hidden must be filtered out"
+        );
+        let proj = &normal.projects[0];
+        assert_eq!(proj.scope_key, scope_key);
+        assert!(
+            proj.is_collapsed,
+            "collapsed project must report is_collapsed=true when no search/filter is active"
+        );
+        let ordered_ids: Vec<&str> = proj
+            .conversations
+            .iter()
+            .map(|c| c.agent.agent_id.as_str())
+            .collect();
+        assert_eq!(
+            ordered_ids,
+            vec!["ag_c", "ag_b", "ag_a"],
+            "manual thread order must match Desktop [...unordered, ...ordered] semantics"
+        );
+
+        let filtered = build_fleet_sidebar_with_ui_prefs(
+            make_params(SidebarThreadFilter::ActiveUnread, ""),
+            overlay,
+        );
+        assert_eq!(filtered.projects.len(), 1);
+        assert!(
+            !filtered.projects[0].is_collapsed,
+            "ActiveUnread filter must auto-expand collapsed projects"
+        );
+
+        let searched = build_fleet_sidebar_with_ui_prefs(
+            make_params(SidebarThreadFilter::All, "ag_a"),
+            overlay,
+        );
+        assert_eq!(searched.projects.len(), 1);
+        assert!(
+            !searched.projects[0].is_collapsed,
+            "non-empty search query must auto-expand collapsed projects"
         );
     }
 }

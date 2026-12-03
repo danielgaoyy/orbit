@@ -360,6 +360,11 @@ pub enum CoreNotification {
         host_id: String,
         scope_key: String,
     },
+    /// Fired whenever strongly-typed cross-device UI preferences (`ClientUiPreferencesView`) change
+    /// locally, via Daemon real-time sync, or via E2EE Cloud Vault merge.
+    UiPreferencesChanged {
+        revision: u64,
+    },
 }
 
 const COMPOSER_DRAFT_SYNC_INTERVAL_MS: u64 = 80;
@@ -2676,6 +2681,7 @@ pub struct OrbitAppCore {
     cloud_initial_pull_done: Arc<AtomicBool>,
     last_vault_fingerprint: Arc<RwLock<Option<String>>>,
     account_default_mode: Arc<RwLock<Option<(SessionMode, i64)>>>,
+    ui_prefs: Arc<RwLock<orbit_protocol::ClientUiPrefsState>>,
     client_instance_id: String,
     draft_coalescer: Arc<ComposerDraftCoalescer>,
 }
@@ -2981,6 +2987,35 @@ impl OrbitAppCore {
             .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
             .unwrap_or_default();
 
+        let mut initial_ui_prefs: orbit_protocol::ClientUiPrefsState = store
+            .get_client_kv(orbit_protocol::KV_CLIENT_UI_PREFS_V2)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        if initial_ui_prefs.is_empty() {
+            let legacy = load_sync_prefs_from_store(&store);
+            let mut migrated = false;
+            for (k, entry) in legacy {
+                let mask =
+                    initial_ui_prefs.merge_cloud_pref_entry(&k, &entry.value, entry.updated_at_ms);
+                if mask.any_changed {
+                    migrated = true;
+                }
+            }
+            if migrated && let Ok(raw) = serde_json::to_string(&initial_ui_prefs) {
+                let _ = store.set_client_kv(
+                    orbit_protocol::KV_CLIENT_UI_PREFS_V2,
+                    &raw,
+                    initial_ui_prefs.max_updated_at_ms().max(1),
+                );
+            }
+        }
+        let initial_account_default_mode = initial_ui_prefs
+            .default_session_mode
+            .as_ref()
+            .and_then(|v| parse_session_mode_str(&v.value).map(|m| (m, v.updated_at_ms)));
+
         let core = Arc::new(Self {
             runtime,
             store,
@@ -3009,7 +3044,8 @@ impl OrbitAppCore {
             mesh_reconcile_mutex: Arc::new(tokio::sync::Mutex::new(())),
             cloud_initial_pull_done: Arc::new(AtomicBool::new(false)),
             last_vault_fingerprint: Arc::new(RwLock::new(None)),
-            account_default_mode: Arc::new(RwLock::new(None)),
+            account_default_mode: Arc::new(RwLock::new(initial_account_default_mode)),
+            ui_prefs: Arc::new(RwLock::new(initial_ui_prefs)),
             client_instance_id: format!("cli_{}", Uuid::new_v4().simple()),
             draft_coalescer: Arc::new(ComposerDraftCoalescer::default()),
         });
@@ -5245,18 +5281,68 @@ impl OrbitAppCore {
             })
             .collect();
 
-        crate::sidebar::build_fleet_sidebar(crate::sidebar::FleetSidebarParams {
-            revision: rev,
-            hosts: host_inputs,
-            pinned_projects: &pinned_projects,
-            project_order: &project_order,
-            sort,
-            filter,
-            query,
-            active_host_id,
-            active_agent_id,
-            active_cwd,
-        })
+        let (
+            hidden_project_keys,
+            collapsed_project_ids,
+            collapsed_workspace_ids,
+            thread_manual_order,
+        ) = self
+            .ui_prefs
+            .read()
+            .ok()
+            .map(|g| {
+                let hidden: HashSet<String> = g
+                    .hidden_project_keys
+                    .iter()
+                    .filter(|(_, v)| v.value)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let collapsed_proj: HashSet<String> = g
+                    .collapsed_project_ids
+                    .iter()
+                    .filter(|(_, v)| v.value)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let collapsed_ws: HashSet<String> = g
+                    .collapsed_workspace_ids
+                    .iter()
+                    .filter(|(_, v)| v.value)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let manual_order: std::collections::BTreeMap<String, Vec<String>> = g
+                    .thread_manual_order
+                    .iter()
+                    .filter(|(_, v)| !v.value.is_empty())
+                    .map(|(k, v)| (k.clone(), v.value.clone()))
+                    .collect();
+                (hidden, collapsed_proj, collapsed_ws, manual_order)
+            })
+            .unwrap_or_default();
+
+        crate::sidebar::build_fleet_sidebar_with_ui_prefs(
+            crate::sidebar::FleetSidebarParams {
+                revision: rev,
+                hosts: host_inputs,
+                pinned_projects: &pinned_projects,
+                project_order: &project_order,
+                sort,
+                filter,
+                query,
+                active_host_id,
+                active_agent_id,
+                active_cwd,
+            },
+            crate::sidebar::SidebarUiStateOverlay {
+                hidden_project_keys: (!hidden_project_keys.is_empty())
+                    .then_some(&hidden_project_keys),
+                collapsed_project_ids: (!collapsed_project_ids.is_empty())
+                    .then_some(&collapsed_project_ids),
+                collapsed_workspace_ids: (!collapsed_workspace_ids.is_empty())
+                    .then_some(&collapsed_workspace_ids),
+                thread_manual_order: (!thread_manual_order.is_empty())
+                    .then_some(&thread_manual_order),
+            },
+        )
     }
 
     pub fn fallback_provider_catalogs(&self) -> Vec<ProviderModelCatalog> {
@@ -5840,14 +5926,214 @@ impl OrbitAppCore {
         &self,
         req: &crate::contract::FleetSidebarRequest,
     ) -> crate::sidebar::FleetSidebarView {
+        let (sort, filter) = if req.use_persisted_prefs {
+            let prefs = self.ui_preferences();
+            (
+                prefs.sidebar_sort_mode.into(),
+                prefs.sidebar_filter_mode.into(),
+            )
+        } else {
+            (req.sort, req.filter)
+        };
         self.fleet_sidebar(
-            req.sort,
-            req.filter,
+            sort,
+            filter,
             &req.query,
             req.active_host_id.as_deref(),
             req.active_agent_id.as_deref(),
             req.active_cwd.as_deref(),
         )
+    }
+
+    /// Returns the strongly-typed cross-device UI preference view backed by SQLite + dual-path sync.
+    pub fn ui_preferences(&self) -> orbit_protocol::ClientUiPreferencesView {
+        let rev = self.revision.load(Ordering::SeqCst);
+        self.ui_prefs
+            .read()
+            .map(|g| g.to_view(rev))
+            .unwrap_or_else(|_| orbit_protocol::ClientUiPrefsState::default().to_view(rev))
+    }
+
+    /// Applies an incremental preference patch locally, persists to `client_kv["client_ui_prefs_v2"]`,
+    /// broadcasts over connected Orbit Daemons (Channel 1 real-time sync), and schedules E2EE Cloud
+    /// Vault sync (Channel 2 offline roaming).
+    pub fn update_ui_preferences(
+        self: &Arc<Self>,
+        patch: orbit_protocol::ClientUiPreferencesPatch,
+    ) -> Result<orbit_protocol::ClientUiPreferencesView, ClientCoreError> {
+        self.apply_ui_preferences_patch_inner(patch, false)
+    }
+
+    /// One-time migration helper that seeds unset preference fields from legacy client storage
+    /// (`localStorage` / `UserDefaults` / `SharedPreferences` / `OrbitPreferences`) at timestamp `1`
+    /// without ever overwriting newer synced values.
+    pub fn seed_ui_preferences_if_unset(
+        self: &Arc<Self>,
+        patch: orbit_protocol::ClientUiPreferencesPatch,
+    ) -> Result<orbit_protocol::ClientUiPreferencesView, ClientCoreError> {
+        self.apply_ui_preferences_patch_inner(patch, true)
+    }
+
+    fn apply_ui_preferences_patch_inner(
+        self: &Arc<Self>,
+        patch: orbit_protocol::ClientUiPreferencesPatch,
+        only_if_unset: bool,
+    ) -> Result<orbit_protocol::ClientUiPreferencesView, ClientCoreError> {
+        let now_ms = unix_ms_now() as i64;
+        let (mask, snapshot_state, default_mode_sync) = {
+            let mut guard = self
+                .ui_prefs
+                .write()
+                .map_err(|_| ClientCoreError::LockPoisoned)?;
+            let mask = guard.apply_patch(patch, now_ms, only_if_unset);
+            if mask.any_changed {
+                let raw = serde_json::to_string(&*guard)
+                    .map_err(|e| ClientCoreError::Transport(e.to_string()))?;
+                let ts = guard.max_updated_at_ms().max(now_ms);
+                self.store
+                    .set_client_kv(orbit_protocol::KV_CLIENT_UI_PREFS_V2, &raw, ts)?;
+            }
+            let mode_sync = if mask.default_mode_changed {
+                guard
+                    .default_session_mode
+                    .as_ref()
+                    .and_then(|v| parse_session_mode_str(&v.value).map(|m| (m, v.updated_at_ms)))
+            } else {
+                None
+            };
+            (mask, guard.clone(), mode_sync)
+        };
+
+        if let Some((mode, ts)) = default_mode_sync {
+            self.set_account_default_mode(mode, ts);
+        }
+
+        if mask.any_changed {
+            self.broadcast_ui_prefs_to_online_hosts(&snapshot_state, None);
+            if !only_if_unset {
+                self.schedule_cloud_auto_sync(false);
+            }
+            self.emit(|revision| CoreNotification::UiPreferencesChanged { revision });
+            if mask.sidebar_changed {
+                self.emit(|revision| CoreNotification::FleetChanged { revision });
+            }
+        }
+
+        Ok(self.ui_preferences())
+    }
+
+    fn broadcast_ui_prefs_to_online_hosts(
+        &self,
+        state: &orbit_protocol::ClientUiPrefsState,
+        exclude_host_id: Option<&str>,
+    ) {
+        if state.is_empty() {
+            return;
+        }
+        let target_hosts: Vec<String> = self
+            .hosts
+            .read()
+            .ok()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter(|(hid, h)| {
+                        h.session.is_some() && exclude_host_id.is_none_or(|ex| ex != hid.as_str())
+                    })
+                    .map(|(hid, _)| hid.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for hid in target_hosts {
+            self.dispatch_wire(
+                &hid,
+                WireMessage::MergeHostClientUiPrefs {
+                    request_id: Uuid::new_v4(),
+                    prefs: state.clone(),
+                },
+            );
+        }
+    }
+
+    /// Reorders pinned conversations globally (`"{host_id}::{agent_id}"`, top-to-bottom), persists
+    /// strictly descending `pinned_order` values into `client_thread_prefs`, syncs per-host slices
+    /// to online Orbit Daemons (`ReorderPinnedAgents`), and schedules Cloud Vault sync.
+    pub fn reorder_pinned_agents(
+        self: &Arc<Self>,
+        ordered_keys: Vec<String>,
+    ) -> Result<Vec<String>, ClientCoreError> {
+        let mut parsed: Vec<(String, String, String)> = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for raw in ordered_keys {
+            let trimmed = raw.trim();
+            if let Some((hid, aid)) = trimmed.split_once("::") {
+                let h = hid.trim();
+                let a = aid.trim();
+                if !h.is_empty() && !a.is_empty() && seen.insert((h.to_string(), a.to_string())) {
+                    parsed.push((h.to_string(), a.to_string(), format!("{h}::{a}")));
+                }
+            }
+        }
+        if parsed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let now_ms = unix_ms_now() as i64;
+        let step = parsed.len() as u64;
+        let base_order = (self
+            .pin_order_seq
+            .fetch_add(step.saturating_add(1), Ordering::SeqCst)
+            .saturating_add(step))
+        .max((now_ms as u64).saturating_add(step)) as i64;
+        self.pin_order_seq
+            .fetch_max((base_order as u64).saturating_add(1), Ordering::SeqCst);
+
+        let mut per_host: HashMap<String, Vec<String>> = HashMap::new();
+        for (idx, (hid, aid, _)) in parsed.iter().enumerate() {
+            let next_order = base_order.saturating_sub(idx as i64);
+            let mut next_pref = self
+                .thread_prefs
+                .read()
+                .ok()
+                .and_then(|g| g.get(&(hid.clone(), aid.clone())).cloned())
+                .unwrap_or(ClientThreadPref {
+                    host_id: hid.clone(),
+                    agent_id: aid.clone(),
+                    seen_seq: 0,
+                    is_pinned: true,
+                    pinned_order: next_order,
+                    updated_at_ms: now_ms,
+                });
+            next_pref.is_pinned = true;
+            next_pref.pinned_order = next_order;
+            next_pref.updated_at_ms = next_pref.updated_at_ms.saturating_add(1).max(now_ms);
+            self.store.upsert_client_thread_pref(&next_pref)?;
+            if let Ok(mut guard) = self.thread_prefs.write() {
+                guard.insert((hid.clone(), aid.clone()), next_pref);
+            }
+            if let Ok(mut hosts) = self.hosts.write()
+                && let Some(h) = hosts.get_mut(hid)
+                && let Some(ag) = h.agents.get_mut(aid)
+            {
+                ag.is_pinned = true;
+                ag.pinned_order = next_order;
+            }
+            per_host.entry(hid.clone()).or_default().push(aid.clone());
+        }
+
+        for (hid, agent_ids) in per_host {
+            self.dispatch_wire_or_queue(
+                &hid,
+                WireMessage::ReorderPinnedAgents {
+                    request_id: Uuid::new_v4(),
+                    ordered_agent_ids: agent_ids,
+                    updated_at_ms: base_order,
+                },
+            );
+        }
+        self.schedule_cloud_auto_sync(false);
+        self.emit(|revision| CoreNotification::FleetChanged { revision });
+        Ok(parsed.into_iter().map(|(_, _, k)| k).collect())
     }
 
     pub fn agent_stage_delta_by_request(
@@ -6570,13 +6856,18 @@ impl OrbitAppCore {
                 per_host.entry(hid).or_default().push(key.clone());
             }
         }
+        let current_sort_mode = self.ui_prefs.read().ok().and_then(|g| {
+            g.sidebar_sort_mode
+                .as_ref()
+                .map(|v| v.value.as_str().to_string())
+        });
         for (hid, host_keys) in per_host {
             self.dispatch_wire_or_queue(
                 &hid,
                 WireMessage::SetHostProjectOrder {
                     request_id: Uuid::new_v4(),
                     project_order: host_keys,
-                    project_sort_mode: Some("manual".to_string()),
+                    project_sort_mode: current_sort_mode.clone(),
                 },
             );
         }
@@ -10149,9 +10440,10 @@ impl OrbitAppCore {
                 WireMessage::HostSyncStateSnapshot {
                     state: sync_state, ..
                 } => {
+                    let is_initial = !state.host_sync_supported;
                     state.host_sync_supported = true;
                     state.host_sync_state = sync_state.clone();
-                    host_sync_to_apply = Some((sync_state, false));
+                    host_sync_to_apply = Some((sync_state, !is_initial));
                     notify_fleet = true;
                     notify_host = true;
                 }
@@ -13333,7 +13625,7 @@ impl OrbitAppCore {
     }
 
     fn reconcile_host_sync_state(
-        &self,
+        self: &Arc<Self>,
         host_id: &str,
         sync_state: HostSyncState,
         is_live_update: bool,
@@ -13361,13 +13653,25 @@ impl OrbitAppCore {
                     .iter()
                     .map(|p| p.project_id.as_str())
                     .collect();
-                let stale_ids: Vec<String> = projs
-                    .iter()
-                    .filter(|(_, p)| {
-                        p.host_id == host_id && !incoming_ids.contains(p.project_id.as_str())
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect();
+                let mut stale_ids: Vec<String> = Vec::new();
+                for (id, p) in projs.iter() {
+                    if p.host_id == host_id && !incoming_ids.contains(p.project_id.as_str()) {
+                        // On initial connect, protect newer locally synced/created projects from
+                        // being wiped by a stale daemon snapshot; seed them upward instead.
+                        if !is_live_update && p.updated_at_ms > sync_state.updated_at_ms {
+                            to_seed_to_daemon.push(HostProjectEntry {
+                                project_id: p.project_id.clone(),
+                                name: p.name.clone(),
+                                directories: p.directories.clone(),
+                                sort_order: 0,
+                                hidden: false,
+                                updated_at_ms: p.updated_at_ms,
+                            });
+                        } else {
+                            stale_ids.push(id.clone());
+                        }
+                    }
+                }
                 for stale_id in stale_ids {
                     projs.remove(&stale_id);
                     let _ = self.store.delete_client_project(&stale_id);
@@ -13447,6 +13751,65 @@ impl OrbitAppCore {
                         let _ = self.store.set_client_kv("project_order", &json, now_ms);
                     }
                 }
+            }
+        }
+
+        // 3. Reconcile strongly-typed cross-device UI preferences (Channel 1: Daemon Realtime Sync).
+        let daemon_prefs = sync_state.client_ui_prefs.unwrap_or_default();
+        let (ui_mask, merged_snapshot, needs_daemon_catchup, default_mode_sync) = {
+            if let Ok(mut guard) = self.ui_prefs.write() {
+                let mask = if daemon_prefs.is_empty() {
+                    orbit_protocol::UiPrefsChangeMask::default()
+                } else {
+                    guard.merge_from(&daemon_prefs)
+                };
+                if mask.any_changed
+                    && let Ok(raw) = serde_json::to_string(&*guard)
+                {
+                    let ts = guard.max_updated_at_ms().max(now_ms);
+                    let _ =
+                        self.store
+                            .set_client_kv(orbit_protocol::KV_CLIENT_UI_PREFS_V2, &raw, ts);
+                }
+                let catchup =
+                    !is_live_update && !guard.is_empty() && guard.has_newer_than(&daemon_prefs);
+                let mode_sync = if mask.default_mode_changed {
+                    guard.default_session_mode.as_ref().and_then(|v| {
+                        parse_session_mode_str(&v.value).map(|m| (m, v.updated_at_ms))
+                    })
+                } else {
+                    None
+                };
+                (mask, guard.clone(), catchup, mode_sync)
+            } else {
+                (
+                    orbit_protocol::UiPrefsChangeMask::default(),
+                    orbit_protocol::ClientUiPrefsState::default(),
+                    false,
+                    None,
+                )
+            }
+        };
+
+        if let Some((mode, ts)) = default_mode_sync {
+            self.set_account_default_mode(mode, ts);
+        }
+        if needs_daemon_catchup {
+            self.dispatch_wire(
+                host_id,
+                WireMessage::MergeHostClientUiPrefs {
+                    request_id: Uuid::new_v4(),
+                    prefs: merged_snapshot.clone(),
+                },
+            );
+        }
+        if ui_mask.any_changed {
+            // Relay merged preferences to any other online fleet hosts so multi-host setups converge.
+            self.broadcast_ui_prefs_to_online_hosts(&merged_snapshot, Some(host_id));
+            self.schedule_cloud_auto_sync(false);
+            self.emit(|revision| CoreNotification::UiPreferencesChanged { revision });
+            if ui_mask.sidebar_changed {
+                self.emit(|revision| CoreNotification::FleetChanged { revision });
             }
         }
     }
@@ -31127,14 +31490,31 @@ impl OrbitAppCore {
     }
 
     /// Return the current merged cross-device user preferences (`key -> JSON value`).
+    /// Includes legacy keys plus backward-compatible mirrors projected from `ClientUiPrefsState`.
     pub fn cloud_sync_get_preferences(&self) -> HashMap<String, serde_json::Value> {
-        load_sync_prefs_from_store(&self.store)
+        let mut out: HashMap<String, serde_json::Value> = load_sync_prefs_from_store(&self.store)
             .into_iter()
+            .filter(|(k, _)| !k.starts_with(orbit_protocol::CLOUD_UI_PREF_V2_PREFIX))
             .map(|(k, entry)| (k, entry.value))
-            .collect()
+            .collect();
+        if let Ok(guard) = self.ui_prefs.read() {
+            for (k, v, _) in guard.to_cloud_pref_entries() {
+                if !k.starts_with(orbit_protocol::CLOUD_UI_PREF_V2_PREFIX) {
+                    out.insert(k, v);
+                }
+            }
+            if let Some(ref dm) = guard.default_session_mode {
+                out.insert(
+                    "draftModeUpdatedAtMs".to_string(),
+                    serde_json::json!(dm.updated_at_ms),
+                );
+            }
+        }
+        out
     }
 
     /// Update one or more cross-device user preferences locally and schedule an auto-sync push.
+    /// Legacy callers are transparently bridged into strongly-typed `ui_prefs` + Daemon realtime sync.
     pub fn cloud_sync_update_preferences(
         self: &Arc<Self>,
         patch: HashMap<String, serde_json::Value>,
@@ -31145,22 +31525,62 @@ impl OrbitAppCore {
         let now_ms = now_unix_ms();
         let mut prefs = load_sync_prefs_from_store(&self.store);
         let mut changed = false;
+        let mut ui_mask = orbit_protocol::UiPrefsChangeMask::default();
+        let mut snapshot_state: Option<orbit_protocol::ClientUiPrefsState> = None;
+
+        let mut default_mode_sync: Option<(SessionMode, i64)> = None;
+
         for (k, v) in patch {
-            let unchanged = prefs.get(&k).is_some_and(|existing| existing.value == v);
-            if !unchanged {
+            let mut entry_ts = now_ms;
+            if let Ok(mut ui_guard) = self.ui_prefs.write() {
+                entry_ts = ui_guard.max_updated_at_ms().saturating_add(1).max(now_ms);
+                let m = ui_guard.merge_cloud_pref_entry(&k, &v, entry_ts);
+                if m.any_changed {
+                    ui_mask.any_changed = true;
+                    ui_mask.sidebar_changed |= m.sidebar_changed;
+                    ui_mask.default_mode_changed |= m.default_mode_changed;
+                    if m.default_mode_changed {
+                        default_mode_sync = ui_guard.default_session_mode.as_ref().and_then(|s| {
+                            parse_session_mode_str(&s.value).map(|mode| (mode, s.updated_at_ms))
+                        });
+                    }
+                    snapshot_state = Some(ui_guard.clone());
+                }
+            }
+            let legacy_unchanged = prefs.get(&k).is_some_and(|existing| existing.value == v);
+            if !legacy_unchanged || ui_mask.any_changed {
                 prefs.insert(
                     k,
                     SyncedPreferenceEntry {
                         value: v,
-                        updated_at_ms: now_ms,
+                        updated_at_ms: entry_ts,
                     },
                 );
                 changed = true;
             }
         }
+        if let Some((mode, ts)) = default_mode_sync {
+            self.set_account_default_mode(mode, ts);
+        }
+        if let Some(ref ui_state) = snapshot_state
+            && let Ok(raw) = serde_json::to_string(ui_state)
+        {
+            self.store.set_client_kv(
+                orbit_protocol::KV_CLIENT_UI_PREFS_V2,
+                &raw,
+                ui_state.max_updated_at_ms().max(now_ms),
+            )?;
+            self.broadcast_ui_prefs_to_online_hosts(ui_state, None);
+        }
         if changed {
             save_sync_prefs_to_store(&self.store, &prefs)?;
             self.schedule_cloud_auto_sync(false);
+        }
+        if ui_mask.any_changed {
+            self.emit(|revision| CoreNotification::UiPreferencesChanged { revision });
+            if ui_mask.sidebar_changed {
+                self.emit(|revision| CoreNotification::FleetChanged { revision });
+            }
         }
         Ok(())
     }
@@ -31394,6 +31814,22 @@ impl OrbitAppCore {
                     updated_at_ms: ts,
                 },
             );
+        }
+        if let Ok(ui_guard) = self.ui_prefs.read() {
+            for (k, v, ts) in ui_guard.to_cloud_pref_entries() {
+                let should_insert = local_prefs
+                    .get(&k)
+                    .is_none_or(|existing| ts >= existing.updated_at_ms);
+                if should_insert {
+                    local_prefs.insert(
+                        k,
+                        SyncedPreferenceEntry {
+                            value: v,
+                            updated_at_ms: ts,
+                        },
+                    );
+                }
+            }
         }
         let prev_mesh_id = self.active_mesh_id();
         let mut local_fleet_network =
@@ -31716,6 +32152,9 @@ impl OrbitAppCore {
         }
 
         // Apply merged preferences if remote won
+        let mut cloud_ui_mask = orbit_protocol::UiPrefsChangeMask::default();
+        let mut cloud_ui_snapshot: Option<orbit_protocol::ClientUiPrefsState> = None;
+        let mut cloud_default_mode: Option<(SessionMode, i64)> = None;
         if !outcome.preferences_to_apply.is_empty() {
             for (k, entry) in &outcome.preferences_to_apply {
                 if k.starts_with(THREAD_SYNC_PREFIX) {
@@ -31751,6 +32190,24 @@ impl OrbitAppCore {
                     }
                     continue;
                 }
+                if let Ok(mut ui_guard) = self.ui_prefs.write() {
+                    let m = ui_guard.merge_cloud_pref_entry(k, &entry.value, entry.updated_at_ms);
+                    if m.any_changed {
+                        cloud_ui_mask.any_changed = true;
+                        cloud_ui_mask.sidebar_changed |= m.sidebar_changed;
+                        cloud_ui_mask.default_mode_changed |= m.default_mode_changed;
+                        cloud_ui_snapshot = Some(ui_guard.clone());
+                        if m.default_mode_changed {
+                            cloud_default_mode =
+                                ui_guard.default_session_mode.as_ref().and_then(|v| {
+                                    parse_session_mode_str(&v.value).map(|md| (md, v.updated_at_ms))
+                                });
+                        }
+                    }
+                }
+                if k.starts_with(orbit_protocol::CLOUD_UI_PREF_V2_PREFIX) {
+                    continue;
+                }
                 local_prefs.insert(k.clone(), entry.clone());
                 if k == "primary_router_selection"
                     && let Ok(raw_json) = serde_json::to_string(&entry.value)
@@ -31762,8 +32219,28 @@ impl OrbitAppCore {
                     );
                 }
             }
-            local_prefs.retain(|k, _| !k.starts_with(THREAD_SYNC_PREFIX));
+            local_prefs.retain(|k, _| {
+                !k.starts_with(THREAD_SYNC_PREFIX)
+                    && !k.starts_with(orbit_protocol::CLOUD_UI_PREF_V2_PREFIX)
+            });
             save_sync_prefs_to_store(&self.store, &local_prefs)?;
+        }
+        if let Some(ref ui_state) = cloud_ui_snapshot
+            && let Ok(raw) = serde_json::to_string(ui_state)
+        {
+            let _ = self.store.set_client_kv(
+                orbit_protocol::KV_CLIENT_UI_PREFS_V2,
+                &raw,
+                ui_state.max_updated_at_ms().max(now_ms),
+            );
+            if let Some((mode, ts)) = cloud_default_mode {
+                self.set_account_default_mode(mode, ts);
+            }
+            self.broadcast_ui_prefs_to_online_hosts(ui_state, None);
+            self.emit(|revision| CoreNotification::UiPreferencesChanged { revision });
+            if cloud_ui_mask.sidebar_changed {
+                self.emit(|revision| CoreNotification::FleetChanged { revision });
+            }
         }
 
         if let Some(ref net) = outcome.fleet_network_changed {
@@ -33873,10 +34350,21 @@ impl CoreEventSubscriber for CoalescingSubscriber {
                     });
                 }
             }
-            CoreNotification::ComposerDraftChanged { .. } => {
+            CoreNotification::ComposerDraftChanged { .. }
+            | CoreNotification::UiPreferencesChanged { .. } => {
                 self.downstream.on_notification(event);
             }
         }
+    }
+}
+
+fn parse_session_mode_str(raw: &str) -> Option<SessionMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "default" => Some(SessionMode::Default),
+        "auto" => Some(SessionMode::Auto),
+        "accept_edits" | "acceptedits" => Some(SessionMode::AcceptEdits),
+        "full_access" | "fullaccess" => Some(SessionMode::FullAccess),
+        _ => None,
     }
 }
 
@@ -56840,5 +57328,105 @@ mod tests {
                 "authoritative UserPrompt commit must prune stale client-local send_prompt_failed notice"
             );
         }
+    }
+
+    #[test]
+    fn dual_path_ui_prefs_sync_reconciles_daemon_and_seed_without_clobbering_newer_remote() {
+        let core = OrbitAppCore::open_in_memory().expect("open core");
+
+        // 1. Seed legacy local defaults (receives ts=1, only_if_unset)
+        let seeded = core
+            .seed_ui_preferences_if_unset(orbit_protocol::ClientUiPreferencesPatch {
+                sidebar_sort_mode: Some(orbit_protocol::SidebarSortMode::Recent),
+                active_turn_send_behavior: Some(orbit_protocol::ActiveTurnSendBehavior::Queue),
+                collapsed_project_ids: Some(std::collections::BTreeMap::from([(
+                    "proj_seed".to_string(),
+                    true,
+                )])),
+                ..Default::default()
+            })
+            .expect("seed ui prefs");
+        assert_eq!(
+            seeded.sidebar_sort_mode,
+            orbit_protocol::SidebarSortMode::Recent
+        );
+        assert_eq!(seeded.collapsed_project_ids, vec!["proj_seed".to_string()]);
+
+        // 2. Simulate Channel 1 Daemon sync carrying newer explicit changes from another device
+        let mut remote_prefs = orbit_protocol::ClientUiPrefsState::default();
+        remote_prefs.apply_patch(
+            orbit_protocol::ClientUiPreferencesPatch {
+                sidebar_sort_mode: Some(orbit_protocol::SidebarSortMode::Alphabetical),
+                sidebar_filter_mode: Some(orbit_protocol::SidebarFilterMode::ActiveUnread),
+                active_turn_send_behavior: Some(orbit_protocol::ActiveTurnSendBehavior::Steer),
+                collapsed_workspace_ids: Some(std::collections::BTreeMap::from([(
+                    "ws_remote".to_string(),
+                    true,
+                )])),
+                ..Default::default()
+            },
+            1_796_000_000_000,
+            false,
+        );
+        let host_sync = orbit_protocol::HostSyncState {
+            client_ui_prefs: Some(remote_prefs),
+            updated_at_ms: 1_796_000_000_000,
+            ..Default::default()
+        };
+        core.reconcile_host_sync_state("host_a", host_sync, true);
+
+        let after_remote = core.ui_preferences();
+        assert_eq!(
+            after_remote.sidebar_sort_mode,
+            orbit_protocol::SidebarSortMode::Alphabetical,
+            "real remote timestamp must beat ts=1 seeded legacy value"
+        );
+        assert_eq!(
+            after_remote.sidebar_filter_mode,
+            orbit_protocol::SidebarFilterMode::ActiveUnread
+        );
+        assert_eq!(
+            after_remote.active_turn_send_behavior,
+            orbit_protocol::ActiveTurnSendBehavior::Steer
+        );
+        assert_eq!(
+            after_remote.collapsed_project_ids,
+            vec!["proj_seed".to_string()]
+        );
+        assert_eq!(
+            after_remote.collapsed_workspace_ids,
+            vec!["ws_remote".to_string()]
+        );
+
+        // 3. Re-seeding afterwards must NOT overwrite already-populated remote fields
+        let after_reseed = core
+            .seed_ui_preferences_if_unset(orbit_protocol::ClientUiPreferencesPatch {
+                sidebar_sort_mode: Some(orbit_protocol::SidebarSortMode::Recent),
+                active_turn_send_behavior: Some(orbit_protocol::ActiveTurnSendBehavior::Queue),
+                ..Default::default()
+            })
+            .expect("reseed");
+        assert_eq!(
+            after_reseed.sidebar_sort_mode,
+            orbit_protocol::SidebarSortMode::Alphabetical
+        );
+        assert_eq!(
+            after_reseed.active_turn_send_behavior,
+            orbit_protocol::ActiveTurnSendBehavior::Steer
+        );
+
+        // 4. Local explicit update wins and emits new revision
+        let updated = core
+            .update_ui_preferences(orbit_protocol::ClientUiPreferencesPatch {
+                collapsed_project_ids: Some(std::collections::BTreeMap::from([(
+                    "proj_seed".to_string(),
+                    false,
+                )])),
+                dismissed_goal_ids_add: Some(vec!["goal_42".to_string()]),
+                ..Default::default()
+            })
+            .expect("update ui prefs");
+        assert!(updated.collapsed_project_ids.is_empty());
+        assert_eq!(updated.dismissed_goal_ids, vec!["goal_42".to_string()]);
     }
 }

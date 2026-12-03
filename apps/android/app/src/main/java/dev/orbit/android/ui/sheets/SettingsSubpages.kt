@@ -203,7 +203,6 @@ internal fun SettingsGeneralSubpage(
         listOf(
             Triple("queue", R.string.w2_settings_send_queue, R.string.w2_settings_send_queue_desc),
             Triple("steer", R.string.w2_settings_send_steer, R.string.w2_settings_send_steer_desc),
-            Triple("interrupt", R.string.w2_settings_send_interrupt, R.string.w2_settings_send_interrupt_desc),
         )
     }
 
@@ -299,7 +298,11 @@ internal fun SettingsGeneralSubpage(
                                             haptics.perform(OrbitHapticTier.SELECTION)
                                             val normalizedSlug = normalizeSendBehaviorSlug(slug)
                                             sendBehavior = normalizedSlug
-                                            saveSendBehaviorSlug(context, normalizedSlug)
+                                            if (store != null) {
+                                                store.setActiveTurnSendBehavior(normalizedSlug)
+                                            } else {
+                                                saveSendBehaviorSlug(context, normalizedSlug)
+                                            }
                                         },
                                     )
                                     if (idx < sendBehaviorOptions.lastIndex) {

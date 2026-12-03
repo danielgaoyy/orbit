@@ -984,6 +984,10 @@ function subscribeCoreEvents(): Promise<void> {
             }
           })
           .catch(() => undefined);
+      } else if (ev.kind === "ui_preferences_changed") {
+        if (!disposed) {
+          void orbitActions.hydrateSyncedPreferencesFromCore();
+        }
       } else if (ev.kind === "terminal_changed") {
         if (!ev.raw_bytes || ev.raw_bytes.length === 0) return;
         const chKey = `${ev.host_id}::${ev.slot}`;

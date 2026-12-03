@@ -550,24 +550,6 @@ internal fun ComposerAction(
                             latestOnSubmitWithBehavior?.invoke(FfiActiveTurnBehavior.STEER)
                         },
                     )
-
-                    OrbitMenuOptionRow(
-                        title = stringResource(R.string.composer_delivery_interrupt_title),
-                        subtitle = stringResource(R.string.composer_delivery_interrupt_hint),
-                        selected = effectiveBehavior == FfiActiveTurnBehavior.INTERRUPT,
-                        leading = {
-                            OrbitLucideIcon(
-                                iconRes = OrbitLucideIcons.Zap,
-                                contentDescription = null,
-                                tint = colors.warning,
-                                size = 15.dp,
-                            )
-                        },
-                        onClick = {
-                            deliveryMenuExpanded = false
-                            latestOnSubmitWithBehavior?.invoke(FfiActiveTurnBehavior.INTERRUPT)
-                        },
-                    )
                 }
 
                 if (running) {

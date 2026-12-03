@@ -45,6 +45,10 @@ pub struct FleetSidebarRequest {
     pub sort: SidebarProjectSort,
     #[serde(default)]
     pub filter: SidebarThreadFilter,
+    /// When `true`, `OrbitAppCore::fleet_sidebar_by_request` resolves `sort` and `filter` from
+    /// persisted cross-device `ClientUiPrefsState` rather than the transient request fields.
+    #[serde(default)]
+    pub use_persisted_prefs: bool,
     #[serde(default, alias = "search_query")]
     pub query: String,
     #[serde(default)]

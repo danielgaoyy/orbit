@@ -159,6 +159,39 @@ impl OhosCoreFacade {
         serde_json::to_string(&self.inner.project_order()).map_err(|e| e.to_string())
     }
 
+    pub fn get_ui_preferences_json(&self) -> Result<String, String> {
+        serde_json::to_string(&self.inner.ui_preferences()).map_err(|e| e.to_string())
+    }
+
+    pub fn update_ui_preferences_json(&self, patch_json: &str) -> Result<String, String> {
+        let patch: orbit_protocol::ClientUiPreferencesPatch =
+            serde_json::from_str(patch_json).map_err(|e| e.to_string())?;
+        let view = self
+            .inner
+            .update_ui_preferences(patch)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&view).map_err(|e| e.to_string())
+    }
+
+    pub fn seed_ui_preferences_json(&self, patch_json: &str) -> Result<String, String> {
+        let patch: orbit_protocol::ClientUiPreferencesPatch =
+            serde_json::from_str(patch_json).map_err(|e| e.to_string())?;
+        let view = self
+            .inner
+            .seed_ui_preferences_if_unset(patch)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&view).map_err(|e| e.to_string())
+    }
+
+    pub fn reorder_pinned_agents_json(&self, ordered_keys_json: &str) -> Result<String, String> {
+        let keys = parse_string_vec_json(Some(ordered_keys_json))?;
+        let saved = self
+            .inner
+            .reorder_pinned_agents(keys)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_string(&saved).map_err(|e| e.to_string())
+    }
+
     pub fn search_messages_remote_json(&self, req_json: String) -> Result<String, String> {
         serde_json::to_string(&self.inner.search_messages_remote_blocking(
             serde_json::from_str(&req_json).map_err(|e| e.to_string())?,

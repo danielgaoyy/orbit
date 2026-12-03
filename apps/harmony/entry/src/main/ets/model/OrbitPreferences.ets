@@ -342,14 +342,59 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
     }
   }
 
-  public getActiveTurnSendBehavior(): 'queue' | 'steer' | 'interrupt' {
+  public getSavedThemeMode(): string | null {
+    if (this.prefs === null) {
+      return null;
+    }
+    try {
+      const raw = this.prefs.getSync(KEY_THEME_MODE, '');
+      if (typeof raw === 'string' && raw.length > 0) {
+        return orbitNormalizeThemeMode(raw);
+      }
+    } catch (_err) {
+      // ignore
+    }
+    return null;
+  }
+
+  public getSavedAppLanguage(): string | null {
+    if (this.prefs === null) {
+      return null;
+    }
+    try {
+      const raw = this.prefs.getSync(KEY_APP_LANGUAGE, '');
+      if (raw === 'en' || raw === 'zh_CN' || raw === 'ja_JP' || raw === 'system') {
+        return raw;
+      }
+    } catch (_err) {
+      // ignore
+    }
+    return null;
+  }
+
+  public getSavedActiveTurnSendBehavior(): 'queue' | 'steer' | null {
+    if (this.prefs === null) {
+      return null;
+    }
+    try {
+      const raw = this.prefs.getSync(KEY_ACTIVE_TURN_SEND_BEHAVIOR, '');
+      if (typeof raw === 'string' && raw.length > 0) {
+        return raw === 'steer' ? 'steer' : 'queue';
+      }
+    } catch (_err) {
+      // ignore
+    }
+    return null;
+  }
+
+  public getActiveTurnSendBehavior(): 'queue' | 'steer' {
     if (this.prefs === null) {
       return 'queue';
     }
     try {
       const raw = this.prefs.getSync(KEY_ACTIVE_TURN_SEND_BEHAVIOR, 'queue');
-      if (raw === 'queue' || raw === 'steer' || raw === 'interrupt') {
-        return raw;
+      if (raw === 'steer') {
+        return 'steer';
       }
     } catch (err) {
       orbitLogWarn('OrbitPrefs', 'Failed to read active turn send behavior', err as Object);
@@ -358,7 +403,7 @@ export class OrbitPreferencesStore implements OrbitSidePanelStorage, OrbitShellW
   }
 
   public setActiveTurnSendBehavior(behavior: string): void {
-    const normalized = (behavior === 'steer' || behavior === 'interrupt') ? behavior : 'queue';
+    const normalized = behavior === 'steer' ? 'steer' : 'queue';
     if (this.prefs === null) {
       return;
     }

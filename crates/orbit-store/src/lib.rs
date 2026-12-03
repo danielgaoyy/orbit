@@ -891,16 +891,25 @@ fn install_cloud_dirty_triggers(conn: &Connection) -> Result<(), StoreError> {
             let row = if event == "DELETE" { "OLD" } else { "NEW" };
             let filter = if table == "client_kv" {
                 format!(
-                    "WHEN {row}.key IN ('cloud_sync_prefs_v1','project_order','primary_router_selection','cloud_sync_fleet_network_v1')"
+                    "WHEN {row}.key IN ('cloud_sync_prefs_v1','client_ui_prefs_v2','project_order','primary_router_selection','cloud_sync_fleet_network_v1')"
                 )
             } else {
                 String::new()
             };
-            conn.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS dirty_{table}_{event}
+            // Always recreate `client_kv` triggers so upgraded SQLite databases immediately pick up
+            // newly tracked keys (such as `client_ui_prefs_v2`).
+            let drop_stmt = if table == "client_kv" {
+                format!("DROP TRIGGER IF EXISTS dirty_{table}_{event}; ")
+            } else {
+                String::new()
+            };
+            conn.execute_batch(&format!(
+                "{drop_stmt}CREATE TRIGGER IF NOT EXISTS dirty_{table}_{event}
                 AFTER {event} ON {table} {filter} BEGIN
                 INSERT INTO client_kv(key,value_json,updated_at_ms) VALUES('cloud_sync_dirty','true',CAST(strftime('%s','now') AS INTEGER)*1000)
                 ON CONFLICT(key) DO UPDATE SET value_json='true', updated_at_ms=MAX(updated_at_ms+1,excluded.updated_at_ms);
-                END;"))?;
+                END;"
+            ))?;
         }
     }
     Ok(())

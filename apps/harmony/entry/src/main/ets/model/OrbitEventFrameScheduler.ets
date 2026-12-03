@@ -33,6 +33,7 @@ export interface OrbitEventFlushHandler {
   onBackgroundGitDirty(hostId: string, cwd: string): void;
   onVisibleTerminalDirty(hostId: string, slot: number): void;
   onComposerDraftDirty?(hostId: string, scopeKey: string): void;
+  onUiPreferencesDirty?(): void;
   onResync(): void;
 }
 
@@ -79,6 +80,7 @@ export class OrbitEventFrameScheduler {
   private dirtyGit: Set<string> = new Set<string>();
   private dirtyTerminals: Set<string> = new Set<string>();
   private dirtyComposerDrafts: Set<string> = new Set<string>();
+  private dirtyUiPreferences: boolean = false;
   private dirtyBriefing: boolean = false;
   private flushScheduled: boolean = false;
   private resyncPending: boolean = false;
@@ -180,6 +182,11 @@ export class OrbitEventFrameScheduler {
           this.dirtyComposerDrafts.add(`${hostId}::${scopeKey}`);
           this.ensureScheduled();
         }
+        return;
+      }
+      if (ev.kind === 'ui_preferences_changed') {
+        this.dirtyUiPreferences = true;
+        this.ensureScheduled();
       }
     } catch (err) {
       orbitLogWarn('OrbitScheduler', 'Malformed core notification payload', err as Object);
@@ -215,6 +222,7 @@ export class OrbitEventFrameScheduler {
     this.dirtyGit.clear();
     this.dirtyTerminals.clear();
     this.dirtyComposerDrafts.clear();
+    this.dirtyUiPreferences = false;
   }
 
   private ensureScheduled(): void {
@@ -258,6 +266,7 @@ export class OrbitEventFrameScheduler {
     const doResync = this.resyncPending;
     const doFleet = this.dirtyFleet;
     const doBriefing = this.dirtyBriefing;
+    const doUiPrefs = this.dirtyUiPreferences;
     const hostsToFlush: string[] = [];
     this.dirtyHosts.forEach((h: string): void => {
       hostsToFlush.push(h);
@@ -282,6 +291,7 @@ export class OrbitEventFrameScheduler {
     this.resyncPending = false;
     this.dirtyFleet = false;
     this.dirtyBriefing = false;
+    this.dirtyUiPreferences = false;
     this.dirtyHosts.clear();
     this.dirtyTimelines.clear();
     this.dirtyGit.clear();
@@ -292,6 +302,7 @@ export class OrbitEventFrameScheduler {
       !doResync &&
       !doFleet &&
       !doBriefing &&
+      !doUiPrefs &&
       hostsToFlush.length === 0 &&
       timelinesToFlush.length === 0 &&
       gitToFlush.length === 0 &&
@@ -357,6 +368,9 @@ export class OrbitEventFrameScheduler {
         }
       }
 
+      if (doUiPrefs && this.handler.onUiPreferencesDirty !== undefined) {
+        this.handler.onUiPreferencesDirty();
+      }
       if (this.handler.onComposerDraftDirty !== undefined) {
         for (let i = 0; i < draftsToFlush.length; i++) {
           const parts = splitScopeKey(draftsToFlush[i]);

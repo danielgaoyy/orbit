@@ -9969,6 +9969,28 @@
         }
       }
     },
+    "Hold to choose Queue, Steer, or Stop": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hold to choose Queue, Steer, or Stop"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "长按选择排队、引导或仅停止生成"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "長押しでキュー、ステア、または停止を選択"
+          }
+        }
+      }
+    },
     "Hold to choose Queue, Steer, Interrupt, or Stop": {
       "localizations": {
         "en": {

@@ -759,6 +759,9 @@ pub struct HostSyncState {
     /// Optional preferred sidebar sort mode (`"recent"`, `"alphabetical"`, `"manual"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_sort_mode: Option<String>,
+    /// Field-level LWW cross-device UI preference bag synchronized in real time across connected clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ui_prefs: Option<crate::ClientUiPrefsState>,
     #[serde(default)]
     pub updated_at_ms: i64,
 }

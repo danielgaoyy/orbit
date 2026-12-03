@@ -4,8 +4,9 @@
 
 use chrono::{DateTime, Utc};
 use orbit_protocol::{
-    AgentSummary, AttentionState, HostProjectEntry, HostSyncState, WorkspaceBoardSnapshot,
-    WorkspaceClusterSuggestion, WorkspaceEventKind, WorkspaceEventRecord, WorkspaceSummary,
+    AgentSummary, AttentionState, ClientUiPrefsState, HostProjectEntry, HostSyncState,
+    KV_CLIENT_UI_PREFS_V2, WorkspaceBoardSnapshot, WorkspaceClusterSuggestion, WorkspaceEventKind,
+    WorkspaceEventRecord, WorkspaceSummary,
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -1017,9 +1018,42 @@ impl OrbitStore {
                      VALUES ('project_sort_mode', ?1, ?2)
                      ON CONFLICT(key) DO UPDATE SET
                         value_json = excluded.value_json,
-                        updated_at_ms = excluded.updated_at_ms",
+                        updated_at_ms = excluded.updated_at_ms
+                     WHERE excluded.updated_at_ms >= host_kv.updated_at_ms",
                     params![mode_json, now_ms],
                 )?;
+                if let Some(parsed_sort) = orbit_protocol::SidebarSortMode::from_lossy_str(mode) {
+                    let existing_raw: Option<String> = tx
+                        .query_row(
+                            "SELECT value_json FROM host_kv WHERE key = ?1",
+                            params![KV_CLIENT_UI_PREFS_V2],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let mut ui_state: ClientUiPrefsState = existing_raw
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str(raw).ok())
+                        .unwrap_or_default();
+                    let incoming_sort = ClientUiPrefsState {
+                        sidebar_sort_mode: Some(orbit_protocol::TimedPref::new(
+                            parsed_sort,
+                            now_ms,
+                        )),
+                        ..Default::default()
+                    };
+                    if ui_state.merge_from(&incoming_sort).any_changed {
+                        let raw_ui = serde_json::to_string(&ui_state)?;
+                        let max_ts = ui_state.max_updated_at_ms().max(now_ms);
+                        tx.execute(
+                            "INSERT INTO host_kv (key, value_json, updated_at_ms)
+                             VALUES (?1, ?2, ?3)
+                             ON CONFLICT(key) DO UPDATE SET
+                                value_json = excluded.value_json,
+                                updated_at_ms = MAX(host_kv.updated_at_ms, excluded.updated_at_ms)",
+                            params![KV_CLIENT_UI_PREFS_V2, raw_ui, max_ts],
+                        )?;
+                    }
+                }
             }
             for (idx, key) in project_order.iter().enumerate() {
                 let _ = tx.execute(
@@ -1030,6 +1064,96 @@ impl OrbitStore {
             tx.commit()?;
         }
         self.get_host_sync_state()
+    }
+
+    /// Reorder pinned agents on this host (`ordered_agent_ids` from top to bottom) by assigning
+    /// strictly descending `pinned_order` values anchored at `updated_at_ms`.
+    pub fn reorder_pinned_agents(
+        &self,
+        ordered_agent_ids: &[String],
+        updated_at_ms: i64,
+    ) -> Result<Vec<AgentSummary>, StoreError> {
+        if ordered_agent_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        let base_ts = updated_at_ms
+            .max(Utc::now().timestamp_millis())
+            .saturating_add(ordered_agent_ids.len() as i64);
+        let mut updated_agents = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut rank = 0i64;
+        for raw_id in ordered_agent_ids {
+            let aid = raw_id.trim();
+            if aid.is_empty() || !seen.insert(aid.to_string()) {
+                continue;
+            }
+            let next_order = base_ts.saturating_sub(rank);
+            rank += 1;
+            let rows = tx.execute(
+                "UPDATE agents SET pinned_order = ?1 WHERE agent_id = ?2 AND is_pinned = 1",
+                params![next_order, aid],
+            )?;
+            if rows > 0
+                && let Some(ag) = query_agent_with_queue(&tx, aid)?
+            {
+                updated_agents.push(ag);
+            }
+        }
+        tx.commit()?;
+        Ok(updated_agents)
+    }
+
+    /// Merge cross-device UI preferences into `host_kv["client_ui_prefs_v2"]` using field-level LWW.
+    /// Returns the updated [`HostSyncState`] plus whether any preference field actually changed.
+    pub fn merge_host_client_ui_prefs(
+        &self,
+        incoming: &ClientUiPrefsState,
+    ) -> Result<(HostSyncState, bool), StoreError> {
+        let changed = {
+            let mut conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+            let tx = conn.transaction()?;
+            let existing_raw: Option<String> = tx
+                .query_row(
+                    "SELECT value_json FROM host_kv WHERE key = ?1",
+                    params![KV_CLIENT_UI_PREFS_V2],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut state: ClientUiPrefsState = existing_raw
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
+            let mask = state.merge_from(incoming);
+            if mask.any_changed {
+                let raw_json = serde_json::to_string(&state)?;
+                let max_ts = state.max_updated_at_ms().max(Utc::now().timestamp_millis());
+                tx.execute(
+                    "INSERT INTO host_kv (key, value_json, updated_at_ms)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at_ms = MAX(host_kv.updated_at_ms, excluded.updated_at_ms)",
+                    params![KV_CLIENT_UI_PREFS_V2, raw_json, max_ts],
+                )?;
+                if let Some(ref sort_mode) = state.sidebar_sort_mode {
+                    let mode_json = serde_json::to_string(sort_mode.value.as_str())?;
+                    tx.execute(
+                        "INSERT INTO host_kv (key, value_json, updated_at_ms)
+                         VALUES ('project_sort_mode', ?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET
+                            value_json = excluded.value_json,
+                            updated_at_ms = excluded.updated_at_ms
+                         WHERE excluded.updated_at_ms >= host_kv.updated_at_ms",
+                        params![mode_json, sort_mode.updated_at_ms],
+                    )?;
+                }
+                tx.commit()?;
+            }
+            mask.any_changed
+        };
+        Ok((self.get_host_sync_state()?, changed))
     }
 
     pub fn get_host_sync_state(&self) -> Result<HostSyncState, StoreError> {
@@ -1088,10 +1212,28 @@ impl OrbitStore {
             None => None,
         };
 
+        let ui_prefs_row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT value_json, updated_at_ms FROM host_kv WHERE key = ?1",
+                params![KV_CLIENT_UI_PREFS_V2],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let client_ui_prefs: Option<ClientUiPrefsState> = match ui_prefs_row {
+            Some((raw, ts)) => {
+                max_updated = max_updated.max(ts);
+                serde_json::from_str::<ClientUiPrefsState>(&raw)
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            }
+            None => None,
+        };
+
         Ok(HostSyncState {
             projects,
             project_order,
             project_sort_mode,
+            client_ui_prefs,
             updated_at_ms: max_updated,
         })
     }
@@ -2397,5 +2539,160 @@ mod tests {
             .expect("get")
             .expect("some");
         assert!(remote_sub.is_subagent());
+    }
+
+    #[test]
+    fn host_client_ui_prefs_lww_merge_and_reorder_pinned_agents_round_trip() {
+        let store = OrbitStore::open_in_memory().expect("in-memory store");
+        let now = Utc::now();
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_1".into(),
+                title: "WS".into(),
+                cwd: "/repo".into(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("ws_1");
+
+        let mut prefs_a = orbit_protocol::ClientUiPrefsState::default();
+        prefs_a.apply_patch(
+            orbit_protocol::ClientUiPreferencesPatch {
+                sidebar_sort_mode: Some(orbit_protocol::SidebarSortMode::Alphabetical),
+                collapsed_project_ids: Some(std::collections::BTreeMap::from([(
+                    "proj_1".to_string(),
+                    true,
+                )])),
+                active_turn_send_behavior: Some(orbit_protocol::ActiveTurnSendBehavior::Steer),
+                ..Default::default()
+            },
+            1000,
+            false,
+        );
+
+        let (state1, changed1) = store
+            .merge_host_client_ui_prefs(&prefs_a)
+            .expect("first merge");
+        assert!(changed1);
+        let ui1 = state1.client_ui_prefs.expect("prefs persisted").to_view(1);
+        assert_eq!(
+            ui1.sidebar_sort_mode,
+            orbit_protocol::SidebarSortMode::Alphabetical
+        );
+        assert_eq!(ui1.collapsed_project_ids, vec!["proj_1".to_string()]);
+        assert_eq!(
+            ui1.active_turn_send_behavior,
+            orbit_protocol::ActiveTurnSendBehavior::Steer
+        );
+
+        // Concurrent newer edit on another field merges without clobbering older field
+        let mut prefs_b = orbit_protocol::ClientUiPrefsState::default();
+        prefs_b.apply_patch(
+            orbit_protocol::ClientUiPreferencesPatch {
+                sidebar_filter_mode: Some(orbit_protocol::SidebarFilterMode::ActiveUnread),
+                collapsed_workspace_ids: Some(std::collections::BTreeMap::from([(
+                    "ws_1".to_string(),
+                    true,
+                )])),
+                ..Default::default()
+            },
+            2000,
+            false,
+        );
+        let (state2, changed2) = store
+            .merge_host_client_ui_prefs(&prefs_b)
+            .expect("second merge");
+        assert!(changed2);
+        let ui2 = state2.client_ui_prefs.expect("merged prefs").to_view(2);
+        assert_eq!(
+            ui2.sidebar_sort_mode,
+            orbit_protocol::SidebarSortMode::Alphabetical
+        );
+        assert_eq!(
+            ui2.sidebar_filter_mode,
+            orbit_protocol::SidebarFilterMode::ActiveUnread
+        );
+        assert_eq!(ui2.collapsed_project_ids, vec!["proj_1".to_string()]);
+        assert_eq!(ui2.collapsed_workspace_ids, vec!["ws_1".to_string()]);
+
+        // Re-merging identical snapshot is a no-op
+        let (_, changed3) = store
+            .merge_host_client_ui_prefs(&prefs_b)
+            .expect("idempotent merge");
+        assert!(!changed3);
+
+        // Verify get_host_sync_state surfaces client_ui_prefs
+        let fetched = store.get_host_sync_state().expect("get host sync state");
+        assert!(fetched.client_ui_prefs.is_some());
+
+        // Verify reorder_pinned_agents updates pinned_order across agents
+        let mk_pinned = |id: &str, order: i64| AgentSummary {
+            agent_id: id.into(),
+            workspace_id: "ws_1".into(),
+            provider: ProviderKind::ClaudeCode,
+            title: id.into(),
+            cwd: "/repo".into(),
+            status: AgentStatus::Idle,
+            mode: SessionMode::Default,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            latest_seq: 1,
+            timeline_epoch: 0,
+            created_at: now,
+            updated_at: now,
+            parent_agent_id: None,
+            parent_host_id: None,
+            background: false,
+            archived_at: None,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::None,
+            last_activity_at: Some(now),
+            last_human_prompt_at: None,
+            queued_prompts: Vec::new(),
+            read_seq: 0,
+            is_pinned: true,
+            pinned_order: order,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+            has_pending_async_work: false,
+        };
+        store
+            .upsert_agent(&mk_pinned("ag_1", 10), None)
+            .expect("ag_1");
+        store
+            .upsert_agent(&mk_pinned("ag_2", 20), None)
+            .expect("ag_2");
+
+        let reordered = store
+            .reorder_pinned_agents(&["ag_2".to_string(), "ag_1".to_string()], 5000)
+            .expect("reorder pinned");
+        assert_eq!(reordered.len(), 2);
+        let a2 = store.get_agent("ag_2").expect("g").expect("s");
+        let a1 = store.get_agent("ag_1").expect("g").expect("s");
+        assert!(a2.is_pinned && a1.is_pinned);
+        assert!(
+            a2.pinned_order > a1.pinned_order,
+            "first pinned key must receive higher pinned_order so DESC sort places it first"
+        );
     }
 }

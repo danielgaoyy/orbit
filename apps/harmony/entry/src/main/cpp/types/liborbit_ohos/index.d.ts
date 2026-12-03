@@ -240,6 +240,10 @@ export class OrbitHarmonyCore {
   listSyncedComposerDraftsJson(hostId: string): string;
   debugReplayStageDeltasJson(hostId: string, agentId: string, framesJson: string): void;
   markAgentRead(hostId: string, agentId: string): void;
+  getUiPreferencesJson(): string;
+  updateUiPreferencesJson(patchJson: string): string;
+  seedUiPreferencesJson(patchJson: string): string;
+  reorderPinnedAgentsJson(orderedKeysJson: string): string;
   compactAgentContextJson(hostId: string, agentId: string): Promise<void>;
   getContextOccupancyJson(hostId: string, agentId: string): Promise<string>;
   previewRewindAgentJson(hostId: string, agentId: string, toSeq: number): Promise<string>;

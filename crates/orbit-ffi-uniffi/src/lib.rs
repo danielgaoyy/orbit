@@ -555,6 +555,9 @@ pub enum FfiCoreEvent {
         host_id: String,
         scope_key: String,
     },
+    UiPreferencesChanged {
+        revision: u64,
+    },
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -669,6 +672,9 @@ impl CoreEventSubscriber for BridgeSubscriber {
                 host_id,
                 scope_key,
             },
+            CoreNotification::UiPreferencesChanged { revision } => {
+                FfiCoreEvent::UiPreferencesChanged { revision }
+            }
         };
         self.foreign.on_core_event(mapped);
     }
@@ -3974,6 +3980,10 @@ pub struct FfiSidebarWorkspaceGroup {
     pub is_multi_agent: bool,
     pub is_curated: bool,
     pub conversations: Vec<FfiSidebarConversation>,
+    #[uniffi(default = "")]
+    pub scope_key: String,
+    #[uniffi(default = false)]
+    pub is_collapsed: bool,
 }
 
 impl From<SidebarWorkspaceGroupView> for FfiSidebarWorkspaceGroup {
@@ -3993,6 +4003,8 @@ impl From<SidebarWorkspaceGroupView> for FfiSidebarWorkspaceGroup {
             is_multi_agent: v.is_multi_agent,
             is_curated: v.is_curated,
             conversations: v.conversations.into_iter().map(Into::into).collect(),
+            scope_key: v.scope_key,
+            is_collapsed: v.is_collapsed,
         }
     }
 }
@@ -4016,6 +4028,10 @@ pub struct FfiSidebarProjectGroup {
     pub unclassified_conversations: Vec<FfiSidebarConversation>,
     #[uniffi(default = [])]
     pub workspace_ids: Vec<String>,
+    #[uniffi(default = "")]
+    pub scope_key: String,
+    #[uniffi(default = false)]
+    pub is_collapsed: bool,
 }
 
 impl From<SidebarProjectGroupView> for FfiSidebarProjectGroup {
@@ -4041,6 +4057,8 @@ impl From<SidebarProjectGroupView> for FfiSidebarProjectGroup {
                 .map(Into::into)
                 .collect(),
             workspace_ids: v.workspace_ids,
+            scope_key: v.scope_key,
+            is_collapsed: v.is_collapsed,
         }
     }
 }
@@ -4077,6 +4095,8 @@ pub struct FfiFleetSidebar {
     pub launchpad_projects: Vec<FfiLaunchpadProject>,
     pub needs_attention: Vec<FfiSidebarConversation>,
     pub pinned_conversations: Vec<FfiSidebarConversation>,
+    pub sort: FfiSidebarProjectSort,
+    pub filter: FfiSidebarThreadFilter,
 }
 
 impl From<FleetSidebarView> for FfiFleetSidebar {
@@ -4087,6 +4107,195 @@ impl From<FleetSidebarView> for FfiFleetSidebar {
             launchpad_projects: v.launchpad_projects.into_iter().map(Into::into).collect(),
             needs_attention: v.needs_attention.into_iter().map(Into::into).collect(),
             pinned_conversations: v.pinned_conversations.into_iter().map(Into::into).collect(),
+            sort: match v.sort {
+                SidebarProjectSort::Recent => FfiSidebarProjectSort::Recent,
+                SidebarProjectSort::Alphabetical => FfiSidebarProjectSort::Alphabetical,
+                SidebarProjectSort::Manual => FfiSidebarProjectSort::Manual,
+            },
+            filter: match v.filter {
+                SidebarThreadFilter::All => FfiSidebarThreadFilter::All,
+                SidebarThreadFilter::ActiveUnread => FfiSidebarThreadFilter::ActiveUnread,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiActiveTurnSendBehavior {
+    Queue,
+    Steer,
+}
+
+impl From<orbit_protocol::ActiveTurnSendBehavior> for FfiActiveTurnSendBehavior {
+    fn from(v: orbit_protocol::ActiveTurnSendBehavior) -> Self {
+        match v {
+            orbit_protocol::ActiveTurnSendBehavior::Queue => Self::Queue,
+            orbit_protocol::ActiveTurnSendBehavior::Steer => Self::Steer,
+        }
+    }
+}
+
+impl From<FfiActiveTurnSendBehavior> for orbit_protocol::ActiveTurnSendBehavior {
+    fn from(v: FfiActiveTurnSendBehavior) -> Self {
+        match v {
+            FfiActiveTurnSendBehavior::Queue => Self::Queue,
+            FfiActiveTurnSendBehavior::Steer => Self::Steer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiClientUiPreferences {
+    pub revision: u64,
+    pub updated_at_ms: i64,
+    pub sidebar_sort_mode: FfiSidebarProjectSort,
+    pub sidebar_filter_mode: FfiSidebarThreadFilter,
+    pub collapsed_project_ids: Vec<String>,
+    pub collapsed_workspace_ids: Vec<String>,
+    pub hidden_project_keys: Vec<String>,
+    pub thread_manual_order: HashMap<String, Vec<String>>,
+    pub active_turn_send_behavior: FfiActiveTurnSendBehavior,
+    pub coalesce_exploration: bool,
+    pub default_session_mode: String,
+    pub default_provider: Option<String>,
+    pub default_model_by_provider: HashMap<String, String>,
+    pub default_effort_by_provider: HashMap<String, String>,
+    pub default_fast_mode_by_provider: HashMap<String, bool>,
+    pub default_use_worktree: bool,
+    pub worktree_branch_prefix: String,
+    pub theme_mode: String,
+    pub locale: String,
+    pub enter_to_send: bool,
+    pub notify_on_approval: bool,
+    pub notify_on_turn_complete: bool,
+    pub notify_on_agent_error: bool,
+    pub notify_on_goal_finished: bool,
+    pub notify_sound_enabled: bool,
+    pub notify_quiet_hours_enabled: bool,
+    pub notify_quiet_start_hour: u8,
+    pub notify_quiet_end_hour: u8,
+    pub pa_last_visit_ms: HashMap<String, i64>,
+    pub dismissed_goal_ids: Vec<String>,
+}
+
+impl From<orbit_protocol::ClientUiPreferencesView> for FfiClientUiPreferences {
+    fn from(v: orbit_protocol::ClientUiPreferencesView) -> Self {
+        Self {
+            revision: v.revision,
+            updated_at_ms: v.updated_at_ms,
+            sidebar_sort_mode: match v.sidebar_sort_mode {
+                orbit_protocol::SidebarSortMode::Recent => FfiSidebarProjectSort::Recent,
+                orbit_protocol::SidebarSortMode::Alphabetical => {
+                    FfiSidebarProjectSort::Alphabetical
+                }
+                orbit_protocol::SidebarSortMode::Manual => FfiSidebarProjectSort::Manual,
+            },
+            sidebar_filter_mode: match v.sidebar_filter_mode {
+                orbit_protocol::SidebarFilterMode::All => FfiSidebarThreadFilter::All,
+                orbit_protocol::SidebarFilterMode::ActiveUnread => {
+                    FfiSidebarThreadFilter::ActiveUnread
+                }
+            },
+            collapsed_project_ids: v.collapsed_project_ids,
+            collapsed_workspace_ids: v.collapsed_workspace_ids,
+            hidden_project_keys: v.hidden_project_keys,
+            thread_manual_order: v.thread_manual_order.into_iter().collect(),
+            active_turn_send_behavior: v.active_turn_send_behavior.into(),
+            coalesce_exploration: v.coalesce_exploration,
+            default_session_mode: v.default_session_mode,
+            default_provider: v.default_provider,
+            default_model_by_provider: v.default_model_by_provider.into_iter().collect(),
+            default_effort_by_provider: v.default_effort_by_provider.into_iter().collect(),
+            default_fast_mode_by_provider: v.default_fast_mode_by_provider.into_iter().collect(),
+            default_use_worktree: v.default_use_worktree,
+            worktree_branch_prefix: v.worktree_branch_prefix,
+            theme_mode: v.theme_mode,
+            locale: v.locale,
+            enter_to_send: v.enter_to_send,
+            notify_on_approval: v.notify_on_approval,
+            notify_on_turn_complete: v.notify_on_turn_complete,
+            notify_on_agent_error: v.notify_on_agent_error,
+            notify_on_goal_finished: v.notify_on_goal_finished,
+            notify_sound_enabled: v.notify_sound_enabled,
+            notify_quiet_hours_enabled: v.notify_quiet_hours_enabled,
+            notify_quiet_start_hour: v.notify_quiet_start_hour,
+            notify_quiet_end_hour: v.notify_quiet_end_hour,
+            pa_last_visit_ms: v.pa_last_visit_ms.into_iter().collect(),
+            dismissed_goal_ids: v.dismissed_goal_ids,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, uniffi::Record)]
+pub struct FfiClientUiPreferencesPatch {
+    #[uniffi(default = None)]
+    pub sidebar_sort_mode: Option<FfiSidebarProjectSort>,
+    #[uniffi(default = None)]
+    pub sidebar_filter_mode: Option<FfiSidebarThreadFilter>,
+    #[uniffi(default = None)]
+    pub collapsed_project_ids: Option<HashMap<String, bool>>,
+    #[uniffi(default = None)]
+    pub collapsed_workspace_ids: Option<HashMap<String, bool>>,
+    #[uniffi(default = None)]
+    pub hidden_project_keys: Option<HashMap<String, bool>>,
+    #[uniffi(default = None)]
+    pub thread_manual_order: Option<HashMap<String, Vec<String>>>,
+    #[uniffi(default = None)]
+    pub active_turn_send_behavior: Option<FfiActiveTurnSendBehavior>,
+    #[uniffi(default = None)]
+    pub coalesce_exploration: Option<bool>,
+    #[uniffi(default = None)]
+    pub default_session_mode: Option<String>,
+    #[uniffi(default = None)]
+    pub default_provider: Option<String>,
+    #[uniffi(default = None)]
+    pub default_use_worktree: Option<bool>,
+    #[uniffi(default = None)]
+    pub worktree_branch_prefix: Option<String>,
+    #[uniffi(default = None)]
+    pub theme_mode: Option<String>,
+    #[uniffi(default = None)]
+    pub locale: Option<String>,
+    #[uniffi(default = None)]
+    pub enter_to_send: Option<bool>,
+    #[uniffi(default = None)]
+    pub pa_last_visit_ms: Option<HashMap<String, i64>>,
+    #[uniffi(default = None)]
+    pub dismissed_goal_ids_add: Option<Vec<String>>,
+}
+
+impl From<FfiClientUiPreferencesPatch> for orbit_protocol::ClientUiPreferencesPatch {
+    fn from(v: FfiClientUiPreferencesPatch) -> Self {
+        Self {
+            sidebar_sort_mode: v.sidebar_sort_mode.map(|s| match s {
+                FfiSidebarProjectSort::Recent => orbit_protocol::SidebarSortMode::Recent,
+                FfiSidebarProjectSort::Alphabetical => {
+                    orbit_protocol::SidebarSortMode::Alphabetical
+                }
+                FfiSidebarProjectSort::Manual => orbit_protocol::SidebarSortMode::Manual,
+            }),
+            sidebar_filter_mode: v.sidebar_filter_mode.map(|f| match f {
+                FfiSidebarThreadFilter::All => orbit_protocol::SidebarFilterMode::All,
+                FfiSidebarThreadFilter::ActiveUnread => {
+                    orbit_protocol::SidebarFilterMode::ActiveUnread
+                }
+            }),
+            collapsed_project_ids: v.collapsed_project_ids.map(|m| m.into_iter().collect()),
+            collapsed_workspace_ids: v.collapsed_workspace_ids.map(|m| m.into_iter().collect()),
+            hidden_project_keys: v.hidden_project_keys.map(|m| m.into_iter().collect()),
+            thread_manual_order: v.thread_manual_order.map(|m| m.into_iter().collect()),
+            active_turn_send_behavior: v.active_turn_send_behavior.map(Into::into),
+            coalesce_exploration: v.coalesce_exploration,
+            default_session_mode: v.default_session_mode,
+            default_provider: v.default_provider,
+            default_use_worktree: v.default_use_worktree,
+            worktree_branch_prefix: v.worktree_branch_prefix,
+            theme_mode: v.theme_mode,
+            locale: v.locale,
+            enter_to_send: v.enter_to_send,
+            pa_last_visit_ms: v.pa_last_visit_ms.map(|m| m.into_iter().collect()),
+            dismissed_goal_ids_add: v.dismissed_goal_ids_add,
+            ..Default::default()
         }
     }
 }
@@ -5058,6 +5267,8 @@ pub struct FfiFleetSidebarRequest {
     pub active_host_id: Option<String>,
     pub active_agent_id: Option<String>,
     pub active_cwd: Option<String>,
+    #[uniffi(default = false)]
+    pub use_persisted_prefs: bool,
 }
 
 impl From<FfiFleetSidebarRequest> for FleetSidebarRequest {
@@ -5065,6 +5276,7 @@ impl From<FfiFleetSidebarRequest> for FleetSidebarRequest {
         Self {
             sort: v.sort.into(),
             filter: v.filter.into(),
+            use_persisted_prefs: v.use_persisted_prefs,
             query: v.query,
             active_host_id: v.active_host_id,
             active_agent_id: v.active_agent_id,
@@ -6693,6 +6905,81 @@ impl OrbitMobileCore {
         self.inner.project_order()
     }
 
+    pub fn ui_preferences(&self) -> FfiClientUiPreferences {
+        self.inner.ui_preferences().into()
+    }
+
+    pub fn update_ui_preferences(
+        &self,
+        patch: FfiClientUiPreferencesPatch,
+    ) -> Result<FfiClientUiPreferences, FfiOrbitError> {
+        self.inner
+            .update_ui_preferences(patch.into())
+            .map(Into::into)
+            .map_err(|e| FfiOrbitError::Core {
+                detail: e.to_string(),
+            })
+    }
+
+    pub fn seed_ui_preferences(
+        &self,
+        patch: FfiClientUiPreferencesPatch,
+    ) -> Result<FfiClientUiPreferences, FfiOrbitError> {
+        self.inner
+            .seed_ui_preferences_if_unset(patch.into())
+            .map(Into::into)
+            .map_err(|e| FfiOrbitError::Core {
+                detail: e.to_string(),
+            })
+    }
+
+    pub fn ui_preferences_json(&self) -> String {
+        serde_json::to_string(&self.inner.ui_preferences()).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn update_ui_preferences_json(&self, patch_json: String) -> Result<String, FfiOrbitError> {
+        let patch: orbit_protocol::ClientUiPreferencesPatch = serde_json::from_str(&patch_json)
+            .map_err(|e| FfiOrbitError::Core {
+                detail: format!("invalid ui preferences patch JSON: {e}"),
+            })?;
+        let view = self
+            .inner
+            .update_ui_preferences(patch)
+            .map_err(|e| FfiOrbitError::Core {
+                detail: e.to_string(),
+            })?;
+        serde_json::to_string(&view).map_err(|e| FfiOrbitError::Core {
+            detail: e.to_string(),
+        })
+    }
+
+    pub fn seed_ui_preferences_json(&self, patch_json: String) -> Result<String, FfiOrbitError> {
+        let patch: orbit_protocol::ClientUiPreferencesPatch = serde_json::from_str(&patch_json)
+            .map_err(|e| FfiOrbitError::Core {
+                detail: format!("invalid ui preferences seed JSON: {e}"),
+            })?;
+        let view = self
+            .inner
+            .seed_ui_preferences_if_unset(patch)
+            .map_err(|e| FfiOrbitError::Core {
+                detail: e.to_string(),
+            })?;
+        serde_json::to_string(&view).map_err(|e| FfiOrbitError::Core {
+            detail: e.to_string(),
+        })
+    }
+
+    pub fn reorder_pinned_agents(
+        &self,
+        ordered_keys: Vec<String>,
+    ) -> Result<Vec<String>, FfiOrbitError> {
+        self.inner
+            .reorder_pinned_agents(ordered_keys)
+            .map_err(|e| FfiOrbitError::Core {
+                detail: e.to_string(),
+            })
+    }
+
     pub fn move_agent_to_workspace(
         &self,
         host_id: String,
@@ -8099,6 +8386,7 @@ mod tests {
             active_host_id: Some("host_1".into()),
             active_agent_id: Some(opt_id),
             active_cwd: Some("/Users/jess/Code/orbit".into()),
+            use_persisted_prefs: false,
         });
         assert_eq!(sidebar.projects.len(), 1);
         assert!(!sidebar.launchpad_projects.is_empty());

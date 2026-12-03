@@ -350,6 +350,14 @@ public enum OrbitSidebarProjectSort: String, CaseIterable, Identifiable, Equatab
         case .manual: return .manual
         }
     }
+
+    public static func fromFfi(_ ffi: FfiSidebarProjectSort) -> OrbitSidebarProjectSort {
+        switch ffi {
+        case .recent: return .recent
+        case .alphabetical: return .alphabetical
+        case .manual: return .manual
+        }
+    }
 }
 
 public enum OrbitSidebarThreadFilter: String, CaseIterable, Identifiable, Equatable {
@@ -367,6 +375,13 @@ public enum OrbitSidebarThreadFilter: String, CaseIterable, Identifiable, Equata
 
     public var ffiValue: FfiSidebarThreadFilter {
         switch self {
+        case .all: return .all
+        case .activeUnread: return .activeUnread
+        }
+    }
+
+    public static func fromFfi(_ ffi: FfiSidebarThreadFilter) -> OrbitSidebarThreadFilter {
+        switch ffi {
         case .all: return .all
         case .activeUnread: return .activeUnread
         }
@@ -808,14 +823,14 @@ public final class OrbitIosStore: ObservableObject {
     @Published public var sidebarProjectSort: OrbitSidebarProjectSort = .recent {
         didSet {
             UserDefaults.standard.set(sidebarProjectSort.rawValue, forKey: Self.sidebarProjectSortDefaultsKey)
-            pushCloudSyncPreferencesPatch(["sidebarProjectSort": sidebarProjectSort.rawValue])
+            updateUiPreferencesPatch(FfiClientUiPreferencesPatch(sidebarSortMode: sidebarProjectSort.ffiValue))
             refreshSidebar()
         }
     }
     @Published public var sidebarThreadFilter: OrbitSidebarThreadFilter = .all {
         didSet {
             UserDefaults.standard.set(sidebarThreadFilter.rawValue, forKey: Self.sidebarThreadFilterDefaultsKey)
-            pushCloudSyncPreferencesPatch(["sidebarThreadFilter": sidebarThreadFilter.rawValue])
+            updateUiPreferencesPatch(FfiClientUiPreferencesPatch(sidebarFilterMode: sidebarThreadFilter.ffiValue))
             refreshSidebar()
         }
     }
@@ -1040,6 +1055,42 @@ public final class OrbitIosStore: ObservableObject {
             legacyPinned = []
         }
         let initialPermMode = Self.sessionModeFromRaw(self.defaultPermissionModeRaw)
+        let defaults = UserDefaults.standard
+        let seedSort: FfiSidebarProjectSort? = defaults.string(forKey: Self.sidebarProjectSortDefaultsKey)
+            .flatMap(OrbitSidebarProjectSort.init(rawValue:))?.ffiValue
+        let seedFilter: FfiSidebarThreadFilter? = defaults.string(forKey: Self.sidebarThreadFilterDefaultsKey)
+            .flatMap(OrbitSidebarThreadFilter.init(rawValue:))?.ffiValue
+        let seedCoalesce: Bool? = defaults.object(forKey: Self.coalesceExplorationDefaultsKey) != nil
+            ? defaults.bool(forKey: Self.coalesceExplorationDefaultsKey)
+            : nil
+        let seedWorktree: Bool? = defaults.object(forKey: Self.draftUseWorktreeDefaultsKey) != nil
+            ? defaults.bool(forKey: Self.draftUseWorktreeDefaultsKey)
+            : nil
+        let seedPermRaw: String? = defaults.string(forKey: Self.defaultPermissionModeDefaultsKey)
+            .flatMap { $0.isEmpty || $0 == "plan" ? nil : $0 }
+        let seedSendBehavior: FfiActiveTurnSendBehavior? = defaults.string(
+            forKey: OrbitComposerState.defaultSendBehaviorDefaultsKey
+        ).map { OrbitComposerDeliveryBehavior.fromStorage($0).ffiSendBehavior }
+        let seedTheme: String? = defaults.string(forKey: "orbit.appearance")
+            .map { OrbitAppearanceMode.fromStorage($0).rawValue }
+        let seedLocale: String? = defaults.object(forKey: Self.preferredLanguageDefaultsKey) != nil
+            ? Self.wireLocaleFromIosCode(defaults.string(forKey: Self.preferredLanguageDefaultsKey) ?? "")
+            : nil
+        let legacyUiPrefsSeed: FfiClientUiPreferencesPatch? = (
+            seedSort != nil || seedFilter != nil || seedCoalesce != nil || seedWorktree != nil
+                || seedPermRaw != nil || seedSendBehavior != nil || seedTheme != nil || seedLocale != nil
+        )
+            ? FfiClientUiPreferencesPatch(
+                sidebarSortMode: seedSort,
+                sidebarFilterMode: seedFilter,
+                activeTurnSendBehavior: seedSendBehavior,
+                coalesceExploration: seedCoalesce,
+                defaultSessionMode: seedPermRaw,
+                defaultUseWorktree: seedWorktree,
+                themeMode: seedTheme,
+                locale: seedLocale
+            )
+            : nil
 
         Task.detached(priority: .userInitiated) { [weak self] in
             let t0 = DispatchTime.now().uptimeNanoseconds
@@ -1047,7 +1098,8 @@ public final class OrbitIosStore: ObservableObject {
                 let payload = try Self.prepareCoreBootstrap(
                     legacyPinned: legacyPinned,
                     needsMigratePrefs: needsMigratePrefs,
-                    initialPermissionMode: initialPermMode
+                    initialPermissionMode: initialPermMode,
+                    legacyUiPrefsSeed: legacyUiPrefsSeed
                 )
                 let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1_000_000.0
                 await MainActor.run { [weak self] in
@@ -1073,13 +1125,14 @@ public final class OrbitIosStore: ObservableObject {
         let slashCommands: [FfiSlashCommand]
         let localDaemonUri: String?
         let cloudSyncStatus: FfiCloudSyncStatus
-        let cloudSyncPrefsJson: String?
+        let uiPreferences: FfiClientUiPreferences
     }
 
     nonisolated private static func prepareCoreBootstrap(
         legacyPinned: [String],
         needsMigratePrefs: Bool,
-        initialPermissionMode: FfiSessionMode
+        initialPermissionMode: FfiSessionMode,
+        legacyUiPrefsSeed: FfiClientUiPreferencesPatch?
     ) throws -> CoreBootstrapPayload {
         guard let appSupportDir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             throw OrbitStorageError.applicationSupportUnavailable
@@ -1156,7 +1209,10 @@ public final class OrbitIosStore: ObservableObject {
         let cmds = instance.slashCommands(platform: .ios, query: nil)
         let localUri = instance.discoverLocalDaemonUri()
         let syncStatus = instance.cloudSyncStatus()
-        let syncPrefsJson = instance.cloudSyncGetPreferencesJson()
+        if let legacyUiPrefsSeed {
+            _ = try? instance.seedUiPreferences(patch: legacyUiPrefsSeed)
+        }
+        let uiPrefs = instance.uiPreferences()
         instance.setAccountDefaultMode(
             mode: initialPermissionMode,
             updatedAtMs: 0
@@ -1172,7 +1228,7 @@ public final class OrbitIosStore: ObservableObject {
             slashCommands: cmds,
             localDaemonUri: localUri,
             cloudSyncStatus: syncStatus,
-            cloudSyncPrefsJson: syncPrefsJson
+            uiPreferences: uiPrefs
         )
     }
 
@@ -1211,7 +1267,7 @@ public final class OrbitIosStore: ObservableObject {
 
         self.startNetworkMonitor()
         self.refreshPasteboardAvailability()
-        self.applyCloudSyncPreferencesJson(payload.cloudSyncPrefsJson)
+        self.applyUiPreferences(payload.uiPreferences)
 
         #if DEBUG
         OrbitPerfProbe.shared.record(event: "core_bootstrap_done", detail: [
@@ -1539,11 +1595,17 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     public func toggleProjectCollapsed(_ projectId: String) {
+        let nextCollapsed: Bool
         if collapsedProjectIds.contains(projectId) {
             collapsedProjectIds.remove(projectId)
+            nextCollapsed = false
         } else {
             collapsedProjectIds.insert(projectId)
+            nextCollapsed = true
         }
+        updateUiPreferencesPatch(
+            FfiClientUiPreferencesPatch(collapsedProjectIds: [projectId: nextCollapsed])
+        )
         hapticLight()
     }
 
@@ -2193,6 +2255,9 @@ public final class OrbitIosStore: ObservableObject {
 
         case let .composerDraftChanged(_, hostId, scopeKey):
             handleRemoteComposerDraftChanged(hostId: hostId, scopeKey: scopeKey)
+
+        case .uiPreferencesChanged:
+            hydrateUiPreferencesFromCore()
         }
     }
 
@@ -3746,7 +3811,7 @@ public final class OrbitIosStore: ObservableObject {
     public func setDraftUseWorktree(_ useWorktree: Bool) {
         draftUseWorktree = useWorktree
         UserDefaults.standard.set(useWorktree, forKey: Self.draftUseWorktreeDefaultsKey)
-        pushCloudSyncPreferencesPatch(["draftUseWorktree": useWorktree])
+        updateUiPreferencesPatch(FfiClientUiPreferencesPatch(defaultUseWorktree: useWorktree))
         hapticLight()
     }
 
@@ -5037,6 +5102,25 @@ public final class OrbitIosStore: ObservableObject {
         showToast(enabled ? "Fast Mode enabled" : "Fast Mode disabled")
     }
 
+    nonisolated private static func wireLocaleFromIosCode(_ code: String) -> String? {
+        switch code {
+        case "": return "system"
+        case "zh-Hans": return "zh-CN"
+        case "en", "ja", "zh-CN", "system": return code
+        default: return nil
+        }
+    }
+
+    private static func iosLanguageCodeFromWireLocale(_ wire: String) -> String? {
+        switch wire {
+        case "system", "": return ""
+        case "zh-CN", "zh-Hans": return "zh-Hans"
+        case "en": return "en"
+        case "ja": return "ja"
+        default: return nil
+        }
+    }
+
     public func setPreferredLanguage(_ code: String) {
         preferredLanguageCode = code
         UserDefaults.standard.set(code, forKey: Self.preferredLanguageDefaultsKey)
@@ -5045,7 +5129,27 @@ public final class OrbitIosStore: ObservableObject {
         } else {
             UserDefaults.standard.set([code], forKey: "AppleLanguages")
         }
+        if let wireLocale = Self.wireLocaleFromIosCode(code) {
+            updateUiPreferencesPatch(FfiClientUiPreferencesPatch(locale: wireLocale))
+        }
         hapticLight()
+    }
+
+    public func setDefaultSendBehavior(_ behavior: OrbitComposerDeliveryBehavior) {
+        composerState.deliveryBehavior = behavior
+        UserDefaults.standard.set(
+            behavior.rawValue,
+            forKey: OrbitComposerState.defaultSendBehaviorDefaultsKey
+        )
+        updateUiPreferencesPatch(
+            FfiClientUiPreferencesPatch(activeTurnSendBehavior: behavior.ffiSendBehavior)
+        )
+    }
+
+    public func setAppearanceMode(_ raw: String) {
+        let normalized = OrbitAppearanceMode.fromStorage(raw).rawValue
+        UserDefaults.standard.set(normalized, forKey: "orbit.appearance")
+        updateUiPreferencesPatch(FfiClientUiPreferencesPatch(themeMode: normalized))
     }
 
     public func addExtraDirectory(_ dir: String) {
@@ -6315,7 +6419,7 @@ public final class OrbitIosStore: ObservableObject {
     public func setCoalesceExploration(_ enabled: Bool) {
         coalesceExploration = enabled
         UserDefaults.standard.set(enabled, forKey: Self.coalesceExplorationDefaultsKey)
-        pushCloudSyncPreferencesPatch(["coalesceExploration": enabled])
+        updateUiPreferencesPatch(FfiClientUiPreferencesPatch(coalesceExploration: enabled))
         hapticLight()
     }
 
@@ -6330,7 +6434,7 @@ public final class OrbitIosStore: ObservableObject {
             selectedMode = normalized
         }
         core?.setAccountDefaultMode(mode: normalized, updatedAtMs: nowMs)
-        pushCloudSyncPreferencesPatch(["draftMode": raw, "draftModeUpdatedAtMs": nowMs])
+        updateUiPreferencesPatch(FfiClientUiPreferencesPatch(defaultSessionMode: raw))
         hapticLight()
     }
 
@@ -6423,11 +6527,17 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     public func toggleWorkspaceCollapsed(_ workspaceId: String) {
+        let nextCollapsed: Bool
         if collapsedWorkspaceIds.contains(workspaceId) {
             collapsedWorkspaceIds.remove(workspaceId)
+            nextCollapsed = false
         } else {
             collapsedWorkspaceIds.insert(workspaceId)
+            nextCollapsed = true
         }
+        updateUiPreferencesPatch(
+            FfiClientUiPreferencesPatch(collapsedWorkspaceIds: [workspaceId: nextCollapsed])
+        )
         hapticLight()
     }
 
@@ -7895,56 +8005,119 @@ public final class OrbitIosStore: ObservableObject {
         }
     }
 
-    public func hydrateCloudSyncPreferences() {
+    public func hydrateUiPreferencesFromCore() {
         guard let core else { return }
         coreReadQueue.async { [weak self] in
-            let raw = core.cloudSyncGetPreferencesJson()
+            let prefs = core.uiPreferences()
             Task { @MainActor [weak self] in
-                self?.applyCloudSyncPreferencesJson(raw)
+                self?.applyUiPreferences(prefs)
             }
         }
     }
 
-    private func applyCloudSyncPreferencesJson(_ raw: String?) {
-        guard let raw,
-              let data = raw.data(using: .utf8),
-              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return
-        }
+    public func hydrateCloudSyncPreferences() {
+        hydrateUiPreferencesFromCore()
+    }
+
+    private func applyUiPreferences(_ prefs: FfiClientUiPreferences) {
+        guard prefs.updatedAtMs > 0 else { return }
         isApplyingCloudPrefs = true
         defer { isApplyingCloudPrefs = false }
 
-        if let val = dict["coalesceExploration"] as? Bool {
-            coalesceExploration = val
-            UserDefaults.standard.set(val, forKey: Self.coalesceExplorationDefaultsKey)
+        var sidebarChanged = false
+
+        let nextSort = OrbitSidebarProjectSort.fromFfi(prefs.sidebarSortMode)
+        if sidebarProjectSort != nextSort {
+            sidebarProjectSort = nextSort
+            UserDefaults.standard.set(nextSort.rawValue, forKey: Self.sidebarProjectSortDefaultsKey)
+            sidebarChanged = true
         }
-        if let val = dict["draftUseWorktree"] as? Bool {
-            draftUseWorktree = val
-            UserDefaults.standard.set(val, forKey: Self.draftUseWorktreeDefaultsKey)
+        let nextFilter = OrbitSidebarThreadFilter.fromFfi(prefs.sidebarFilterMode)
+        if sidebarThreadFilter != nextFilter {
+            sidebarThreadFilter = nextFilter
+            UserDefaults.standard.set(nextFilter.rawValue, forKey: Self.sidebarThreadFilterDefaultsKey)
+            sidebarChanged = true
         }
-        if let val = dict["draftMode"] as? String, !val.isEmpty, val != "plan" {
-            let mode = Self.sessionModeFromRaw(val)
+        let nextCollapsedProjects = Set(prefs.collapsedProjectIds)
+        if collapsedProjectIds != nextCollapsedProjects {
+            collapsedProjectIds = nextCollapsedProjects
+            sidebarChanged = true
+        }
+        let nextCollapsedWorkspaces = Set(prefs.collapsedWorkspaceIds)
+        if collapsedWorkspaceIds != nextCollapsedWorkspaces {
+            collapsedWorkspaceIds = nextCollapsedWorkspaces
+            sidebarChanged = true
+        }
+
+        if coalesceExploration != prefs.coalesceExploration {
+            coalesceExploration = prefs.coalesceExploration
+            UserDefaults.standard.set(prefs.coalesceExploration, forKey: Self.coalesceExplorationDefaultsKey)
+        }
+        if draftUseWorktree != prefs.defaultUseWorktree {
+            draftUseWorktree = prefs.defaultUseWorktree
+            UserDefaults.standard.set(prefs.defaultUseWorktree, forKey: Self.draftUseWorktreeDefaultsKey)
+        }
+        if !prefs.defaultSessionMode.isEmpty, prefs.defaultSessionMode != "plan" {
+            let mode = Self.sessionModeFromRaw(prefs.defaultSessionMode)
             let normalizedMode = OrbitFormatters.normalizePermissionMode(mode)
             let norm = Self.rawFromSessionMode(normalizedMode)
-            defaultPermissionModeRaw = norm
-            UserDefaults.standard.set(norm, forKey: Self.defaultPermissionModeDefaultsKey)
+            if defaultPermissionModeRaw != norm {
+                defaultPermissionModeRaw = norm
+                UserDefaults.standard.set(norm, forKey: Self.defaultPermissionModeDefaultsKey)
+            }
             if isDraftNewSession {
                 selectedMode = normalizedMode
             }
-            let updatedAtMs = (dict["draftModeUpdatedAtMs"] as? NSNumber)?.int64Value ?? 0
-            if let core {
-                coreWriteQueue.async {
-                    core.setAccountDefaultMode(mode: normalizedMode, updatedAtMs: updatedAtMs)
-                }
+        }
+        let nextSendBehavior = OrbitComposerDeliveryBehavior.fromFfi(prefs.activeTurnSendBehavior)
+        if composerState.deliveryBehavior != nextSendBehavior {
+            composerState.deliveryBehavior = nextSendBehavior
+        }
+        if UserDefaults.standard.string(forKey: OrbitComposerState.defaultSendBehaviorDefaultsKey) != nextSendBehavior.rawValue {
+            UserDefaults.standard.set(
+                nextSendBehavior.rawValue,
+                forKey: OrbitComposerState.defaultSendBehaviorDefaultsKey
+            )
+        }
+        if prefs.themeMode == "system" || prefs.themeMode == "light" || prefs.themeMode == "dark" {
+            if UserDefaults.standard.string(forKey: "orbit.appearance") != prefs.themeMode {
+                UserDefaults.standard.set(prefs.themeMode, forKey: "orbit.appearance")
             }
         }
-        if let sortRaw = dict["sidebarProjectSort"] as? String,
-           let sortVal = OrbitSidebarProjectSort(rawValue: sortRaw) {
-            sidebarProjectSort = sortVal
+        if let iosLang = Self.iosLanguageCodeFromWireLocale(prefs.locale),
+           preferredLanguageCode != iosLang {
+            preferredLanguageCode = iosLang
+            UserDefaults.standard.set(iosLang, forKey: Self.preferredLanguageDefaultsKey)
+            if iosLang.isEmpty {
+                UserDefaults.standard.removeObject(forKey: "AppleLanguages")
+            } else {
+                UserDefaults.standard.set([iosLang], forKey: "AppleLanguages")
+            }
         }
-        if let filterRaw = dict["sidebarThreadFilter"] as? String,
-           let filterVal = OrbitSidebarThreadFilter(rawValue: filterRaw) {
-            sidebarThreadFilter = filterVal
+        if !prefs.dismissedGoalIds.isEmpty {
+            var merged = composerState.dismissedGoalIds
+            var changed = false
+            for gid in prefs.dismissedGoalIds where !gid.isEmpty && !merged.contains(gid) {
+                merged.append(gid)
+                changed = true
+            }
+            if changed {
+                if merged.count > 64 {
+                    merged = Array(merged.suffix(64))
+                }
+                composerState.dismissedGoalIds = merged
+            }
+        }
+
+        if sidebarChanged {
+            refreshSidebar()
+        }
+    }
+
+    public func updateUiPreferencesPatch(_ patch: FfiClientUiPreferencesPatch) {
+        guard !isApplyingCloudPrefs, let core else { return }
+        coreWriteQueue.async {
+            _ = try? core.updateUiPreferences(patch: patch)
         }
     }
 

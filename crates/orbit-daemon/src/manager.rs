@@ -15656,6 +15656,34 @@ impl AgentOrchestrator {
         Ok(state)
     }
 
+    pub fn merge_host_client_ui_prefs(
+        &self,
+        prefs: orbit_protocol::ClientUiPrefsState,
+    ) -> anyhow::Result<HostSyncState> {
+        let (state, changed) = self.store.merge_host_client_ui_prefs(&prefs)?;
+        if changed {
+            let _ = self
+                .broadcast_tx
+                .send(DaemonBroadcast::HostSyncStateUpdated(state.clone()));
+        }
+        Ok(state)
+    }
+
+    pub fn reorder_pinned_agents(
+        &self,
+        ordered_agent_ids: Vec<String>,
+        updated_at_ms: i64,
+    ) -> anyhow::Result<usize> {
+        let updated = self
+            .store
+            .reorder_pinned_agents(&ordered_agent_ids, updated_at_ms)?;
+        let count = updated.len();
+        for ag in updated {
+            let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
+        }
+        Ok(count)
+    }
+
     // --- Mission Workspace Shared Blackboard, Peer Collaboration & Conflict Radar ---
 
     pub fn get_workspace_board(

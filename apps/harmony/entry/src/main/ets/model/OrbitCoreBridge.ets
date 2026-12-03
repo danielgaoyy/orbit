@@ -1790,4 +1790,28 @@ export class OrbitCoreBridge
       return await this.core.deleteCustomAcpAgentJson(hostId, agentId);
     });
   }
+
+  public getUiPreferencesJson(): string {
+    return this.traceJsonSync('getUiPreferencesJson', (): string => {
+      return this.core.getUiPreferencesJson();
+    });
+  }
+
+  public updateUiPreferencesJson(patchJson: string): string {
+    return this.traceJsonSync('updateUiPreferencesJson', (): string => {
+      return this.core.updateUiPreferencesJson(patchJson);
+    });
+  }
+
+  public seedUiPreferencesJson(patchJson: string): string {
+    return this.traceJsonSync('seedUiPreferencesJson', (): string => {
+      return this.core.seedUiPreferencesJson(patchJson);
+    });
+  }
+
+  public reorderPinnedAgentsJson(orderedKeysJson: string): string {
+    return this.traceJsonSync('reorderPinnedAgentsJson', (): string => {
+      return this.core.reorderPinnedAgentsJson(orderedKeysJson);
+    });
+  }
 }

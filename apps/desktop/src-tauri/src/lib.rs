@@ -842,6 +842,46 @@ fn get_project_order(state: State<'_, DesktopAppState>) -> Vec<String> {
 }
 
 #[tauri::command]
+fn get_ui_preferences(
+    state: State<'_, DesktopAppState>,
+) -> orbit_protocol::ClientUiPreferencesView {
+    state.core.ui_preferences()
+}
+
+#[tauri::command]
+fn update_ui_preferences(
+    state: State<'_, DesktopAppState>,
+    patch: orbit_protocol::ClientUiPreferencesPatch,
+) -> Result<orbit_protocol::ClientUiPreferencesView, String> {
+    state
+        .core
+        .update_ui_preferences(patch)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn seed_ui_preferences(
+    state: State<'_, DesktopAppState>,
+    patch: orbit_protocol::ClientUiPreferencesPatch,
+) -> Result<orbit_protocol::ClientUiPreferencesView, String> {
+    state
+        .core
+        .seed_ui_preferences_if_unset(patch)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn reorder_pinned_agents(
+    state: State<'_, DesktopAppState>,
+    ordered_keys: Vec<String>,
+) -> Result<Vec<String>, String> {
+    state
+        .core
+        .reorder_pinned_agents(ordered_keys)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn inspect_git_repos(
     state: State<'_, DesktopAppState>,
     host_id: String,
@@ -5571,6 +5611,10 @@ pub fn run() {
             remove_project,
             reorder_projects,
             get_project_order,
+            get_ui_preferences,
+            update_ui_preferences,
+            seed_ui_preferences,
+            reorder_pinned_agents,
             inspect_git_repos,
             get_git_repos,
             list_directory,

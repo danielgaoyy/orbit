@@ -792,8 +792,7 @@ export default function orbitPr3Test(): void {
         hasPendingQuestions: false,
         hasBackgroundTasks: false,
         supportsServerQueue: true,
-        wantsSteer: true,
-        wantsInterrupt: true
+        wantsSteer: true
       })).assertEqual('enqueue_server');
 
       expect(resolvePromptDispatchMode({

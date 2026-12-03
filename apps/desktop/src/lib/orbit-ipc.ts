@@ -3145,6 +3145,8 @@ export interface SidebarWorkspaceGroupView {
   unread_count: number;
   is_multi_agent: boolean;
   is_curated?: boolean;
+  scope_key?: string;
+  is_collapsed?: boolean;
   conversations: SidebarConversationView[];
 }
 
@@ -3161,6 +3163,8 @@ export interface SidebarProjectGroupView {
   is_home_workspace: boolean;
   sort_weight_ms: number;
   sort_order_key?: string;
+  scope_key?: string;
+  is_collapsed?: boolean;
   conversations: SidebarConversationView[];
   workspaces?: SidebarWorkspaceGroupView[];
   unclassified_conversations?: SidebarConversationView[];
@@ -3178,10 +3182,78 @@ export interface LaunchpadProjectView {
 
 export interface FleetSidebarView {
   revision: number;
+  sort?: SidebarProjectSort;
+  filter?: SidebarThreadFilter;
   projects: SidebarProjectGroupView[];
   launchpad_projects: LaunchpadProjectView[];
   needs_attention: SidebarConversationView[];
   pinned_conversations: SidebarConversationView[];
+}
+
+export interface ClientUiPreferencesView {
+  revision: number;
+  updated_at_ms: number;
+  sidebar_sort_mode: SidebarProjectSort;
+  sidebar_filter_mode: SidebarThreadFilter;
+  collapsed_project_ids: string[];
+  collapsed_workspace_ids: string[];
+  hidden_project_keys: string[];
+  thread_manual_order: Record<string, string[]>;
+  active_turn_send_behavior: "queue" | "steer";
+  coalesce_exploration: boolean;
+  default_session_mode: SessionMode;
+  default_provider?: ProviderKind | null;
+  default_model_by_provider: Record<string, string>;
+  default_effort_by_provider: Record<string, ReasoningEffort>;
+  default_fast_mode_by_provider: Record<string, boolean>;
+  default_use_worktree: boolean;
+  worktree_branch_prefix: string;
+  theme_mode: "system" | "light" | "dark";
+  locale: "system" | "en" | "zh-CN" | "ja";
+  enter_to_send: boolean;
+  notify_on_approval: boolean;
+  notify_on_turn_complete: boolean;
+  notify_on_agent_error: boolean;
+  notify_on_goal_finished: boolean;
+  notify_sound_enabled: boolean;
+  notify_quiet_hours_enabled: boolean;
+  notify_quiet_start_hour: number;
+  notify_quiet_end_hour: number;
+  pa_last_visit_ms: Record<string, number>;
+  dismissed_goal_ids: string[];
+  custom_keybindings: Record<string, string>;
+}
+
+export interface ClientUiPreferencesPatch {
+  sidebar_sort_mode?: SidebarProjectSort;
+  sidebar_filter_mode?: SidebarThreadFilter;
+  collapsed_project_ids?: Record<string, boolean>;
+  collapsed_workspace_ids?: Record<string, boolean>;
+  hidden_project_keys?: Record<string, boolean>;
+  thread_manual_order?: Record<string, string[]>;
+  active_turn_send_behavior?: "queue" | "steer";
+  coalesce_exploration?: boolean;
+  default_session_mode?: string;
+  default_provider?: string;
+  default_model_by_provider?: Record<string, string | null>;
+  default_effort_by_provider?: Record<string, string | null>;
+  default_fast_mode_by_provider?: Record<string, boolean>;
+  default_use_worktree?: boolean;
+  worktree_branch_prefix?: string;
+  theme_mode?: string;
+  locale?: string;
+  enter_to_send?: boolean;
+  notify_on_approval?: boolean;
+  notify_on_turn_complete?: boolean;
+  notify_on_agent_error?: boolean;
+  notify_on_goal_finished?: boolean;
+  notify_sound_enabled?: boolean;
+  notify_quiet_hours_enabled?: boolean;
+  notify_quiet_start_hour?: number;
+  notify_quiet_end_hour?: number;
+  pa_last_visit_ms?: Record<string, number>;
+  dismissed_goal_ids_add?: string[];
+  custom_keybindings?: Record<string, string>;
 }
 
 export interface ClientThreadPrefSeed {
@@ -3678,6 +3750,10 @@ export type CoreNotification =
       revision: number;
       host_id: string;
       scope_key: string;
+    }
+  | {
+      kind: "ui_preferences_changed";
+      revision: number;
     };
 
 export function isTauriRuntime(): boolean {
@@ -4583,6 +4659,46 @@ export const orbitIpc = {
   getProjectOrder: async (): Promise<string[]> => {
     if (!transport()) return [];
     return invoke<string[]>("get_project_order");
+  },
+
+  getUiPreferences: async (): Promise<ClientUiPreferencesView | null> => {
+    if (!transport()) return null;
+    try {
+      return await invoke<ClientUiPreferencesView>("get_ui_preferences");
+    } catch {
+      return null;
+    }
+  },
+
+  updateUiPreferences: async (
+    patch: ClientUiPreferencesPatch,
+  ): Promise<ClientUiPreferencesView | null> => {
+    if (!transport()) return null;
+    try {
+      return await invoke<ClientUiPreferencesView>("update_ui_preferences", { patch });
+    } catch {
+      return null;
+    }
+  },
+
+  seedUiPreferences: async (
+    patch: ClientUiPreferencesPatch,
+  ): Promise<ClientUiPreferencesView | null> => {
+    if (!transport()) return null;
+    try {
+      return await invoke<ClientUiPreferencesView>("seed_ui_preferences", { patch });
+    } catch {
+      return null;
+    }
+  },
+
+  reorderPinnedAgents: async (orderedKeys: string[]): Promise<string[]> => {
+    if (!transport()) return orderedKeys;
+    try {
+      return await invoke<string[]>("reorder_pinned_agents", { orderedKeys });
+    } catch {
+      return orderedKeys;
+    }
   },
 
   inspectGitRepos: async (

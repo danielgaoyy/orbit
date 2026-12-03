@@ -1141,6 +1141,8 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func renderDiagram(req: FfiRenderDiagramRequest)  -> FfiRenderDiagramView
     
+    func reorderPinnedAgents(orderedKeys: [String]) throws  -> [String]
+    
     func reorderProjects(orderedKeys: [String]) throws  -> [String]
     
     func reorderQueuedPrompts(hostId: String, agentId: String, queueIds: [String]) 
@@ -1170,6 +1172,10 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     func searchMessages(query: String, limit: UInt32)  -> [FfiConversationSearchHit]
     
     func seedThreadPrefs(seeds: [FfiThreadPrefSeed]) 
+    
+    func seedUiPreferences(patch: FfiClientUiPreferencesPatch) throws  -> FfiClientUiPreferences
+    
+    func seedUiPreferencesJson(patchJson: String) throws  -> String
     
     func sendPrompt(hostId: String, agentId: String, prompt: String) 
     
@@ -1229,6 +1235,10 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     
     func togglePinAgent(hostId: String, agentId: String)  -> Bool
     
+    func uiPreferences()  -> FfiClientUiPreferences
+    
+    func uiPreferencesJson()  -> String
+    
     func unarchiveAgent(hostId: String, agentId: String) 
     
     func unregisterPushDevice(hostId: String, deviceId: String) throws  -> FfiPushDevicesSnapshot
@@ -1244,6 +1254,10 @@ public protocol OrbitMobileCoreProtocol: AnyObject, Sendable {
     func updateHostConfigRequest(req: FfiUpdateHostConfigRequest) throws  -> FfiHostCard
     
     func updateHostRelay(hostId: String, relayUrl: String?) throws 
+    
+    func updateUiPreferences(patch: FfiClientUiPreferencesPatch) throws  -> FfiClientUiPreferences
+    
+    func updateUiPreferencesJson(patchJson: String) throws  -> String
     
     func updateWorkspaceBoard(hostId: String, workspaceId: String, content: String, section: String?, updatedBy: String?) 
     
@@ -2866,6 +2880,16 @@ open func renderDiagram(req: FfiRenderDiagramRequest) -> FfiRenderDiagramView  {
 })
 }
     
+open func reorderPinnedAgents(orderedKeys: [String])throws  -> [String]  {
+    return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_reorder_pinned_agents(
+            self.uniffiCloneHandle(),
+        FfiConverterSequenceString.lower(orderedKeys),uniffiCallStatus
+    )
+})
+}
+    
 open func reorderProjects(orderedKeys: [String])throws  -> [String]  {
     return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
         uniffiCallStatus in
@@ -3027,6 +3051,26 @@ open func seedThreadPrefs(seeds: [FfiThreadPrefSeed])  {try! rustCall() {
         FfiConverterSequenceTypeFfiThreadPrefSeed.lower(seeds),uniffiCallStatus
     )
 }
+}
+    
+open func seedUiPreferences(patch: FfiClientUiPreferencesPatch)throws  -> FfiClientUiPreferences  {
+    return try  FfiConverterTypeFfiClientUiPreferences_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_seed_ui_preferences(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeFfiClientUiPreferencesPatch_lower(patch),uniffiCallStatus
+    )
+})
+}
+    
+open func seedUiPreferencesJson(patchJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_seed_ui_preferences_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(patchJson),uniffiCallStatus
+    )
+})
 }
     
 open func sendPrompt(hostId: String, agentId: String, prompt: String)  {try! rustCall() {
@@ -3351,6 +3395,24 @@ open func togglePinAgent(hostId: String, agentId: String) -> Bool  {
 })
 }
     
+open func uiPreferences() -> FfiClientUiPreferences  {
+    return try!  FfiConverterTypeFfiClientUiPreferences_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_ui_preferences(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+open func uiPreferencesJson() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_ui_preferences_json(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
 open func unarchiveAgent(hostId: String, agentId: String)  {try! rustCall() {
         uniffiCallStatus in
     uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_unarchive_agent(
@@ -3448,6 +3510,26 @@ open func updateHostRelay(hostId: String, relayUrl: String?)throws   {try rustCa
         FfiConverterOptionString.lower(relayUrl),uniffiCallStatus
     )
 }
+}
+    
+open func updateUiPreferences(patch: FfiClientUiPreferencesPatch)throws  -> FfiClientUiPreferences  {
+    return try  FfiConverterTypeFfiClientUiPreferences_lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_update_ui_preferences(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeFfiClientUiPreferencesPatch_lower(patch),uniffiCallStatus
+    )
+})
+}
+    
+open func updateUiPreferencesJson(patchJson: String)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFfiOrbitError_lift) {
+        uniffiCallStatus in
+    uniffi_orbit_ffi_uniffi_fn_method_orbitmobilecore_update_ui_preferences_json(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(patchJson),uniffiCallStatus
+    )
+})
 }
     
 open func updateWorkspaceBoard(hostId: String, workspaceId: String, content: String, section: String?, updatedBy: String?)  {try! rustCall() {
@@ -7442,6 +7524,286 @@ public func FfiConverterTypeFfiClientProject_lower(_ value: FfiClientProject) ->
 }
 
 
+public struct FfiClientUiPreferences: Equatable, Hashable {
+    public var revision: UInt64
+    public var updatedAtMs: Int64
+    public var sidebarSortMode: FfiSidebarProjectSort
+    public var sidebarFilterMode: FfiSidebarThreadFilter
+    public var collapsedProjectIds: [String]
+    public var collapsedWorkspaceIds: [String]
+    public var hiddenProjectKeys: [String]
+    public var threadManualOrder: [String: [String]]
+    public var activeTurnSendBehavior: FfiActiveTurnSendBehavior
+    public var coalesceExploration: Bool
+    public var defaultSessionMode: String
+    public var defaultProvider: String?
+    public var defaultModelByProvider: [String: String]
+    public var defaultEffortByProvider: [String: String]
+    public var defaultFastModeByProvider: [String: Bool]
+    public var defaultUseWorktree: Bool
+    public var worktreeBranchPrefix: String
+    public var themeMode: String
+    public var locale: String
+    public var enterToSend: Bool
+    public var notifyOnApproval: Bool
+    public var notifyOnTurnComplete: Bool
+    public var notifyOnAgentError: Bool
+    public var notifyOnGoalFinished: Bool
+    public var notifySoundEnabled: Bool
+    public var notifyQuietHoursEnabled: Bool
+    public var notifyQuietStartHour: UInt8
+    public var notifyQuietEndHour: UInt8
+    public var paLastVisitMs: [String: Int64]
+    public var dismissedGoalIds: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(revision: UInt64, updatedAtMs: Int64, sidebarSortMode: FfiSidebarProjectSort, sidebarFilterMode: FfiSidebarThreadFilter, collapsedProjectIds: [String], collapsedWorkspaceIds: [String], hiddenProjectKeys: [String], threadManualOrder: [String: [String]], activeTurnSendBehavior: FfiActiveTurnSendBehavior, coalesceExploration: Bool, defaultSessionMode: String, defaultProvider: String?, defaultModelByProvider: [String: String], defaultEffortByProvider: [String: String], defaultFastModeByProvider: [String: Bool], defaultUseWorktree: Bool, worktreeBranchPrefix: String, themeMode: String, locale: String, enterToSend: Bool, notifyOnApproval: Bool, notifyOnTurnComplete: Bool, notifyOnAgentError: Bool, notifyOnGoalFinished: Bool, notifySoundEnabled: Bool, notifyQuietHoursEnabled: Bool, notifyQuietStartHour: UInt8, notifyQuietEndHour: UInt8, paLastVisitMs: [String: Int64], dismissedGoalIds: [String]) {
+        self.revision = revision
+        self.updatedAtMs = updatedAtMs
+        self.sidebarSortMode = sidebarSortMode
+        self.sidebarFilterMode = sidebarFilterMode
+        self.collapsedProjectIds = collapsedProjectIds
+        self.collapsedWorkspaceIds = collapsedWorkspaceIds
+        self.hiddenProjectKeys = hiddenProjectKeys
+        self.threadManualOrder = threadManualOrder
+        self.activeTurnSendBehavior = activeTurnSendBehavior
+        self.coalesceExploration = coalesceExploration
+        self.defaultSessionMode = defaultSessionMode
+        self.defaultProvider = defaultProvider
+        self.defaultModelByProvider = defaultModelByProvider
+        self.defaultEffortByProvider = defaultEffortByProvider
+        self.defaultFastModeByProvider = defaultFastModeByProvider
+        self.defaultUseWorktree = defaultUseWorktree
+        self.worktreeBranchPrefix = worktreeBranchPrefix
+        self.themeMode = themeMode
+        self.locale = locale
+        self.enterToSend = enterToSend
+        self.notifyOnApproval = notifyOnApproval
+        self.notifyOnTurnComplete = notifyOnTurnComplete
+        self.notifyOnAgentError = notifyOnAgentError
+        self.notifyOnGoalFinished = notifyOnGoalFinished
+        self.notifySoundEnabled = notifySoundEnabled
+        self.notifyQuietHoursEnabled = notifyQuietHoursEnabled
+        self.notifyQuietStartHour = notifyQuietStartHour
+        self.notifyQuietEndHour = notifyQuietEndHour
+        self.paLastVisitMs = paLastVisitMs
+        self.dismissedGoalIds = dismissedGoalIds
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiClientUiPreferences: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiClientUiPreferences: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiClientUiPreferences {
+        return
+            try FfiClientUiPreferences(
+                revision: FfiConverterUInt64.read(from: &buf), 
+                updatedAtMs: FfiConverterInt64.read(from: &buf), 
+                sidebarSortMode: FfiConverterTypeFfiSidebarProjectSort.read(from: &buf), 
+                sidebarFilterMode: FfiConverterTypeFfiSidebarThreadFilter.read(from: &buf), 
+                collapsedProjectIds: FfiConverterSequenceString.read(from: &buf), 
+                collapsedWorkspaceIds: FfiConverterSequenceString.read(from: &buf), 
+                hiddenProjectKeys: FfiConverterSequenceString.read(from: &buf), 
+                threadManualOrder: FfiConverterDictionaryStringSequenceString.read(from: &buf), 
+                activeTurnSendBehavior: FfiConverterTypeFfiActiveTurnSendBehavior.read(from: &buf), 
+                coalesceExploration: FfiConverterBool.read(from: &buf), 
+                defaultSessionMode: FfiConverterString.read(from: &buf), 
+                defaultProvider: FfiConverterOptionString.read(from: &buf), 
+                defaultModelByProvider: FfiConverterDictionaryStringString.read(from: &buf), 
+                defaultEffortByProvider: FfiConverterDictionaryStringString.read(from: &buf), 
+                defaultFastModeByProvider: FfiConverterDictionaryStringBool.read(from: &buf), 
+                defaultUseWorktree: FfiConverterBool.read(from: &buf), 
+                worktreeBranchPrefix: FfiConverterString.read(from: &buf), 
+                themeMode: FfiConverterString.read(from: &buf), 
+                locale: FfiConverterString.read(from: &buf), 
+                enterToSend: FfiConverterBool.read(from: &buf), 
+                notifyOnApproval: FfiConverterBool.read(from: &buf), 
+                notifyOnTurnComplete: FfiConverterBool.read(from: &buf), 
+                notifyOnAgentError: FfiConverterBool.read(from: &buf), 
+                notifyOnGoalFinished: FfiConverterBool.read(from: &buf), 
+                notifySoundEnabled: FfiConverterBool.read(from: &buf), 
+                notifyQuietHoursEnabled: FfiConverterBool.read(from: &buf), 
+                notifyQuietStartHour: FfiConverterUInt8.read(from: &buf), 
+                notifyQuietEndHour: FfiConverterUInt8.read(from: &buf), 
+                paLastVisitMs: FfiConverterDictionaryStringInt64.read(from: &buf), 
+                dismissedGoalIds: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiClientUiPreferences, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.revision, into: &buf)
+        FfiConverterInt64.write(value.updatedAtMs, into: &buf)
+        FfiConverterTypeFfiSidebarProjectSort.write(value.sidebarSortMode, into: &buf)
+        FfiConverterTypeFfiSidebarThreadFilter.write(value.sidebarFilterMode, into: &buf)
+        FfiConverterSequenceString.write(value.collapsedProjectIds, into: &buf)
+        FfiConverterSequenceString.write(value.collapsedWorkspaceIds, into: &buf)
+        FfiConverterSequenceString.write(value.hiddenProjectKeys, into: &buf)
+        FfiConverterDictionaryStringSequenceString.write(value.threadManualOrder, into: &buf)
+        FfiConverterTypeFfiActiveTurnSendBehavior.write(value.activeTurnSendBehavior, into: &buf)
+        FfiConverterBool.write(value.coalesceExploration, into: &buf)
+        FfiConverterString.write(value.defaultSessionMode, into: &buf)
+        FfiConverterOptionString.write(value.defaultProvider, into: &buf)
+        FfiConverterDictionaryStringString.write(value.defaultModelByProvider, into: &buf)
+        FfiConverterDictionaryStringString.write(value.defaultEffortByProvider, into: &buf)
+        FfiConverterDictionaryStringBool.write(value.defaultFastModeByProvider, into: &buf)
+        FfiConverterBool.write(value.defaultUseWorktree, into: &buf)
+        FfiConverterString.write(value.worktreeBranchPrefix, into: &buf)
+        FfiConverterString.write(value.themeMode, into: &buf)
+        FfiConverterString.write(value.locale, into: &buf)
+        FfiConverterBool.write(value.enterToSend, into: &buf)
+        FfiConverterBool.write(value.notifyOnApproval, into: &buf)
+        FfiConverterBool.write(value.notifyOnTurnComplete, into: &buf)
+        FfiConverterBool.write(value.notifyOnAgentError, into: &buf)
+        FfiConverterBool.write(value.notifyOnGoalFinished, into: &buf)
+        FfiConverterBool.write(value.notifySoundEnabled, into: &buf)
+        FfiConverterBool.write(value.notifyQuietHoursEnabled, into: &buf)
+        FfiConverterUInt8.write(value.notifyQuietStartHour, into: &buf)
+        FfiConverterUInt8.write(value.notifyQuietEndHour, into: &buf)
+        FfiConverterDictionaryStringInt64.write(value.paLastVisitMs, into: &buf)
+        FfiConverterSequenceString.write(value.dismissedGoalIds, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiClientUiPreferences_lift(_ buf: RustBuffer) throws -> FfiClientUiPreferences {
+    return try FfiConverterTypeFfiClientUiPreferences.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiClientUiPreferences_lower(_ value: FfiClientUiPreferences) -> RustBuffer {
+    return FfiConverterTypeFfiClientUiPreferences.lower(value)
+}
+
+
+public struct FfiClientUiPreferencesPatch: Equatable, Hashable {
+    public var sidebarSortMode: FfiSidebarProjectSort?
+    public var sidebarFilterMode: FfiSidebarThreadFilter?
+    public var collapsedProjectIds: [String: Bool]?
+    public var collapsedWorkspaceIds: [String: Bool]?
+    public var hiddenProjectKeys: [String: Bool]?
+    public var threadManualOrder: [String: [String]]?
+    public var activeTurnSendBehavior: FfiActiveTurnSendBehavior?
+    public var coalesceExploration: Bool?
+    public var defaultSessionMode: String?
+    public var defaultProvider: String?
+    public var defaultUseWorktree: Bool?
+    public var worktreeBranchPrefix: String?
+    public var themeMode: String?
+    public var locale: String?
+    public var enterToSend: Bool?
+    public var paLastVisitMs: [String: Int64]?
+    public var dismissedGoalIdsAdd: [String]?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(sidebarSortMode: FfiSidebarProjectSort? = nil, sidebarFilterMode: FfiSidebarThreadFilter? = nil, collapsedProjectIds: [String: Bool]? = nil, collapsedWorkspaceIds: [String: Bool]? = nil, hiddenProjectKeys: [String: Bool]? = nil, threadManualOrder: [String: [String]]? = nil, activeTurnSendBehavior: FfiActiveTurnSendBehavior? = nil, coalesceExploration: Bool? = nil, defaultSessionMode: String? = nil, defaultProvider: String? = nil, defaultUseWorktree: Bool? = nil, worktreeBranchPrefix: String? = nil, themeMode: String? = nil, locale: String? = nil, enterToSend: Bool? = nil, paLastVisitMs: [String: Int64]? = nil, dismissedGoalIdsAdd: [String]? = nil) {
+        self.sidebarSortMode = sidebarSortMode
+        self.sidebarFilterMode = sidebarFilterMode
+        self.collapsedProjectIds = collapsedProjectIds
+        self.collapsedWorkspaceIds = collapsedWorkspaceIds
+        self.hiddenProjectKeys = hiddenProjectKeys
+        self.threadManualOrder = threadManualOrder
+        self.activeTurnSendBehavior = activeTurnSendBehavior
+        self.coalesceExploration = coalesceExploration
+        self.defaultSessionMode = defaultSessionMode
+        self.defaultProvider = defaultProvider
+        self.defaultUseWorktree = defaultUseWorktree
+        self.worktreeBranchPrefix = worktreeBranchPrefix
+        self.themeMode = themeMode
+        self.locale = locale
+        self.enterToSend = enterToSend
+        self.paLastVisitMs = paLastVisitMs
+        self.dismissedGoalIdsAdd = dismissedGoalIdsAdd
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiClientUiPreferencesPatch: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiClientUiPreferencesPatch: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiClientUiPreferencesPatch {
+        return
+            try FfiClientUiPreferencesPatch(
+                sidebarSortMode: FfiConverterOptionTypeFfiSidebarProjectSort.read(from: &buf), 
+                sidebarFilterMode: FfiConverterOptionTypeFfiSidebarThreadFilter.read(from: &buf), 
+                collapsedProjectIds: FfiConverterOptionDictionaryStringBool.read(from: &buf), 
+                collapsedWorkspaceIds: FfiConverterOptionDictionaryStringBool.read(from: &buf), 
+                hiddenProjectKeys: FfiConverterOptionDictionaryStringBool.read(from: &buf), 
+                threadManualOrder: FfiConverterOptionDictionaryStringSequenceString.read(from: &buf), 
+                activeTurnSendBehavior: FfiConverterOptionTypeFfiActiveTurnSendBehavior.read(from: &buf), 
+                coalesceExploration: FfiConverterOptionBool.read(from: &buf), 
+                defaultSessionMode: FfiConverterOptionString.read(from: &buf), 
+                defaultProvider: FfiConverterOptionString.read(from: &buf), 
+                defaultUseWorktree: FfiConverterOptionBool.read(from: &buf), 
+                worktreeBranchPrefix: FfiConverterOptionString.read(from: &buf), 
+                themeMode: FfiConverterOptionString.read(from: &buf), 
+                locale: FfiConverterOptionString.read(from: &buf), 
+                enterToSend: FfiConverterOptionBool.read(from: &buf), 
+                paLastVisitMs: FfiConverterOptionDictionaryStringInt64.read(from: &buf), 
+                dismissedGoalIdsAdd: FfiConverterOptionSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiClientUiPreferencesPatch, into buf: inout [UInt8]) {
+        FfiConverterOptionTypeFfiSidebarProjectSort.write(value.sidebarSortMode, into: &buf)
+        FfiConverterOptionTypeFfiSidebarThreadFilter.write(value.sidebarFilterMode, into: &buf)
+        FfiConverterOptionDictionaryStringBool.write(value.collapsedProjectIds, into: &buf)
+        FfiConverterOptionDictionaryStringBool.write(value.collapsedWorkspaceIds, into: &buf)
+        FfiConverterOptionDictionaryStringBool.write(value.hiddenProjectKeys, into: &buf)
+        FfiConverterOptionDictionaryStringSequenceString.write(value.threadManualOrder, into: &buf)
+        FfiConverterOptionTypeFfiActiveTurnSendBehavior.write(value.activeTurnSendBehavior, into: &buf)
+        FfiConverterOptionBool.write(value.coalesceExploration, into: &buf)
+        FfiConverterOptionString.write(value.defaultSessionMode, into: &buf)
+        FfiConverterOptionString.write(value.defaultProvider, into: &buf)
+        FfiConverterOptionBool.write(value.defaultUseWorktree, into: &buf)
+        FfiConverterOptionString.write(value.worktreeBranchPrefix, into: &buf)
+        FfiConverterOptionString.write(value.themeMode, into: &buf)
+        FfiConverterOptionString.write(value.locale, into: &buf)
+        FfiConverterOptionBool.write(value.enterToSend, into: &buf)
+        FfiConverterOptionDictionaryStringInt64.write(value.paLastVisitMs, into: &buf)
+        FfiConverterOptionSequenceString.write(value.dismissedGoalIdsAdd, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiClientUiPreferencesPatch_lift(_ buf: RustBuffer) throws -> FfiClientUiPreferencesPatch {
+    return try FfiConverterTypeFfiClientUiPreferencesPatch.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiClientUiPreferencesPatch_lower(_ value: FfiClientUiPreferencesPatch) -> RustBuffer {
+    return FfiConverterTypeFfiClientUiPreferencesPatch.lower(value)
+}
+
+
 public struct FfiCloudSyncDevicePoll: Equatable, Hashable {
     public var status: FfiCloudSyncDevicePollStatus
     public var intervalSecs: UInt64?
@@ -9758,15 +10120,19 @@ public struct FfiFleetSidebar: Equatable, Hashable {
     public var launchpadProjects: [FfiLaunchpadProject]
     public var needsAttention: [FfiSidebarConversation]
     public var pinnedConversations: [FfiSidebarConversation]
+    public var sort: FfiSidebarProjectSort
+    public var filter: FfiSidebarThreadFilter
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(revision: UInt64, projects: [FfiSidebarProjectGroup], launchpadProjects: [FfiLaunchpadProject], needsAttention: [FfiSidebarConversation], pinnedConversations: [FfiSidebarConversation]) {
+    public init(revision: UInt64, projects: [FfiSidebarProjectGroup], launchpadProjects: [FfiLaunchpadProject], needsAttention: [FfiSidebarConversation], pinnedConversations: [FfiSidebarConversation], sort: FfiSidebarProjectSort, filter: FfiSidebarThreadFilter) {
         self.revision = revision
         self.projects = projects
         self.launchpadProjects = launchpadProjects
         self.needsAttention = needsAttention
         self.pinnedConversations = pinnedConversations
+        self.sort = sort
+        self.filter = filter
     }
 
     
@@ -9789,7 +10155,9 @@ public struct FfiConverterTypeFfiFleetSidebar: FfiConverterRustBuffer {
                 projects: FfiConverterSequenceTypeFfiSidebarProjectGroup.read(from: &buf), 
                 launchpadProjects: FfiConverterSequenceTypeFfiLaunchpadProject.read(from: &buf), 
                 needsAttention: FfiConverterSequenceTypeFfiSidebarConversation.read(from: &buf), 
-                pinnedConversations: FfiConverterSequenceTypeFfiSidebarConversation.read(from: &buf)
+                pinnedConversations: FfiConverterSequenceTypeFfiSidebarConversation.read(from: &buf), 
+                sort: FfiConverterTypeFfiSidebarProjectSort.read(from: &buf), 
+                filter: FfiConverterTypeFfiSidebarThreadFilter.read(from: &buf)
         )
     }
 
@@ -9799,6 +10167,8 @@ public struct FfiConverterTypeFfiFleetSidebar: FfiConverterRustBuffer {
         FfiConverterSequenceTypeFfiLaunchpadProject.write(value.launchpadProjects, into: &buf)
         FfiConverterSequenceTypeFfiSidebarConversation.write(value.needsAttention, into: &buf)
         FfiConverterSequenceTypeFfiSidebarConversation.write(value.pinnedConversations, into: &buf)
+        FfiConverterTypeFfiSidebarProjectSort.write(value.sort, into: &buf)
+        FfiConverterTypeFfiSidebarThreadFilter.write(value.filter, into: &buf)
     }
 }
 
@@ -9825,16 +10195,18 @@ public struct FfiFleetSidebarRequest: Equatable, Hashable {
     public var activeHostId: String?
     public var activeAgentId: String?
     public var activeCwd: String?
+    public var usePersistedPrefs: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(sort: FfiSidebarProjectSort, filter: FfiSidebarThreadFilter, query: String, activeHostId: String?, activeAgentId: String?, activeCwd: String?) {
+    public init(sort: FfiSidebarProjectSort, filter: FfiSidebarThreadFilter, query: String, activeHostId: String?, activeAgentId: String?, activeCwd: String?, usePersistedPrefs: Bool = false) {
         self.sort = sort
         self.filter = filter
         self.query = query
         self.activeHostId = activeHostId
         self.activeAgentId = activeAgentId
         self.activeCwd = activeCwd
+        self.usePersistedPrefs = usePersistedPrefs
     }
 
     
@@ -9858,7 +10230,8 @@ public struct FfiConverterTypeFfiFleetSidebarRequest: FfiConverterRustBuffer {
                 query: FfiConverterString.read(from: &buf), 
                 activeHostId: FfiConverterOptionString.read(from: &buf), 
                 activeAgentId: FfiConverterOptionString.read(from: &buf), 
-                activeCwd: FfiConverterOptionString.read(from: &buf)
+                activeCwd: FfiConverterOptionString.read(from: &buf), 
+                usePersistedPrefs: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -9869,6 +10242,7 @@ public struct FfiConverterTypeFfiFleetSidebarRequest: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.activeHostId, into: &buf)
         FfiConverterOptionString.write(value.activeAgentId, into: &buf)
         FfiConverterOptionString.write(value.activeCwd, into: &buf)
+        FfiConverterBool.write(value.usePersistedPrefs, into: &buf)
     }
 }
 
@@ -15269,10 +15643,12 @@ public struct FfiSidebarProjectGroup: Equatable, Hashable {
     public var workspaces: [FfiSidebarWorkspaceGroup]
     public var unclassifiedConversations: [FfiSidebarConversation]
     public var workspaceIds: [String]
+    public var scopeKey: String
+    public var isCollapsed: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, hostId: String, name: String, primaryCwd: String, directories: [String], gitBranch: String?, isGitRepo: Bool, nestedGitRepos: [FfiNestedGitRepo], pinnedProjectId: String?, isHomeWorkspace: Bool, sortWeightMs: Int64, sortOrderKey: String, conversations: [FfiSidebarConversation], workspaces: [FfiSidebarWorkspaceGroup], unclassifiedConversations: [FfiSidebarConversation], workspaceIds: [String] = []) {
+    public init(id: String, hostId: String, name: String, primaryCwd: String, directories: [String], gitBranch: String?, isGitRepo: Bool, nestedGitRepos: [FfiNestedGitRepo], pinnedProjectId: String?, isHomeWorkspace: Bool, sortWeightMs: Int64, sortOrderKey: String, conversations: [FfiSidebarConversation], workspaces: [FfiSidebarWorkspaceGroup], unclassifiedConversations: [FfiSidebarConversation], workspaceIds: [String] = [], scopeKey: String = "", isCollapsed: Bool = false) {
         self.id = id
         self.hostId = hostId
         self.name = name
@@ -15289,6 +15665,8 @@ public struct FfiSidebarProjectGroup: Equatable, Hashable {
         self.workspaces = workspaces
         self.unclassifiedConversations = unclassifiedConversations
         self.workspaceIds = workspaceIds
+        self.scopeKey = scopeKey
+        self.isCollapsed = isCollapsed
     }
 
     
@@ -15322,7 +15700,9 @@ public struct FfiConverterTypeFfiSidebarProjectGroup: FfiConverterRustBuffer {
                 conversations: FfiConverterSequenceTypeFfiSidebarConversation.read(from: &buf), 
                 workspaces: FfiConverterSequenceTypeFfiSidebarWorkspaceGroup.read(from: &buf), 
                 unclassifiedConversations: FfiConverterSequenceTypeFfiSidebarConversation.read(from: &buf), 
-                workspaceIds: FfiConverterSequenceString.read(from: &buf)
+                workspaceIds: FfiConverterSequenceString.read(from: &buf), 
+                scopeKey: FfiConverterString.read(from: &buf), 
+                isCollapsed: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -15343,6 +15723,8 @@ public struct FfiConverterTypeFfiSidebarProjectGroup: FfiConverterRustBuffer {
         FfiConverterSequenceTypeFfiSidebarWorkspaceGroup.write(value.workspaces, into: &buf)
         FfiConverterSequenceTypeFfiSidebarConversation.write(value.unclassifiedConversations, into: &buf)
         FfiConverterSequenceString.write(value.workspaceIds, into: &buf)
+        FfiConverterString.write(value.scopeKey, into: &buf)
+        FfiConverterBool.write(value.isCollapsed, into: &buf)
     }
 }
 
@@ -15377,10 +15759,12 @@ public struct FfiSidebarWorkspaceGroup: Equatable, Hashable {
     public var isMultiAgent: Bool
     public var isCurated: Bool
     public var conversations: [FfiSidebarConversation]
+    public var scopeKey: String
+    public var isCollapsed: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(workspaceId: String, title: String, missionGoal: String?, cwd: String, gitBranch: String?, isWorktree: Bool, boardRevision: UInt64, hasConflict: Bool, peerCount: UInt32, runningCount: UInt32, unreadCount: UInt32, isMultiAgent: Bool, isCurated: Bool, conversations: [FfiSidebarConversation]) {
+    public init(workspaceId: String, title: String, missionGoal: String?, cwd: String, gitBranch: String?, isWorktree: Bool, boardRevision: UInt64, hasConflict: Bool, peerCount: UInt32, runningCount: UInt32, unreadCount: UInt32, isMultiAgent: Bool, isCurated: Bool, conversations: [FfiSidebarConversation], scopeKey: String = "", isCollapsed: Bool = false) {
         self.workspaceId = workspaceId
         self.title = title
         self.missionGoal = missionGoal
@@ -15395,6 +15779,8 @@ public struct FfiSidebarWorkspaceGroup: Equatable, Hashable {
         self.isMultiAgent = isMultiAgent
         self.isCurated = isCurated
         self.conversations = conversations
+        self.scopeKey = scopeKey
+        self.isCollapsed = isCollapsed
     }
 
     
@@ -15426,7 +15812,9 @@ public struct FfiConverterTypeFfiSidebarWorkspaceGroup: FfiConverterRustBuffer {
                 unreadCount: FfiConverterUInt32.read(from: &buf), 
                 isMultiAgent: FfiConverterBool.read(from: &buf), 
                 isCurated: FfiConverterBool.read(from: &buf), 
-                conversations: FfiConverterSequenceTypeFfiSidebarConversation.read(from: &buf)
+                conversations: FfiConverterSequenceTypeFfiSidebarConversation.read(from: &buf), 
+                scopeKey: FfiConverterString.read(from: &buf), 
+                isCollapsed: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -15445,6 +15833,8 @@ public struct FfiConverterTypeFfiSidebarWorkspaceGroup: FfiConverterRustBuffer {
         FfiConverterBool.write(value.isMultiAgent, into: &buf)
         FfiConverterBool.write(value.isCurated, into: &buf)
         FfiConverterSequenceTypeFfiSidebarConversation.write(value.conversations, into: &buf)
+        FfiConverterString.write(value.scopeKey, into: &buf)
+        FfiConverterBool.write(value.isCollapsed, into: &buf)
     }
 }
 
@@ -22254,6 +22644,72 @@ public func FfiConverterTypeFfiActiveTurnBehavior_lower(_ value: FfiActiveTurnBe
 
 
 
+public enum FfiActiveTurnSendBehavior: Equatable, Hashable {
+    
+    case queue
+    case steer
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiActiveTurnSendBehavior: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiActiveTurnSendBehavior: FfiConverterRustBuffer {
+    typealias SwiftType = FfiActiveTurnSendBehavior
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiActiveTurnSendBehavior {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .queue
+        
+        case 2: return .steer
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiActiveTurnSendBehavior, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .queue:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .steer:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiActiveTurnSendBehavior_lift(_ buf: RustBuffer) throws -> FfiActiveTurnSendBehavior {
+    return try FfiConverterTypeFfiActiveTurnSendBehavior.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiActiveTurnSendBehavior_lower(_ value: FfiActiveTurnSendBehavior) -> RustBuffer {
+    return FfiConverterTypeFfiActiveTurnSendBehavior.lower(value)
+}
+
+
+
+
 public enum FfiAgentMessageDeliveryStatus: Equatable, Hashable {
     
     case queued
@@ -23374,6 +23830,8 @@ public enum FfiCoreEvent: Equatable, Hashable {
     )
     case composerDraftChanged(revision: UInt64, hostId: String, scopeKey: String
     )
+    case uiPreferencesChanged(revision: UInt64
+    )
 
 
 
@@ -23411,6 +23869,9 @@ public struct FfiConverterTypeFfiCoreEvent: FfiConverterRustBuffer {
         )
         
         case 6: return .composerDraftChanged(revision: try FfiConverterUInt64.read(from: &buf), hostId: try FfiConverterString.read(from: &buf), scopeKey: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 7: return .uiPreferencesChanged(revision: try FfiConverterUInt64.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -23458,6 +23919,11 @@ public struct FfiConverterTypeFfiCoreEvent: FfiConverterRustBuffer {
             FfiConverterUInt64.write(revision, into: &buf)
             FfiConverterString.write(hostId, into: &buf)
             FfiConverterString.write(scopeKey, into: &buf)
+            
+        
+        case let .uiPreferencesChanged(revision):
+            writeInt(&buf, Int32(7))
+            FfiConverterUInt64.write(revision, into: &buf)
             
         }
     }
@@ -30695,6 +31161,30 @@ fileprivate struct FfiConverterOptionTypeAgentStatus: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiActiveTurnSendBehavior: FfiConverterRustBuffer {
+    typealias SwiftType = FfiActiveTurnSendBehavior?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiActiveTurnSendBehavior.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiActiveTurnSendBehavior.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiAgentMessageDeliveryStatus: FfiConverterRustBuffer {
     typealias SwiftType = FfiAgentMessageDeliveryStatus?
 
@@ -30911,6 +31401,54 @@ fileprivate struct FfiConverterOptionTypeFfiSessionMode: FfiConverterRustBuffer 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiSidebarProjectSort: FfiConverterRustBuffer {
+    typealias SwiftType = FfiSidebarProjectSort?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiSidebarProjectSort.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiSidebarProjectSort.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiSidebarThreadFilter: FfiConverterRustBuffer {
+    typealias SwiftType = FfiSidebarThreadFilter?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiSidebarThreadFilter.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiSidebarThreadFilter.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiSlashDirective: FfiConverterRustBuffer {
     typealias SwiftType = FfiSlashDirective?
 
@@ -31103,6 +31641,54 @@ fileprivate struct FfiConverterOptionSequenceSequenceString: FfiConverterRustBuf
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionDictionaryStringInt64: FfiConverterRustBuffer {
+    typealias SwiftType = [String: Int64]?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterDictionaryStringInt64.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterDictionaryStringInt64.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionDictionaryStringBool: FfiConverterRustBuffer {
+    typealias SwiftType = [String: Bool]?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterDictionaryStringBool.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterDictionaryStringBool.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionDictionaryStringString: FfiConverterRustBuffer {
     typealias SwiftType = [String: String]?
 
@@ -31119,6 +31705,30 @@ fileprivate struct FfiConverterOptionDictionaryStringString: FfiConverterRustBuf
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterDictionaryStringString.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionDictionaryStringSequenceString: FfiConverterRustBuffer {
+    typealias SwiftType = [String: [String]]?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterDictionaryStringSequenceString.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterDictionaryStringSequenceString.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -33900,6 +34510,58 @@ fileprivate struct FfiConverterSequenceSequenceString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterDictionaryStringInt64: FfiConverterRustBuffer {
+    public static func write(_ value: [String: Int64], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for (key, value) in value {
+            FfiConverterString.write(key, into: &buf)
+            FfiConverterInt64.write(value, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String: Int64] {
+        let len: Int32 = try readInt(&buf)
+        var dict = [String: Int64]()
+        dict.reserveCapacity(Int(len))
+        for _ in 0..<len {
+            let key = try FfiConverterString.read(from: &buf)
+            let value = try FfiConverterInt64.read(from: &buf)
+            dict[key] = value
+        }
+        return dict
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterDictionaryStringBool: FfiConverterRustBuffer {
+    public static func write(_ value: [String: Bool], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for (key, value) in value {
+            FfiConverterString.write(key, into: &buf)
+            FfiConverterBool.write(value, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String: Bool] {
+        let len: Int32 = try readInt(&buf)
+        var dict = [String: Bool]()
+        dict.reserveCapacity(Int(len))
+        for _ in 0..<len {
+            let key = try FfiConverterString.read(from: &buf)
+            let value = try FfiConverterBool.read(from: &buf)
+            dict[key] = value
+        }
+        return dict
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterDictionaryStringString: FfiConverterRustBuffer {
     public static func write(_ value: [String: String], into buf: inout [UInt8]) {
         let len = Int32(value.count)
@@ -33995,6 +34657,32 @@ fileprivate struct FfiConverterDictionaryStringTypeFfiWorkspaceOrganizeStatus: F
         for _ in 0..<len {
             let key = try FfiConverterString.read(from: &buf)
             let value = try FfiConverterTypeFfiWorkspaceOrganizeStatus.read(from: &buf)
+            dict[key] = value
+        }
+        return dict
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterDictionaryStringSequenceString: FfiConverterRustBuffer {
+    public static func write(_ value: [String: [String]], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for (key, value) in value {
+            FfiConverterString.write(key, into: &buf)
+            FfiConverterSequenceString.write(value, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String: [String]] {
+        let len: Int32 = try readInt(&buf)
+        var dict = [String: [String]]()
+        dict.reserveCapacity(Int(len))
+        for _ in 0..<len {
+            let key = try FfiConverterString.read(from: &buf)
+            let value = try FfiConverterSequenceString.read(from: &buf)
             dict[key] = value
         }
         return dict
@@ -34702,6 +35390,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_render_diagram() != 2210) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_reorder_pinned_agents() != 30557) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_reorder_projects() != 42270) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -34745,6 +35436,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_seed_thread_prefs() != 47307) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_seed_ui_preferences() != 2881) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_seed_ui_preferences_json() != 32937) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_send_prompt() != 36833) {
@@ -34834,6 +35531,12 @@ private let initializationResult: InitializationResult = {
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_toggle_pin_agent() != 15456) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_ui_preferences() != 56285) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_ui_preferences_json() != 56492) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_unarchive_agent() != 593) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -34856,6 +35559,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_host_relay() != 50634) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_ui_preferences() != 28768) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_ui_preferences_json() != 65412) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_orbit_ffi_uniffi_checksum_method_orbitmobilecore_update_workspace_board() != 35418) {

@@ -700,12 +700,26 @@ export function createStageStreamSlice(ctx: OrbitStoreContext) {
       if (patch.mode !== undefined && patch.mode !== "plan") {
         const nowMs = Date.now();
         void orbitIpc.setAccountDefaultMode(patch.mode, nowMs);
-        if (getState().cloudSyncStatus?.state === "ready") {
-          void orbitIpc.cloudSyncUpdatePreferences({
-            draftMode: patch.mode,
-            draftModeUpdatedAtMs: nowMs,
-          });
-        }
+      }
+      const uiPatch: import("@/lib/orbit-ipc").ClientUiPreferencesPatch = {};
+      if (patch.provider !== undefined) uiPatch.default_provider = patch.provider;
+      if (patch.model !== undefined) {
+        uiPatch.default_model_by_provider = { [nextSnap.draftProvider]: patch.model };
+      }
+      if (patch.effort !== undefined) {
+        uiPatch.default_effort_by_provider = { [nextSnap.draftProvider]: patch.effort };
+      }
+      if (patch.fastMode !== undefined) {
+        uiPatch.default_fast_mode_by_provider = { [nextSnap.draftProvider]: patch.fastMode };
+      }
+      if (typeof patch.mode === "string" && patch.mode !== "plan") {
+        uiPatch.default_session_mode = patch.mode;
+      }
+      if (patch.useWorktree !== undefined) {
+        uiPatch.default_use_worktree = patch.useWorktree;
+      }
+      if (Object.keys(uiPatch).length > 0) {
+        void orbitIpc.updateUiPreferences(uiPatch);
       }
     },
 

@@ -2075,7 +2075,6 @@ internal val OrbitSendBehaviorSlugFlow: StateFlow<String?> =
 
 internal fun normalizeSendBehaviorSlug(raw: String?): String = when (raw?.trim()?.lowercase(Locale.ROOT)) {
     "steer" -> "steer"
-    "interrupt" -> "interrupt"
     else -> "queue"
 }
 

@@ -65,7 +65,7 @@ function filterConversationsForSidebar(
   return out;
 }
 
-function projectHiddenScopeKey(hostId: string, cwd: string): string {
+export function projectHiddenScopeKey(hostId: string, cwd: string): string {
   const cleanHost = hostId.trim();
   let norm = cwd.replace(/\\/g, '/').replace(/\/+$/g, '');
   if (norm.length === 0) {
@@ -192,7 +192,19 @@ export function buildOrbitSidebarRows(
     if (selectedHostId.length > 0 && group.host_id !== selectedHostId) {
       continue;
     }
-    if (hiddenProjectKeys !== null && hiddenProjectKeys.size > 0) {
+    const filteredConvs = filterConversationsForSidebar(
+      group.conversations,
+      selectedHostId,
+      personalAgentKey
+    );
+    const hasCuratedWorkspaces = group.workspaces !== undefined && group.workspaces.length > 0;
+    if (
+      filteredConvs.length === 0 &&
+      !hasCuratedWorkspaces &&
+      group.pinned_project_id === null &&
+      hiddenProjectKeys !== null &&
+      hiddenProjectKeys.size > 0
+    ) {
       let isHidden = hiddenProjectKeys.has(projectHiddenScopeKey(group.host_id, group.primary_cwd));
       if (!isHidden) {
         for (let d = 0; d < group.directories.length; d += 1) {
@@ -206,11 +218,6 @@ export function buildOrbitSidebarRows(
         continue;
       }
     }
-    const filteredConvs = filterConversationsForSidebar(
-      group.conversations,
-      selectedHostId,
-      personalAgentKey
-    );
     if (group.is_home_workspace && filteredConvs.length === 0) {
       continue;
     }
@@ -345,6 +352,7 @@ export class OrbitFleetStore {
   private readonly removedHostIds: Set<string> = new Set<string>();
   private readonly dirtyConversationIndex: Map<string, boolean> = new Map<string, boolean>();
   private readonly collapsedProjectIds: Set<string> = new Set<string>();
+  private readonly collapsedWorkspaceIds: Set<string> = new Set<string>();
   private readonly expandedMoreProjectIds: Set<string> = new Set<string>();
   private readonly hiddenProjectKeys: Set<string> = new Set<string>();
   private personalAgentKey: string = '';
@@ -566,6 +574,111 @@ export class OrbitFleetStore {
       this.collapsedProjectIds.add(projectId);
     }
     this.rebuildSidebarRows();
+  }
+
+  public isWorkspaceCollapsed(workspaceId: string): boolean {
+    return this.collapsedWorkspaceIds.has(workspaceId);
+  }
+
+  public toggleWorkspaceCollapsed(workspaceId: string): boolean {
+    if (workspaceId.length === 0) {
+      return false;
+    }
+    let nextCollapsed = false;
+    if (this.collapsedWorkspaceIds.has(workspaceId)) {
+      this.collapsedWorkspaceIds.delete(workspaceId);
+      nextCollapsed = false;
+    } else {
+      this.collapsedWorkspaceIds.add(workspaceId);
+      nextCollapsed = true;
+    }
+    this.rebuildSidebarRows();
+    return nextCollapsed;
+  }
+
+  public applySyncedUiPrefsState(
+    collapsedProjectIds: string[],
+    collapsedWorkspaceIds: string[],
+    hiddenProjectKeys: string[]
+  ): boolean {
+    let changed = false;
+    const nextProjSet: Set<string> = new Set<string>();
+    for (let i = 0; i < collapsedProjectIds.length; i += 1) {
+      const id = collapsedProjectIds[i];
+      if (id.trim().length > 0) {
+        nextProjSet.add(id);
+      }
+    }
+    if (nextProjSet.size !== this.collapsedProjectIds.size) {
+      changed = true;
+    } else {
+      nextProjSet.forEach((id: string): void => {
+        if (!this.collapsedProjectIds.has(id)) {
+          changed = true;
+        }
+      });
+    }
+    if (changed) {
+      this.collapsedProjectIds.clear();
+      nextProjSet.forEach((id: string): void => {
+        this.collapsedProjectIds.add(id);
+      });
+    }
+
+    let wsChanged = false;
+    const nextWsSet: Set<string> = new Set<string>();
+    for (let i = 0; i < collapsedWorkspaceIds.length; i += 1) {
+      const id = collapsedWorkspaceIds[i];
+      if (id.trim().length > 0) {
+        nextWsSet.add(id);
+      }
+    }
+    if (nextWsSet.size !== this.collapsedWorkspaceIds.size) {
+      wsChanged = true;
+    } else {
+      nextWsSet.forEach((id: string): void => {
+        if (!this.collapsedWorkspaceIds.has(id)) {
+          wsChanged = true;
+        }
+      });
+    }
+    if (wsChanged) {
+      this.collapsedWorkspaceIds.clear();
+      nextWsSet.forEach((id: string): void => {
+        this.collapsedWorkspaceIds.add(id);
+      });
+      changed = true;
+    }
+
+    let hiddenChanged = false;
+    const nextHiddenSet: Set<string> = new Set<string>();
+    for (let i = 0; i < hiddenProjectKeys.length; i += 1) {
+      const key = hiddenProjectKeys[i];
+      if (key.trim().length > 0) {
+        nextHiddenSet.add(key);
+      }
+    }
+    if (nextHiddenSet.size !== this.hiddenProjectKeys.size) {
+      hiddenChanged = true;
+    } else {
+      nextHiddenSet.forEach((k: string): void => {
+        if (!this.hiddenProjectKeys.has(k)) {
+          hiddenChanged = true;
+        }
+      });
+    }
+    if (hiddenChanged) {
+      this.hiddenProjectKeys.clear();
+      nextHiddenSet.forEach((k: string): void => {
+        this.hiddenProjectKeys.add(k);
+      });
+      changed = true;
+    }
+
+    if (changed) {
+      this.rebuildSidebarRows();
+    }
+    return changed;
   }
 
   public isProjectMoreExpanded(projectId: string): boolean {

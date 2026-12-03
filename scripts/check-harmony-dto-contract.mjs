@@ -44,7 +44,7 @@ for (const path of files) {
 
 const views = [
   'AgentStageDelta', 'StageTurn', 'FleetOverview', 'HostDetail',
-  'FleetSidebar', 'PersonalAgentBriefing', 'TerminalScreen',
+  'FleetSidebar', 'ClientUiPreferences', 'PersonalAgentBriefing', 'TerminalScreen',
   'RewindPreview', 'ContextOccupancyBreakdown', 'UpdateAgentRequest',
   'ControlOperationStatus', 'TerminalScreenDelta', 'HighlightedCode', 'GitReview',
   'UsageInsightsSnapshot', 'ExternalMcpServerRecord', 'ManagedSkillRecord',

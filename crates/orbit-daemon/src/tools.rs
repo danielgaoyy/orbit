@@ -265,7 +265,7 @@ pub fn list_tool_definitions_for_caller(
                             "model": { "type": "string" },
                             "effort": { "type": "string", "enum": ["off", "low", "medium", "high", "xhigh", "max", "ultra"] },
                             "fast_mode": { "type": "boolean" },
-                            "mode": { "type": "string", "enum": ["default", "auto", "plan", "accept_edits", "full_access"] },
+                            "mode": { "type": "string", "enum": ["default", "auto", "plan", "accept_edits", "full_access"], "description": "Optional permission mode override. Omit to inherit the account/caller default permission mode." },
                             "profile_id": { "type": "string" },
                             "worktree": { "type": "boolean" },
                             "branch": { "type": "string" },
@@ -1049,18 +1049,13 @@ async fn execute_tool_inner(
                 .and_then(|s| ReasoningEffort::from_slug(&s))
                 .or_else(|| local_profile.as_ref().and_then(|p| p.effort));
             let fast_mode = args.get("fast_mode").and_then(|v| v.as_bool());
-            let account_default_mode = rt
-                .orch_config
-                .read()
-                .await
-                .default_session_mode
-                .clone()
-                .filter(|m| !matches!(m, SessionMode::Plan));
-            let mode = opt_str(args, "mode")
-                .map(|s| parse_session_mode(&s))
-                .or_else(|| local_profile.as_ref().map(|p| p.mode.clone()))
-                .or(account_default_mode)
-                .unwrap_or(SessionMode::AcceptEdits);
+            let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
+            let mode = resolve_spawned_session_mode(
+                opt_str(args, "mode").map(|s| parse_session_mode(&s)),
+                local_profile.as_ref().map(|p| p.mode.clone()),
+                caller.as_ref(),
+                account_default_mode,
+            );
             let initial_prompt = opt_str(args, "initial_prompt")
                 .or_else(|| opt_str(args, "prompt"))
                 .unwrap_or_default();
@@ -1354,6 +1349,7 @@ async fn execute_tool_inner(
                 "title": created_agent.title,
                 "provider": created_agent.provider,
                 "model": created_agent.model,
+                "mode": created_agent.mode,
                 "status": created_agent.status,
                 "notify_on_finish": notify_on_finish,
             });
@@ -2401,9 +2397,15 @@ async fn execute_tool_inner(
             let (provider, inline_model) = parse_provider_and_model(&provider_raw)?;
             let model = opt_str(args, "model").or(inline_model);
             let effort = opt_str(args, "effort").and_then(|s| ReasoningEffort::from_slug(&s));
-            let mode = opt_str(args, "mode")
-                .map(|s| parse_session_mode(&s))
-                .unwrap_or(SessionMode::AcceptEdits);
+            let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
+            let mode = resolve_spawned_session_mode(
+                opt_str(args, "mode").map(|s| parse_session_mode(&s)),
+                None,
+                caller
+                    .as_ref()
+                    .filter(|c| !matches!(c.mode, SessionMode::Plan)),
+                account_default_mode,
+            );
             let cwd = opt_str(args, "cwd")
                 .or_else(|| caller.as_ref().map(|c| c.cwd.clone()))
                 .ok_or_else(|| anyhow::anyhow!("`cwd` is required"))?;
@@ -3581,18 +3583,13 @@ async fn execute_tool_inner_collab(
                 .and_then(|s| ReasoningEffort::from_slug(&s))
                 .or_else(|| local_profile.as_ref().and_then(|p| p.effort));
             let fast_mode = args.get("fast_mode").and_then(|v| v.as_bool());
-            let account_default_mode = rt
-                .orch_config
-                .read()
-                .await
-                .default_session_mode
-                .clone()
-                .filter(|m| !matches!(m, SessionMode::Plan));
-            let mode = opt_str(args, "mode")
-                .map(|s| parse_session_mode(&s))
-                .or_else(|| local_profile.as_ref().map(|p| p.mode.clone()))
-                .or(account_default_mode)
-                .unwrap_or(SessionMode::AcceptEdits);
+            let account_default_mode = rt.orch_config.read().await.default_session_mode.clone();
+            let mode = resolve_spawned_session_mode(
+                opt_str(args, "mode").map(|s| parse_session_mode(&s)),
+                local_profile.as_ref().map(|p| p.mode.clone()),
+                caller.as_ref(),
+                account_default_mode,
+            );
             let initial_prompt = opt_str(args, "initial_prompt")
                 .or_else(|| opt_str(args, "prompt"))
                 .unwrap_or_default();
@@ -6042,6 +6039,48 @@ fn parse_provider_and_model(raw: &str) -> anyhow::Result<(ProviderKind, Option<S
     Ok((provider, model_part))
 }
 
+/// Resolve the effective `SessionMode` when spawning a new agent/peer/schedule via Orbit MCP.
+///
+/// Precedence:
+/// 1. Explicit `mode` argument supplied by the caller (e.g. `"plan"` for a read-only reviewer).
+/// 2. Selected `AgentProfile.mode` when `profile_id` is explicitly supplied.
+/// 3. For regular `Conversation` / `Subagent` callers: inherit `caller.mode` so child subagents
+///    and workspace peers keep the parent session's active permission mode (e.g. `FullAccess`).
+/// 4. Account-wide `default_session_mode` (excluding transient `Plan`), which governs top-level
+///    `Conversation`s dispatched by `PersonalRouter` or external callers without a caller session.
+/// 5. For `PersonalRouter` when no account-wide default is persisted yet: inherit the router's
+///    own non-`Plan` mode.
+/// 6. Fallback `SessionMode::AcceptEdits`.
+pub(crate) fn resolve_spawned_session_mode(
+    explicit_mode: Option<SessionMode>,
+    profile_mode: Option<SessionMode>,
+    caller: Option<&orbit_protocol::AgentSummary>,
+    account_default_mode: Option<SessionMode>,
+) -> SessionMode {
+    let clean_account_default = account_default_mode.filter(|m| !matches!(m, SessionMode::Plan));
+    let caller_is_router = caller.is_some_and(orbit_protocol::AgentSummary::is_personal_router);
+    let inherited_caller_mode = caller.and_then(|c| {
+        if caller_is_router {
+            None
+        } else {
+            Some(c.mode.clone())
+        }
+    });
+    let router_fallback_mode = caller.and_then(|c| {
+        if caller_is_router && !matches!(c.mode, SessionMode::Plan) {
+            Some(c.mode.clone())
+        } else {
+            None
+        }
+    });
+    explicit_mode
+        .or(profile_mode)
+        .or(inherited_caller_mode)
+        .or(clean_account_default)
+        .or(router_fallback_mode)
+        .unwrap_or(SessionMode::AcceptEdits)
+}
+
 fn parse_session_mode(raw: &str) -> SessionMode {
     match raw.trim().to_ascii_lowercase().as_str() {
         "default" => SessionMode::Default,
@@ -6425,7 +6464,7 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "model": { "type": "string" },
                         "effort": { "type": "string", "enum": ["off", "low", "medium", "high", "xhigh", "max", "ultra"] },
                         "fast_mode": { "type": "boolean" },
-                        "mode": { "type": "string", "enum": ["default", "auto", "plan", "accept_edits", "full_access"] },
+                        "mode": { "type": "string", "enum": ["default", "auto", "plan", "accept_edits", "full_access"], "description": "Optional permission mode override. Omit to inherit the calling session's current permission mode." },
                         "profile_id": { "type": "string" },
                         "cwd": { "type": "string" },
                         "worktree": { "type": "boolean" },
@@ -6476,7 +6515,7 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "model": { "type": "string" },
                         "effort": { "type": "string", "enum": ["off", "low", "medium", "high", "xhigh", "max", "ultra"] },
                         "fast_mode": { "type": "boolean" },
-                        "mode": { "type": "string", "enum": ["default", "auto", "plan", "accept_edits", "full_access"] },
+                        "mode": { "type": "string", "enum": ["default", "auto", "plan", "accept_edits", "full_access"], "description": "Optional permission mode override. Omit to inherit the calling session's current permission mode." },
                         "profile_id": { "type": "string" },
                         "workspace_id": { "type": "string" },
                         "cwd": { "type": "string" },
@@ -6699,7 +6738,7 @@ fn pack_tool_definitions() -> Vec<PackToolDefinition> {
                         "agent_id": { "type": "string" },
                         "provider": { "type": "string" },
                         "model": { "type": "string" },
-                        "mode": { "type": "string" },
+                        "mode": { "type": "string", "description": "Optional permission mode override. Omit to inherit the calling session's current permission mode." },
                         "worktree": { "type": "boolean" },
                         "max_runs": { "type": "integer" },
                         "expires_at": { "type": "string" },
@@ -8606,6 +8645,356 @@ mod tests {
         );
         assert!(tmp_home.join("router_memory").is_dir());
 
+        rt.browser.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&tmp_home);
+    }
+
+    #[test]
+    fn resolve_spawned_session_mode_inherits_parent_mode_with_expected_precedence() {
+        let now = Utc::now();
+        let make_caller = |mode: SessionMode, is_router: bool| {
+            let mut labels = HashMap::new();
+            if is_router {
+                labels.insert(
+                    orbit_protocol::LABEL_AGENT_ROLE.to_string(),
+                    orbit_protocol::AGENT_ROLE_PERSONAL_ROUTER.to_string(),
+                );
+            }
+            orbit_protocol::AgentSummary {
+                agent_id: if is_router { "ag_router" } else { "ag_parent" }.into(),
+                workspace_id: "ws_mode".into(),
+                cwd: "/tmp/repo".into(),
+                title: "Caller".into(),
+                provider: ProviderKind::ClaudeCode,
+                model: None,
+                effort: None,
+                fast_mode: false,
+                mode,
+                status: orbit_protocol::AgentStatus::Idle,
+                parent_agent_id: None,
+                parent_host_id: None,
+                latest_seq: 0,
+                timeline_epoch: 0,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+                background: false,
+                auto_archive: false,
+                profile_id: None,
+                labels,
+                attention: orbit_protocol::AttentionState::None,
+                last_activity_at: Some(now),
+                last_human_prompt_at: None,
+                queued_prompts: Vec::new(),
+                read_seq: 0,
+                is_pinned: false,
+                pinned_order: 0,
+                handle: None,
+                cluster_suggestion: None,
+                task_summary: None,
+                forked_from_agent_id: None,
+                forked_at_seq: None,
+                acp_agent_id: None,
+            }
+        };
+
+        let full_parent = make_caller(SessionMode::FullAccess, false);
+        let plan_parent = make_caller(SessionMode::Plan, false);
+        let auto_parent = make_caller(SessionMode::Auto, false);
+        let default_parent = make_caller(SessionMode::Default, false);
+
+        // 1. Subagent/peer inherits parent `FullAccess` even when account default is stricter or unset.
+        assert_eq!(
+            resolve_spawned_session_mode(
+                None,
+                None,
+                Some(&full_parent),
+                Some(SessionMode::Default)
+            ),
+            SessionMode::FullAccess
+        );
+        assert_eq!(
+            resolve_spawned_session_mode(None, None, Some(&full_parent), None),
+            SessionMode::FullAccess
+        );
+
+        // 2. Non-router parent modes (`Auto`, `Default`, `Plan`) are also inherited faithfully.
+        assert_eq!(
+            resolve_spawned_session_mode(
+                None,
+                None,
+                Some(&auto_parent),
+                Some(SessionMode::FullAccess)
+            ),
+            SessionMode::Auto
+        );
+        assert_eq!(
+            resolve_spawned_session_mode(
+                None,
+                None,
+                Some(&default_parent),
+                Some(SessionMode::FullAccess)
+            ),
+            SessionMode::Default
+        );
+        assert_eq!(
+            resolve_spawned_session_mode(
+                None,
+                None,
+                Some(&plan_parent),
+                Some(SessionMode::FullAccess)
+            ),
+            SessionMode::Plan
+        );
+
+        // 3. Explicit `mode` overrides both profile and parent mode (e.g. spawning a read-only reviewer).
+        assert_eq!(
+            resolve_spawned_session_mode(
+                Some(SessionMode::Plan),
+                Some(SessionMode::AcceptEdits),
+                Some(&full_parent),
+                Some(SessionMode::FullAccess),
+            ),
+            SessionMode::Plan
+        );
+
+        // 4. Explicit profile mode applies when `mode` argument is omitted.
+        assert_eq!(
+            resolve_spawned_session_mode(
+                None,
+                Some(SessionMode::AcceptEdits),
+                Some(&full_parent),
+                Some(SessionMode::Default),
+            ),
+            SessionMode::AcceptEdits
+        );
+
+        // 5. PersonalRouter uses account-wide default (ignoring Plan), falling back to router's own
+        //    non-Plan mode when no account default is set, then `AcceptEdits`.
+        let router_full = make_caller(SessionMode::FullAccess, true);
+        let router_plan = make_caller(SessionMode::Plan, true);
+        assert_eq!(
+            resolve_spawned_session_mode(None, None, Some(&router_full), Some(SessionMode::Auto)),
+            SessionMode::Auto
+        );
+        assert_eq!(
+            resolve_spawned_session_mode(None, None, Some(&router_full), None),
+            SessionMode::FullAccess
+        );
+        assert_eq!(
+            resolve_spawned_session_mode(None, None, Some(&router_plan), None),
+            SessionMode::AcceptEdits
+        );
+
+        // 6. External caller without caller agent uses account default (excluding Plan), else AcceptEdits.
+        assert_eq!(
+            resolve_spawned_session_mode(None, None, None, Some(SessionMode::FullAccess)),
+            SessionMode::FullAccess
+        );
+        assert_eq!(
+            resolve_spawned_session_mode(None, None, None, Some(SessionMode::Plan)),
+            SessionMode::AcceptEdits
+        );
+        assert_eq!(
+            resolve_spawned_session_mode(None, None, None, None),
+            SessionMode::AcceptEdits
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mcp_create_agent_spawn_peer_and_schedule_inherit_full_access_from_parent() {
+        let exe = if std::path::Path::new("/usr/bin/true").exists() {
+            std::path::PathBuf::from("/usr/bin/true")
+        } else {
+            std::path::PathBuf::from("/bin/true")
+        };
+        orbit_providers::set_provider_executable_override(ProviderKind::ClaudeCode, exe);
+
+        let tmp_home = std::env::temp_dir().join(format!(
+            "orbit-tools-mode-inherit-{}",
+            Uuid::new_v4().simple()
+        ));
+        let ws_dir = tmp_home.join("repo");
+        std::fs::create_dir_all(&ws_dir).expect("mkdir repo");
+
+        let rt = DaemonRuntime::bootstrap(&tmp_home)
+            .await
+            .expect("bootstrap runtime");
+        // Set a stricter account-wide default mode to verify parent session's `FullAccess` takes precedence.
+        rt.orch_config.write().await.default_session_mode = Some(SessionMode::Default);
+
+        let now = Utc::now();
+        rt.store
+            .upsert_workspace(&orbit_protocol::WorkspaceSummary {
+                workspace_id: "ws_inherit".into(),
+                title: "Inherit Mode WS".into(),
+                cwd: ws_dir.to_string_lossy().to_string(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: orbit_protocol::WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: true,
+            })
+            .expect("upsert ws");
+
+        rt.store
+            .upsert_agent(
+                &orbit_protocol::AgentSummary {
+                    agent_id: "ag_parent_full".into(),
+                    workspace_id: "ws_inherit".into(),
+                    cwd: ws_dir.to_string_lossy().to_string(),
+                    title: "Full Access Parent".into(),
+                    provider: ProviderKind::ClaudeCode,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::FullAccess,
+                    status: orbit_protocol::AgentStatus::Idle,
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    latest_seq: 0,
+                    timeline_epoch: 0,
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: orbit_protocol::AttentionState::None,
+                    last_activity_at: Some(now),
+                    last_human_prompt_at: None,
+                    queued_prompts: Vec::new(),
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: Some("lead".into()),
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                },
+                None,
+            )
+            .expect("upsert parent");
+
+        // 1. `create_agent` without explicit `mode` inherits `FullAccess` from parent.
+        let child_res = execute_tool(
+            &rt,
+            Some("ag_parent_full"),
+            "create_agent",
+            json!({
+                "title": "Inherited Child",
+                "initial_prompt": ""
+            }),
+        )
+        .await;
+        assert!(
+            !child_res.is_error,
+            "create_agent failed: {}",
+            child_res.text
+        );
+        let child_id = child_res.structured["agent_id"]
+            .as_str()
+            .expect("child agent_id");
+        let child = rt
+            .store
+            .get_agent(child_id)
+            .expect("get child")
+            .expect("child exists");
+        assert_eq!(child.mode, SessionMode::FullAccess);
+        assert_eq!(child_res.structured["mode"], json!("full_access"));
+
+        // 2. `spawn_workspace_peer` without explicit `mode` inherits `FullAccess` from parent.
+        let peer_res = execute_tool(
+            &rt,
+            Some("ag_parent_full"),
+            "spawn_workspace_peer",
+            json!({
+                "handle": "helper",
+                "initial_prompt": ""
+            }),
+        )
+        .await;
+        assert!(
+            !peer_res.is_error,
+            "spawn_workspace_peer failed: {}",
+            peer_res.text
+        );
+        let peer_id = peer_res.structured["agent_id"]
+            .as_str()
+            .expect("peer agent_id");
+        let peer = rt
+            .store
+            .get_agent(peer_id)
+            .expect("get peer")
+            .expect("peer exists");
+        assert_eq!(peer.mode, SessionMode::FullAccess);
+
+        // 3. Explicit `mode: "plan"` still overrides parent `FullAccess`.
+        let reviewer_res = execute_tool(
+            &rt,
+            Some("ag_parent_full"),
+            "spawn_workspace_peer",
+            json!({
+                "handle": "reviewer",
+                "mode": "plan",
+                "initial_prompt": ""
+            }),
+        )
+        .await;
+        assert!(
+            !reviewer_res.is_error,
+            "spawn_workspace_peer(plan) failed: {}",
+            reviewer_res.text
+        );
+        let reviewer_id = reviewer_res.structured["agent_id"]
+            .as_str()
+            .expect("reviewer agent_id");
+        let reviewer = rt
+            .store
+            .get_agent(reviewer_id)
+            .expect("get reviewer")
+            .expect("reviewer exists");
+        assert_eq!(reviewer.mode, SessionMode::Plan);
+
+        // 4. `create_schedule` without explicit `mode` inherits `FullAccess` from parent.
+        let sched_res = execute_tool(
+            &rt,
+            Some("ag_parent_full"),
+            "create_schedule",
+            json!({
+                "name": "Nightly Check",
+                "cron": "0 3 * * *",
+                "prompt": "Run checks"
+            }),
+        )
+        .await;
+        assert!(
+            !sched_res.is_error,
+            "create_schedule failed: {}",
+            sched_res.text
+        );
+        assert_eq!(
+            sched_res.structured["schedule"]["target"]["mode"],
+            json!("full_access")
+        );
+
+        let _ = rt.orchestrator.kill_agent(child_id).await;
+        let _ = rt.orchestrator.kill_agent(peer_id).await;
+        let _ = rt.orchestrator.kill_agent(reviewer_id).await;
         rt.browser.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&tmp_home);
     }

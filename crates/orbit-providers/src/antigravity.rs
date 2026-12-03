@@ -10630,7 +10630,15 @@ async fn handle_acp_permission_request(
                     "edit" | "write" | "delete" | "move" | "read" | "search"
                 )));
 
-    if auto_approve && let Some(ref allow_opt) = perm_options.allow_once {
+    let auto_allow_opt = if matches!(mode, SessionMode::FullAccess) {
+        perm_options
+            .allow_once
+            .as_ref()
+            .or(perm_options.allow_always.as_ref())
+    } else {
+        perm_options.allow_once.as_ref()
+    };
+    if auto_approve && let Some(allow_opt) = auto_allow_opt {
         let resp = json!({
             "jsonrpc": "2.0",
             "id": rpc_id,

@@ -3996,6 +3996,7 @@ async fn run_claude_actor(
                                     last_assistant_text.as_deref(),
                                     &effective_tid,
                                     pending_frame_boundary,
+                                    &shim,
                                     &mut pending_perms,
                                     &mut pending_perm_order,
                                     &resolved_perms,
@@ -5100,6 +5101,7 @@ async fn handle_claude_control_request(
     last_assistant_text: Option<&str>,
     active_turn_id: &Option<String>,
     frame_seq: Option<u64>,
+    shim: &orbit_shim::ShimClient,
     pending_perms: &mut HashMap<String, PendingClaudePerm>,
     pending_perm_order: &mut VecDeque<String>,
     resolved_perms: &crate::driver::ResolvedPermissionTracker,
@@ -5235,6 +5237,28 @@ async fn handle_claude_control_request(
             last_plan_file_path,
             last_assistant_text,
         );
+    }
+
+    // In `SessionMode::FullAccess`, auto-approve any non-plan, non-question `can_use_tool` request
+    // (parity with Codex, Antigravity, Pi, and ACP drivers; Orbit PreToolUse hooks & Deny rules
+    // already ran via `internal-pre-tool-use` before `can_use_tool`).
+    if plan_approval.is_none() && matches!(current_mode, SessionMode::FullAccess) {
+        let resp = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": ctrl_req_id,
+                "response": {
+                    "behavior": "allow",
+                    "updatedInput": &input,
+                    "updatedPermissions": json!([]),
+                    "toolUseID": &tool_use_id,
+                    "decisionClassification": "user_temporary"
+                }
+            }
+        });
+        let _ = shim.write_stdin_line(resp.to_string()).await;
+        return;
     }
 
     let title = if let Some(ref plan) = plan_approval {
@@ -9066,6 +9090,183 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_full_access_auto_approves_tool_but_preserves_questions_and_plans() {
+        use orbit_shim::ShimListener;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "o_cld_full_acc_{}.sock",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = ShimListener::bind(&sock_path)
+            .await
+            .expect("bind mock shim");
+
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.expect("accept");
+            let (rh, _wh) = stream.into_split();
+            let mut lines = BufReader::new(rh).lines();
+            let mut captured = Vec::new();
+            while let Ok(Some(raw)) = lines.next_line().await {
+                if let Ok(ShimFrame::WriteStdin { line, .. }) =
+                    serde_json::from_str::<ShimFrame>(&raw)
+                {
+                    captured.push(line);
+                    break;
+                }
+            }
+            captured
+        });
+
+        let shim = orbit_shim::ShimClient::connect(&sock_path)
+            .await
+            .expect("connect shim");
+        let (evt_tx, mut evt_rx) = mpsc::channel(16);
+        let mut pending_perms = HashMap::new();
+        let mut pending_order = VecDeque::new();
+        let resolved_perms = crate::driver::ResolvedPermissionTracker::default();
+        let turn_id = Some("t1".to_string());
+        let cwd = std::env::temp_dir();
+
+        // 1. Regular Bash tool request under FullAccess MUST auto-approve with zero human prompt.
+        let bash_req = json!({
+            "type": "control_request",
+            "request_id": "creq_full_1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "Bash",
+                "tool_use_id": "tu_full_1",
+                "input": { "command": "cargo test" }
+            }
+        });
+        handle_claude_control_request(
+            &bash_req,
+            &SessionMode::FullAccess,
+            &cwd,
+            None,
+            None,
+            &turn_id,
+            Some(1),
+            &shim,
+            &mut pending_perms,
+            &mut pending_order,
+            &resolved_perms,
+            &evt_tx,
+        )
+        .await;
+        assert!(
+            pending_perms.is_empty(),
+            "FullAccess Bash request must not enqueue pending human permission"
+        );
+        assert!(
+            evt_rx.try_recv().is_err(),
+            "FullAccess Bash request must not emit PermissionRequest"
+        );
+
+        let captured = tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("server finish")
+            .expect("server join");
+        assert_eq!(captured.len(), 1);
+        let resp: Value = serde_json::from_str(&captured[0]).expect("parse control_response");
+        assert_eq!(
+            resp.pointer("/response/request_id").and_then(Value::as_str),
+            Some("creq_full_1")
+        );
+        assert_eq!(
+            resp.pointer("/response/response/behavior")
+                .and_then(Value::as_str),
+            Some("allow")
+        );
+
+        // 2. AskUserQuestion MUST still prompt the human even under FullAccess.
+        let question_req = json!({
+            "type": "control_request",
+            "request_id": "creq_q_1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "AskUserQuestion",
+                "tool_use_id": "tu_q_1",
+                "input": { "questions": [{ "question": "Proceed?" }] }
+            }
+        });
+        handle_claude_control_request(
+            &question_req,
+            &SessionMode::FullAccess,
+            &cwd,
+            None,
+            None,
+            &turn_id,
+            Some(2),
+            &shim,
+            &mut pending_perms,
+            &mut pending_order,
+            &resolved_perms,
+            &evt_tx,
+        )
+        .await;
+        assert_eq!(pending_perms.len(), 1);
+        let mut saw_question = false;
+        while let Ok(ev) = evt_rx.try_recv() {
+            if matches!(ev, DriverEvent::QuestionRequest { .. }) {
+                saw_question = true;
+            }
+        }
+        assert!(
+            saw_question,
+            "AskUserQuestion must still emit QuestionRequest"
+        );
+
+        // 3. ExitPlanMode MUST still prompt the human even under FullAccess.
+        let plan_req = json!({
+            "type": "control_request",
+            "request_id": "creq_plan_1",
+            "request": {
+                "subtype": "can_use_tool",
+                "tool_name": "ExitPlanMode",
+                "tool_use_id": "tu_plan_1",
+                "input": { "plan": "# Plan\n1. Do work" }
+            }
+        });
+        handle_claude_control_request(
+            &plan_req,
+            &SessionMode::FullAccess,
+            &cwd,
+            None,
+            None,
+            &turn_id,
+            Some(3),
+            &shim,
+            &mut pending_perms,
+            &mut pending_order,
+            &resolved_perms,
+            &evt_tx,
+        )
+        .await;
+        assert_eq!(pending_perms.len(), 2);
+        let mut saw_plan_perm = false;
+        while let Ok(ev) = evt_rx.try_recv() {
+            if matches!(
+                ev,
+                DriverEvent::PermissionRequest {
+                    plan_approval: Some(_),
+                    ..
+                }
+            ) {
+                saw_plan_perm = true;
+            }
+        }
+        assert!(
+            saw_plan_perm,
+            "ExitPlanMode must still emit PermissionRequest with plan_approval"
+        );
+
+        let _ = std::fs::remove_file(&sock_path);
     }
 
     #[test]

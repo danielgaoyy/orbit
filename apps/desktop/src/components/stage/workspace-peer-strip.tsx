@@ -54,6 +54,11 @@ function providerShortName(provider: ProviderKind): string {
 
 type PresetSessionMode = "auto" | "accept_edits" | "plan" | "full_access" | "default";
 
+function inheritCollaboratorMode(parentMode: SessionMode | undefined): SessionMode {
+  if (!parentMode || parentMode === "plan") return "accept_edits";
+  return parentMode;
+}
+
 function pickAlternateProvider(
   current: ProviderKind,
   available: ProviderKind[],
@@ -224,6 +229,14 @@ const WorkspacePeerStripContent = memo(function WorkspacePeerStripContent() {
     setEditingPeerId(null);
   }, [selectedAgentId]);
 
+  const activeAgentId = activeAgent?.agent_id ?? null;
+  const activeAgentMode = activeAgent?.mode;
+  useEffect(() => {
+    if (spawnOpen && activeAgentId) {
+      setCustomMode(inheritCollaboratorMode(activeAgentMode));
+    }
+  }, [spawnOpen, activeAgentId, activeAgentMode]);
+
   // Progressive disclosure: standalone single conversations and subagents render 0px here.
   if (
     workspacePanel !== "conversation" ||
@@ -319,7 +332,7 @@ const WorkspacePeerStripContent = memo(function WorkspacePeerStripContent() {
             cwd: worktreeCwd,
             extra_dirs: worktreeCwd !== rootCwd ? [rootCwd] : [],
             provider: effectiveCustomProvider,
-            mode: "accept_edits",
+            mode: inheritCollaboratorMode(activeAgent.mode),
             worktree_branch: "auto",
             handle: "worker",
             initial_prompt: `Join this group in an isolated worktree. Start by reading the shared notes (workspace_board_read) and peer context (@${peerLabel}) so you understand the goal and avoid duplicating work, then report readiness.`,

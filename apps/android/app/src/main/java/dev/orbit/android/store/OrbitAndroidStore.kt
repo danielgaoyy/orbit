@@ -57,6 +57,7 @@ import uniffi.orbit_ffi_uniffi.FfiComposerDraftState
 import uniffi.orbit_ffi_uniffi.FfiComposerPasteInput
 import uniffi.orbit_ffi_uniffi.FfiComposerQuoteInput
 import uniffi.orbit_ffi_uniffi.FfiConnectionState
+import uniffi.orbit_ffi_uniffi.FfiContextOccupancyBreakdown
 import uniffi.orbit_ffi_uniffi.FfiCoreEvent
 import uniffi.orbit_ffi_uniffi.FfiCreateScheduleRequest
 import uniffi.orbit_ffi_uniffi.FfiCreateSessionRequest
@@ -106,6 +107,7 @@ import uniffi.orbit_ffi_uniffi.FfiThreadPrefSeed
 import uniffi.orbit_ffi_uniffi.FfiTimelineItem
 import uniffi.orbit_ffi_uniffi.FfiToolCallDetail
 import uniffi.orbit_ffi_uniffi.FfiToolStepDescriptor
+import uniffi.orbit_ffi_uniffi.FfiUsageInsightsSnapshot
 import uniffi.orbit_ffi_uniffi.FfiWorkspaceFile
 import uniffi.orbit_ffi_uniffi.GitConflictFile
 import uniffi.orbit_ffi_uniffi.GitConflictResolution
@@ -351,6 +353,9 @@ data class OrbitUiState(
     val isSearchingGlobal: Boolean = false,
     val permissionRules: List<PermissionRuleRecord> = emptyList(),
     val guardianSnapshot: GuardianConfigSnapshotView? = null,
+    val contextOccupancy: FfiContextOccupancyBreakdown? = null,
+    val usageInsights: FfiUsageInsightsSnapshot? = null,
+    val usageInsightsDays: UInt = 30u,
     val pendingSheetTriggerId: Long = 0L,
     val pendingSheetTrigger: String? = null,
     val pendingDeepLinkConfirmation: PendingDeepLinkConfirmation? = null,
@@ -380,13 +385,33 @@ data class OrbitUiState(
         get() = hostDetail?.host?.takeIf { it.hostId == selectedHostId } ?: hosts.firstOrNull { it.hostId == selectedHostId }
 
     val activeAgent: FfiAgentCard?
-        get() = if (selectedAgentId == null) {
-            null
-        } else {
-            // Prefer freshly updated `HostChanged` host-detail cards over `agentStage?.agent`
-            // so `Running -> Idle / waiting` transitions take effect immediately.
-            hostDetail?.agents?.firstOrNull { it.agentId == selectedAgentId }
-                ?: agentStage?.agent
+        get() {
+            val aid = selectedAgentId?.takeIf { !isNewSessionMode } ?: return null
+            val hostCard = hostDetail
+                ?.takeIf { selectedHostId == null || it.host.hostId == selectedHostId }
+                ?.agents
+                ?.firstOrNull { it.agentId == aid }
+            val stageCard = agentStage
+                ?.takeIf { selectedHostId == null || it.hostId == selectedHostId }
+                ?.agent
+                ?.takeIf { it.agentId == aid }
+            return when {
+                hostCard == null -> stageCard
+                stageCard == null -> hostCard
+                stageCard.latestSeq > hostCard.latestSeq -> stageCard
+                hostCard.latestSeq > stageCard.latestSeq -> hostCard
+                else -> {
+                    // Equal latestSeq: prefer settled state so stale hostDetail never shadows a freshly settled stageCard.
+                    val stageBusy = stageCard.isForegroundRunning() || stageCard.isAwaitingPermission
+                    val hostBusy = hostCard.isForegroundRunning() || hostCard.isAwaitingPermission
+                    when {
+                        !stageBusy && hostBusy -> stageCard
+                        !hostBusy && stageBusy -> hostCard
+                        !stageCard.isForegroundRunning() && hostCard.isForegroundRunning() -> stageCard
+                        else -> hostCard
+                    }
+                }
+            }
         }
 
     val activeQueuedPrompts: List<QueuedPromptItem>
@@ -546,36 +571,67 @@ object OrbitFormatters {
         FfiConnectionState.DISCONNECTED -> "Offline"
     }
 
+    private fun hasWindowsDrivePrefix(path: String): Boolean =
+        path.length >= 2 && path[0].isLetter() && path[1] == ':'
+
+    private fun normalizeComparablePath(raw: String): String {
+        val normalized = raw.trim().replace('\\', '/')
+        val trimmed = if (normalized.length > 1) normalized.trimEnd('/') else normalized
+        return if (hasWindowsDrivePrefix(trimmed)) {
+            trimmed[0].lowercaseChar() + trimmed.substring(1)
+        } else {
+            trimmed
+        }
+    }
+
     fun shortPath(path: String): String {
-        val trimmed = path.trimEnd('/')
+        val normalized = path.trim().replace('\\', '/')
+        if (normalized == "/") return "/"
+        val trimmed = normalized.trimEnd('/')
         if (trimmed.isEmpty() || trimmed == "~") return "~"
         val idx = trimmed.lastIndexOf('/')
         return if (idx >= 0 && idx < trimmed.length - 1) trimmed.substring(idx + 1) else trimmed
     }
 
     fun compactPath(path: String): String {
-        val trimmed = path.trim()
-        if (trimmed.isEmpty() || trimmed == "~") return "~"
-        val clean = if (trimmed.length > 1) trimmed.trimEnd('/') else trimmed
+        val normalized = path.trim().replace('\\', '/')
+        if (normalized.isEmpty() || normalized == "~") return "~"
+        val isWindowsDriveRoot = normalized.length == 3 &&
+            normalized[0].isLetter() &&
+            normalized[1] == ':' &&
+            normalized[2] == '/'
+        if (isWindowsDriveRoot) return normalized
+        val clean = if (normalized.length > 1) normalized.trimEnd('/') else normalized
         val parts = clean.split('/').filter { it.isNotEmpty() }
         if (clean.startsWith("/") && parts.size >= 2 && (parts[0] == "Users" || parts[0] == "home")) {
             val rest = parts.drop(2)
+            return if (rest.isEmpty()) "~" else "~/" + rest.joinToString("/")
+        }
+        if (parts.size >= 3 &&
+            parts[0].length == 2 &&
+            parts[0][0].isLetter() &&
+            parts[0][1] == ':' &&
+            parts[1].equals("Users", ignoreCase = true)
+        ) {
+            val rest = parts.drop(3)
             return if (rest.isEmpty()) "~" else "~/" + rest.joinToString("/")
         }
         return clean
     }
 
     fun pathsEquivalent(first: String, second: String): Boolean {
-        val a = first.trim().let { if (it.length > 1) it.trimEnd('/') else it }
-        val b = second.trim().let { if (it.length > 1) it.trimEnd('/') else it }
-        if (a == b) return true
+        val a = normalizeComparablePath(first)
+        val b = normalizeComparablePath(second)
+        val bothWindows = hasWindowsDrivePrefix(a) && hasWindowsDrivePrefix(b)
+        if (a == b || (bothWindows && a.equals(b, ignoreCase = true))) return true
+        val eitherWindows = hasWindowsDrivePrefix(a) || hasWindowsDrivePrefix(b)
         if (b.startsWith("~/")) {
             val suffix = "/" + b.removePrefix("~/")
-            if (a.endsWith(suffix)) return true
+            if (a.endsWith(suffix, ignoreCase = eitherWindows)) return true
         }
         if (a.startsWith("~/")) {
             val suffix = "/" + a.removePrefix("~/")
-            if (b.endsWith(suffix)) return true
+            if (b.endsWith(suffix, ignoreCase = eitherWindows)) return true
         }
         return false
     }
@@ -621,12 +677,13 @@ object OrbitFormatters {
     }
 
     fun stripWorkspacePrefix(path: String, cwd: String): String {
-        val cleanPath = path.trim()
-        val cleanCwd = cwd.trim().trimEnd('/')
+        val cleanPath = path.trim().replace('\\', '/')
+        val cleanCwd = cwd.trim().replace('\\', '/').trimEnd('/')
         if (cleanPath.isEmpty() || cleanCwd.isEmpty() || cleanCwd == "~") return cleanPath
+        val ignoreCase = hasWindowsDrivePrefix(cleanPath) && hasWindowsDrivePrefix(cleanCwd)
         return when {
-            cleanPath == cleanCwd -> "."
-            cleanPath.startsWith("$cleanCwd/") -> cleanPath.removePrefix("$cleanCwd/")
+            cleanPath.equals(cleanCwd, ignoreCase = ignoreCase) -> "."
+            cleanPath.startsWith("$cleanCwd/", ignoreCase = ignoreCase) -> cleanPath.substring(cleanCwd.length + 1)
             else -> cleanPath
         }
     }
@@ -654,8 +711,7 @@ object OrbitFormatters {
 fun FfiAgentCard.isBackgroundWaiting(): Boolean {
     if (hasBackgroundTasks) return true
     val lower = statusLabel.trim().lowercase()
-    return lower.startsWith("waiting for ")
-        || lower == "waiting_background"
+    return lower.startsWith("waiting")
         || lower == "background task"
         || (lower.contains("background task") && lower.startsWith("running ("))
 }
@@ -715,11 +771,27 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
+    private val coreEventDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val draftSyncDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val navigationGeneration = AtomicLong(0L)
+    private val contextOccupancyGeneration = AtomicLong(0L)
+    private val usageInsightsGeneration = AtomicLong(0L)
+    @Volatile
+    private var contextOccupancyPollJob: Job? = null
+    @Volatile
+    private var lastObservedOccupancyScopeKey: String? = null
+    @Volatile
+    private var lastObservedOccupancySeq: ULong = 0uL
+    @Volatile
+    private var lastObservedOccupancyRunning: Boolean = false
+    @Volatile
+    private var lastContextOccupancyFetchMs: Long = 0L
+
     private val composerDraftsByScope = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     private val listener = object : MobileCoreListener {
         override fun onCoreEvent(event: FfiCoreEvent) {
-            viewModelScope.launch(Dispatchers.IO) {
+            viewModelScope.launch(coreEventDispatcher) {
                 handleCoreEvent(event)
             }
         }
@@ -833,9 +905,11 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                             val ag = bgDelta.agent
                             val busy = (ag?.isForegroundRunning() == true) ||
                                 (ag?.isAwaitingPermission == true)
+                            val holdingSettle = (ag?.isBackgroundWaiting() == true) ||
+                                (ag?.hasArmedTimers == true)
                             if (busy) {
                                 runningAgentKeys.add(queueKey)
-                            } else if (runningAgentKeys.remove(queueKey)) {
+                            } else if (!holdingSettle && runningAgentKeys.remove(queueKey)) {
                                 drainNextQueuedPromptIfSettled(event.hostId, event.agentId)
                             }
                         }
@@ -902,14 +976,15 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         val isDraft = isNewSession || agentId.isNullOrBlank()
         val wireScope = if (isDraft) "__draft__" else agentId!!.trim()
         val cfg = if (isDraft) currentLiveComposerDraftConfig(composer) else null
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(draftSyncDispatcher) {
             runCatching {
                 core?.syncComposerDraft(cleanHost, wireScope, text, cfg, immediate)
             }
         }
     }
 
-    private val remoteSyncedComposerScopesByHost = mutableMapOf<String, MutableSet<String>>()
+    private val remoteSyncedComposerScopesByHost: ConcurrentHashMap<String, MutableSet<String>> =
+        ConcurrentHashMap()
 
     private fun handleRemoteComposerDraftChanged(hostId: String, scopeKey: String) {
         val activeCore = core ?: return
@@ -918,24 +993,34 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         if (cleanHost.isEmpty() || cleanScope.isEmpty()) return
         if (cleanScope == "*") {
             val drafts = runCatching { activeCore.listSyncedComposerDrafts(cleanHost) }.getOrNull().orEmpty()
-            val liveScopes = mutableSetOf<String>()
+            val liveScopes: MutableSet<String> = ConcurrentHashMap.newKeySet()
             drafts.forEach { d ->
                 val s = d.scopeKey.trim()
                 if (s.isNotEmpty()) liveScopes.add(s)
                 applyRemoteSyncedComposerDraft(cleanHost, d)
             }
-            val prevScopes = remoteSyncedComposerScopesByHost[cleanHost]
+            val prevScopes = remoteSyncedComposerScopesByHost.put(cleanHost, liveScopes)
             prevScopes?.forEach { prev ->
                 if (prev !in liveScopes) {
                     applyRemoteClearedComposerDraft(cleanHost, prev)
                 }
             }
-            remoteSyncedComposerScopesByHost[cleanHost] = liveScopes
+            val hostPrefix = "$cleanHost::"
+            composerDraftsByScope.keys.toList().forEach { mapKey ->
+                if (mapKey.startsWith(hostPrefix)) {
+                    val scopePart = mapKey.removePrefix(hostPrefix)
+                    if (!scopePart.startsWith("opt_") && scopePart !in liveScopes) {
+                        applyRemoteClearedComposerDraft(cleanHost, scopePart)
+                    }
+                }
+            }
             return
         }
         val draft = runCatching { activeCore.syncedComposerDraft(cleanHost, cleanScope) }.getOrNull()
         if (draft != null) {
-            remoteSyncedComposerScopesByHost.getOrPut(cleanHost) { mutableSetOf() }.add(cleanScope)
+            remoteSyncedComposerScopesByHost
+                .computeIfAbsent(cleanHost) { ConcurrentHashMap.newKeySet() }
+                .add(cleanScope)
             applyRemoteSyncedComposerDraft(cleanHost, draft)
         } else {
             remoteSyncedComposerScopesByHost[cleanHost]?.remove(cleanScope)
@@ -1322,6 +1407,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     terminalScreen = null,
                     pushDevicesSnapshot = null,
                     agentStage = null,
+                    contextOccupancy = prev.contextOccupancy?.takeIf { prev.selectedHostId == hostId && it.agentId == agentId },
+                    usageInsights = prev.usageInsights?.takeIf { prev.selectedHostId == hostId },
                     selectedAgentId = agentId,
                     isNewSessionMode = false,
                     lastError = null,
@@ -1392,49 +1479,141 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         refreshSidebarInternal()
     }
 
+    private fun pureCatalogFor(detail: FfiHostDetail, provider: FfiProviderKind): FfiProviderModelCatalog? =
+        detail.providerCatalogs.firstOrNull { it.provider == provider }
+            ?: cachedFallbackCatalogs.firstOrNull { it.provider == provider }
+
+    private fun pureResolveEffortForSpec(
+        spec: FfiProviderModelSpec?,
+        desired: FfiReasoningEffort?,
+        catalogDefault: FfiReasoningEffort?,
+    ): FfiReasoningEffort? {
+        val supported = spec?.thinkingOptions?.map { it.effort }.orEmpty()
+        if (supported.isEmpty()) return null
+        if (desired != null && desired in supported) return desired
+        val modelDefault = spec?.defaultEffort
+        if (modelDefault != null && modelDefault in supported) return modelDefault
+        if (catalogDefault != null && catalogDefault in supported) return catalogDefault
+        return supported.firstOrNull()
+    }
+
     private fun reloadHostDetailInternal(hostId: String) {
         val detail = runCatching { core?.hostDetail(hostId) }.getOrNull() ?: return
+        val preState = _state.value
+        if (preState.selectedHostId != hostId) return
+        val preHostDetail = preState.hostDetail?.takeIf { it.host.hostId == hostId }
+        if (preHostDetail != null && detail.revision < preHostDetail.revision) {
+            return
+        }
+
+        val latestAgentByTime = detail.agents.maxByOrNull { it.updatedAtRfc3339 }
+            ?: detail.agents.firstOrNull()
+        val shouldForceLatest = pendingSelectLatestSession && latestAgentByTime != null
         var autoOpenedLatestAgentId: String? = null
         var deepLinkMissingToast = false
+        if (shouldForceLatest) {
+            pendingSelectLatestSession = false
+            autoOpenedLatestAgentId = latestAgentByTime?.agentId
+        }
+        val isHostOnline = detail.host.connectionState == FfiConnectionState.ONLINE_DIRECT ||
+            detail.host.connectionState == FfiConnectionState.ONLINE_RELAY
         val activeDeepLink = pendingDeepLink?.takeIf { it.first == hostId }
-        _state.update { prev ->
-            if (prev.selectedHostId != hostId) return@update prev
-            // Remap optimistic agent IDs once daemon confirms real session ID
+        val deepLinkAgentId = activeDeepLink?.second
+        val deepLinkMatched = deepLinkAgentId != null &&
+            detail.agents.any { it.agentId == deepLinkAgentId }
+        if (deepLinkMatched) {
+            if (pendingDeepLink == activeDeepLink) {
+                pendingDeepLink = null
+            }
+            autoOpenedLatestAgentId = deepLinkAgentId
+        } else if (deepLinkAgentId != null &&
+            isHostOnline &&
+            detail.revision > 0uL &&
+            detail.host.agentCount <= detail.agents.size.toUInt()
+        ) {
+            if (pendingDeepLink == activeDeepLink) {
+                pendingDeepLink = null
+            }
+            deepLinkMissingToast = true
+        }
+
+        detail.replacedOptimisticAgents.forEach { (optimisticId, confirmedId) ->
+            val oldKey = agentQueueKey(hostId, optimisticId)
+            val newKey = agentQueueKey(hostId, confirmedId)
+            if (oldKey != newKey && runningAgentKeys.remove(oldKey)) {
+                runningAgentKeys.add(newKey)
+            }
+            val oldDraftKey = "$hostId::$optimisticId"
+            val newDraftKey = "$hostId::$confirmedId"
+            if (oldDraftKey != newDraftKey) {
+                val migratedDraft = composerDraftsByScope.remove(oldDraftKey)
+                if (!migratedDraft.isNullOrEmpty() && !composerDraftsByScope.containsKey(newDraftKey)) {
+                    composerDraftsByScope[newDraftKey] = migratedDraft
+                }
+            }
+        }
+
+        fun resolveNextSelection(prev: OrbitUiState): Pair<String?, Boolean> {
             val remappedAgentId = prev.selectedAgentId?.let { currentId ->
                 detail.replacedOptimisticAgents[currentId] ?: currentId
-            }
-            val latestAgentByTime = detail.agents.maxByOrNull { it.updatedAtRfc3339 }
-                ?: detail.agents.firstOrNull()
-            val shouldForceLatest = pendingSelectLatestSession && latestAgentByTime != null
-            if (shouldForceLatest) {
-                pendingSelectLatestSession = false
-                autoOpenedLatestAgentId = latestAgentByTime.agentId
-            }
-            val isHostOnline = detail.host.connectionState == FfiConnectionState.ONLINE_DIRECT ||
-                detail.host.connectionState == FfiConnectionState.ONLINE_RELAY
-            val deepLinkAgentId = activeDeepLink?.second
-            val deepLinkMatched = deepLinkAgentId != null &&
-                detail.agents.any { it.agentId == deepLinkAgentId }
-            if (deepLinkMatched) {
-                pendingDeepLink = null
-                autoOpenedLatestAgentId = deepLinkAgentId
-            } else if (deepLinkAgentId != null &&
-                isHostOnline &&
-                detail.revision > 0uL &&
-                detail.host.agentCount <= detail.agents.size.toUInt()
-            ) {
-                pendingDeepLink = null
-                deepLinkMissingToast = true
             }
             val nextSelectedAgentId = when {
                 deepLinkMatched -> deepLinkAgentId
                 deepLinkAgentId != null && !deepLinkMissingToast -> deepLinkAgentId
-                shouldForceLatest -> latestAgentByTime.agentId
+                shouldForceLatest -> latestAgentByTime?.agentId
                 prev.isNewSessionMode -> null
                 remappedAgentId != null && (remappedAgentId.startsWith("opt_") || detail.agents.any { it.agentId == remappedAgentId }) -> remappedAgentId
                 else -> latestAgentByTime?.agentId
             }
             val nextNewSessionMode = if (shouldForceLatest || deepLinkMatched) false else prev.isNewSessionMode
+            return nextSelectedAgentId to nextNewSessionMode
+        }
+
+        // Perform all blocking JNI calls outside `_state.update` CAS loop
+        val (preNextAgentId, _) = resolveNextSelection(preState)
+        val preMatchedAgent = detail.agents.firstOrNull { it.agentId == preNextAgentId }
+        val preNextCwd = preMatchedAgent?.cwd
+            ?: preState.activeCwd.takeIf { it.isNotBlank() && it != "~" }
+            ?: detail.workspaces.firstOrNull()?.cwd
+            ?: detail.discoveredProjects.firstOrNull()?.path
+            ?: "~"
+        val prePreferredProvider = preMatchedAgent?.provider
+            ?: preState.composer.provider.takeIf { detail.host.availableProviders.isEmpty() || it in detail.host.availableProviders }
+            ?: detail.host.availableProviders.firstOrNull()
+            ?: preState.composer.provider
+        val savedSelection = draftSelectionsByProvider[prePreferredProvider]
+        val (preDefaultDraftModel, preDefaultDraftEffort) = syncDefaultModelAndEffort(
+            detail = detail,
+            provider = prePreferredProvider,
+            desiredModel = if (hasUserCustomizedDraftModel && preState.composer.provider == prePreferredProvider) {
+                preState.composer.model
+            } else {
+                savedSelection?.first
+            },
+            desiredEffort = if (hasUserCustomizedDraftModel && preState.composer.provider == prePreferredProvider) {
+                preState.composer.effort
+            } else {
+                savedSelection?.second
+            },
+        )
+        val preResolvedForAgent = preMatchedAgent?.let { ag ->
+            resolvedModelSelection(
+                hostId = hostId,
+                provider = ag.provider,
+                desiredModel = ag.model ?: preDefaultDraftModel,
+                desiredEffort = ag.effort,
+            )
+        }
+        val fetchedFiles = runCatching { core?.workspaceFiles(hostId, preNextCwd) }.getOrNull()
+
+        var stateUpdated = false
+        _state.update { prev ->
+            stateUpdated = false
+            if (prev.selectedHostId != hostId) return@update prev
+            if (prev.hostDetail?.host?.hostId == hostId && detail.revision < prev.hostDetail.revision) {
+                return@update prev
+            }
+            val (nextSelectedAgentId, nextNewSessionMode) = resolveNextSelection(prev)
             val matchedAgent = detail.agents.firstOrNull { it.agentId == nextSelectedAgentId }
             val nextCwd = matchedAgent?.cwd
                 ?: prev.activeCwd.takeIf { it.isNotBlank() && it != "~" }
@@ -1447,46 +1626,39 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 ?: detail.host.availableProviders.firstOrNull()
                 ?: prev.composer.provider
 
-            val savedSelection = draftSelectionsByProvider[preferredProvider]
-            val (defaultDraftModel, defaultDraftEffort) = syncDefaultModelAndEffort(
-                detail = detail,
-                provider = preferredProvider,
-                desiredModel = if (hasUserCustomizedDraftModel && prev.composer.provider == preferredProvider) {
-                    prev.composer.model
-                } else {
-                    savedSelection?.first
-                },
-                desiredEffort = if (hasUserCustomizedDraftModel && prev.composer.provider == preferredProvider) {
-                    prev.composer.effort
-                } else {
-                    savedSelection?.second
-                },
-            )
-            val resolvedForAgent = matchedAgent?.let { ag ->
-                resolvedModelSelection(
-                    hostId = hostId,
-                    provider = preferredProvider,
-                    desiredModel = ag.model ?: defaultDraftModel,
-                    desiredEffort = ag.effort,
-                )
+            val catalog = pureCatalogFor(detail, preferredProvider)
+            val fallbackDraftModel = if (preferredProvider == prePreferredProvider) {
+                preDefaultDraftModel
+            } else {
+                catalog?.configuredDefaultModel
+                    ?: catalog?.models?.firstOrNull { it.isDefault }?.id
+                    ?: catalog?.models?.firstOrNull()?.id
             }
-            val resolvedModel = resolvedForAgent?.selectedModelId ?: matchedAgent?.model ?: defaultDraftModel
+            val fallbackDraftEffort = if (preferredProvider == prePreferredProvider) {
+                preDefaultDraftEffort
+            } else {
+                val spec = catalog?.models?.firstOrNull { it.id == fallbackDraftModel }
+                    ?: catalog?.models?.firstOrNull { it.isDefault }
+                    ?: catalog?.models?.firstOrNull()
+                pureResolveEffortForSpec(spec, draftSelectionsByProvider[preferredProvider]?.second, catalog?.configuredDefaultEffort)
+            }
+            val samePreAgent = matchedAgent != null && matchedAgent.agentId == preMatchedAgent?.agentId && preferredProvider == prePreferredProvider
+            val resolvedForAgent = if (samePreAgent) preResolvedForAgent else null
+            val resolvedModel = resolvedForAgent?.selectedModelId ?: matchedAgent?.model ?: fallbackDraftModel
             val resolvedEffort = resolvedForAgent?.selectedEffort ?: run {
-                val catalog = OrbitFormatters.catalogFor(detail, preferredProvider)
-                val modelSpec = catalog.models.firstOrNull { it.id == resolvedModel }
-                    ?: catalog.models.firstOrNull { it.isDefault }
-                    ?: catalog.models.firstOrNull()
+                val modelSpec = catalog?.models?.firstOrNull { it.id == resolvedModel }
+                    ?: catalog?.models?.firstOrNull { it.isDefault }
+                    ?: catalog?.models?.firstOrNull()
                 matchedAgent?.let { ag ->
-                    OrbitFormatters.resolveEffort(
+                    pureResolveEffortForSpec(
                         spec = modelSpec,
                         desired = ag.effort,
-                        catalogDefault = catalog.configuredDefaultEffort,
+                        catalogDefault = catalog?.configuredDefaultEffort,
                     )
-                } ?: defaultDraftEffort
+                } ?: fallbackDraftEffort
             }
             val resolvedMode = OrbitFormatters.normalizeSessionMode(matchedAgent?.mode ?: prev.composer.mode)
-
-            val files = runCatching { core?.workspaceFiles(hostId, nextCwd) }.getOrNull() ?: prev.workspaceFiles
+            val files = if (nextCwd == preNextCwd && fetchedFiles != null) fetchedFiles else prev.workspaceFiles
 
             var migratedQueues = prev.queuedPromptsByAgent
             detail.replacedOptimisticAgents.forEach { (optimisticId, confirmedId) ->
@@ -1497,15 +1669,30 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     migratedQueues = (migratedQueues - oldKey) +
                         (newKey to (migratedQueues[newKey].orEmpty() + pending))
                 }
-                if (runningAgentKeys.remove(oldKey)) {
-                    runningAgentKeys.add(newKey)
-                }
             }
 
+            val keepExistingStage = !nextNewSessionMode &&
+                nextSelectedAgentId != null &&
+                prev.agentStage?.hostId == hostId &&
+                prev.agentStage.agent?.agentId == nextSelectedAgentId
+            val nextAgentStage = if (keepExistingStage) prev.agentStage else null
+            val nextOccupancy = if (!nextNewSessionMode && nextSelectedAgentId != null && prev.contextOccupancy?.agentId == nextSelectedAgentId) {
+                prev.contextOccupancy
+            } else {
+                null
+            }
+
+            stateUpdated = true
             prev.copy(
                 hostDetail = detail,
                 selectedAgentId = nextSelectedAgentId,
                 isNewSessionMode = nextNewSessionMode,
+                agentStage = nextAgentStage,
+                stageHasOlderTurns = if (keepExistingStage) prev.stageHasOlderTurns else false,
+                stageOldestLoadedSeq = if (keepExistingStage) prev.stageOldestLoadedSeq else 0uL,
+                stageAuxRevision = if (keepExistingStage) prev.stageAuxRevision else 0uL,
+                isLoadingOlderTurns = if (keepExistingStage) prev.isLoadingOlderTurns else false,
+                contextOccupancy = nextOccupancy,
                 activeCwd = nextCwd,
                 workspaceFiles = files,
                 queuedPromptsByAgent = migratedQueues,
@@ -1519,7 +1706,10 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             )
         }
 
+        if (!stateUpdated) return
+
         val stateSnapshot = _state.value
+        if (stateSnapshot.selectedHostId != hostId) return
         val activeAgentId = stateSnapshot.selectedAgentId
         if (!stateSnapshot.isNewSessionMode && activeAgentId != null) {
             detail.agents.firstOrNull { it.agentId == activeAgentId }?.let { activeCard ->
@@ -1540,6 +1730,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             agents = detail.agents,
             activeAgentId = activeAgentId,
         )
+        observeContextOccupancySignals()
         refreshSidebarInternal()
         if (activeAgentId != null && !stateSnapshot.isNewSessionMode) {
             reloadStageInternal(hostId, activeAgentId)
@@ -1583,9 +1774,10 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             } else {
                 notifiedApprovalAgentKeys.remove(qKey)
             }
+            val holdingSettle = ag.isBackgroundWaiting() || ag.hasArmedTimers
             if (busy) {
                 runningAgentKeys.add(qKey)
-            } else if (runningAgentKeys.remove(qKey)) {
+            } else if (!holdingSettle && runningAgentKeys.remove(qKey)) {
                 if (!isAppInForeground) {
                     notifyAgentSettledInBackground(hostId, ag)
                 }
@@ -1621,6 +1813,9 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
     private fun reloadStageInternal(hostId: String, agentId: String) {
         val prevState = _state.value
+        if (prevState.selectedHostId != hostId || prevState.selectedAgentId != agentId || prevState.isNewSessionMode) {
+            return
+        }
         val prevStage = prevState.agentStage
         val sameStage = prevStage != null &&
             prevStage.hostId == hostId &&
@@ -1636,6 +1831,16 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         val merged = StageDeltaReducer.merge(prevStage, hostId, agentId, delta)
         val stage = merged.stage
 
+        val midState = _state.value
+        if (midState.selectedHostId != hostId || midState.selectedAgentId != agentId || midState.isNewSessionMode) {
+            return
+        }
+        if (midState.agentStage?.hostId == hostId && midState.agentStage.agent?.agentId == agentId &&
+            midState.agentStage.revision > stage.revision
+        ) {
+            return
+        }
+
         val resolvedForStageAgent = stage.agent?.let { ag ->
             resolvedModelSelection(
                 hostId = hostId,
@@ -1645,10 +1850,15 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             )
         }
 
+        var stageApplied = false
         _state.update { prev ->
+            stageApplied = false
             if (prev.selectedHostId != hostId || prev.selectedAgentId != agentId || prev.isNewSessionMode) return@update prev
             if (prev.agentStage?.hostId == hostId && prev.agentStage.agent?.agentId == agentId &&
-                prev.agentStage.revision > stage.revision) return@update prev
+                prev.agentStage.revision > stage.revision
+            ) {
+                return@update prev
+            }
             val ag = stage.agent
             val nextComposer = if (ag != null) {
                 prev.composer.copy(
@@ -1661,6 +1871,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             } else {
                 prev.composer
             }
+            stageApplied = true
             prev.copy(
                 agentStage = stage,
                 stageHasOlderTurns = merged.hasOlderTurns,
@@ -1672,6 +1883,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             )
         }
 
+        if (!stageApplied) return
+
         val curAfter = _state.value
         if (!curAfter.isNewSessionMode && curAfter.selectedHostId == hostId && curAfter.selectedAgentId == agentId) {
             val seenSeq = maxOf(stage.agent?.latestSeq ?: 0uL, stage.latestSeq)
@@ -1680,14 +1893,17 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 refreshSidebarInternal()
             }
         }
+        observeContextOccupancySignals()
 
         val queueKey = agentQueueKey(hostId, agentId)
         val ag = stage.agent
         val isBusy = (ag?.isForegroundRunning() == true) ||
             (ag?.isAwaitingPermission == true)
+        val holdingSettle = (ag?.isBackgroundWaiting() == true) ||
+            (ag?.hasArmedTimers == true)
         if (isBusy) {
             runningAgentKeys.add(queueKey)
-        } else if (runningAgentKeys.remove(queueKey)) {
+        } else if (!holdingSettle && runningAgentKeys.remove(queueKey)) {
             if (!isAppInForeground && ag != null) {
                 notifyAgentSettledInBackground(hostId, ag)
             }
@@ -1699,6 +1915,21 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
     fun selectHost(hostId: String) {
         pendingDeepLink = null
+        val navGen = navigationGeneration.incrementAndGet()
+        modelSelectionGeneration.incrementAndGet()
+        contextOccupancyGeneration.incrementAndGet()
+        val usageGen = usageInsightsGeneration.incrementAndGet()
+        contextOccupancyPollJob?.cancel()
+        contextOccupancyPollJob = null
+        lastObservedOccupancyScopeKey = null
+        lastObservedOccupancySeq = 0uL
+        lastObservedOccupancyRunning = false
+        val prevSnapshot = _state.value
+        val prevScope = composerScopeKey(prevSnapshot.selectedHostId, prevSnapshot.selectedAgentId, prevSnapshot.isNewSessionMode)
+        if (prevScope != null) {
+            if (prevSnapshot.composer.text.isEmpty()) composerDraftsByScope.remove(prevScope)
+            else composerDraftsByScope[prevScope] = prevSnapshot.composer.text
+        }
         prefs.edit().putString(KEY_LAST_HOST_ID, hostId).apply()
         _state.update {
             it.copy(
@@ -1706,6 +1937,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 selectedAgentId = null,
                 isNewSessionMode = false,
                 agentStage = null,
+                contextOccupancy = null,
+                usageInsights = null,
                 gitReview = null,
                 hostDetail = null,
                 workspaceFiles = emptyList(),
@@ -1717,9 +1950,13 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch(Dispatchers.IO) {
             connectHostIfDisconnected(core, hostId)
+            if (navigationGeneration.get() != navGen || _state.value.selectedHostId != hostId) return@launch
             reloadHostDetailInternal(hostId)
+            if (navigationGeneration.get() != navGen || _state.value.selectedHostId != hostId) return@launch
             runCatching { core?.refreshProviderModels(hostId, false) }
             runCatching { core?.refreshQuotas(hostId) }
+            refreshUsageInsightsInternal(hostId, _state.value.usageInsightsDays, usageGen)
+            if (navigationGeneration.get() != navGen || _state.value.selectedHostId != hostId) return@launch
             val cwd = _state.value.activeCwd
             runCatching { core?.fetchGitStatus(hostId, cwd) }
             runCatching { core?.fetchGitDiff(hostId, cwd, null, _state.value.gitStagedMode) }
@@ -1744,16 +1981,22 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
     }
 
     fun refreshSelectedHost() {
-        val hostId = _state.value.selectedHostId ?: return
+        val cur = _state.value
+        val hostId = cur.selectedHostId ?: return
+        val usageGen = usageInsightsGeneration.incrementAndGet()
+        val days = cur.usageInsightsDays
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { core?.refreshHost(hostId) }
             runCatching { core?.refreshProviderModels(hostId, true) }
             runCatching { core?.refreshQuotas(hostId) }
-            reloadHostDetailInternal(hostId)
+            refreshUsageInsightsInternal(hostId, days, usageGen)
+            reloadHostDetailIfSelected(hostId)
+            if (_state.value.selectedHostId != hostId) return@launch
             val cwd = _state.value.activeCwd
             runCatching { core?.fetchGitStatus(hostId, cwd) }
             runCatching { core?.fetchGitDiff(hostId, cwd, null, _state.value.gitStagedMode) }
             runCatching { core?.fetchWorkspaceFiles(hostId, cwd) }
+            refreshContextOccupancy(force = true)
         }
     }
 
@@ -1876,21 +2119,34 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 core?.removeHost(hostId)
+                val hostPrefix = "$hostId::"
+                runningAgentKeys.removeIf { it.startsWith(hostPrefix) }
+                notifiedApprovalAgentKeys.removeIf { it.startsWith(hostPrefix) }
+                drainingAgentKeys.removeIf { it.startsWith(hostPrefix) }
+                remoteSyncedComposerScopesByHost.remove(hostId)
+                composerDraftsByScope.keys.toList().forEach { k ->
+                    if (k.startsWith(hostPrefix)) composerDraftsByScope.remove(k)
+                }
                 _state.update { prev ->
+                    val cleanedQueues = prev.queuedPromptsByAgent.filterKeys { !it.startsWith(hostPrefix) }
                     if (prev.selectedHostId == hostId) {
                         prev.copy(
                             selectedHostId = null,
                             hostDetail = null,
                             selectedAgentId = null,
                             agentStage = null,
+                            contextOccupancy = null,
+                            usageInsights = null,
                             gitReview = null,
                             isDiffInspectorOpen = false,
                             terminalScreen = null,
+                            queuedPromptsByAgent = cleanedQueues,
                         )
                     } else {
-                        prev
+                        prev.copy(queuedPromptsByAgent = cleanedQueues)
                     }
                 }
+                observeContextOccupancySignals()
                 reloadFleetInternal()
                 _state.value.selectedHostId?.let { reloadHostDetailInternal(it) }
             } catch (t: Throwable) {
@@ -1960,7 +2216,14 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
         val nextDraftScope = composerScopeKey(prevSnapshot.selectedHostId, null, true)
         val restoredDraftText = nextDraftScope?.let { composerDraftsByScope[it] }.orEmpty()
+        val navGen = navigationGeneration.incrementAndGet()
         val selectionGen = modelSelectionGeneration.incrementAndGet()
+        contextOccupancyGeneration.incrementAndGet()
+        contextOccupancyPollJob?.cancel()
+        contextOccupancyPollJob = null
+        lastObservedOccupancyScopeKey = null
+        lastObservedOccupancySeq = 0uL
+        lastObservedOccupancyRunning = false
         _state.update { prev ->
             val nextComposer = prev.composer.copy(
                 text = restoredDraftText,
@@ -1973,6 +2236,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 isNewSessionMode = true,
                 showGlobalOverview = false,
                 agentStage = null,
+                contextOccupancy = null,
                 stageHasOlderTurns = false,
                 stageOldestLoadedSeq = 0uL,
                 stageAuxRevision = 0uL,
@@ -1989,10 +2253,10 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 desiredModel = desiredModel,
                 desiredEffort = desiredEffort,
             )
-            if (modelSelectionGeneration.get() == selectionGen) {
+            if (modelSelectionGeneration.get() == selectionGen && navigationGeneration.get() == navGen) {
                 draftSelectionsByProvider[targetProvider] = resolvedModel to resolvedEffort
                 _state.update { prev ->
-                    if (!prev.isNewSessionMode || prev.composer.provider != targetProvider) {
+                    if (prev.selectedHostId != hostId || !prev.isNewSessionMode || prev.composer.provider != targetProvider) {
                         prev
                     } else {
                         prev.copy(
@@ -2004,14 +2268,23 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     }
                 }
             }
-            if (hostId == null) return@launch
+            if (hostId == null || navigationGeneration.get() != navGen) return@launch
+            val checkBeforeHydrate = _state.value
+            if (checkBeforeHydrate.selectedHostId != hostId || !checkBeforeHydrate.isNewSessionMode) return@launch
             hydrateRemoteSyncedComposerDraft(hostId, null, true)
             runCatching { core?.fetchWorkspaceFiles(hostId, nextCwd) }
             runCatching { core?.fetchGitStatus(hostId, nextCwd) }
             runCatching { core?.fetchGitDiff(hostId, nextCwd, null, _state.value.gitStagedMode) }
+            if (navigationGeneration.get() != navGen) return@launch
             val files = runCatching { core?.workspaceFiles(hostId, nextCwd) }.getOrNull().orEmpty()
             val review = runCatching { core?.gitReview(hostId, nextCwd, null) }.getOrNull()
-            _state.update { it.copy(workspaceFiles = files, gitReview = review) }
+            _state.update { prev ->
+                if (prev.selectedHostId != hostId || !prev.isNewSessionMode || !OrbitFormatters.pathsEquivalent(prev.activeCwd, nextCwd)) {
+                    prev
+                } else {
+                    prev.copy(workspaceFiles = files, gitReview = review)
+                }
+            }
             refreshSidebarInternal()
         }
     }
@@ -2055,6 +2328,13 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         pendingDeepLink = null
         val prevSnapshot = _state.value
         val hostId = prevSnapshot.selectedHostId ?: return
+        val navGen = navigationGeneration.incrementAndGet()
+        modelSelectionGeneration.incrementAndGet()
+        if (prevSnapshot.selectedAgentId != agentId || prevSnapshot.isNewSessionMode) {
+            contextOccupancyGeneration.incrementAndGet()
+            contextOccupancyPollJob?.cancel()
+            contextOccupancyPollJob = null
+        }
         val prevScope = composerScopeKey(prevSnapshot.selectedHostId, prevSnapshot.selectedAgentId, prevSnapshot.isNewSessionMode)
         if (prevScope != null) {
             if (prevSnapshot.composer.text.isEmpty()) composerDraftsByScope.remove(prevScope)
@@ -2063,50 +2343,80 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         val nextScope = composerScopeKey(hostId, agentId, false)
         val restoredText = if (prevScope == nextScope) prevSnapshot.composer.text else nextScope?.let { composerDraftsByScope[it] }.orEmpty()
         _state.update { prev ->
+            val keepStage = prev.agentStage?.hostId == hostId && prev.agentStage.agent?.agentId == agentId
+            val keepOccupancy = !prev.isNewSessionMode && prev.selectedHostId == hostId && prev.contextOccupancy?.agentId == agentId
             prev.copy(
                 selectedAgentId = agentId,
                 isNewSessionMode = false,
                 showGlobalOverview = false,
                 composer = prev.composer.copy(text = restoredText),
-                agentStage = prev.agentStage?.takeIf { it.hostId == hostId && it.agent?.agentId == agentId },
+                agentStage = if (keepStage) prev.agentStage else null,
+                contextOccupancy = if (keepOccupancy) prev.contextOccupancy else null,
                 isLoadingOlderTurns = false,
-                stageHasOlderTurns = false,
-                stageOldestLoadedSeq = 0uL,
-                stageAuxRevision = 0uL,
+                stageHasOlderTurns = if (keepStage) prev.stageHasOlderTurns else false,
+                stageOldestLoadedSeq = if (keepStage) prev.stageOldestLoadedSeq else 0uL,
+                stageAuxRevision = if (keepStage) prev.stageAuxRevision else 0uL,
                 lastError = null,
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
+            if (navigationGeneration.get() != navGen) return@launch
+            val curBeforeHydrate = _state.value
+            if (curBeforeHydrate.selectedHostId != hostId || curBeforeHydrate.isNewSessionMode || curBeforeHydrate.selectedAgentId != agentId) {
+                return@launch
+            }
             hydrateRemoteSyncedComposerDraft(hostId, agentId, false)
             val matchedSeq = _state.value.hostDetail?.agents?.firstOrNull { it.agentId == agentId }?.latestSeq ?: 0uL
             runCatching { core?.markAgentSeen(hostId, agentId, matchedSeq) }
             runCatching { core?.openAgentTimeline(hostId, agentId) }
+            if (navigationGeneration.get() != navGen) return@launch
             reloadStageInternal(hostId, agentId)
-            val cwd = _state.value.activeCwd
+            refreshContextOccupancy(force = true)
+            if (navigationGeneration.get() != navGen) return@launch
+            val curForGit = _state.value
+            if (curForGit.selectedHostId != hostId || curForGit.isNewSessionMode || curForGit.selectedAgentId != agentId) {
+                return@launch
+            }
+            val cwd = curForGit.activeCwd
             runCatching { core?.fetchWorkspaceFiles(hostId, cwd) }
             runCatching { core?.fetchGitStatus(hostId, cwd) }
-            runCatching { core?.fetchGitDiff(hostId, cwd, null, _state.value.gitStagedMode) }
+            runCatching { core?.fetchGitDiff(hostId, cwd, null, curForGit.gitStagedMode) }
+            if (navigationGeneration.get() != navGen) return@launch
             val files = runCatching { core?.workspaceFiles(hostId, cwd) }.getOrNull().orEmpty()
             val review = runCatching { core?.gitReview(hostId, cwd, null) }.getOrNull()
-            _state.update { it.copy(workspaceFiles = files, gitReview = review) }
+            _state.update { prev ->
+                if (prev.selectedHostId != hostId || prev.isNewSessionMode || prev.selectedAgentId != agentId) {
+                    prev
+                } else {
+                    prev.copy(workspaceFiles = files, gitReview = review)
+                }
+            }
             refreshSidebarInternal()
         }
     }
 
     fun archiveAgent(agentId: String) {
         val hostId = _state.value.selectedHostId ?: return
+        val qKey = agentQueueKey(hostId, agentId)
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { core?.archiveAgent(hostId, agentId) }
+            runningAgentKeys.remove(qKey)
+            notifiedApprovalAgentKeys.remove(qKey)
+            drainingAgentKeys.remove(qKey)
             if (_state.value.selectedAgentId == agentId) {
+                contextOccupancyGeneration.incrementAndGet()
+                contextOccupancyPollJob?.cancel()
+                contextOccupancyPollJob = null
                 _state.update {
                     it.copy(
                         selectedAgentId = null,
                         isNewSessionMode = true,
                         agentStage = null,
+                        contextOccupancy = null,
                     )
                 }
             }
-            reloadHostDetailInternal(hostId)
+            reloadHostDetailIfSelected(hostId)
         }
     }
 
@@ -2284,23 +2594,33 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             if (isDraft) {
                 draftSelectionsByProvider[provider] = resolvedModel to resolvedEffort
             }
-            _state.update {
-                it.copy(
-                    composer = it.composer.copy(
+            var scopeStillActive = false
+            var publishedComposer: ComposerDraftState? = null
+            _state.update { cur ->
+                scopeStillActive = cur.selectedHostId == hostId &&
+                    cur.isNewSessionMode == prev.isNewSessionMode &&
+                    (if (isDraft) cur.selectedAgentId == null else cur.selectedAgentId == agentId)
+                if (!scopeStillActive) {
+                    cur
+                } else {
+                    val nextComposer = cur.composer.copy(
                         provider = provider,
                         model = resolvedModel,
                         effort = resolvedEffort,
                     )
-                )
+                    publishedComposer = nextComposer
+                    cur.copy(composer = nextComposer)
+                }
             }
-            if (hostId == null || agentId == null || prev.isNewSessionMode) {
-                val updated = _state.value
+            if (!scopeStillActive || modelSelectionGeneration.get() != gen) return@launch
+            if (hostId == null || agentId == null || isDraft) {
+                val composerSnap = publishedComposer ?: _state.value.composer
                 publishLiveComposerDraft(
-                    hostId = updated.selectedHostId,
-                    agentId = updated.selectedAgentId,
-                    isNewSession = updated.isNewSessionMode,
-                    text = updated.composer.text,
-                    composer = updated.composer,
+                    hostId = hostId,
+                    agentId = null,
+                    isNewSession = true,
+                    text = composerSnap.text,
+                    composer = composerSnap,
                     immediate = true,
                 )
                 return@launch
@@ -2310,7 +2630,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             } else {
                 runCatching { core?.setAgentConfig(hostId, agentId, resolvedModel, resolvedEffort) }
             }
-            reloadHostDetailInternal(hostId)
+            reloadHostDetailIfSelected(hostId)
+            refreshContextOccupancy(force = true)
         }
     }
 
@@ -2584,14 +2905,21 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     activeSlashCommand = "/compact",
                     quotedSnippets = emptyList(),
                 ) ?: return@launch
-                runningAgentKeys.add(agentQueueKey(hostId, agentId))
-                core?.sendPromptWithMeta(
-                    hostId = hostId,
-                    agentId = agentId,
-                    prompt = composed.wirePrompt,
-                    displayPrompt = composed.displayPrompt,
-                    badges = composed.badges,
-                )
+                val qKey = agentQueueKey(hostId, agentId)
+                runningAgentKeys.add(qKey)
+                try {
+                    val activeCore = core ?: throw IllegalStateException("Orbit core is not ready")
+                    activeCore.sendPromptWithMeta(
+                        hostId = hostId,
+                        agentId = agentId,
+                        prompt = composed.wirePrompt,
+                        displayPrompt = composed.displayPrompt,
+                        badges = composed.badges,
+                    )
+                } catch (sendErr: Throwable) {
+                    runningAgentKeys.remove(qKey)
+                    throw sendErr
+                }
                 reloadStageInternal(hostId, agentId)
             } catch (t: Throwable) {
                 _state.update { it.copy(lastError = extractErrorMessage(t, "Failed to compact context")) }
@@ -2868,13 +3196,31 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
     private val isDispatchingPrompt = AtomicBoolean(false)
 
-    private fun clearSubmittedDraftIfUnchanged(
-        draft: ComposerDraftState,
+    private fun clearDraftForScope(
+        hostId: String,
+        agentId: String?,
+        isNewSession: Boolean,
+        draftSnapshot: ComposerDraftState,
         clearAttachments: Boolean,
         toast: String? = null,
     ) {
+        val scopeKey = composerScopeKey(hostId, agentId, isNewSession)
+        if (scopeKey != null) {
+            composerDraftsByScope.remove(scopeKey)
+        }
+        var nextComposerForPublish: ComposerDraftState = draftSnapshot.copy(
+            text = "",
+            activeSlashCommand = null,
+        )
         _state.update { prev ->
-            val nextComposer = if (prev.composer.text == draft.text && prev.composer.activeSlashCommand == draft.activeSlashCommand) {
+            val sameScope = prev.selectedHostId == hostId &&
+                prev.isNewSessionMode == isNewSession &&
+                (if (isNewSession) prev.selectedAgentId == null else prev.selectedAgentId == agentId)
+            val nextComposer = if (
+                sameScope &&
+                prev.composer.text == draftSnapshot.text &&
+                prev.composer.activeSlashCommand == draftSnapshot.activeSlashCommand
+            ) {
                 if (clearAttachments) {
                     prev.composer.copy(
                         text = "",
@@ -2893,31 +3239,48 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             } else {
                 prev.composer
             }
+            if (sameScope) {
+                nextComposerForPublish = nextComposer
+            }
             if (toast != null) prev.copy(composer = nextComposer, toastMessage = toast)
             else prev.copy(composer = nextComposer)
         }
+        publishLiveComposerDraft(
+            hostId = hostId,
+            agentId = if (isNewSession) null else agentId,
+            isNewSession = isNewSession,
+            text = "",
+            composer = nextComposerForPublish,
+            immediate = true,
+        )
     }
 
     fun enqueueComposerPrompt() {
         val cur = _state.value
         val hostId = cur.selectedHostId ?: return
-        val draft = cur.composer
-        if (!draft.canSend) return
-        val agentId = cur.selectedAgentId?.takeIf { !cur.isNewSessionMode } ?: run {
+        if (cur.isNewSessionMode || cur.selectedAgentId == null) {
             submitComposerPrompt()
             return
         }
+        val agentId = cur.selectedAgentId
+        // Re-verify active scope matches before reading composer state
+        val verified = _state.value
+        if (verified.selectedHostId != hostId || verified.isNewSessionMode || verified.selectedAgentId != agentId) {
+            return
+        }
+        val draft = verified.composer
+        if (draft.isStagingAttachment || !draft.canSend) return
         if (!isDispatchingPrompt.compareAndSet(false, true)) return
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val preview = composePromptViaCore(
                     hostId = hostId,
-                    activeCwd = cur.activeCwd,
-                    provider = cur.activeAgent?.provider ?: draft.provider,
-                    gitReview = cur.gitReview,
-                    gitStagedMode = cur.gitStagedMode,
-                    terminalScreen = cur.terminalScreen,
+                    activeCwd = verified.activeCwd,
+                    provider = verified.activeAgent?.provider ?: draft.provider,
+                    gitReview = verified.gitReview,
+                    gitStagedMode = verified.gitStagedMode,
+                    terminalScreen = verified.terminalScreen,
                     text = draft.text,
                     mentionedFiles = draft.mentionedFiles,
                     stagedAttachments = draft.stagedAttachments,
@@ -2930,13 +3293,13 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 ) ?: return@launch
                 if (preview.isEmpty) return@launch
                 if (preview.isBtw) {
-                    clearSubmittedDraftIfUnchanged(draft, clearAttachments = false)
+                    clearDraftForScope(hostId, agentId, false, draft, clearAttachments = false)
                     requestSheet("btw")
                     preview.btwQuestion?.trim()?.takeIf { it.isNotEmpty() }?.let { submitSideQuestion(it) }
                     return@launch
                 }
                 preview.fastModeAction?.let { action ->
-                    clearSubmittedDraftIfUnchanged(draft, clearAttachments = false)
+                    clearDraftForScope(hostId, agentId, false, draft, clearAttachments = false)
                     when (action) {
                         FfiFastModeSlashAction.TOGGLE -> toggleFastMode()
                         FfiFastModeSlashAction.ENABLE -> setFastMode(true)
@@ -2945,7 +3308,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     return@launch
                 }
                 if (preview.isFork) {
-                    clearSubmittedDraftIfUnchanged(draft, clearAttachments = false)
+                    clearDraftForScope(hostId, agentId, false, draft, clearAttachments = false)
                     forkActiveAgent(
                         worktree = preview.forkWorktree,
                         branch = preview.forkBranch,
@@ -2955,7 +3318,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     return@launch
                 }
                 if (preview.isCompact) {
-                    clearSubmittedDraftIfUnchanged(draft, clearAttachments = false)
+                    clearDraftForScope(hostId, agentId, false, draft, clearAttachments = false)
                     submitSlashCompact(preview.displayPrompt)
                     return@launch
                 }
@@ -2975,42 +3338,22 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 )
 
                 val key = agentQueueKey(hostId, agentId)
-                val useServerQueue = cur.selectedHost?.supportsServerQueue == true
+                val useServerQueue = verified.selectedHost?.supportsServerQueue == true
                 if (!useServerQueue) {
                     runningAgentKeys.add(key)
                 }
 
                 _state.update { prev ->
                     val updatedList = prev.queuedPromptsByAgent[key].orEmpty() + item
-                    val nextComposer = if (prev.composer.text == draft.text && prev.composer.activeSlashCommand == draft.activeSlashCommand) {
-                        prev.composer.copy(
-                            text = "",
-                            mentionedFiles = emptyList(),
-                            stagedAttachments = emptyList(),
-                            inlineMentions = emptyList(),
-                            includeGitDiff = false,
-                            includeStagedDiff = false,
-                            includeTerminal = false,
-                            activeSlashCommand = null,
-                            quotedSnippets = emptyList(),
-                        )
-                    } else {
-                        prev.composer
-                    }
-                    prev.copy(
-                        queuedPromptsByAgent = prev.queuedPromptsByAgent + (key to updatedList),
-                        composer = nextComposer,
-                        toastMessage = "Queued next prompt",
-                    )
+                    prev.copy(queuedPromptsByAgent = prev.queuedPromptsByAgent + (key to updatedList))
                 }
-                val curAfter = _state.value
-                publishLiveComposerDraft(
+                clearDraftForScope(
                     hostId = hostId,
                     agentId = agentId,
                     isNewSession = false,
-                    text = curAfter.composer.text,
-                    composer = curAfter.composer,
-                    immediate = true,
+                    draftSnapshot = draft,
+                    clearAttachments = true,
+                    toast = "Queued next prompt",
                 )
 
                 if (useServerQueue) {
@@ -3058,8 +3401,14 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         val hostId = cur.selectedHostId ?: return
         val agentId = cur.selectedAgentId?.takeIf { !cur.isNewSessionMode } ?: return
         val key = agentQueueKey(hostId, agentId)
+        val scopeKey = composerScopeKey(hostId, agentId, false)
         val useServerQueue = cur.selectedHost?.supportsServerQueue == true
         val target = cur.activeQueuedPrompts.firstOrNull { it.id == itemId } ?: return
+        if (scopeKey != null) {
+            if (target.text.isEmpty()) composerDraftsByScope.remove(scopeKey)
+            else composerDraftsByScope[scopeKey] = target.text
+        }
+        var publishedComposer: ComposerDraftState? = null
         _state.update { prev ->
             val remaining = prev.queuedPromptsByAgent[key].orEmpty().filterNot { it.id == itemId }
             val nextMap = if (remaining.isEmpty()) {
@@ -3067,9 +3416,9 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             } else {
                 prev.queuedPromptsByAgent + (key to remaining)
             }
-            prev.copy(
-                queuedPromptsByAgent = nextMap,
-                composer = prev.composer.copy(
+            val sameScope = prev.selectedHostId == hostId && !prev.isNewSessionMode && prev.selectedAgentId == agentId
+            val nextComposer = if (sameScope) {
+                prev.composer.copy(
                     text = target.text,
                     mentionedFiles = target.mentionedFiles,
                     stagedAttachments = target.stagedAttachments,
@@ -3079,18 +3428,36 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     includeTerminal = target.includeTerminal,
                     activeSlashCommand = target.activeSlashCommand,
                     quotedSnippets = target.quotedSnippets,
-                ),
+                )
+            } else {
+                prev.composer
+            }
+            if (sameScope) {
+                publishedComposer = nextComposer
+            }
+            prev.copy(
+                queuedPromptsByAgent = nextMap,
+                composer = nextComposer,
             )
         }
-        val updatedComposer = _state.value.composer
-        publishLiveComposerDraft(
-            hostId = hostId,
-            agentId = agentId,
-            isNewSession = false,
-            text = target.text,
-            composer = updatedComposer,
-            immediate = true,
-        )
+        if (target.text.isEmpty()) {
+            clearDraftForScope(
+                hostId = hostId,
+                agentId = agentId,
+                isNewSession = false,
+                draftSnapshot = publishedComposer ?: cur.composer.copy(text = ""),
+                clearAttachments = false,
+            )
+        } else {
+            publishLiveComposerDraft(
+                hostId = hostId,
+                agentId = agentId,
+                isNewSession = false,
+                text = target.text,
+                composer = publishedComposer ?: cur.composer.copy(text = target.text),
+                immediate = true,
+            )
+        }
         if (useServerQueue) {
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching { core?.removeQueuedPrompt(hostId, agentId, itemId) }
@@ -3130,8 +3497,22 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         if (!drainingAgentKeys.add(key)) return
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                val cur = _state.value
+                val detail = cur.hostDetail?.takeIf { it.host.hostId == hostId }
+                    ?: runCatching { core?.hostDetail(hostId) }.getOrNull()
+                val targetAgent = detail?.agents?.firstOrNull { it.agentId == agentId }
+                if (targetAgent != null && (
+                        targetAgent.isForegroundRunning() ||
+                            targetAgent.isAwaitingPermission ||
+                            targetAgent.isBackgroundWaiting() ||
+                            targetAgent.hasArmedTimers
+                        )
+                ) {
+                    return@launch
+                }
                 var popped: QueuedPromptItem? = null
                 _state.update { prev ->
+                    popped = null
                     val currentQueue = prev.queuedPromptsByAgent[key].orEmpty()
                     if (currentQueue.isEmpty()) {
                         prev
@@ -3160,26 +3541,52 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         return trimmed.length == command.length || trimmed[command.length].isWhitespace()
     }
 
+    private fun restorePoppedQueuedPrompt(key: String, item: QueuedPromptItem) {
+        _state.update { prev ->
+            val existing = prev.queuedPromptsByAgent[key].orEmpty()
+            if (existing.any { it.id == item.id }) {
+                prev
+            } else {
+                prev.copy(
+                    queuedPromptsByAgent = prev.queuedPromptsByAgent + (key to (listOf(item) + existing))
+                )
+            }
+        }
+    }
+
     private fun dispatchQueuedPromptItem(hostId: String, agentId: String, item: QueuedPromptItem) {
         val cur = _state.value
         val key = agentQueueKey(hostId, agentId)
+        val detailForHost = cur.hostDetail?.takeIf { it.host.hostId == hostId }
+            ?: runCatching { core?.hostDetail(hostId) }.getOrNull()
+        val targetAgent = detailForHost?.agents?.firstOrNull { it.agentId == agentId }
+            ?: cur.agentStage?.takeIf { it.hostId == hostId }?.agent?.takeIf { it.agentId == agentId }
+        val targetCwd = targetAgent?.cwd?.takeIf { it.isNotBlank() }
+            ?: cur.activeCwd.takeIf { cur.selectedHostId == hostId && it.isNotBlank() }
+            ?: "~"
+        val targetProvider = targetAgent?.provider
+            ?: cur.activeAgent?.takeIf { cur.selectedHostId == hostId && it.agentId == agentId }?.provider
+            ?: cur.composer.provider
+
         val needsGitDiff = item.activeSlashCommand.equals("/review", ignoreCase = true) ||
             matchesLeadingSlashCommand(item.text, "/review") ||
             item.includeGitDiff || item.includeStagedDiff ||
             item.inlineMentions.any { it.kind == "git_diff" && item.text.contains(it.token) }
-        var effectiveReview = cur.gitReview
-        if (needsGitDiff && (effectiveReview == null || !OrbitFormatters.pathsEquivalent(effectiveReview.cwd, cur.activeCwd))) {
-            runCatching { core?.fetchGitStatus(hostId, cur.activeCwd) }
-            runCatching { core?.fetchGitDiff(hostId, cur.activeCwd, null, item.includeStagedDiff || cur.gitStagedMode) }
-            effectiveReview = runCatching { core?.gitReview(hostId, cur.activeCwd, null) }.getOrNull() ?: effectiveReview
+        var effectiveReview = cur.gitReview?.takeIf {
+            cur.selectedHostId == hostId && OrbitFormatters.pathsEquivalent(it.cwd, targetCwd)
+        }
+        if (needsGitDiff && effectiveReview == null) {
+            runCatching { core?.fetchGitStatus(hostId, targetCwd) }
+            runCatching { core?.fetchGitDiff(hostId, targetCwd, null, item.includeStagedDiff || cur.gitStagedMode) }
+            effectiveReview = runCatching { core?.gitReview(hostId, targetCwd, null) }.getOrNull() ?: effectiveReview
         }
         val composed = composePromptViaCore(
             hostId = hostId,
-            activeCwd = cur.activeCwd,
-            provider = cur.activeAgent?.provider ?: cur.composer.provider,
+            activeCwd = targetCwd,
+            provider = targetProvider,
             gitReview = effectiveReview,
             gitStagedMode = cur.gitStagedMode,
-            terminalScreen = cur.terminalScreen,
+            terminalScreen = cur.terminalScreen?.takeIf { cur.selectedHostId == hostId },
             text = item.text,
             mentionedFiles = item.mentionedFiles,
             stagedAttachments = item.stagedAttachments,
@@ -3189,21 +3596,28 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             includeTerminal = item.includeTerminal,
             activeSlashCommand = item.activeSlashCommand,
             quotedSnippets = item.quotedSnippets,
-        ) ?: return
+        )
+        if (composed == null) {
+            restorePoppedQueuedPrompt(key, item)
+            return
+        }
         if (composed.isEmpty || composed.isBtw) return
         try {
             runningAgentKeys.add(key)
-            core?.sendPromptWithMeta(
+            val activeCore = core ?: throw IllegalStateException("Orbit core is not ready")
+            activeCore.sendPromptWithMeta(
                 hostId = hostId,
                 agentId = agentId,
                 prompt = composed.wirePrompt,
                 displayPrompt = composed.displayPrompt,
                 badges = composed.badges,
             )
-            if (cur.selectedHostId == hostId && cur.selectedAgentId == agentId) {
+            if (_state.value.selectedHostId == hostId && _state.value.selectedAgentId == agentId) {
                 reloadStageInternal(hostId, agentId)
             }
         } catch (t: Throwable) {
+            runningAgentKeys.remove(key)
+            restorePoppedQueuedPrompt(key, item)
             _state.update { it.copy(lastError = extractErrorMessage(t, "Failed to send queued prompt")) }
         }
     }
@@ -3211,8 +3625,10 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
     fun submitComposerPrompt() {
         val cur = _state.value
         val hostId = cur.selectedHostId ?: return
+        val isNewSession = cur.isNewSessionMode || cur.selectedAgentId == null
+        val sourceAgentId = cur.selectedAgentId?.takeIf { !cur.isNewSessionMode }
         val draft = cur.composer
-        if (!draft.canSend) return
+        if (draft.isStagingAttachment || !draft.canSend) return
         if (!isDispatchingPrompt.compareAndSet(false, true)) return
 
         viewModelScope.launch(Dispatchers.IO) {
@@ -3236,13 +3652,13 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                 ) ?: return@launch
                 if (preview.isEmpty) return@launch
                 if (preview.isBtw) {
-                    clearSubmittedDraftIfUnchanged(draft, clearAttachments = false)
+                    clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
                     requestSheet("btw")
                     preview.btwQuestion?.trim()?.takeIf { it.isNotEmpty() }?.let { submitSideQuestion(it) }
                     return@launch
                 }
                 preview.fastModeAction?.let { action ->
-                    clearSubmittedDraftIfUnchanged(draft, clearAttachments = false)
+                    clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
                     when (action) {
                         FfiFastModeSlashAction.TOGGLE -> toggleFastMode()
                         FfiFastModeSlashAction.ENABLE -> setFastMode(true)
@@ -3251,7 +3667,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     return@launch
                 }
                 if (preview.isFork) {
-                    clearSubmittedDraftIfUnchanged(draft, clearAttachments = false)
+                    clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
                     forkActiveAgent(
                         worktree = preview.forkWorktree,
                         branch = preview.forkBranch,
@@ -3261,13 +3677,13 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     return@launch
                 }
                 if (preview.isCompact) {
-                    clearSubmittedDraftIfUnchanged(draft, clearAttachments = false)
+                    clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = false)
                     submitSlashCompact(preview.displayPrompt)
                     return@launch
                 }
 
-                // Clear composer text & transient attachments before network dispatch
-                clearSubmittedDraftIfUnchanged(draft, clearAttachments = true)
+                // Clear composer text, per-scope draft map, and synced live draft before network dispatch
+                clearDraftForScope(hostId, sourceAgentId, isNewSession, draft, clearAttachments = true)
 
                 val needsGitDiff = draft.activeSlashCommand.equals("/review", ignoreCase = true) ||
                     matchesLeadingSlashCommand(draft.text, "/review") ||
@@ -3299,8 +3715,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     preview
                 }
 
-                val targetAgentId = cur.selectedAgentId?.takeIf { !cur.isNewSessionMode }
-                if (targetAgentId == null) {
+                if (sourceAgentId == null) {
                     val createdId = core?.createSession(
                         FfiCreateSessionRequest(
                             hostId = hostId,
@@ -3321,38 +3736,50 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     )
                     if (!createdId.isNullOrBlank()) {
                         runningAgentKeys.add(agentQueueKey(hostId, createdId))
-                        _state.update {
-                            it.copy(
-                                selectedAgentId = createdId,
-                                isNewSessionMode = false,
-                            )
+                        _state.update { prev ->
+                            if (prev.selectedHostId == hostId && prev.isNewSessionMode) {
+                                prev.copy(
+                                    selectedAgentId = createdId,
+                                    isNewSessionMode = false,
+                                    contextOccupancy = null,
+                                )
+                            } else {
+                                prev
+                            }
                         }
                         runCatching { core?.openAgentTimeline(hostId, createdId) }
-                        reloadHostDetailInternal(hostId)
+                        reloadHostDetailIfSelected(hostId)
                         reloadStageInternal(hostId, createdId)
                     }
                 } else if (cur.isActiveAgentRunning || cur.activeAgent?.isAwaitingPermission == true) {
                     val queueId = "q_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().take(6)}"
                     core?.enqueuePrompt(
                         hostId = hostId,
-                        agentId = targetAgentId,
+                        agentId = sourceAgentId,
                         prompt = composed.wirePrompt,
                         displayPrompt = composed.displayPrompt,
                         badges = composed.badges,
                         queueId = queueId,
                     )
-                    reloadHostDetailInternal(hostId)
-                    reloadStageInternal(hostId, targetAgentId)
+                    reloadHostDetailIfSelected(hostId)
+                    reloadStageInternal(hostId, sourceAgentId)
                 } else {
-                    runningAgentKeys.add(agentQueueKey(hostId, targetAgentId))
-                    core?.sendPromptWithMeta(
-                        hostId = hostId,
-                        agentId = targetAgentId,
-                        prompt = composed.wirePrompt,
-                        displayPrompt = composed.displayPrompt,
-                        badges = composed.badges,
-                    )
-                    reloadStageInternal(hostId, targetAgentId)
+                    val qKey = agentQueueKey(hostId, sourceAgentId)
+                    runningAgentKeys.add(qKey)
+                    try {
+                        val activeCore = core ?: throw IllegalStateException("Orbit core is not ready")
+                        activeCore.sendPromptWithMeta(
+                            hostId = hostId,
+                            agentId = sourceAgentId,
+                            prompt = composed.wirePrompt,
+                            displayPrompt = composed.displayPrompt,
+                            badges = composed.badges,
+                        )
+                    } catch (sendErr: Throwable) {
+                        runningAgentKeys.remove(qKey)
+                        throw sendErr
+                    }
+                    reloadStageInternal(hostId, sourceAgentId)
                 }
             } catch (t: Throwable) {
                 _state.update { it.copy(lastError = extractErrorMessage(t, "Failed to send prompt")) }
@@ -3368,6 +3795,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         val agentId = cur.selectedAgentId ?: return
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { core?.interruptAgent(hostId, agentId) }
+            reloadStageInternal(hostId, agentId)
+            reloadHostDetailIfSelected(hostId)
         }
     }
 
@@ -3601,12 +4030,137 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         }
     }
 
+    private fun syncContextOccupancyPolling() {
+        val cur = _state.value
+        val validAgentId = cur.selectedAgentId?.takeIf { !cur.isNewSessionMode && !it.startsWith("opt_") }
+        val shouldPoll = cur.selectedHostId != null &&
+            validAgentId != null &&
+            !cur.isActiveAgentPersonalAgent &&
+            cur.isActiveAgentRunning
+        if (!shouldPoll) {
+            contextOccupancyPollJob?.cancel()
+            contextOccupancyPollJob = null
+            return
+        }
+        if (contextOccupancyPollJob?.isActive == true) return
+        contextOccupancyPollJob = viewModelScope.launch(Dispatchers.IO) {
+            while (true) {
+                delay(10_000L)
+                val snap = _state.value
+                val aid = snap.selectedAgentId?.takeIf { !snap.isNewSessionMode && !it.startsWith("opt_") }
+                if (snap.selectedHostId == null || aid == null || snap.isActiveAgentPersonalAgent || !snap.isActiveAgentRunning) {
+                    break
+                }
+                refreshContextOccupancy(force = true)
+            }
+        }
+    }
+
+    private fun observeContextOccupancySignals() {
+        syncContextOccupancyPolling()
+        val cur = _state.value
+        val hostId = cur.selectedHostId
+        val agentId = cur.selectedAgentId?.takeIf { !cur.isNewSessionMode && !it.startsWith("opt_") }
+        if (hostId == null || agentId == null || cur.isActiveAgentPersonalAgent) {
+            lastObservedOccupancyScopeKey = null
+            lastObservedOccupancySeq = 0uL
+            lastObservedOccupancyRunning = false
+            return
+        }
+        val scopeKey = "$hostId::$agentId"
+        val stageSeq = cur.agentStage
+            ?.takeIf { it.hostId == hostId && it.agent?.agentId == agentId }
+            ?.latestSeq
+            ?: 0uL
+        val latestSeq = maxOf(cur.activeAgent?.latestSeq ?: 0uL, stageSeq)
+        val running = cur.isActiveAgentRunning
+
+        val prevScope = lastObservedOccupancyScopeKey
+        val prevSeq = lastObservedOccupancySeq
+        val prevRunning = lastObservedOccupancyRunning
+        lastObservedOccupancyScopeKey = scopeKey
+        lastObservedOccupancySeq = latestSeq
+        lastObservedOccupancyRunning = running
+
+        val scopeChanged = scopeKey != prevScope
+        val settled = !scopeChanged && prevRunning && !running
+        val seqChanged = !scopeChanged && latestSeq != prevSeq
+        when {
+            scopeChanged || settled -> refreshContextOccupancy(force = true)
+            seqChanged -> refreshContextOccupancy(force = !running)
+        }
+    }
+
+    fun refreshContextOccupancy(force: Boolean = false) {
+        val cur = _state.value
+        val hostId = cur.selectedHostId ?: return
+        val agentId = cur.selectedAgentId?.takeIf { !cur.isNewSessionMode } ?: return
+        if (agentId.startsWith("opt_") || cur.isActiveAgentPersonalAgent) return
+        val nowMs = SystemClock.elapsedRealtime()
+        if (!force && (nowMs - lastContextOccupancyFetchMs) < 4_000L && cur.contextOccupancy?.agentId == agentId) {
+            return
+        }
+        lastContextOccupancyFetchMs = nowMs
+        val gen = contextOccupancyGeneration.incrementAndGet()
+        viewModelScope.launch(Dispatchers.IO) {
+            val activeCore = core ?: return@launch
+            val breakdown = runCatching {
+                activeCore.getContextOccupancy(hostId, agentId)
+            }.getOrNull() ?: return@launch
+            if (contextOccupancyGeneration.get() != gen) return@launch
+            _state.update { prev ->
+                if (prev.selectedHostId != hostId || prev.isNewSessionMode || prev.selectedAgentId != agentId) {
+                    prev
+                } else {
+                    prev.copy(contextOccupancy = breakdown)
+                }
+            }
+        }
+    }
+
+    fun setUsageInsightsDays(days: UInt) {
+        val normalized = if (days <= 7u) 7u else 30u
+        _state.update { it.copy(usageInsightsDays = normalized) }
+        refreshUsageInsights(normalized)
+    }
+
+    fun refreshUsageInsights(daysOverride: UInt? = null) {
+        val cur = _state.value
+        val hostId = cur.selectedHostId ?: return
+        val days = daysOverride ?: cur.usageInsightsDays
+        val gen = usageInsightsGeneration.incrementAndGet()
+        viewModelScope.launch(Dispatchers.IO) {
+            refreshUsageInsightsInternal(hostId, days, gen)
+        }
+    }
+
+    private fun refreshUsageInsightsInternal(
+        hostId: String,
+        days: UInt,
+        gen: Long = usageInsightsGeneration.incrementAndGet(),
+    ) {
+        val activeCore = core ?: return
+        val snapshot = runCatching { activeCore.getUsageInsights(hostId, days) }.getOrNull() ?: return
+        if (usageInsightsGeneration.get() != gen) return
+        _state.update { prev ->
+            if (prev.selectedHostId != hostId || prev.usageInsightsDays != days) {
+                prev
+            } else {
+                prev.copy(usageInsights = snapshot)
+            }
+        }
+    }
+
     fun refreshQuotasAndModels(forceModels: Boolean = false) {
-        val hostId = _state.value.selectedHostId ?: return
+        val cur = _state.value
+        val hostId = cur.selectedHostId ?: return
+        val days = cur.usageInsightsDays
+        val usageGen = usageInsightsGeneration.incrementAndGet()
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { core?.refreshQuotas(hostId) }
             runCatching { core?.refreshProviderModels(hostId, forceModels) }
-            reloadHostDetailInternal(hostId)
+            refreshUsageInsightsInternal(hostId, days, usageGen)
+            reloadHostDetailIfSelected(hostId)
         }
     }
 
@@ -4353,11 +4907,33 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
 
     fun deleteAgentPermanently(agentId: String) {
         val hostId = _state.value.selectedHostId ?: return
+        val qKey = agentQueueKey(hostId, agentId)
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val activeCore = core ?: throw IllegalStateException("Orbit core not ready")
                 activeCore.deleteAgent(hostId, agentId)
             }.onSuccess {
+                runningAgentKeys.remove(qKey)
+                notifiedApprovalAgentKeys.remove(qKey)
+                drainingAgentKeys.remove(qKey)
+                composerDraftsByScope.remove("$hostId::$agentId")
+                _state.update { prev ->
+                    val cleanedQueues = prev.queuedPromptsByAgent - qKey
+                    if (prev.selectedHostId == hostId && prev.selectedAgentId == agentId) {
+                        contextOccupancyGeneration.incrementAndGet()
+                        contextOccupancyPollJob?.cancel()
+                        contextOccupancyPollJob = null
+                        prev.copy(
+                            selectedAgentId = null,
+                            isNewSessionMode = true,
+                            agentStage = null,
+                            contextOccupancy = null,
+                            queuedPromptsByAgent = cleanedQueues,
+                        )
+                    } else {
+                        prev.copy(queuedPromptsByAgent = cleanedQueues)
+                    }
+                }
                 reloadHostDetailIfSelected(hostId)
                 postToast("Session deleted")
             }.onFailure { t ->
@@ -5096,6 +5672,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             runCatching { core?.interruptAgentAndContinue(hostId, agentId) }
                 .onSuccess {
                     reloadStageInternal(hostId, agentId)
+                    reloadHostDetailIfSelected(hostId)
                     postToast("Interrupted & delivering queued message")
                 }
                 .onFailure { t ->
@@ -5600,6 +6177,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
     override fun onCleared() {
         terminalInput.close()
         cloudSyncPollJob?.cancel()
+        contextOccupancyPollJob?.cancel()
         OrbitFirebaseMessagingBridge.detachTokenListener()
         networkObserver.stop()
         runCatching { core?.close() }

@@ -25,6 +25,10 @@
       "value": "Close %s"
     },
     {
+      "name": "a11y_context_occupancy",
+      "value": "Context window %d%% used"
+    },
+    {
       "name": "a11y_exec_env_local",
       "value": "Execution environment: Local"
     },
@@ -39,6 +43,10 @@
     {
       "name": "a11y_fast_mode_on",
       "value": "Fast mode on"
+    },
+    {
+      "name": "a11y_hide_line_numbers",
+      "value": "Hide line numbers"
     },
     {
       "name": "a11y_move_queued_prompt_down",
@@ -79,6 +87,18 @@
     {
       "name": "a11y_scroll_latest_streaming",
       "value": "Scroll to latest streaming output"
+    },
+    {
+      "name": "a11y_show_line_numbers",
+      "value": "Show line numbers"
+    },
+    {
+      "name": "a11y_stage_host",
+      "value": "Host: %s"
+    },
+    {
+      "name": "a11y_stage_project",
+      "value": "Project: %s"
     },
     {
       "name": "a11y_stop_agent",
@@ -1553,6 +1573,10 @@
       "value": "While you were away: %d decisions handled"
     },
     {
+      "name": "code_block_line_count",
+      "value": "%d lines"
+    },
+    {
       "name": "common_actionFailed",
       "value": "Action failed. Please try again."
     },
@@ -1847,6 +1871,70 @@
     {
       "name": "conn_state_ssh_tunnel",
       "value": "SSH Tunnel"
+    },
+    {
+      "name": "context_compact_failed_toast",
+      "value": "Context compaction failed"
+    },
+    {
+      "name": "context_compact_resolve_approval_toast",
+      "value": "Resolve pending approval before compacting context"
+    },
+    {
+      "name": "context_compacting_toast",
+      "value": "Compacting context…"
+    },
+    {
+      "name": "context_occupancy_compact",
+      "value": "/compact Context"
+    },
+    {
+      "name": "context_occupancy_compact_now",
+      "value": "/compact Context Now"
+    },
+    {
+      "name": "context_occupancy_compacting",
+      "value": "Compacting…"
+    },
+    {
+      "name": "context_occupancy_title",
+      "value": "Context window"
+    },
+    {
+      "name": "context_occupancy_tokens_ratio",
+      "value": "%1$s / %2$s tokens"
+    },
+    {
+      "name": "context_seg_free",
+      "value": "Free"
+    },
+    {
+      "name": "context_seg_history",
+      "value": "History"
+    },
+    {
+      "name": "context_seg_instructions",
+      "value": "Instructions"
+    },
+    {
+      "name": "context_seg_reasoning",
+      "value": "Reasoning"
+    },
+    {
+      "name": "context_seg_rules",
+      "value": "Rules"
+    },
+    {
+      "name": "context_seg_skills",
+      "value": "Skills"
+    },
+    {
+      "name": "context_seg_system_tools",
+      "value": "System & tools"
+    },
+    {
+      "name": "context_seg_tool_outputs",
+      "value": "Tool outputs"
     },
     {
       "name": "decision_custom_answer_placeholder",
@@ -2615,6 +2703,10 @@
     {
       "name": "math_block_label",
       "value": "Formula"
+    },
+    {
+      "name": "math_complex_formula",
+      "value": "Complex formula"
     },
     {
       "name": "model_picker_refresh_a11y",
@@ -4557,8 +4649,16 @@
       "value": "%d timer armed"
     },
     {
+      "name": "stage_browse_directories",
+      "value": "Browse Directories…"
+    },
+    {
       "name": "stage_context_compacted",
       "value": "Context compacted"
+    },
+    {
+      "name": "stage_copied_link",
+      "value": "Copied link"
     },
     {
       "name": "stage_copied_prompt",
@@ -4583,6 +4683,22 @@
     {
       "name": "stage_delivery_settled",
       "value": "Settled"
+    },
+    {
+      "name": "stage_discover_local_daemon",
+      "value": "Discover Local Daemon"
+    },
+    {
+      "name": "stage_exec_env_header",
+      "value": "Execution Environment"
+    },
+    {
+      "name": "stage_exec_env_local_hint",
+      "value": "Current directory"
+    },
+    {
+      "name": "stage_exec_env_worktree_hint",
+      "value": "Isolated git worktree"
     },
     {
       "name": "stage_failed_count_suffix",
@@ -4755,6 +4871,10 @@
     {
       "name": "stage_working",
       "value": "Working…"
+    },
+    {
+      "name": "stage_worktree_from_branch",
+      "value": "Worktree from %s"
     },
     {
       "name": "store_failedRenameProject",

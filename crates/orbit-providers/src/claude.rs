@@ -721,6 +721,7 @@ struct SuspendedClaudeLiveTurn {
     streamed_blocks: HashMap<u64, (String, String)>,
     emitted_text_in_turn: bool,
     last_call_prompt_tokens: Option<u64>,
+    root_turn_model: Option<String>,
 }
 
 fn hydrate_reattached_claude_bg_tasks(
@@ -1062,6 +1063,12 @@ async fn run_claude_actor(
 ) {
     let mut emitted_session_init = false;
     let mut emitted_model_known = cfg.model.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let mut session_model: Option<String> = cfg
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     if !forked_natively {
         let _ = evt_tx
             .send(DriverEvent::SessionInitialized {
@@ -1147,6 +1154,7 @@ async fn run_claude_actor(
         }
     }
     let mut last_call_prompt_tokens: Option<u64> = None;
+    let mut root_turn_model: Option<String> = None;
     let mut tool_cache: HashMap<String, ToolCallDetail> = HashMap::new();
     let mut managed_dispatches = HashSet::new();
     let mut pending_perms: HashMap<String, PendingClaudePerm> = HashMap::new();
@@ -1351,6 +1359,7 @@ async fn run_claude_actor(
             streamed_blocks.clear();
             emitted_text_in_turn = false;
             last_call_prompt_tokens = None;
+            root_turn_model = None;
             emit_turn_activated(&evt_tx, &already.turn_id, already.message_id).await;
             let _ = evt_tx
                 .send(DriverEvent::StatusChanged(AgentStatus::Running {
@@ -1408,6 +1417,7 @@ async fn run_claude_actor(
             streamed_blocks.clear();
             emitted_text_in_turn = false;
             last_call_prompt_tokens = None;
+            root_turn_model = None;
             emit_turn_activated(&evt_tx, &next_q.turn_id, next_q.message_id).await;
             let _ = evt_tx
                 .send(DriverEvent::StatusChanged(AgentStatus::Running {
@@ -1452,6 +1462,7 @@ async fn run_claude_actor(
                             }),
                             "model" if !tv.is_empty() => {
                                 emitted_model_known = true;
+                                session_model = Some(tv.to_string());
                                 None
                             }
                             "fast_mode" => {
@@ -1477,6 +1488,7 @@ async fn run_claude_actor(
                 streamed_blocks = suspended.streamed_blocks;
                 emitted_text_in_turn = suspended.emitted_text_in_turn;
                 last_call_prompt_tokens = suspended.last_call_prompt_tokens;
+                root_turn_model = suspended.root_turn_model;
                 emit_turn_activated(&evt_tx, &suspended.turn_id, None).await;
             }
             if boot_deferred_drain_pending {
@@ -1529,6 +1541,7 @@ async fn run_claude_actor(
                     streamed_blocks.clear();
                     emitted_text_in_turn = false;
                     last_call_prompt_tokens = None;
+                    root_turn_model = None;
                     emit_turn_activated(&evt_tx, &next_q.turn_id, next_q.message_id).await;
                     let _ = evt_tx
                         .send(DriverEvent::StatusChanged(AgentStatus::Running {
@@ -1814,6 +1827,7 @@ async fn run_claude_actor(
                                     streamed_blocks.clear();
                                     emitted_text_in_turn = false;
                                     last_call_prompt_tokens = None;
+                                    root_turn_model = None;
                                     emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
                                     let _ = evt_tx
                                         .send(DriverEvent::StatusChanged(AgentStatus::Running {
@@ -2228,6 +2242,7 @@ async fn run_claude_actor(
                         streamed_blocks.clear();
                         emitted_text_in_turn = false;
                         last_call_prompt_tokens = None;
+                        root_turn_model = None;
                         if let Some(ref receipt) = delivery_receipt {
                             receipt
                                 .acknowledge_on(message_id, &evt_tx, &turn_id)
@@ -2370,6 +2385,7 @@ async fn run_claude_actor(
                             streamed_blocks.clear();
                             emitted_text_in_turn = false;
                             last_call_prompt_tokens = None;
+                            root_turn_model = None;
                             emit_turn_activated(&evt_tx, &next_q.turn_id, next_q.message_id).await;
                             let _ = evt_tx
                                 .send(DriverEvent::StatusChanged(AgentStatus::Running {
@@ -2708,6 +2724,7 @@ async fn run_claude_actor(
                                     streamed_blocks.clear();
                                     emitted_text_in_turn = false;
                                     last_call_prompt_tokens = None;
+                                    root_turn_model = None;
                                     emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
                                     let _ = evt_tx
                                         .send(DriverEvent::StatusChanged(AgentStatus::Running {
@@ -2916,6 +2933,7 @@ async fn run_claude_actor(
                                     streamed_blocks.clear();
                                     emitted_text_in_turn = false;
                                     last_call_prompt_tokens = None;
+                                    root_turn_model = None;
                                     emit_turn_activated(&evt_tx, &u.turn_id, u.message_id).await;
                                     let _ = evt_tx
                                         .send(DriverEvent::StatusChanged(AgentStatus::Running {
@@ -3152,7 +3170,7 @@ async fn run_claude_actor(
                             last_seen_frame_seq = last_seen_frame_seq.max(seq);
                             crate::driver::emit_shim_frame_begin(&evt_tx, seq).await;
                         }
-                        if let Some(switched) = reattach_router
+                                if let Some(switched) = reattach_router
                             .take_turn_for_frame(pending_frame_boundary, active_turn_id.as_deref())
                         {
                             let already = switched.prompt;
@@ -3166,6 +3184,7 @@ async fn run_claude_actor(
                                         streamed_blocks: std::mem::take(&mut streamed_blocks),
                                         emitted_text_in_turn,
                                         last_call_prompt_tokens: last_call_prompt_tokens.take(),
+                                        root_turn_model: root_turn_model.take(),
                                     });
                                 }
                                 bg_wait_turn_id = None;
@@ -3176,6 +3195,7 @@ async fn run_claude_actor(
                                 streamed_blocks.clear();
                                 emitted_text_in_turn = false;
                                 last_call_prompt_tokens = None;
+                                root_turn_model = None;
                                 emit_turn_activated(&evt_tx, &already.turn_id, already.message_id)
                                     .await;
                             } else {
@@ -3196,12 +3216,14 @@ async fn run_claude_actor(
                                     streamed_blocks = suspended.streamed_blocks;
                                     emitted_text_in_turn = suspended.emitted_text_in_turn;
                                     last_call_prompt_tokens = suspended.last_call_prompt_tokens;
+                                    root_turn_model = suspended.root_turn_model;
                                 } else {
                                     active_turn_id = Some(already.turn_id.clone());
                                     active_turn_message_ids = already.message_ids;
                                     streamed_blocks.clear();
                                     emitted_text_in_turn = false;
                                     last_call_prompt_tokens = None;
+                                    root_turn_model = None;
                                 }
                                 emit_turn_activated(&evt_tx, &already.turn_id, already.message_id)
                                     .await;
@@ -3256,6 +3278,12 @@ async fn run_claude_actor(
                                                         forked_natively = false;
                                                         session_id = fresh_id;
                                                         emitted_session_init = true;
+                                                        session_model = cfg
+                                                            .model
+                                                            .as_deref()
+                                                            .map(str::trim)
+                                                            .filter(|s| !s.is_empty())
+                                                            .map(ToOwned::to_owned);
                                                         inject_handoff_on_next_prompt = true;
                                                         let _ = evt_tx
                                                             .send(DriverEvent::SessionInitialized {
@@ -3359,8 +3387,9 @@ async fn run_claude_actor(
                                                     session_id = sid.to_string();
                                                     emitted_session_init = true;
                                                     pending_fork_first_prompt = None;
-                                                    if model.is_some() {
+                                                    if let Some(ref m) = model {
                                                         emitted_model_known = true;
+                                                        session_model = Some(m.clone());
                                                     }
                                                     let _ = evt_tx
                                                         .send(DriverEvent::SessionInitialized {
@@ -3607,6 +3636,13 @@ async fn run_claude_actor(
                                                 message,
                                             })
                                             .await;
+                                        last_call_prompt_tokens = None;
+                                        let _ = evt_tx
+                                            .send(DriverEvent::ContextTelemetry {
+                                                prompt_tokens: 0,
+                                                context_window_tokens: None,
+                                            })
+                                            .await;
                                     }
                                     _ => {}
                                 }
@@ -3624,6 +3660,7 @@ async fn run_claude_actor(
                                     streamed_blocks.clear();
                                     emitted_text_in_turn = false;
                                     last_call_prompt_tokens = None;
+                                    root_turn_model = None;
                                     let _ = evt_tx
                                         .send(DriverEvent::StatusChanged(
                                             AgentStatus::AutonomousWakeup {
@@ -3762,6 +3799,7 @@ async fn run_claude_actor(
                                     streamed_blocks.clear();
                                     emitted_text_in_turn = false;
                                     last_call_prompt_tokens = None;
+                                    root_turn_model = None;
                                     let _ = evt_tx
                                         .send(DriverEvent::StatusChanged(
                                             AgentStatus::AutonomousWakeup {
@@ -3771,8 +3809,23 @@ async fn run_claude_actor(
                                         ))
                                         .await;
                                 }
+                                if val.get("parent_tool_use_id").is_none_or(Value::is_null)
+                                    && let Some(m) = val
+                                        .pointer("/message/model")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                {
+                                    root_turn_model = Some(m.to_string());
+                                }
                                 if let Some(call_prompt) = extract_claude_message_prompt_tokens(&val) {
                                     last_call_prompt_tokens = Some(call_prompt);
+                                    let _ = evt_tx
+                                        .send(DriverEvent::ContextTelemetry {
+                                            prompt_tokens: call_prompt,
+                                            context_window_tokens: None,
+                                        })
+                                        .await;
                                 }
                                 let mid = val
                                     .pointer("/message/id")
@@ -4027,6 +4080,7 @@ async fn run_claude_actor(
                                                     }
                                                     ClaudeSettingEffect::Model(m) => {
                                                         emitted_model_known = true;
+                                                        session_model = Some(m.clone());
                                                         applied.model = Some(m);
                                                         None
                                                     }
@@ -4122,6 +4176,7 @@ async fn run_claude_actor(
                                                     }),
                                                 "model" if !tv.is_empty() => {
                                                     emitted_model_known = true;
+                                                    session_model = Some(tv.to_string());
                                                     None
                                                 }
                                                 "fast_mode" => {
@@ -4143,39 +4198,58 @@ async fn run_claude_actor(
                                 let turn_interrupted_for_steer =
                                     std::mem::take(&mut steer_interrupt_sent_for_turn);
                                 let was_user_interrupted = user_interrupted;
+                                let is_err = val
+                                    .get("is_error")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                let subtype = val
+                                    .get("subtype")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("success");
                                 if !active_turn_is_historical_recovery {
                                     pending_perms.clear();
                                     pending_perm_order.clear();
+                                    if was_user_interrupted || turn_interrupted_for_steer || is_err
+                                    {
+                                        let terminal =
+                                            if was_user_interrupted || turn_interrupted_for_steer {
+                                                ProviderSubagentStatus::Canceled
+                                            } else {
+                                                ProviderSubagentStatus::Failed
+                                            };
+                                        let now = Utc::now();
+                                        for desc in declared_tasks.values_mut() {
+                                            if desc.status == ProviderSubagentStatus::Running {
+                                                desc.status = terminal;
+                                                desc.updated_at = now;
+                                                let _ = evt_tx
+                                                    .send(DriverEvent::ProviderSubagentUpsert(
+                                                        desc.clone(),
+                                                    ))
+                                                    .await;
+                                            }
+                                        }
+                                    }
                                 }
                                 let settled_ids = std::mem::take(&mut active_turn_message_ids);
                                 let single_call_prompt = last_call_prompt_tokens.take();
-                                if let Some(usage) = val.get("usage") {
-                                    let input_tokens = usage
-                                        .get("input_tokens")
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0);
-                                    let output_tokens = usage
-                                        .get("output_tokens")
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0);
-                                    let cache_read_tokens = usage
-                                        .get("cache_read_input_tokens")
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0);
-                                    let cache_write_tokens = usage
-                                        .get("cache_creation_input_tokens")
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0);
-                                    if input_tokens > 0
-                                        || output_tokens > 0
-                                        || cache_read_tokens > 0
-                                        || cache_write_tokens > 0
+                                let turn_root_model = root_turn_model.take();
+                                if !active_turn_is_historical_recovery {
+                                    let preferred_root_model = turn_root_model
+                                        .as_deref()
+                                        .or(session_model.as_deref())
+                                        .or(cfg.model.as_deref());
+                                    let (primary_usage, extra_model_usages) =
+                                        extract_claude_result_usages(&val, preferred_root_model);
+                                    if let Some((
+                                        reported_model,
+                                        reported_window,
+                                        input_tokens,
+                                        output_tokens,
+                                        cache_read_tokens,
+                                        cache_write_tokens,
+                                    )) = primary_usage
                                     {
-                                        let reported_model = select_dominant_claude_model(&val);
-                                        let reported_window = extract_claude_model_context_window(
-                                            &val,
-                                            reported_model.as_deref(),
-                                        );
                                         let _ = evt_tx
                                             .send(DriverEvent::TurnUsage {
                                                 input_tokens,
@@ -4187,16 +4261,23 @@ async fn run_claude_actor(
                                                 model: reported_model,
                                             })
                                             .await;
+                                        for (aux_model, aux_in, aux_out, aux_cr, aux_cw) in
+                                            extra_model_usages
+                                        {
+                                            let _ = evt_tx
+                                                .send(DriverEvent::SubagentTurnUsage {
+                                                    subagent_id: format!("model:{aux_model}"),
+                                                    input_tokens: aux_in,
+                                                    output_tokens: aux_out,
+                                                    cache_read_tokens: aux_cr,
+                                                    cache_write_tokens: aux_cw,
+                                                    last_call_prompt_tokens: None,
+                                                    model: Some(aux_model),
+                                                })
+                                                .await;
+                                        }
                                     }
                                 }
-                                let is_err = val
-                                    .get("is_error")
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false);
-                                let subtype = val
-                                    .get("subtype")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("success");
 
                                 if let Some(ref tid) = finished_tid {
                                     emit_prompt_delivery(
@@ -4257,12 +4338,14 @@ async fn run_claude_actor(
                                         streamed_blocks = suspended.streamed_blocks;
                                         emitted_text_in_turn = suspended.emitted_text_in_turn;
                                         last_call_prompt_tokens = suspended.last_call_prompt_tokens;
+                                        root_turn_model = suspended.root_turn_model;
                                     } else {
                                         active_turn_id = Some(already.turn_id.clone());
                                         active_turn_message_ids = already.message_ids;
                                         streamed_blocks.clear();
                                         emitted_text_in_turn = false;
                                         last_call_prompt_tokens = None;
+                                        root_turn_model = None;
                                     }
                                     emit_turn_activated(
                                         &evt_tx,
@@ -4292,6 +4375,7 @@ async fn run_claude_actor(
                                     streamed_blocks = suspended.streamed_blocks;
                                     emitted_text_in_turn = suspended.emitted_text_in_turn;
                                     last_call_prompt_tokens = suspended.last_call_prompt_tokens;
+                                    root_turn_model = suspended.root_turn_model;
                                     emit_turn_activated(&evt_tx, &suspended.turn_id, None).await;
                                 } else if !replay_still_pending
                                     && let Some(next_q) = pending_interrupt_replacement
@@ -4347,6 +4431,7 @@ async fn run_claude_actor(
                                     streamed_blocks.clear();
                                     emitted_text_in_turn = false;
                                     last_call_prompt_tokens = None;
+                                    root_turn_model = None;
                                     emit_turn_activated(
                                         &evt_tx,
                                         &next_q.turn_id,
@@ -4492,6 +4577,7 @@ async fn run_claude_actor(
                         }),
                         "model" if !tv.is_empty() => {
                             emitted_model_known = true;
+                            session_model = Some(tv.to_string());
                             None
                         }
                         "fast_mode" => {
@@ -4743,6 +4829,152 @@ fn extract_claude_message_prompt_tokens(val: &Value) -> Option<u64> {
 
 /// Select the dominant model from Claude Code's `result.modelUsage` map by highest total token volume
 /// (never alphabetical key order, so an Opus turn with a small Haiku helper is priced as Opus).
+type ClaudePrimaryUsage = (Option<String>, Option<u64>, u64, u64, u64, u64);
+type ClaudeAuxModelUsage = (String, u64, u64, u64, u64);
+
+fn parse_claude_usage_quad(v: &Value) -> (u64, u64, u64, u64) {
+    let inp = v
+        .get("inputTokens")
+        .or_else(|| v.get("input_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let out = v
+        .get("outputTokens")
+        .or_else(|| v.get("output_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let cr = v
+        .get("cacheReadInputTokens")
+        .or_else(|| v.get("cache_read_input_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let cw = v
+        .get("cacheCreationInputTokens")
+        .or_else(|| v.get("cache_creation_input_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    (inp, out, cr, cw)
+}
+
+fn strip_claude_1m_suffix(model: &str) -> &str {
+    let trimmed = model.trim();
+    if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case("[1m]") {
+        trimmed[..trimmed.len() - 4].trim()
+    } else {
+        trimmed
+    }
+}
+
+/// Extract primary turn usage + any auxiliary per-model usages (e.g., Haiku/Sonnet subagents)
+/// from a Claude CLI `"result"` frame so multi-model subagent work is never dropped and heavy
+/// subagent runs never overwrite the parent session's root model or context window.
+fn extract_claude_result_usages(
+    val: &Value,
+    preferred_root_model: Option<&str>,
+) -> (Option<ClaudePrimaryUsage>, Vec<ClaudeAuxModelUsage>) {
+    let preferred_clean = preferred_root_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let top_quad = val
+        .get("usage")
+        .map(parse_claude_usage_quad)
+        .unwrap_or((0, 0, 0, 0));
+
+    if let Some(map) = val.get("modelUsage").and_then(|v| v.as_object()) {
+        let mut entries: Vec<(String, (u64, u64, u64, u64))> = map
+            .iter()
+            .filter(|(k, _)| !k.trim().is_empty())
+            .map(|(k, v)| (k.clone(), parse_claude_usage_quad(v)))
+            .filter(|(_, (i, o, cr, cw))| *i > 0 || *o > 0 || *cr > 0 || *cw > 0)
+            .collect();
+        if !entries.is_empty() {
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let preferred_idx = preferred_clean.and_then(|pref| {
+                // 1. Exact case-insensitive match
+                if let Some(idx) = entries
+                    .iter()
+                    .position(|(k, _)| k.trim().eq_ignore_ascii_case(pref))
+                {
+                    return Some(idx);
+                }
+                // 2. Stripped `[1m]` suffix match
+                let pref_base = strip_claude_1m_suffix(pref);
+                if !pref_base.is_empty() {
+                    if let Some(idx) = entries.iter().position(|(k, _)| {
+                        strip_claude_1m_suffix(k).eq_ignore_ascii_case(pref_base)
+                    }) {
+                        return Some(idx);
+                    }
+                    // 3. Family alias fallback (`opus`, `sonnet`, `haiku`)
+                    let pref_lower = pref_base.to_ascii_lowercase();
+                    if matches!(pref_lower.as_str(), "opus" | "sonnet" | "haiku")
+                        && let Some(idx) = entries.iter().position(|(k, _)| {
+                            strip_claude_1m_suffix(k)
+                                .to_ascii_lowercase()
+                                .contains(&pref_lower)
+                        })
+                    {
+                        return Some(idx);
+                    }
+                }
+                None
+            });
+            let dom_idx = preferred_idx
+                .or_else(|| {
+                    let dominant_model = select_dominant_claude_model(val);
+                    dominant_model
+                        .as_deref()
+                        .and_then(|dm| entries.iter().position(|(k, _)| k == dm))
+                })
+                .unwrap_or(0);
+            let (dom_name, mut dom_quad) = entries.remove(dom_idx);
+            let reported_window = extract_claude_model_context_window(val, Some(&dom_name));
+            if entries.is_empty() {
+                dom_quad = (
+                    dom_quad.0.max(top_quad.0),
+                    dom_quad.1.max(top_quad.1),
+                    dom_quad.2.max(top_quad.2),
+                    dom_quad.3.max(top_quad.3),
+                );
+            }
+            let extras = entries
+                .into_iter()
+                .map(|(m, (i, o, cr, cw))| (m, i, o, cr, cw))
+                .collect();
+            return (
+                Some((
+                    Some(dom_name),
+                    reported_window,
+                    dom_quad.0,
+                    dom_quad.1,
+                    dom_quad.2,
+                    dom_quad.3,
+                )),
+                extras,
+            );
+        }
+    }
+
+    let fallback_model = preferred_clean
+        .map(ToOwned::to_owned)
+        .or_else(|| select_dominant_claude_model(val));
+    let reported_window = extract_claude_model_context_window(val, fallback_model.as_deref());
+    if top_quad.0 > 0 || top_quad.1 > 0 || top_quad.2 > 0 || top_quad.3 > 0 {
+        return (
+            Some((
+                fallback_model,
+                reported_window,
+                top_quad.0,
+                top_quad.1,
+                top_quad.2,
+                top_quad.3,
+            )),
+            Vec::new(),
+        );
+    }
+    (None, Vec::new())
+}
+
 fn select_dominant_claude_model(val: &Value) -> Option<String> {
     if let Some(map) = val.get("modelUsage").and_then(|v| v.as_object()) {
         let best = map
@@ -5896,7 +6128,7 @@ async fn probe_claude_initialize_models(executable: &Path) -> Option<ProviderMod
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let rpc_res = tokio::time::timeout(Duration::from_secs(4), async {
-        let mut cmd = tokio::process::Command::new(executable);
+        let mut cmd = crate::headless_tokio_command(executable);
         cmd.args([
             "--output-format",
             "stream-json",
@@ -5962,7 +6194,7 @@ pub async fn probe_claude_models(executable: Option<&Path>) -> ProviderModelCata
         return live;
     }
     let ver = tokio::time::timeout(Duration::from_secs(2), async {
-        let mut cmd = tokio::process::Command::new(exe);
+        let mut cmd = crate::headless_tokio_command(exe);
         cmd.arg("--version")
             .env("NO_COLOR", "1")
             .stdin(std::process::Stdio::null())
@@ -8834,5 +9066,100 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extract_claude_result_usages_splits_multi_model_subagent_tokens() {
+        let result_frame = json!({
+            "type": "result",
+            "usage": {
+                "input_tokens": 3000,
+                "output_tokens": 900,
+                "cache_read_input_tokens": 95000,
+                "cache_creation_input_tokens": 12000
+            },
+            "modelUsage": {
+                "claude-opus-4-6": {
+                    "inputTokens": 3000,
+                    "outputTokens": 900,
+                    "cacheReadInputTokens": 95000,
+                    "cacheCreationInputTokens": 12000,
+                    "contextWindow": 200000
+                },
+                "claude-haiku-4-5-20251001": {
+                    "inputTokens": 4500,
+                    "outputTokens": 1100,
+                    "cacheReadInputTokens": 42000,
+                    "cacheCreationInputTokens": 6000,
+                    "contextWindow": 200000
+                }
+            }
+        });
+
+        let (primary, extras) = extract_claude_result_usages(&result_frame, None);
+        let (dom_model, reported_win, inp, out, cr, cw) = primary.expect("primary usage");
+        assert_eq!(dom_model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(reported_win, Some(200_000));
+        assert_eq!((inp, out, cr, cw), (3_000, 900, 95_000, 12_000));
+
+        assert_eq!(extras.len(), 1);
+        assert_eq!(
+            extras[0],
+            (
+                "claude-haiku-4-5-20251001".to_string(),
+                4_500,
+                1_100,
+                42_000,
+                6_000
+            )
+        );
+    }
+
+    #[test]
+    fn extract_claude_result_usages_prefers_1m_opus_root_over_heavier_haiku_subagents() {
+        let result_frame = json!({
+            "type": "result",
+            "usage": {
+                "input_tokens": 2_200,
+                "output_tokens": 600,
+                "cache_read_input_tokens": 45_000,
+                "cache_creation_input_tokens": 4_000
+            },
+            "modelUsage": {
+                "claude-opus-4-6[1m]": {
+                    "inputTokens": 2_200,
+                    "outputTokens": 600,
+                    "cacheReadInputTokens": 45_000,
+                    "cacheCreationInputTokens": 4_000,
+                    "contextWindow": 1_000_000
+                },
+                "claude-haiku-4-5-20251001": {
+                    "inputTokens": 18_000,
+                    "outputTokens": 5_400,
+                    "cacheReadInputTokens": 320_000,
+                    "cacheCreationInputTokens": 28_000,
+                    "contextWindow": 200_000
+                }
+            }
+        });
+
+        // Root `/message/model` often omits `[1m]`; stripped `[1m]` matching must still select
+        // `claude-opus-4-6[1m]` (1M window) as primary and emit Haiku as `SubagentTurnUsage`.
+        let (primary, extras) =
+            extract_claude_result_usages(&result_frame, Some("claude-opus-4-6"));
+        let (root_model, reported_win, inp, out, cr, cw) = primary.expect("primary usage");
+        assert_eq!(root_model.as_deref(), Some("claude-opus-4-6[1m]"));
+        assert_eq!(reported_win, Some(1_000_000));
+        assert_eq!((inp, out, cr, cw), (2_200, 600, 45_000, 4_000));
+        assert_eq!(
+            extras,
+            vec![(
+                "claude-haiku-4-5-20251001".to_string(),
+                18_000,
+                5_400,
+                320_000,
+                28_000
+            )]
+        );
     }
 }

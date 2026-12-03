@@ -422,7 +422,7 @@ function normalizeContextItem(
     const filename =
       typeof raw.filename === "string" && raw.filename.trim().length > 0
         ? truncateUtf8(raw.filename.trim(), 512)
-        : path.split("/").pop() || "image.png";
+        : path.split(/[\\/]/).pop() || "image.png";
     const sizeBytes =
       typeof raw.sizeBytes === "number" && Number.isFinite(raw.sizeBytes) && raw.sizeBytes >= 0
         ? Math.floor(raw.sizeBytes)

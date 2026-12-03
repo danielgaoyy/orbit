@@ -17,7 +17,8 @@ import {
   OrbitStageTurnModel,
   OrbitTimelineItemModel,
   computeRichBlockContentSig,
-  extractQuotedSourceText
+  extractQuotedSourceText,
+  resolveInlineMathCapsulePiece
 } from '../../../main/ets/model/viewmodels/OrbitStageModels';
 import { projectTurnToStageRows } from '../../../main/ets/model/viewmodels/OrbitStageRows';
 import {
@@ -510,7 +511,8 @@ export default function orbitPr3Test(): void {
         ]
       });
       // List markers are rendered in a separate hanging-indent column outside the quotable text span.
-      expect(listBlk.renderedPlainText).assertEqual('Use  foo α² 公式 ');
+      const listCap = resolveInlineMathCapsulePiece();
+      expect(listBlk.renderedPlainText).assertEqual(`Use  foo α²${listCap}`);
 
       // Math Lightbox emits `<pre class="tex">` once when mathMl is empty (P1-10)
       const emptyMlHtml = buildMathLightboxHtml('x^2 + y^2', '', true);
@@ -989,7 +991,8 @@ export default function orbitPr3Test(): void {
           { text: ' holds.', bold: false, italic: false, strikethrough: false, inline_code: false, link_url: null }
         ]
       });
-      expect(mathPara.renderedPlainText).assertEqual('Matrix  公式  holds.');
+      const mathCap = resolveInlineMathCapsulePiece();
+      expect(mathPara.renderedPlainText).assertEqual(`Matrix ${mathCap} holds.`);
       expect(mathPara.renderedQuoteMappings.length).assertEqual(1);
       const quotedAll = extractQuotedSourceText(
         mathPara.renderedPlainText,
@@ -998,12 +1001,12 @@ export default function orbitPr3Test(): void {
         mathPara.renderedPlainText.length
       );
       expect(quotedAll).assertEqual('Matrix $\\begin{matrix}1&0\\\\0&1\\end{matrix}$ holds.');
-      const capsuleStart = mathPara.renderedPlainText.indexOf(' 公式 ');
+      const capsuleStart = mathPara.renderedPlainText.indexOf(mathCap);
       const quotedOnlyFormula = extractQuotedSourceText(
         mathPara.renderedPlainText,
         mathPara.renderedQuoteMappings,
         capsuleStart,
-        capsuleStart + 4
+        capsuleStart + mathCap.length
       );
       expect(quotedOnlyFormula).assertEqual('$\\begin{matrix}1&0\\\\0&1\\end{matrix}$');
 

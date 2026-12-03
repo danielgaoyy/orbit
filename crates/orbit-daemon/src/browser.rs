@@ -802,6 +802,12 @@ async fn spawn_isolated_browser(
         // Safe Rust since 1.64: isolates browser + renderer helpers in their own process group.
         cmd.process_group(0);
     }
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(
+            crate::platform::WIN_CREATE_NEW_PROCESS_GROUP | crate::platform::WIN_CREATE_NO_WINDOW,
+        );
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,

@@ -19,7 +19,7 @@ public enum OrbitPathLogic {
         return result
     }
 
-    /// Abbreviates `/Users/<name>` or `/home/<name>` prefixes to `~`.
+    /// Abbreviates `/Users/<name>`, `/home/<name>`, or `<Drive>:/Users/<name>` prefixes to `~`.
     public static func compactPath(_ raw: String) -> String {
         let norm = normalizePath(raw)
         guard !norm.isEmpty else { return "" }
@@ -27,6 +27,24 @@ public enum OrbitPathLogic {
         for homePrefix in ["/Users/", "/home/"] {
             if norm.hasPrefix(homePrefix) {
                 let rest = String(norm.dropFirst(homePrefix.count))
+                if let slashIdx = rest.firstIndex(of: "/") {
+                    let tail = String(rest[slashIdx...])
+                    return "~" + tail
+                }
+                if !rest.isEmpty {
+                    return "~"
+                }
+            }
+        }
+
+        let chars = Array(norm)
+        if chars.count >= 9,
+           chars[0].isLetter,
+           chars[1] == ":",
+           chars[2] == "/" {
+            let afterDrive = String(chars.dropFirst(3))
+            if afterDrive.lowercased().hasPrefix("users/") {
+                let rest = String(afterDrive.dropFirst("users/".count))
                 if let slashIdx = rest.firstIndex(of: "/") {
                     let tail = String(rest[slashIdx...])
                     return "~" + tail
@@ -374,14 +392,12 @@ public enum OrbitAgentLogic {
 
     /// True when a status label describes a background-only waiting state (matching Desktop `isAgentBackgroundWaiting`).
     public static func isBackgroundWaitingStatusLabel(_ statusRaw: String?) -> Bool {
-        let normalized = (statusRaw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if normalized.isEmpty { return false }
-        if normalized == "waiting_background"
-            || normalized == "background task"
-            || normalized.hasPrefix("waiting for ") {
+        let lower = (statusRaw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.isEmpty { return false }
+        if lower.hasPrefix("waiting") || lower == "background task" {
             return true
         }
-        return normalized.range(of: #"^running\s*\(.*background task"#, options: [.regularExpression, .caseInsensitive]) != nil
+        return lower.range(of: #"^running\s*\(.*background task"#, options: [.regularExpression, .caseInsensitive]) != nil
     }
 
     /// True only when the agent has an active foreground turn/execution, excluding idle background-waiting states.

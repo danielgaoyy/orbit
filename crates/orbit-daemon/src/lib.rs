@@ -12486,7 +12486,7 @@ impl DaemonRuntime {
             download_and_verify_release_binary(&client, &release_base_url, asset, &tmp_path)
                 .await?;
 
-        let check = tokio::process::Command::new(&tmp_path)
+        let check = crate::platform::headless_tokio_command(&tmp_path)
             .arg("--version")
             .output()
             .await;

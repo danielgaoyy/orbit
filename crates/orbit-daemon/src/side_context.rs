@@ -18,7 +18,6 @@ use orbit_protocol::{
     SideQuestionQuote, TimelineEvent, TimelinePayload, ToolCallDetail, ToolCallStatus,
 };
 use orbit_store::OrbitStore;
-use tokio::process::Command;
 
 pub const MAX_SIDE_FULL_CONTEXT_CHARS: usize = 56_000;
 pub const MAX_SIDE_DELTA_CHARS: usize = 14_000;
@@ -41,7 +40,7 @@ pub async fn capture_workspace_git_brief(cwd: &Path) -> WorkspaceGitBrief {
         return WorkspaceGitBrief::default();
     }
     let fut = async {
-        let out = Command::new("git")
+        let out = crate::platform::headless_tokio_command("git")
             .args(["status", "--porcelain=v1", "--branch"])
             .current_dir(cwd)
             .stdin(Stdio::null())

@@ -10,6 +10,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -30,6 +31,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -75,11 +77,14 @@ import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -92,7 +97,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
@@ -123,11 +130,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.orbit_ffi_uniffi.FfiContextOccupancyBreakdown
+import uniffi.orbit_ffi_uniffi.FfiContextSegment
 import uniffi.orbit_ffi_uniffi.FfiHostDetail
 import uniffi.orbit_ffi_uniffi.FfiMentionCandidate
 import uniffi.orbit_ffi_uniffi.FfiSessionMode
 import uniffi.orbit_ffi_uniffi.FfiSlashCommand
 import java.io.File
+import java.util.Locale
+import kotlin.math.roundToInt
 
 private sealed class AutocompleteTrigger {
     data class Slash(val range: IntRange, val query: String) : AutocompleteTrigger()
@@ -258,6 +269,10 @@ fun OmniComposer(
     onFilterSlashCommands: suspend (String) -> List<FfiSlashCommand> = { emptyList() },
     onRankMentions: suspend (String) -> List<FfiMentionCandidate> = { emptyList() },
     onExecuteSlashCommand: (FfiSlashCommand) -> Unit = {},
+    contextOccupancy: FfiContextOccupancyBreakdown? = null,
+    isPersonalAgent: Boolean = false,
+    onRefreshContextOccupancy: () -> Unit = {},
+    onCompactContext: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = OrbitTheme.colors
@@ -269,6 +284,7 @@ fun OmniComposer(
     var listening by remember { mutableStateOf(false) }
     var plusMenuExpanded by remember { mutableStateOf(false) }
     var modeMenuExpanded by remember { mutableStateOf(false) }
+    var showContextOccupancySheet by remember { mutableStateOf(false) }
     var pendingCameraFile by remember { mutableStateOf<File?>(null) }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -1135,9 +1151,77 @@ fun OmniComposer(
                                 )
                             }
                         }
+
+                        // Compact Context Occupancy Ring Pill (shown on active sessions)
+                        if (!isNewSession && !isPersonalAgent) {
+                            val pct = (contextOccupancy?.occupancyPercent ?: 0.0).coerceIn(0.0, 100.0)
+                            val ringColor = when {
+                                pct >= 90.0 -> colors.dangerRemoved
+                                pct >= 75.0 -> colors.warning
+                                contextOccupancy != null -> colors.primary
+                                else -> colors.fgMuted
+                            }
+                            val occupancyPillShape = RoundedCornerShape(10.dp)
+                            val emphasized = pct >= 75.0
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .height(48.dp)
+                                    .clip(occupancyPillShape)
+                                    .clickable(enabled = hasHost) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onRefreshContextOccupancy()
+                                        showContextOccupancySheet = true
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .height(32.dp)
+                                        .clip(occupancyPillShape)
+                                        .background(
+                                            if (emphasized) ringColor.copy(alpha = 0.14f) else colors.subtleFill,
+                                            occupancyPillShape,
+                                        )
+                                        .border(
+                                            OrbitSpacing.hairline,
+                                            if (emphasized) ringColor.copy(alpha = 0.45f) else colors.hairline,
+                                            occupancyPillShape,
+                                        )
+                                        .padding(horizontal = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    val trackColor = colors.hairline.copy(alpha = 0.9f)
+                                    Canvas(modifier = Modifier.size(13.dp)) {
+                                        val strokePx = 2.dp.toPx()
+                                        drawCircle(
+                                            color = trackColor,
+                                            style = Stroke(width = strokePx),
+                                        )
+                                        val sweep = ((pct / 100.0) * 360.0).toFloat().coerceIn(0f, 360f)
+                                        if (sweep > 0.5f) {
+                                            drawArc(
+                                                color = ringColor,
+                                                startAngle = -90f,
+                                                sweepAngle = sweep,
+                                                useCenter = false,
+                                                style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = if (contextOccupancy != null) "${pct.roundToInt()}%" else "—",
+                                        style = typography.codeMedium,
+                                        color = if (emphasized) ringColor else colors.fgSecondary,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
                     }
                     ComposerAction(
-                        hasDraft = draft.canSend,
+                        hasDraft = draft.canSend || draft.isStagingAttachment,
                         running = isAgentRunning,
                         enabled = hasHost,
                         onDictated = { onTextChange(listOf(draft.text, it).filter(String::isNotBlank).joinToString(" ")) },
@@ -1149,6 +1233,19 @@ fun OmniComposer(
                 }
             }
         }
+    }
+
+    if (showContextOccupancySheet && !isNewSession && !isPersonalAgent) {
+        ContextOccupancyBottomSheet(
+            breakdown = contextOccupancy,
+            canCompact = hasHost && !isAgentRunning,
+            onRefresh = onRefreshContextOccupancy,
+            onCompact = {
+                showContextOccupancySheet = false
+                onCompactContext()
+            },
+            onDismiss = { showContextOccupancySheet = false },
+        )
     }
 }
 
@@ -1295,5 +1392,275 @@ private fun RemovableComposerChip(
                 .clip(CircleShape)
                 .clickable(onClick = onRemove),
         )
+    }
+}
+
+private fun formatCompactTokens(tokens: ULong): String {
+    val v = tokens.toDouble()
+    return when {
+        tokens >= 1_000_000uL -> {
+            val m = v / 1_000_000.0
+            if (m >= 10.0) String.format(Locale.US, "%.0fM", m)
+            else String.format(Locale.US, "%.1fM", m)
+        }
+        tokens >= 1_000uL -> {
+            val k = v / 1_000.0
+            if (k >= 100.0) String.format(Locale.US, "%.0fk", k)
+            else String.format(Locale.US, "%.1fk", k)
+        }
+        else -> tokens.toString()
+    }
+}
+
+@Composable
+private fun contextSegmentColor(category: String): Color {
+    val colors = OrbitTheme.colors
+    return when (category.trim().lowercase()) {
+        "system", "instructions", "system_prompt" -> colors.info
+        "tools", "mcp", "tool_definitions", "tool_calls" -> colors.relay
+        "history", "messages", "conversation", "turns" -> colors.primary
+        "files", "context", "attachments", "workspace" -> colors.directAdded
+        "thinking", "reasoning", "cache" -> colors.warning
+        else -> colors.fgSecondary
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ContextOccupancyBottomSheet(
+    breakdown: FfiContextOccupancyBreakdown?,
+    canCompact: Boolean,
+    onRefresh: () -> Unit,
+    onCompact: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = OrbitTheme.colors
+    val typography = OrbitTheme.typography
+    val haptics = LocalHapticFeedback.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val cardShape = RoundedCornerShape(14.dp)
+
+    LaunchedEffect(Unit) {
+        onRefresh()
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = if (colors.isDark) colors.canvas else colors.drawer,
+        contentColor = colors.fgPrimary,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = OrbitSpacing.lg)
+                .padding(bottom = OrbitSpacing.xl),
+            verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "Context Window",
+                        style = typography.title,
+                        color = colors.fgPrimary,
+                    )
+                    breakdown?.model?.takeIf { it.isNotBlank() }?.let { modelName ->
+                        Text(
+                            text = modelName,
+                            style = typography.code,
+                            color = colors.fgMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = "Close",
+                        tint = colors.fgSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+
+            if (breakdown == null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(cardShape)
+                        .background(colors.elevated, cardShape)
+                        .border(OrbitSpacing.hairline, colors.hairline, cardShape)
+                        .padding(OrbitSpacing.lg),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        text = "Context occupancy metrics are loading for this session…",
+                        style = typography.subhead,
+                        color = colors.fgMuted,
+                    )
+                }
+            } else {
+                val pct = breakdown.occupancyPercent.coerceIn(0.0, 100.0)
+                val statusColor = when {
+                    pct >= 90.0 -> colors.dangerRemoved
+                    pct >= 75.0 -> colors.warning
+                    else -> colors.primary
+                }
+                val nonFreeSegments: List<FfiContextSegment> = remember(breakdown.segments) {
+                    breakdown.segments.filter { seg ->
+                        !seg.category.trim().equals("free", ignoreCase = true) && seg.tokens > 0uL
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(cardShape)
+                        .background(colors.elevated, cardShape)
+                        .border(OrbitSpacing.hairline, colors.hairline, cardShape)
+                        .padding(OrbitSpacing.md),
+                    verticalArrangement = Arrangement.spacedBy(OrbitSpacing.md),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "${formatCompactTokens(breakdown.totalUsedTokens)} / ${formatCompactTokens(breakdown.contextWindowTokens)} tokens",
+                            style = typography.codeMedium,
+                            color = colors.fgPrimary,
+                        )
+                        Text(
+                            text = String.format(Locale.US, "%.1f%%", pct),
+                            style = typography.codeMedium,
+                            color = statusColor,
+                        )
+                    }
+
+                    // Proportional non-free segment bar
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(7.dp)
+                            .clip(CircleShape)
+                            .background(colors.subtleFill, CircleShape),
+                    ) {
+                        if (nonFreeSegments.isEmpty() && pct > 0.0) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(fraction = (pct / 100.0).toFloat().coerceIn(0.02f, 1f))
+                                    .height(7.dp)
+                                    .background(statusColor),
+                            )
+                        } else {
+                            var allocatedPct = 0f
+                            nonFreeSegments.forEach { seg ->
+                                val segWeight = (seg.percent / 100.0).toFloat().coerceIn(0.01f, 1f)
+                                allocatedPct += segWeight
+                                Box(
+                                    modifier = Modifier
+                                        .weight(segWeight)
+                                        .height(7.dp)
+                                        .background(contextSegmentColor(seg.category)),
+                                )
+                            }
+                            val freeWeight = (1f - allocatedPct).coerceAtLeast(0f)
+                            if (freeWeight > 0.005f) {
+                                Spacer(modifier = Modifier.weight(freeWeight))
+                            }
+                        }
+                    }
+
+                    if (nonFreeSegments.isEmpty()) {
+                        Text(
+                            text = "No active context segments reported yet.",
+                            style = typography.meta,
+                            color = colors.fgMuted,
+                        )
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(OrbitSpacing.xs + 2.dp)) {
+                            nonFreeSegments.forEach { seg ->
+                                val segColor = contextSegmentColor(seg.category)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.sm),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(segColor),
+                                    )
+                                    Text(
+                                        text = seg.label.ifBlank { seg.category },
+                                        style = typography.subhead,
+                                        color = colors.fgPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Text(
+                                        text = "${formatCompactTokens(seg.tokens)} (${String.format(Locale.US, "%.1f%%", seg.percent.coerceIn(0.0, 100.0))})",
+                                        style = typography.code,
+                                        color = colors.fgSecondary,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val compactBtnShape = RoundedCornerShape(12.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(OrbitSpacing.touchTarget)
+                    .clip(compactBtnShape)
+                    .background(
+                        if (canCompact) colors.subtleFill else colors.subtleFill.copy(alpha = 0.5f),
+                        compactBtnShape,
+                    )
+                    .border(OrbitSpacing.hairline, colors.hairline, compactBtnShape)
+                    .clickable(enabled = canCompact) {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onCompact()
+                    }
+                    .padding(horizontal = OrbitSpacing.md),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.ContentCut,
+                    contentDescription = null,
+                    tint = if (canCompact) colors.primary else colors.fgMuted,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(OrbitSpacing.sm))
+                Text(
+                    text = "Compact Context (/compact)",
+                    style = typography.subheadSemiBold,
+                    color = if (canCompact) colors.primary else colors.fgMuted,
+                )
+            }
+        }
     }
 }

@@ -93,6 +93,7 @@ struct SettingsAndQuotasSheet: View {
                 store.refreshCloudSyncStatus()
                 if store.activeHost != nil {
                     store.refreshQuotas()
+                    store.refreshUsageInsights()
                     store.refreshPushDevices()
                     store.refreshRouterAndMesh()
                 }
@@ -1053,13 +1054,36 @@ struct SettingsAndQuotasSheet: View {
     // MARK: - 3. Usage & Quotas
 
     private var quotasSection: some View {
-        VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
-            HStack {
+        VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
+            HStack(spacing: OrbitSpacing.sm) {
                 Text("Usage & Quotas")
                     .font(OrbitTypography.meta(.medium))
                     .foregroundStyle(palette.fgMuted)
 
                 Spacer()
+
+                HStack(spacing: 2) {
+                    ForEach([UInt32(7), UInt32(30)], id: \.self) { days in
+                        let isSelected = store.usageInsightsDays == days
+                        Button {
+                            store.hapticLight()
+                            store.setUsageInsightsDays(days)
+                        } label: {
+                            Text("\(days)d")
+                                .font(OrbitTypography.code(isSelected ? .semibold : .regular))
+                                .foregroundStyle(isSelected ? palette.fgPrimary : palette.fgMuted)
+                                .padding(.horizontal, 8)
+                                .frame(height: 22)
+                                .background(
+                                    isSelected ? palette.elevated : Color.clear,
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2)
+                .background(palette.subtleFill, in: Capsule())
 
                 Button {
                     store.hapticLight()
@@ -1077,6 +1101,10 @@ struct SettingsAndQuotasSheet: View {
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, OrbitSpacing.xs)
+
+            if let insights = store.usageInsights {
+                usageInsightsCard(insights)
+            }
 
             if quotas.isEmpty {
                 HStack {
@@ -1111,6 +1139,204 @@ struct SettingsAndQuotasSheet: View {
                 )
             }
         }
+    }
+
+    private func usageInsightsCard(_ insights: FfiUsageInsightsSnapshot) -> some View {
+        let totalTokens = insights.totalInputTokens
+            + insights.totalOutputTokens
+            + insights.totalCacheReadTokens
+            + insights.totalCacheWriteTokens
+
+        return VStack(alignment: .leading, spacing: OrbitSpacing.md) {
+            HStack(spacing: OrbitSpacing.md) {
+                usageKpiColumn(
+                    label: "\(insights.days)d Cost",
+                    value: Self.formatUsd(insights.totalCostUsd),
+                    valueColor: palette.fgPrimary
+                )
+                OrbitHairline(axis: .vertical).frame(height: 28)
+                usageKpiColumn(
+                    label: "Cache Saved",
+                    value: Self.formatUsd(insights.totalCacheSavingsUsd),
+                    valueColor: insights.totalCacheSavingsUsd > 0 ? palette.direct : palette.fgSecondary
+                )
+                OrbitHairline(axis: .vertical).frame(height: 28)
+                usageKpiColumn(
+                    label: "Tokens",
+                    value: Self.formatTokenCount(totalTokens),
+                    subtitle: insights.totalTurns > 0 ? "\(insights.totalTurns) turns" : nil,
+                    valueColor: palette.fgPrimary
+                )
+            }
+
+            if !insights.forecasts.isEmpty {
+                OrbitHairline()
+
+                VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
+                    Text("Burn-Rate Forecasts")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.fgMuted)
+
+                    ForEach(Array(insights.forecasts.enumerated()), id: \.offset) { _, forecast in
+                        forecastWarningRow(forecast)
+                    }
+                }
+            }
+
+            if !insights.byModel.isEmpty {
+                OrbitHairline()
+
+                VStack(alignment: .leading, spacing: OrbitSpacing.xs + 2) {
+                    Text("Top Models")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(palette.fgMuted)
+
+                    ForEach(Array(insights.byModel.prefix(5).enumerated()), id: \.offset) { _, item in
+                        let modelTokens = item.inputTokens
+                            + item.outputTokens
+                            + item.cacheReadTokens
+                            + item.cacheWriteTokens
+                        HStack(spacing: OrbitSpacing.sm) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(item.model.isEmpty ? item.provider : item.model)
+                                    .font(OrbitTypography.meta(.medium))
+                                    .foregroundStyle(palette.fgPrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Text("\(item.provider) · \(item.turns) \(item.turns == 1 ? "turn" : "turns")")
+                                    .font(.system(size: 10.5, weight: .regular))
+                                    .foregroundStyle(palette.fgMuted)
+                                    .lineLimit(1)
+                            }
+
+                            Spacer(minLength: OrbitSpacing.xs)
+
+                            VStack(alignment: .trailing, spacing: 1) {
+                                Text(Self.formatUsd(item.costUsd))
+                                    .font(OrbitTypography.code(.semibold))
+                                    .foregroundStyle(palette.fgPrimary)
+                                Text("\(Self.formatTokenCount(modelTokens)) tok")
+                                    .font(OrbitTypography.code(.regular))
+                                    .foregroundStyle(palette.fgMuted)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+        }
+        .padding(OrbitSpacing.md)
+        .background(palette.elevated)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(palette.hairline, lineWidth: 0.5)
+        )
+    }
+
+    private func usageKpiColumn(
+        label: String,
+        value: String,
+        subtitle: String? = nil,
+        valueColor: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(palette.fgMuted)
+                .lineLimit(1)
+            Text(value)
+                .font(OrbitTypography.code(.semibold))
+                .foregroundStyle(valueColor)
+                .lineLimit(1)
+            if let subtitle {
+                Text(subtitle)
+                    .font(.system(size: 10, weight: .regular))
+                    .foregroundStyle(palette.fgMuted)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func forecastWarningRow(_ forecast: FfiQuotaDepletionForecast) -> some View {
+        let isExhausting = forecast.likelyToExhaustBeforeReset
+        let tone = isExhausting ? palette.warning : palette.fgSecondary
+        let detailParts: [String] = {
+            var parts: [String] = [
+                String(format: "%.0f%% left", forecast.remainingPercent),
+                String(format: "%.1f%%/hr", forecast.burnRatePctPerHour)
+            ]
+            if let depSecs = forecast.estimatedDepletionSecs {
+                parts.append("~\(Self.formatForecastDuration(depSecs)) to limit")
+            }
+            if let resetSecs = forecast.resetsInSecs {
+                parts.append("resets in \(Self.formatForecastDuration(resetSecs))")
+            }
+            return parts
+        }()
+
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: isExhausting ? "exclamationmark.triangle.fill" : "gauge.with.dots.needle.33percent")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(tone)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(forecast.provider) · \(forecast.windowLabel)")
+                    .font(OrbitTypography.meta(.semibold))
+                    .foregroundStyle(isExhausting ? palette.warning : palette.fgPrimary)
+                    .lineLimit(1)
+                Text(detailParts.joined(separator: " · "))
+                    .font(OrbitTypography.code(.regular))
+                    .foregroundStyle(palette.fgMuted)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            isExhausting ? palette.warning.opacity(0.1) : palette.subtleFill,
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(isExhausting ? palette.warning.opacity(0.35) : Color.clear, lineWidth: 0.5)
+        )
+    }
+
+    private static func formatUsd(_ usd: Double) -> String {
+        if usd > 0 && usd < 0.01 {
+            return String(format: "$%.3f", usd)
+        }
+        return String(format: "$%.2f", usd)
+    }
+
+    private static func formatTokenCount(_ count: UInt64) -> String {
+        if count >= 1_000_000 {
+            return String(format: "%.1fM", Double(count) / 1_000_000.0)
+        }
+        if count >= 1_000 {
+            return String(format: "%.1fk", Double(count) / 1_000.0)
+        }
+        return "\(count)"
+    }
+
+    private static func formatForecastDuration(_ secs: UInt64) -> String {
+        if secs >= 86_400 {
+            let days = secs / 86_400
+            let hrs = (secs % 86_400) / 3_600
+            return hrs > 0 ? "\(days)d \(hrs)h" : "\(days)d"
+        }
+        if secs >= 3_600 {
+            let hrs = secs / 3_600
+            let mins = (secs % 3_600) / 60
+            return mins > 0 ? "\(hrs)h \(mins)m" : "\(hrs)h"
+        }
+        let mins = max(1, secs / 60)
+        return "\(mins)m"
     }
 
     private func quotaBlock(_ quota: FfiProviderQuota) -> some View {

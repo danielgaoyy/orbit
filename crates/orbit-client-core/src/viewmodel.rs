@@ -733,15 +733,109 @@ pub fn project_side_question_thread(snap: SideQuestionThreadSnapshot) -> SideQue
     }
 }
 
-pub(crate) fn normalize_cwd_trim(raw: &str) -> &str {
+pub(crate) fn collapse_forward_slashes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    out
+}
+
+pub(crate) fn normalize_cwd_trim(raw: &str) -> String {
     if raw.trim().is_empty() {
-        return "";
+        return String::new();
+    }
+    if raw == "~" {
+        return "~".to_string();
     }
     if raw == "/" {
-        "/"
-    } else {
-        raw.trim_end_matches('/')
+        return "/".to_string();
     }
+
+    // Windows verbatim UNC (`\\?\UNC\server\share\...` or `//?/UNC/server/share/...`)
+    if let Some(after_verbatim) = raw
+        .strip_prefix("\\\\?\\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        && after_verbatim.len() >= 4
+        && after_verbatim.is_char_boundary(4)
+    {
+        let unc_tag = &after_verbatim[..4];
+        if unc_tag.eq_ignore_ascii_case("UNC\\") || unc_tag.eq_ignore_ascii_case("UNC/") {
+            let rest = collapse_forward_slashes(&after_verbatim[4..].replace('\\', "/"));
+            let clean = rest.trim_matches('/');
+            return if clean.is_empty() {
+                "//".to_string()
+            } else {
+                format!("//{clean}")
+            };
+        }
+    }
+
+    // Strip Windows verbatim drive prefix (`\\?\C:\...`, `\??\C:\...`, `//?/C:/...`)
+    let s = if raw.len() >= 6
+        && (raw.starts_with("\\\\?\\") || raw.starts_with("\\??\\") || raw.starts_with("//?/"))
+        && raw.as_bytes()[4].is_ascii_alphabetic()
+        && raw.as_bytes()[5] == b':'
+    {
+        &raw[4..]
+    } else {
+        raw
+    };
+
+    let bytes = s.as_bytes();
+    let is_unc = (s.starts_with("\\\\") || s.starts_with("//"))
+        && bytes.len() >= 3
+        && bytes[2] != b'/'
+        && bytes[2] != b'\\';
+    if is_unc {
+        let slashed = s.replace('\\', "/");
+        let rest = collapse_forward_slashes(&slashed[2..]);
+        let clean = rest.trim_end_matches('/');
+        return if clean.is_empty() {
+            "//".to_string()
+        } else {
+            format!("//{clean}")
+        };
+    }
+
+    let is_win_drive = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/');
+    if is_win_drive {
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        if s.len() == 2 {
+            return format!("{drive}:/");
+        }
+        let slashed = s[2..].replace('\\', "/");
+        let rest = collapse_forward_slashes(&slashed);
+        let clean = rest.trim_end_matches('/');
+        return if clean.is_empty() {
+            format!("{drive}:/")
+        } else {
+            format!("{drive}:{clean}")
+        };
+    }
+
+    if s.starts_with("~\\") {
+        let slashed = collapse_forward_slashes(&s.replace('\\', "/"));
+        return if slashed == "~/" {
+            "~".to_string()
+        } else {
+            slashed.trim_end_matches('/').to_string()
+        };
+    }
+
+    s.trim_end_matches('/').to_string()
 }
 
 pub(crate) fn cwd_paths_equivalent(stored_cwd: &str, query_cwd: &str) -> bool {
@@ -768,20 +862,7 @@ pub(crate) fn cwd_paths_equivalent(stored_cwd: &str, query_cwd: &str) -> bool {
 /// Collapses consecutive `/` characters into a single `/` without trimming spaces or touching `\`.
 #[cfg(all(feature = "native", test))]
 fn collapse_slashes(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_slash = false;
-    for ch in raw.chars() {
-        if ch == '/' {
-            if !prev_slash {
-                out.push('/');
-                prev_slash = true;
-            }
-        } else {
-            out.push(ch);
-            prev_slash = false;
-        }
-    }
-    out
+    collapse_forward_slashes(raw)
 }
 
 /// Normalizes a filesystem path for strict Git cache lookups WITHOUT calling `.trim()`:

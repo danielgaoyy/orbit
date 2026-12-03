@@ -91,7 +91,7 @@ function statusBadgeClass(status: string): string {
 }
 
 function shortFileName(path: string): string {
-  return path.split("/").pop() || path;
+  return path.split(/[\\/]/).pop() || path;
 }
 
 function formatErrorDetail(err: unknown): string {

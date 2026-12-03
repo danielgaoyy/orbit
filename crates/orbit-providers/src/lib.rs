@@ -35,6 +35,18 @@ use similar::TextDiff;
 pub const MAX_UNIFIED_DIFF_BYTES: usize = 24 * 1024;
 const UNIFIED_DIFF_CONTEXT_RADIUS: usize = 3;
 
+/// Build a `tokio::process::Command` with `CREATE_NO_WINDOW` on Windows so provider version probes
+/// and `/btw` side questions never allocate transient `conhost.exe` windows.
+pub(crate) fn headless_tokio_command<S: AsRef<std::ffi::OsStr>>(
+    program: S,
+) -> tokio::process::Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut cmd = tokio::process::Command::new(program);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    cmd
+}
+
 /// Compact an existing unified diff down to ±3 context lines around changed (`+`/`-`) hunks and
 /// enforce a hard UTF-8-safe byte cap (`max_bytes`) with a clean truncation footer.
 pub fn compact_unified_diff(diff: &str, max_bytes: usize) -> String {

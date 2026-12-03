@@ -124,6 +124,14 @@ export function resolveEffectiveBriefingWorkerStatus(
     return "running";
   }
 
+  if (isLiveAgentStatusCanceled(liveAgent)) {
+    return "canceled";
+  }
+
+  if (liveAgent.has_background_tasks || liveAgent.has_armed_timers || isWakeupWaiting) {
+    return "idle";
+  }
+
   // Preserve running state strictly when this worker owns an active provider-native subagent
   // (indicated by `has_running_subagents` with no active managed descendant in this mission).
   if (
@@ -132,14 +140,6 @@ export function resolveEffectiveBriefingWorkerStatus(
     worker.state === "running"
   ) {
     return "running";
-  }
-
-  if (isLiveAgentStatusCanceled(liveAgent)) {
-    return "canceled";
-  }
-
-  if (liveAgent.has_background_tasks || liveAgent.has_armed_timers || isWakeupWaiting) {
-    return "idle";
   }
 
   if (liveAgent.latest_seq > 0 || worker.state === "done") {

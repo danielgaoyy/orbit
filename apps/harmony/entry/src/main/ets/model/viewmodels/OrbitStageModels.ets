@@ -257,19 +257,20 @@ export class OrbitInlineSpanModel {
   mathMl: string = '';
   mathUnicode: string = '';
   mathComplex: boolean = false;
+  mathCapsulePiece: string = '';
   bold: boolean = false;
   italic: boolean = false;
   strikethrough: boolean = false;
   inlineCode: boolean = false;
 
-  constructor(spanKey: string, dto?: InlineSpanDto) {
+  constructor(spanKey: string, dto?: InlineSpanDto, mathCapsulePiece: string = '') {
     this.spanKey = spanKey;
     if (dto !== undefined) {
-      this.patchFromDto(dto);
+      this.patchFromDto(dto, mathCapsulePiece);
     }
   }
 
-  public patchFromDto(dto: InlineSpanDto): void {
+  public patchFromDto(dto: InlineSpanDto, mathCapsulePiece: string = ''): void {
     const nextKind = resolveSpanKind(dto);
     if (this.kind !== nextKind) {
       this.kind = nextKind;
@@ -292,6 +293,12 @@ export class OrbitInlineSpanModel {
     const nextMathComplex = dto.math_complex === true;
     if (this.mathComplex !== nextMathComplex) {
       this.mathComplex = nextMathComplex;
+    }
+    const nextCapsule = nextMathComplex
+      ? (mathCapsulePiece.length > 0 ? mathCapsulePiece : resolveInlineMathCapsulePiece())
+      : '';
+    if (this.mathCapsulePiece !== nextCapsule) {
+      this.mathCapsulePiece = nextCapsule;
     }
     if (this.bold !== dto.bold) {
       this.bold = dto.bold;
@@ -351,7 +358,27 @@ interface RenderedPlainTextResult {
   mappings: RenderedQuoteRangeMapping[];
 }
 
-function buildRenderedPlainTextWithMappings(dto: RichBlockDto): RenderedPlainTextResult {
+let stageResourceResolver: ((res: Resource) => string) | null = null;
+
+export function setStageResourceResolver(resolver: ((res: Resource) => string) | null): void {
+  stageResourceResolver = resolver;
+}
+
+export function resolveInlineMathCapsulePiece(): string {
+  const res = $r('app.string.math_block_label');
+  if (stageResourceResolver !== null) {
+    const resolved = stageResourceResolver(res).trim();
+    if (resolved.length > 0) {
+      return ` ${resolved} `;
+    }
+  }
+  return ' Formula '; // i18n-ignore
+}
+
+function buildRenderedPlainTextWithMappings(
+  dto: RichBlockDto,
+  mathCapsulePiece: string
+): RenderedPlainTextResult {
   const spans = dto.spans ?? [];
   const mappings: RenderedQuoteRangeMapping[] = [];
   if (spans.length === 0) {
@@ -370,7 +397,7 @@ function buildRenderedPlainTextWithMappings(dto: RichBlockDto): RenderedPlainTex
     if (isMath) {
       if (sp.math_complex === true) {
         const displayStart = out.length;
-        const placeholder = ' 公式 ';
+        const placeholder = mathCapsulePiece;
         out += placeholder;
         const trimmedTex = sp.text.trim();
         const sourceText = trimmedTex.startsWith('$') && trimmedTex.endsWith('$')
@@ -784,7 +811,8 @@ export class OrbitRichBlockModel {
         this.spans.splice(0, this.spans.length);
       }
     } else {
-      const renderedRes = buildRenderedPlainTextWithMappings(dto);
+      const mathCapsulePiece = resolveInlineMathCapsulePiece();
+      const renderedRes = buildRenderedPlainTextWithMappings(dto, mathCapsulePiece);
       if (this.renderedPlainText !== renderedRes.text) {
         this.renderedPlainText = renderedRes.text;
       }
@@ -792,9 +820,11 @@ export class OrbitRichBlockModel {
       for (let i = 0; i < incomingSpans.length; i++) {
         const spDto = incomingSpans[i];
         if (i < this.spans.length) {
-          this.spans[i].patchFromDto(spDto);
+          this.spans[i].patchFromDto(spDto, mathCapsulePiece);
         } else {
-          this.spans.push(new OrbitInlineSpanModel(`${this.blockKey}:sp#${i}`, spDto));
+          this.spans.push(
+            new OrbitInlineSpanModel(`${this.blockKey}:sp#${i}`, spDto, mathCapsulePiece)
+          );
         }
       }
       if (this.spans.length > incomingSpans.length) {

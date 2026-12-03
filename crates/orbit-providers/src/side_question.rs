@@ -11,7 +11,6 @@ use std::time::Duration;
 use orbit_protocol::ProviderKind;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use crate::find_provider_executable;
@@ -457,7 +456,7 @@ async fn run_hardened_guardian_spec(
     spec: HardenedGuardianCommandSpec,
     prompt: String,
 ) -> Result<String, String> {
-    let mut cmd = Command::new(&spec.executable);
+    let mut cmd = crate::headless_tokio_command(&spec.executable);
     cmd.args(&spec.args)
         .current_dir(&spec.isolated_cwd)
         .env("NO_COLOR", "1")
@@ -573,7 +572,7 @@ async fn run_claude_side_question(
     prompt: String,
     delta_tx: mpsc::UnboundedSender<String>,
 ) -> Result<String, String> {
-    let mut cmd = Command::new(executable);
+    let mut cmd = crate::headless_tokio_command(executable);
     cmd.args([
         "-p",
         "--no-session-persistence",
@@ -677,7 +676,7 @@ async fn run_codex_side_question(
     prompt: String,
     delta_tx: mpsc::UnboundedSender<String>,
 ) -> Result<String, String> {
-    let mut cmd = Command::new(executable);
+    let mut cmd = crate::headless_tokio_command(executable);
     cmd.args([
         "exec",
         "--ephemeral",
@@ -808,7 +807,7 @@ async fn run_agy_side_question(
     delta_tx: mpsc::UnboundedSender<String>,
 ) -> Result<String, String> {
     let bounded_prompt = truncate_utf8_bytes(&prompt, MAX_AGY_ARGV_BYTES);
-    let mut cmd = Command::new(executable);
+    let mut cmd = crate::headless_tokio_command(executable);
     cmd.args([
         "--print",
         &bounded_prompt,

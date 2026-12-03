@@ -3131,6 +3131,12 @@ async fn run_pi_actor_with_readiness(
                                     message: "Context compacted".into(),
                                 })
                                 .await;
+                            let _ = evt_tx
+                                .send(DriverEvent::ContextTelemetry {
+                                    prompt_tokens: 0,
+                                    context_window_tokens: None,
+                                })
+                                .await;
                             ev_type = "agent_end";
                         }
                         if active_turn_id.is_none()

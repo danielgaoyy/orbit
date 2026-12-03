@@ -394,15 +394,24 @@ it("resolves all four plan activity modes and only marks paused when genuinely s
   for (const bgSignal of [
     { hasBackgroundTasks: true },
     { hasRunningSubagents: true },
-    { hasArmedTimers: true },
     { activeSubagentsCount: 1 },
     { runningBackgroundTasksCount: 2 },
-    { armedTimersCount: 1 },
     { hasActiveGoal: true },
   ]) {
     assert.equal(
       resolvePlanActivityMode({ isForegroundRunning: false, ...bgSignal }),
       "background_active",
+    );
+  }
+  for (const timerSignal of [{ hasArmedTimers: true }, { armedTimersCount: 1 }]) {
+    assert.equal(
+      resolvePlanActivityMode({
+        isForegroundRunning: false,
+        activeSubagentsCount: 0,
+        runningBackgroundTasksCount: 0,
+        ...timerSignal,
+      }),
+      "timer_waiting",
     );
   }
   assert.equal(
@@ -423,12 +432,19 @@ it("resolves all four plan activity modes and only marks paused when genuinely s
 
   const steps = [step("a", "completed", 2), step("b", "in_progress", 2), step("c", "pending", 2)];
 
-  // 1. Background-active (AutonomousWakeup / running subagents / armed timers / active goal)
+  // 1. Background-active (AutonomousWakeup / running subagents / background tasks / active goal)
   const bgPlan = describePlan(steps, "background_active", 1);
   assert.equal(bgPlan?.rows[1]?.state, "running");
   assert.equal(bgPlan?.rows[1]?.title, "Working on b");
   assert.equal(bgPlan?.headline?.state, "running");
   assert.equal(bgPlan?.canDismiss, false);
+
+  // 1b. Pure timer_waiting keeps in_progress calm (pending, NOT spinning as "running" or paused)
+  const timerPlan = describePlan(steps, "timer_waiting", 1);
+  assert.equal(timerPlan?.rows[1]?.state, "pending");
+  assert.equal(timerPlan?.rows[1]?.title, "Step b");
+  assert.equal(timerPlan?.headline?.state, "pending");
+  assert.equal(timerPlan?.canDismiss, false);
 
   // 2. Awaiting decision (permission/question/plan approval)
   const awaitingPlan = describePlan(steps, "awaiting_decision", 1);

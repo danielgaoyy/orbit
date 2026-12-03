@@ -24,7 +24,11 @@ pub(super) async fn command(
     limit: usize,
 ) -> Result<Vec<u8>> {
     let task = async {
-        let mut child = Command::new(program)
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut cmd = Command::new(program);
+        #[cfg(windows)]
+        cmd.creation_flags(crate::platform::WIN_CREATE_NO_WINDOW);
+        let mut child = cmd
             .args(args)
             .current_dir(dir)
             .env("GIT_LITERAL_PATHSPECS", "1")

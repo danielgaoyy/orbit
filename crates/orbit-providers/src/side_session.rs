@@ -669,7 +669,7 @@ async fn boot_claude_side_process(
     use_native_fork: bool,
 ) -> Result<SpawnedClaudeProcess, String> {
     let args = build_claude_side_worker_args(cfg, use_native_fork)?;
-    let mut cmd = Command::new(&cfg.executable);
+    let mut cmd = crate::headless_tokio_command(&cfg.executable);
     cmd.args(&args)
         .current_dir(&cfg.cwd)
         .env("NO_COLOR", "1")
@@ -1342,7 +1342,7 @@ pub fn build_codex_ephemeral_start_params(
 
 impl SharedCodexSideServer {
     pub async fn spawn(executable: &Path, cwd: &Path) -> Result<Self, String> {
-        let mut cmd = Command::new(executable);
+        let mut cmd = crate::headless_tokio_command(executable);
         cmd.args(["app-server", "--stdio"])
             .current_dir(cwd)
             .env("NO_COLOR", "1")
@@ -2015,7 +2015,7 @@ async fn spawn_acp_warm_side_session(
     };
 
     let spawn_args = acp_side_spawn_args(&cfg);
-    let mut cmd = Command::new(&cfg.executable);
+    let mut cmd = crate::headless_tokio_command(&cfg.executable);
     cmd.args(&spawn_args)
         .current_dir(&cfg.cwd)
         .env("NO_COLOR", "1")
@@ -2724,7 +2724,7 @@ async fn handle_acp_side_permission(
 async fn spawn_pi_warm_side_session(
     cfg: WarmSideLaunchConfig,
 ) -> Result<WarmSideSessionHandle, String> {
-    let mut cmd = Command::new(&cfg.executable);
+    let mut cmd = crate::headless_tokio_command(&cfg.executable);
     cmd.args([
         "--mode",
         "rpc",

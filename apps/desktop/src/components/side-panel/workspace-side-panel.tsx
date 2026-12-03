@@ -118,6 +118,7 @@ const SubagentSidePanelTabAvatar = memo(function SubagentSidePanelTabAvatar({
           projects: [],
         },
         archivedSubagents: s.archivedSubagents,
+        archivedThreads: s.archivedThreads,
       },
       hostId,
       parentAgentId,

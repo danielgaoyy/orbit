@@ -45,7 +45,6 @@ impl ServiceRole {
         }
     }
 
-    #[cfg(not(windows))]
     pub fn pid_file(self, home_dir: &Path) -> PathBuf {
         home_dir.join(format!("{}.pid", self.subcommand_arg()))
     }
@@ -432,9 +431,12 @@ pub async fn install_supervised(
         SocketAddr::from((Ipv4Addr::LOCALHOST, expected_port))
     };
 
-    if !wait_until_healthy_for_host_addr(probe_target, expected_host_id, Duration::from_secs(4))
-        .await
-    {
+    let health_timeout = if cfg!(windows) {
+        Duration::from_secs(8)
+    } else {
+        Duration::from_secs(4)
+    };
+    if !wait_until_healthy_for_host_addr(probe_target, expected_host_id, health_timeout).await {
         anyhow::bail!(
             "{} did not pass identity health check on {} (check logs in {})",
             role.unit_name(),
@@ -928,8 +930,7 @@ fn start_detached_pid_service(
     Ok(())
 }
 
-#[cfg(not(windows))]
-fn stop_pid_file_process(pid_file: &Path) {
+pub(crate) fn stop_pid_file_process(pid_file: &Path) {
     if let Ok(raw) = fs::read_to_string(pid_file) {
         let pid = raw.trim();
         if let Ok(pid_num) = pid.parse::<u32>()
@@ -972,15 +973,21 @@ fn stop_pid_file_process(pid_file: &Path) {
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
+                let taskkill = std::env::var_os("SystemRoot")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+                    .join("System32")
+                    .join("taskkill.exe");
                 // Terminate ONLY the daemon/relay PID (NEVER `/T`) so detached `orbit shim`
                 // agent and PTY child sessions survive daemon restarts and hot-upgrades!
-                let _ = Command::new("taskkill")
+                let _ = Command::new(taskkill)
                     .args(["/PID", &pid_num.to_string(), "/F"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .creation_flags(0x0800_0000)
                     .status();
+                std::thread::sleep(Duration::from_millis(150));
             }
         }
         let _ = fs::remove_file(pid_file);

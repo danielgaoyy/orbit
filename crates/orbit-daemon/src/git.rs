@@ -10,13 +10,17 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::process::Command;
 use uuid::Uuid;
 
+fn git_cmd() -> Command {
+    crate::platform::headless_tokio_command("git")
+}
+
 /// Inspect git repository status using `git status --porcelain=v2 -z --branch`.
 /// NUL-delimited (`-z`) output disables C-quoting so UTF-8 (`说明.txt`), trailing spaces
 /// (`report.txt `), tabs, quotes, and renames/copies (`2 ... path\0origPath\0`) preserve exact
 /// literal paths even when `core.quotePath=true`.
 pub async fn inspect_git_status(cwd: &Path) -> GitStatusSnapshot {
     let cwd_str = cwd.to_string_lossy().to_string();
-    let output = Command::new("git")
+    let output = git_cmd()
         .args(["status", "--porcelain=v2", "-z", "--branch"])
         .current_dir(cwd)
         .output()
@@ -228,11 +232,7 @@ pub async fn compute_git_diff(
         args.push(p);
     }
 
-    let out = Command::new("git")
-        .args(&args)
-        .current_dir(cwd)
-        .output()
-        .await?;
+    let out = git_cmd().args(&args).current_dir(cwd).output().await?;
 
     let diff_text = if out.stdout.len() > MAX_GIT_DIFF_BYTES {
         let mut cut = MAX_GIT_DIFF_BYTES;
@@ -254,7 +254,7 @@ pub async fn compute_git_diff(
     // `./daily1.txt` matches `daily1.txt` while literal metacharacters (`daily[1].txt` /
     // `./daily[1].txt`) never glob-match unrelated untracked files (`daily1.txt`).
     if let Some(p) = canonical_rel {
-        let untracked_check = Command::new("git")
+        let untracked_check = git_cmd()
             .args([
                 "--literal-pathspecs",
                 "ls-files",
@@ -335,7 +335,7 @@ pub async fn create_isolated_worktree(
         tokio::fs::create_dir_all(parent).await?;
     }
 
-    let mut cmd = Command::new("git");
+    let mut cmd = git_cmd();
     cmd.arg("worktree")
         .arg("add")
         .arg("-b")
@@ -355,7 +355,7 @@ pub async fn create_isolated_worktree(
 
 /// Fast repository file listing (`git ls-files`) for `@` context mention autocomplete across local & remote hosts.
 pub async fn list_workspace_files(cwd: &Path, limit: usize) -> Vec<String> {
-    if let Ok(out) = Command::new("git")
+    if let Ok(out) = git_cmd()
         .args(["ls-files", "--cached", "--others", "--exclude-standard"])
         .current_dir(cwd)
         .output()
@@ -1473,7 +1473,7 @@ pub(crate) fn strip_single_line_ending(raw: &str) -> &str {
 pub(crate) async fn resolve_git_scope(cwd: &Path) -> Option<(PathBuf, Option<String>)> {
     let out = tokio::time::timeout(
         Duration::from_secs(2),
-        Command::new("git")
+        git_cmd()
             .args(["rev-parse", "--show-toplevel"])
             .current_dir(cwd)
             .kill_on_drop(true)
@@ -1524,7 +1524,7 @@ pub async fn capture_git_tree_snapshot(cwd: &Path) -> Option<String> {
         std::env::temp_dir().join(format!("orbit-snap-{}.idx", Uuid::new_v4().simple()));
     let _guard = TempFileGuard(tmp_index.clone());
 
-    let mut add_cmd = Command::new("git");
+    let mut add_cmd = git_cmd();
     add_cmd.args(["add", "-A"]);
     if let Some(ref rel) = subdir_scope {
         add_cmd.arg("--").arg(rel);
@@ -1546,7 +1546,7 @@ pub async fn capture_git_tree_snapshot(cwd: &Path) -> Option<String> {
 
     let write_out = tokio::time::timeout(
         Duration::from_secs(3),
-        Command::new("git")
+        git_cmd()
             .arg("write-tree")
             .env("GIT_INDEX_FILE", &tmp_index)
             .current_dir(&repo_root)
@@ -1769,7 +1769,7 @@ pub async fn preview_git_tree_snapshot_restore(
         .await
         .ok_or_else(|| anyhow::anyhow!("workspace is not a git repository"))?;
 
-    let type_out = Command::new("git")
+    let type_out = git_cmd()
         .args(["cat-file", "-t", target_tree_oid])
         .current_dir(&repo_root)
         .kill_on_drop(true)
@@ -1786,7 +1786,7 @@ pub async fn preview_git_tree_snapshot_restore(
         return Ok((Vec::new(), Vec::new()));
     }
 
-    let mut status_cmd = Command::new("git");
+    let mut status_cmd = git_cmd();
     status_cmd.args([
         "diff",
         "--name-status",
@@ -1809,7 +1809,7 @@ pub async fn preview_git_tree_snapshot_restore(
     }
 
     // Reverse direction (`cur -> target`) shows the exact changes rewinding will apply.
-    let mut diff_cmd = Command::new("git");
+    let mut diff_cmd = git_cmd();
     diff_cmd.args([
         "diff",
         "-U3",
@@ -2087,7 +2087,7 @@ pub async fn restore_git_tree_snapshot_filtered(
         return Ok(0);
     }
 
-    let type_out = Command::new("git")
+    let type_out = git_cmd()
         .args(["cat-file", "-t", target_tree_oid])
         .current_dir(&repo_root)
         .kill_on_drop(true)
@@ -2104,7 +2104,7 @@ pub async fn restore_git_tree_snapshot_filtered(
         return Ok(0);
     }
 
-    let mut diff_cmd = Command::new("git");
+    let mut diff_cmd = git_cmd();
     diff_cmd.args([
         "diff",
         "--name-status",
@@ -2185,7 +2185,7 @@ pub async fn restore_git_tree_snapshot_filtered(
             std::env::temp_dir().join(format!("orbit-restore-{}.idx", Uuid::new_v4().simple()));
         let _guard = TempFileGuard(tmp_index.clone());
 
-        let read_out = Command::new("git")
+        let read_out = git_cmd()
             .args(["read-tree", target_tree_oid])
             .env("GIT_INDEX_FILE", &tmp_index)
             .current_dir(&repo_root)
@@ -2198,7 +2198,7 @@ pub async fn restore_git_tree_snapshot_filtered(
         }
 
         for chunk in paths_to_restore.chunks(200) {
-            let mut cmd = Command::new("git");
+            let mut cmd = git_cmd();
             cmd.args(["checkout-index", "-f", "--"])
                 .args(chunk)
                 .env("GIT_INDEX_FILE", &tmp_index)
@@ -2528,7 +2528,7 @@ mod tests {
             vec!["config", "user.email", "test@orbit.local"],
             vec!["config", "user.name", "Orbit Test"],
         ] {
-            let st = Command::new("git")
+            let st = git_cmd()
                 .args(&args)
                 .current_dir(&dir)
                 .status()
@@ -2544,7 +2544,7 @@ mod tests {
             .await
             .expect("write keep_del");
         assert!(
-            Command::new("git")
+            git_cmd()
                 .args(["add", "-A"])
                 .current_dir(&dir)
                 .status()
@@ -2553,7 +2553,7 @@ mod tests {
                 .success()
         );
         assert!(
-            Command::new("git")
+            git_cmd()
                 .args(["commit", "-q", "-m", "init"])
                 .current_dir(&dir)
                 .status()

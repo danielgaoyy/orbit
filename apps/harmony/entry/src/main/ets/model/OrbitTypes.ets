@@ -966,6 +966,15 @@ export interface PermissionCheckpointRefDto {
   allowed_decisions: string[];
 }
 
+export interface RetryNoticeDto {
+  attempt: number;
+  max_attempts?: number | null;
+  merged_count: number;
+  recovered: boolean;
+  summary: string;
+  detail: string;
+}
+
 export interface TimelineItemDto {
   item_type: string;
   seq: number;
@@ -997,6 +1006,7 @@ export interface TimelineItemDto {
   resolved_answers?: string[][] | null;
   level?: string;
   message?: string;
+  retry?: RetryNoticeDto | null;
   kind?: string;
   source_agent_id?: string | null;
   source_host_id?: string | null;

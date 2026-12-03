@@ -311,9 +311,9 @@ export const AgentMessageCard = memo(function AgentMessageCard({
       <div className={wrapperClass}>
         <div
           data-status="awaiting_permission"
-          className="group/msgrow -mx-[7px] flex min-h-[32px] flex-wrap items-center gap-x-2 gap-y-1 rounded-[8px] border border-signal-warning-border bg-signal-warning-bg/55 px-[6px] py-1.5 text-[13px] leading-[18px]"
+          className="group/msgrow -mx-[7px] flex min-h-[32px] flex-wrap items-start gap-x-2 gap-y-1 rounded-[8px] border border-signal-warning-border bg-signal-warning-bg/55 px-[6px] py-1.5 text-[13px] leading-[18px]"
         >
-          <span aria-hidden="true" className="inline-flex size-4 shrink-0 items-center justify-center">
+          <span aria-hidden="true" className="inline-flex h-[18px] w-4 shrink-0 items-center justify-center">
             <AlertTriangle className="size-3.5 text-signal-warning" />
           </span>
           <div className="min-w-0 flex-1 basis-32">
@@ -322,8 +322,10 @@ export const AgentMessageCard = memo(function AgentMessageCard({
             </div>
             <div className="text-ink-secondary break-words">{perm.title}</div>
           </div>
-          <span className="text-signal-warning text-[11px]">{t("stage.awaitingDecision")}</span>
-          <SubagentPanelAction name={senderLabel} inspect alwaysVisible onClick={openSender} />
+          <div className="flex min-h-[18px] shrink-0 items-center gap-2">
+            <span className="text-signal-warning text-[11px]">{t("stage.awaitingDecision")}</span>
+            <SubagentPanelAction name={senderLabel} inspect alwaysVisible onClick={openSender} />
+          </div>
         </div>
       </div>
     );

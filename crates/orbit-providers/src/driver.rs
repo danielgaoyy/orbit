@@ -7551,6 +7551,8 @@ pub enum DriverEvent {
     ProviderSubagentTimeline {
         subagent_id: String,
         payload: TimelinePayload,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dedupe_key: Option<String>,
     },
     /// Settle stale historical `Running` background-task tool calls in place without appending
     /// out-of-order cards to the latest turn.

@@ -118,6 +118,7 @@ collectNestedObjectKeys('ControlOperationStatusView.json', 'items[]', 'ControlOp
 collectNestedObjectKeys('StageTurnView.json', 'fold_hint', 'TurnFoldHint');
 collectNestedObjectKeys('StageTurnView.json', 'live_segments[]', 'TurnLiveSegment');
 collectNestedObjectKeys('StageTurnView.json', 'display_segments[]', 'TurnLiveSegment');
+collectNestedObjectKeys('TimelineItemView.notice.json', 'retry', 'RetryNotice');
 for (const [view, rust] of keys) {
   const aliases = [view + 'Dto', 'Orbit' + view + 'Dto', view + 'View'];
   const candidates = aliases.filter(name => interfaces.has(name));

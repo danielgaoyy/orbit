@@ -2722,4 +2722,10 @@ export const zhCN: MessageDictionary = {
   "sideQuestion.askAboutFile": "在 /btw 中询问此文件",
   "sideQuestion.askAboutDiff": "在 /btw 中询问此 Diff",
   "sideQuestion.askAboutFailure": "在 /btw 中排查此报错",
+  "stage.retryingApiError": "API 请求异常，正在自动重试",
+  "stage.apiErrorTitle": "API 请求错误",
+  "stage.retryAttemptCount": "第 {attempt} 次尝试",
+  "stage.retryAttemptBounded": "第 {attempt}/{max} 次尝试",
+  "stage.apiRetryRecoveredOne": "API 重试 1 次后已自动恢复",
+  "stage.apiRetryRecoveredMany": "API 重试 {count} 次后已自动恢复",
 };

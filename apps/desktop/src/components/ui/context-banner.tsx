@@ -62,24 +62,36 @@ export function ContextBanner({
 }: ContextBannerProps) {
   const styles = TONE_STYLES[tone];
 
+  const isStrip = variant === "strip";
+
   return (
     <div
       role="status"
       className={cn(
-        "@container orbit-stage-enter flex min-w-0 items-center justify-between gap-2 overflow-hidden text-[13px] transition-[background-color,border-color,color] duration-[var(--dur-ui)] ease-[var(--ease-out-quart)]",
-        variant === "strip"
-          ? cn("min-h-[30px] shrink-0 px-3 py-1 @[560px]:px-4", styles.strip)
-          : cn("min-h-[32px] rounded-[10px] px-3 py-1.5", styles.inline),
+        "@container orbit-stage-enter flex min-w-0 justify-between gap-2 overflow-hidden text-[13px] transition-[background-color,border-color,color] duration-[var(--dur-ui)] ease-[var(--ease-out-quart)]",
+        isStrip
+          ? cn("min-h-[30px] shrink-0 items-center px-3 py-1 @[560px]:px-4", styles.strip)
+          : cn("min-h-[32px] items-start rounded-[10px] px-3 py-1.5 leading-[1.45]", styles.inline),
         className,
       )}
     >
-      <div className="flex min-w-0 flex-1 items-center gap-2">
-        {icon && <span className={cn("flex shrink-0 items-center", styles.icon)}>{icon}</span>}
-        <div className="min-w-0 flex-1 truncate">{children}</div>
+      <div className={cn("flex min-w-0 flex-1 gap-2", isStrip ? "items-center" : "items-start")}>
+        {icon && (
+          <span
+            className={cn(
+              "flex shrink-0 items-center",
+              !isStrip && "h-[1lh]",
+              styles.icon,
+            )}
+          >
+            {icon}
+          </span>
+        )}
+        <div className={cn("min-w-0 flex-1", isStrip ? "truncate" : "break-words")}>{children}</div>
       </div>
 
       {(actions || onDismiss) && (
-        <div className="flex shrink-0 items-center gap-1">
+        <div className={cn("flex shrink-0 items-center gap-1", !isStrip && "min-h-[1lh]")}>
           {actions}
           {onDismiss && (
             <IconButton

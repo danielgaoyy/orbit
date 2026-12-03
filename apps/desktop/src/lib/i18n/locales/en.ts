@@ -2752,6 +2752,12 @@ export const en = {
   "sideQuestion.askAboutFile": "Ask /btw about this file",
   "sideQuestion.askAboutDiff": "Ask /btw about this diff",
   "sideQuestion.askAboutFailure": "Investigate failure in /btw",
+  "stage.retryingApiError": "Retrying after API error",
+  "stage.apiErrorTitle": "API request error",
+  "stage.retryAttemptCount": "Attempt {attempt}",
+  "stage.retryAttemptBounded": "Attempt {attempt}/{max}",
+  "stage.apiRetryRecoveredOne": "Recovered after 1 API retry",
+  "stage.apiRetryRecoveredMany": "Recovered after {count} API retries",
 } as const;
 
 export type MessageKey = keyof typeof en;

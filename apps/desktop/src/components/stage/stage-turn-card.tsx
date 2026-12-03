@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, ArrowUpRight, ChevronRight } from "lucide-react";
+import { AlertTriangle, ArrowUpRight, ChevronRight, RotateCw } from "lucide-react";
 import { MarkdownBlocksView, MarkdownLinkProvider } from "@/components/markdown-blocks";
 import { AgentMessageCard } from "@/components/stage/subagents-track";
 import { ContextBanner } from "@/components/ui/context-banner";
@@ -66,17 +66,130 @@ import {
 
 const StageNoticeSegment = memo(function StageNoticeSegment({
   item,
+  isLiveTrailing = false,
+  holdViewport,
 }: {
   item: Extract<TimelineItemView, { item_type: "notice" }>;
+  isLiveTrailing?: boolean;
+  holdViewport?: ViewportAnchorHoldFn;
 }) {
+  const { t } = useI18n();
+  const [detailOpen, setDetailOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const retry = item.retry ?? null;
+
+  if (retry?.recovered) {
+    const label =
+      retry.attempt <= 1
+        ? t("stage.apiRetryRecoveredOne")
+        : t("stage.apiRetryRecoveredMany", { count: retry.attempt });
+    const hasDetail = Boolean(retry.detail);
+    return (
+      <div className="orbit-stage-enter min-w-0 rounded-[10px] border border-border-subtle bg-surface-recessed/70 transition-[background-color,border-color] duration-[var(--dur-ui)] ease-[var(--ease-out-quart)]">
+        {hasDetail ? (
+          <button
+            ref={triggerRef}
+            type="button"
+            aria-expanded={detailOpen}
+            onClick={() => {
+              const next = !detailOpen;
+              if (holdViewport) {
+                holdViewport(triggerRef.current, () => setDetailOpen(next), "top", {
+                  intent: next ? "expand" : "collapse",
+                });
+              } else {
+                setDetailOpen(next);
+              }
+            }}
+            className="flex min-h-[32px] w-full min-w-0 items-start gap-2 rounded-[10px] px-3 py-1.5 text-left text-[13px] leading-[1.45] hover:bg-surface-raised/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-border-strong"
+          >
+            <span className="flex h-[1lh] shrink-0 items-center">
+              <RotateCw className="size-3.5 shrink-0 text-signal-warning" />
+            </span>
+            <span className="min-w-0 font-medium text-ink-secondary tabular-nums">{label}</span>
+            {retry.summary && (
+              <span className="min-w-0 flex-1 truncate text-[12px] leading-[19px] text-ink-tertiary">
+                {retry.summary}
+              </span>
+            )}
+            <span className="ml-auto flex h-[1lh] shrink-0 items-center">
+              <ChevronRight
+                className={cn(
+                  "size-3.5 shrink-0 text-ink-faint transition-transform duration-[var(--dur-ui)] ease-[var(--ease-panel)]",
+                  detailOpen && "rotate-90",
+                )}
+              />
+            </span>
+          </button>
+        ) : (
+          <div className="flex min-h-[32px] w-full min-w-0 items-start gap-2 px-3 py-1.5 text-left text-[13px] leading-[1.45]">
+            <span className="flex h-[1lh] shrink-0 items-center">
+              <RotateCw className="size-3.5 shrink-0 text-signal-warning" />
+            </span>
+            <span className="min-w-0 font-medium text-ink-secondary tabular-nums">{label}</span>
+            {retry.summary && (
+              <span className="min-w-0 flex-1 truncate text-[12px] leading-[19px] text-ink-tertiary">
+                {retry.summary}
+              </span>
+            )}
+          </div>
+        )}
+        {detailOpen && hasDetail && (
+          <div className="border-t border-border-subtle px-3 py-2">
+            <p className="selectable-text min-w-0 whitespace-pre-wrap break-words font-mono text-[11px] leading-[1.45] text-ink-secondary">
+              {retry.detail}
+            </p>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   const tone =
     item.level === "error" ? "danger" : item.level === "warning" ? "warning" : "neutral";
+
+  if (retry) {
+    const attemptBadge = retry.max_attempts
+      ? t("stage.retryAttemptBounded", { attempt: retry.attempt, max: retry.max_attempts })
+      : t("stage.retryAttemptCount", { attempt: retry.attempt });
+    return (
+      <ContextBanner
+        variant="inline"
+        tone={tone}
+        icon={
+          isLiveTrailing ? (
+            <RotateCw className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none" />
+          ) : (
+            <AlertTriangle className="size-3.5 shrink-0" />
+          )
+        }
+        className="py-2 text-[13px]"
+      >
+        <div className="flex min-w-0 flex-col gap-1">
+          <div className="flex min-w-0 flex-wrap items-center gap-2 leading-[1.45]">
+            <span className="font-medium text-ink-primary">
+              {isLiveTrailing ? t("stage.retryingApiError") : t("stage.apiErrorTitle")}
+            </span>
+            <span className="rounded-sm border border-border-default bg-surface-base/70 px-1.5 py-0.5 font-mono text-[11px] leading-none text-ink-secondary tabular-nums">
+              {attemptBadge}
+            </span>
+          </div>
+          {retry.detail && (
+            <span className="selectable-text min-w-0 whitespace-pre-wrap break-words text-[12px] leading-[1.45] text-ink-secondary">
+              {retry.detail}
+            </span>
+          )}
+        </div>
+      </ContextBanner>
+    );
+  }
+
   return (
     <ContextBanner
       variant="inline"
       tone={tone}
       icon={<AlertTriangle className="size-3.5 shrink-0" />}
-      className="items-start py-2 text-[13px]"
+      className="py-2 text-[13px]"
     >
       <span className="selectable-text min-w-0 whitespace-pre-wrap break-words">
         {item.message}
@@ -693,7 +806,14 @@ export const TurnStageSection = memo(function TurnStageSection({
 
                 if (seg.kind === "notice") {
                   if (seg.item.item_type !== "notice") return null;
-                  return <StageNoticeSegment key={seg.key} item={seg.item} />;
+                  return (
+                    <StageNoticeSegment
+                      key={seg.key}
+                      item={seg.item}
+                      isLiveTrailing={isTurnActive && isLastSeg}
+                      holdViewport={holdViewport}
+                    />
+                  );
                 }
 
                 if (seg.kind === "assistant_message") {

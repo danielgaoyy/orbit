@@ -22931,6 +22931,7 @@ impl AgentOrchestrator {
             DriverEvent::ProviderSubagentTimeline {
                 subagent_id,
                 mut payload,
+                dedupe_key,
             } => {
                 sanitize_timeline_payload(&mut payload);
                 let aid = agent_id.to_string();
@@ -22941,20 +22942,24 @@ impl AgentOrchestrator {
                             Option<(orbit_protocol::ProviderSubagentEvent, bool)>,
                         > {
                             if let Some(ref cp) = cp_opt {
-                                Ok(s.append_provider_subagent_timeline_event_with_replay_checkpoint(
-                                &aid,
-                                &subagent_id,
-                                payload,
-                                &cp.message_id,
-                                &cp.turn_id,
-                                cp.spill_index,
-                                cp.next_byte_offset,
-                            )?)
+                                Ok(
+                                    s.append_provider_subagent_timeline_event_with_replay_checkpoint_and_key(
+                                        &aid,
+                                        &subagent_id,
+                                        payload,
+                                        dedupe_key.as_deref(),
+                                        &cp.message_id,
+                                        &cp.turn_id,
+                                        cp.spill_index,
+                                        cp.next_byte_offset,
+                                    )?,
+                                )
                             } else {
-                                Ok(Some(s.append_provider_subagent_event_upsert(
+                                Ok(Some(s.append_provider_subagent_event_upsert_with_key(
                                     &aid,
                                     &subagent_id,
                                     payload,
+                                    dedupe_key.as_deref(),
                                 )?))
                             }
                         },
@@ -35560,6 +35565,7 @@ mod fast_mode_orchestrator_tests {
                         level: "info".into(),
                         message: "r11_04_subagent_event_4099".into(),
                     },
+                    dedupe_key: None,
                 },
             )
             .await;

@@ -302,7 +302,11 @@ function fingerprintTimelineItem(item: TimelineItemView | null | undefined): str
     case "question_request":
       return `qr:${item.seq}:${item.resolved_answers?.length ?? 0}`;
     case "notice":
-      return `nt:${item.seq}:${item.level}:${item.message.length}`;
+      return `nt:${item.seq}:${item.level}:${item.message.length}:${
+        item.retry
+          ? `${item.retry.attempt}/${item.retry.max_attempts ?? ""}:${item.retry.merged_count}:${item.retry.recovered ? 1 : 0}:${item.retry.detail.length}`
+          : ""
+      }`;
     case "user_prompt":
       return `up:${item.seq}:${item.text.length}`;
     case "agent_message":

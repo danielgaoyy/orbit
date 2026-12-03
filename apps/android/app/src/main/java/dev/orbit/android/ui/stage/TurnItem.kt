@@ -67,6 +67,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -2180,14 +2181,20 @@ internal fun StageNoticeBannerRow(
             )
             .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
         horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
-        verticalAlignment = Alignment.CenterVertically,
+        verticalAlignment = Alignment.Top,
     ) {
-        OrbitLucideIcon(
-            iconRes = if (isErr) OrbitLucideIcons.TriangleAlert else OrbitLucideIcons.Info,
-            contentDescription = null,
-            tint = if (isErr) colors.dangerRemoved else colors.fgSecondary,
-            size = 14.dp,
-        )
+        val firstLineHeight = with(LocalDensity.current) { typography.meta.lineHeight.toDp() }
+        Box(
+            modifier = Modifier.height(firstLineHeight),
+            contentAlignment = Alignment.Center,
+        ) {
+            OrbitLucideIcon(
+                iconRes = if (isErr) OrbitLucideIcons.TriangleAlert else OrbitLucideIcons.Info,
+                contentDescription = null,
+                tint = if (isErr) colors.dangerRemoved else colors.fgSecondary,
+                size = 14.dp,
+            )
+        }
         SelectionContainer {
             Text(
                 text = notice.message,

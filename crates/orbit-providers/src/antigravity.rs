@@ -7449,7 +7449,7 @@ async fn flush_agy_wakeup_steps_before_steer(
             WakeupStep::SubagentsCanceled { ids } => {
                 cancel_agy_subagent_monitors(ids.as_deref(), subagent_monitors, evt_tx).await;
             }
-            WakeupStep::Notice { level, message } => {
+            WakeupStep::Notice { level, message, .. } => {
                 if level != "info" {
                     warn!(
                         agent_id = %parent_agent_id,
@@ -8295,7 +8295,7 @@ async fn run_agy_maintenance_pass(
                             .await;
                     }
                     WakeupStep::UserMessage { .. } => {}
-                    WakeupStep::Notice { level, message } => {
+                    WakeupStep::Notice { level, message, .. } => {
                         if level != "info" {
                             warn!(
                                 agent_id = %agent_id,
@@ -9930,6 +9930,7 @@ async fn cancel_agy_subagent_monitors(
                 .send(DriverEvent::ProviderSubagentTimeline {
                     subagent_id: sub_id.clone(),
                     payload,
+                    dedupe_key: None,
                 })
                 .await;
         }
@@ -9965,6 +9966,7 @@ async fn fail_agy_subagent_monitor(
             .send(DriverEvent::ProviderSubagentTimeline {
                 subagent_id: clean_id.to_string(),
                 payload,
+                dedupe_key: None,
             })
             .await;
     }
@@ -10005,8 +10007,11 @@ fn apply_subagent_wakeup_steps(
     entry: &mut AgySubagentMonitorEntry,
     steps: Vec<WakeupStep>,
     force_terminal_cancel: bool,
-) -> (Vec<TimelinePayload>, Option<ProviderSubagentStatus>) {
-    let mut payloads = Vec::new();
+) -> (
+    Vec<(TimelinePayload, Option<String>)>,
+    Option<ProviderSubagentStatus>,
+) {
+    let mut payloads: Vec<(TimelinePayload, Option<String>)> = Vec::new();
     let mut status_transition: Option<ProviderSubagentStatus> = None;
     for wake_ev in steps {
         match wake_ev {
@@ -10023,11 +10028,14 @@ fn apply_subagent_wakeup_steps(
                     entry.desc.updated_at = Utc::now();
                     status_transition = Some(ProviderSubagentStatus::Running);
                 }
-                payloads.push(TimelinePayload::UserPrompt {
-                    message_id: id,
-                    text,
-                    badges: Vec::new(),
-                });
+                payloads.push((
+                    TimelinePayload::UserPrompt {
+                        message_id: id,
+                        text,
+                        badges: Vec::new(),
+                    },
+                    None,
+                ));
             }
             WakeupStep::Thinking { id, text } => {
                 if !force_terminal_cancel && entry.desc.status != ProviderSubagentStatus::Running {
@@ -10035,7 +10043,10 @@ fn apply_subagent_wakeup_steps(
                     entry.desc.updated_at = Utc::now();
                     status_transition = Some(ProviderSubagentStatus::Running);
                 }
-                payloads.push(TimelinePayload::AssistantThinking { item_id: id, text });
+                payloads.push((
+                    TimelinePayload::AssistantThinking { item_id: id, text },
+                    None,
+                ));
             }
             WakeupStep::Message { id, text } => {
                 if !force_terminal_cancel && entry.desc.status != ProviderSubagentStatus::Running {
@@ -10043,11 +10054,14 @@ fn apply_subagent_wakeup_steps(
                     entry.desc.updated_at = Utc::now();
                     status_transition = Some(ProviderSubagentStatus::Running);
                 }
-                payloads.push(TimelinePayload::AssistantMessage {
-                    item_id: id,
-                    text,
-                    streaming: false,
-                });
+                payloads.push((
+                    TimelinePayload::AssistantMessage {
+                        item_id: id,
+                        text,
+                        streaming: false,
+                    },
+                    None,
+                ));
             }
             WakeupStep::Tool {
                 call_id,
@@ -10079,12 +10093,15 @@ fn apply_subagent_wakeup_steps(
                         entry.last_running_tool = None;
                     }
                 }
-                payloads.push(TimelinePayload::ToolCall {
-                    call_id,
-                    status,
-                    detail,
-                    background_task: None,
-                });
+                payloads.push((
+                    TimelinePayload::ToolCall {
+                        call_id,
+                        status,
+                        detail,
+                        background_task: None,
+                    },
+                    None,
+                ));
             }
             WakeupStep::BackgroundTaskStarted {
                 task_id,
@@ -10148,12 +10165,15 @@ fn apply_subagent_wakeup_steps(
                 entry
                     .bg_tasks
                     .insert(task_id, (cid.clone(), det.clone(), Some(bg_info.clone())));
-                payloads.push(TimelinePayload::ToolCall {
-                    call_id: cid,
-                    status: ToolCallStatus::Running,
-                    detail: det,
-                    background_task: Some(bg_info),
-                });
+                payloads.push((
+                    TimelinePayload::ToolCall {
+                        call_id: cid,
+                        status: ToolCallStatus::Running,
+                        detail: det,
+                        background_task: Some(bg_info),
+                    },
+                    None,
+                ));
             }
             WakeupStep::BackgroundTaskCompleted { task_id, canceled } => {
                 if let Some((cid, det, bg_info)) = entry.bg_tasks.remove(&task_id) {
@@ -10165,33 +10185,85 @@ fn apply_subagent_wakeup_steps(
                     {
                         entry.last_running_tool = None;
                     }
-                    payloads.push(TimelinePayload::ToolCall {
-                        call_id: cid,
-                        status: if canceled {
-                            ToolCallStatus::Failed
-                        } else {
-                            ToolCallStatus::Completed
+                    payloads.push((
+                        TimelinePayload::ToolCall {
+                            call_id: cid,
+                            status: if canceled {
+                                ToolCallStatus::Failed
+                            } else {
+                                ToolCallStatus::Completed
+                            },
+                            detail: det,
+                            background_task: bg_info,
                         },
-                        detail: det,
-                        background_task: bg_info,
-                    });
+                        None,
+                    ));
                 }
             }
             WakeupStep::Settled => {
-                payloads.extend(entry.drain_open_tool_timelines(ToolCallStatus::Completed));
+                payloads.extend(
+                    entry
+                        .drain_open_tool_timelines(ToolCallStatus::Completed)
+                        .into_iter()
+                        .map(|p| (p, None)),
+                );
                 entry.desc.status = ProviderSubagentStatus::Completed;
                 entry.desc.updated_at = Utc::now();
                 status_transition = Some(ProviderSubagentStatus::Completed);
             }
             WakeupStep::Failed { message } => {
-                payloads.extend(entry.drain_open_tool_timelines(ToolCallStatus::Failed));
+                payloads.extend(
+                    entry
+                        .drain_open_tool_timelines(ToolCallStatus::Failed)
+                        .into_iter()
+                        .map(|p| (p, None)),
+                );
                 entry.desc.status = ProviderSubagentStatus::Failed;
                 entry.desc.subtitle = Some(message);
                 entry.desc.updated_at = Utc::now();
                 status_transition = Some(ProviderSubagentStatus::Failed);
             }
-            WakeupStep::Notice { level, message } => {
-                payloads.push(TimelinePayload::Notice { level, message });
+            WakeupStep::Notice {
+                level,
+                message,
+                dedupe_key,
+            } => {
+                let next_payload = TimelinePayload::Notice { level, message };
+                if let Some(ref k) = dedupe_key
+                    && let Some((prev_payload, Some(prev_k))) = payloads.last_mut()
+                    && prev_k == k
+                {
+                    let is_downgrade = match (&*prev_payload, &next_payload) {
+                        (
+                            TimelinePayload::Notice {
+                                level: prev_level,
+                                message: prev_msg,
+                            },
+                            TimelinePayload::Notice {
+                                level: next_level,
+                                message: next_msg,
+                            },
+                        ) => match (
+                            orbit_protocol::parse_api_retry_notice(prev_msg),
+                            orbit_protocol::parse_api_retry_notice(next_msg),
+                        ) {
+                            (Some(prev_r), Some(next_r)) => {
+                                next_r.attempt < prev_r.attempt
+                                    || (next_r.attempt == prev_r.attempt
+                                        && prev_level == "error"
+                                        && next_level != "error"
+                                        && !next_r.already_recovered)
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    if !is_downgrade {
+                        *prev_payload = next_payload;
+                    }
+                } else {
+                    payloads.push((next_payload, dedupe_key));
+                }
             }
             WakeupStep::SubagentSpawned { .. }
             | WakeupStep::SubagentMessaged { .. }
@@ -10199,7 +10271,12 @@ fn apply_subagent_wakeup_steps(
         }
     }
     if force_terminal_cancel && entry.desc.status == ProviderSubagentStatus::Running {
-        payloads.extend(entry.drain_open_tool_timelines(ToolCallStatus::Failed));
+        payloads.extend(
+            entry
+                .drain_open_tool_timelines(ToolCallStatus::Failed)
+                .into_iter()
+                .map(|p| (p, None)),
+        );
         entry.desc.status = ProviderSubagentStatus::Canceled;
         entry.desc.updated_at = Utc::now();
         entry.monitor.in_wakeup = false;
@@ -10236,11 +10313,12 @@ async fn poll_agy_subagent_monitor(
             .send(DriverEvent::ProviderSubagentUpsert(entry.desc.clone()))
             .await;
     }
-    for payload in payloads {
+    for (payload, dedupe_key) in payloads {
         let _ = evt_tx
             .send(DriverEvent::ProviderSubagentTimeline {
                 subagent_id: sub_id.to_string(),
                 payload,
+                dedupe_key,
             })
             .await;
     }
@@ -10344,11 +10422,12 @@ async fn register_agy_subagent_monitor_in_dir(
         let _ = evt_tx
             .send(DriverEvent::ProviderSubagentUpsert(entry.desc.clone()))
             .await;
-        for payload in initial_timeline {
+        for (payload, dedupe_key) in initial_timeline {
             let _ = evt_tx
                 .send(DriverEvent::ProviderSubagentTimeline {
                     subagent_id: clean_id.to_string(),
                     payload,
+                    dedupe_key,
                 })
                 .await;
         }
@@ -11181,6 +11260,7 @@ enum WakeupStep {
     Notice {
         level: String,
         message: String,
+        dedupe_key: Option<String>,
     },
     Failed {
         message: String,
@@ -13535,15 +13615,7 @@ fn split_acp_runtime_warnings(chunk: &str) -> (Vec<String>, String) {
 }
 
 fn is_acp_runtime_warning_body(body: &str) -> bool {
-    let lower = body.to_ascii_lowercase();
-    lower.starts_with("api error")
-        || lower.starts_with("the stream was interrupted")
-        || lower.starts_with("rate limit")
-        || lower.starts_with("request failed")
-        || lower.starts_with("connection ")
-        || lower.starts_with("network ")
-        || lower.starts_with("retrying")
-        || lower.starts_with("error:")
+    orbit_protocol::is_provider_runtime_warning_body(body)
 }
 
 /// Unwrap double-encoded JSON string arguments emitted in `transcript.jsonl` `tool_calls[].args`.
@@ -13823,6 +13895,7 @@ struct AgyTranscriptMonitor {
     pending_silent_tools: VecDeque<PendingTranscriptToolMeta>,
     active_bg_tasks: HashMap<String, ActiveTranscriptBgTask>,
     consecutive_errors: u32,
+    error_burst_start_step: Option<u64>,
     last_error_at: Option<Instant>,
     last_error_message: Option<String>,
     in_progress_thinking_lens: HashMap<u64, usize>,
@@ -13867,6 +13940,7 @@ impl AgyTranscriptMonitor {
             pending_silent_tools: VecDeque::new(),
             active_bg_tasks: HashMap::new(),
             consecutive_errors: 0,
+            error_burst_start_step: None,
             last_error_at: None,
             last_error_message: None,
             in_progress_thinking_lens: HashMap::new(),
@@ -14148,6 +14222,7 @@ impl AgyTranscriptMonitor {
         self.pending_tools.clear();
         self.pending_silent_tools.clear();
         self.consecutive_errors = 0;
+        self.error_burst_start_step = None;
         self.last_error_at = None;
         self.last_error_message = None;
         self.in_progress_thinking_lens.clear();
@@ -14275,6 +14350,7 @@ impl AgyTranscriptMonitor {
             self.has_in_progress_planner = false;
             self.pending_tools.clear();
             self.consecutive_errors = 0;
+            self.error_burst_start_step = None;
             self.last_error_at = None;
             out.push(WakeupStep::Failed {
                 message: format!("Background wakeup stopped after {attempts} error(s): {reason}"),
@@ -14963,6 +15039,7 @@ impl AgyTranscriptMonitor {
                 bg_deltas.push(BgTaskDelta::Compacted { manual });
                 if !silent {
                     self.consecutive_errors = 0;
+                    self.error_burst_start_step = None;
                     self.last_error_at = None;
                     self.last_error_message = None;
                     self.last_in_progress_heartbeat = Some(Instant::now());
@@ -14972,6 +15049,7 @@ impl AgyTranscriptMonitor {
                     out.push(WakeupStep::Notice {
                         level: "compaction".into(),
                         message: message.into(),
+                        dedupe_key: Some(format!("notice:compaction:{step_idx}")),
                     });
                 }
                 continue;
@@ -14989,6 +15067,7 @@ impl AgyTranscriptMonitor {
                     self.in_wakeup = true;
                     self.wakeup_idle_settled = false;
                     self.consecutive_errors = 0;
+                    self.error_burst_start_step = None;
                     self.last_error_at = None;
                     self.last_error_message = None;
                     self.last_in_progress_heartbeat = Some(Instant::now());
@@ -15016,6 +15095,7 @@ impl AgyTranscriptMonitor {
                 let was_idle = !self.in_wakeup;
                 self.in_wakeup = true;
                 self.consecutive_errors = 0;
+                self.error_burst_start_step = None;
                 self.last_error_at = None;
                 self.last_error_message = None;
                 if was_idle {
@@ -15034,6 +15114,13 @@ impl AgyTranscriptMonitor {
                 self.consecutive_errors = self.consecutive_errors.saturating_add(1);
                 self.last_error_at = Some(Instant::now());
                 self.last_error_message = Some(err_msg.to_string());
+                let dedupe_key = if orbit_protocol::parse_api_retry_notice(err_msg).is_some() {
+                    let burst_step = *self.error_burst_start_step.get_or_insert(step_idx);
+                    Some(format!("notice:error_burst:{burst_step}"))
+                } else {
+                    self.error_burst_start_step = None;
+                    Some(format!("notice:step:{step_idx}"))
+                };
                 out.push(WakeupStep::Notice {
                     level: if self.consecutive_errors >= WAKEUP_ERROR_EXHAUSTED_COUNT {
                         "error".into()
@@ -15041,6 +15128,7 @@ impl AgyTranscriptMonitor {
                         "warning".into()
                     },
                     message: err_msg.to_string(),
+                    dedupe_key,
                 });
             } else if (self.in_wakeup || self.wakeup_idle_settled)
                 && step_type == "PLANNER_RESPONSE"
@@ -15060,6 +15148,7 @@ impl AgyTranscriptMonitor {
                     });
                 }
                 self.consecutive_errors = 0;
+                self.error_burst_start_step = None;
                 self.last_error_at = None;
                 self.last_error_message = None;
                 self.last_in_progress_heartbeat = Some(Instant::now());
@@ -15114,6 +15203,7 @@ impl AgyTranscriptMonitor {
                     });
                 }
                 self.consecutive_errors = 0;
+                self.error_burst_start_step = None;
                 self.last_error_at = None;
                 self.last_error_message = None;
                 self.last_in_progress_heartbeat = Some(Instant::now());
@@ -16711,7 +16801,7 @@ mod tests {
         )));
         assert!(steps.iter().any(|s| matches!(
             s,
-            WakeupStep::Notice { level, message }
+            WakeupStep::Notice { level, message, .. }
                 if level == "warning" && message.contains("i/o timeout")
         )));
 
@@ -17120,7 +17210,7 @@ mod tests {
         // Must surface compaction divider notice AND incremental thinking while PLANNER_RESPONSE is still RUNNING!
         assert!(steps1.iter().any(|s| matches!(
             s,
-            WakeupStep::Notice { level, message } if level == "compaction" && message.contains("compacted")
+            WakeupStep::Notice { level, message, .. } if level == "compaction" && message.contains("compacted")
         )));
         assert!(steps1.iter().any(|s| matches!(
             s,
@@ -22377,6 +22467,7 @@ Task logs are available at: file:///tmp/task-1295.log\n";
                 DriverEvent::ProviderSubagentTimeline {
                     subagent_id,
                     payload: TimelinePayload::AssistantThinking { text, .. },
+                    ..
                 } if subagent_id == sub_id && text.contains("Inspecting module now") => {
                     saw_sub_thinking = true;
                 }
@@ -22389,6 +22480,7 @@ Task logs are available at: file:///tmp/task-1295.log\n";
                             background_task: Some(_),
                             ..
                         },
+                    ..
                 } if subagent_id == sub_id && call_id == "sub_tool_1" => {
                     saw_sub_tool_running = true;
                 }
@@ -22426,6 +22518,7 @@ Task logs are available at: file:///tmp/task-1295.log\n";
                             status: ToolCallStatus::Failed,
                             ..
                         },
+                    ..
                 } if subagent_id == sub_id && call_id == "sub_tool_1" => {
                     saw_sub_tool_failed = true;
                 }
@@ -22727,6 +22820,7 @@ Task logs are available at: file:///tmp/task-1295.log\n";
                         status: ToolCallStatus::Failed,
                         ..
                     },
+                ..
             } = ev
                 && subagent_id == sub_id
             {

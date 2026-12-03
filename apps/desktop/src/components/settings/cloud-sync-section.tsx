@@ -676,9 +676,11 @@ export const CloudSyncSection = memo(function CloudSyncSection() {
       {displayError && (
         <div
           role="alert"
-          className="border-signal-danger-border bg-signal-danger-bg text-signal-danger flex flex-wrap items-center gap-2 rounded-xl border p-3 text-[13px]"
+          className="border-signal-danger-border bg-signal-danger-bg text-signal-danger flex flex-wrap items-start gap-2 rounded-xl border p-3 text-[13px] leading-[1.45]"
         >
-          <AlertCircle className="size-[16px] shrink-0" />
+          <span className="flex h-[1lh] shrink-0 items-center">
+            <AlertCircle className="size-[16px] shrink-0" />
+          </span>
           <span className="min-w-0 flex-1 break-words">{displayError}</span>
           {(state === "error" || isAuthExpiredError) && !deviceFlow && (
             <Button

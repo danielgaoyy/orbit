@@ -2092,6 +2092,15 @@ export interface BackgroundTaskInfo {
   log_path?: string | null;
 }
 
+export interface RetryNoticeView {
+  attempt: number;
+  max_attempts?: number | null;
+  merged_count: number;
+  recovered: boolean;
+  summary: string;
+  detail: string;
+}
+
 export type TimelineItemView =
   | {
       item_type: "user_prompt";
@@ -2154,6 +2163,7 @@ export type TimelineItemView =
       seq: number;
       level: string;
       message: string;
+      retry?: RetryNoticeView | null;
       timestamp_ms?: number | null;
     }
   | {
@@ -2921,6 +2931,7 @@ export interface StageTurnView {
   completed_at_ms: number | null;
   latest_activity_ms?: number | null;
   latest_visible_progress_ms?: number | null;
+  fork_up_to_seq?: number | null;
 }
 
 export type SessionTouchedFileAction = "created" | "edited" | "read";

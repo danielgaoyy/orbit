@@ -952,6 +952,7 @@ export function resolveTurnForkSeq(turn: StageTurnView): number | null {
     if (typeof seq === "number" && seq > maxSeq) maxSeq = seq;
   };
   record(turn.anchor_seq);
+  record(turn.fork_up_to_seq);
   record(turn.user_prompt?.seq);
   record(turn.agent_message?.seq);
   record(turn.terminal_reply?.seq);

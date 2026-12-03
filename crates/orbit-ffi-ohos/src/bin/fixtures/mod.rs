@@ -200,8 +200,8 @@ fn timeline_examples() -> Vec<TimelineItemView> {
             7,
             Some("turn-0"),
             TimelinePayload::Notice {
-                level: "info".into(),
-                message: "Ready".into(),
+                level: "warning".into(),
+                message: "API error (attempt 2/5): transport error (Unavailable, HTTP 503): No capacity available".into(),
             },
         ),
         make_event(

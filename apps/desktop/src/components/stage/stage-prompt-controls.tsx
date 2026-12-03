@@ -1612,9 +1612,11 @@ export const RewindTurnDialog = memo(function RewindTurnDialog({
         )}
 
         {isAgentRunning && (
-          <div className="flex items-center gap-2 rounded-lg border border-signal-warning-border bg-signal-warning-bg px-3 py-2 text-[13px] leading-[1.45] text-signal-warning">
-            <AlertTriangle className="size-3.5 shrink-0" />
-            <span>{t("stage.stopActiveTurn")}</span>
+          <div className="flex items-start gap-2 rounded-lg border border-signal-warning-border bg-signal-warning-bg px-3 py-2 text-[13px] leading-[1.45] text-signal-warning">
+            <span className="flex h-[1lh] shrink-0 items-center">
+              <AlertTriangle className="size-3.5 shrink-0" />
+            </span>
+            <span className="min-w-0 break-words">{t("stage.stopActiveTurn")}</span>
           </div>
         )}
 

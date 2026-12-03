@@ -19875,7 +19875,8 @@ impl OrbitAppCore {
         parent_agent_id: &str,
         subagent_id: &str,
     ) -> Vec<ProviderSubagentEvent> {
-        self.hosts
+        let raw = self
+            .hosts
             .read()
             .ok()
             .and_then(|g| {
@@ -19884,7 +19885,8 @@ impl OrbitAppCore {
                     .get(&(parent_agent_id.to_string(), subagent_id.to_string()))
                     .cloned()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        coalesce_provider_subagent_retry_events(&raw)
     }
 
     /// Projects a provider-native subagent's `TimelinePayload` stream through the exact same
@@ -32573,6 +32575,127 @@ fn provider_subagent_logical_key(payload: &TimelinePayload) -> Option<(&'static 
         }
         _ => None,
     }
+}
+
+fn coalesce_provider_subagent_retry_events(
+    events: &[ProviderSubagentEvent],
+) -> Vec<ProviderSubagentEvent> {
+    if events.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(events.len());
+    let mut idx = 0;
+
+    while idx < events.len() {
+        let ev = &events[idx];
+        let TimelinePayload::Notice { level, message } = &ev.payload else {
+            out.push(ev.clone());
+            idx += 1;
+            continue;
+        };
+        let Some(first_parsed) = orbit_protocol::parse_api_retry_notice(message) else {
+            out.push(ev.clone());
+            idx += 1;
+            continue;
+        };
+
+        let mut max_attempt = first_parsed.attempt;
+        let mut max_attempts = first_parsed.max_attempts;
+        let mut merged_count = 1u32;
+        let mut any_error_level = level == "error";
+        let mut any_already_recovered = first_parsed.already_recovered;
+        let mut latest_detail = first_parsed.detail;
+        let mut latest_ts = ev.timestamp;
+
+        let mut scan = idx + 1;
+        while scan < events.len() {
+            if let TimelinePayload::Notice {
+                level: l2,
+                message: m2,
+            } = &events[scan].payload
+                && let Some(next_parsed) = orbit_protocol::parse_api_retry_notice(m2)
+            {
+                merged_count = merged_count.saturating_add(1);
+                if next_parsed.attempt >= max_attempt {
+                    max_attempt = next_parsed.attempt;
+                    if !next_parsed.detail.is_empty() {
+                        latest_detail = next_parsed.detail;
+                    }
+                }
+                if next_parsed.max_attempts.is_some() {
+                    max_attempts = next_parsed.max_attempts;
+                }
+                if l2 == "error" {
+                    any_error_level = true;
+                }
+                if next_parsed.already_recovered {
+                    any_already_recovered = true;
+                }
+                latest_ts = events[scan].timestamp;
+                scan += 1;
+                continue;
+            }
+            break;
+        }
+
+        let recovered = any_already_recovered || {
+            let mut progressed = false;
+            for later in &events[scan..] {
+                match &later.payload {
+                    TimelinePayload::UserPrompt { .. } => break,
+                    TimelinePayload::Notice { level: l, .. } if l == "error" => break,
+                    TimelinePayload::AssistantThinking { .. }
+                    | TimelinePayload::ToolCall { .. }
+                    | TimelinePayload::PermissionRequest { .. }
+                    | TimelinePayload::QuestionRequest { .. } => {
+                        progressed = true;
+                        break;
+                    }
+                    TimelinePayload::AssistantMessage {
+                        text, streaming, ..
+                    } if *streaming || !text.trim().is_empty() => {
+                        progressed = true;
+                        break;
+                    }
+                    TimelinePayload::Notice { level: l, .. }
+                        if l == "wakeup" || l == "compaction" =>
+                    {
+                        progressed = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            progressed
+        };
+        let effective_level = if recovered {
+            "warning".to_string()
+        } else if any_error_level {
+            "error".to_string()
+        } else {
+            level.clone()
+        };
+        let clean_msg = orbit_protocol::format_api_retry_notice_message(
+            max_attempt,
+            max_attempts,
+            merged_count,
+            recovered,
+            &latest_detail,
+        );
+        out.push(ProviderSubagentEvent {
+            seq: ev.seq,
+            parent_agent_id: ev.parent_agent_id.clone(),
+            subagent_id: ev.subagent_id.clone(),
+            timestamp: latest_ts,
+            payload: TimelinePayload::Notice {
+                level: effective_level,
+                message: clean_msg,
+            },
+        });
+        idx = scan;
+    }
+
+    out
 }
 
 fn collect_running_provider_subagent_parents(h: &HostMemoryState) -> Vec<String> {

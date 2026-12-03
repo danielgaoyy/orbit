@@ -59,6 +59,7 @@ export function DetachedTerminalWindow({
   // Keep theme, locale, and terminal typography live-synced when preferences change in main window
   useEffect(() => {
     if (typeof window === "undefined") return;
+    orbitActions.syncAppearanceFromStorage();
     const onStorage = () => {
       orbitActions.syncAppearanceFromStorage();
     };

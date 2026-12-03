@@ -114,27 +114,46 @@ fn resolve_ssh_binary() -> &'static str {
     }
 }
 
-fn build_ssh_command() -> Command {
-    let mut cmd = Command::new(resolve_ssh_binary());
-    let mut path_parts = vec![
-        "/opt/homebrew/bin".to_string(),
-        "/usr/local/bin".to_string(),
-        "/usr/bin".to_string(),
-        "/bin".to_string(),
-        "/usr/sbin".to_string(),
-        "/sbin".to_string(),
-    ];
-    if let Some(home) = resolve_user_home() {
-        path_parts.insert(0, home.join(".local/bin").to_string_lossy().to_string());
+fn headless_cmd<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
     }
-    if let Ok(existing) = std::env::var("PATH") {
-        for p in existing.split(':') {
-            if !p.is_empty() && !path_parts.iter().any(|x| x == p) {
-                path_parts.push(p.to_string());
+    cmd
+}
+
+fn build_ssh_command() -> Command {
+    let mut cmd = headless_cmd(resolve_ssh_binary());
+    let mut path_parts: Vec<PathBuf> = Vec::new();
+    #[cfg(unix)]
+    {
+        for p in [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ] {
+            path_parts.push(PathBuf::from(p));
+        }
+    }
+    if let Some(home) = resolve_user_home() {
+        path_parts.insert(0, home.join(".local").join("bin"));
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        for p in std::env::split_paths(&existing) {
+            if !p.as_os_str().is_empty() && !path_parts.iter().any(|x| x == &p) {
+                path_parts.push(p);
             }
         }
     }
-    cmd.env("PATH", path_parts.join(":"));
+    if let Ok(joined) = std::env::join_paths(&path_parts) {
+        cmd.env("PATH", joined);
+    }
     cmd
 }
 
@@ -367,7 +386,7 @@ pub fn discover_local_daemon_pairing_uri() -> Option<String> {
         }
     }
     if is_desktop && let Some(orbit_bin) = candidates.into_iter().find(|p| p.is_file()) {
-        let status_out = Command::new(&orbit_bin)
+        let status_out = headless_cmd(&orbit_bin)
             .args(["daemon", "status"])
             .output()
             .ok();
@@ -376,9 +395,9 @@ pub fn discover_local_daemon_pairing_uri() -> Option<String> {
             .map(|o| String::from_utf8_lossy(&o.stdout).contains("RUNNING"))
             .unwrap_or(false);
         if !already_running {
-            let _ = Command::new(&orbit_bin).args(["daemon", "up"]).output();
+            let _ = headless_cmd(&orbit_bin).args(["daemon", "up"]).output();
         }
-        if let Ok(out) = Command::new(orbit_bin).arg("pair").output()
+        if let Ok(out) = headless_cmd(orbit_bin).arg("pair").output()
             && out.status.success()
         {
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1663,7 +1682,7 @@ pub fn pick_local_directory(initial_dir: Option<&str>) -> Result<Option<String>,
              {init_line}\
              if ($d.ShowDialog() -eq 'OK') {{ [Console]::Out.WriteLine($d.SelectedPath) }}"
         );
-        let out = Command::new("powershell")
+        let out = headless_cmd("powershell")
             .args(["-NoProfile", "-Sta", "-Command", &script])
             .output()
             .map_err(|e| format!("failed to open Windows folder picker: {e}"))?;
@@ -1856,7 +1875,7 @@ $d.Filter = $env:ORBIT_SAVE_FILTER
 if ($env:ORBIT_SAVE_DIR) { $d.InitialDirectory = $env:ORBIT_SAVE_DIR }
 if ($d.ShowDialog() -eq 'OK') { [Console]::Out.WriteLine($d.FileName) }
 "#;
-        let mut cmd = Command::new("powershell");
+        let mut cmd = headless_cmd("powershell");
         cmd.args(["-NoProfile", "-Sta", "-Command", SCRIPT])
             .env("ORBIT_SAVE_NAME", &effective_name)
             .env("ORBIT_SAVE_FILTER", &filter);
@@ -2135,7 +2154,7 @@ pub fn list_local_workspace_files(cwd: &str, limit: usize) -> Option<Vec<String>
     if !dir.is_dir() {
         return None;
     }
-    if let Ok(out) = Command::new("git")
+    if let Ok(out) = headless_cmd("git")
         .args(["ls-files", "--cached", "--others", "--exclude-standard"])
         .current_dir(&dir)
         .output()

@@ -78,6 +78,7 @@ import dev.orbit.android.store.OrbitFormatters
 import dev.orbit.android.store.OrbitSidebarProjectSort
 import dev.orbit.android.store.OrbitSidebarThreadFilter
 import dev.orbit.android.store.OrbitUiState
+import dev.orbit.android.store.isBackgroundWaiting
 import dev.orbit.android.store.isForegroundRunning
 import dev.orbit.android.ui.theme.OrbitCompactDropdownMenu
 import dev.orbit.android.ui.theme.OrbitComposeIcon
@@ -1172,6 +1173,15 @@ private fun ConversationTreeRow(
                                 .size(7.dp)
                                 .clip(CircleShape)
                                 .background(unreadBlue),
+                        )
+                    }
+
+                    (agent.isBackgroundWaiting() || agent.hasArmedTimers) -> {
+                        Icon(
+                            imageVector = Icons.Outlined.Schedule,
+                            contentDescription = "Timer armed",
+                            tint = colors.fgMuted,
+                            modifier = Modifier.size(13.dp),
                         )
                     }
 

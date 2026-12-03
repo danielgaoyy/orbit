@@ -36,6 +36,7 @@ export struct ContextOccupancyPill {
   @Local private stageStore: OrbitStageStore = OrbitHarmonyStore.getInstance().stageStore;
 
   private pollTimerId: number = -1;
+  private wasActiveRunning: boolean = false;
 
   aboutToAppear(): void {
     void this.store.refreshContextOccupancy();
@@ -65,16 +66,23 @@ export struct ContextOccupancyPill {
   }
 
   private syncPollTimer(): void {
-    if (this.store.isActiveAgentRunning() && this.store.selectedAgentId.length > 0) {
+    const running = this.store.isActiveAgentRunning() && this.store.selectedAgentId.length > 0;
+    if (running) {
+      this.wasActiveRunning = true;
       if (this.pollTimerId === -1) {
         this.pollTimerId = setInterval(() => {
           if (this.store.isActiveAgentRunning()) {
             void this.store.refreshContextOccupancy();
           }
-        }, 20_000);
+        }, 10_000);
       }
     } else {
+      const justSettled = this.wasActiveRunning;
+      this.wasActiveRunning = false;
       this.clearPollTimer();
+      if (justSettled && this.store.selectedAgentId.length > 0) {
+        void this.store.refreshContextOccupancy();
+      }
     }
   }
 

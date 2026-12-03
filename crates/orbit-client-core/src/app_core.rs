@@ -2766,7 +2766,15 @@ impl OrbitAppCore {
                     if !ag_list.is_empty() {
                         mem.initial_agents_hydrated = true;
                     }
-                    for ag in ag_list {
+                    for mut ag in ag_list {
+                        if matches!(
+                            ag.status,
+                            AgentStatus::Running { .. }
+                                | AgentStatus::Initializing
+                                | AgentStatus::AutonomousWakeup { .. }
+                        ) {
+                            ag.status = AgentStatus::Idle;
+                        }
                         initial_prefs
                             .entry((h.host_id.clone(), ag.agent_id.clone()))
                             .or_insert_with(|| ClientThreadPref {
@@ -8153,6 +8161,19 @@ impl OrbitAppCore {
         let mut persist_has_older: Option<(String, bool)> = None;
         let mut history_page_to_persist: Option<Vec<TimelineEvent>> = None;
         let mut tail_jump_to_persist: Option<(String, Vec<TimelineEvent>)> = None;
+        let mut cross_host_parents_to_dirty: Vec<(String, String)> = Vec::new();
+        let mut push_cross_host_parent = |parent_host: Option<&str>, parent_id: &str| {
+            if let Some(ph) = parent_host
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != host_id)
+                && !parent_id.is_empty()
+                && !cross_host_parents_to_dirty
+                    .iter()
+                    .any(|(eh, ep)| eh == ph && ep == parent_id)
+            {
+                cross_host_parents_to_dirty.push((ph.to_string(), parent_id.to_string()));
+            }
+        };
 
         if let Ok(mut guard) = self.hosts.write()
             && let Some(state) = guard.get_mut(host_id)
@@ -8214,8 +8235,14 @@ impl OrbitAppCore {
                 WireMessage::Pong { ts_ms } => {
                     let now = unix_ms_now();
                     if now >= ts_ms && (now - ts_ms) < 60_000 {
-                        state.last_ping_ms = Some((now - ts_ms) as u32);
-                        notify_fleet = true;
+                        let ping_ms = (now - ts_ms) as u32;
+                        let should_notify = state
+                            .last_ping_ms
+                            .is_none_or(|prev| prev.abs_diff(ping_ms) >= 15);
+                        state.last_ping_ms = Some(ping_ms);
+                        if should_notify {
+                            notify_fleet = true;
+                        }
                     }
                 }
                 WireMessage::DiscoveredProjectsSnapshot { projects, .. } => {
@@ -8419,8 +8446,18 @@ impl OrbitAppCore {
                         state.mark_stage_dirty(&ag_id, 0, true);
                     }
                     if let Some(ref parent_id) = agent.parent_agent_id {
-                        state.mark_stage_meta_dirty(parent_id);
-                        push_notify_timeline(parent_id.clone());
+                        if agent
+                            .parent_host_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_none_or(|ph| ph == host_id)
+                        {
+                            state.mark_stage_meta_dirty(parent_id);
+                            push_notify_timeline(parent_id.clone());
+                        } else {
+                            push_cross_host_parent(agent.parent_host_id.as_deref(), parent_id);
+                        }
                     }
                     if agent.read_seq > 0 || agent.is_pinned {
                         server_pref_syncs.push((
@@ -8545,6 +8582,7 @@ impl OrbitAppCore {
                     let prev_epoch = prev_summary.map(|a| a.timeline_epoch);
                     let prev_pinned = prev_summary.map(|a| a.is_pinned);
                     let prev_parent_id = prev_summary.and_then(|a| a.parent_agent_id.clone());
+                    let prev_parent_host_id = prev_summary.and_then(|a| a.parent_host_id.clone());
                     let prev_human_prompt_at = prev_summary.and_then(|a| a.last_human_prompt_at);
                     agent.last_human_prompt_at =
                         merge_monotonic_opt_utc(prev_human_prompt_at, agent.last_human_prompt_at);
@@ -8603,14 +8641,34 @@ impl OrbitAppCore {
                     }
                     if !stage_fields_unchanged {
                         if let Some(ref parent_id) = agent.parent_agent_id {
-                            state.mark_stage_meta_dirty(parent_id);
-                            push_notify_timeline(parent_id.clone());
+                            if agent
+                                .parent_host_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .is_none_or(|ph| ph == host_id)
+                            {
+                                state.mark_stage_meta_dirty(parent_id);
+                                push_notify_timeline(parent_id.clone());
+                            } else {
+                                push_cross_host_parent(agent.parent_host_id.as_deref(), parent_id);
+                            }
                         }
                         if let Some(prev_pid) = prev_parent_id
-                            && agent.parent_agent_id.as_deref() != Some(prev_pid.as_str())
+                            && (agent.parent_agent_id.as_deref() != Some(prev_pid.as_str())
+                                || agent.parent_host_id != prev_parent_host_id)
                         {
-                            state.mark_stage_meta_dirty(&prev_pid);
-                            push_notify_timeline(prev_pid);
+                            if prev_parent_host_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .is_none_or(|ph| ph == host_id)
+                            {
+                                state.mark_stage_meta_dirty(&prev_pid);
+                                push_notify_timeline(prev_pid);
+                            } else {
+                                push_cross_host_parent(prev_parent_host_id.as_deref(), &prev_pid);
+                            }
                         }
                     }
                     let pin_sync = if state.host_sync_supported
@@ -8646,10 +8704,11 @@ impl OrbitAppCore {
                     }
                 }
                 WireMessage::AgentDeleted { agent_id } => {
-                    let parent_id = state
-                        .agents
-                        .get(&agent_id)
-                        .and_then(|a| a.parent_agent_id.clone());
+                    let parent_ref = state.agents.get(&agent_id).and_then(|a| {
+                        a.parent_agent_id
+                            .clone()
+                            .map(|pid| (a.parent_host_id.clone(), pid))
+                    });
                     state.agents.remove(&agent_id);
                     state.pending_permissions.retain(|p| p.agent_id != agent_id);
                     state.cancelled_optimistic_agents.remove(&agent_id);
@@ -8683,9 +8742,18 @@ impl OrbitAppCore {
                     state.stage_dirty.remove(&agent_id);
                     state.caught_up_agents.remove(&agent_id);
                     state.rewound_agents.remove(&agent_id);
-                    if let Some(pid) = parent_id {
-                        state.mark_stage_meta_dirty(&pid);
-                        push_notify_timeline(pid);
+                    if let Some((parent_host, pid)) = parent_ref {
+                        if parent_host
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_none_or(|ph| ph == host_id)
+                        {
+                            state.mark_stage_meta_dirty(&pid);
+                            push_notify_timeline(pid);
+                        } else {
+                            push_cross_host_parent(parent_host.as_deref(), &pid);
+                        }
                     }
                     notify_fleet = true;
                     notify_host = true;
@@ -9084,7 +9152,11 @@ impl OrbitAppCore {
                     }
                     state.touch_provider_subagent_lru(&key);
                     state.enforce_provider_subagent_timeline_bounds(Some(&key));
-                    notify_host = true;
+                    if state.active_provider_subagent.as_ref() == Some(&key)
+                        || state.subscribed_provider_subagents.contains(&key)
+                    {
+                        notify_host = true;
+                    }
                 }
                 WireMessage::ProviderSubagentTimelineLive { event } => {
                     let key = (event.parent_agent_id.clone(), event.subagent_id.clone());
@@ -9109,7 +9181,11 @@ impl OrbitAppCore {
                     }
                     state.touch_provider_subagent_lru(&key);
                     state.enforce_provider_subagent_timeline_bounds(Some(&key));
-                    notify_host = true;
+                    if state.active_provider_subagent.as_ref() == Some(&key)
+                        || state.subscribed_provider_subagents.contains(&key)
+                    {
+                        notify_host = true;
+                    }
                 }
                 WireMessage::RewindPreviewResult {
                     request_id,
@@ -9429,8 +9505,18 @@ impl OrbitAppCore {
                         && let Some(ag) = state.agents.get_mut(&agent_id)
                     {
                         ag.status = status.clone();
-                        if ag.parent_host_id.as_deref().is_none_or(|ph| ph == host_id) {
-                            parent_to_notify_meta = ag.parent_agent_id.clone();
+                        if let Some(ref pid) = ag.parent_agent_id {
+                            if ag
+                                .parent_host_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .is_none_or(|ph| ph == host_id)
+                            {
+                                parent_to_notify_meta = Some(pid.clone());
+                            } else {
+                                push_cross_host_parent(ag.parent_host_id.as_deref(), pid);
+                            }
                         }
                         notify_fleet = true;
                         notify_host = true;
@@ -12768,6 +12854,15 @@ impl OrbitAppCore {
                 }
             });
         }
+        if !cross_host_parents_to_dirty.is_empty()
+            && let Ok(mut guard) = self.hosts.write()
+        {
+            for (ph, pid) in &cross_host_parents_to_dirty {
+                if let Some(pstate) = guard.get_mut(ph) {
+                    pstate.mark_stage_meta_dirty(pid);
+                }
+            }
+        }
         if notify_fleet {
             self.emit(|revision| CoreNotification::FleetChanged { revision });
         }
@@ -12775,6 +12870,21 @@ impl OrbitAppCore {
             self.emit(|revision| CoreNotification::HostChanged {
                 revision,
                 host_id: host_id.to_string(),
+            });
+        }
+        let mut notified_cross_hosts: Vec<String> = Vec::new();
+        for (ph, pid) in cross_host_parents_to_dirty {
+            if !notified_cross_hosts.iter().any(|h| h == &ph) {
+                notified_cross_hosts.push(ph.clone());
+                self.emit(|revision| CoreNotification::HostChanged {
+                    revision,
+                    host_id: ph.clone(),
+                });
+            }
+            self.emit(|revision| CoreNotification::TimelineChanged {
+                revision,
+                host_id: ph,
+                agent_id: pid,
             });
         }
         for agent_id in notify_timeline_agents {

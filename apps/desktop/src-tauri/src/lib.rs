@@ -592,24 +592,42 @@ fn on_network_changed(state: State<'_, DesktopAppState>) {
 }
 
 #[tauri::command]
-fn get_agent_timeline(
-    state: State<'_, DesktopAppState>,
-    host_id: String,
-    agent_id: String,
-) -> AgentTimelineView {
-    state.core.agent_timeline(&host_id, &agent_id)
+fn set_window_theme(app: AppHandle, theme: Option<String>) {
+    let target = match theme.as_deref() {
+        Some("dark") => Some(tauri::Theme::Dark),
+        Some("light") => Some(tauri::Theme::Light),
+        _ => None,
+    };
+    for win in app.webview_windows().values() {
+        let _ = win.set_theme(target);
+    }
 }
 
 #[tauri::command]
-fn get_agent_timeline_delta(
+async fn get_agent_timeline(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    agent_id: String,
+) -> Result<AgentTimelineView, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || core.agent_timeline(&host_id, &agent_id))
+        .await
+        .map_err(|e| format!("agent timeline task error: {e}"))
+}
+
+#[tauri::command]
+async fn get_agent_timeline_delta(
     state: State<'_, DesktopAppState>,
     host_id: String,
     agent_id: String,
     since_seq: u64,
-) -> AgentTimelineDeltaView {
-    state
-        .core
-        .agent_timeline_delta(&host_id, &agent_id, since_seq)
+) -> Result<AgentTimelineDeltaView, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        core.agent_timeline_delta(&host_id, &agent_id, since_seq)
+    })
+    .await
+    .map_err(|e| format!("agent timeline delta task error: {e}"))
 }
 
 #[tauri::command]
@@ -5397,6 +5415,7 @@ pub fn run() {
             on_app_foreground,
             on_app_background,
             on_network_changed,
+            set_window_theme,
             get_agent_timeline,
             get_agent_timeline_delta,
             get_git_review,

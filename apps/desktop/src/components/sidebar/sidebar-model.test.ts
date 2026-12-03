@@ -227,9 +227,14 @@ describe("sidebar-model pure derivation & invariants", () => {
       status_label: "Waiting for 1 timer",
     });
 
+    const parentSettled = makeAgent("parent_settled", "Settled parent", {
+      is_running: false,
+      status_label: "Idle",
+    });
+
     const hostDetails: Record<string, HostDetailView> = {
       h1: {
-        agents: [childRunning, childDone, childTimerWaiting, childLegacyTimerWaiting],
+        agents: [childRunning, childDone, childTimerWaiting, childLegacyTimerWaiting, parentSettled],
         provider_subagents: {
           parent_c: [{ subagent_id: "ps_1", status: "running" }],
           parent_d: [{ subagent_id: "ps_2", status: "completed" }],
@@ -241,6 +246,7 @@ describe("sidebar-model pure derivation & invariants", () => {
       "h1::parent_b": [{ child_agent_id: "child_done" }],
       "h1::parent_d": [{ provider_subagent_id: "ps_2" }],
       "h1::parent_e": [{ provider_subagent_id: "ps_unknown" }],
+      "h1::parent_settled": [{ child_agent_id: "ag_archived_child_missing_from_snapshot" }],
     });
 
     assert.equal(runningKeys.has("h1::parent_a"), true);
@@ -248,6 +254,7 @@ describe("sidebar-model pure derivation & invariants", () => {
     assert.equal(runningKeys.has("h1::parent_c"), true);
     assert.equal(runningKeys.has("h1::parent_d"), false);
     assert.equal(runningKeys.has("h1::parent_e"), true);
+    assert.equal(runningKeys.has("h1::parent_settled"), false);
     assert.equal(runningKeys.has("h1::parent_timer"), false);
     assert.equal(runningKeys.has("h1::parent_legacy_timer"), false);
   });

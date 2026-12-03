@@ -17,7 +17,6 @@ use orbit_shim::{ShimFrame, ShimMode, ShimSpawnSpec, spawn_detached_shim};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
@@ -1627,6 +1626,20 @@ async fn run_agy_actor_with_readiness(
     // 4. Registering historical native subagents so Overview / SubagentsTrack reflect real state.
     let historical_bg_deltas = transcript_monitor.sync_silent_with_bg_tasks();
     transcript_monitor.clear_committed_planner_texts();
+    transcript_monitor.discard_historical_usage();
+    if let Some(Some(prompt_tokens)) = transcript_monitor.take_live_context_update() {
+        let _ = evt_tx
+            .send(DriverEvent::ContextTelemetry {
+                prompt_tokens,
+                context_window_tokens: agy_context_window_for_model(
+                    transcript_monitor
+                        .observed_model
+                        .as_deref()
+                        .or(current_base_model.as_deref()),
+                ),
+            })
+            .await;
+    }
     let mut wakeup_tools = WakeupToolRegistry::with_data_dir(agy_data_dir.clone());
     let mut bg_tracker = BackgroundTaskTracker::default();
     struct HistoricalBgStart {
@@ -2440,6 +2453,7 @@ async fn run_agy_actor_with_readiness(
                                 seen_prompt_ids.record(u.message_id.as_deref());
                                 if autonomous_turn_id.take().is_some() {
                                     transcript_monitor.sync_silent();
+                                    transcript_monitor.emit_pending_usage(&evt_tx).await;
                                 }
                                 autonomous_waiting_source = None;
                                 transcript_monitor.clear_wakeup_idle_settled();
@@ -2515,6 +2529,7 @@ async fn run_agy_actor_with_readiness(
                         seen_prompt_ids.record(u.message_id.as_deref());
                         if autonomous_turn_id.take().is_some() {
                             transcript_monitor.sync_silent();
+                            transcript_monitor.emit_pending_usage(&evt_tx).await;
                         }
                         autonomous_waiting_source = None;
                         transcript_monitor.clear_wakeup_idle_settled();
@@ -2684,6 +2699,7 @@ async fn run_agy_actor_with_readiness(
                                     seen_prompt_ids.record(u.message_id.as_deref());
                                     if autonomous_turn_id.take().is_some() {
                                         transcript_monitor.sync_silent();
+                                        transcript_monitor.emit_pending_usage(&evt_tx).await;
                                     }
                                     autonomous_waiting_source = None;
                                     transcript_monitor.clear_wakeup_idle_settled();
@@ -3006,6 +3022,7 @@ async fn run_agy_actor_with_readiness(
                                 autonomous_turn_id = None;
                                 autonomous_wakeup_source = None;
                                 transcript_monitor.sync_silent();
+                                transcript_monitor.emit_pending_usage(&evt_tx).await;
                             } else if has_pending_gates {
                                 // Option A: never drop or inject mid-gate while a permission or
                                 // question approval is pending; queue non-destructively until the
@@ -3085,6 +3102,12 @@ async fn run_agy_actor_with_readiness(
                                 // because `session/cancel` in `agy` force-kills ALL running
                                 // subagents and background tasks/daemons!
                                 let bg_deltas = transcript_monitor.poll_foreground_bg_deltas();
+                                transcript_monitor
+                                    .emit_live_context_telemetry(
+                                        current_base_model.as_deref(),
+                                        &evt_tx,
+                                    )
+                                    .await;
                                 let prev_sub_len = subagent_monitors.len();
                                 if !bg_deltas.is_empty() {
                                     apply_foreground_bg_deltas(
@@ -3432,6 +3455,7 @@ async fn run_agy_actor_with_readiness(
                         if autonomous_turn_id.take().is_some() {
                             autonomous_wakeup_source = None;
                             let bg_deltas = transcript_monitor.sync_silent_with_bg_tasks();
+                            transcript_monitor.emit_pending_usage(&evt_tx).await;
                             if !bg_deltas.is_empty() {
                                 apply_foreground_bg_deltas(
                                     &cfg.agent_id,
@@ -4193,6 +4217,7 @@ async fn run_agy_actor_with_readiness(
                                 } else {
                                     if autonomous_turn_id.take().is_some() {
                                         transcript_monitor.sync_silent();
+                                        transcript_monitor.emit_pending_usage(&evt_tx).await;
                                     }
                                     autonomous_waiting_source = None;
                                     transcript_monitor.clear_wakeup_idle_settled();
@@ -4422,6 +4447,7 @@ async fn run_agy_actor_with_readiness(
                                     seen_prompt_ids.record(u.message_id.as_deref());
                                     if autonomous_turn_id.take().is_some() {
                                         transcript_monitor.sync_silent();
+                                        transcript_monitor.emit_pending_usage(&evt_tx).await;
                                     }
                                     autonomous_waiting_source = None;
                                     transcript_monitor.clear_wakeup_idle_settled();
@@ -4561,6 +4587,7 @@ async fn run_agy_actor_with_readiness(
                                 seen_prompt_ids.record(u.message_id.as_deref());
                                 if autonomous_turn_id.take().is_some() {
                                     transcript_monitor.sync_silent();
+                                    transcript_monitor.emit_pending_usage(&evt_tx).await;
                                 }
                                 autonomous_waiting_source = None;
                                 transcript_monitor.clear_wakeup_idle_settled();
@@ -5159,6 +5186,7 @@ async fn run_agy_actor_with_readiness(
                                     seen_prompt_ids.record(u.message_id.as_deref());
                                     if autonomous_turn_id.take().is_some() {
                                         transcript_monitor.sync_silent();
+                                        transcript_monitor.emit_pending_usage(&evt_tx).await;
                                     }
                                     autonomous_waiting_source = None;
                                     transcript_monitor.clear_wakeup_idle_settled();
@@ -5522,6 +5550,7 @@ async fn run_agy_actor_with_readiness(
                                                             &session_id,
                                                         );
                                                     transcript_monitor.sync_silent();
+                                                    transcript_monitor.discard_historical_usage();
                                                     replay_filter.clear_all();
                                                     wakeup_tools.clear_replay_generation();
                                                     brain_watch.set_targets(
@@ -5643,6 +5672,9 @@ async fn run_agy_actor_with_readiness(
                                     // capturing any newly spawned/completed background task IDs.
                                     let (bg_deltas, committed_texts) =
                                         transcript_monitor.sync_silent_for_turn_end();
+                                    if !is_unexecuted_busy_error {
+                                        transcript_monitor.emit_pending_usage(&evt_tx).await;
+                                    }
                                     let finished_user_prompt = current_turn_user_prompt.take();
                                     let should_reset_session = std::mem::take(&mut reset_session_on_cancel);
                                     if !was_cancelled && val.get("error").is_none() {
@@ -5690,6 +5722,7 @@ async fn run_agy_actor_with_readiness(
                                                     &session_id,
                                                 );
                                             transcript_monitor.sync_silent();
+                                            transcript_monitor.discard_historical_usage();
                                             replay_filter.clear_all();
                                             wakeup_tools.clear_replay_generation();
                                             brain_watch.set_targets(collect_agy_watch_targets(
@@ -6113,6 +6146,12 @@ async fn run_agy_actor_with_readiness(
                                 {
                                     let bg_deltas =
                                         transcript_monitor.poll_foreground_bg_deltas();
+                                    transcript_monitor
+                                        .emit_live_context_telemetry(
+                                            current_base_model.as_deref(),
+                                            &evt_tx,
+                                        )
+                                        .await;
                                     let prev_sub_len = subagent_monitors.len();
                                     if !bg_deltas.is_empty() {
                                         apply_foreground_bg_deltas(
@@ -6533,6 +6572,7 @@ async fn run_agy_actor_with_readiness(
                 wakeup_tools.clear_replay_generation();
                 finalize_agy_stream_segments(&mut seg_state, &evt_tx).await;
                 let (bg_deltas, committed_texts) = transcript_monitor.sync_silent_for_turn_end();
+                transcript_monitor.emit_pending_usage(&evt_tx).await;
                 current_turn_user_prompt = None;
                 let timed_out_partial = pending_cancelled_partial_reply.take();
                 let should_reset_on_timeout = std::mem::take(&mut reset_session_on_cancel)
@@ -6571,6 +6611,7 @@ async fn run_agy_actor_with_readiness(
                             &session_id,
                         );
                         transcript_monitor.sync_silent();
+                        transcript_monitor.discard_historical_usage();
                         replay_filter.clear_all();
                         wakeup_tools.clear_replay_generation();
                         brain_watch.set_targets(collect_agy_watch_targets(
@@ -7438,6 +7479,7 @@ async fn flush_agy_wakeup_steps_before_steer(
             }
         }
     }
+    transcript_monitor.emit_pending_usage(evt_tx).await;
     transcript_monitor.in_wakeup = transcript_monitor.always_active;
     *autonomous_turn_id = None;
     *autonomous_wakeup_source = None;
@@ -7848,6 +7890,9 @@ async fn run_agy_maintenance_pass(
     if !cancelling_active_turn {
         if active_turn_id.is_some() {
             let bg_deltas = transcript_monitor.poll_foreground_bg_deltas();
+            transcript_monitor
+                .emit_live_context_telemetry(None, evt_tx)
+                .await;
             let had_wakeup_activity = bg_deltas
                 .iter()
                 .any(|d| matches!(d, BgTaskDelta::WakeupActivity));
@@ -7962,6 +8007,7 @@ async fn run_agy_maintenance_pass(
             {
                 finalize_agy_stream_segments(seg_state, evt_tx).await;
                 seg_state.latest_msg_text = None;
+                transcript_monitor.emit_pending_usage(evt_tx).await;
                 if let Some(ref tid) = *active_turn_id
                     && !active_turn_message_ids.is_empty()
                 {
@@ -8036,7 +8082,11 @@ async fn run_agy_maintenance_pass(
                 }
             }
         } else {
-            for wake_ev in transcript_monitor.poll_post_turn_wakeup() {
+            let wake_steps = transcript_monitor.poll_post_turn_wakeup();
+            transcript_monitor
+                .emit_live_context_telemetry(None, evt_tx)
+                .await;
+            for wake_ev in wake_steps {
                 match wake_ev {
                     WakeupStep::Started { source } => {
                         // Native `agy` wakeup occurred — cancel any staged self-heal!
@@ -8281,6 +8331,7 @@ async fn run_agy_maintenance_pass(
                                 })
                                 .await;
                         }
+                        transcript_monitor.emit_pending_usage(evt_tx).await;
                         let _ = evt_tx
                             .send(DriverEvent::StatusChanged(AgentStatus::Error {
                                 message,
@@ -8309,6 +8360,7 @@ async fn run_agy_maintenance_pass(
                                 })
                                 .await;
                         }
+                        transcript_monitor.emit_pending_usage(evt_tx).await;
                         if uncertain_prompts.as_deref().is_none_or(|u| u.is_empty())
                             && let Some(next_q) = pending_interrupt_replacement
                                 .take()
@@ -9881,6 +9933,9 @@ async fn cancel_agy_subagent_monitors(
         entry.desc.status = ProviderSubagentStatus::Canceled;
         entry.desc.updated_at = now;
         entry.monitor.in_wakeup = false;
+        if let Some(sub_usage) = entry.monitor.take_subagent_usage(sub_id) {
+            let _ = evt_tx.send(sub_usage).await;
+        }
         let _ = evt_tx
             .send(DriverEvent::ProviderSubagentUpsert(entry.desc.clone()))
             .await;
@@ -9913,6 +9968,9 @@ async fn fail_agy_subagent_monitor(
     entry.desc.status = ProviderSubagentStatus::Failed;
     entry.desc.updated_at = Utc::now();
     entry.monitor.in_wakeup = false;
+    if let Some(sub_usage) = entry.monitor.take_subagent_usage(clean_id) {
+        let _ = evt_tx.send(sub_usage).await;
+    }
     let _ = evt_tx
         .send(DriverEvent::ProviderSubagentUpsert(entry.desc.clone()))
         .await;
@@ -10185,8 +10243,15 @@ async fn poll_agy_subagent_monitor(
     }
     if matches!(
         status_transition,
-        Some(ProviderSubagentStatus::Completed | ProviderSubagentStatus::Failed)
+        Some(
+            ProviderSubagentStatus::Completed
+                | ProviderSubagentStatus::Failed
+                | ProviderSubagentStatus::Canceled
+        )
     ) {
+        if let Some(sub_usage) = entry.monitor.take_subagent_usage(sub_id) {
+            let _ = evt_tx.send(sub_usage).await;
+        }
         let _ = evt_tx
             .send(DriverEvent::ProviderSubagentUpsert(entry.desc.clone()))
             .await;
@@ -10267,6 +10332,7 @@ async fn register_agy_subagent_monitor_in_dir(
             return;
         }
         let initial_steps = entry.monitor.poll_post_turn_wakeup();
+        entry.monitor.discard_historical_usage();
         let (initial_timeline, _) =
             apply_subagent_wakeup_steps(&mut entry, initial_steps, force_canceled);
         if let Some(ref observed) = entry.monitor.observed_model {
@@ -13697,6 +13763,37 @@ struct ActiveTranscriptBgTask {
     timer_condition: Option<String>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct AgyTurnUsageAccumulator {
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    last_call_prompt_tokens: Option<u64>,
+    model: Option<String>,
+}
+
+fn agy_context_window_for_model(model: Option<&str>) -> Option<u64> {
+    let m = model.unwrap_or("").trim().to_ascii_lowercase();
+    if m.is_empty() || m.contains("gemini") {
+        if m.contains("1m") || m.contains("[1m]") {
+            Some(1_000_000)
+        } else {
+            Some(512_000)
+        }
+    } else if m.contains("claude") || m.contains("opus") || m.contains("sonnet") {
+        if m.contains("1m") || m.contains("[1m]") {
+            Some(1_000_000)
+        } else {
+            Some(200_000)
+        }
+    } else if m.contains("gpt-oss") {
+        Some(128_000)
+    } else {
+        None
+    }
+}
+
 struct AgyTranscriptMonitor {
     session_id: String,
     brain_dir: PathBuf,
@@ -13728,6 +13825,8 @@ struct AgyTranscriptMonitor {
     has_unfinished_foreground_step: bool,
     last_user_input_was_compact: bool,
     observed_model: Option<String>,
+    pending_usage: AgyTurnUsageAccumulator,
+    pending_live_context_update: Option<Option<u64>>,
 }
 
 impl AgyTranscriptMonitor {
@@ -13770,6 +13869,8 @@ impl AgyTranscriptMonitor {
             has_unfinished_foreground_step: false,
             last_user_input_was_compact: false,
             observed_model: None,
+            pending_usage: AgyTurnUsageAccumulator::default(),
+            pending_live_context_update: None,
         }
     }
 
@@ -13874,6 +13975,79 @@ impl AgyTranscriptMonitor {
 
     fn clear_committed_planner_texts(&mut self) {
         self.committed_planner_texts.clear();
+    }
+
+    fn discard_historical_usage(&mut self) {
+        self.pending_usage = AgyTurnUsageAccumulator::default();
+    }
+
+    fn take_live_context_update(&mut self) -> Option<Option<u64>> {
+        self.pending_live_context_update.take()
+    }
+
+    async fn emit_live_context_telemetry(
+        &mut self,
+        fallback_model: Option<&str>,
+        evt_tx: &mpsc::Sender<DriverEvent>,
+    ) {
+        let Some(update) = self.take_live_context_update() else {
+            return;
+        };
+        let eff_model = self.observed_model.as_deref().or(fallback_model);
+        let _ = evt_tx
+            .send(DriverEvent::ContextTelemetry {
+                prompt_tokens: update.unwrap_or(0),
+                context_window_tokens: agy_context_window_for_model(eff_model),
+            })
+            .await;
+    }
+
+    fn take_turn_usage(&mut self) -> Option<DriverEvent> {
+        let usage = std::mem::take(&mut self.pending_usage);
+        if usage.input_tokens == 0
+            && usage.output_tokens == 0
+            && usage.cache_read_tokens == 0
+            && usage.cache_write_tokens == 0
+        {
+            return None;
+        }
+        let model = usage.model.or_else(|| self.observed_model.clone());
+        let context_window_tokens = agy_context_window_for_model(model.as_deref());
+        Some(DriverEvent::TurnUsage {
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            last_call_prompt_tokens: usage.last_call_prompt_tokens,
+            context_window_tokens,
+            model,
+        })
+    }
+
+    async fn emit_pending_usage(&mut self, evt_tx: &mpsc::Sender<DriverEvent>) {
+        if let Some(ev) = self.take_turn_usage() {
+            let _ = evt_tx.send(ev).await;
+        }
+    }
+
+    fn take_subagent_usage(&mut self, subagent_id: &str) -> Option<DriverEvent> {
+        let usage = std::mem::take(&mut self.pending_usage);
+        if usage.input_tokens == 0
+            && usage.output_tokens == 0
+            && usage.cache_read_tokens == 0
+            && usage.cache_write_tokens == 0
+        {
+            return None;
+        }
+        let model = usage.model.or_else(|| self.observed_model.clone());
+        Some(DriverEvent::SubagentTurnUsage {
+            subagent_id: subagent_id.to_string(),
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            model,
+        })
     }
 
     fn reset_foreground_settle_state(&mut self) {
@@ -14271,6 +14445,47 @@ impl AgyTranscriptMonitor {
                     self.observed_model = Some(m.to_string());
                 }
                 if status == "DONE" {
+                    let in_toks = step
+                        .get("input_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let out_toks = step
+                        .get("output_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let cache_read = step
+                        .get("cache_read_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let cache_write = step
+                        .get("cache_write_tokens")
+                        .or_else(|| step.get("cache_creation_input_tokens"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if in_toks > 0 || out_toks > 0 || cache_read > 0 || cache_write > 0 {
+                        self.pending_usage.input_tokens =
+                            self.pending_usage.input_tokens.saturating_add(in_toks);
+                        self.pending_usage.output_tokens =
+                            self.pending_usage.output_tokens.saturating_add(out_toks);
+                        self.pending_usage.cache_read_tokens = self
+                            .pending_usage
+                            .cache_read_tokens
+                            .saturating_add(cache_read);
+                        self.pending_usage.cache_write_tokens = self
+                            .pending_usage
+                            .cache_write_tokens
+                            .saturating_add(cache_write);
+                        let call_prompt = in_toks
+                            .saturating_add(cache_read)
+                            .saturating_add(cache_write);
+                        if call_prompt > 0 {
+                            self.pending_usage.last_call_prompt_tokens = Some(call_prompt);
+                            self.pending_live_context_update = Some(Some(call_prompt));
+                        }
+                        if let Some(ref m) = self.observed_model {
+                            self.pending_usage.model = Some(m.clone());
+                        }
+                    }
                     if !content.trim().is_empty() && self.committed_planner_texts.len() < 128 {
                         self.committed_planner_texts.push(content.to_string());
                     }
@@ -14687,6 +14902,44 @@ impl AgyTranscriptMonitor {
             }
 
             if step_type == "CHECKPOINT" {
+                if status == "DONE" {
+                    let in_toks = step
+                        .get("input_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let out_toks = step
+                        .get("output_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let cache_read = step
+                        .get("cache_read_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let cache_write = step
+                        .get("cache_write_tokens")
+                        .or_else(|| step.get("cache_creation_input_tokens"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if in_toks > 0 || out_toks > 0 || cache_read > 0 || cache_write > 0 {
+                        self.pending_usage.input_tokens =
+                            self.pending_usage.input_tokens.saturating_add(in_toks);
+                        self.pending_usage.output_tokens =
+                            self.pending_usage.output_tokens.saturating_add(out_toks);
+                        self.pending_usage.cache_read_tokens = self
+                            .pending_usage
+                            .cache_read_tokens
+                            .saturating_add(cache_read);
+                        self.pending_usage.cache_write_tokens = self
+                            .pending_usage
+                            .cache_write_tokens
+                            .saturating_add(cache_write);
+                        if let Some(ref m) = self.observed_model {
+                            self.pending_usage.model = Some(m.clone());
+                        }
+                    }
+                }
+                self.pending_usage.last_call_prompt_tokens = None;
+                self.pending_live_context_update = Some(None);
                 let manual = std::mem::take(&mut self.last_user_input_was_compact);
                 let message = if manual {
                     "Context compacted"
@@ -15119,7 +15372,7 @@ async fn run_agy_print_json_cmd(
     slash_cmd: &str,
     timeout: Duration,
 ) -> std::io::Result<std::process::Output> {
-    let mut cmd = Command::new(executable);
+    let mut cmd = crate::headless_tokio_command(executable);
     cmd.args(["-p", slash_cmd, "--output-format", "json"])
         .env("NO_COLOR", "1")
         .stdin(std::process::Stdio::null())
@@ -15738,7 +15991,7 @@ async fn probe_antigravity_models_with_config(
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let mut cmd = Command::new(exe);
+    let mut cmd = crate::headless_tokio_command(exe);
     cmd.args(["acp", "--stdio"])
         .env("NO_COLOR", "1")
         .stdin(std::process::Stdio::piped())
@@ -30450,6 +30703,122 @@ finally:
             !alive,
             "timed out agy probe child pid={pid} must be killed and reaped before returning"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn transcript_monitor_tracks_usage_live_context_and_compaction_reset() {
+        let root = std::env::temp_dir().join(format!(
+            "orbit_agy_usage_mon_test_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let brain_dir = root.join("brain").join("sess_1");
+        let logs_dir = brain_dir.join(".system_generated/logs");
+        std::fs::create_dir_all(&logs_dir).expect("mkdir logs");
+        let full_path = logs_dir.join("transcript_full.jsonl");
+
+        // Step 1: pre-existing historical step before reattach/open.
+        let hist_line = serde_json::json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro-high",
+            "input_tokens": 12000,
+            "cache_read_tokens": 180000,
+            "output_tokens": 800,
+            "content": "Historical reply"
+        });
+        std::fs::write(&full_path, format!("{hist_line}\n")).expect("write hist");
+
+        let mut mon = AgyTranscriptMonitor::from_brain_dir_with_session(brain_dir, "sess_1");
+        mon.sync_silent();
+        mon.discard_historical_usage();
+
+        assert!(
+            mon.take_turn_usage().is_none(),
+            "historical transcript steps must not be re-billed on attach"
+        );
+        assert_eq!(
+            mon.take_live_context_update(),
+            Some(Some(192_000)),
+            "initial attach must hydrate live single-call prompt occupancy (input + cache_read)"
+        );
+
+        // Live turn: step 2 (221K prompt) -> CHECKPOINT compaction (summarizer tokens counted,
+        // live occupancy cleared) -> step 4 (18K post-compact prompt).
+        let step2 = serde_json::json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro-high",
+            "input_tokens": 15000,
+            "cache_read_tokens": 205000,
+            "cache_write_tokens": 1000,
+            "output_tokens": 1200,
+            "content": "Working..."
+        });
+        let step3_ckpt = serde_json::json!({
+            "step_index": 3,
+            "source": "SYSTEM",
+            "type": "CHECKPOINT",
+            "status": "DONE",
+            "input_tokens": 2000,
+            "cache_read_tokens": 220000,
+            "output_tokens": 4000,
+            "content": "# Resuming from a compaction"
+        });
+        std::fs::write(&full_path, format!("{hist_line}\n{step2}\n{step3_ckpt}\n"))
+            .expect("append checkpoint");
+        mon.sync_silent();
+        assert_eq!(
+            mon.take_live_context_update(),
+            Some(None),
+            "CHECKPOINT auto-compaction must clear stale pre-compaction context occupancy"
+        );
+
+        let step4 = serde_json::json!({
+            "step_index": 4,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-3.1-pro-high",
+            "input_tokens": 8000,
+            "cache_read_tokens": 10000,
+            "output_tokens": 500,
+            "content": "Done after compaction"
+        });
+        std::fs::write(
+            &full_path,
+            format!("{hist_line}\n{step2}\n{step3_ckpt}\n{step4}\n"),
+        )
+        .expect("append step4");
+        mon.sync_silent();
+        assert_eq!(mon.take_live_context_update(), Some(Some(18_000)));
+
+        match mon.take_turn_usage().expect("turn usage emitted") {
+            DriverEvent::TurnUsage {
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                last_call_prompt_tokens,
+                context_window_tokens,
+                model,
+            } => {
+                assert_eq!(input_tokens, 25_000);
+                assert_eq!(output_tokens, 5_700);
+                assert_eq!(cache_read_tokens, 435_000);
+                assert_eq!(cache_write_tokens, 1_000);
+                assert_eq!(last_call_prompt_tokens, Some(18_000));
+                assert_eq!(context_window_tokens, Some(512_000));
+                assert_eq!(model.as_deref(), Some("gemini-3.1-pro-high"));
+            }
+            other => panic!("expected TurnUsage, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

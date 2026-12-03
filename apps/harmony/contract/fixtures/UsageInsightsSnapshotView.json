@@ -2,6 +2,7 @@
   "by_model": [
     {
       "cache_read_tokens": 48000,
+      "cache_write_tokens": 8000,
       "cost_usd": 1.42,
       "input_tokens": 120000,
       "model": "claude-sonnet-4",
@@ -13,7 +14,7 @@
   "by_project": [
     {
       "cost_usd": 1.42,
-      "total_tokens": 144000,
+      "total_tokens": 200000,
       "turns": 14,
       "workspace_cwd": "/repo"
     }
@@ -21,6 +22,7 @@
   "daily": [
     {
       "cache_read_tokens": 48000,
+      "cache_write_tokens": 8000,
       "cost_usd": 1.42,
       "date": "2026-11-28",
       "input_tokens": 120000,
@@ -42,6 +44,7 @@
   ],
   "total_cache_read_tokens": 48000,
   "total_cache_savings_usd": 0.35,
+  "total_cache_write_tokens": 8000,
   "total_cost_usd": 1.42,
   "total_input_tokens": 120000,
   "total_output_tokens": 24000,

@@ -3286,6 +3286,7 @@ export interface UsageDailyPoint {
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
+  cache_write_tokens?: number;
   cost_usd: number;
   turns: number;
 }
@@ -3296,6 +3297,7 @@ export interface UsageModelBreakdown {
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
+  cache_write_tokens?: number;
   cost_usd: number;
   turns: number;
 }
@@ -3340,6 +3342,7 @@ export interface UsageInsightsSnapshot {
   total_input_tokens: number;
   total_output_tokens: number;
   total_cache_read_tokens: number;
+  total_cache_write_tokens?: number;
   total_turns: number;
   daily: UsageDailyPoint[];
   by_model: UsageModelBreakdown[];
@@ -7487,6 +7490,7 @@ export const orbitIpc = {
         total_input_tokens: 0,
         total_output_tokens: 0,
         total_cache_read_tokens: 0,
+        total_cache_write_tokens: 0,
         total_turns: 0,
         daily: [],
         by_model: [],
@@ -8002,6 +8006,11 @@ export const orbitIpc = {
       return { ...DEFAULT_UI_ZOOM_STATE };
     }
     return invoke<UiZoomState>("get_ui_zoom");
+  },
+
+  setWindowTheme: async (theme: "light" | "dark" | null): Promise<void> => {
+    if (!isTauriRuntime()) return;
+    await invoke<void>("set_window_theme", { theme });
   },
 
   stepUiZoom: async (

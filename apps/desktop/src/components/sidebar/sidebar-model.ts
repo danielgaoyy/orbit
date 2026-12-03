@@ -209,9 +209,11 @@ export function buildRunningParentThreadKeys(
 
   // 1. Managed child agents & provider-native subagent descriptors
   const managedAgentsById = new Map<string, AgentCardView>();
+  const hostAgentsByKey = new Map<string, AgentCardView>();
   for (const [hid, detail] of Object.entries(hostDetails)) {
     for (const ag of detail.agents) {
       managedAgentsById.set(ag.agent_id, ag);
+      hostAgentsByKey.set(threadKey(hid, ag.agent_id), ag);
       if (
         !isSubagentCard(ag) ||
         !ag.parent_agent_id ||
@@ -239,6 +241,8 @@ export function buildRunningParentThreadKeys(
     const sepIdx = tlKey.indexOf("::");
     const hostId = sepIdx >= 0 ? tlKey.slice(0, sepIdx) : "";
     const agentId = sepIdx >= 0 ? tlKey.slice(sepIdx + 2) : "";
+    const parentAgent = hostAgentsByKey.get(tlKey);
+    const parentSettled = parentAgent !== undefined && !isForegroundRunning(parentAgent);
     const provList =
       hostId && agentId ? hostDetails[hostId]?.provider_subagents?.[agentId] : undefined;
 
@@ -256,6 +260,11 @@ export function buildRunningParentThreadKeys(
           }
           continue;
         }
+        // Archived or deleted managed children are omitted from `detail.agents`;
+        // never spin an already-settled parent from a stale archived child ref.
+        if (parentSettled) {
+          continue;
+        }
       }
       if (ref.provider_subagent_id && provList) {
         const provMatch = provList.find((ps) => ps.subagent_id === ref.provider_subagent_id);
@@ -266,6 +275,9 @@ export function buildRunningParentThreadKeys(
           }
           continue;
         }
+      }
+      if (parentSettled) {
+        continue;
       }
       keys.add(tlKey);
       break;

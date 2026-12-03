@@ -1130,11 +1130,11 @@ async fn probe_orbit_binary_version(bin: &Path) -> Option<String> {
     if !bin.is_file() {
         return None;
     }
-    let out = tokio::process::Command::new(bin)
-        .arg("--version")
-        .output()
-        .await
-        .ok()?;
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.arg("--version");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let out = cmd.output().await.ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1483,6 +1483,8 @@ pub async fn sync_local_daemon(force: bool) -> Result<LocalDaemonSyncResult, Str
 
     // 3. Hot-restart local daemon cleanly (preserving custom ORBIT_HOME + listen addr if set; all `orbit shim` sessions survive uninterrupted)
     let mut up_cmd = tokio::process::Command::new(&install_path);
+    #[cfg(windows)]
+    up_cmd.creation_flags(0x0800_0000);
     if let Some(custom_home) = std::env::var_os("ORBIT_HOME")
         .map(std::path::PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())

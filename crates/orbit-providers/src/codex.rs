@@ -17,7 +17,6 @@ use orbit_shim::{ShimFrame, ShimMode, ShimSpawnSpec, spawn_detached_shim};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::attachments::build_codex_input_items_async;
@@ -4143,9 +4142,24 @@ async fn handle_codex_notification(
                     message: "Context compacted".into(),
                 })
                 .await;
+            usage_tracker.last_call_prompt_tokens = None;
+            let _ = evt_tx
+                .send(DriverEvent::ContextTelemetry {
+                    prompt_tokens: 0,
+                    context_window_tokens: usage_tracker.context_window_tokens,
+                })
+                .await;
         }
         "thread/tokenUsage/updated" => {
             usage_tracker.on_token_usage_updated(params);
+            if let Some(prompt_tokens) = usage_tracker.last_call_prompt_tokens {
+                let _ = evt_tx
+                    .send(DriverEvent::ContextTelemetry {
+                        prompt_tokens,
+                        context_window_tokens: usage_tracker.context_window_tokens,
+                    })
+                    .await;
+            }
         }
         "turn/completed" => {
             let completed_turn_id = client_turn_id
@@ -5270,7 +5284,7 @@ pub async fn probe_codex_models(executable: Option<&Path>) -> ProviderModelCatal
 
     let rpc_res = tokio::time::timeout(Duration::from_secs(6), async {
         let _startup_guard = codex_startup_mutex().lock().await;
-        let mut cmd = Command::new(exe);
+        let mut cmd = crate::headless_tokio_command(exe);
         cmd.arg("app-server")
             .env("NO_COLOR", "1")
             .stdin(std::process::Stdio::piped())

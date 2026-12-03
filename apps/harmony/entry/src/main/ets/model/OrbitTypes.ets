@@ -4134,6 +4134,7 @@ export interface UsageDailyPointDto {
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
+  cache_write_tokens?: number;
   cost_usd: number;
   turns: number;
 }
@@ -4144,6 +4145,7 @@ export interface UsageModelBreakdownDto {
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
+  cache_write_tokens?: number;
   cost_usd: number;
   turns: number;
 }
@@ -4172,6 +4174,7 @@ export interface UsageInsightsSnapshotDto {
   total_input_tokens: number;
   total_output_tokens: number;
   total_cache_read_tokens: number;
+  total_cache_write_tokens?: number;
   total_turns: number;
   daily: UsageDailyPointDto[];
   by_model: UsageModelBreakdownDto[];

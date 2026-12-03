@@ -421,7 +421,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 }
 
 fn git_cmd_clean(cwd: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::platform::headless_tokio_command("git");
     cmd.current_dir(cwd)
         .kill_on_drop(true)
         .env_remove("GIT_DIR")

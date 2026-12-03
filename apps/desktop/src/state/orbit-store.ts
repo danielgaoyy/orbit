@@ -891,7 +891,7 @@ function subscribeCoreEvents(): Promise<void> {
       if (disposed) return;
       const snap = kernel.getState();
       if (ev.kind === "fleet_changed") {
-        scheduleCoalescedGate(fleetSyncGate, () => orbitActions.reloadFleetAndHosts(false));
+        scheduleCoalescedGate(fleetSyncGate, () => orbitActions.reloadFleetAndHosts(false, true));
       } else if (ev.kind === "host_changed") {
         let gate = hostSyncGates.get(ev.host_id);
         if (!gate) {

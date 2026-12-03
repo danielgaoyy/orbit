@@ -15,6 +15,7 @@ import {
   compareSemver,
   isAgentForegroundRunning,
   normalizeSemver,
+  orbitIpc,
 } from "@/lib/orbit-ipc";
 import { isBareHomeDir } from "@/lib/projects";
 import { sanitizeCustomKeybindings } from "@/lib/shortcut-registry";
@@ -220,9 +221,14 @@ export function resolveTheme(mode: ThemeMode): ResolvedTheme {
 }
 
 let themeSwitchRafId: number | null = null;
+let lastSyncedWindowTheme: ResolvedTheme | null = null;
 
 export function applyDocumentTheme(resolved: ResolvedTheme): void {
   if (typeof document === "undefined") return;
+  if (lastSyncedWindowTheme !== resolved) {
+    lastSyncedWindowTheme = resolved;
+    void orbitIpc?.setWindowTheme?.(resolved)?.catch(() => undefined);
+  }
   const root = document.documentElement;
   const shouldBeDark = resolved === "dark";
   const isAlreadyApplied =

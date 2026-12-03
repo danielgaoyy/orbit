@@ -3607,6 +3607,13 @@ async fn run_claude_actor(
                                                 message,
                                             })
                                             .await;
+                                        last_call_prompt_tokens = None;
+                                        let _ = evt_tx
+                                            .send(DriverEvent::ContextTelemetry {
+                                                prompt_tokens: 0,
+                                                context_window_tokens: None,
+                                            })
+                                            .await;
                                     }
                                     _ => {}
                                 }
@@ -3773,6 +3780,12 @@ async fn run_claude_actor(
                                 }
                                 if let Some(call_prompt) = extract_claude_message_prompt_tokens(&val) {
                                     last_call_prompt_tokens = Some(call_prompt);
+                                    let _ = evt_tx
+                                        .send(DriverEvent::ContextTelemetry {
+                                            prompt_tokens: call_prompt,
+                                            context_window_tokens: None,
+                                        })
+                                        .await;
                                 }
                                 let mid = val
                                     .pointer("/message/id")
@@ -4149,42 +4162,39 @@ async fn run_claude_actor(
                                 }
                                 let settled_ids = std::mem::take(&mut active_turn_message_ids);
                                 let single_call_prompt = last_call_prompt_tokens.take();
-                                if let Some(usage) = val.get("usage") {
-                                    let input_tokens = usage
-                                        .get("input_tokens")
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0);
-                                    let output_tokens = usage
-                                        .get("output_tokens")
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0);
-                                    let cache_read_tokens = usage
-                                        .get("cache_read_input_tokens")
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0);
-                                    let cache_write_tokens = usage
-                                        .get("cache_creation_input_tokens")
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0);
-                                    if input_tokens > 0
-                                        || output_tokens > 0
-                                        || cache_read_tokens > 0
-                                        || cache_write_tokens > 0
+                                let (primary_usage, extra_model_usages) =
+                                    extract_claude_result_usages(&val);
+                                if let Some((
+                                    reported_model,
+                                    reported_window,
+                                    input_tokens,
+                                    output_tokens,
+                                    cache_read_tokens,
+                                    cache_write_tokens,
+                                )) = primary_usage
+                                {
+                                    let _ = evt_tx
+                                        .send(DriverEvent::TurnUsage {
+                                            input_tokens,
+                                            output_tokens,
+                                            cache_read_tokens,
+                                            cache_write_tokens,
+                                            last_call_prompt_tokens: single_call_prompt,
+                                            context_window_tokens: reported_window,
+                                            model: reported_model,
+                                        })
+                                        .await;
+                                    for (aux_model, aux_in, aux_out, aux_cr, aux_cw) in
+                                        extra_model_usages
                                     {
-                                        let reported_model = select_dominant_claude_model(&val);
-                                        let reported_window = extract_claude_model_context_window(
-                                            &val,
-                                            reported_model.as_deref(),
-                                        );
                                         let _ = evt_tx
-                                            .send(DriverEvent::TurnUsage {
-                                                input_tokens,
-                                                output_tokens,
-                                                cache_read_tokens,
-                                                cache_write_tokens,
-                                                last_call_prompt_tokens: single_call_prompt,
-                                                context_window_tokens: reported_window,
-                                                model: reported_model,
+                                            .send(DriverEvent::SubagentTurnUsage {
+                                                subagent_id: format!("model:{aux_model}"),
+                                                input_tokens: aux_in,
+                                                output_tokens: aux_out,
+                                                cache_read_tokens: aux_cr,
+                                                cache_write_tokens: aux_cw,
+                                                model: Some(aux_model),
                                             })
                                             .await;
                                     }
@@ -4743,6 +4753,101 @@ fn extract_claude_message_prompt_tokens(val: &Value) -> Option<u64> {
 
 /// Select the dominant model from Claude Code's `result.modelUsage` map by highest total token volume
 /// (never alphabetical key order, so an Opus turn with a small Haiku helper is priced as Opus).
+type ClaudePrimaryUsage = (Option<String>, Option<u64>, u64, u64, u64, u64);
+type ClaudeAuxModelUsage = (String, u64, u64, u64, u64);
+
+fn parse_claude_usage_quad(v: &Value) -> (u64, u64, u64, u64) {
+    let inp = v
+        .get("inputTokens")
+        .or_else(|| v.get("input_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let out = v
+        .get("outputTokens")
+        .or_else(|| v.get("output_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let cr = v
+        .get("cacheReadInputTokens")
+        .or_else(|| v.get("cache_read_input_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let cw = v
+        .get("cacheCreationInputTokens")
+        .or_else(|| v.get("cache_creation_input_tokens"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    (inp, out, cr, cw)
+}
+
+/// Extract primary turn usage + any auxiliary per-model usages (e.g., Haiku/Sonnet subagents)
+/// from a Claude CLI `"result"` frame so multi-model subagent work is never dropped.
+fn extract_claude_result_usages(
+    val: &Value,
+) -> (Option<ClaudePrimaryUsage>, Vec<ClaudeAuxModelUsage>) {
+    let dominant_model = select_dominant_claude_model(val);
+    let reported_window = extract_claude_model_context_window(val, dominant_model.as_deref());
+    let top_quad = val
+        .get("usage")
+        .map(parse_claude_usage_quad)
+        .unwrap_or((0, 0, 0, 0));
+
+    if let Some(map) = val.get("modelUsage").and_then(|v| v.as_object()) {
+        let mut entries: Vec<(String, (u64, u64, u64, u64))> = map
+            .iter()
+            .filter(|(k, _)| !k.trim().is_empty())
+            .map(|(k, v)| (k.clone(), parse_claude_usage_quad(v)))
+            .filter(|(_, (i, o, cr, cw))| *i > 0 || *o > 0 || *cr > 0 || *cw > 0)
+            .collect();
+        if !entries.is_empty() {
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let dom_idx = dominant_model
+                .as_deref()
+                .and_then(|dm| entries.iter().position(|(k, _)| k == dm))
+                .unwrap_or(0);
+            let (dom_name, mut dom_quad) = entries.remove(dom_idx);
+            if entries.is_empty() {
+                dom_quad = (
+                    dom_quad.0.max(top_quad.0),
+                    dom_quad.1.max(top_quad.1),
+                    dom_quad.2.max(top_quad.2),
+                    dom_quad.3.max(top_quad.3),
+                );
+            }
+            let extras = entries
+                .into_iter()
+                .map(|(m, (i, o, cr, cw))| (m, i, o, cr, cw))
+                .collect();
+            return (
+                Some((
+                    Some(dom_name),
+                    reported_window,
+                    dom_quad.0,
+                    dom_quad.1,
+                    dom_quad.2,
+                    dom_quad.3,
+                )),
+                extras,
+            );
+        }
+    }
+
+    if top_quad.0 > 0 || top_quad.1 > 0 || top_quad.2 > 0 || top_quad.3 > 0 {
+        return (
+            Some((
+                dominant_model,
+                reported_window,
+                top_quad.0,
+                top_quad.1,
+                top_quad.2,
+                top_quad.3,
+            )),
+            Vec::new(),
+        );
+    }
+    (None, Vec::new())
+}
+
 fn select_dominant_claude_model(val: &Value) -> Option<String> {
     if let Some(map) = val.get("modelUsage").and_then(|v| v.as_object()) {
         let best = map
@@ -5896,7 +6001,7 @@ async fn probe_claude_initialize_models(executable: &Path) -> Option<ProviderMod
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let rpc_res = tokio::time::timeout(Duration::from_secs(4), async {
-        let mut cmd = tokio::process::Command::new(executable);
+        let mut cmd = crate::headless_tokio_command(executable);
         cmd.args([
             "--output-format",
             "stream-json",
@@ -5962,7 +6067,7 @@ pub async fn probe_claude_models(executable: Option<&Path>) -> ProviderModelCata
         return live;
     }
     let ver = tokio::time::timeout(Duration::from_secs(2), async {
-        let mut cmd = tokio::process::Command::new(exe);
+        let mut cmd = crate::headless_tokio_command(exe);
         cmd.arg("--version")
             .env("NO_COLOR", "1")
             .stdin(std::process::Stdio::null())
@@ -8834,5 +8939,52 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extract_claude_result_usages_splits_multi_model_subagent_tokens() {
+        let result_frame = json!({
+            "type": "result",
+            "usage": {
+                "input_tokens": 3000,
+                "output_tokens": 900,
+                "cache_read_input_tokens": 95000,
+                "cache_creation_input_tokens": 12000
+            },
+            "modelUsage": {
+                "claude-opus-4-6": {
+                    "inputTokens": 3000,
+                    "outputTokens": 900,
+                    "cacheReadInputTokens": 95000,
+                    "cacheCreationInputTokens": 12000,
+                    "contextWindow": 200000
+                },
+                "claude-haiku-4-5-20251001": {
+                    "inputTokens": 4500,
+                    "outputTokens": 1100,
+                    "cacheReadInputTokens": 42000,
+                    "cacheCreationInputTokens": 6000,
+                    "contextWindow": 200000
+                }
+            }
+        });
+
+        let (primary, extras) = extract_claude_result_usages(&result_frame);
+        let (dom_model, reported_win, inp, out, cr, cw) = primary.expect("primary usage");
+        assert_eq!(dom_model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(reported_win, Some(200_000));
+        assert_eq!((inp, out, cr, cw), (3_000, 900, 95_000, 12_000));
+
+        assert_eq!(extras.len(), 1);
+        assert_eq!(
+            extras[0],
+            (
+                "claude-haiku-4-5-20251001".to_string(),
+                4_500,
+                1_100,
+                42_000,
+                6_000
+            )
+        );
     }
 }

@@ -446,13 +446,61 @@ impl SessionInsightsView {
         fleet_nodes: &[FleetAgentNodeRef],
     ) {
         self.ancestor_lineage = collect_ancestor_lineage(root_host_id, root_agent_id, fleet_nodes);
+        let fleet_by_id: HashMap<&str, &FleetAgentNodeRef> = fleet_nodes
+            .iter()
+            .map(|n| (n.agent.agent_id.as_str(), n))
+            .collect();
+        let root_settled = fleet_nodes
+            .iter()
+            .find(|n| n.host_id == root_host_id && n.agent.agent_id == root_agent_id)
+            .is_some_and(|n| !n.agent.is_foreground_running);
+        let reconcile_unclaimed = |entry: &mut SessionSubagentEntryView| {
+            if entry.depth == 0 {
+                entry.depth = 1;
+            }
+            let Some(cid) = entry.child_agent_id.as_deref() else {
+                return;
+            };
+            if let Some(node) = fleet_by_id.get(cid) {
+                if node.agent.archived_at_rfc3339.is_some() {
+                    if entry.status == ToolCallStatus::Running {
+                        entry.status =
+                            if contains_ascii_case_insensitive(&node.agent.status_label, "error") {
+                                ToolCallStatus::Failed
+                            } else {
+                                ToolCallStatus::Completed
+                            };
+                    }
+                } else {
+                    entry.status = if node.agent.is_foreground_running
+                        || node.agent.is_awaiting_permission
+                    {
+                        ToolCallStatus::Running
+                    } else if contains_ascii_case_insensitive(&node.agent.status_label, "error") {
+                        ToolCallStatus::Failed
+                    } else {
+                        ToolCallStatus::Completed
+                    };
+                    if entry.host_id.is_none() {
+                        entry.host_id = Some(node.host_id.clone());
+                    }
+                    if entry.host_name.is_none() {
+                        entry.host_name = Some(node.host_name.clone());
+                    }
+                }
+            } else if root_settled
+                && cid.starts_with("ag_")
+                && entry.status == ToolCallStatus::Running
+            {
+                // Managed child was archived or deleted before snapshot and parent is settled.
+                entry.status = ToolCallStatus::Completed;
+            }
+        };
         let descendants =
             collect_descendant_subagents(root_host_id, root_agent_id, root_title, fleet_nodes);
         if descendants.is_empty() {
             for entry in &mut self.subagents {
-                if entry.depth == 0 {
-                    entry.depth = 1;
-                }
+                reconcile_unclaimed(entry);
             }
             return;
         }
@@ -477,7 +525,7 @@ impl SessionInsightsView {
         for desc in descendants {
             let cid = desc.agent.agent_id.clone();
             claimed_child_ids.insert(cid.clone());
-            let status = if desc.agent.is_running || desc.agent.is_awaiting_permission {
+            let status = if desc.agent.is_foreground_running || desc.agent.is_awaiting_permission {
                 ToolCallStatus::Running
             } else if contains_ascii_case_insensitive(&desc.agent.status_label, "error") {
                 ToolCallStatus::Failed
@@ -534,7 +582,10 @@ impl SessionInsightsView {
         let mut leftover: Vec<SessionSubagentEntryView> = existing_by_child_id
             .into_iter()
             .filter(|(cid, _)| !claimed_child_ids.contains(cid))
-            .map(|(_, v)| v)
+            .map(|(_, mut v)| {
+                reconcile_unclaimed(&mut v);
+                v
+            })
             .chain(non_managed)
             .collect();
         leftover.sort_by(|a, b| {
@@ -6398,10 +6449,20 @@ pub(crate) fn derive_session_insights_borrowed<T: std::borrow::Borrow<TimelineIt
     if let Some(cur) = current_agent {
         for ag in host_agents {
             if ag.archived_at_rfc3339.is_some() {
+                if let Some(existing) = subagent_map.get_mut(&ag.agent_id)
+                    && existing.status == ToolCallStatus::Running
+                {
+                    existing.status = if contains_ascii_case_insensitive(&ag.status_label, "error")
+                    {
+                        ToolCallStatus::Failed
+                    } else {
+                        ToolCallStatus::Completed
+                    };
+                }
                 continue;
             }
             if ag.parent_agent_id.as_deref() == Some(cur.agent_id.as_str()) {
-                let status = if ag.is_running {
+                let status = if ag.is_foreground_running || ag.is_awaiting_permission {
                     ToolCallStatus::Running
                 } else if contains_ascii_case_insensitive(&ag.status_label, "error") {
                     ToolCallStatus::Failed

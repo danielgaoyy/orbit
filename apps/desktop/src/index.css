@@ -135,6 +135,11 @@ html.orbit-mac {
   --orbit-detached-titlebar-h: max(calc(36px / var(--orbit-zoom)), 30px);
 }
 
+html.orbit-windows {
+  --orbit-font-ui: "Segoe UI Variable Text", "Segoe UI", "Inter", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+  --orbit-font-code: "Cascadia Mono", "Cascadia Code", "JetBrains Mono", Consolas, "Microsoft YaHei UI", monospace;
+}
+
 .dark,
 [data-orbit-theme-preview="dark"] {
   /* 4-Layer Same-Hue Neutral Surfaces (Deep Observatory Graphite) */

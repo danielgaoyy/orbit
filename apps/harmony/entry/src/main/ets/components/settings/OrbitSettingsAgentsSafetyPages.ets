@@ -2935,7 +2935,12 @@ export struct OrbitSettingsUsageQuotasPage {
                     Text(
                       $r(
                         'app.string.settings_usage_tokens_turns_value',
-                        this.formatTokenCompact(this.snapshot.total_input_tokens + this.snapshot.total_output_tokens),
+                        this.formatTokenCompact(
+                          this.snapshot.total_input_tokens +
+                            this.snapshot.total_output_tokens +
+                            this.snapshot.total_cache_read_tokens +
+                            (this.snapshot.total_cache_write_tokens ?? 0)
+                        ),
                         this.snapshot.total_turns
                       )
                     )
@@ -2973,7 +2978,9 @@ export struct OrbitSettingsUsageQuotasPage {
                               .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                               .maxLines(1)
                               .textOverflow({ overflow: TextOverflow.Ellipsis })
-                            Text(`${formatProviderLabel(row.provider)} · ${this.formatTokenCompact(row.input_tokens + row.output_tokens)}`)
+                            Text(
+                              `${formatProviderLabel(row.provider)} · ${this.formatTokenCompact(row.input_tokens + row.output_tokens + row.cache_read_tokens + (row.cache_write_tokens ?? 0))}`
+                            )
                               .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
                               .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                           }
@@ -3119,7 +3126,9 @@ export struct OrbitSettingsUsageQuotasPage {
                             .attributeModifier(orbitTextMono(this.store.palette.fgPrimary))
                             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                           Blank()
-                          Text(`${this.formatTokenCompact(pt.input_tokens + pt.output_tokens)} · ${this.formatUsd(pt.cost_usd)}`)
+                          Text(
+                            `${this.formatTokenCompact(pt.input_tokens + pt.output_tokens + pt.cache_read_tokens + (pt.cache_write_tokens ?? 0))} · ${this.formatUsd(pt.cost_usd)}`
+                          )
                             .attributeModifier(orbitTextMono(this.store.palette.fgMuted))
                             .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
                         }

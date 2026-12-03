@@ -365,7 +365,7 @@ impl Drop for EvaluatingPermissionGuard {
 }
 
 async fn resolve_git_main_checkout_root(path: &Path) -> Option<PathBuf> {
-    let out = tokio::process::Command::new("git")
+    let out = crate::platform::headless_tokio_command("git")
         .args([
             "-C",
             &path.to_string_lossy(),
@@ -22094,6 +22094,92 @@ impl AgentOrchestrator {
                 }
                 return Ok(());
             }
+            DriverEvent::ContextTelemetry {
+                prompt_tokens,
+                context_window_tokens,
+            } => {
+                let recorded_at_ms = Utc::now().timestamp_millis();
+                if prompt_tokens == 0 {
+                    self.last_call_prompt_occupancy
+                        .write()
+                        .await
+                        .remove(agent_id);
+                } else {
+                    let telemetry = orbit_store::AgentContextTelemetry {
+                        prompt_tokens,
+                        context_window_tokens: context_window_tokens.filter(|&w| w > 0),
+                        recorded_at_ms,
+                    };
+                    self.last_call_prompt_occupancy
+                        .write()
+                        .await
+                        .insert(agent_id.to_string(), telemetry);
+                    let store_bg = Arc::clone(&self.store);
+                    let aid_bg = agent_id.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = store_bg.upsert_agent_context_telemetry(&aid_bg, telemetry);
+                    });
+                }
+                return Ok(());
+            }
+            DriverEvent::SubagentTurnUsage {
+                subagent_id: _,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                model,
+            } => {
+                let recorded_at_ms = Utc::now().timestamp_millis();
+                let store_bg = Arc::clone(&self.store);
+                let aid_bg = agent_id.to_string();
+                let home = self.home_dir.clone();
+                let broadcast = self.broadcast_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Ok(Some(ag)) = store_bg.get_agent(&aid_bg) {
+                        let provider_slug = ag.provider.slug().to_string();
+                        let effective_model = model
+                            .as_deref()
+                            .filter(|m| !m.trim().is_empty())
+                            .or(ag.model.as_deref())
+                            .filter(|m| !m.trim().is_empty())
+                            .unwrap_or(&provider_slug)
+                            .to_string();
+                        let (estimated_cost_usd, cache_savings_usd) = crate::usage::estimate_at(
+                            Some(&home),
+                            &provider_slug,
+                            &effective_model,
+                            [
+                                input_tokens,
+                                output_tokens,
+                                cache_read_tokens,
+                                cache_write_tokens,
+                            ],
+                            input_tokens.saturating_add(cache_read_tokens),
+                        );
+                        let entry = orbit_protocol::UsageLedgerEntry {
+                            id: format!("ul_{}", Uuid::new_v4().simple()),
+                            agent_id: aid_bg,
+                            workspace_cwd: ag.cwd,
+                            provider: provider_slug,
+                            model: effective_model,
+                            input_tokens,
+                            output_tokens,
+                            cache_read_tokens,
+                            cache_write_tokens,
+                            estimated_cost_usd,
+                            cache_savings_usd,
+                            recorded_at_ms,
+                        };
+                        if let Err(err) =
+                            crate::usage::record_cost(&store_bg, &home, &entry, &broadcast)
+                        {
+                            tracing::warn!(%err, "Failed to persist subagent usage");
+                        }
+                    }
+                });
+                return Ok(());
+            }
             DriverEvent::TurnUsage {
                 input_tokens,
                 output_tokens,
@@ -23703,7 +23789,9 @@ impl AgentOrchestrator {
             | DriverEvent::ProviderSubagentUpsert(_)
             | DriverEvent::ProviderSubagentTimeline { .. }
             | DriverEvent::ReconcileBackgroundTasks(_)
+            | DriverEvent::ContextTelemetry { .. }
             | DriverEvent::TurnUsage { .. }
+            | DriverEvent::SubagentTurnUsage { .. }
             | DriverEvent::PromptDeliveryUpdated { .. } => unreachable!(),
         };
 

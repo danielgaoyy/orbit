@@ -180,6 +180,9 @@ const MOCK_TAURI_INIT_SCRIPT = `(() => {
           window.smokeZoomCalls.push({ cmd, args });
           return buildZoomState(mockZoomPercent);
         }
+        case "set_window_theme": {
+          return null;
+        }
         case "step_ui_zoom": {
           window.smokeZoomCalls.push({ cmd, args });
           const delta = args.delta === 1 ? 1 : args.delta === -1 ? -1 : 0;

@@ -87,7 +87,7 @@ type SettledPhase = "running" | "idle" | "awaiting_permission" | "error" | "none
 
 const OPEN_DELAY_MS = 140;
 const CLOSE_DELAY_MS = 180;
-const RUNNING_REFRESH_MS = 20_000;
+const RUNNING_REFRESH_MS = 10_000;
 
 /**
  * Minimalist context window ring in the active session composer (`34px` uniform rhythm).
@@ -115,11 +115,12 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
       const lower = ag.status_label.toLowerCase();
       if (lower.includes("error") || lower.includes("failed")) phase = "error";
     }
-    return `${phase}\0${ag.model ?? ""}`;
+    return `${phase}\0${ag.model ?? ""}\0${ag.latest_seq ?? 0}`;
   });
 
-  const [agentPhaseRaw, activeModelRaw] = agentContextKey.split("\0");
+  const [agentPhaseRaw, activeModelRaw, latestSeqRaw] = agentContextKey.split("\0");
   const agentPhase = (agentPhaseRaw || "none") as SettledPhase;
+  const latestSeq = Number(latestSeqRaw) || 0;
 
   const [hoverOpen, setHoverOpen] = useState(false);
   const [pinnedOpen, setPinnedOpen] = useState(false);
@@ -138,6 +139,7 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
   activeScopeRef.current = { hostId, agentId };
   const prevPhaseRef = useRef<SettledPhase>(agentPhase);
   const prevModelRef = useRef<string>(activeModelRaw ?? "");
+  const prevSeqRef = useRef<number>(latestSeq);
 
   const clearTimers = useCallback(() => {
     if (openTimerRef.current !== null) {
@@ -196,6 +198,7 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
     setHoveredCategory(null);
     prevPhaseRef.current = agentPhase;
     prevModelRef.current = activeModelRaw ?? "";
+    prevSeqRef.current = latestSeq;
     if (isDraft || !hostId || !agentId) {
       return;
     }
@@ -203,22 +206,26 @@ export const ContextOccupancyPill = memo(function ContextOccupancyPill() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isDraft, hostId, agentId, fetchBreakdown, clearTimers]);
 
-  // Refresh quietly when an agent settles after a turn OR switches models mid-session.
+  // Refresh quietly when an agent settles after a turn, advances settled seq (e.g. fast wakeup),
+  // OR switches models mid-session.
   useEffect(() => {
     const prevPhase = prevPhaseRef.current;
     const prevModel = prevModelRef.current;
+    const prevSeq = prevSeqRef.current;
     prevPhaseRef.current = agentPhase;
     prevModelRef.current = activeModelRaw ?? "";
+    prevSeqRef.current = latestSeq;
     if (isDraft || !hostId || !agentId) return;
     const isSettled =
       agentPhase === "idle" ||
       agentPhase === "awaiting_permission" ||
       agentPhase === "error";
     const modelChanged = prevModel !== (activeModelRaw ?? "");
-    if ((prevPhase !== agentPhase && isSettled) || modelChanged) {
+    const settledAdvanced = isSettled && (prevPhase !== agentPhase || prevSeq !== latestSeq);
+    if (settledAdvanced || modelChanged) {
       void fetchBreakdown(hostId, agentId);
     }
-  }, [agentPhase, activeModelRaw, isDraft, hostId, agentId, fetchBreakdown]);
+  }, [agentPhase, activeModelRaw, latestSeq, isDraft, hostId, agentId, fetchBreakdown]);
 
   // Gentle throttled refresh while a long multi-step turn is running so high occupancy surfaces early.
   useEffect(() => {

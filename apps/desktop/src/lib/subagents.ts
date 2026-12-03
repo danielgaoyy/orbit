@@ -11,7 +11,7 @@ import type {
   SubagentLineageStepView,
   TimelineItemView,
 } from "./orbit-ipc.ts";
-import { isAgentForegroundRunning } from "./agent-status.ts";
+import { isAgentSessionInFlight } from "./agent-status.ts";
 import {
   formatCatalogModelLabel,
   formatProviderDisplayName,
@@ -181,25 +181,32 @@ export function mapManagedStatus(
 ): ResolvedSubagentStatus {
   const state = agent.status?.state;
   if (agent.is_awaiting_permission || state === "awaiting_permission") return "awaiting_permission";
+  if (state === "error") return "failed";
+  if (state === "closed") return "canceled";
+  const trimmedLabel = (agent.status_label ?? "").trim();
+  if (!state) {
+    if (/^(?:error|launch failed|failed)\b/i.test(trimmedLabel)) return "failed";
+    if (/^(?:closed|stopped|interrupted|canceled|cancelled)\b/i.test(trimmedLabel)) {
+      return "canceled";
+    }
+  }
   const isWakeupWaiting =
     state === "autonomous_wakeup" &&
     typeof agent.status?.source === "string" &&
     agent.status.source.trim().startsWith("waiting:");
-  const isExplicitNonRunning =
-    state === "idle" || state === "closed" || state === "error" || isWakeupWaiting;
+  const isStructuredNonForeground = state === "idle" || isWakeupWaiting;
   if (
-    !isExplicitNonRunning &&
-    !agent.has_background_tasks &&
-    (state === "initializing" ||
-      state === "running" ||
-      state === "autonomous_wakeup" ||
-      isAgentForegroundRunning(agent))
+    (!isStructuredNonForeground &&
+      (state === "initializing" ||
+        state === "running" ||
+        state === "autonomous_wakeup")) ||
+    isAgentSessionInFlight(agent)
   ) {
     return "running";
   }
-  const lowerLabel = agent.status_label?.toLowerCase() ?? "";
-  if (state === "error" || /error|fail/.test(lowerLabel)) return "failed";
-  if (state === "closed" || /cancel|interrupt|stopped|closed/.test(lowerLabel)) return "canceled";
+  const lowerLabel = trimmedLabel.toLowerCase();
+  if (/error|fail/.test(lowerLabel)) return "failed";
+  if (/cancel|interrupt|stopped|closed/.test(lowerLabel)) return "canceled";
   return "completed";
 }
 
@@ -371,7 +378,10 @@ export function resolveSessionSubagents(params: {
   const allAgentsById = new Map<string, ManagedNode>();
   const childrenByParent = new Map<string, ManagedNode[]>();
   const parentAgent = hostDetails[hostId]?.agents.find((a) => a.agent_id === agentId) ?? null;
-  const parentSettled = parentAgent !== null && !isAgentForegroundRunning(parentAgent);
+  const parentSettled =
+    parentAgent !== null &&
+    !isAgentSessionInFlight(parentAgent) &&
+    !parentAgent.is_awaiting_permission;
   const parentProvider = parentAgent?.provider ?? null;
   const parentAcpAgentId = parentProvider === "acp" ? (parentAgent?.acp_agent_id ?? null) : null;
   const rootNode = {

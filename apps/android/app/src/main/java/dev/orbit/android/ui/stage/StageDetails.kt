@@ -41,7 +41,9 @@ import dev.orbit.android.R
 import dev.orbit.android.store.OrbitAndroidStore
 import dev.orbit.android.store.OrbitUiState
 import dev.orbit.android.store.PlanApprovalSpec
+import dev.orbit.android.store.isAsyncWorkRunning
 import dev.orbit.android.store.isForegroundRunning
+import dev.orbit.android.store.isSessionInFlight
 import dev.orbit.android.ui.theme.OrbitLucideIcon
 import dev.orbit.android.ui.theme.OrbitLucideIcons
 import dev.orbit.android.ui.theme.OrbitSpacing
@@ -210,9 +212,14 @@ internal fun StageLineage(ui: OrbitUiState, store: OrbitAndroidStore) {
         listOf(R.string.stage_lineage_subagents to children, R.string.stage_lineage_peers to peers)
             .forEach { (label, rows) ->
                 rows.forEach { row ->
+                    val isRowActive = if (label == R.string.stage_lineage_subagents) {
+                        row.isSessionInFlight()
+                    } else {
+                        row.isForegroundRunning() || row.isAsyncWorkRunning()
+                    }
                     val statusDot = when {
                         row.isAwaitingPermission -> colors.warning
-                        row.isForegroundRunning() -> colors.primary
+                        isRowActive -> colors.primary
                         else -> null
                     }
                     val borderCol = if (row.isAwaitingPermission) {

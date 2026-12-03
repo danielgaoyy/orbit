@@ -108,7 +108,7 @@ struct SubagentInspectorSheet: View {
                     if let child = managedChild {
                         let childDot: Color? = child.isAwaitingPermission
                             ? palette.warning
-                            : (child.isForegroundRunning ? palette.direct : nil)
+                            : (child.isSessionInFlight ? palette.direct : nil)
                         HStack(spacing: OrbitSpacing.sm) {
                             OrbitSubagentAvatarView(
                                 seed: child.agentId,
@@ -191,9 +191,13 @@ struct SubagentsTrackPill: View {
     private var native: [FfiProviderSubagentDescriptor] { store.visibleProviderSubagents }
     private var totalCount: Int { managed.count + native.count }
 
+    private var parentInFlight: Bool {
+        store.isActiveAgentTurnBusy || store.activeAgent?.isSessionInFlight == true
+    }
+
     private var runningCount: Int {
-        managed.filter { $0.isForegroundRunning }.count
-            + (store.isActiveAgentTurnBusy ? native.filter { $0.status == .running }.count : 0)
+        managed.filter { $0.isSessionInFlight && !$0.isAwaitingPermission }.count
+            + (parentInFlight ? native.filter { $0.status == .running }.count : 0)
     }
 
     private var awaitingCount: Int {
@@ -292,9 +296,13 @@ struct SubagentsListSheet: View {
         )
     }
 
+    private var parentInFlight: Bool {
+        store.isActiveAgentTurnBusy || store.activeAgent?.isSessionInFlight == true
+    }
+
     private var hasFinished: Bool {
-        managed.contains { !$0.isForegroundRunning && !$0.isAwaitingPermission }
-            || native.contains { !(store.isActiveAgentTurnBusy && $0.status == .running) }
+        managed.contains { !$0.isSessionInFlight && !$0.isAwaitingPermission }
+            || native.contains { !(parentInFlight && $0.status == .running) }
     }
 
     var body: some View {
@@ -377,7 +385,7 @@ struct SubagentsListSheet: View {
     private func managedSubagentCard(_ child: FfiAgentCard) -> some View {
         let dotColor: Color? = {
             if child.isAwaitingPermission { return palette.warning }
-            if child.isForegroundRunning { return palette.direct }
+            if child.isSessionInFlight { return palette.direct }
             return nil
         }()
         return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
@@ -726,7 +734,7 @@ struct SubagentLineageStripView: View {
                             ForEach(childSubagents.prefix(6), id: \.agentId) { child in
                                 let pillDotColor: Color? = {
                                     if child.isAwaitingPermission { return palette.warning }
-                                    if child.isForegroundRunning { return palette.direct }
+                                    if child.isSessionInFlight { return palette.direct }
                                     return nil
                                 }()
                                 Button {

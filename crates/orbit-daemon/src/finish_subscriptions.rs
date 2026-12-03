@@ -166,6 +166,35 @@ impl FinishSubscriptionManager {
         timeline_has_completed_latest_turn(&events)
     }
 
+    async fn child_has_pending_async_work(&self, child: &AgentSummary) -> bool {
+        if child.archived_at.is_some()
+            || matches!(
+                child.status,
+                AgentStatus::Closed | AgentStatus::Error { .. }
+            )
+        {
+            return false;
+        }
+        if child.has_pending_async_work || self.orchestrator.cached_has_pending_async_work(child) {
+            return true;
+        }
+        let aid = child.agent_id.clone();
+        let status = child.status.clone();
+        let grace_ids = self.orchestrator.active_deferred_grace_ids();
+        self.orchestrator
+            .with_store(move |s| {
+                AgentOrchestrator::compute_pending_async_work_in_store_with_grace(
+                    s,
+                    &aid,
+                    &status,
+                    Some(&grace_ids),
+                )
+                .any()
+            })
+            .await
+            .unwrap_or(false)
+    }
+
     async fn caller_should_receive(
         &self,
         sub: &StoredFinishSubscription,
@@ -218,19 +247,25 @@ impl FinishSubscriptionManager {
                     self.maybe_deliver_local_permission_checkpoint(&mut sub, &cur, request_id)
                         .await;
                 }
-                AgentStatus::Idle | AgentStatus::Error { .. } | AgentStatus::Closed => {
-                    // Only settle immediately on snapshot if:
-                    // - child was closed/archived/errored, OR
-                    // - this is a brand-new child (`require_parent_owner`) or startup recovery AND its
-                    //   latest prompt already has a completed assistant reply (never an unanswered prompt).
-                    let already_finished = cur.archived_at.is_some()
-                        || matches!(cur.status, AgentStatus::Error { .. } | AgentStatus::Closed)
-                        || ((is_recovery || sub.require_parent_owner)
-                            && self.has_completed_latest_turn(&cur.agent_id));
-                    if already_finished {
-                        self.deliver_terminal_and_delete(&sub, &cur, None).await;
-                        return;
+                AgentStatus::Idle => {
+                    if self.child_has_pending_async_work(&cur).await {
+                        saw_running_or_perm = true;
+                    } else {
+                        // Only settle immediately on snapshot if:
+                        // - this is a brand-new child (`require_parent_owner`) or startup recovery AND its
+                        //   latest prompt already has a completed assistant reply (never an unanswered prompt).
+                        let already_finished = cur.archived_at.is_some()
+                            || ((is_recovery || sub.require_parent_owner)
+                                && self.has_completed_latest_turn(&cur.agent_id));
+                        if already_finished {
+                            self.deliver_terminal_and_delete(&sub, &cur, None).await;
+                            return;
+                        }
                     }
+                }
+                AgentStatus::Error { .. } | AgentStatus::Closed => {
+                    self.deliver_terminal_and_delete(&sub, &cur, None).await;
+                    return;
                 }
             }
         }
@@ -264,7 +299,9 @@ impl FinishSubscriptionManager {
                             .await;
                         }
                         AgentStatus::Idle => {
-                            if saw_running_or_perm
+                            if self.child_has_pending_async_work(&ag).await {
+                                saw_running_or_perm = true;
+                            } else if saw_running_or_perm
                                 || ((is_recovery || sub.require_parent_owner)
                                     && self.has_completed_latest_turn(&ag.agent_id))
                             {
@@ -313,9 +350,17 @@ impl FinishSubscriptionManager {
                                     if saw_running_or_perm
                                         || self.has_completed_latest_turn(&ag.agent_id) =>
                                 {
-                                    self.deliver_terminal_and_delete(&sub, &ag, Some("finished"))
+                                    if self.child_has_pending_async_work(&ag).await {
+                                        saw_running_or_perm = true;
+                                    } else {
+                                        self.deliver_terminal_and_delete(
+                                            &sub,
+                                            &ag,
+                                            Some("finished"),
+                                        )
                                         .await;
-                                    return;
+                                        return;
+                                    }
                                 }
                                 AgentStatus::Error { .. } => {
                                     self.deliver_terminal_and_delete(&sub, &ag, Some("errored"))
@@ -470,44 +515,48 @@ impl FinishSubscriptionManager {
                                 .await;
                             }
                             AgentStatus::Idle => {
-                                let settled = if saw_running {
-                                    true
-                                } else if is_recovery || sub.require_parent_owner {
-                                    let tl_req = Uuid::new_v4();
-                                    match self
-                                        .connected_hosts
-                                        .send_rpc_in_mesh(
+                                if child.has_pending_async_work {
+                                    saw_running = true;
+                                } else {
+                                    let settled = if saw_running {
+                                        true
+                                    } else if is_recovery || sub.require_parent_owner {
+                                        let tl_req = Uuid::new_v4();
+                                        match self
+                                            .connected_hosts
+                                            .send_rpc_in_mesh(
+                                                &mesh_id,
+                                                target_host_id,
+                                                tl_req,
+                                                WireMessage::SubscribeTimeline {
+                                                    request_id: tl_req,
+                                                    agent_id: child.agent_id.clone(),
+                                                    since_seq: 0,
+                                                    tail_limit: None,
+                                                },
+                                                Duration::from_secs(10),
+                                            )
+                                            .await
+                                        {
+                                            Ok(WireMessage::TimelineCatchup { events, .. }) => {
+                                                timeline_has_completed_latest_turn(&events)
+                                            }
+                                            _ => false,
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if settled {
+                                        self.deliver_remote_terminal(
+                                            &sub,
+                                            &child,
                                             &mesh_id,
                                             target_host_id,
-                                            tl_req,
-                                            WireMessage::SubscribeTimeline {
-                                                request_id: tl_req,
-                                                agent_id: child.agent_id.clone(),
-                                                since_seq: 0,
-                                                tail_limit: None,
-                                            },
-                                            Duration::from_secs(10),
+                                            "finished",
                                         )
-                                        .await
-                                    {
-                                        Ok(WireMessage::TimelineCatchup { events, .. }) => {
-                                            timeline_has_completed_latest_turn(&events)
-                                        }
-                                        _ => false,
+                                        .await;
+                                        return;
                                     }
-                                } else {
-                                    false
-                                };
-                                if settled {
-                                    self.deliver_remote_terminal(
-                                        &sub,
-                                        &child,
-                                        &mesh_id,
-                                        target_host_id,
-                                        "finished",
-                                    )
-                                    .await;
-                                    return;
                                 }
                             }
                             AgentStatus::Error { .. } => {

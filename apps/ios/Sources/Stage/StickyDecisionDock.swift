@@ -96,7 +96,7 @@ struct StickyDecisionDock: View {
     }
 
     private var runningSubagentCount: Int {
-        managedSubagents.filter { $0.isForegroundRunning }.count
+        managedSubagents.filter { $0.isSessionInFlight && !$0.isAwaitingPermission }.count
             + providerSubagents.filter { $0.status == .running }.count
     }
 

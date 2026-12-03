@@ -147,9 +147,15 @@ export function isAgentTimerOrBackgroundWaiting(agent: AgentCardDto | null | und
 }
 
 export function mapAgentCardToListStatus(agent: AgentCardDto): string {
-  const state = agent.status?.state ?? '';
+  const state = (agent.status?.state ?? '').trim().toLowerCase();
   if (agent.is_awaiting_permission || state === 'awaiting_permission') {
     return 'awaiting_permission';
+  }
+  if (state === 'error' || state === 'crashed' || state === 'failed') {
+    return 'failed';
+  }
+  if (state === 'closed') {
+    return 'canceled';
   }
   const isWakeupWaiting =
     state === 'autonomous_wakeup' &&
@@ -169,6 +175,9 @@ export function mapAgentCardToListStatus(agent: AgentCardDto): string {
           state === 'autonomous_wakeup'));
   if (fgRunning) {
     return 'running';
+  }
+  if (isAgentTimerOrBackgroundWaiting(agent)) {
+    return 'idle';
   }
   if (isAgentStatusFailed(agent)) {
     return 'failed';
@@ -343,7 +352,27 @@ export function mapCrewSubagentStatus(
     return 'failed';
   }
   if (live !== null) {
-    return mapAgentCardToListStatus(live);
+    const base = mapAgentCardToListStatus(live);
+    if (
+      base === 'awaiting_permission' ||
+      base === 'failed' ||
+      base === 'canceled' ||
+      base === 'running'
+    ) {
+      return base;
+    }
+    if (isAgentSessionInFlight(live)) {
+      return 'running';
+    }
+    if (
+      live.latest_seq > 0 ||
+      wireLower === 'completed' ||
+      wireLower === 'done' ||
+      wireLower === 'succeeded'
+    ) {
+      return 'completed';
+    }
+    return 'idle';
   }
   if (wireLower === 'running' || wireLower === 'in_progress') {
     return 'running';

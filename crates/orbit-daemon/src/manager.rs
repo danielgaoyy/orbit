@@ -2538,6 +2538,7 @@ type DriverReadinessMap = Arc<
 type PromptFinalizeLockMap = RwLock<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>;
 
 pub struct AgentOrchestrator {
+    self_weak: std::sync::Weak<Self>,
     pub(crate) memory: crate::memory::MemoryEngine,
     home_dir: PathBuf,
     orbit_exe: PathBuf,
@@ -2766,7 +2767,8 @@ impl AgentOrchestrator {
             crate::DaemonPersistedConfig::load(&home_dir).memory_embedding,
             crate::platform::resolve_user_home_dir().map(|p| p.join(".hermes/memories")),
         );
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
+            self_weak: weak.clone(),
             memory,
             home_dir,
             orbit_exe,
@@ -3116,17 +3118,16 @@ impl AgentOrchestrator {
         )
     }
 
-    fn are_all_subagents_settled_from_store(store: &OrbitStore, parent_agent_id: &str) -> bool {
-        let managed_busy = store
-            .list_agents_filtered(None, false, true, Some(parent_agent_id))
-            .map(|children| {
-                children.into_iter().any(|child| {
-                    child.status.is_foreground_busy()
-                        || matches!(child.status, AgentStatus::AwaitingPermission { .. })
-                })
-            })
-            .unwrap_or(false);
-        if managed_busy {
+    fn are_all_subagents_settled_from_store(
+        store: &OrbitStore,
+        parent_agent_id: &str,
+        grace_agents: Option<&std::collections::HashSet<String>>,
+    ) -> bool {
+        if Self::has_active_managed_descendants_in_store_with_grace(
+            store,
+            parent_agent_id,
+            grace_agents,
+        ) {
             return false;
         }
         let native_running = store
@@ -3141,9 +3142,12 @@ impl AgentOrchestrator {
 
     async fn are_all_subagents_settled_async(&self, parent_agent_id: &str) -> bool {
         let pid = parent_agent_id.to_string();
-        self.with_store(move |s| Self::are_all_subagents_settled_from_store(s, &pid))
-            .await
-            .unwrap_or(false)
+        let grace_ids = self.active_deferred_grace_ids();
+        self.with_store(move |s| {
+            Self::are_all_subagents_settled_from_store(s, &pid, Some(&grace_ids))
+        })
+        .await
+        .unwrap_or(false)
     }
 
     async fn broadcast_settled_provider_subagents(
@@ -3196,6 +3200,15 @@ impl AgentOrchestrator {
             .is_some_and(|st| st.grace_abort.is_some())
     }
 
+    pub(crate) fn active_deferred_grace_ids(&self) -> std::collections::HashSet<String> {
+        self.deferred_finish_agents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter_map(|(aid, st)| st.grace_abort.as_ref().map(|_| aid.clone()))
+            .collect()
+    }
+
     fn sync_pending_async_cache(&self, agent_id: &str, pending: bool) -> bool {
         let mut guard = self
             .pending_async_agents
@@ -3231,7 +3244,11 @@ impl AgentOrchestrator {
             .contains(&agent.agent_id)
     }
 
-    fn has_active_managed_descendants_in_store(store: &OrbitStore, root_agent_id: &str) -> bool {
+    fn has_active_managed_descendants_in_store_with_grace(
+        store: &OrbitStore,
+        root_agent_id: &str,
+        grace_agents: Option<&std::collections::HashSet<String>>,
+    ) -> bool {
         const MAX_DEPTH: usize = 8;
         const MAX_VISITED: usize = 64;
         let mut visited = std::collections::HashSet::new();
@@ -3253,6 +3270,7 @@ impl AgentOrchestrator {
                 if child.status.is_foreground_busy()
                     || matches!(child.status, AgentStatus::AwaitingPermission { .. })
                     || child.status.is_background_waiting()
+                    || grace_agents.is_some_and(|ids| ids.contains(&child.agent_id))
                 {
                     return true;
                 }
@@ -3299,9 +3317,18 @@ impl AgentOrchestrator {
         agent_id: &str,
         status: &AgentStatus,
     ) -> PendingAsyncWork {
+        Self::compute_pending_async_work_in_store_with_grace(store, agent_id, status, None)
+    }
+
+    pub(crate) fn compute_pending_async_work_in_store_with_grace(
+        store: &OrbitStore,
+        agent_id: &str,
+        status: &AgentStatus,
+        grace_agents: Option<&std::collections::HashSet<String>>,
+    ) -> PendingAsyncWork {
         let provider_background_waiting = status.is_background_waiting();
         let active_managed_subagents =
-            Self::has_active_managed_descendants_in_store(store, agent_id);
+            Self::has_active_managed_descendants_in_store_with_grace(store, agent_id, grace_agents);
         let active_provider_subagents = store
             .list_provider_subagents(agent_id)
             .map(|subs| {
@@ -3437,13 +3464,7 @@ impl AgentOrchestrator {
         if agents.is_empty() {
             return agents;
         }
-        let deferred_grace_ids: std::collections::HashSet<String> = self
-            .deferred_finish_agents
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .filter_map(|(aid, st)| st.grace_abort.as_ref().map(|_| aid.clone()))
-            .collect();
+        let deferred_grace_ids = self.active_deferred_grace_ids();
         let store = Arc::clone(&self.store);
         let pending_cache = Arc::clone(&self.pending_async_agents);
         tokio::task::spawn_blocking(move || {
@@ -3455,10 +3476,11 @@ impl AgentOrchestrator {
                     false
                 } else {
                     deferred_grace_ids.contains(&ag.agent_id)
-                        || Self::compute_pending_async_work_in_store(
+                        || Self::compute_pending_async_work_in_store_with_grace(
                             &store,
                             &ag.agent_id,
                             &ag.status,
+                            Some(&deferred_grace_ids),
                         )
                         .any()
                 };
@@ -3483,7 +3505,8 @@ impl AgentOrchestrator {
     /// `AgentUpdated` snapshot so clients immediately see pending async work start or clear.
     pub(crate) async fn refresh_agent_async_work_flag(&self, agent_id: &str) {
         let aid = agent_id.to_string();
-        let in_grace = self.is_in_deferred_grace(agent_id);
+        let grace_ids = self.active_deferred_grace_ids();
+        let in_grace = grace_ids.contains(agent_id);
         if let Ok(Some(ag)) = self
             .with_store(move |s| {
                 let mut ag = s.get_agent(&aid).ok().flatten()?;
@@ -3492,7 +3515,14 @@ impl AgentOrchestrator {
                 {
                     false
                 } else {
-                    in_grace || Self::compute_pending_async_work_in_store(s, &aid, &ag.status).any()
+                    in_grace
+                        || Self::compute_pending_async_work_in_store_with_grace(
+                            s,
+                            &aid,
+                            &ag.status,
+                            Some(&grace_ids),
+                        )
+                        .any()
                 };
                 ag.has_pending_async_work = pending;
                 Some(ag)
@@ -3530,7 +3560,6 @@ impl AgentOrchestrator {
                         continue;
                     }
                     let should_defer = !ag.background
-                        && ag.parent_agent_id.is_none()
                         && ag.attention == AttentionState::None
                         && ((matches!(ag.status, AgentStatus::Idle) && ag.latest_seq > 0)
                             || ag.status.is_background_waiting());
@@ -3589,10 +3618,16 @@ impl AgentOrchestrator {
     /// silently marking `AttentionState::Finished` + `SessionSettled`.
     pub(crate) async fn on_async_dependency_settled(&self, agent_id: &str) {
         let aid = agent_id.to_string();
+        let grace_ids = self.active_deferred_grace_ids();
         let snapshot = self
             .with_store(move |s| {
                 let ag = s.get_agent(&aid).ok().flatten()?;
-                let pending = Self::compute_pending_async_work_in_store(s, &aid, &ag.status);
+                let pending = Self::compute_pending_async_work_in_store_with_grace(
+                    s,
+                    &aid,
+                    &ag.status,
+                    Some(&grace_ids),
+                );
                 let has_queued = s.peek_next_queued_prompt(&aid).ok().flatten().is_some();
                 Some((ag, pending.any(), has_queued))
             })
@@ -3633,8 +3668,7 @@ impl AgentOrchestrator {
             return;
         }
 
-        let is_top_level = !ag.background && ag.parent_agent_id.is_none();
-        let can_arm_grace = is_top_level
+        let can_arm_grace = !ag.background
             && matches!(ag.status, AgentStatus::Idle)
             && !has_queued
             && ag.attention == AttentionState::None;
@@ -3663,6 +3697,7 @@ impl AgentOrchestrator {
             };
 
             if let Some(gen_token) = expected_gen {
+                let mgr_weak = self.self_weak.clone();
                 let store = Arc::clone(&self.store);
                 let hooks = Arc::clone(&self.hooks);
                 let broadcast_tx = self.broadcast_tx.clone();
@@ -3700,12 +3735,21 @@ impl AgentOrchestrator {
                                 .remove(&aid_commit);
                             return None;
                         };
-                        let still_pending_now = Self::compute_pending_async_work_in_store(
-                            &store_commit,
-                            &aid_commit,
-                            &ag.status,
-                        )
-                        .any();
+                        let grace_snapshot: std::collections::HashSet<String> = deferred_commit
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .iter()
+                            .filter(|(k, st)| k.as_str() != aid_commit && st.grace_abort.is_some())
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        let still_pending_now =
+                            Self::compute_pending_async_work_in_store_with_grace(
+                                &store_commit,
+                                &aid_commit,
+                                &ag.status,
+                                Some(&grace_snapshot),
+                            )
+                            .any();
                         let queued_now = store_commit
                             .peek_next_queued_prompt(&aid_commit)
                             .ok()
@@ -3733,9 +3777,9 @@ impl AgentOrchestrator {
                             .unwrap_or_else(|p| p.into_inner())
                             .remove(&aid_commit);
 
+                        let is_top_level = !ag.background && ag.parent_agent_id.is_none();
                         let eligible = ag.archived_at.is_none()
                             && !ag.background
-                            && ag.parent_agent_id.is_none()
                             && matches!(ag.status, AgentStatus::Idle)
                             && !queued_now
                             && ag.attention == AttentionState::None;
@@ -3747,26 +3791,31 @@ impl AgentOrchestrator {
                         let _ =
                             store_commit.set_agent_attention(&aid_commit, AttentionState::Finished);
                         ag.attention = AttentionState::Finished;
-                        let preview = Self::extract_turn_completed_preview_from_store(
-                            &store_commit,
-                            &aid_commit,
-                            ag.task_summary.as_deref(),
-                        );
-                        Some((ag, true, preview))
+                        let preview = if is_top_level {
+                            Self::extract_turn_completed_preview_from_store(
+                                &store_commit,
+                                &aid_commit,
+                                ag.task_summary.as_deref(),
+                            )
+                        } else {
+                            None
+                        };
+                        Some((ag, is_top_level, preview))
                     })
                     .await
                     .ok()
                     .flatten();
 
-                    if let Some((settled_ag, marked_finished, preview)) = commit_outcome {
-                        if marked_finished {
+                    if let Some((settled_ag, emit_top_level_settled, preview)) = commit_outcome {
+                        let parent_to_notify = settled_ag.parent_agent_id.clone();
+                        if emit_top_level_settled {
                             Self::spawn_turn_completed_notification_hook(
                                 &hooks,
                                 &settled_ag,
                                 preview.clone(),
                             );
                         }
-                        let settled_evt = if marked_finished {
+                        let settled_evt = if emit_top_level_settled {
                             Some(DaemonBroadcast::SessionSettled {
                                 agent_id: settled_ag.agent_id.clone(),
                                 title: settled_ag.title.clone(),
@@ -3779,6 +3828,19 @@ impl AgentOrchestrator {
                         let _ = broadcast_tx.send(DaemonBroadcast::AgentUpdated(settled_ag));
                         if let Some(ev) = settled_evt {
                             let _ = broadcast_tx.send(ev);
+                        }
+                        if let Some(parent_id) = parent_to_notify
+                            && let Some(mgr) = mgr_weak.upgrade()
+                        {
+                            if let Some(timers) = mgr.conditional_timers().await {
+                                let all_settled =
+                                    mgr.are_all_subagents_settled_async(&parent_id).await;
+                                timers
+                                    .notify_subagent_settled(&parent_id, all_settled)
+                                    .await;
+                            }
+                            mgr.notify_ancestors_async_dependency_settled(&parent_id)
+                                .await;
                         }
                     }
                 });
@@ -3813,18 +3875,33 @@ impl AgentOrchestrator {
         }
 
         // No deferred finish pending (or not eligible); clear `has_pending_async_work` and notify
-        // clients only when the cached flag actually transitioned from true -> false.
+        // clients (and any parent session) only when the cached flag actually transitioned true -> false.
+        let parent_to_notify = ag.parent_agent_id.clone();
+        let is_now_idle = matches!(ag.status, AgentStatus::Idle);
         ag.has_pending_async_work = false;
         if self.sync_pending_async_cache(agent_id, false) {
             let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
+            if is_now_idle && let Some(ref parent_id) = parent_to_notify {
+                if let Some(timers) = self.conditional_timers().await {
+                    let all_settled = self.are_all_subagents_settled_async(parent_id).await;
+                    timers.notify_subagent_settled(parent_id, all_settled).await;
+                }
+                self.notify_ancestors_async_dependency_settled(parent_id)
+                    .await;
+            }
         }
     }
 
-    pub(crate) async fn notify_ancestors_async_dependency_settled(&self, start_parent_id: &str) {
-        let ancestors = self.collect_ancestor_agent_ids(start_parent_id).await;
-        for ancestor_id in ancestors {
-            self.on_async_dependency_settled(&ancestor_id).await;
-        }
+    pub(crate) fn notify_ancestors_async_dependency_settled<'a>(
+        &'a self,
+        start_parent_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let ancestors = self.collect_ancestor_agent_ids(start_parent_id).await;
+            for ancestor_id in ancestors {
+                self.on_async_dependency_settled(&ancestor_id).await;
+            }
+        })
     }
 
     async fn record_context_telemetry(
@@ -24931,6 +25008,7 @@ impl AgentOrchestrator {
         let cp_save = spill_checkpoint;
         let sseq_save = source_shim_seq;
         let sgen_save = source_shim_gen.to_string();
+        let grace_ids_save = self.active_deferred_grace_ids();
         let (saved_ev_opt, seq_bump_ag, status_meta_opt) = match self
             .try_store(move |s| -> anyhow::Result<_> {
                 let mut saved_ev_opt = None;
@@ -24990,8 +25068,12 @@ impl AgentOrchestrator {
                     // task (e.g. via `stop_and_wait_driver`) can NEVER lose a queued user prompt.
                     peeked_prompt_id = Some(next_item.queue_id);
                 }
-                let pending_async =
-                    Self::compute_pending_async_work_in_store(s, &aid_save, &ag.status);
+                let pending_async = Self::compute_pending_async_work_in_store_with_grace(
+                    s,
+                    &aid_save,
+                    &ag.status,
+                    Some(&grace_ids_save),
+                );
                 let has_pending_async = pending_async.any();
                 let is_top_level_session = !ag.background && ag.parent_agent_id.is_none();
                 // Only emit `AttentionState::Finished` when no queued follow-up is about to run
@@ -25005,7 +25087,7 @@ impl AgentOrchestrator {
                     && !conflict_fenced
                     && peeked_prompt_id.is_none()
                     && has_pending_async
-                    && is_top_level_session;
+                    && !ag.background;
                 let mut settled_preview = None;
                 if session_settled_now {
                     let _ = s.set_agent_attention(&aid_save, AttentionState::Finished);
@@ -25106,10 +25188,8 @@ impl AgentOrchestrator {
             let ag_bg = ag.background;
             let ag_parent_id = ag.parent_agent_id.clone();
             let ag_settled = ag.archived_at.is_some()
-                || matches!(
-                    ag.status,
-                    AgentStatus::Idle | AgentStatus::Error { .. } | AgentStatus::Closed
-                );
+                || matches!(ag.status, AgentStatus::Error { .. } | AgentStatus::Closed)
+                || (matches!(ag.status, AgentStatus::Idle) && !ag.has_pending_async_work);
             let ag_is_now_active = ag.archived_at.is_none()
                 && (ag.status.is_foreground_busy()
                     || matches!(ag.status, AgentStatus::AwaitingPermission { .. })
@@ -25243,11 +25323,17 @@ impl AgentOrchestrator {
             // `with_store` and `mark_deferred_finish`: re-verify immediately once armed.
             if defer_finish_now {
                 let aid_recheck = agent_id.to_string();
+                let grace_ids_recheck = self.active_deferred_grace_ids();
                 let still_pending_after_arm = self
                     .with_store(move |s| {
                         s.get_agent(&aid_recheck).ok().flatten().is_some_and(|a| {
-                            Self::compute_pending_async_work_in_store(s, &aid_recheck, &a.status)
-                                .any()
+                            Self::compute_pending_async_work_in_store_with_grace(
+                                s,
+                                &aid_recheck,
+                                &a.status,
+                                Some(&grace_ids_recheck),
+                            )
+                            .any()
                         })
                     })
                     .await
@@ -84878,6 +84964,232 @@ while True:
             .expect("some");
         assert_eq!(p_final.attention, AttentionState::Finished);
         assert!(!orch_after.cached_has_pending_async_work(&p_final));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn nested_subagent_defers_its_own_and_parent_settlement_without_emitting_subagent_push() {
+        let (tmp, store, orch) = test_orchestrator("subagent_nested_defer").await;
+        let cwd = tmp.to_string_lossy().to_string();
+        seed_settlement_workspace(&store, "ws_nested", &cwd);
+        orch.set_deferred_settlement_grace_for_tests(Some(Duration::from_millis(60)));
+
+        let root = make_settlement_test_agent(
+            "ag_root",
+            "ws_nested",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "t_r".into(),
+            },
+            None,
+        );
+        let mid = make_settlement_test_agent(
+            "ag_mid_sub",
+            "ws_nested",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "t_m".into(),
+            },
+            Some("ag_root"),
+        );
+        let leaf = make_settlement_test_agent(
+            "ag_leaf_sub",
+            "ws_nested",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "t_l".into(),
+            },
+            Some("ag_mid_sub"),
+        );
+        store.upsert_agent(&root, None).expect("insert root");
+        store.upsert_agent(&mid, None).expect("insert mid");
+        store.upsert_agent(&leaf, None).expect("insert leaf");
+
+        let mut rx = orch.broadcast_tx.subscribe();
+        let r_gen = orch.bump_generation("ag_root").await;
+        let m_gen = orch.bump_generation("ag_mid_sub").await;
+        let l_gen = orch.bump_generation("ag_leaf_sub").await;
+
+        // Root and middle subagent both pause at Idle while leaf grandchild is still running.
+        orch.ingest_driver_event(
+            "ag_root",
+            r_gen,
+            DriverEvent::StatusChanged(AgentStatus::Idle),
+        )
+        .await;
+        orch.ingest_driver_event(
+            "ag_mid_sub",
+            m_gen,
+            DriverEvent::StatusChanged(AgentStatus::Idle),
+        )
+        .await;
+
+        let root_mid = store.get_agent("ag_root").expect("get").expect("some");
+        let child_mid = store.get_agent("ag_mid_sub").expect("get").expect("some");
+        assert_eq!(root_mid.attention, AttentionState::None);
+        assert_eq!(child_mid.attention, AttentionState::None);
+        assert!(
+            orch.cached_has_pending_async_work(&root_mid),
+            "root must remain pending while grandchild runs"
+        );
+        assert!(
+            orch.cached_has_pending_async_work(&child_mid),
+            "middle subagent must remain pending while grandchild runs"
+        );
+
+        // Leaf grandchild finishes -> middle subagent enters grace window (keeping both pending),
+        // then settles without emitting SessionSettled for the subagent, and root settles with SessionSettled!
+        orch.ingest_driver_event(
+            "ag_leaf_sub",
+            l_gen,
+            DriverEvent::StatusChanged(AgentStatus::Idle),
+        )
+        .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut settled_session_ids = Vec::new();
+        while tokio::time::Instant::now() < deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if let DaemonBroadcast::SessionSettled { agent_id, .. } = ev {
+                    settled_session_ids.push(agent_id);
+                }
+            }
+            let r_now = store.get_agent("ag_root").expect("get").expect("some");
+            if r_now.attention == AttentionState::Finished
+                && !orch.cached_has_pending_async_work(&r_now)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        while let Ok(ev) = rx.try_recv() {
+            if let DaemonBroadcast::SessionSettled { agent_id, .. } = ev {
+                settled_session_ids.push(agent_id);
+            }
+        }
+
+        let child_final = store.get_agent("ag_mid_sub").expect("get").expect("some");
+        let root_final = store.get_agent("ag_root").expect("get").expect("some");
+        assert_eq!(child_final.attention, AttentionState::Finished);
+        assert!(!orch.cached_has_pending_async_work(&child_final));
+        assert_eq!(root_final.attention, AttentionState::Finished);
+        assert!(!orch.cached_has_pending_async_work(&root_final));
+        assert_eq!(
+            settled_session_ids,
+            vec!["ag_root".to_string()],
+            "SessionSettled push broadcast must fire ONLY once for top-level root, never for subagents"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn no_grace_child_async_clear_propagates_to_deferred_parent() {
+        let (tmp, store, orch) = test_orchestrator("no_grace_child_clear").await;
+        let cwd = tmp.to_string_lossy().to_string();
+        seed_settlement_workspace(&store, "ws_ng", &cwd);
+        orch.set_deferred_settlement_grace_for_tests(Some(Duration::from_millis(60)));
+
+        let root = make_settlement_test_agent(
+            "ag_root_ng",
+            "ws_ng",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "t_r".into(),
+            },
+            None,
+        );
+        let mut child = make_settlement_test_agent(
+            "ag_child_ng",
+            "ws_ng",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "t_c".into(),
+            },
+            Some("ag_root_ng"),
+        );
+        // Non-None attention forces `can_arm_grace = false` on the child when its own async work clears.
+        child.attention = AttentionState::ManualUnread;
+        let leaf = make_settlement_test_agent(
+            "ag_leaf_ng",
+            "ws_ng",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "t_l".into(),
+            },
+            Some("ag_child_ng"),
+        );
+        store.upsert_agent(&root, None).expect("insert root");
+        store.upsert_agent(&child, None).expect("insert child");
+        store.upsert_agent(&leaf, None).expect("insert leaf");
+
+        let mut rx = orch.broadcast_tx.subscribe();
+        let r_gen = orch.bump_generation("ag_root_ng").await;
+        let c_gen = orch.bump_generation("ag_child_ng").await;
+        let l_gen = orch.bump_generation("ag_leaf_ng").await;
+
+        // Root and child both go Idle while leaf is still running.
+        orch.ingest_driver_event(
+            "ag_root_ng",
+            r_gen,
+            DriverEvent::StatusChanged(AgentStatus::Idle),
+        )
+        .await;
+        orch.ingest_driver_event(
+            "ag_child_ng",
+            c_gen,
+            DriverEvent::StatusChanged(AgentStatus::Idle),
+        )
+        .await;
+
+        assert_eq!(
+            store
+                .get_agent("ag_root_ng")
+                .expect("get")
+                .expect("some")
+                .attention,
+            AttentionState::None
+        );
+        assert!(orch.cached_has_pending_async_work(
+            &store.get_agent("ag_child_ng").expect("get").expect("some")
+        ));
+
+        // Simulate direct async-dependency clear on child (no deferred grace on child due to ManualUnread):
+        // First settle leaf in store without going through ingest ancestor walk, then call
+        // `on_async_dependency_settled("ag_child_ng")` directly (the exact path hit by timers/goals/subscriptions).
+        let mut leaf_done = store.get_agent("ag_leaf_ng").expect("get").expect("some");
+        leaf_done.status = AgentStatus::Idle;
+        store.upsert_agent(&leaf_done, None).expect("update leaf");
+        let _ = l_gen;
+        orch.on_async_dependency_settled("ag_child_ng").await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_root_settled = false;
+        while tokio::time::Instant::now() < deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev, DaemonBroadcast::SessionSettled { ref agent_id, .. } if agent_id == "ag_root_ng")
+                {
+                    saw_root_settled = true;
+                }
+            }
+            let r_now = store.get_agent("ag_root_ng").expect("get").expect("some");
+            if saw_root_settled
+                && r_now.attention == AttentionState::Finished
+                && !orch.cached_has_pending_async_work(&r_now)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert!(
+            saw_root_settled,
+            "parent must receive ancestor propagation and emit SessionSettled when child clears via no-grace path"
+        );
+        let r_final = store.get_agent("ag_root_ng").expect("get").expect("some");
+        assert_eq!(r_final.attention, AttentionState::Finished);
+        assert!(!orch.cached_has_pending_async_work(&r_final));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

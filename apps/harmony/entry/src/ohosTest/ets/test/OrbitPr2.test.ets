@@ -2533,6 +2533,23 @@ export default function orbitPr2Test(): void {
       const staleChildRunningHigherSeq = makeAgent('ag-remote-child', 'Remote Verifier', '/repo', 'running', true, false);
       staleChildRunningHigherSeq.latest_seq = 90;
       expect(mapCrewSubagentStatus(deniedParentSub, staleChildRunningHigherSeq)).assertEqual('failed');
+
+      const completedParentSub: SessionSubagentEntryDto = {
+        id: 'sub-async-18',
+        role: 'Async Child',
+        prompt_preview: 'Wait on bg task',
+        status: 'completed',
+        child_agent_id: 'ag-async-child',
+        last_seq: 18,
+        host_id: 'host-local',
+        depth: 1
+      };
+      const asyncPendingChild = makeAgent('ag-async-child', 'Async Child', '/repo', 'idle', false, false);
+      asyncPendingChild.latest_seq = 12;
+      asyncPendingChild.has_pending_async_work = true;
+      expect(mapCrewSubagentStatus(completedParentSub, asyncPendingChild)).assertEqual('running');
+      asyncPendingChild.has_pending_async_work = false;
+      expect(mapCrewSubagentStatus(completedParentSub, asyncPendingChild)).assertEqual('completed');
     });
 
     it('isolates pinned Diff empty state & collab seq, formats trilingual time, and reuses same-visit briefing without timeout refetch (P1-4, Nit-2, Nit-4)', 0, () => {

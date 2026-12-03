@@ -458,7 +458,8 @@ export struct AdaptiveWorkspace {
       kind === 'host_settings' ||
       kind === 'automations' ||
       kind === 'image_viewer' ||
-      kind === 'diagram_viewer'
+      kind === 'diagram_viewer' ||
+      kind === 'directory_browser'
     ) {
       return [SheetSize.LARGE];
     }
@@ -471,8 +472,7 @@ export struct AdaptiveWorkspace {
       kind === 'create_workspace_v2' ||
       kind === 'workspace_scripts' ||
       kind === 'worktree_handoff' ||
-      kind === 'export_transcript' ||
-      kind === 'directory_browser'
+      kind === 'export_transcript'
     ) {
       return [SheetSize.MEDIUM, SheetSize.LARGE];
     }
@@ -523,7 +523,7 @@ export struct AdaptiveWorkspace {
   private modalSheetBgColor(): ResourceColor {
     const kind = this.store.shellStore.modalRoute?.kind;
     if (kind === 'image_viewer') {
-      return this.store.palette.scrim;
+      return this.store.palette.terminalBg;
     }
     if (
       kind === 'pa_briefing' ||
@@ -1827,7 +1827,7 @@ export struct AdaptiveWorkspace {
         .zIndex(999)
         .backgroundColor(
           this.store.shellStore.modalRoute.kind === 'image_viewer'
-            ? this.store.palette.scrim
+            ? this.store.palette.terminalBg
             : this.store.palette.canvas
         )
         .expandSafeArea(

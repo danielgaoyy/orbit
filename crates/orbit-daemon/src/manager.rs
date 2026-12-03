@@ -427,7 +427,8 @@ struct PreparedUserPromptDispatch {
 
 const UNFINALIZED_EVENT_BUF_SOFT_CAP: usize = 512;
 const UNFINALIZED_EVENT_BUF_MEM_CAP: usize = 4096;
-const PROMPT_DELIVERY_RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
+const PROMPT_DELIVERY_RECEIPT_TIMEOUT: Duration = Duration::from_secs(15);
+const DRIVER_BOOT_READY_TIMEOUT: Duration = Duration::from_secs(40);
 
 #[derive(Debug, Clone)]
 struct UnfinalizedSentPrompt {
@@ -2469,6 +2470,20 @@ impl GapRebuildTurnState {
     }
 }
 
+type DriverReadinessMap = Arc<
+    RwLock<
+        HashMap<
+            String,
+            (
+                u64,
+                tokio::sync::watch::Receiver<orbit_providers::DriverReadiness>,
+            ),
+        >,
+    >,
+>;
+
+type PromptFinalizeLockMap = RwLock<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>;
+
 pub struct AgentOrchestrator {
     pub(crate) memory: crate::memory::MemoryEngine,
     home_dir: PathBuf,
@@ -2490,6 +2505,10 @@ pub struct AgentOrchestrator {
     /// Physical `shim_instance_id` keyed by `agent_id -> (live_generation, shim_instance_id)`
     /// populated strictly from the attached/spawned shim's `AttachAck` (R27-03).
     live_shim_instances: Arc<RwLock<HashMap<String, (u64, String)>>>,
+    /// Per-generation driver startup readiness receiver keyed by `agent_id -> (live_generation,
+    /// ready_rx)` so prompt senders wait for async boot handshakes (`initialize`, `session/load`,
+    /// initial config sync) before starting the prompt delivery acknowledgment clock.
+    driver_readiness: DriverReadinessMap,
     /// Per-agent mutex serializing driver startup (e.g. concurrent eager fork startup and
     /// immediate `send_prompt`) so two shims never collide on `a_<agent_id>.sock`.
     driver_start_locks: RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -2500,6 +2519,10 @@ pub struct AgentOrchestrator {
     /// Per-agent mutex serializing all queue mutations (`enqueue` / `remove` / `reorder` / `take` / `restore`)
     /// so concurrent reorders never interleave between a protective take and rollback restore.
     agent_queue_locks: RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per-`(agent_id, message_id)` mutex serializing Phase C2/C3 replay & cleanup between
+    /// autonomous late-delivery finalization and any concurrent same-ID client retry.
+    /// Strict lock order: `agent_gate_locks` -> `agent_queue_locks` -> `prompt_finalize_locks`.
+    prompt_finalize_locks: PromptFinalizeLockMap,
     #[cfg(test)]
     protective_flush_pre_commit_barrier: RwLock<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
@@ -2518,6 +2541,8 @@ pub struct AgentOrchestrator {
     ingest_boundary_delay: RwLock<Option<std::time::Duration>>,
     #[cfg(test)]
     control_ack_timeout: RwLock<Option<std::time::Duration>>,
+    #[cfg(test)]
+    prompt_delivery_receipt_timeout: RwLock<Option<std::time::Duration>>,
     /// Cross-driver-generation tracker of unfinalized Phase B `'sent'` prompts and buffered
     /// turn events awaiting Phase C SQLite `COMMIT` (R6-01 / R6-02 / Nit).
     unfinalized_prompts: Arc<RwLock<UnfinalizedPromptTracker>>,
@@ -2696,9 +2721,11 @@ impl AgentOrchestrator {
             worktree_pool,
             live_agents: Arc::new(RwLock::new(HashMap::new())),
             live_shim_instances: Arc::new(RwLock::new(HashMap::new())),
+            driver_readiness: Arc::new(RwLock::new(HashMap::new())),
             driver_start_locks: RwLock::new(HashMap::new()),
             agent_gate_locks: RwLock::new(HashMap::new()),
             agent_queue_locks: RwLock::new(HashMap::new()),
+            prompt_finalize_locks: RwLock::new(HashMap::new()),
             #[cfg(test)]
             protective_flush_pre_commit_barrier: RwLock::new(None),
             #[cfg(test)]
@@ -2717,6 +2744,8 @@ impl AgentOrchestrator {
             ingest_boundary_delay: RwLock::new(None),
             #[cfg(test)]
             control_ack_timeout: RwLock::new(None),
+            #[cfg(test)]
+            prompt_delivery_receipt_timeout: RwLock::new(None),
             unfinalized_prompts: Arc::new(RwLock::new(UnfinalizedPromptTracker::default())),
             agent_generations: Arc::new(RwLock::new(HashMap::new())),
             pending_questions: RwLock::new(HashMap::new()),
@@ -7543,6 +7572,7 @@ impl AgentOrchestrator {
             })
             .await?;
         let _ = self.get_or_resume_driver(agent_id).await?;
+        self.wait_for_driver_ready(agent_id).await?;
         self.dispatch_user_prompt_with_handoff(
             agent_id,
             prompt,
@@ -9019,6 +9049,7 @@ impl AgentOrchestrator {
         turn_id: &str,
         mut receipt_rx: tokio::sync::oneshot::Receiver<Option<String>>,
         cmd_tx: mpsc::Sender<DriverCommand>,
+        dispatch_state_flag: Arc<std::sync::atomic::AtomicU8>,
         deferred_priority_flag: Arc<std::sync::atomic::AtomicU8>,
         rejected_slot: Arc<std::sync::Mutex<Option<(String, bool)>>>,
         wire_prompt: &str,
@@ -9031,6 +9062,15 @@ impl AgentOrchestrator {
             ClosedWithoutAck,
             TimedOut,
         }
+        #[cfg(test)]
+        let receipt_timeout = self
+            .prompt_delivery_receipt_timeout
+            .read()
+            .await
+            .unwrap_or(PROMPT_DELIVERY_RECEIPT_TIMEOUT);
+        #[cfg(not(test))]
+        let receipt_timeout = PROMPT_DELIVERY_RECEIPT_TIMEOUT;
+
         let outcome = tokio::select! {
             biased;
             res = &mut receipt_rx => match res {
@@ -9048,7 +9088,7 @@ impl AgentOrchestrator {
                     Err(_) => ReceiptOutcome::ClosedWithoutAck,
                 }
             }
-            _ = tokio::time::sleep(PROMPT_DELIVERY_RECEIPT_TIMEOUT) => {
+            _ = tokio::time::sleep(receipt_timeout) => {
                 match receipt_rx.try_recv() {
                     Ok(acked) => ReceiptOutcome::Acked(acked),
                     Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
@@ -9180,7 +9220,33 @@ impl AgentOrchestrator {
                 );
             }
             ReceiptOutcome::TimedOut => {
-                {
+                if orbit_providers::cancel_prompt_receipt_if_pending(&dispatch_state_flag) {
+                    // Driver had NOT yet dequeued `SendPrompt`: atomically cancelled pre-dequeue
+                    // so the driver will skip it with 0 bytes written; cleanly cancel `'prepared'`
+                    // so no orphan turn can execute later and retries stay clean.
+                    {
+                        let mut tracker = self.unfinalized_prompts.write().await;
+                        tracker.abort_awaiting_ack(agent_id, message_id, true);
+                    }
+                    let aid_del = agent_id.to_string();
+                    let mid_del = message_id.to_string();
+                    let tid_del = turn_id.to_string();
+                    if self
+                        .try_store(move |s| -> anyhow::Result<bool> {
+                            Ok(s.cancel_unsent_prompt_dispatch(&aid_del, &mid_del, &tid_del)?)
+                        })
+                        .await
+                        .is_ok()
+                    {
+                        self.unfinalized_prompts
+                            .write()
+                            .await
+                            .clear_failed_before_send(agent_id, message_id);
+                    }
+                } else {
+                    // Driver already claimed dispatch (`Pending -> Dispatching`): preserve
+                    // `'prepared'` so either a same-ID retry or autonomous late-delivery
+                    // finalization reconciles cleanly once delivery confirms.
                     let mut tracker = self.unfinalized_prompts.write().await;
                     tracker.abort_awaiting_ack(agent_id, message_id, false);
                 }
@@ -9928,6 +9994,7 @@ impl AgentOrchestrator {
             (None, None)
         } else {
             let cmd_tx = self.get_or_resume_driver(agent_id).await?;
+            self.wait_for_driver_ready(agent_id).await?;
             let captured_gen = {
                 let live_guard = self.live_agents.read().await;
                 let Some(entry) = live_guard.get(agent_id) else {
@@ -10249,6 +10316,7 @@ impl AgentOrchestrator {
                     tokio::sync::oneshot::Receiver<Option<String>>,
                     mpsc::Sender<DriverCommand>,
                     Arc<std::sync::atomic::AtomicU8>,
+                    Arc<std::sync::atomic::AtomicU8>,
                     Arc<std::sync::Mutex<Option<(String, bool)>>>,
                 ),
                 FailedBeforeSend,
@@ -10301,6 +10369,7 @@ impl AgentOrchestrator {
                         };
                         let acked_flag = receipt.acked_flag();
                         let barrier_emitted_flag = receipt.barrier_emitted_flag();
+                        let dispatch_state_flag = receipt.dispatch_state_flag();
                         let deferred_priority_flag = receipt.deferred_priority_flag();
                         let rejected_slot = receipt.rejected_slot();
                         tracker.begin_awaiting_ack(
@@ -10329,6 +10398,7 @@ impl AgentOrchestrator {
                         PhaseBStep::SentAwaitingAck(
                             receipt_rx,
                             cmd_tx.clone(),
+                            dispatch_state_flag,
                             deferred_priority_flag,
                             rejected_slot,
                         )
@@ -10371,6 +10441,7 @@ impl AgentOrchestrator {
                 PhaseBStep::SentAwaitingAck(
                     receipt_rx,
                     cmd_tx_watch,
+                    dispatch_state_flag,
                     deferred_priority_flag,
                     rejected_slot,
                 ) => {
@@ -10381,6 +10452,7 @@ impl AgentOrchestrator {
                             &effective_turn_id,
                             receipt_rx,
                             cmd_tx_watch,
+                            dispatch_state_flag,
                             deferred_priority_flag,
                             rejected_slot,
                             &prepared.wire_prompt,
@@ -10651,6 +10723,7 @@ impl AgentOrchestrator {
             })
             .await;
         let cmd_tx = self.get_or_resume_driver(&batch.recipient_id).await?;
+        self.wait_for_driver_ready(&batch.recipient_id).await?;
         let turn_id = format!("turn_{}", Uuid::new_v4().simple());
 
         // Pre-compute workspace context augmentation BEFORE persisting `AgentMessage` events so
@@ -10906,6 +10979,8 @@ impl AgentOrchestrator {
                 message_id = %prepared.msg_id,
                 "Skipping duplicate UserPrompt persistence/dispatch (already recorded)"
             );
+            let finalize_lock = self.prompt_finalize_lock(agent_id, &prepared.msg_id).await;
+            let _finalize_guard = finalize_lock.lock().await;
             let files_to_delete = self
                 .drain_buffered_events_strict(agent_id, &prepared.msg_id)
                 .await?;
@@ -11135,6 +11210,7 @@ impl AgentOrchestrator {
                     tokio::sync::oneshot::Receiver<Option<String>>,
                     mpsc::Sender<DriverCommand>,
                     Arc<std::sync::atomic::AtomicU8>,
+                    Arc<std::sync::atomic::AtomicU8>,
                     Arc<std::sync::Mutex<Option<(String, bool)>>>,
                 ),
                 FailedBeforeSend,
@@ -11187,6 +11263,7 @@ impl AgentOrchestrator {
                         };
                         let acked_flag = receipt.acked_flag();
                         let barrier_emitted_flag = receipt.barrier_emitted_flag();
+                        let dispatch_state_flag = receipt.dispatch_state_flag();
                         let deferred_priority_flag = receipt.deferred_priority_flag();
                         let rejected_slot = receipt.rejected_slot();
                         tracker.begin_awaiting_ack(
@@ -11215,6 +11292,7 @@ impl AgentOrchestrator {
                         PhaseBStep::SentAwaitingAck(
                             receipt_rx,
                             cmd_tx.clone(),
+                            dispatch_state_flag,
                             deferred_priority_flag,
                             rejected_slot,
                         )
@@ -11252,6 +11330,7 @@ impl AgentOrchestrator {
                 PhaseBStep::SentAwaitingAck(
                     receipt_rx,
                     cmd_tx_watch,
+                    dispatch_state_flag,
                     deferred_priority_flag,
                     rejected_slot,
                 ) => {
@@ -11262,6 +11341,7 @@ impl AgentOrchestrator {
                             &effective_turn_id,
                             receipt_rx,
                             cmd_tx_watch,
+                            dispatch_state_flag,
                             deferred_priority_flag,
                             rejected_slot,
                             &prepared.wire_prompt,
@@ -11420,6 +11500,8 @@ impl AgentOrchestrator {
             }
             let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
         }
+        let finalize_lock = self.prompt_finalize_lock(agent_id, &committed_msg_id).await;
+        let _finalize_guard = finalize_lock.lock().await;
         let files_to_delete = self
             .drain_buffered_events_strict(agent_id, &committed_msg_id)
             .await?;
@@ -16157,6 +16239,215 @@ impl AgentOrchestrator {
             .clone()
     }
 
+    async fn prompt_finalize_lock(
+        &self,
+        agent_id: &str,
+        message_id: &str,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let key = (agent_id.to_string(), message_id.to_string());
+        if let Some(existing) = self.prompt_finalize_locks.read().await.get(&key).cloned() {
+            return existing;
+        }
+        let mut guard = self.prompt_finalize_locks.write().await;
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Awaits asynchronous driver boot readiness (`initialize`, `session/load`, initial config
+    /// sync) before starting the prompt delivery acknowledgment clock, preventing false 5s/15s
+    /// `send_prompt_failed` timeouts during cold-start/resume handshakes.
+    async fn wait_for_driver_ready(&self, agent_id: &str) -> anyhow::Result<()> {
+        let cur_gen = self.current_generation(agent_id).await;
+        let maybe_rx = {
+            let guard = self.driver_readiness.read().await;
+            guard
+                .get(agent_id)
+                .filter(|(g, _)| *g == cur_gen)
+                .map(|(_, rx)| rx.clone())
+        };
+        let Some(mut rx) = maybe_rx else {
+            return Ok(());
+        };
+        let deadline = tokio::time::Instant::now() + DRIVER_BOOT_READY_TIMEOUT;
+        loop {
+            match &*rx.borrow_and_update() {
+                orbit_providers::DriverReadiness::Ready => return Ok(()),
+                orbit_providers::DriverReadiness::Failed(reason) => {
+                    anyhow::bail!("agent driver failed during startup: {reason}");
+                }
+                orbit_providers::DriverReadiness::Booting => {}
+            }
+            match tokio::time::timeout_at(deadline, rx.changed()).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(_)) => {
+                    return match &*rx.borrow() {
+                        orbit_providers::DriverReadiness::Ready => Ok(()),
+                        orbit_providers::DriverReadiness::Failed(reason) => {
+                            anyhow::bail!("agent driver failed during startup: {reason}");
+                        }
+                        orbit_providers::DriverReadiness::Booting => {
+                            anyhow::bail!("agent driver exited before finishing startup");
+                        }
+                    };
+                }
+                Err(_) => {
+                    anyhow::bail!(
+                        "timed out after {}s waiting for agent driver startup to complete",
+                        DRIVER_BOOT_READY_TIMEOUT.as_secs()
+                    );
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn spawn_finalize_late_confirmed_prompt(
+        self: &Arc<Self>,
+        agent_id: String,
+        row: orbit_store::StoredPendingPromptDispatch,
+    ) {
+        let this = Arc::clone(self);
+        tokio::spawn(Box::pin(async move {
+            this.finalize_late_confirmed_prompt(agent_id, row).await;
+        }));
+    }
+
+    /// Autonomously finalizes a timed-out prompt once the driver/shim confirms late delivery via
+    /// `DriverEvent::TurnActivated` (R23-01 recovery without requiring a client retry): commits
+    /// `UserPrompt` (C1), strictly replays all buffered/spilled events in order (C2), and clears
+    /// the pending dispatch + optional queue row (C3). Must always run on a detached task (never
+    /// inline inside `ingest_task`) so `evt_rx` never stalls while draining.
+    async fn finalize_late_confirmed_prompt(
+        self: Arc<Self>,
+        agent_id: String,
+        row: orbit_store::StoredPendingPromptDispatch,
+    ) {
+        let queue_lock = self.agent_queue_lock(&agent_id).await;
+        let _queue_guard = queue_lock.lock().await;
+        let finalize_lock = self.prompt_finalize_lock(&agent_id, &row.message_id).await;
+        let _finalize_guard = finalize_lock.lock().await;
+
+        let aid_c1 = agent_id.clone();
+        let qid_c1 = row.queue_id.clone().unwrap_or_default();
+        let tid_c1 = row.turn_id.clone();
+        let mid_c1 = row.message_id.clone();
+        let text_c1 = row.visible_text.clone();
+        let badges_c1 = row.badges.clone();
+        let tree_c1 = row.tree_oid.clone();
+        let c1_res = self
+            .try_store(move |s| -> anyhow::Result<_> {
+                let outcome = s.finalize_prompt_dispatch_step_c1(
+                    orbit_store::ProtectiveQueueCommitRequest {
+                        agent_id: &aid_c1,
+                        queue_id: &qid_c1,
+                        turn_id: &tid_c1,
+                        message_id: &mid_c1,
+                        visible_text: &text_c1,
+                        badges: badges_c1,
+                        tree_oid: tree_c1.as_deref(),
+                    },
+                )?;
+                if let orbit_store::ProtectiveQueueCommitOutcome::Committed(ref ev) = outcome {
+                    let _ = s.touch_agent_human_prompt_at(&aid_c1, ev.timestamp);
+                }
+                let updated_agent = match &outcome {
+                    orbit_store::ProtectiveQueueCommitOutcome::QueueItemMissing => None,
+                    orbit_store::ProtectiveQueueCommitOutcome::DuplicatePrompt
+                    | orbit_store::ProtectiveQueueCommitOutcome::Committed(_) => {
+                        s.get_agent(&aid_c1).ok().flatten()
+                    }
+                };
+                Ok((outcome, updated_agent))
+            })
+            .await;
+
+        let (outcome, updated_agent_opt) = match c1_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    message_id = %row.message_id,
+                    turn_id = %row.turn_id,
+                    %err,
+                    "Autonomous late-delivery finalizer failed at Phase C1"
+                );
+                return;
+            }
+        };
+
+        if row.queue_id.is_some() {
+            self.suppress_auto_drain.write().await.remove(&agent_id);
+        }
+        match outcome {
+            orbit_store::ProtectiveQueueCommitOutcome::QueueItemMissing => {}
+            orbit_store::ProtectiveQueueCommitOutcome::DuplicatePrompt => {
+                if let Some(updated) = updated_agent_opt {
+                    let _ = self
+                        .broadcast_tx
+                        .send(DaemonBroadcast::AgentUpdated(updated));
+                }
+            }
+            orbit_store::ProtectiveQueueCommitOutcome::Committed(ev) => {
+                if let Some(timers) = self.conditional_timers().await {
+                    timers.notify_agent_message(&agent_id, Some("user")).await;
+                }
+                if let Some(updated) = updated_agent_opt {
+                    let _ = self
+                        .broadcast_tx
+                        .send(DaemonBroadcast::AgentUpdated(updated));
+                }
+                let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(*ev));
+            }
+        }
+
+        let files_to_delete = match self
+            .drain_buffered_events_strict(&agent_id, &row.message_id)
+            .await
+        {
+            Ok(files) => files,
+            Err(err) => {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    message_id = %row.message_id,
+                    turn_id = %row.turn_id,
+                    %err,
+                    "Autonomous late-delivery finalizer failed at Phase C2"
+                );
+                return;
+            }
+        };
+
+        match self
+            .finalize_prompt_phase_c3(
+                &agent_id,
+                row.queue_id.as_deref(),
+                &row.message_id,
+                &row.turn_id,
+                files_to_delete,
+                None,
+            )
+            .await
+        {
+            Ok(Some(updated)) => {
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::AgentUpdated(updated));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    message_id = %row.message_id,
+                    turn_id = %row.turn_id,
+                    %err,
+                    "Autonomous late-delivery finalizer failed at Phase C3"
+                );
+            }
+        }
+    }
+
     pub async fn has_pending_permissions(&self, agent_id: &str) -> bool {
         self.pending_permissions
             .read()
@@ -19254,6 +19545,7 @@ impl AgentOrchestrator {
 
         let cmd_tx = handle.cmd_tx.clone();
         let evt_tx_live = handle.evt_tx.clone();
+        let ready_rx = handle.ready_rx;
         let done_notify = Arc::new(tokio::sync::Notify::new());
         let done_notify_bg = Arc::clone(&done_notify);
         let mgr = Arc::clone(self);
@@ -19781,6 +20073,15 @@ impl AgentOrchestrator {
                     inst_guard.remove(&ag_id);
                 }
             }
+            {
+                let mut ready_guard = mgr.driver_readiness.write().await;
+                if ready_guard
+                    .get(&ag_id)
+                    .is_some_and(|(g, _)| *g == expected_gen)
+                {
+                    ready_guard.remove(&ag_id);
+                }
+            }
             if mgr.current_generation(&ag_id).await == expected_gen {
                 let primary = mgr.shim_socket_path("a", &ag_id).ok();
                 let legacy = mgr.legacy_shim_socket_path("agent", &ag_id);
@@ -19845,6 +20146,14 @@ impl AgentOrchestrator {
                     summary.agent_id.clone(),
                     (expected_gen, actual_shim_instance_id),
                 );
+            }
+            {
+                let mut ready_guard = self.driver_readiness.write().await;
+                if let Some(rx) = ready_rx {
+                    ready_guard.insert(summary.agent_id.clone(), (expected_gen, rx));
+                } else {
+                    ready_guard.remove(&summary.agent_id);
+                }
             }
             live_guard.insert(
                 summary.agent_id.clone(),
@@ -20257,7 +20566,7 @@ impl AgentOrchestrator {
                             })?;
 
                             for (line_end_offset, rec) in chunk {
-                                self.ingest_driver_event_inner(
+                                Box::pin(self.ingest_driver_event_inner(
                                     agent_id,
                                     rec.expected_gen,
                                     rec.evt,
@@ -20273,7 +20582,7 @@ impl AgentOrchestrator {
                                     }),
                                     rec.source_shim_seq,
                                     &rec.source_shim_gen,
-                                )
+                                ))
                                 .await?;
                                 verified_spill_count = rec.spill_index;
                                 verified_byte_offset = line_end_offset;
@@ -20367,7 +20676,7 @@ impl AgentOrchestrator {
                                         rec.spill_index
                                     )
                                 })?;
-                            self.ingest_driver_event_inner(
+                            Box::pin(self.ingest_driver_event_inner(
                                 agent_id,
                                 rec.expected_gen,
                                 evt,
@@ -20383,7 +20692,7 @@ impl AgentOrchestrator {
                                 }),
                                 rec.source_shim_seq,
                                 &rec.source_shim_gen,
-                            )
+                            ))
                             .await?;
                             verified_spill_count = rec.spill_index;
                             if !tail_tid.is_empty() {
@@ -20842,20 +21151,19 @@ impl AgentOrchestrator {
         expected_gen: u64,
         evt: DriverEvent,
     ) {
-        let _ = self
-            .ingest_driver_event_inner(
-                agent_id,
-                expected_gen,
-                evt,
-                true,
-                false,
-                None,
-                false,
-                None,
-                0,
-                "",
-            )
-            .await;
+        let _ = Box::pin(self.ingest_driver_event_inner(
+            agent_id,
+            expected_gen,
+            evt,
+            true,
+            false,
+            None,
+            false,
+            None,
+            0,
+            "",
+        ))
+        .await;
     }
 
     async fn ingest_driver_event_checked_with_shim_source(
@@ -20866,7 +21174,7 @@ impl AgentOrchestrator {
         source_shim_seq: u64,
         source_shim_gen: &str,
     ) -> anyhow::Result<()> {
-        self.ingest_driver_event_inner(
+        Box::pin(self.ingest_driver_event_inner(
             agent_id,
             expected_gen,
             evt,
@@ -20877,7 +21185,7 @@ impl AgentOrchestrator {
             None,
             source_shim_seq,
             source_shim_gen,
-        )
+        ))
         .await
     }
 
@@ -21345,25 +21653,40 @@ impl AgentOrchestrator {
                     }
                 };
                 if let Some(row) = late_unfinalized_row {
-                    let mut tracker = self.unfinalized_prompts.write().await;
-                    let k = (agent_id.to_string(), row.message_id.clone());
-                    if !tracker.sent.contains_key(&k)
-                        && !tracker.is_finalized(agent_id, &row.message_id)
-                    {
-                        tracker.register_dispatched(
-                            agent_id,
-                            &row.message_id,
-                            UnfinalizedSentPrompt {
-                                turn_id: row.turn_id,
-                                visible_text: row.visible_text,
-                                badges: row.badges,
-                                tree_oid: row.tree_oid,
-                                deferred_driver_prompt: None,
-                            },
-                            true,
+                    let row_for_finalize = {
+                        let mut tracker = self.unfinalized_prompts.write().await;
+                        let k = (agent_id.to_string(), row.message_id.clone());
+                        if !tracker.sent.contains_key(&k)
+                            && !tracker.is_finalized(agent_id, &row.message_id)
+                        {
+                            let row_clone = row.clone();
+                            tracker.register_dispatched(
+                                agent_id,
+                                &row.message_id,
+                                UnfinalizedSentPrompt {
+                                    turn_id: row.turn_id,
+                                    visible_text: row.visible_text,
+                                    badges: row.badges,
+                                    tree_oid: row.tree_oid,
+                                    deferred_driver_prompt: None,
+                                },
+                                true,
+                            );
+                            Some(row_clone)
+                        } else {
+                            tracker.note_turn_started(agent_id, &turn_id);
+                            None
+                        }
+                    };
+                    if let Some(row_to_finalize) = row_for_finalize {
+                        // Spawn autonomous Phase C1 -> C2 -> C3 finalization off `ingest_task`
+                        // so a timed-out prompt that later delivers never black-holes its reply
+                        // events in `unfinalized_prompts.buffered_events` waiting forever for a
+                        // manual client retry.
+                        self.spawn_finalize_late_confirmed_prompt(
+                            agent_id.to_string(),
+                            row_to_finalize,
                         );
-                    } else {
-                        tracker.note_turn_started(agent_id, &turn_id);
                     }
                 }
                 if dispatch_persisted && let Some(mid_ack) = message_id {
@@ -55425,15 +55748,49 @@ while True:
             }
             tokio::time::sleep(std::time::Duration::from_millis(120)).await;
 
-            // BEFORE restoring socket path: A MUST have ONLY `AAA-final(false)` (0 `DDD-final`)!
+            // BEFORE restoring socket path: A MUST have ONLY `AAA-final(false)` (0 `DDD-final`
+            // leaked onto Turn A). Autonomous late-delivery finalization may already have
+            // committed `UserPrompt(PROMPT_D)` + `DDD-final` cleanly on a distinct Turn D,
+            // strictly ordered after `PROMPT_D`.
             let (evs_pre, _) = store.fetch_timeline_since(aid, 0, 100).expect("tl pre");
+            let turn_a_pre = evs_pre
+                .iter()
+                .find_map(|e| match &e.payload {
+                    TimelinePayload::UserPrompt { text, .. } if text == "PROMPT_A" => {
+                        e.turn_id.clone()
+                    }
+                    _ => None,
+                })
+                .expect("R25-01: Turn A must exist");
             assert!(
-                !evs_pre.iter().any(|e| matches!(
+                !evs_pre.iter().any(|e| {
+                    e.turn_id.as_deref() == Some(turn_a_pre.as_str())
+                        && matches!(
+                            &e.payload,
+                            TimelinePayload::AssistantMessage { text, .. } if text.contains("DDD")
+                        )
+                }),
+                "R25-01 ({aid}): DDD-final MUST NOT leak into Turn A while socket path moved aside, evs={evs_pre:?}"
+            );
+            if let Some(ddd_ev) = evs_pre.iter().find(|e| {
+                matches!(
                     &e.payload,
                     TimelinePayload::AssistantMessage { text, .. } if text.contains("DDD")
-                )),
-                "R25-01 ({aid}): DDD-final MUST NOT leak into A while socket path moved aside, evs={evs_pre:?}"
-            );
+                )
+            }) {
+                let d_user = evs_pre
+                    .iter()
+                    .find(|e| {
+                        matches!(
+                            &e.payload,
+                            TimelinePayload::UserPrompt { text, .. } if text == "PROMPT_D"
+                        )
+                    })
+                    .expect("R25-01: autonomous DDD-final must be preceded by UserPrompt PROMPT_D");
+                assert_ne!(d_user.turn_id.as_deref(), Some(turn_a_pre.as_str()));
+                assert_eq!(d_user.turn_id, ddd_ev.turn_id);
+                assert!(d_user.seq < ddd_ev.seq);
+            }
 
             // Restore socket path, retry D with original stable ID, send E, cold reattach!
             std::fs::rename(&sock_aside, &sock).expect("restore sock");
@@ -58770,6 +59127,7 @@ for raw in sys.stdin:
                     .expect("get")
                     .is_some_and(|a| a.status == AgentStatus::Idle)
                     && count_attr_journals(&journal_dir, &j_prefix) == 0
+                    && store.get_agent_shim_cursor(aid) == Some(519)
                 {
                     break;
                 }
@@ -82363,6 +82721,434 @@ while True:
             "atomic config update must emit exactly one broadcast"
         );
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn pre_dequeue_delivery_ack_timeout_cancels_prepared_and_prevents_orphan_dispatch() {
+        let (tmp, store, orch) = test_orchestrator("pre_dequeue_cancel").await;
+        let now = Utc::now();
+        let aid = "ag_pre_cancel";
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_pre".into(),
+                title: "Pre Cancel".into(),
+                cwd: tmp.to_string_lossy().into_owned(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("ws");
+        store
+            .upsert_agent(
+                &AgentSummary {
+                    agent_id: aid.into(),
+                    workspace_id: "ws_pre".into(),
+                    cwd: tmp.to_string_lossy().into_owned(),
+                    title: "Pre Cancel Agent".into(),
+                    provider: ProviderKind::Antigravity,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::Default,
+                    status: AgentStatus::Idle,
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    latest_seq: 0,
+                    timeline_epoch: 0,
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: AttentionState::None,
+                    last_activity_at: Some(now),
+                    last_human_prompt_at: Some(now),
+                    queued_prompts: vec![],
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                },
+                None,
+            )
+            .expect("agent");
+
+        *orch.prompt_delivery_receipt_timeout.write().await = Some(Duration::from_millis(80));
+        let mut cmd_rx = orch.attach_mock_live_agent_for_test(aid).await;
+
+        let err = orch
+            .send_prompt_with_options(
+                aid,
+                "PROMPT_SHOULD_CANCEL".into(),
+                None,
+                Vec::new(),
+                ActiveTurnBehavior::Steer,
+                Some("u_pre_cancel_1".into()),
+            )
+            .await
+            .expect_err("must time out while driver does not dequeue");
+        assert!(
+            err.to_string()
+                .contains("timed out waiting for driver delivery acknowledgment"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            store
+                .get_pending_prompt_dispatch(aid, "u_pre_cancel_1")
+                .expect("query pending")
+                .is_none(),
+            "pre-dequeue timeout must cleanly cancel SQLite 'prepared' row"
+        );
+
+        // When the driver eventually dequeues the stale command, `try_begin_dispatch` MUST return
+        // `false` so the driver skips it with 0 bytes written and 0 orphan turns.
+        match cmd_rx.try_recv().expect("queued SendPrompt") {
+            DriverCommand::SendPrompt {
+                delivery_receipt: Some(receipt),
+                ..
+            } => {
+                assert!(
+                    !receipt.try_begin_dispatch(),
+                    "cancelled pre-dequeue prompt must fail try_begin_dispatch()"
+                );
+            }
+            other => panic!("expected SendPrompt with receipt, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn wait_for_driver_ready_prevents_false_ack_timeout_during_slow_boot() {
+        let (tmp, store, orch) = test_orchestrator("slow_boot_ready").await;
+        let now = Utc::now();
+        let aid = "ag_slow_boot";
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_boot".into(),
+                title: "Slow Boot".into(),
+                cwd: tmp.to_string_lossy().into_owned(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("ws");
+        store
+            .upsert_agent(
+                &AgentSummary {
+                    agent_id: aid.into(),
+                    workspace_id: "ws_boot".into(),
+                    cwd: tmp.to_string_lossy().into_owned(),
+                    title: "Slow Boot Agent".into(),
+                    provider: ProviderKind::Antigravity,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::Default,
+                    status: AgentStatus::Idle,
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    latest_seq: 0,
+                    timeline_epoch: 0,
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: AttentionState::None,
+                    last_activity_at: Some(now),
+                    last_human_prompt_at: Some(now),
+                    queued_prompts: vec![],
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                },
+                None,
+            )
+            .expect("agent");
+
+        // Delivery ack timeout (120ms) is SHORTER than boot duration (250ms), proving
+        // `wait_for_driver_ready` gates the send before the delivery-ack clock starts.
+        *orch.prompt_delivery_receipt_timeout.write().await = Some(Duration::from_millis(120));
+        let mut cmd_rx = orch.attach_mock_live_agent_for_test(aid).await;
+        let live_gen = orch.current_generation(aid).await;
+        let (ready_tx, ready_rx) =
+            tokio::sync::watch::channel(orbit_providers::DriverReadiness::Booting);
+        orch.driver_readiness
+            .write()
+            .await
+            .insert(aid.into(), (live_gen, ready_rx));
+
+        let driver_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let _ = ready_tx.send(orbit_providers::DriverReadiness::Ready);
+            if let Some(DriverCommand::SendPrompt {
+                message_id,
+                delivery_receipt: Some(receipt),
+                ..
+            }) = cmd_rx.recv().await
+            {
+                assert!(receipt.try_begin_dispatch());
+                receipt.acknowledge(message_id);
+            }
+        });
+
+        orch.send_prompt_with_options(
+            aid,
+            "HELLO_AFTER_BOOT".into(),
+            None,
+            Vec::new(),
+            ActiveTurnBehavior::Steer,
+            Some("u_boot_ok_1".into()),
+        )
+        .await
+        .expect("send_prompt must wait for DriverReadiness::Ready instead of timing out");
+        driver_task.await.expect("driver task");
+        assert!(
+            store
+                .has_user_prompt_message_id(aid, "u_boot_ok_1")
+                .expect("has prompt"),
+            "UserPrompt must be committed after slow boot completes"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn late_confirmed_turn_activated_autonomously_finalizes_without_client_retry() {
+        let (tmp, store, orch) = test_orchestrator("late_auto_finalize").await;
+        let now = Utc::now();
+        let aid = "ag_late_auto";
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: "ws_late_auto".into(),
+                title: "Late Auto Finalize".into(),
+                cwd: tmp.to_string_lossy().into_owned(),
+                git_branch: None,
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: None,
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("ws");
+        store
+            .upsert_agent(
+                &AgentSummary {
+                    agent_id: aid.into(),
+                    workspace_id: "ws_late_auto".into(),
+                    cwd: tmp.to_string_lossy().into_owned(),
+                    title: "Late Auto Finalize Agent".into(),
+                    provider: ProviderKind::Antigravity,
+                    model: None,
+                    effort: None,
+                    fast_mode: false,
+                    mode: SessionMode::Default,
+                    status: AgentStatus::Idle,
+                    parent_agent_id: None,
+                    parent_host_id: None,
+                    latest_seq: 0,
+                    timeline_epoch: 0,
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                    background: false,
+                    auto_archive: false,
+                    profile_id: None,
+                    labels: HashMap::new(),
+                    attention: AttentionState::None,
+                    last_activity_at: Some(now),
+                    last_human_prompt_at: Some(now),
+                    queued_prompts: vec![],
+                    read_seq: 0,
+                    is_pinned: false,
+                    pinned_order: 0,
+                    handle: None,
+                    cluster_suggestion: None,
+                    task_summary: None,
+                    forked_from_agent_id: None,
+                    forked_at_seq: None,
+                    acp_agent_id: None,
+                },
+                None,
+            )
+            .expect("agent");
+
+        *orch.prompt_delivery_receipt_timeout.write().await = Some(Duration::from_millis(80));
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<DriverCommand>(16);
+        let (evt_tx, mut evt_rx) = mpsc::channel::<DriverEvent>(64);
+        let generation = orch.bump_generation(aid).await;
+        let orch_ingest = Arc::clone(&orch);
+        let ingest_task = tokio::spawn(async move {
+            while let Some(ev) = evt_rx.recv().await {
+                let _ = orch_ingest
+                    .ingest_driver_event_checked_with_shim_source(aid, generation, ev, 0, "")
+                    .await;
+            }
+        });
+        orch.live_agents.write().await.insert(
+            aid.into(),
+            LiveAgentEntry {
+                generation,
+                cmd_tx,
+                evt_tx: Some(evt_tx.downgrade()),
+                done_notify: Arc::new(tokio::sync::Notify::new()),
+                ingest_abort: ingest_task.abort_handle(),
+                shim_generation_id: String::new(),
+                persisted_shim_seq: Arc::new(AtomicU64::new(0)),
+                deferred_shim_seq: Arc::new(AtomicU64::new(0)),
+                persist_error_latched: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                control_settlement_fence_seq: Arc::new(AtomicU64::new(0)),
+                ingest_progress: Arc::new(AtomicU64::new(0)),
+            },
+        );
+
+        // Driver claims dispatch (`try_begin_dispatch() == true`) BEFORE the 80ms timeout, then
+        // takes 180ms to complete upstream delivery (causing `send_prompt` to time out with
+        // `'prepared'` preserved), and finally emits TurnActivated + reply + Idle.
+        let driver_task = tokio::spawn(async move {
+            if let Some(DriverCommand::SendPrompt {
+                turn_id,
+                message_id,
+                delivery_receipt: Some(receipt),
+                ..
+            }) = cmd_rx.recv().await
+            {
+                assert!(receipt.try_begin_dispatch());
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                receipt.acknowledge_on(message_id, &evt_tx, &turn_id).await;
+                let _ = evt_tx
+                    .send(DriverEvent::StatusChanged(AgentStatus::Running {
+                        turn_id: turn_id.clone(),
+                    }))
+                    .await;
+                let _ = evt_tx
+                    .send(DriverEvent::AssistantText {
+                        item_id: format!("msg_{turn_id}_1"),
+                        text: "LATE_REPLY_OK".into(),
+                        streaming: false,
+                    })
+                    .await;
+                let _ = evt_tx
+                    .send(DriverEvent::StatusChanged(AgentStatus::Idle))
+                    .await;
+            }
+        });
+
+        let err = orch
+            .send_prompt_with_options(
+                aid,
+                "LATE_PROMPT".into(),
+                None,
+                Vec::new(),
+                ActiveTurnBehavior::Steer,
+                Some("u_late_auto_1".into()),
+            )
+            .await
+            .expect_err("initial send must time out before slow delivery finishes");
+        assert!(
+            err.to_string()
+                .contains("timed out waiting for driver delivery acknowledgment"),
+            "unexpected err: {err}"
+        );
+
+        driver_task.await.expect("driver task");
+
+        // WITHOUT ANY CLIENT RETRY, autonomous late-delivery finalizer must commit UserPrompt,
+        // drain LATE_REPLY_OK strictly after UserPrompt, clear pending_prompt_dispatches, and
+        // return agent status to Idle.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let (evs, _) = store.fetch_timeline_since(aid, 0, 50).expect("timeline");
+            let has_user = evs.iter().any(|e| {
+                matches!(&e.payload, TimelinePayload::UserPrompt { message_id, .. } if message_id == "u_late_auto_1")
+            });
+            let has_reply = evs.iter().any(|e| {
+                matches!(&e.payload, TimelinePayload::AssistantMessage { text, streaming: false, .. } if text == "LATE_REPLY_OK")
+            });
+            let is_idle = store
+                .get_agent(aid)
+                .expect("get")
+                .is_some_and(|a| a.status == AgentStatus::Idle);
+            let pending_cleared = store
+                .get_pending_prompt_dispatch(aid, "u_late_auto_1")
+                .expect("pending")
+                .is_none();
+            if has_user && has_reply && is_idle && pending_cleared {
+                let user_ev = evs
+                    .iter()
+                    .find(|e| matches!(&e.payload, TimelinePayload::UserPrompt { message_id, .. } if message_id == "u_late_auto_1"))
+                    .expect("user ev");
+                let reply_ev = evs
+                    .iter()
+                    .find(|e| matches!(&e.payload, TimelinePayload::AssistantMessage { text, .. } if text == "LATE_REPLY_OK"))
+                    .expect("reply ev");
+                assert!(
+                    user_ev.seq < reply_ev.seq,
+                    "UserPrompt seq {} must precede reply seq {}",
+                    user_ev.seq,
+                    reply_ev.seq
+                );
+                assert_eq!(user_ev.turn_id, reply_ev.turn_id);
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for autonomous late-delivery finalizer: has_user={has_user} has_reply={has_reply} is_idle={is_idle} pending_cleared={pending_cleared}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        ingest_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

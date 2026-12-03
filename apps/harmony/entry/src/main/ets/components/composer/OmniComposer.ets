@@ -44,10 +44,12 @@ import {
   ActiveTurnSendBehavior,
   CaretTriggerMatch,
   ComposerCaretState,
+  ComposerRightActionKind,
   createInitialComposerCaretState,
   detectActiveTriggerAtCaret,
   reconcileComposerCaretOnChange,
-  reconcileComposerCaretOnSelection
+  reconcileComposerCaretOnSelection,
+  resolveHarmonyComposerRightAction
 } from './ComposerDispatchLogic';
 import { ComposerGoalShelf } from './ComposerGoalShelf';
 import { ModelPickerSheet, OrbitProviderBrandIcon } from './ModelPickerSheet';
@@ -287,17 +289,12 @@ export struct OmniComposer {
     return this.store.hasComposerDraftContent();
   }
 
-  private defaultBehaviorLabel(): string {
-    if (this.store.isActiveAgentAwaitingPermission()) {
-      return 'Queue';
-    }
-    if (this.store.activeTurnSendBehavior === 'steer') {
-      return 'Steer';
-    }
-    if (this.store.activeTurnSendBehavior === 'interrupt') {
-      return 'Interrupt';
-    }
-    return 'Queue';
+  private rightActionKind(): ComposerRightActionKind {
+    return resolveHarmonyComposerRightAction(
+      this.store.isVoiceRecording,
+      this.isAgentBusy(),
+      this.canSend()
+    );
   }
 
   private dispatchWithBehavior(behavior: ActiveTurnSendBehavior): void {
@@ -757,6 +754,25 @@ export struct OmniComposer {
           .onClick(() => {
             this.dispatchWithBehavior('queue');
           })
+      }
+
+      if (this.store.isActiveAgentRunning()) {
+        MenuItemGroup() {
+          MenuItem(() => {
+            this.renderMenuAction({
+              icon: $r('app.media.ic_lucide_circle_stop'),
+              iconColor: this.store.palette.statusDanger,
+              label: $r('app.string.composer_delivery_stop_only'),
+              labelColor: this.store.palette.statusDanger,
+              labelInfo: $r('app.string.composer_delivery_stop_only_hint')
+            });
+          })
+            .attributeModifier(orbitMenuCustomItem(false))
+            .onClick(() => {
+              this.showSendBehaviorMenu = false;
+              this.store.interruptCurrentAgent();
+            })
+        }
       }
     }
     .attributeModifier(orbitCompactMenu(this.store.palette, OrbitTokens.MENU_WIDTH_STANDARD))
@@ -1979,8 +1995,9 @@ export struct OmniComposer {
           )
           .bindMenu(this.renderPermissionModeMenu())
 
-          // Right Action Control (Voice / Stop / Queue-Steer-Interrupt long-press / Send)
-          if (this.store.isVoiceRecording) {
+          // Right Action Control (Single stationary circular slot aligned with Desktop:
+          // Voice Stop / Busy Empty Stop ■ / Busy Draft Send ↑ (long-press delivery & stop menu) / Idle Send ↑ / Voice Mic)
+          if (this.rightActionKind() === 'voice_stop') {
             Button({ type: ButtonType.Circle, stateEffect: true }) {
               Row()
                 .width(10)
@@ -1997,87 +2014,58 @@ export struct OmniComposer {
             .onClick(() => {
               this.store.finishVoiceDictation();
             })
-          } else if (this.isAgentBusy()) {
-            if (this.canSend()) {
-              Row({ space: 2 }) {
-                if (this.store.isActiveAgentRunning()) {
-                  Button({ type: ButtonType.Capsule, stateEffect: true }) {
-                    Row({ space: 4 }) {
-                      OrbitIcon({
-                        icon: $r('app.media.ic_lucide_circle_stop'),
-                        iconSize: 13,
-                        iconColor: this.store.palette.statusDanger
-                      })
-                      Text($r('app.string.action_stop'))
-                        .attributeModifier(orbitTextMeta(this.store.palette.statusDanger, FontWeight.Medium))
-                        .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                    }
-                  }
-                  .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
-                  .padding({ left: 6, right: 6 })
-                  .backgroundColor(Color.Transparent)
-                  .accessibilityText($r('app.string.a11y_stop_agent'))
-                  .onClick(() => {
-                    this.store.interruptCurrentAgent();
-                  })
-                }
-
-                Button({ type: ButtonType.Circle, stateEffect: true }) {
-                  OrbitIcon({
-                    icon: !this.store.isActiveAgentAwaitingPermission() &&
-                      this.store.activeTurnSendBehavior === 'steer'
-                      ? $r('app.media.ic_lucide_arrow_right')
-                      : $r('app.media.ic_lucide_arrow_up_to_line'),
-                    iconSize: 14,
-                    iconColor: this.store.palette.onAccent
-                  })
-                }
-                .width(OrbitTokens.CONTROL_PILL_MD)
-                .height(OrbitTokens.CONTROL_PILL_MD)
-                .responseRegion({ x: -4, y: -4, width: 40, height: 40 })
-                .padding(0)
-                .backgroundColor(this.store.palette.accentPrimaryFill)
-                .accessibilityText(`${this.defaultBehaviorLabel()} prompt (long press for options)`)
-                .bindMenu(this.showSendBehaviorMenu, this.renderSendBehaviorMenu(), {
-                  aboutToDisappear: () => {
-                    this.showSendBehaviorMenu = false;
-                  },
-                  onDisappear: () => {
-                    this.showSendBehaviorMenu = false;
-                  }
-                })
-                .onClick(() => {
-                  if (this.showSendBehaviorMenu) {
-                    return;
-                  }
-                  this.dispatchWithBehavior(this.store.activeTurnSendBehavior);
-                })
-                .gesture(
-                  LongPressGesture({ repeat: false, duration: OrbitTokens.LONG_PRESS_DURATION_MS }).onAction(() => {
-                    this.store.triggerHapticPreset('action');
-                    this.showSendBehaviorMenu = true;
-                  })
-                )
-              }
-            } else {
-              Button({ type: ButtonType.Circle, stateEffect: true }) {
-                Row()
-                  .width(10)
-                  .height(10)
-                  .borderRadius(2.5)
-                  .backgroundColor(this.store.palette.statusDanger)
-              }
-              .width(OrbitTokens.CONTROL_PILL_MD)
-              .height(OrbitTokens.CONTROL_PILL_MD)
-              .responseRegion({ x: -4, y: -4, width: 40, height: 40 })
-              .padding(0)
-              .backgroundColor(this.store.palette.subtleSurface)
-              .accessibilityText($r('app.string.a11y_stop_agent'))
-              .onClick(() => {
-                this.store.interruptCurrentAgent();
+          } else if (this.rightActionKind() === 'send_busy') {
+            Button({ type: ButtonType.Circle, stateEffect: true }) {
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_arrow_up'),
+                iconSize: 14,
+                iconColor: this.store.palette.onAccent
               })
             }
-          } else if (this.canSend()) {
+            .width(OrbitTokens.CONTROL_PILL_MD)
+            .height(OrbitTokens.CONTROL_PILL_MD)
+            .responseRegion({ x: -4, y: -4, width: 40, height: 40 })
+            .padding(0)
+            .backgroundColor(this.store.palette.accentPrimaryFill)
+            .accessibilityText($r('app.string.action_send'))
+            .bindMenu(this.showSendBehaviorMenu, this.renderSendBehaviorMenu(), {
+              aboutToDisappear: () => {
+                this.showSendBehaviorMenu = false;
+              },
+              onDisappear: () => {
+                this.showSendBehaviorMenu = false;
+              }
+            })
+            .onClick(() => {
+              if (this.showSendBehaviorMenu) {
+                return;
+              }
+              this.dispatchWithBehavior(this.store.activeTurnSendBehavior);
+            })
+            .gesture(
+              LongPressGesture({ repeat: false, duration: OrbitTokens.LONG_PRESS_DURATION_MS }).onAction(() => {
+                this.store.triggerHapticPreset('action');
+                this.showSendBehaviorMenu = true;
+              })
+            )
+          } else if (this.rightActionKind() === 'stop') {
+            Button({ type: ButtonType.Circle, stateEffect: true }) {
+              Row()
+                .width(10)
+                .height(10)
+                .borderRadius(2.5)
+                .backgroundColor(this.store.palette.statusDanger)
+            }
+            .width(OrbitTokens.CONTROL_PILL_MD)
+            .height(OrbitTokens.CONTROL_PILL_MD)
+            .responseRegion({ x: -4, y: -4, width: 40, height: 40 })
+            .padding(0)
+            .backgroundColor(this.store.palette.subtleSurface)
+            .accessibilityText($r('app.string.a11y_stop_agent'))
+            .onClick(() => {
+              this.store.interruptCurrentAgent();
+            })
+          } else if (this.rightActionKind() === 'send_idle') {
             Button({ type: ButtonType.Circle, stateEffect: true }) {
               OrbitIcon({
                 icon: $r('app.media.ic_lucide_arrow_up'),

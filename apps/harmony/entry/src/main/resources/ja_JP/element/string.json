@@ -1717,6 +1717,14 @@
       "value": "中断せずに実行中の方向を誘導"
     },
     {
+      "name": "composer_delivery_stop_only",
+      "value": "生成を停止"
+    },
+    {
+      "name": "composer_delivery_stop_only_hint",
+      "value": "実行を停止し下書きを保持"
+    },
+    {
       "name": "composer_delivery_waiting_queue",
       "value": "キュー待機中"
     },
@@ -2649,10 +2657,6 @@
       "value": "概要"
     },
     {
-      "name": "nav_personal_router",
-      "value": "パーソナルエージェント＆メッシュ"
-    },
-    {
       "name": "nav_search_fleet",
       "value": "フリート検索"
     },
@@ -2905,14 +2909,6 @@
       "value": "ターン完了"
     },
     {
-      "name": "push_sync_hosts",
-      "value": "全ホストへトークン同期"
-    },
-    {
-      "name": "push_test_button",
-      "value": "テスト通知を送信"
-    },
-    {
       "name": "push_title",
       "value": "Push Kit と通知"
     },
@@ -3053,6 +3049,10 @@
       "value": "実行コマンド（例：npx）"
     },
     {
+      "name": "settings_acp_deleted_toast",
+      "value": "カスタム ACP エージェントを削除しました"
+    },
+    {
       "name": "settings_acp_empty",
       "value": "このホストに ACP エージェントはありません。"
     },
@@ -3085,8 +3085,20 @@
       "value": "ACP レジストリ"
     },
     {
+      "name": "settings_acp_saved_toast",
+      "value": "カスタム ACP エージェントを保存しました"
+    },
+    {
       "name": "settings_acp_test_btn",
       "value": "テスト"
+    },
+    {
+      "name": "settings_acp_test_failed",
+      "value": "%s のテストに失敗しました"
+    },
+    {
+      "name": "settings_acp_test_failed_detail",
+      "value": "%1$s のテストに失敗しました：%2$s"
     },
     {
       "name": "settings_acp_test_ok",
@@ -3114,11 +3126,15 @@
     },
     {
       "name": "settings_agents_no_catalogs",
-      "value": "ホストに接続して更新するとプロバイダーのモデル一覧を確認できます。"
+      "value": "ホストに接続して下にスワイプするとプロバイダーのモデル一覧を確認できます。"
     },
     {
       "name": "settings_agents_no_models",
       "value": "このホストでモデルがまだ検出されていません。"
+    },
+    {
+      "name": "settings_agents_no_providers",
+      "value": "このホストで利用可能なプロバイダーがまだありません。"
     },
     {
       "name": "settings_agents_provider_label",
@@ -3135,6 +3151,14 @@
     {
       "name": "settings_agents_select_model_hint",
       "value": "タップしてデフォルトモデルを選択"
+    },
+    {
+      "name": "settings_agents_select_provider_hint",
+      "value": "タップしてデフォルトプロバイダーを選択"
+    },
+    {
+      "name": "settings_agents_show_all_providers",
+      "value": "すべてのプロバイダーを表示"
     },
     {
       "name": "settings_appearance_dark",
@@ -3469,46 +3493,6 @@
       "value": "ホスト設定を表示するには先にホストをペアリングまたは選択してください。"
     },
     {
-      "name": "settings_pa_memory_capable",
-      "value": "ローカルメモリ対応"
-    },
-    {
-      "name": "settings_pa_mesh_empty",
-      "value": "メッシュピアはまだ構成されていません。"
-    },
-    {
-      "name": "settings_pa_no_hosts",
-      "value": "利用可能な候補ホストがまだ見つかりません。"
-    },
-    {
-      "name": "settings_pa_prereview_assist",
-      "value": "アシスト"
-    },
-    {
-      "name": "settings_pa_prereview_label",
-      "value": "事前審査ポリシー"
-    },
-    {
-      "name": "settings_pa_prereview_medium",
-      "value": "中リスクのみ"
-    },
-    {
-      "name": "settings_pa_row_subtitle",
-      "value": "メッシュピア %d 件"
-    },
-    {
-      "name": "settings_pa_scope_fleet",
-      "value": "フリート全体"
-    },
-    {
-      "name": "settings_pa_scope_label",
-      "value": "オーケストレーション範囲"
-    },
-    {
-      "name": "settings_pa_scope_local",
-      "value": "ローカルホストのみ"
-    },
-    {
       "name": "settings_pair_host_submit",
       "value": "ホストをペアリング"
     },
@@ -3534,7 +3518,7 @@
     },
     {
       "name": "settings_permissions_subtitle",
-      "value": "既定モード・Guardian ポリシー・ツールルール"
+      "value": "Guardian ポリシーとツールルール"
     },
     {
       "name": "settings_plugins_caps_summary",
@@ -3553,32 +3537,8 @@
       "value": "通知を有効にする"
     },
     {
-      "name": "settings_push_not_registered",
-      "value": "未登録"
-    },
-    {
       "name": "settings_push_pref_timers",
       "value": "スケジュール・条件タイマー発火"
-    },
-    {
-      "name": "settings_push_synced_count",
-      "value": "%d 台のホストに同期済み"
-    },
-    {
-      "name": "settings_push_synced_daemons",
-      "value": "同期済みデーモン"
-    },
-    {
-      "name": "settings_push_token_label",
-      "value": "Push Kit トークン"
-    },
-    {
-      "name": "settings_push_token_ready",
-      "value": "プッシュトークンの準備ができました"
-    },
-    {
-      "name": "settings_push_unavailable_hint",
-      "value": "現在の環境ではシステムプッシュを利用できません。アプリ内通知は有効です。"
     },
     {
       "name": "settings_readonly_badge",
@@ -3637,12 +3597,12 @@
       "value": "許可"
     },
     {
-      "name": "settings_rule_decision_ask",
-      "value": "確認"
-    },
-    {
       "name": "settings_rule_decision_deny",
       "value": "拒否"
+    },
+    {
+      "name": "settings_rule_decision_label",
+      "value": "アクション"
     },
     {
       "name": "settings_rule_delete_message",
@@ -3653,28 +3613,72 @@
       "value": "権限ルールを削除しますか？"
     },
     {
+      "name": "settings_rule_deleted_toast",
+      "value": "権限ルールを削除しました"
+    },
+    {
       "name": "settings_rule_pattern_input_a11y",
       "value": "権限ルールパターン入力欄"
+    },
+    {
+      "name": "settings_rule_pattern_label",
+      "value": "一致パターン"
     },
     {
       "name": "settings_rule_pattern_placeholder",
       "value": "プレフィックスパターン（例：cargo test）"
     },
     {
-      "name": "settings_rule_scope_global",
-      "value": "グローバル"
+      "name": "settings_rule_pattern_placeholder_path",
+      "value": "パスグロブ（例：src/**）"
+    },
+    {
+      "name": "settings_rule_pattern_placeholder_tool",
+      "value": "ツール名（例：github_*）"
+    },
+    {
+      "name": "settings_rule_saved_toast",
+      "value": "権限ルールを保存しました"
+    },
+    {
+      "name": "settings_rule_scope_host",
+      "value": "ホスト"
     },
     {
       "name": "settings_rule_scope_project",
       "value": "プロジェクト"
     },
     {
-      "name": "settings_rule_scope_session",
-      "value": "セッション"
+      "name": "settings_rule_tool_any",
+      "value": "すべてのツール"
+    },
+    {
+      "name": "settings_rule_tool_file_read",
+      "value": "ファイル読み取り"
+    },
+    {
+      "name": "settings_rule_tool_file_write",
+      "value": "ファイル書き込み"
     },
     {
       "name": "settings_rule_tool_kind_a11y",
       "value": "ルールツール種別：%s"
+    },
+    {
+      "name": "settings_rule_tool_label",
+      "value": "ツール種別"
+    },
+    {
+      "name": "settings_rule_tool_mcp",
+      "value": "MCP ツール"
+    },
+    {
+      "name": "settings_rule_tool_network",
+      "value": "ネットワーク"
+    },
+    {
+      "name": "settings_rule_tool_shell",
+      "value": "シェルコマンド"
     },
     {
       "name": "settings_rules_empty",
@@ -4465,12 +4469,20 @@
       "value": "保留中の判断とホストの稼働状況"
     },
     {
+      "name": "sidepanel_tile_file_preview",
+      "value": "ファイルプレビュー"
+    },
+    {
       "name": "sidepanel_tile_files",
       "value": "ファイル"
     },
     {
       "name": "sidepanel_tile_files_sub",
       "value": "ワークスペースファイルの閲覧・編集"
+    },
+    {
+      "name": "sidepanel_tile_peer",
+      "value": "ピアセッション"
     },
     {
       "name": "sidepanel_tile_review",
@@ -4565,6 +4577,14 @@
       "value": "%d ファイル変更"
     },
     {
+      "name": "stage_from_source",
+      "value": "%s より"
+    },
+    {
+      "name": "stage_image_gallery_counter",
+      "value": "%d / %d"
+    },
+    {
       "name": "stage_interrupt_and_continue",
       "value": "中断して続行"
     },
@@ -4609,6 +4629,10 @@
       "value": "orbit://pair/..."
     },
     {
+      "name": "stage_preview_image",
+      "value": "%s をプレビュー"
+    },
+    {
       "name": "stage_reconnecting_banner",
       "value": "ホストへ再接続中…"
     },
@@ -4619,6 +4643,22 @@
     {
       "name": "stage_review_changes",
       "value": "確認"
+    },
+    {
+      "name": "stage_rewind_message",
+      "value": "このメッセージの直前まで会話を巻き戻し、元の入力を入力欄に戻します。"
+    },
+    {
+      "name": "stage_rewind_messages_only",
+      "value": "メッセージのみ戻す"
+    },
+    {
+      "name": "stage_rewind_restore_files",
+      "value": "戻してファイルも復元"
+    },
+    {
+      "name": "stage_rewind_title",
+      "value": "このメッセージまで元に戻しますか？"
     },
     {
       "name": "stage_show_earlier_step",
@@ -4679,6 +4719,10 @@
     {
       "name": "stage_time_mins_ago",
       "value": "%d分前"
+    },
+    {
+      "name": "stage_undo_to_here",
+      "value": "ここまで元に戻す"
     },
     {
       "name": "stage_welcome_prompt",

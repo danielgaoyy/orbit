@@ -2,6 +2,10 @@ import { common } from '@kit.AbilityKit';
 import { UIContext, UIUtils } from '@kit.ArkUI';
 import { util } from '@kit.ArkTS';
 import {
+  OrbitSentImagePreviewMeta,
+  recordRecentSentTurnImages
+} from '../components/stage/OrbitPromptImageCache';
+import {
   AcpAgentAvailabilityDto,
   AcpAgentSpecDto,
   AcpAgentTestResultDto,
@@ -230,7 +234,7 @@ import {
   OrbitStageTurnModel,
   OrbitTimelineItemModel
 } from './viewmodels/OrbitStageModels';
-import { OrbitStageRow } from './viewmodels/OrbitStageRows';
+import { OrbitStageRow, OrbitStageRowsDataSource } from './viewmodels/OrbitStageRows';
 import { OrbitFleetStore } from './stores/OrbitFleetStore';
 import {
   OrbitBriefingAppliedCallback,
@@ -317,6 +321,7 @@ import {
 
 const EMPTY_STAGE_TURNS: OrbitStageTurnModel[] = [];
 const EMPTY_STAGE_ROWS: OrbitStageRow[] = [];
+const EMPTY_STAGE_ROWS_DATA_SOURCE: OrbitStageRowsDataSource = new OrbitStageRowsDataSource(EMPTY_STAGE_ROWS);
 
 function agentCardsEquivalent(a: AgentCardDto | null, b: AgentCardDto | null): boolean {
   if (a === b) {
@@ -1051,6 +1056,7 @@ export class OrbitHarmonyStore {
   @Trace public toastRevision: number = 0;
   private toastTimerId: number = -1;
   private applyingRemoteComposerDraft: boolean = false;
+  private remoteSyncedComposerScopesByHost: Map<string, Set<string>> = new Map<string, Set<string>>();
 
   constructor() {
     this.eventScheduler = new OrbitEventFrameScheduler(new OrbitStoreEventFlushAdapter(this));
@@ -1841,25 +1847,80 @@ export class OrbitHarmonyStore {
   }
 
   public handleSchedulerComposerDraftDirty(hostId: string, scopeKey: string): void {
-    if (this.bridge === null || hostId.length === 0) {
+    const cleanHost = hostId.trim();
+    const cleanScope = scopeKey.trim();
+    if (this.bridge === null || cleanHost.length === 0) {
       return;
     }
     try {
-      if (scopeKey === '*') {
-        const raw = this.bridge.listSyncedComposerDraftsJson(hostId);
+      if (cleanScope === '*') {
+        const raw = this.bridge.listSyncedComposerDraftsJson(cleanHost);
         const list = JSON.parse(raw) as SyncedComposerDraftDto[];
+        const liveScopes: Set<string> = new Set<string>();
         for (let i = 0; i < list.length; i++) {
-          this.applyRemoteSyncedComposerDraft(hostId, list[i]);
+          const itemScope = list[i].scope_key.trim();
+          if (itemScope.length > 0) {
+            liveScopes.add(itemScope);
+          }
+          this.applyRemoteSyncedComposerDraft(cleanHost, list[i]);
         }
+        const prevScopes = this.remoteSyncedComposerScopesByHost.get(cleanHost);
+        if (prevScopes !== undefined) {
+          const removedScopes: string[] = [];
+          prevScopes.forEach((s: string): void => {
+            if (!liveScopes.has(s)) {
+              removedScopes.push(s);
+            }
+          });
+          for (let i = 0; i < removedScopes.length; i++) {
+            this.applyRemoteClearedComposerDraft(cleanHost, removedScopes[i]);
+          }
+        }
+        this.remoteSyncedComposerScopesByHost.set(cleanHost, liveScopes);
         return;
       }
-      const raw = this.bridge.syncedComposerDraftJson(hostId, scopeKey);
+      if (cleanScope.length === 0) {
+        return;
+      }
+      const raw = this.bridge.syncedComposerDraftJson(cleanHost, cleanScope);
       if (raw !== null && raw.length > 0) {
         const draft = JSON.parse(raw) as SyncedComposerDraftDto;
-        this.applyRemoteSyncedComposerDraft(hostId, draft);
+        let known = this.remoteSyncedComposerScopesByHost.get(cleanHost);
+        if (known === undefined) {
+          known = new Set<string>();
+          this.remoteSyncedComposerScopesByHost.set(cleanHost, known);
+        }
+        known.add(cleanScope);
+        this.applyRemoteSyncedComposerDraft(cleanHost, draft);
+      } else {
+        // Explicit clear/removal broadcast (`text == "" && config == null`): clear local scope!
+        const known = this.remoteSyncedComposerScopesByHost.get(cleanHost);
+        if (known !== undefined) {
+          known.delete(cleanScope);
+        }
+        this.applyRemoteClearedComposerDraft(cleanHost, cleanScope);
       }
     } catch (err) {
       orbitLogWarn('OrbitStore', 'handleSchedulerComposerDraftDirty failed', err as Object);
+    }
+  }
+
+  private applyRemoteClearedComposerDraft(hostId: string, wireScope: string): void {
+    const cleanHost = hostId.trim();
+    const cleanScope = wireScope.trim();
+    if (cleanHost.length === 0 || cleanScope.length === 0) {
+      return;
+    }
+    const isDraftScope = cleanScope === '__draft__';
+    const localScopeKey = composerDraftScopeKey(cleanHost, isDraftScope ? '' : cleanScope);
+    if (localScopeKey.length === 0) {
+      return;
+    }
+    this.applyingRemoteComposerDraft = true;
+    try {
+      this.composerStore.applyRemoteTextForScope(localScopeKey, '');
+    } finally {
+      this.applyingRemoteComposerDraft = false;
     }
   }
 
@@ -1878,18 +1939,27 @@ export class OrbitHarmonyStore {
     };
   }
 
-  private publishLiveComposerDraft(text: string, immediate: boolean): void {
+  private publishLiveComposerDraftForScope(
+    hostId: string,
+    agentId: string,
+    text: string,
+    immediate: boolean
+  ): void {
     if (this.applyingRemoteComposerDraft || this.bridge === null) {
       return;
     }
-    const hostId = this.selectedHostId.trim();
-    if (hostId.length === 0) {
+    const cleanHost = hostId.trim();
+    if (cleanHost.length === 0) {
       return;
     }
-    const isDraftScope = this.isNewSessionDraft || this.selectedAgentId.trim().length === 0;
-    const wireScope = isDraftScope ? '__draft__' : this.selectedAgentId.trim();
+    const cleanAgent = agentId.trim();
+    if (cleanAgent.startsWith('opt_')) {
+      return;
+    }
+    const isDraftScope = cleanAgent.length === 0;
+    const wireScope = isDraftScope ? '__draft__' : cleanAgent;
     const req: SyncComposerDraftRequestDto = {
-      host_id: hostId,
+      host_id: cleanHost,
       scope_key: wireScope,
       text: text,
       config: isDraftScope ? this.currentLiveComposerDraftConfig() : null,
@@ -1898,8 +1968,18 @@ export class OrbitHarmonyStore {
     try {
       this.bridge.syncComposerDraftJson(JSON.stringify(req));
     } catch (err) {
-      orbitLogWarn('OrbitStore', 'publishLiveComposerDraft failed', err as Object);
+      orbitLogWarn('OrbitStore', 'publishLiveComposerDraftForScope failed', err as Object);
     }
+  }
+
+  private publishLiveComposerDraft(text: string, immediate: boolean): void {
+    const isDraftScope = this.isNewSessionDraft || this.selectedAgentId.trim().length === 0;
+    this.publishLiveComposerDraftForScope(
+      this.selectedHostId,
+      isDraftScope ? '' : this.selectedAgentId,
+      text,
+      immediate
+    );
   }
 
   private applyRemoteSyncedComposerDraft(hostId: string, draft: SyncedComposerDraftDto): void {
@@ -1928,14 +2008,15 @@ export class OrbitHarmonyStore {
           cfg.provider !== undefined && cfg.provider !== null && cfg.provider.trim().length > 0
             ? cfg.provider.trim()
             : this.composerProvider;
+        const providerChanged = nextProvider !== this.composerProvider;
         const desiredModel =
           cfg.model !== undefined
             ? (cfg.model !== null ? cfg.model.trim() : '')
-            : this.composerModel;
+            : (providerChanged ? '' : this.composerModel);
         const desiredEffort =
           cfg.effort !== undefined
             ? (cfg.effort !== null ? cfg.effort.trim() : '')
-            : this.composerEffort;
+            : (providerChanged ? '' : this.composerEffort);
         const resolved = this.resolveDefaultModelAndEffort(
           nextProvider,
           desiredModel,
@@ -1954,6 +2035,13 @@ export class OrbitHarmonyStore {
         if (this.composerEffort !== resolvedEffort) {
           this.composerEffort = resolvedEffort;
         }
+        // Protect remote-synced `__draft__` selection from being clobbered by local host defaults
+        // on the very next `host_changed` / `onHostDetailLoaded` refresh (P0-5).
+        this.hasUserCustomizedDraftModel = true;
+        this.draftSelectionByProvider.set(this.composerProvider, {
+          model: this.composerModel,
+          effort: this.composerEffort
+        });
         if (cfg.mode !== undefined && cfg.mode !== null && cfg.mode.trim().length > 0) {
           const nextMode = normalizeModeSlug(cfg.mode);
           if (this.composerMode !== nextMode) {
@@ -1985,6 +2073,12 @@ export class OrbitHarmonyStore {
       if (raw !== null && raw.length > 0) {
         const draft = JSON.parse(raw) as SyncedComposerDraftDto;
         if (draft.updated_at_ms > 0) {
+          let known = this.remoteSyncedComposerScopesByHost.get(cleanHost);
+          if (known === undefined) {
+            known = new Set<string>();
+            this.remoteSyncedComposerScopesByHost.set(cleanHost, known);
+          }
+          known.add(wireScope);
           this.applyRemoteSyncedComposerDraft(cleanHost, draft);
         }
       }
@@ -1998,13 +2092,18 @@ export class OrbitHarmonyStore {
     forceModelSync: boolean
   ): boolean {
     const prevAgent = this.currentAgent;
+    const incomingModel = (agent.model ?? '').trim();
+    const incomingEffort = (agent.effort ?? '').trim();
     const modelChanged =
       forceModelSync ||
       prevAgent === null ||
       prevAgent.agent_id !== agent.agent_id ||
       prevAgent.provider !== agent.provider ||
       prevAgent.model !== agent.model ||
-      prevAgent.effort !== agent.effort;
+      prevAgent.effort !== agent.effort ||
+      this.composerProvider !== agent.provider ||
+      (incomingModel.length > 0 && this.composerModel !== incomingModel) ||
+      (incomingEffort.length > 0 && this.composerEffort !== incomingEffort);
     const agentCardChanged = !agentCardsEquivalent(prevAgent, agent);
     if (agentCardChanged) {
       this.currentAgent = agent;
@@ -2126,6 +2225,12 @@ export class OrbitHarmonyStore {
     return this.stageStore.activeSession !== null
       ? this.stageStore.activeSession.stageRows
       : EMPTY_STAGE_ROWS;
+  }
+
+  public get stageRowsDataSource(): OrbitStageRowsDataSource {
+    return this.stageStore.activeSession !== null
+      ? this.stageStore.activeSession.stageRowsDataSource
+      : EMPTY_STAGE_ROWS_DATA_SOURCE;
   }
 
   public get pendingPermissions(): OrbitTimelineItemModel[] {
@@ -3297,6 +3402,57 @@ export class OrbitHarmonyStore {
     this.triggerHapticPreset('selection');
   }
 
+  public openImageGalleryModal(uris: string[], labels: string[], initialIndex: number = 0): void {
+    const cleanUris: string[] = [];
+    const cleanLabels: string[] = [];
+    for (let i = 0; i < uris.length; i++) {
+      const u = uris[i].trim();
+      if (u.length > 0) {
+        cleanUris.push(u);
+        cleanLabels.push(i < labels.length ? labels[i] : '');
+      }
+    }
+    if (cleanUris.length === 0) {
+      return;
+    }
+    const clampedIdx = Math.max(0, Math.min(cleanUris.length - 1, initialIndex));
+    this.shellStore.openModal({
+      kind: 'image_viewer',
+      imageUri: cleanUris[clampedIdx],
+      imageLabel: cleanLabels[clampedIdx],
+      imageGalleryUris: cleanUris,
+      imageGalleryLabels: cleanLabels,
+      imageGalleryIndex: clampedIdx
+    });
+    this.triggerHapticPreset('selection');
+  }
+
+  private seedSentPromptImagesForTurn(
+    hostId: string,
+    agentId: string | null,
+    displayPrompt: string,
+    attachments: ComposerAttachmentItem[]
+  ): void {
+    if (hostId.trim().length === 0 || attachments.length === 0) {
+      return;
+    }
+    const imgs: OrbitSentImagePreviewMeta[] = [];
+    for (let i = 0; i < attachments.length; i++) {
+      const att = attachments[i];
+      if (!att.isImage) {
+        continue;
+      }
+      imgs.push({
+        label: att.filename,
+        path: att.path.trim().length > 0 ? att.path.trim() : null,
+        localUri: att.localUri.trim().length > 0 ? att.localUri.trim() : null
+      });
+    }
+    if (imgs.length > 0) {
+      recordRecentSentTurnImages(hostId, agentId, displayPrompt, imgs);
+    }
+  }
+
   public openDiagramViewerModal(
     kind: string,
     language: string,
@@ -4179,7 +4335,16 @@ export class OrbitHarmonyStore {
             break;
           }
         }
-        this.currentAgent = matchedAgent;
+        if (matchedAgent === null) {
+          this.currentAgent = null;
+        } else if (!this.isNewSessionDraft && hostId === this.selectedHostId) {
+          // Let `applyAuthoritativeAgentConfigToComposer` diff against the prior `this.currentAgent`
+          // BEFORE updating `this.currentAgent`, so remote provider/model/effort changes apply live (P0-4).
+          this.applyAuthoritativeAgentConfigToComposer(matchedAgent, false);
+          this.bridge.markAgentSeen(hostId, this.selectedAgentId, matchedAgent.latest_seq);
+        } else {
+          this.currentAgent = matchedAgent;
+        }
         this.syncActiveQueuedPrompts();
       } else if (
         autoSelectFirstAgent &&
@@ -4195,23 +4360,15 @@ export class OrbitHarmonyStore {
       }
 
       if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
-        this.applyPersistedHostDefaultsToDraft(hostId);
+        if (!this.hasUserCustomizedDraftModel) {
+          this.applyPersistedHostDefaultsToDraft(hostId);
+        }
         const available = detail.host.available_providers;
         const targetProvider =
           available.length > 0 && !available.includes(this.composerProvider)
             ? available[0]
             : this.composerProvider;
         this.syncDefaultModelAndEffort(targetProvider);
-      }
-
-      if (!this.isNewSessionDraft && this.selectedAgentId.length > 0 && hostId === this.selectedHostId) {
-        for (let i = 0; i < detail.agents.length; i++) {
-          if (detail.agents[i].agent_id === this.selectedAgentId) {
-            this.applyAuthoritativeAgentConfigToComposer(detail.agents[i], false);
-            this.bridge.markAgentSeen(hostId, this.selectedAgentId, detail.agents[i].latest_seq);
-            break;
-          }
-        }
       }
       this.refreshSidebarAsync();
 
@@ -5989,6 +6146,12 @@ export class OrbitHarmonyStore {
       return;
     }
     const isCurrentlyActive = targetScopeKey === this.currentComposerDraftExtrasScopeKey();
+    if (isCurrentlyActive) {
+      this.publishLiveComposerDraftForScope(targetHostId, targetAgentId, this.composerText, true);
+    } else {
+      const mergedText = this.composerStore.getDraftForScope(targetScopeKey)?.text ?? '';
+      this.publishLiveComposerDraftForScope(targetHostId, targetAgentId, mergedText, true);
+    }
     const baseExtras: ComposerDraftExtras = isCurrentlyActive
       ? {
           badges: this.composerBadges.slice(),
@@ -6476,10 +6639,20 @@ export class OrbitHarmonyStore {
     if (saved !== undefined && saved.provider.length > 0) {
       return saved.provider;
     }
+    const detail = cleanHost.length > 0 ? this.hostDetailFor(cleanHost) : null;
     if (cleanHost.length === 0 || cleanHost === this.selectedHostId.trim()) {
+      if (
+        detail !== null &&
+        detail.host.available_providers.length > 0 &&
+        !detail.host.available_providers.includes(this.composerProvider)
+      ) {
+        return detail.host.available_providers[0];
+      }
       return this.composerProvider;
     }
-    const detail = this.hostDetailFor(cleanHost);
+    if (detail !== null && detail.host.available_providers.length > 0) {
+      return detail.host.available_providers[0];
+    }
     if (detail !== null && detail.provider_catalogs.length > 0) {
       return detail.provider_catalogs[0].provider;
     }
@@ -7373,6 +7546,7 @@ export class OrbitHarmonyStore {
         ? this.stagedAttachments.slice()
         : [];
       this.composerStore.clearActiveDraft(true);
+      this.publishLiveComposerDraft('', true);
       this.composerHasVoiceOrigin = false;
       this.composerBadges = [];
       this.stagedAttachments = [];
@@ -7744,6 +7918,7 @@ export class OrbitHarmonyStore {
       if (this.isNewSessionDraft || this.selectedAgentId.length === 0) {
         const toClean = this.stagedAttachments.slice();
         this.composerStore.clearActiveDraft(true);
+        this.publishLiveComposerDraft('', true);
         this.composerHasVoiceOrigin = false;
         this.composerBadges = [];
         this.stagedAttachments = [];
@@ -7768,6 +7943,7 @@ export class OrbitHarmonyStore {
         worktreeBranch: this.worktreeBranch
       };
       this.composerStore.clearActiveDraft(true);
+      this.publishLiveComposerDraft('', true);
       this.composerHasVoiceOrigin = false;
       this.composerBadges = [];
       this.stagedAttachments = [];
@@ -7868,7 +8044,14 @@ export class OrbitHarmonyStore {
         // Retain pending draft & PNG previews until daemon Ack confirms delivery; restore
         // losslessly into origin scope (prepending before any newly typed text) on failure (R4-09).
         if (pendingSnapshot !== null) {
+          this.seedSentPromptImagesForTurn(
+            targetHostId,
+            targetAgentId,
+            composed.display_prompt,
+            pendingSnapshot.stagedAttachments
+          );
           this.composerStore.clearActiveDraft(true);
+          this.publishLiveComposerDraftForScope(targetHostId, targetAgentId, '', true);
           this.composerHasVoiceOrigin = false;
           this.composerBadges = [];
           this.stagedAttachments = [];
@@ -7972,7 +8155,14 @@ export class OrbitHarmonyStore {
       if (overridePrompt === undefined) {
         const draftKey = this.currentComposerDraftExtrasScopeKey();
         const toClean = this.stagedAttachments.slice();
+        this.seedSentPromptImagesForTurn(
+          this.selectedHostId,
+          optId.trim().length > 0 ? optId.trim() : null,
+          composed.display_prompt,
+          toClean
+        );
         this.composerStore.clearActiveDraft(true);
+        this.publishLiveComposerDraftForScope(this.selectedHostId, '', '', true);
         this.composerHasVoiceOrigin = false;
         this.composerBadges = [];
         this.stagedAttachments = [];
@@ -10749,7 +10939,29 @@ export class OrbitHarmonyStore {
 
   // 11. File Explorer & Code Viewer (Read / Edit / Create / Rename / Delete)
 
-  public openFileExplorer(initialPath?: string, cwdOverride?: string, hostIdOverride?: string): void {
+  public getCachedWorkspaceFilesForActiveCwd(): string[] {
+    if (this.workspaceFiles.length > 0) {
+      return this.workspaceFiles;
+    }
+    const cleanHost = this.selectedHostId.trim();
+    const cleanCwd = nonBlankPath(this.activeCwd);
+    if (this.bridge === null || cleanHost.length === 0 || cleanCwd.length === 0) {
+      return [];
+    }
+    try {
+      return JSON.parse(this.bridge.workspaceFilesJson(cleanHost, cleanCwd)) as string[];
+    } catch (_err) {
+      return [];
+    }
+  }
+
+  public openFileExplorer(
+    initialPath?: string,
+    cwdOverride?: string,
+    hostIdOverride?: string,
+    focusLine?: number | null,
+    focusEndLine?: number | null
+  ): void {
     const cleanCwd = cwdOverride !== undefined && cwdOverride.trim().length > 0 ? cwdOverride.trim() : undefined;
     const cleanHost = hostIdOverride !== undefined && hostIdOverride.trim().length > 0 ? hostIdOverride.trim() : undefined;
     if (this.shellStore.breakpoint === 'sm') {
@@ -10757,7 +10969,13 @@ export class OrbitHarmonyStore {
     }
     if (initialPath !== undefined && initialPath.trim().length > 0) {
       const cleanPath = initialPath.trim();
-      this.openSidePanelFileTab(cleanHost ?? this.selectedHostId, cleanCwd ?? this.activeCwd, cleanPath);
+      this.openSidePanelFileTab(
+        cleanHost ?? this.selectedHostId,
+        cleanCwd ?? this.activeCwd,
+        cleanPath,
+        focusLine,
+        focusEndLine
+      );
     } else {
       this.openSidePanelToolTab('files', null, 'user', cleanCwd, cleanHost);
     }
@@ -11897,7 +12115,8 @@ export class OrbitHarmonyStore {
       closable: true,
       parentAgentId: rootAgentId,
       workspaceId: wsId !== null && wsId.length > 0 ? wsId : null,
-      terminalSlot: kind === 'terminal' ? 1 : null
+      terminalSlot: kind === 'terminal' ? 1 : null,
+      openNonce: kind === 'files' ? this.nextSidePanelOpenNonce() : undefined
     };
 
     const opts: OrbitOpenSidePanelTabOptions = {
@@ -11907,7 +12126,20 @@ export class OrbitHarmonyStore {
     this.sidePanelStore.openTab(tab, opts);
   }
 
-  public openSidePanelFileTab(hostId: string, cwd: string, filePath: string): void {
+  private sidePanelOpenNonceCounter: number = 0;
+
+  private nextSidePanelOpenNonce(): number {
+    this.sidePanelOpenNonceCounter += 1;
+    return this.sidePanelOpenNonceCounter;
+  }
+
+  public openSidePanelFileTab(
+    hostId: string,
+    cwd: string,
+    filePath: string,
+    focusLine?: number | null,
+    focusEndLine?: number | null
+  ): void {
     const cleanHost = hostId.trim();
     const cleanPath = nonBlankPath(filePath);
     if (cleanHost.length === 0 || cleanPath.length === 0) {
@@ -11923,7 +12155,10 @@ export class OrbitHarmonyStore {
       path: cleanPath,
       parentHostId: cleanHost,
       title: basenameOfPath(cleanPath),
-      closable: true
+      closable: true,
+      focusLine: focusLine !== undefined ? focusLine : null,
+      focusEndLine: focusEndLine !== undefined ? focusEndLine : null,
+      openNonce: this.nextSidePanelOpenNonce()
     };
     this.sidePanelStore.openTab(tab, { source: 'user', activate: true });
     this.triggerHapticPreset('selection');
@@ -16021,36 +16256,51 @@ export class OrbitHarmonyStore {
       return empty;
     }
     try {
+      const bridgeRef = this.bridge;
       const existingDetail = this.getScopedHostDetail(cleanHost);
-      if (refreshHostDetail || existingDetail === null) {
+      if (refreshHostDetail) {
+        try {
+          bridgeRef.refreshHost(cleanHost);
+        } catch (err) {
+          orbitLogWarn('OrbitStore', 'loadScopedAutomations refreshHost failed', err as Object);
+        }
+        this.reloadHostAsync(cleanHost, false);
+      } else if (existingDetail === null) {
         this.ensureScopedHostDetailAsync(cleanHost);
       }
-      const detail = existingDetail ?? this.getScopedHostDetail(cleanHost);
-      const schedules: ScheduleSpecDto[] = detail !== null && detail.schedules !== undefined
-        ? detail.schedules
-        : [];
-      const timerJson = await this.settleAutomationJson(
-        this.bridge.listConditionalTimersJson(cleanHost, null, true),
-        'scoped.listConditionalTimersJson'
-      );
-      const goalJson = await this.settleAutomationJson(
-        this.bridge.listGoalRunsJson(cleanHost, null),
-        'scoped.listGoalRunsJson'
-      );
-      const monJson = await this.settleAutomationJson(
-        this.bridge.listMonitorWatchesJson(cleanHost, null),
-        'scoped.listMonitorWatchesJson'
-      );
-      const wfJson = await this.settleAutomationJson(
-        this.bridge.listWorkflowRunsJson(cleanHost, true),
-        'scoped.listWorkflowRunsJson'
-      );
+      const settled: (string | null)[] = await Promise.all<string | null>([
+        this.settleAutomationJson(
+          bridgeRef.listConditionalTimersJson(cleanHost, null, true),
+          'scoped.listConditionalTimersJson'
+        ),
+        this.settleAutomationJson(
+          bridgeRef.listGoalRunsJson(cleanHost, null),
+          'scoped.listGoalRunsJson'
+        ),
+        this.settleAutomationJson(
+          bridgeRef.listMonitorWatchesJson(cleanHost, null),
+          'scoped.listMonitorWatchesJson'
+        ),
+        this.settleAutomationJson(
+          bridgeRef.listWorkflowRunsJson(cleanHost, true),
+          'scoped.listWorkflowRunsJson'
+        )
+      ]);
+      const detail = this.getScopedHostDetail(cleanHost) ?? existingDetail;
       return {
-        schedules: schedules,
-        timers: timerJson !== null ? (JSON.parse(timerJson) as ConditionalTimerRecordDto[]) : [],
-        goals: goalJson !== null ? (JSON.parse(goalJson) as GoalRunRecordDto[]) : [],
-        monitors: monJson !== null ? (JSON.parse(monJson) as MonitorWatchRecordDto[]) : [],
-        workflows: wfJson !== null ? (JSON.parse(wfJson) as WorkflowRunRecordDto[]) : []
+        schedules: detail !== null && detail.schedules !== undefined ? detail.schedules : [],
+        timers: settled[0] !== null
+          ? (JSON.parse(settled[0]) as ConditionalTimerRecordDto[])
+          : (detail !== null && detail.conditional_timers !== undefined ? detail.conditional_timers : []),
+        goals: settled[1] !== null
+          ? (JSON.parse(settled[1]) as GoalRunRecordDto[])
+          : (detail !== null && detail.goal_runs !== undefined ? detail.goal_runs : []),
+        monitors: settled[2] !== null
+          ? (JSON.parse(settled[2]) as MonitorWatchRecordDto[])
+          : (detail !== null && detail.monitor_watches !== undefined ? detail.monitor_watches : []),
+        workflows: settled[3] !== null
+          ? (JSON.parse(settled[3]) as WorkflowRunRecordDto[])
+          : (detail !== null && detail.workflow_runs !== undefined ? detail.workflow_runs : [])
       };
     } catch (err) {
       orbitLogWarn('OrbitStore', 'loadScopedAutomations failed', err as Object);
@@ -16162,13 +16412,19 @@ export class OrbitHarmonyStore {
     }
   }
 
-  public loadScopedScheduleRuns(hostId: string, scheduleId: string): ScheduleRunRecordDto[] {
+  public loadScopedScheduleRuns(
+    hostId: string,
+    scheduleId: string,
+    fetchRemote: boolean = true
+  ): ScheduleRunRecordDto[] {
     const cleanHost = hostId.trim();
     if (this.bridge === null || cleanHost.length === 0 || scheduleId.length === 0) {
       return [];
     }
     try {
-      this.bridge.fetchScheduleRuns(cleanHost, scheduleId, 10);
+      if (fetchRemote) {
+        this.bridge.fetchScheduleRuns(cleanHost, scheduleId, 10);
+      }
       const raw = this.bridge.scheduleRunsJson(cleanHost, scheduleId);
       return JSON.parse(raw) as ScheduleRunRecordDto[];
     } catch (err) {
@@ -16731,7 +16987,14 @@ export class OrbitHarmonyStore {
         }
       : null;
     if (draftSnapshot !== null) {
+      this.seedSentPromptImagesForTurn(
+        targetHostId,
+        targetAgentId,
+        composed.display_prompt,
+        draftSnapshot.stagedAttachments
+      );
       this.composerStore.clearActiveDraft(true);
+      this.publishLiveComposerDraft('', true);
       this.composerHasVoiceOrigin = false;
       this.composerBadges = [];
       this.stagedAttachments = [];

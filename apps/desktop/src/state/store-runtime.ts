@@ -98,10 +98,12 @@ export interface OrbitCrossSliceActions {
       worktreeRepoPath?: string | null;
       workspaceId?: string | null;
     },
-    opts?: { fromRemote?: boolean },
+    opts?: { fromRemote?: boolean; syncLiveDraft?: boolean },
   ): void;
   toggleActiveFastMode(action?: "toggle" | "enable" | "disable" | boolean): void;
   setComposerDraft(text: string, opts?: { fromRemote?: boolean; immediate?: boolean }): void;
+  syncComposerDraftScope(scopeKey: string, text: string, immediate?: boolean): void;
+  hydrateSyncedComposerDraftsForHost(hostId: string): Promise<void>;
   applyRemoteComposerDraft(
     hostId: string,
     scopeKey: string,

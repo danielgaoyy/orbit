@@ -90,6 +90,12 @@ export struct StageAgentMessageCard {
       // Direct prompt bubble shares StagePromptBubble with UserPrompt for 100% visual parity
       StagePromptBubble({
         displayText: this.displayBodyText,
+        hostId: this.store.selectedHostId,
+        agentId: this.store.selectedAgentId,
+        cwd: this.store.activeCwd,
+        timestampMs: this.item.startedAtMs,
+        showActions: true,
+        canRewind: false,
         sourceLabel: this.sourceLabel,
         canNavigateSource: this.canNavigateToSource(),
         onTapSource: () => {

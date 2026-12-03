@@ -10,7 +10,6 @@ import {
   WorkflowRunRecordDto,
   WorkflowStepRecordDto,
   formatProviderLabel,
-  formatTimerConditionLabel,
   formatWorkflowKindLabel
 } from '../../model/OrbitTypes';
 import {
@@ -21,6 +20,7 @@ import { orbitRuntime } from '../../model/OrbitRuntime';
 import { OrbitFleetStore } from '../../model/stores/OrbitFleetStore';
 import { encodeSidePanelKeyTuple } from '../../model/stores/OrbitSidePanelStore';
 import {
+  ORBIT_COLOR,
   OrbitTokens,
   orbitButtonSubhead,
   orbitInputMono,
@@ -38,6 +38,7 @@ import {
   dismissHarmonyKeyboard,
   isUserInitiatedScrollSource
 } from '../common/OrbitCommonControls';
+import { OrbitPullRefreshController } from '../settings/OrbitSettingsNavModel';
 import {
   ORBIT_AUTOMATION_CRON_PRESETS,
   ORBIT_AUTOMATION_CUSTOM_CRON,
@@ -51,15 +52,17 @@ import {
   OrbitAutomationFilterSpec,
   OrbitAutomationFormKind,
   OrbitAutomationKindOption,
-  OrbitAutomationProjectedRow,
+  OrbitAutomationListRow,
   OrbitAutomationTemplateSpec,
   OrbitAutomationTimerPresetSpec,
   OrbitAutomationViewMode,
   OrbitAutomationsProjection,
-  countCompletedWorkflowSteps,
-  countPassedCriteria,
+  buildAutomationListRows,
+  computeAutomationsDataFingerprint,
   defaultFormKindForFilter,
+  extractAutomationsFromHostDetail,
   filterBadgeCount,
+  formatAutomationDurationHuman,
   formatCompactCountdown,
   formatCronHumanResource,
   isGoalActiveStatus,
@@ -67,11 +70,23 @@ import {
   isTimerArmed,
   isWorkflowActiveStatus,
   matchCronPresetExpr,
+  orbitAutomationSecondClock,
   projectAutomationsView,
-  resolveMonitorTargetText
+  resolveAutomationCardBorder,
+  resolveAutomationCardRadius,
+  resolveAutomationStatusDotColor,
+  resolveAutomationStatusLabel,
+  resolveAutomationStatusTextColor,
+  resolveMonitorKindIcon,
+  resolveMonitorKindLabel,
+  resolveMonitorTargetText,
+  resolveTimerConditionLabel,
+  resolveTimerResolvedReasonLabel
 } from './OrbitAutomationsModel';
 
 const HISTORY_PAGE_SIZE: number = 20;
+const PULL_REFRESH_TIMEOUT_MS: number = 10_000;
+const MIN_PULL_REFRESH_MS: number = 260;
 
 interface OrbitAutomationDraftSnapshot {
   scheduleEditVersion: number;
@@ -99,6 +114,24 @@ interface OrbitAutomationDraftSnapshot {
   draftWorkflowName: string;
   draftWorkflowPrompt: string;
 }
+
+interface OrbitAutomationResolvedDetail {
+  detailKind: OrbitAutomationFormKind | 'none';
+  schedule: ScheduleSpecDto | null;
+  goal: GoalRunRecordDto | null;
+  timer: ConditionalTimerRecordDto | null;
+  monitor: MonitorWatchRecordDto | null;
+  workflow: WorkflowRunRecordDto | null;
+}
+
+const EMPTY_RESOLVED_DETAIL: OrbitAutomationResolvedDetail = {
+  detailKind: 'none',
+  schedule: null,
+  goal: null,
+  timer: null,
+  monitor: null,
+  workflow: null
+};
 
 function defaultAutomationDraftSnapshot(): OrbitAutomationDraftSnapshot {
   return {
@@ -139,12 +172,951 @@ function emptyAutomationsData(): OrbitScopedAutomationsData {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Leaf @ComponentV2 Primitives (Zero @Trace store.palette bindings, stable keys)
+// ---------------------------------------------------------------------------
+
+/**
+ * Isolated 1Hz countdown text node subscribed to the shared non-reactive `orbitAutomationSecondClock`.
+ * Only this leaf `Text` repaints once per second while mounted, eliminating root-page re-renders
+ * and list-row teardown/recreation during scrolling and pull-to-refresh.
+ */
+@ComponentV2
+struct OrbitAutomationCountdownText {
+  @Param @Require fireAtMs: number;
+  @Param isHero: boolean = false;
+
+  @Local private countdownText: string = '00:00';
+  private unsubscribeClock: (() => void) | null = null;
+
+  private syncText(nowMs: number): void {
+    const next = formatCompactCountdown(this.fireAtMs, nowMs);
+    if (next !== this.countdownText) {
+      this.countdownText = next;
+    }
+  }
+
+  aboutToAppear(): void {
+    this.syncText(Date.now());
+    this.unsubscribeClock = orbitAutomationSecondClock.subscribe((nowMs: number): void => {
+      this.syncText(nowMs);
+    });
+  }
+
+  aboutToDisappear(): void {
+    if (this.unsubscribeClock !== null) {
+      this.unsubscribeClock();
+      this.unsubscribeClock = null;
+    }
+  }
+
+  @Monitor('fireAtMs')
+  onFireAtChanged(_mon: IMonitor): void {
+    this.syncText(Date.now());
+  }
+
+  build() {
+    if (this.isHero) {
+      Text(this.countdownText)
+        .fontSize(OrbitTokens.FONT_TITLE)
+        .fontFamily(OrbitTokens.FAMILY_MONO)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(ORBIT_COLOR.statusWarning)
+    } else {
+      Text(this.countdownText)
+        .attributeModifier(orbitTextMono(ORBIT_COLOR.statusWarning, FontWeight.Medium))
+        .padding({ left: 7, right: 7, top: 3, bottom: 3 })
+        .backgroundColor(ORBIT_COLOR.statusWarningSoft)
+        .borderRadius(OrbitTokens.RADIUS_XS)
+    }
+  }
+}
+
+@ComponentV2
+struct OrbitAutomationEmptyCard {
+  @Param @Require emptyIcon: Resource;
+  @Param @Require emptyTitle: ResourceStr;
+  @Param @Require emptySubtitle: ResourceStr;
+
+  build() {
+    Column({ space: OrbitTokens.SPACE_SM }) {
+      Stack({ alignContent: Alignment.Center }) {
+        OrbitIcon({
+          icon: this.emptyIcon,
+          iconSize: 20,
+          iconColor: ORBIT_COLOR.fgMuted
+        })
+      }
+      .width(44)
+      .height(44)
+      .borderRadius(22)
+      .backgroundColor(ORBIT_COLOR.subtleSurface)
+
+      Text(this.emptyTitle)
+        .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+        .textAlign(TextAlign.Center)
+
+      Text(this.emptySubtitle)
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+        .textAlign(TextAlign.Center)
+        .lineHeight(OrbitTokens.LINE_HEIGHT_META)
+    }
+    .width('100%')
+    .padding({
+      left: OrbitTokens.SPACE_XL,
+      right: OrbitTokens.SPACE_XL,
+      top: OrbitTokens.SPACE_XL,
+      bottom: OrbitTokens.SPACE_XL
+    })
+    .backgroundColor(ORBIT_COLOR.listCard)
+    .borderRadius(OrbitTokens.RADIUS_LG)
+    .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
+    .alignItems(HorizontalAlign.Center)
+  }
+}
+
+@ComponentV2
+struct OrbitAutomationGoalRow {
+  @Param @Require goal: GoalRunRecordDto;
+  @Param @Require row: OrbitAutomationListRow;
+  @Event onSelect: (goalId: string) => void = () => {};
+
+  build() {
+    Column({ space: 0 }) {
+      if (this.row.showTopDivider) {
+        Row() {
+          Row()
+            .layoutWeight(1)
+            .height(OrbitTokens.HAIRLINE)
+            .backgroundColor(ORBIT_COLOR.hairline)
+        }
+        .width('100%')
+        .padding({ left: this.row.dividerIndent })
+      }
+
+      Row({ space: OrbitTokens.SPACE_MD }) {
+        Stack({ alignContent: Alignment.Center }) {
+          if (this.goal.status === 'running' || this.goal.status === 'verifying') {
+            OrbitSpinner({
+              spinnerSize: 15,
+              tone: 'primary'
+            })
+          } else {
+            Row()
+              .width(OrbitTokens.DOT_SIZE_LG)
+              .height(OrbitTokens.DOT_SIZE_LG)
+              .borderRadius(4)
+              .backgroundColor(resolveAutomationStatusDotColor(this.goal.status))
+          }
+        }
+        .width(20)
+        .height(20)
+        .flexShrink(0)
+
+        Column({ space: 2 }) {
+          Text(this.goal.objective)
+            .attributeModifier(
+              orbitTextSubhead(
+                this.row.dimmed ? ORBIT_COLOR.fgSecondary : ORBIT_COLOR.fgPrimary,
+                FontWeight.Medium
+              )
+            )
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+
+          Row({ space: 5 }) {
+            Text($r('app.string.automations_detail_goal'))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+            Text('·')
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgFaint))
+            Text(resolveAutomationStatusLabel(this.goal.status))
+              .attributeModifier(
+                orbitTextMeta(resolveAutomationStatusTextColor(this.goal.status), FontWeight.Medium)
+              )
+            if (this.goal.criteria.length > 0) {
+              Text('·')
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgFaint))
+              Text(
+                $r(
+                  'app.string.automations_criteria_progress',
+                  this.row.passedCriteriaCount,
+                  this.goal.criteria.length
+                )
+              )
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Row({ space: 6 }) {
+          Text(`${this.goal.current_iteration}/${this.goal.max_iterations}`)
+            .attributeModifier(orbitTextMono(ORBIT_COLOR.fgMuted, FontWeight.Medium))
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_chevron_right'),
+            iconSize: 15,
+            iconColor: ORBIT_COLOR.fgFaint
+          })
+        }
+        .flexShrink(0)
+        .alignItems(VerticalAlign.Center)
+      }
+      .width('100%')
+      .constraintSize({ minHeight: OrbitTokens.LIST_ROW_TWO_LINE_MIN })
+      .padding({
+        left: OrbitTokens.SPACE_LG,
+        right: OrbitTokens.SPACE_MD,
+        top: OrbitTokens.SPACE_MD,
+        bottom: OrbitTokens.SPACE_MD
+      })
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.onSelect(this.goal.goal_id);
+      })
+    }
+    .width('100%')
+    .backgroundColor(ORBIT_COLOR.listCard)
+    .borderRadius(resolveAutomationCardRadius(this.row.cardPosition))
+    .border(resolveAutomationCardBorder(this.row.cardPosition))
+  }
+}
+
+@ComponentV2
+struct OrbitAutomationTimerRow {
+  @Param @Require timer: ConditionalTimerRecordDto;
+  @Param @Require row: OrbitAutomationListRow;
+  @Event onSelect: (timerId: string) => void = () => {};
+
+  build() {
+    Column({ space: 0 }) {
+      if (this.row.showTopDivider) {
+        Row() {
+          Row()
+            .layoutWeight(1)
+            .height(OrbitTokens.HAIRLINE)
+            .backgroundColor(ORBIT_COLOR.hairline)
+        }
+        .width('100%')
+        .padding({ left: this.row.dividerIndent })
+      }
+
+      Row({ space: OrbitTokens.SPACE_MD }) {
+        Stack({ alignContent: Alignment.Center }) {
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_timer'),
+            iconSize: 17,
+            iconColor: isTimerArmed(this.timer)
+              ? ORBIT_COLOR.statusWarning
+              : ORBIT_COLOR.fgFaint
+          })
+        }
+        .width(20)
+        .height(20)
+        .flexShrink(0)
+
+        Column({ space: 2 }) {
+          Text(
+            this.timer.prompt.trim().length > 0
+              ? this.timer.prompt
+              : resolveTimerConditionLabel(this.timer)
+          )
+            .attributeModifier(
+              orbitTextSubhead(
+                this.row.dimmed ? ORBIT_COLOR.fgSecondary : ORBIT_COLOR.fgPrimary,
+                FontWeight.Medium
+              )
+            )
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+
+          Row({ space: 5 }) {
+            Text($r('app.string.automations_detail_timer'))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+            Text('·')
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgFaint))
+            if (isTimerArmed(this.timer)) {
+              Text(resolveTimerConditionLabel(this.timer))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            } else {
+              Text(resolveAutomationStatusLabel(this.timer.state))
+                .attributeModifier(
+                  orbitTextMeta(resolveAutomationStatusTextColor(this.timer.state), FontWeight.Medium)
+                )
+            }
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Row({ space: 6 }) {
+          if (isTimerArmed(this.timer)) {
+            OrbitAutomationCountdownText({
+              fireAtMs: this.timer.fire_at_ms,
+              isHero: false
+            })
+          }
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_chevron_right'),
+            iconSize: 15,
+            iconColor: ORBIT_COLOR.fgFaint
+          })
+        }
+        .flexShrink(0)
+        .alignItems(VerticalAlign.Center)
+      }
+      .width('100%')
+      .constraintSize({ minHeight: OrbitTokens.LIST_ROW_TWO_LINE_MIN })
+      .padding({
+        left: OrbitTokens.SPACE_LG,
+        right: OrbitTokens.SPACE_MD,
+        top: OrbitTokens.SPACE_MD,
+        bottom: OrbitTokens.SPACE_MD
+      })
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.onSelect(this.timer.timer_id);
+      })
+    }
+    .width('100%')
+    .backgroundColor(ORBIT_COLOR.listCard)
+    .borderRadius(resolveAutomationCardRadius(this.row.cardPosition))
+    .border(resolveAutomationCardBorder(this.row.cardPosition))
+  }
+}
+
+@ComponentV2
+struct OrbitAutomationMonitorRow {
+  @Param @Require monitor: MonitorWatchRecordDto;
+  @Param @Require row: OrbitAutomationListRow;
+  @Event onSelect: (monitorId: string) => void = () => {};
+
+  build() {
+    Column({ space: 0 }) {
+      if (this.row.showTopDivider) {
+        Row() {
+          Row()
+            .layoutWeight(1)
+            .height(OrbitTokens.HAIRLINE)
+            .backgroundColor(ORBIT_COLOR.hairline)
+        }
+        .width('100%')
+        .padding({ left: this.row.dividerIndent })
+      }
+
+      Row({ space: OrbitTokens.SPACE_MD }) {
+        Stack({ alignContent: Alignment.Center }) {
+          OrbitIcon({
+            icon: resolveMonitorKindIcon(this.monitor),
+            iconSize: 17,
+            iconColor: this.row.dimmed ? ORBIT_COLOR.fgFaint : ORBIT_COLOR.iconPrimary
+          })
+        }
+        .width(20)
+        .height(20)
+        .flexShrink(0)
+
+        Column({ space: 2 }) {
+          Text(this.monitor.name)
+            .attributeModifier(
+              orbitTextSubhead(
+                this.row.dimmed ? ORBIT_COLOR.fgSecondary : ORBIT_COLOR.fgPrimary,
+                FontWeight.Medium
+              )
+            )
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+
+          Row({ space: 5 }) {
+            Row()
+              .width(OrbitTokens.DOT_SIZE)
+              .height(OrbitTokens.DOT_SIZE)
+              .borderRadius(3)
+              .backgroundColor(resolveAutomationStatusDotColor(this.monitor.status))
+            Text(resolveAutomationStatusLabel(this.monitor.status))
+              .attributeModifier(
+                orbitTextMeta(resolveAutomationStatusTextColor(this.monitor.status), FontWeight.Medium)
+              )
+            if (this.monitor.match_count > 0) {
+              Text('·')
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgFaint))
+              Text($r('app.string.automations_matches_count', this.monitor.match_count))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+            }
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_chevron_right'),
+          iconSize: 15,
+          iconColor: ORBIT_COLOR.fgFaint
+        })
+      }
+      .width('100%')
+      .constraintSize({ minHeight: OrbitTokens.LIST_ROW_TWO_LINE_MIN })
+      .padding({
+        left: OrbitTokens.SPACE_LG,
+        right: OrbitTokens.SPACE_MD,
+        top: OrbitTokens.SPACE_MD,
+        bottom: OrbitTokens.SPACE_MD
+      })
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.onSelect(this.monitor.monitor_id);
+      })
+    }
+    .width('100%')
+    .backgroundColor(ORBIT_COLOR.listCard)
+    .borderRadius(resolveAutomationCardRadius(this.row.cardPosition))
+    .border(resolveAutomationCardBorder(this.row.cardPosition))
+  }
+}
+
+@ComponentV2
+struct OrbitAutomationWorkflowRow {
+  @Param @Require workflow: WorkflowRunRecordDto;
+  @Param @Require row: OrbitAutomationListRow;
+  @Event onSelect: (runId: string) => void = () => {};
+
+  build() {
+    Column({ space: 0 }) {
+      if (this.row.showTopDivider) {
+        Row() {
+          Row()
+            .layoutWeight(1)
+            .height(OrbitTokens.HAIRLINE)
+            .backgroundColor(ORBIT_COLOR.hairline)
+        }
+        .width('100%')
+        .padding({ left: this.row.dividerIndent })
+      }
+
+      Row({ space: OrbitTokens.SPACE_MD }) {
+        Stack({ alignContent: Alignment.Center }) {
+          if (this.workflow.status === 'running') {
+            OrbitSpinner({
+              spinnerSize: 15,
+              tone: 'primary'
+            })
+          } else {
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_workflow'),
+              iconSize: 17,
+              iconColor: this.row.dimmed ? ORBIT_COLOR.fgFaint : ORBIT_COLOR.iconPrimary
+            })
+          }
+        }
+        .width(20)
+        .height(20)
+        .flexShrink(0)
+
+        Column({ space: 2 }) {
+          Text(this.workflow.name)
+            .attributeModifier(
+              orbitTextSubhead(
+                this.row.dimmed ? ORBIT_COLOR.fgSecondary : ORBIT_COLOR.fgPrimary,
+                FontWeight.Medium
+              )
+            )
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+
+          Row({ space: 5 }) {
+            Text(formatWorkflowKindLabel(this.workflow.kind))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+            Text('·')
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgFaint))
+            Text(resolveAutomationStatusLabel(this.workflow.status))
+              .attributeModifier(
+                orbitTextMeta(resolveAutomationStatusTextColor(this.workflow.status), FontWeight.Medium)
+              )
+            if (this.workflow.steps.length > 0) {
+              Text('·')
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgFaint))
+              Text(
+                $r(
+                  'app.string.automations_steps_progress',
+                  this.row.completedStepsCount,
+                  this.workflow.steps.length
+                )
+              )
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+            }
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_chevron_right'),
+          iconSize: 15,
+          iconColor: ORBIT_COLOR.fgFaint
+        })
+      }
+      .width('100%')
+      .constraintSize({ minHeight: OrbitTokens.LIST_ROW_TWO_LINE_MIN })
+      .padding({
+        left: OrbitTokens.SPACE_LG,
+        right: OrbitTokens.SPACE_MD,
+        top: OrbitTokens.SPACE_MD,
+        bottom: OrbitTokens.SPACE_MD
+      })
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.onSelect(this.workflow.run_id);
+      })
+    }
+    .width('100%')
+    .backgroundColor(ORBIT_COLOR.listCard)
+    .borderRadius(resolveAutomationCardRadius(this.row.cardPosition))
+    .border(resolveAutomationCardBorder(this.row.cardPosition))
+  }
+}
+
+@ComponentV2
+struct OrbitAutomationScheduleRow {
+  @Param @Require schedule: ScheduleSpecDto;
+  @Param @Require row: OrbitAutomationListRow;
+  @Event onSelect: (scheduleId: string) => void = () => {};
+  @Event onToggle: (scheduleId: string, nextActive: boolean) => void = () => {};
+
+  build() {
+    Column({ space: 0 }) {
+      if (this.row.showTopDivider) {
+        Row() {
+          Row()
+            .layoutWeight(1)
+            .height(OrbitTokens.HAIRLINE)
+            .backgroundColor(ORBIT_COLOR.hairline)
+        }
+        .width('100%')
+        .padding({ left: this.row.dividerIndent })
+      }
+
+      Row({ space: OrbitTokens.SPACE_SM }) {
+        // Tap area for opening detail (strictly separate from trailing Toggle switch)
+        Row({ space: OrbitTokens.SPACE_MD }) {
+          Stack({ alignContent: Alignment.Center }) {
+            OrbitIcon({
+              icon: $r('app.media.ic_lucide_clock'),
+              iconSize: 17,
+              iconColor: this.schedule.status === 'active'
+                ? ORBIT_COLOR.iconPrimary
+                : ORBIT_COLOR.fgFaint
+            })
+          }
+          .width(20)
+          .height(20)
+          .flexShrink(0)
+
+          Column({ space: 2 }) {
+            Text(this.schedule.name)
+              .attributeModifier(
+                orbitTextSubhead(
+                  this.schedule.status === 'active'
+                    ? ORBIT_COLOR.fgPrimary
+                    : ORBIT_COLOR.fgMuted,
+                  FontWeight.Medium
+                )
+              )
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+
+            Row({ space: 5 }) {
+              Text(this.row.cadenceLabel)
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+              if (this.schedule.status === 'paused') {
+                Text('·')
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgFaint))
+                Text($r('app.string.automations_status_paused'))
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusWarning, FontWeight.Medium))
+              } else if (this.schedule.run_count > 0) {
+                Text('·')
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgFaint))
+                Text($r('app.string.automations_run_count_meta', this.schedule.run_count))
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+              }
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+        }
+        .layoutWeight(1)
+        .constraintSize({ minHeight: OrbitTokens.LIST_ROW_TWO_LINE_MIN })
+        .padding({
+          left: OrbitTokens.SPACE_LG,
+          right: OrbitTokens.SPACE_XS,
+          top: OrbitTokens.SPACE_MD,
+          bottom: OrbitTokens.SPACE_MD
+        })
+        .alignItems(VerticalAlign.Center)
+        .onClick(() => {
+          this.onSelect(this.schedule.schedule_id);
+        })
+
+        Row() {
+          Toggle({ type: ToggleType.Switch, isOn: this.schedule.status === 'active' })
+            .selectedColor(ORBIT_COLOR.accentPrimaryFill)
+            .onChange((nextOn: boolean) => {
+              const currentlyActive = this.schedule.status === 'active';
+              if (nextOn === currentlyActive) {
+                return;
+              }
+              this.onToggle(this.schedule.schedule_id, nextOn);
+            })
+        }
+        .padding({ right: OrbitTokens.SPACE_MD })
+        .alignItems(VerticalAlign.Center)
+        .flexShrink(0)
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .backgroundColor(ORBIT_COLOR.listCard)
+    .borderRadius(resolveAutomationCardRadius(this.row.cardPosition))
+    .border(resolveAutomationCardBorder(this.row.cardPosition))
+  }
+}
+
+@ComponentV2
+struct OrbitAutomationTemplateRow {
+  @Param @Require templateSpec: OrbitAutomationTemplateSpec;
+  @Param @Require row: OrbitAutomationListRow;
+  @Event onApply: (tpl: OrbitAutomationTemplateSpec) => void = () => {};
+
+  build() {
+    Column({ space: 0 }) {
+      if (this.row.showTopDivider) {
+        Row() {
+          Row()
+            .layoutWeight(1)
+            .height(OrbitTokens.HAIRLINE)
+            .backgroundColor(ORBIT_COLOR.hairline)
+        }
+        .width('100%')
+        .padding({ left: this.row.dividerIndent })
+      }
+
+      Row({ space: OrbitTokens.SPACE_MD }) {
+        Stack({ alignContent: Alignment.Center }) {
+          OrbitIcon({
+            icon: this.templateSpec.icon,
+            iconSize: 17,
+            iconColor: ORBIT_COLOR.iconSecondary
+          })
+        }
+        .width(20)
+        .height(20)
+        .flexShrink(0)
+
+        Column({ space: 2 }) {
+          Text(this.templateSpec.title)
+            .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+          Row({ space: 5 }) {
+            Text(this.row.cadenceLabel)
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
+            Text('·')
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgFaint))
+            Text(this.templateSpec.desc)
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        OrbitIcon({
+          icon: $r('app.media.ic_lucide_chevron_right'),
+          iconSize: 15,
+          iconColor: ORBIT_COLOR.fgFaint
+        })
+      }
+      .width('100%')
+      .constraintSize({ minHeight: OrbitTokens.LIST_ROW_TWO_LINE_MIN })
+      .padding({
+        left: OrbitTokens.SPACE_LG,
+        right: OrbitTokens.SPACE_MD,
+        top: OrbitTokens.SPACE_MD,
+        bottom: OrbitTokens.SPACE_MD
+      })
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.onApply(this.templateSpec);
+      })
+    }
+    .width('100%')
+    .backgroundColor(ORBIT_COLOR.listCard)
+    .borderRadius(resolveAutomationCardRadius(this.row.cardPosition))
+    .border(resolveAutomationCardBorder(this.row.cardPosition))
+  }
+}
+
+@ComponentV2
+struct OrbitAutomationHistoryToggleRow {
+  @Param @Require row: OrbitAutomationListRow;
+  @Event onToggleExpand: () => void = () => {};
+
+  build() {
+    Column({ space: 0 }) {
+      Row({ space: OrbitTokens.SPACE_MD }) {
+        Stack({ alignContent: Alignment.Center }) {
+          OrbitIcon({
+            icon: $r('app.media.ic_lucide_scroll_text'),
+            iconSize: 16,
+            iconColor: ORBIT_COLOR.fgMuted
+          })
+        }
+        .width(20)
+        .height(20)
+        .flexShrink(0)
+
+        Text($r('app.string.automations_section_history'))
+          .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
+          .layoutWeight(1)
+
+        Text($r('app.string.automations_history_count', this.row.historyCount))
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
+
+        OrbitIcon({
+          icon: this.row.historyExpanded
+            ? $r('app.media.ic_lucide_chevron_up')
+            : $r('app.media.ic_lucide_chevron_down'),
+          iconSize: 15,
+          iconColor: ORBIT_COLOR.fgFaint
+        })
+      }
+      .width('100%')
+      .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
+      .padding({
+        left: OrbitTokens.SPACE_LG,
+        right: OrbitTokens.SPACE_MD,
+        top: OrbitTokens.SPACE_SM,
+        bottom: OrbitTokens.SPACE_SM
+      })
+      .backgroundColor(ORBIT_COLOR.listCard)
+      .borderRadius(resolveAutomationCardRadius(this.row.cardPosition))
+      .border(resolveAutomationCardBorder(this.row.cardPosition))
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.onToggleExpand();
+      })
+    }
+    .width('100%')
+    .padding({ top: this.row.hasTopGap ? OrbitTokens.SPACE_SECTION : OrbitTokens.SPACE_SM })
+  }
+}
+
+@ComponentV2
+struct OrbitAutomationHistoryMoreRow {
+  @Param @Require row: OrbitAutomationListRow;
+  @Event onLoadMore: () => void = () => {};
+
+  build() {
+    Column({ space: 0 }) {
+      Row() {
+        Row()
+          .layoutWeight(1)
+          .height(OrbitTokens.HAIRLINE)
+          .backgroundColor(ORBIT_COLOR.hairline)
+      }
+      .width('100%')
+
+      Row() {
+        Text($r('app.string.automations_show_more_history', this.row.remainingCount))
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
+      }
+      .width('100%')
+      .height(OrbitTokens.HIT_COMPACT)
+      .justifyContent(FlexAlign.Center)
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.onLoadMore();
+      })
+    }
+    .width('100%')
+    .backgroundColor(ORBIT_COLOR.listCard)
+    .borderRadius(resolveAutomationCardRadius(this.row.cardPosition))
+    .border(resolveAutomationCardBorder(this.row.cardPosition))
+  }
+}
+
+@ComponentV2
+struct OrbitAutomationHostChip {
+  @Param @Require hostCard: HostCardDto;
+  @Param isSelected: boolean = false;
+  @Event onSelect: (hostId: string) => void = () => {};
+
+  build() {
+    Button({ type: ButtonType.Capsule, stateEffect: true }) {
+      Text(this.hostCard.display_name)
+        .attributeModifier(
+          orbitTextMeta(
+            this.isSelected ? ORBIT_COLOR.fgPrimary : ORBIT_COLOR.fgMuted,
+            this.isSelected ? FontWeight.Medium : FontWeight.Regular
+          )
+        )
+    }
+    .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+    .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
+    .backgroundColor(this.isSelected ? ORBIT_COLOR.accentPrimarySoft : ORBIT_COLOR.listCard)
+    .border({
+      width: this.isSelected ? 1 : OrbitTokens.HAIRLINE,
+      color: this.isSelected ? ORBIT_COLOR.borderStrong : ORBIT_COLOR.hairline
+    })
+    .accessibilityText(this.hostCard.display_name)
+    .onClick(() => {
+      this.onSelect(this.hostCard.host_id);
+    })
+  }
+}
+
+@ComponentV2
+struct OrbitAutomationFilterChip {
+  @Param @Require spec: OrbitAutomationFilterSpec;
+  @Param isSelected: boolean = false;
+  @Param badgeCount: number = 0;
+  @Event onSelect: (filterId: OrbitAutomationFilterId) => void = () => {};
+
+  build() {
+    Button({ type: ButtonType.Capsule, stateEffect: true }) {
+      Row({ space: 5 }) {
+        Text(this.spec.label)
+          .attributeModifier(
+            orbitTextMeta(
+              this.isSelected ? ORBIT_COLOR.fgPrimary : ORBIT_COLOR.fgMuted,
+              this.isSelected ? FontWeight.Medium : FontWeight.Regular
+            )
+          )
+        if (this.badgeCount > 0) {
+          Text(`${this.badgeCount}`)
+            .attributeModifier(
+              orbitTextMono(
+                this.isSelected ? ORBIT_COLOR.fgSecondary : ORBIT_COLOR.fgMuted,
+                FontWeight.Medium
+              )
+            )
+        }
+      }
+      .alignItems(VerticalAlign.Center)
+    }
+    .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+    .padding({ left: 12, right: 12 })
+    .backgroundColor(this.isSelected ? ORBIT_COLOR.listCard : Color.Transparent)
+    .border({
+      width: this.isSelected ? OrbitTokens.HAIRLINE : 0,
+      color: ORBIT_COLOR.hairline
+    })
+    .onClick(() => {
+      this.onSelect(this.spec.id);
+    })
+  }
+}
+
+@ComponentV2
+struct OrbitAutomationKindChip {
+  @Param @Require kindOption: OrbitAutomationKindOption;
+  @Param isSelected: boolean = false;
+  @Event onSelect: (kind: OrbitAutomationFormKind) => void = () => {};
+
+  build() {
+    Button({ type: ButtonType.Capsule, stateEffect: true }) {
+      Row({ space: 5 }) {
+        OrbitIcon({
+          icon: this.kindOption.icon,
+          iconSize: 13,
+          iconColor: this.isSelected ? ORBIT_COLOR.iconPrimary : ORBIT_COLOR.fgMuted
+        })
+        Text(this.kindOption.label)
+          .attributeModifier(
+            orbitTextMeta(
+              this.isSelected ? ORBIT_COLOR.fgPrimary : ORBIT_COLOR.fgMuted,
+              this.isSelected ? FontWeight.Medium : FontWeight.Regular
+            )
+          )
+      }
+      .alignItems(VerticalAlign.Center)
+    }
+    .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+    .padding({ left: 12, right: 12 })
+    .backgroundColor(this.isSelected ? ORBIT_COLOR.listCard : Color.Transparent)
+    .border({
+      width: this.isSelected ? OrbitTokens.HAIRLINE : 0,
+      color: ORBIT_COLOR.hairline
+    })
+    .onClick(() => {
+      this.onSelect(this.kindOption.kind);
+    })
+  }
+}
+
+@ComponentV2
+struct OrbitAutomationPresetChip {
+  @Param @Require chipLabel: ResourceStr;
+  @Param isSelected: boolean = false;
+  @Event onSelect: () => void = () => {};
+
+  build() {
+    Button({ type: ButtonType.Capsule, stateEffect: true }) {
+      Text(this.chipLabel)
+        .attributeModifier(
+          orbitTextMeta(
+            this.isSelected ? ORBIT_COLOR.fgPrimary : ORBIT_COLOR.fgSecondary,
+            this.isSelected ? FontWeight.Medium : FontWeight.Regular
+          )
+        )
+    }
+    .backgroundColor(this.isSelected ? ORBIT_COLOR.accentPrimarySoft : ORBIT_COLOR.subtleSurface)
+    .border({
+      width: this.isSelected ? 1 : OrbitTokens.HAIRLINE,
+      color: this.isSelected ? ORBIT_COLOR.borderStrong : Color.Transparent
+    })
+    .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
+    .padding({ left: 12, right: 12 })
+    .onClick(() => {
+      this.onSelect();
+    })
+  }
+}
+
 /**
  * Standalone Full-Screen Automations Page (mirroring `OrbitSettingsRoot` chrome & navigation).
  * - Presented via full-screen `bindContentCover` (`kind: 'automations'`), completely separated from
  *   the multi-tab workspace Side Panel drawer so no unrelated session tabs appear above it.
  * - Unified "All" landing view: surfaces live/armed work first, Apple Shortcuts–style schedule rows with
- *   1-tap Toggle switches, quick templates, and folded history so 80+ historical records stay calm.
+ *   1-tap Toggle switches, quick templates, and virtualized folded history (`Repeat.virtualScroll`).
+ * - Reliable pull-to-refresh via `OrbitPullRefreshController` decoupled from `HostDetailDto` push cache
+ *   syncs (eliminating the `HostChanged` -> `hostDetailRevision` -> `loadScopedAutomations` infinite loop).
  * - Full-screen in-page navigation (`list` -> `detail` / `create`) with native System Back unwind
  *   via `shellStore.setFullScreenSubpageBackHandler`.
  */
@@ -161,12 +1133,10 @@ export struct OrbitAutomationsPage {
   @Local private detailRef: OrbitAutomationDetailRef | null = null;
   @Local private createKind: OrbitAutomationFormKind = 'schedule';
   @Local private data: OrbitScopedAutomationsData = emptyAutomationsData();
-  @Local private loading: boolean = false;
   @Local private pullRefreshing: boolean = false;
   @Local private historyExpanded: boolean = false;
   @Local private historyVisibleLimit: number = HISTORY_PAGE_SIZE;
   @Local private detailScheduleRuns: ScheduleRunRecordDto[] = [];
-  @Local private clockNowMs: number = Date.now();
 
   // Schedule create draft
   @Local private draftSchedName: string = '';
@@ -203,16 +1173,23 @@ export struct OrbitAutomationsPage {
   @Local private submittingMonitor: boolean = false;
   @Local private submittingWorkflow: boolean = false;
 
+  private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
+  private pullRefreshSafetyTimerId: number = -1;
+  private pullRefreshMinTimerId: number = -1;
+  private pullRefreshCancelWait: (() => void) | null = null;
   private draftsByTargetKey: Map<string, OrbitAutomationDraftSnapshot> =
     new Map<string, OrbitAutomationDraftSnapshot>();
   private lastTargetKey: string = '';
+  private lastSyncedHostDetailRev: number = -1;
+  private lastDataFingerprint: string = '';
+  private rpcInFlightCount: number = 0;
+  private pendingScheduleRunsSync: boolean = false;
   private loadSeq: number = 0;
   private scheduleEditVersion: number = 0;
   private timerEditVersion: number = 0;
   private goalEditVersion: number = 0;
   private monitorEditVersion: number = 0;
   private workflowEditVersion: number = 0;
-  private clockTimerId: number = -1;
   private disposed: boolean = false;
 
   @Local private store: OrbitHarmonyStore = orbitRuntime();
@@ -225,6 +1202,88 @@ export struct OrbitAutomationsPage {
       return true;
     }
     return false;
+  };
+
+  private readonly handleOpenGoalDetail: (goalId: string) => void = (goalId: string): void => {
+    this.openDetail('goal', goalId);
+  };
+
+  private readonly handleOpenTimerDetail: (timerId: string) => void = (timerId: string): void => {
+    this.openDetail('timer', timerId);
+  };
+
+  private readonly handleOpenMonitorDetail: (monitorId: string) => void = (monitorId: string): void => {
+    this.openDetail('monitor', monitorId);
+  };
+
+  private readonly handleOpenWorkflowDetail: (runId: string) => void = (runId: string): void => {
+    this.openDetail('workflow', runId);
+  };
+
+  private readonly handleOpenScheduleDetail: (scheduleId: string) => void = (scheduleId: string): void => {
+    this.openDetail('schedule', scheduleId);
+  };
+
+  private readonly handleToggleSchedule: (scheduleId: string, nextActive: boolean) => void = (
+    scheduleId: string,
+    nextActive: boolean
+  ): void => {
+    if (nextActive) {
+      this.store.resumeScopedSchedule(this.resolvedHostId, scheduleId);
+    } else {
+      this.store.pauseScopedSchedule(this.resolvedHostId, scheduleId);
+    }
+  };
+
+  private readonly handleApplyTemplate: (tpl: OrbitAutomationTemplateSpec) => void = (
+    tpl: OrbitAutomationTemplateSpec
+  ): void => {
+    this.applyScheduleTemplate(tpl);
+  };
+
+  private readonly handleToggleHistory: () => void = (): void => {
+    this.store.triggerHapticPreset('selection');
+    OrbitTheme.animateDisclosure(
+      this.getUIContext(),
+      this.store.shellStore.reducedMotion,
+      (): void => {
+        this.historyExpanded = !this.historyExpanded;
+        if (!this.historyExpanded) {
+          this.historyVisibleLimit = HISTORY_PAGE_SIZE;
+        }
+      }
+    );
+  };
+
+  private readonly handleLoadMoreHistory: () => void = (): void => {
+    this.historyVisibleLimit += HISTORY_PAGE_SIZE;
+  };
+
+  private readonly handleSelectHost: (hostId: string) => void = (hostId: string): void => {
+    if (this.resolvedHostId !== hostId) {
+      this.targetHostId = hostId;
+      this.store.triggerHapticPreset('selection');
+    }
+  };
+
+  private readonly handleSelectFilter: (filterId: OrbitAutomationFilterId) => void = (
+    filterId: OrbitAutomationFilterId
+  ): void => {
+    if (this.activeFilter !== filterId) {
+      this.activeFilter = filterId;
+      this.historyExpanded = false;
+      this.historyVisibleLimit = HISTORY_PAGE_SIZE;
+      this.store.triggerHapticPreset('selection');
+    }
+  };
+
+  private readonly handleSelectCreateKind: (kind: OrbitAutomationFormKind) => void = (
+    kind: OrbitAutomationFormKind
+  ): void => {
+    if (this.createKind !== kind) {
+      this.createKind = kind;
+      this.store.triggerHapticPreset('selection');
+    }
   };
 
   @Computed
@@ -308,6 +1367,145 @@ export struct OrbitAutomationsPage {
     this.submittingWorkflow = this.store.isAutomationFormSubmitting(this.submitLockKey('workflow'));
   }
 
+  private applyAutomationsData(nextData: OrbitScopedAutomationsData): void {
+    const nextFp = computeAutomationsDataFingerprint(nextData);
+    if (nextFp === this.lastDataFingerprint) {
+      return;
+    }
+    this.lastDataFingerprint = nextFp;
+    this.data = nextData;
+  }
+
+  private hydrateFromHostDetailCache(hostId: string): void {
+    if (hostId.length === 0) {
+      this.lastSyncedHostDetailRev = -1;
+      this.applyAutomationsData(emptyAutomationsData());
+      return;
+    }
+    this.lastSyncedHostDetailRev = this.fleetStore.getHostDetailRevision(hostId);
+    const cached = this.store.getScopedHostDetail(hostId);
+    if (cached !== null) {
+      this.applyAutomationsData(extractAutomationsFromHostDetail(cached));
+    }
+  }
+
+  private clearPullRefreshTimers(): void {
+    if (this.pullRefreshSafetyTimerId !== -1) {
+      clearTimeout(this.pullRefreshSafetyTimerId);
+      this.pullRefreshSafetyTimerId = -1;
+    }
+    if (this.pullRefreshMinTimerId !== -1) {
+      clearTimeout(this.pullRefreshMinTimerId);
+      this.pullRefreshMinTimerId = -1;
+    }
+    if (this.pullRefreshCancelWait !== null) {
+      const cancel = this.pullRefreshCancelWait;
+      this.pullRefreshCancelWait = null;
+      cancel();
+    }
+  }
+
+  private cancelActivePullRefresh(nextScopeKey?: string): void {
+    this.clearPullRefreshTimers();
+    const scope = nextScopeKey !== undefined ? nextScopeKey : this.currentTargetKey();
+    this.pullRefreshCtrl.onScopeChanged(scope);
+    if (this.pullRefreshing) {
+      this.pullRefreshing = false;
+    }
+  }
+
+  private waitBoundedPullRefreshWork(work: Promise<void>): Promise<void> {
+    return new Promise<void>((resolve: () => void): void => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (this.pullRefreshSafetyTimerId !== -1) {
+          clearTimeout(this.pullRefreshSafetyTimerId);
+          this.pullRefreshSafetyTimerId = -1;
+        }
+        if (this.pullRefreshCancelWait === finish) {
+          this.pullRefreshCancelWait = null;
+        }
+        resolve();
+      };
+      this.pullRefreshCancelWait = finish;
+      this.pullRefreshSafetyTimerId = setTimeout((): void => {
+        this.pullRefreshSafetyTimerId = -1;
+        finish();
+      }, PULL_REFRESH_TIMEOUT_MS);
+      work.then(
+        (): void => {
+          finish();
+        },
+        (): void => {
+          finish();
+        }
+      );
+    });
+  }
+
+  private waitRemainingMinRefreshMs(startedAtMs: number): Promise<void> {
+    const elapsed = Date.now() - startedAtMs;
+    const remaining = MIN_PULL_REFRESH_MS - elapsed;
+    if (remaining <= 0 || this.disposed) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve: () => void): void => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (this.pullRefreshMinTimerId !== -1) {
+          clearTimeout(this.pullRefreshMinTimerId);
+          this.pullRefreshMinTimerId = -1;
+        }
+        if (this.pullRefreshCancelWait === finish) {
+          this.pullRefreshCancelWait = null;
+        }
+        resolve();
+      };
+      this.pullRefreshCancelWait = finish;
+      this.pullRefreshMinTimerId = setTimeout((): void => {
+        this.pullRefreshMinTimerId = -1;
+        finish();
+      }, remaining);
+    });
+  }
+
+  private handlePullRefresh(): void {
+    const host = this.resolvedHostId;
+    const targetKey = this.currentTargetKey();
+    this.store.triggerHapticPreset('selection');
+    if (this.pullRefreshCtrl.isRefreshing && targetKey === this.lastTargetKey) {
+      // Active run for this scope is already in flight and owns settling `pullRefreshing = false`.
+      return;
+    }
+    const startedAtMs = Date.now();
+    void this.pullRefreshCtrl.run(
+      targetKey,
+      async (): Promise<void> => {
+        if (host.length === 0) {
+          this.applyAutomationsData(emptyAutomationsData());
+        } else {
+          // Trigger HostDetail reload in parallel so Schedules also refresh alongside the 4 RPC lists.
+          this.store.reloadHostAsync(host, false);
+          await this.waitBoundedPullRefreshWork(this.refreshFromRpc(true));
+        }
+        await this.waitRemainingMinRefreshMs(startedAtMs);
+      },
+      (refreshing: boolean): void => {
+        if (!this.disposed) {
+          this.pullRefreshing = refreshing;
+        }
+      }
+    );
+  }
+
   private captureDraftSnapshot(): OrbitAutomationDraftSnapshot {
     return {
       scheduleEditVersion: this.scheduleEditVersion,
@@ -385,9 +1583,12 @@ export struct OrbitAutomationsPage {
     }
     this.lastTargetKey = nextKey;
     this.loadSeq += 1;
+    this.rpcInFlightCount = 0;
+    this.pendingScheduleRunsSync = false;
+    this.lastSyncedHostDetailRev = -1;
+    this.lastDataFingerprint = '';
+    this.cancelActivePullRefresh(nextKey);
     this.data = emptyAutomationsData();
-    this.loading = false;
-    this.pullRefreshing = false;
     this.viewMode = 'list';
     this.detailRef = null;
     this.detailScheduleRuns = [];
@@ -400,38 +1601,6 @@ export struct OrbitAutomationsPage {
       this.applyDraftSnapshot(defaultAutomationDraftSnapshot());
     }
     this.syncSubmittingFlagsForCurrentTarget();
-    this.syncCountdownClock();
-  }
-
-  private syncCountdownClock(): void {
-    let hasArmed = false;
-    for (let i = 0; i < this.data.timers.length; i++) {
-      if (isTimerArmed(this.data.timers[i])) {
-        hasArmed = true;
-        break;
-      }
-    }
-    if (hasArmed && !this.disposed) {
-      if (this.clockTimerId === -1) {
-        this.clockNowMs = Date.now();
-        this.clockTimerId = setInterval(() => {
-          if (this.disposed) {
-            this.stopCountdownClock();
-            return;
-          }
-          this.clockNowMs = Date.now();
-        }, 1000);
-      }
-    } else {
-      this.stopCountdownClock();
-    }
-  }
-
-  private stopCountdownClock(): void {
-    if (this.clockTimerId !== -1) {
-      clearInterval(this.clockTimerId);
-      this.clockTimerId = -1;
-    }
   }
 
   aboutToAppear(): void {
@@ -451,13 +1620,18 @@ export struct OrbitAutomationsPage {
     }
     this.syncSubmittingFlagsForCurrentTarget();
     this.store.shellStore.setFullScreenSubpageBackHandler(this.subpageBackHandler);
-    void this.refresh();
+    this.hydrateFromHostDetailCache(this.resolvedHostId);
+    void this.refreshFromRpc(false);
   }
 
   aboutToDisappear(): void {
     this.disposed = true;
     this.loadSeq += 1;
-    this.stopCountdownClock();
+    this.rpcInFlightCount = 0;
+    this.pendingScheduleRunsSync = false;
+    this.clearPullRefreshTimers();
+    this.pullRefreshCtrl.unmount();
+    this.pullRefreshing = false;
     this.store.shellStore.clearFullScreenSubpageBackHandler(this.subpageBackHandler);
     this.scheduleEditVersion += 1;
     this.timerEditVersion += 1;
@@ -466,50 +1640,104 @@ export struct OrbitAutomationsPage {
     this.workflowEditVersion += 1;
   }
 
-  @Monitor('targetHostId', 'initialHostId', 'store.panelDataRevision', 'store.automationSubmitRevision', 'fleetStore.hostDetailRevision')
-  onScopeOrDataChanged(_mon: IMonitor): void {
+  @Monitor('targetHostId', 'initialHostId')
+  onTargetHostChanged(_mon: IMonitor): void {
     const nextKey = this.currentTargetKey();
-    if (nextKey !== this.lastTargetKey) {
-      this.switchTargetState(this.lastTargetKey, nextKey);
-      void this.refresh();
+    if (nextKey === this.lastTargetKey) {
       return;
     }
-    this.syncSubmittingFlagsForCurrentTarget();
-    void this.refresh();
+    this.switchTargetState(this.lastTargetKey, nextKey);
+    this.hydrateFromHostDetailCache(this.resolvedHostId);
+    void this.refreshFromRpc(false);
   }
 
-  private async refresh(isManual: boolean = false): Promise<void> {
+  @Monitor('store.automationSubmitRevision')
+  onAutomationSubmitRevisionChanged(_mon: IMonitor): void {
+    this.syncSubmittingFlagsForCurrentTarget();
+  }
+
+  /**
+   * Syncs live automation pushes (`SchedulesSnapshot`, `ScheduleUpdated`, `ConditionalTimerEvent`,
+   * `GoalRunEvent`, `MonitorWatchEvent`, `WorkflowRunEvent`) directly from the cached `HostDetailDto`
+   * WITHOUT issuing new `loadScopedAutomations` RPCs — breaking the self-triggering `HostChanged`
+   * feedback loop that previously starved `loadSeq` and trapped pull-to-refresh permanently.
+   */
+  @Monitor('fleetStore.hostDetailRevision')
+  onHostDetailRevisionChanged(_mon: IMonitor): void {
+    if (this.disposed) {
+      return;
+    }
+    const host = this.resolvedHostId;
+    if (host.length === 0) {
+      return;
+    }
+    const hostRev = this.fleetStore.getHostDetailRevision(host);
+    if (hostRev === this.lastSyncedHostDetailRev) {
+      return;
+    }
+    this.lastSyncedHostDetailRev = hostRev;
+    const detail = this.store.getScopedHostDetail(host);
+    if (detail === null) {
+      return;
+    }
+    if (this.rpcInFlightCount > 0) {
+      // While our own RPC batch is still resolving, only merge authoritative schedules from HostDetail
+      // so intermediate HostChanged snapshots never flash stale partial arrays.
+      const nextSchedules: ScheduleSpecDto[] = detail.schedules !== undefined ? detail.schedules : [];
+      this.applyAutomationsData({
+        schedules: nextSchedules,
+        timers: this.data.timers,
+        goals: this.data.goals,
+        monitors: this.data.monitors,
+        workflows: this.data.workflows
+      });
+    } else {
+      this.applyAutomationsData(extractAutomationsFromHostDetail(detail));
+    }
+    if (
+      this.pendingScheduleRunsSync &&
+      this.viewMode === 'detail' &&
+      this.detailRef !== null &&
+      this.detailRef.kind === 'schedule'
+    ) {
+      // Strictly one-shot follow-up read so ScheduleRunsSnapshot cannot trigger a fetch loop.
+      this.pendingScheduleRunsSync = false;
+      this.detailScheduleRuns = this.store.loadScopedScheduleRuns(host, this.detailRef.id, false);
+    }
+  }
+
+  private async refreshFromRpc(refreshHostDetail: boolean): Promise<void> {
     const host = this.resolvedHostId;
     const targetKey = this.currentTargetKey();
     this.loadSeq += 1;
     const seq = this.loadSeq;
     if (host.length === 0) {
-      this.data = emptyAutomationsData();
-      this.loading = false;
-      this.pullRefreshing = false;
-      this.syncCountdownClock();
+      this.applyAutomationsData(emptyAutomationsData());
       return;
     }
-    this.loading = true;
-    if (isManual) {
-      this.pullRefreshing = true;
-    }
+    this.rpcInFlightCount += 1;
     try {
-      const loaded = await this.store.loadScopedAutomations(host, isManual);
+      const loaded = await this.store.loadScopedAutomations(host, refreshHostDetail);
       if (!this.disposed && seq === this.loadSeq && targetKey === this.currentTargetKey()) {
-        this.data = loaded;
-        this.loading = false;
-        this.pullRefreshing = false;
-        this.clockNowMs = Date.now();
-        this.syncCountdownClock();
-        if (this.viewMode === 'detail' && this.detailRef !== null && this.detailRef.kind === 'schedule') {
-          this.detailScheduleRuns = this.store.loadScopedScheduleRuns(this.resolvedHostId, this.detailRef.id);
-        }
+        const latestDetail = this.store.getScopedHostDetail(host);
+        const schedules: ScheduleSpecDto[] =
+          latestDetail !== null && latestDetail.schedules !== undefined
+            ? latestDetail.schedules
+            : loaded.schedules;
+        this.applyAutomationsData({
+          schedules: schedules,
+          timers: loaded.timers,
+          goals: loaded.goals,
+          monitors: loaded.monitors,
+          workflows: loaded.workflows
+        });
+        this.lastSyncedHostDetailRev = this.fleetStore.getHostDetailRevision(host);
       }
     } catch (_err) {
-      if (!this.disposed && seq === this.loadSeq) {
-        this.loading = false;
-        this.pullRefreshing = false;
+      // Errors are logged by OrbitHarmonyStore; retain existing cached snapshot.
+    } finally {
+      if (this.rpcInFlightCount > 0) {
+        this.rpcInFlightCount -= 1;
       }
     }
   }
@@ -520,12 +1748,105 @@ export struct OrbitAutomationsPage {
   }
 
   @Computed
+  get listRows(): OrbitAutomationListRow[] {
+    return buildAutomationListRows(
+      this.projection,
+      this.activeFilter,
+      this.historyExpanded,
+      this.historyVisibleLimit
+    );
+  }
+
+  @Computed
+  get activeDetail(): OrbitAutomationResolvedDetail {
+    if (this.detailRef === null) {
+      return EMPTY_RESOLVED_DETAIL;
+    }
+    const kind = this.detailRef.kind;
+    const targetId = this.detailRef.id;
+    if (kind === 'schedule') {
+      for (let i = 0; i < this.data.schedules.length; i++) {
+        if (this.data.schedules[i].schedule_id === targetId) {
+          return {
+            detailKind: 'schedule',
+            schedule: this.data.schedules[i],
+            goal: null,
+            timer: null,
+            monitor: null,
+            workflow: null
+          };
+        }
+      }
+      return EMPTY_RESOLVED_DETAIL;
+    }
+    if (kind === 'goal') {
+      for (let i = 0; i < this.data.goals.length; i++) {
+        if (this.data.goals[i].goal_id === targetId) {
+          return {
+            detailKind: 'goal',
+            schedule: null,
+            goal: this.data.goals[i],
+            timer: null,
+            monitor: null,
+            workflow: null
+          };
+        }
+      }
+      return EMPTY_RESOLVED_DETAIL;
+    }
+    if (kind === 'timer') {
+      for (let i = 0; i < this.data.timers.length; i++) {
+        if (this.data.timers[i].timer_id === targetId) {
+          return {
+            detailKind: 'timer',
+            schedule: null,
+            goal: null,
+            timer: this.data.timers[i],
+            monitor: null,
+            workflow: null
+          };
+        }
+      }
+      return EMPTY_RESOLVED_DETAIL;
+    }
+    if (kind === 'monitor') {
+      for (let i = 0; i < this.data.monitors.length; i++) {
+        if (this.data.monitors[i].monitor_id === targetId) {
+          return {
+            detailKind: 'monitor',
+            schedule: null,
+            goal: null,
+            timer: null,
+            monitor: this.data.monitors[i],
+            workflow: null
+          };
+        }
+      }
+      return EMPTY_RESOLVED_DETAIL;
+    }
+    for (let i = 0; i < this.data.workflows.length; i++) {
+      if (this.data.workflows[i].run_id === targetId) {
+        return {
+          detailKind: 'workflow',
+          schedule: null,
+          goal: null,
+          timer: null,
+          monitor: null,
+          workflow: this.data.workflows[i]
+        };
+      }
+    }
+    return EMPTY_RESOLVED_DETAIL;
+  }
+
+  @Computed
   get hasSessionContext(): boolean {
     return this.resolvedAgentId !== null && this.resolvedAgentId.trim().length > 0;
   }
 
   private returnToList(): void {
     dismissHarmonyKeyboard(this.getUIContext());
+    this.pendingScheduleRunsSync = false;
     OrbitTheme.animateDisclosure(
       this.getUIContext(),
       this.store.shellStore.reducedMotion,
@@ -538,9 +1859,12 @@ export struct OrbitAutomationsPage {
 
   private openDetail(kind: OrbitAutomationFormKind, id: string): void {
     dismissHarmonyKeyboard(this.getUIContext());
+    this.cancelActivePullRefresh();
     if (kind === 'schedule') {
+      this.pendingScheduleRunsSync = true;
       this.detailScheduleRuns = this.store.loadScopedScheduleRuns(this.resolvedHostId, id);
     } else {
+      this.pendingScheduleRunsSync = false;
       this.detailScheduleRuns = [];
     }
     this.store.triggerHapticPreset('selection');
@@ -556,6 +1880,7 @@ export struct OrbitAutomationsPage {
 
   private openCreate(preferredKind?: OrbitAutomationFormKind): void {
     dismissHarmonyKeyboard(this.getUIContext());
+    this.cancelActivePullRefresh();
     const targetKind: OrbitAutomationFormKind = preferredKind !== undefined
       ? preferredKind
       : defaultFormKindForFilter(this.activeFilter);
@@ -579,66 +1904,6 @@ export struct OrbitAutomationsPage {
     this.draftSchedPrompt = resolvedPrompt;
     this.markFormEdited('schedule');
     this.openCreate('schedule');
-  }
-
-  private findDetailSchedule(): ScheduleSpecDto | null {
-    if (this.detailRef === null || this.detailRef.kind !== 'schedule') {
-      return null;
-    }
-    for (let i = 0; i < this.data.schedules.length; i++) {
-      if (this.data.schedules[i].schedule_id === this.detailRef.id) {
-        return this.data.schedules[i];
-      }
-    }
-    return null;
-  }
-
-  private findDetailTimer(): ConditionalTimerRecordDto | null {
-    if (this.detailRef === null || this.detailRef.kind !== 'timer') {
-      return null;
-    }
-    for (let i = 0; i < this.data.timers.length; i++) {
-      if (this.data.timers[i].timer_id === this.detailRef.id) {
-        return this.data.timers[i];
-      }
-    }
-    return null;
-  }
-
-  private findDetailGoal(): GoalRunRecordDto | null {
-    if (this.detailRef === null || this.detailRef.kind !== 'goal') {
-      return null;
-    }
-    for (let i = 0; i < this.data.goals.length; i++) {
-      if (this.data.goals[i].goal_id === this.detailRef.id) {
-        return this.data.goals[i];
-      }
-    }
-    return null;
-  }
-
-  private findDetailMonitor(): MonitorWatchRecordDto | null {
-    if (this.detailRef === null || this.detailRef.kind !== 'monitor') {
-      return null;
-    }
-    for (let i = 0; i < this.data.monitors.length; i++) {
-      if (this.data.monitors[i].monitor_id === this.detailRef.id) {
-        return this.data.monitors[i];
-      }
-    }
-    return null;
-  }
-
-  private findDetailWorkflow(): WorkflowRunRecordDto | null {
-    if (this.detailRef === null || this.detailRef.kind !== 'workflow') {
-      return null;
-    }
-    for (let i = 0; i < this.data.workflows.length; i++) {
-      if (this.data.workflows[i].run_id === this.detailRef.id) {
-        return this.data.workflows[i];
-      }
-    }
-    return null;
   }
 
   private submitScheduleCreate(): void {
@@ -668,7 +1933,6 @@ export struct OrbitAutomationsPage {
         this.draftSchedCustomCronMode = false;
         this.markFormEdited('schedule');
         this.returnToList();
-        void this.refresh();
       } else {
         const saved = this.draftsByTargetKey.get(targetKey);
         if (saved !== undefined && saved.scheduleEditVersion === submitVersion) {
@@ -720,7 +1984,7 @@ export struct OrbitAutomationsPage {
         this.draftTimerPrompt = '';
         this.markFormEdited('timer');
         this.returnToList();
-        void this.refresh();
+        void this.refreshFromRpc(false);
       } else {
         const saved = this.draftsByTargetKey.get(targetKey);
         if (saved !== undefined && saved.timerEditVersion === submitVersion) {
@@ -771,7 +2035,7 @@ export struct OrbitAutomationsPage {
         this.draftGoalVerifyCmd = '';
         this.markFormEdited('goal');
         this.returnToList();
-        void this.refresh();
+        void this.refreshFromRpc(false);
       } else {
         const saved = this.draftsByTargetKey.get(targetKey);
         if (saved !== undefined && saved.goalEditVersion === submitVersion) {
@@ -815,7 +2079,7 @@ export struct OrbitAutomationsPage {
         this.draftMonitorPattern = '';
         this.markFormEdited('monitor');
         this.returnToList();
-        void this.refresh();
+        void this.refreshFromRpc(false);
       } else {
         const saved = this.draftsByTargetKey.get(targetKey);
         if (saved !== undefined && saved.monitorEditVersion === submitVersion) {
@@ -857,7 +2121,7 @@ export struct OrbitAutomationsPage {
         this.draftWorkflowPrompt = '';
         this.markFormEdited('workflow');
         this.returnToList();
-        void this.refresh();
+        void this.refreshFromRpc(false);
       } else {
         const saved = this.draftsByTargetKey.get(targetKey);
         if (saved !== undefined && saved.workflowEditVersion === submitVersion) {
@@ -904,123 +2168,18 @@ export struct OrbitAutomationsPage {
     return this.submittingWorkflow;
   }
 
-  private statusDotColor(status: string): ResourceColor {
-    const clean = status.trim().toLowerCase();
-    if (clean === 'running' || clean === 'verifying' || clean === 'active' || clean === 'succeeded' || clean === 'fired' || clean === 'triggered') {
-      return this.store.palette.statusDirect;
+  private isCronPresetSelected(presetExpr: string): boolean {
+    if (presetExpr === ORBIT_AUTOMATION_CUSTOM_CRON) {
+      return this.draftSchedCustomCronMode;
     }
-    if (clean === 'armed' || clean === 'paused' || clean === 'partial_failure' || clean === 'pending') {
-      return this.store.palette.statusWarning;
-    }
-    if (clean === 'failed' || clean === 'error') {
-      return this.store.palette.statusDanger;
-    }
-    return this.store.palette.fgFaint;
+    return !this.draftSchedCustomCronMode && this.draftSchedCron.trim() === presetExpr;
   }
 
-  private statusTextColor(status: string): ResourceColor {
-    const clean = status.trim().toLowerCase();
-    if (clean === 'running' || clean === 'verifying' || clean === 'active' || clean === 'succeeded' || clean === 'fired' || clean === 'triggered') {
-      return this.store.palette.statusDirect;
+  private isTimerPresetSelected(presetSeconds: number): boolean {
+    if (presetSeconds === 0) {
+      return this.draftTimerCustomMode;
     }
-    if (clean === 'armed' || clean === 'paused' || clean === 'partial_failure') {
-      return this.store.palette.statusWarning;
-    }
-    if (clean === 'failed' || clean === 'error') {
-      return this.store.palette.statusDanger;
-    }
-    return this.store.palette.fgMuted;
-  }
-
-  private statusLabelResource(raw: string): ResourceStr {
-    const clean = raw.trim().toLowerCase();
-    if (clean === 'active') {
-      return $r('app.string.automations_status_active');
-    }
-    if (clean === 'paused') {
-      return $r('app.string.automations_status_paused');
-    }
-    if (clean === 'running') {
-      return $r('app.string.automations_status_running');
-    }
-    if (clean === 'verifying') {
-      return $r('app.string.automations_status_verifying');
-    }
-    if (clean === 'armed') {
-      return $r('app.string.automations_status_armed');
-    }
-    if (clean === 'succeeded') {
-      return $r('app.string.automations_status_succeeded');
-    }
-    if (clean === 'fired' || clean === 'triggered') {
-      return $r('app.string.automations_status_triggered');
-    }
-    if (clean === 'failed' || clean === 'error') {
-      return $r('app.string.automations_status_failed');
-    }
-    if (clean === 'canceled' || clean === 'cancelled' || clean === 'canceled_early' || clean === 'canceled_manual') {
-      return $r('app.string.automations_status_canceled');
-    }
-    if (clean === 'pending') {
-      return $r('app.string.automations_status_pending');
-    }
-    if (clean === 'stopped') {
-      return $r('app.string.automations_status_stopped');
-    }
-    return $r('app.string.automations_status_unknown');
-  }
-
-  private monitorKindIcon(mon: MonitorWatchRecordDto): Resource {
-    if (mon.kind.kind === 'http_health') {
-      return $r('app.media.ic_lucide_globe');
-    }
-    if (mon.kind.kind === 'log_file_tail') {
-      return $r('app.media.ic_lucide_scroll_text');
-    }
-    return $r('app.media.ic_lucide_terminal');
-  }
-
-  private monitorKindLabel(kindSlug: string): ResourceStr {
-    if (kindSlug === 'http_health') {
-      return 'HTTP';
-    }
-    if (kindSlug === 'log_file_tail') {
-      return $r('app.string.automations_monitor_kind_log');
-    }
-    return $r('app.string.automations_monitor_kind_cmd');
-  }
-
-  private timerConditionLabel(timer: ConditionalTimerRecordDto): ResourceStr {
-    const kind = timer.condition.kind.trim().toLowerCase();
-    if (kind === 'never') {
-      return $r('app.string.automations_timer_unconditional');
-    }
-    if (kind === 'any_message') {
-      return $r('app.string.automations_timer_cancel_on_reply');
-    }
-    return formatTimerConditionLabel(timer.condition);
-  }
-
-  private timerResolvedReasonLabel(raw: string): ResourceStr {
-    const lower = raw.trim().toLowerCase();
-    if (lower === 'timer elapsed' || lower === 'elapsed' || lower === 'fired') {
-      return $r('app.string.automations_timer_reason_elapsed');
-    }
-    if (lower.includes('manual') || lower.includes('user')) {
-      return $r('app.string.automations_timer_reason_manual');
-    }
-    if (lower.includes('message') || lower.includes('reply')) {
-      return $r('app.string.automations_timer_reason_message');
-    }
-    return raw;
-  }
-
-  private formatDurationHuman(totalSeconds: number): ResourceStr {
-    const clean = Math.max(0, Math.round(totalSeconds));
-    if (clean >= 60 && clean % 60 === 0) {
-      return $r('app.string.automations_duration_mins', Math.floor(clean / 60));
-    }
-    return $r('app.string.automations_duration_secs', clean);
+    return !this.draftTimerCustomMode && this.draftTimerSecs.trim() === `${presetSeconds}`;
   }
 
   private confirmDeleteSchedule(sched: ScheduleSpecDto): void {
@@ -1033,29 +2192,20 @@ export struct OrbitAutomationsPage {
       autoCancel: true,
       primaryButton: {
         value: $r('app.string.action_cancel'),
-        fontColor: this.store.palette.fgSecondary,
+        fontColor: ORBIT_COLOR.fgSecondary,
         action: () => {}
       },
       secondaryButton: {
         value: $r('app.string.action_delete'),
-        fontColor: this.store.palette.statusDanger,
+        fontColor: ORBIT_COLOR.statusDanger,
         action: () => {
           this.store.deleteScopedSchedule(hostId, schedId);
           if (this.viewMode === 'detail' && this.detailRef !== null && this.detailRef.id === schedId) {
             this.returnToList();
           }
-          void this.refresh();
         }
       }
     });
-  }
-
-  private visibleHistorySlice(): OrbitAutomationProjectedRow[] {
-    const allHist = this.projection.historyItems;
-    if (allHist.length <= this.historyVisibleLimit) {
-      return allHist;
-    }
-    return allHist.slice(0, this.historyVisibleLimit);
   }
 
   // ---------------------------------------------------------------------------
@@ -1064,11 +2214,14 @@ export struct OrbitAutomationsPage {
 
   @Builder
   private renderInsetDivider(indentLeft: number = 48) {
-    Row()
-      .width('100%')
-      .height(OrbitTokens.HAIRLINE)
-      .backgroundColor(this.store.palette.hairline)
-      .margin({ left: indentLeft })
+    Row() {
+      Row()
+        .layoutWeight(1)
+        .height(OrbitTokens.HAIRLINE)
+        .backgroundColor(ORBIT_COLOR.hairline)
+    }
+    .width('100%')
+    .padding({ left: indentLeft })
   }
 
   @Builder
@@ -1078,21 +2231,21 @@ export struct OrbitAutomationsPage {
         OrbitIcon({
           icon: $r('app.media.ic_lucide_chevron_left'),
           iconSize: 18,
-          iconColor: this.store.palette.iconPrimary
+          iconColor: ORBIT_COLOR.iconPrimary
         })
       }
       .width(OrbitTokens.HIT_COMPACT)
       .height(OrbitTokens.HIT_COMPACT)
       .padding(0)
-      .backgroundColor(this.store.palette.listCard)
-      .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+      .backgroundColor(ORBIT_COLOR.listCard)
+      .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
       .accessibilityText($r('app.string.automations_detail_back'))
       .onClick(() => {
         this.returnToList();
       })
 
       Text(titleRes)
-        .attributeModifier(orbitTextTitle(this.store.palette.fgPrimary))
+        .attributeModifier(orbitTextTitle(ORBIT_COLOR.fgPrimary))
         .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1104,14 +2257,16 @@ export struct OrbitAutomationsPage {
             .width(OrbitTokens.DOT_SIZE)
             .height(OrbitTokens.DOT_SIZE)
             .borderRadius(3)
-            .backgroundColor(this.statusDotColor(trailingStatus))
-          Text(this.statusLabelResource(trailingStatus))
-            .attributeModifier(orbitTextMeta(this.statusTextColor(trailingStatus), FontWeight.Medium))
+            .backgroundColor(resolveAutomationStatusDotColor(trailingStatus))
+          Text(resolveAutomationStatusLabel(trailingStatus))
+            .attributeModifier(
+              orbitTextMeta(resolveAutomationStatusTextColor(trailingStatus), FontWeight.Medium)
+            )
         }
         .padding({ left: 10, right: 10, top: 5, bottom: 5 })
-        .backgroundColor(this.store.palette.listCard)
+        .backgroundColor(ORBIT_COLOR.listCard)
         .borderRadius(OrbitTokens.RADIUS_MD)
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
         .flexShrink(0)
       }
     }
@@ -1137,14 +2292,14 @@ export struct OrbitAutomationsPage {
         OrbitIcon({
           icon: $r('app.media.ic_lucide_chevron_left'),
           iconSize: 18,
-          iconColor: this.store.palette.iconPrimary
+          iconColor: ORBIT_COLOR.iconPrimary
         })
       }
       .width(OrbitTokens.HIT_COMPACT)
       .height(OrbitTokens.HIT_COMPACT)
       .padding(0)
-      .backgroundColor(this.store.palette.listCard)
-      .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+      .backgroundColor(ORBIT_COLOR.listCard)
+      .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
       .accessibilityText($r('app.string.action_close'))
       .onClick(() => {
         dismissHarmonyKeyboard(this.getUIContext());
@@ -1153,7 +2308,7 @@ export struct OrbitAutomationsPage {
       })
 
       Text($r('app.string.automations_title'))
-        .attributeModifier(orbitTextTitle(this.store.palette.fgPrimary))
+        .attributeModifier(orbitTextTitle(ORBIT_COLOR.fgPrimary))
         .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -1164,16 +2319,16 @@ export struct OrbitAutomationsPage {
           OrbitIcon({
             icon: $r('app.media.ic_lucide_plus'),
             iconSize: 13,
-            iconColor: this.store.palette.onAccent
+            iconColor: ORBIT_COLOR.onAccent
           })
           Text($r('app.string.automations_action_new'))
-            .attributeModifier(orbitTextMeta(this.store.palette.onAccent, FontWeight.Medium))
+            .attributeModifier(orbitTextMeta(ORBIT_COLOR.onAccent, FontWeight.Medium))
         }
         .alignItems(VerticalAlign.Center)
       }
       .height(OrbitTokens.CONTROL_SM)
       .padding({ left: 12, right: 14 })
-      .backgroundColor(this.store.palette.accentPrimaryFill)
+      .backgroundColor(ORBIT_COLOR.accentPrimaryFill)
       .onClick(() => {
         this.openCreate();
       })
@@ -1195,43 +2350,15 @@ export struct OrbitAutomationsPage {
       Stack({ alignContent: Alignment.End }) {
         Scroll() {
           Row({ space: OrbitTokens.SPACE_XS }) {
-            ForEach(
-              this.store.hosts,
-              (host: HostCardDto) => {
-                Button({ type: ButtonType.Capsule, stateEffect: true }) {
-                  Text(host.display_name)
-                    .attributeModifier(
-                      orbitTextMeta(
-                        this.resolvedHostId === host.host_id
-                          ? this.store.palette.fgPrimary
-                          : this.store.palette.fgMuted,
-                        this.resolvedHostId === host.host_id ? FontWeight.Medium : FontWeight.Regular
-                      )
-                    )
-                }
-                .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
-                .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-                .backgroundColor(
-                  this.resolvedHostId === host.host_id
-                    ? this.store.palette.accentPrimarySoft
-                    : this.store.palette.listCard
-                )
-                .border({
-                  width: this.resolvedHostId === host.host_id ? 1 : OrbitTokens.HAIRLINE,
-                  color: this.resolvedHostId === host.host_id
-                    ? this.store.palette.borderStrong
-                    : this.store.palette.hairline
+            Repeat<HostCardDto>(this.store.hosts)
+              .each((ri: RepeatItem<HostCardDto>) => {
+                OrbitAutomationHostChip({
+                  hostCard: ri.item,
+                  isSelected: this.resolvedHostId === ri.item.host_id,
+                  onSelect: this.handleSelectHost
                 })
-                .accessibilityText(host.display_name)
-                .onClick(() => {
-                  if (this.resolvedHostId !== host.host_id) {
-                    this.targetHostId = host.host_id;
-                    this.store.triggerHapticPreset('selection');
-                  }
-                })
-              },
-              (host: HostCardDto): string => `auhost_${host.host_id}_${this.resolvedHostId === host.host_id ? 1 : 0}`
-            )
+              })
+              .key((host: HostCardDto): string => `auhost_${host.host_id}`)
           }
           .padding({
             left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
@@ -1251,7 +2378,7 @@ export struct OrbitAutomationsPage {
             angle: 90,
             colors: [
               [$r('app.color.orbit_surface_grouped_transparent'), 0.0],
-              [this.store.palette.groupedCanvas, 1.0]
+              [ORBIT_COLOR.groupedCanvas, 1.0]
             ]
           })
       }
@@ -1265,57 +2392,16 @@ export struct OrbitAutomationsPage {
     Stack({ alignContent: Alignment.End }) {
       Scroll() {
         Row({ space: 6 }) {
-          ForEach(
-            ORBIT_AUTOMATION_FILTERS,
-            (fSpec: OrbitAutomationFilterSpec) => {
-              Button({ type: ButtonType.Capsule, stateEffect: true }) {
-                Row({ space: 5 }) {
-                  Text(fSpec.label)
-                    .attributeModifier(
-                      orbitTextMeta(
-                        this.activeFilter === fSpec.id
-                          ? this.store.palette.fgPrimary
-                          : this.store.palette.fgMuted,
-                        this.activeFilter === fSpec.id ? FontWeight.Medium : FontWeight.Regular
-                      )
-                    )
-                  if (filterBadgeCount(this.projection, fSpec.id) > 0) {
-                    Text(`${filterBadgeCount(this.projection, fSpec.id)}`)
-                      .attributeModifier(
-                        orbitTextMono(
-                          this.activeFilter === fSpec.id
-                            ? this.store.palette.fgSecondary
-                            : this.store.palette.fgMuted,
-                          FontWeight.Medium
-                        )
-                      )
-                  }
-                }
-                .alignItems(VerticalAlign.Center)
-              }
-              .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
-              .padding({ left: 12, right: 12 })
-              .backgroundColor(
-                this.activeFilter === fSpec.id
-                  ? this.store.palette.listCard
-                  : Color.Transparent
-              )
-              .border({
-                width: this.activeFilter === fSpec.id ? OrbitTokens.HAIRLINE : 0,
-                color: this.store.palette.hairline
+          Repeat<OrbitAutomationFilterSpec>(ORBIT_AUTOMATION_FILTERS)
+            .each((ri: RepeatItem<OrbitAutomationFilterSpec>) => {
+              OrbitAutomationFilterChip({
+                spec: ri.item,
+                isSelected: this.activeFilter === ri.item.id,
+                badgeCount: filterBadgeCount(this.projection, ri.item.id),
+                onSelect: this.handleSelectFilter
               })
-              .onClick(() => {
-                if (this.activeFilter !== fSpec.id) {
-                  this.activeFilter = fSpec.id;
-                  this.historyExpanded = false;
-                  this.historyVisibleLimit = HISTORY_PAGE_SIZE;
-                  this.store.triggerHapticPreset('selection');
-                }
-              })
-            },
-            (fSpec: OrbitAutomationFilterSpec): string =>
-              `af_${fSpec.id}_${this.activeFilter === fSpec.id ? 1 : 0}_${filterBadgeCount(this.projection, fSpec.id)}`
-          )
+            })
+            .key((fSpec: OrbitAutomationFilterSpec): string => `af_${fSpec.id}`)
         }
         .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_XL })
       }
@@ -1332,7 +2418,7 @@ export struct OrbitAutomationsPage {
           angle: 90,
           colors: [
             [$r('app.color.orbit_surface_grouped_transparent'), 0.0],
-            [this.store.palette.groupedCanvas, 1.0]
+            [ORBIT_COLOR.groupedCanvas, 1.0]
           ]
         })
     }
@@ -1341,766 +2427,122 @@ export struct OrbitAutomationsPage {
   }
 
   // ---------------------------------------------------------------------------
-  // LIST MODE — Strict 2-Line Grouped Inset Rows
+  // LIST MODE — True Virtualized Flat List (`Repeat.virtualScroll` + `.cachedCount(6)`)
   // ---------------------------------------------------------------------------
-
-  @Builder
-  private renderProjectedRow(item: OrbitAutomationProjectedRow, dimmed: boolean) {
-    if (item.kind === 'goal' && item.goal !== undefined) {
-      this.renderGoalRow(item.goal, dimmed)
-    } else if (item.kind === 'timer' && item.timer !== undefined) {
-      this.renderTimerRow(item.timer, dimmed)
-    } else if (item.kind === 'monitor' && item.monitor !== undefined) {
-      this.renderMonitorRow(item.monitor, dimmed)
-    } else if (item.kind === 'workflow' && item.workflow !== undefined) {
-      this.renderWorkflowRow(item.workflow, dimmed)
-    }
-  }
-
-  @Builder
-  private renderGoalRow(goal: GoalRunRecordDto, dimmed: boolean) {
-    Row({ space: OrbitTokens.SPACE_MD }) {
-      Stack({ alignContent: Alignment.Center }) {
-        if (goal.status === 'running' || goal.status === 'verifying') {
-          OrbitSpinner({
-            spinnerSize: 15,
-            tone: 'primary'
-          })
-        } else {
-          Row()
-            .width(OrbitTokens.DOT_SIZE_LG)
-            .height(OrbitTokens.DOT_SIZE_LG)
-            .borderRadius(4)
-            .backgroundColor(this.statusDotColor(goal.status))
-        }
-      }
-      .width(20)
-      .height(20)
-      .flexShrink(0)
-
-      Column({ space: 2 }) {
-        Text(goal.objective)
-          .attributeModifier(
-            orbitTextSubhead(
-              dimmed ? this.store.palette.fgSecondary : this.store.palette.fgPrimary,
-              FontWeight.Medium
-            )
-          )
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
-
-        Row({ space: 5 }) {
-          Text($r('app.string.automations_detail_goal'))
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-          Text('·')
-            .attributeModifier(orbitTextMeta(this.store.palette.fgFaint))
-          Text(this.statusLabelResource(goal.status))
-            .attributeModifier(orbitTextMeta(this.statusTextColor(goal.status), FontWeight.Medium))
-          if (goal.criteria.length > 0) {
-            Text('·')
-              .attributeModifier(orbitTextMeta(this.store.palette.fgFaint))
-            Text($r('app.string.automations_criteria_progress', countPassedCriteria(goal), goal.criteria.length))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-      }
-      .layoutWeight(1)
-      .alignItems(HorizontalAlign.Start)
-
-      Row({ space: 6 }) {
-        Text(`${goal.current_iteration}/${goal.max_iterations}`)
-          .attributeModifier(orbitTextMono(this.store.palette.fgMuted, FontWeight.Medium))
-        OrbitIcon({
-          icon: $r('app.media.ic_lucide_chevron_right'),
-          iconSize: 15,
-          iconColor: this.store.palette.fgFaint
-        })
-      }
-      .flexShrink(0)
-      .alignItems(VerticalAlign.Center)
-    }
-    .width('100%')
-    .constraintSize({ minHeight: OrbitTokens.LIST_ROW_TWO_LINE_MIN })
-    .padding({
-      left: OrbitTokens.SPACE_LG,
-      right: OrbitTokens.SPACE_MD,
-      top: OrbitTokens.SPACE_MD,
-      bottom: OrbitTokens.SPACE_MD
-    })
-    .alignItems(VerticalAlign.Center)
-    .onClick(() => {
-      this.openDetail('goal', goal.goal_id);
-    })
-  }
-
-  @Builder
-  private renderTimerRow(timer: ConditionalTimerRecordDto, dimmed: boolean) {
-    Row({ space: OrbitTokens.SPACE_MD }) {
-      Stack({ alignContent: Alignment.Center }) {
-        OrbitIcon({
-          icon: $r('app.media.ic_lucide_timer'),
-          iconSize: 17,
-          iconColor: isTimerArmed(timer)
-            ? this.store.palette.statusWarning
-            : this.store.palette.fgFaint
-        })
-      }
-      .width(20)
-      .height(20)
-      .flexShrink(0)
-
-      Column({ space: 2 }) {
-        Text(timer.prompt.trim().length > 0 ? timer.prompt : this.timerConditionLabel(timer))
-          .attributeModifier(
-            orbitTextSubhead(
-              dimmed ? this.store.palette.fgSecondary : this.store.palette.fgPrimary,
-              FontWeight.Medium
-            )
-          )
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
-
-        Row({ space: 5 }) {
-          Text($r('app.string.automations_detail_timer'))
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-          Text('·')
-            .attributeModifier(orbitTextMeta(this.store.palette.fgFaint))
-          if (isTimerArmed(timer)) {
-            Text(this.timerConditionLabel(timer))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-          } else {
-            Text(this.statusLabelResource(timer.state))
-              .attributeModifier(orbitTextMeta(this.statusTextColor(timer.state), FontWeight.Medium))
-          }
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-      }
-      .layoutWeight(1)
-      .alignItems(HorizontalAlign.Start)
-
-      Row({ space: 6 }) {
-        if (isTimerArmed(timer)) {
-          Text(formatCompactCountdown(timer.fire_at_ms, this.clockNowMs))
-            .attributeModifier(orbitTextMono(this.store.palette.statusWarning, FontWeight.Medium))
-            .padding({ left: 7, right: 7, top: 3, bottom: 3 })
-            .backgroundColor(this.store.palette.statusWarningSoft)
-            .borderRadius(OrbitTokens.RADIUS_XS)
-        }
-        OrbitIcon({
-          icon: $r('app.media.ic_lucide_chevron_right'),
-          iconSize: 15,
-          iconColor: this.store.palette.fgFaint
-        })
-      }
-      .flexShrink(0)
-      .alignItems(VerticalAlign.Center)
-    }
-    .width('100%')
-    .constraintSize({ minHeight: OrbitTokens.LIST_ROW_TWO_LINE_MIN })
-    .padding({
-      left: OrbitTokens.SPACE_LG,
-      right: OrbitTokens.SPACE_MD,
-      top: OrbitTokens.SPACE_MD,
-      bottom: OrbitTokens.SPACE_MD
-    })
-    .alignItems(VerticalAlign.Center)
-    .onClick(() => {
-      this.openDetail('timer', timer.timer_id);
-    })
-  }
-
-  @Builder
-  private renderMonitorRow(mon: MonitorWatchRecordDto, dimmed: boolean) {
-    Row({ space: OrbitTokens.SPACE_MD }) {
-      Stack({ alignContent: Alignment.Center }) {
-        OrbitIcon({
-          icon: this.monitorKindIcon(mon),
-          iconSize: 17,
-          iconColor: dimmed ? this.store.palette.fgFaint : this.store.palette.iconPrimary
-        })
-      }
-      .width(20)
-      .height(20)
-      .flexShrink(0)
-
-      Column({ space: 2 }) {
-        Text(mon.name)
-          .attributeModifier(
-            orbitTextSubhead(
-              dimmed ? this.store.palette.fgSecondary : this.store.palette.fgPrimary,
-              FontWeight.Medium
-            )
-          )
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
-
-        Row({ space: 5 }) {
-          Row()
-            .width(OrbitTokens.DOT_SIZE)
-            .height(OrbitTokens.DOT_SIZE)
-            .borderRadius(3)
-            .backgroundColor(this.statusDotColor(mon.status))
-          Text(this.statusLabelResource(mon.status))
-            .attributeModifier(orbitTextMeta(this.statusTextColor(mon.status), FontWeight.Medium))
-          if (mon.match_count > 0) {
-            Text('·')
-              .attributeModifier(orbitTextMeta(this.store.palette.fgFaint))
-            Text($r('app.string.automations_matches_count', mon.match_count))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-          }
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-      }
-      .layoutWeight(1)
-      .alignItems(HorizontalAlign.Start)
-
-      OrbitIcon({
-        icon: $r('app.media.ic_lucide_chevron_right'),
-        iconSize: 15,
-        iconColor: this.store.palette.fgFaint
-      })
-    }
-    .width('100%')
-    .constraintSize({ minHeight: OrbitTokens.LIST_ROW_TWO_LINE_MIN })
-    .padding({
-      left: OrbitTokens.SPACE_LG,
-      right: OrbitTokens.SPACE_MD,
-      top: OrbitTokens.SPACE_MD,
-      bottom: OrbitTokens.SPACE_MD
-    })
-    .alignItems(VerticalAlign.Center)
-    .onClick(() => {
-      this.openDetail('monitor', mon.monitor_id);
-    })
-  }
-
-  @Builder
-  private renderWorkflowRow(run: WorkflowRunRecordDto, dimmed: boolean) {
-    Row({ space: OrbitTokens.SPACE_MD }) {
-      Stack({ alignContent: Alignment.Center }) {
-        if (run.status === 'running') {
-          OrbitSpinner({
-            spinnerSize: 15,
-            tone: 'primary'
-          })
-        } else {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_workflow'),
-            iconSize: 17,
-            iconColor: dimmed ? this.store.palette.fgFaint : this.store.palette.iconPrimary
-          })
-        }
-      }
-      .width(20)
-      .height(20)
-      .flexShrink(0)
-
-      Column({ space: 2 }) {
-        Text(run.name)
-          .attributeModifier(
-            orbitTextSubhead(
-              dimmed ? this.store.palette.fgSecondary : this.store.palette.fgPrimary,
-              FontWeight.Medium
-            )
-          )
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
-
-        Row({ space: 5 }) {
-          Text(formatWorkflowKindLabel(run.kind))
-            .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-          Text('·')
-            .attributeModifier(orbitTextMeta(this.store.palette.fgFaint))
-          Text(this.statusLabelResource(run.status))
-            .attributeModifier(orbitTextMeta(this.statusTextColor(run.status), FontWeight.Medium))
-          if (run.steps.length > 0) {
-            Text('·')
-              .attributeModifier(orbitTextMeta(this.store.palette.fgFaint))
-            Text($r('app.string.automations_steps_progress', countCompletedWorkflowSteps(run), run.steps.length))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-          }
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-      }
-      .layoutWeight(1)
-      .alignItems(HorizontalAlign.Start)
-
-      OrbitIcon({
-        icon: $r('app.media.ic_lucide_chevron_right'),
-        iconSize: 15,
-        iconColor: this.store.palette.fgFaint
-      })
-    }
-    .width('100%')
-    .constraintSize({ minHeight: OrbitTokens.LIST_ROW_TWO_LINE_MIN })
-    .padding({
-      left: OrbitTokens.SPACE_LG,
-      right: OrbitTokens.SPACE_MD,
-      top: OrbitTokens.SPACE_MD,
-      bottom: OrbitTokens.SPACE_MD
-    })
-    .alignItems(VerticalAlign.Center)
-    .onClick(() => {
-      this.openDetail('workflow', run.run_id);
-    })
-  }
-
-  @Builder
-  private renderScheduleRow(sched: ScheduleSpecDto) {
-    Row({ space: OrbitTokens.SPACE_SM }) {
-      // Tap area for opening detail (strictly separate from trailing Toggle switch)
-      Row({ space: OrbitTokens.SPACE_MD }) {
-        Stack({ alignContent: Alignment.Center }) {
-          OrbitIcon({
-            icon: $r('app.media.ic_lucide_clock'),
-            iconSize: 17,
-            iconColor: sched.status === 'active'
-              ? this.store.palette.iconPrimary
-              : this.store.palette.fgFaint
-          })
-        }
-        .width(20)
-        .height(20)
-        .flexShrink(0)
-
-        Column({ space: 2 }) {
-          Text(sched.name)
-            .attributeModifier(
-              orbitTextSubhead(
-                sched.status === 'active'
-                  ? this.store.palette.fgPrimary
-                  : this.store.palette.fgMuted,
-                FontWeight.Medium
-              )
-            )
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .width('100%')
-
-          Row({ space: 5 }) {
-            Text(formatCronHumanResource(sched.cron_expr))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-            if (sched.status === 'paused') {
-              Text('·')
-                .attributeModifier(orbitTextMeta(this.store.palette.fgFaint))
-              Text($r('app.string.automations_status_paused'))
-                .attributeModifier(orbitTextMeta(this.store.palette.statusWarning, FontWeight.Medium))
-            } else if (sched.run_count > 0) {
-              Text('·')
-                .attributeModifier(orbitTextMeta(this.store.palette.fgFaint))
-              Text($r('app.string.automations_run_count_meta', sched.run_count))
-                .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-            }
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-      }
-      .layoutWeight(1)
-      .constraintSize({ minHeight: OrbitTokens.LIST_ROW_TWO_LINE_MIN })
-      .padding({
-        left: OrbitTokens.SPACE_LG,
-        right: OrbitTokens.SPACE_XS,
-        top: OrbitTokens.SPACE_MD,
-        bottom: OrbitTokens.SPACE_MD
-      })
-      .alignItems(VerticalAlign.Center)
-      .onClick(() => {
-        this.openDetail('schedule', sched.schedule_id);
-      })
-
-      Row() {
-        Toggle({ type: ToggleType.Switch, isOn: sched.status === 'active' })
-          .selectedColor(this.store.palette.accentPrimaryFill)
-          .onChange((nextOn: boolean) => {
-            const currentlyActive = sched.status === 'active';
-            if (nextOn === currentlyActive) {
-              return;
-            }
-            if (nextOn) {
-              this.store.resumeScopedSchedule(this.resolvedHostId, sched.schedule_id);
-            } else {
-              this.store.pauseScopedSchedule(this.resolvedHostId, sched.schedule_id);
-            }
-            void this.refresh();
-          })
-      }
-      .padding({ right: OrbitTokens.SPACE_MD })
-      .alignItems(VerticalAlign.Center)
-      .flexShrink(0)
-    }
-    .width('100%')
-    .alignItems(VerticalAlign.Center)
-  }
-
-  @Builder
-  private renderEmptyCard(iconRes: Resource, titleRes: ResourceStr, subtitleRes: ResourceStr) {
-    Column({ space: OrbitTokens.SPACE_SM }) {
-      Stack({ alignContent: Alignment.Center }) {
-        OrbitIcon({
-          icon: iconRes,
-          iconSize: 20,
-          iconColor: this.store.palette.fgMuted
-        })
-      }
-      .width(44)
-      .height(44)
-      .borderRadius(22)
-      .backgroundColor(this.store.palette.subtleSurface)
-
-      Text(titleRes)
-        .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
-        .textAlign(TextAlign.Center)
-
-      Text(subtitleRes)
-        .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-        .textAlign(TextAlign.Center)
-        .lineHeight(OrbitTokens.LINE_HEIGHT_META)
-    }
-    .width('100%')
-    .padding({
-      left: OrbitTokens.SPACE_XL,
-      right: OrbitTokens.SPACE_XL,
-      top: OrbitTokens.SPACE_XL,
-      bottom: OrbitTokens.SPACE_XL
-    })
-    .backgroundColor(this.store.palette.listCard)
-    .borderRadius(OrbitTokens.RADIUS_LG)
-    .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-    .alignItems(HorizontalAlign.Center)
-  }
-
-  @Builder
-  private renderQuickTemplatesSection(isFirstSection: boolean) {
-    Column({ space: 0 }) {
-      OrbitSectionHeader({
-        title: $r('app.string.automations_section_templates'),
-        isFirst: isFirstSection
-      })
-
-      Column({ space: 0 }) {
-        ForEach(
-          ORBIT_AUTOMATION_TEMPLATES,
-          (tpl: OrbitAutomationTemplateSpec, idx: number) => {
-            Column({ space: 0 }) {
-              if (idx > 0) {
-                this.renderInsetDivider(48)
-              }
-              Row({ space: OrbitTokens.SPACE_MD }) {
-                Stack({ alignContent: Alignment.Center }) {
-                  OrbitIcon({
-                    icon: tpl.icon,
-                    iconSize: 17,
-                    iconColor: this.store.palette.iconSecondary
-                  })
-                }
-                .width(20)
-                .height(20)
-                .flexShrink(0)
-
-                Column({ space: 2 }) {
-                  Text(tpl.title)
-                    .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    .width('100%')
-                  Row({ space: 5 }) {
-                    Text(formatCronHumanResource(tpl.cron))
-                      .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
-                    Text('·')
-                      .attributeModifier(orbitTextMeta(this.store.palette.fgFaint))
-                    Text(tpl.desc)
-                      .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      .layoutWeight(1)
-                  }
-                  .width('100%')
-                  .alignItems(VerticalAlign.Center)
-                }
-                .layoutWeight(1)
-                .alignItems(HorizontalAlign.Start)
-
-                OrbitIcon({
-                  icon: $r('app.media.ic_lucide_chevron_right'),
-                  iconSize: 15,
-                  iconColor: this.store.palette.fgFaint
-                })
-              }
-              .width('100%')
-              .constraintSize({ minHeight: OrbitTokens.LIST_ROW_TWO_LINE_MIN })
-              .padding({
-                left: OrbitTokens.SPACE_LG,
-                right: OrbitTokens.SPACE_MD,
-                top: OrbitTokens.SPACE_MD,
-                bottom: OrbitTokens.SPACE_MD
-              })
-              .alignItems(VerticalAlign.Center)
-              .onClick(() => {
-                this.applyScheduleTemplate(tpl);
-              })
-            }
-          },
-          (tpl: OrbitAutomationTemplateSpec): string => `tpl_${tpl.id}`
-        )
-      }
-      .width('100%')
-      .backgroundColor(this.store.palette.listCard)
-      .borderRadius(OrbitTokens.RADIUS_LG)
-      .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-      .clip(true)
-    }
-    .width('100%')
-  }
 
   @Builder
   private renderListBody() {
     List({ space: 0 }) {
-      // 1. Active / Armed runtime work (Goals, Armed Timers, Active Monitors, Running Workflows)
-      if (this.projection.activeItems.length > 0) {
-        ListItem() {
-          Column({ space: 0 }) {
-            OrbitSectionHeader({
-              title: $r('app.string.automations_section_active'),
-              isFirst: true
-            })
-
-            Column({ space: 0 }) {
-              ForEach(
-                this.projection.activeItems,
-                (item: OrbitAutomationProjectedRow, idx: number) => {
-                  Column({ space: 0 }) {
-                    if (idx > 0) {
-                      this.renderInsetDivider(48)
-                    }
-                    this.renderProjectedRow(item, false)
-                  }
-                },
-                (item: OrbitAutomationProjectedRow): string =>
-                  item.kind === 'timer'
-                    ? `${item.rowKey}_${Math.floor(this.clockNowMs / 1000)}`
-                    : item.rowKey
-              )
-            }
-            .width('100%')
-            .backgroundColor(this.store.palette.listCard)
-            .borderRadius(OrbitTokens.RADIUS_LG)
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .clip(true)
-          }
-          .width('100%')
-        }
-      }
-
-      // 2. Recurring Schedules (Apple Shortcuts / ChatGPT Tasks grouped card)
-      if (this.projection.schedules.length > 0) {
-        ListItem() {
-          Column({ space: 0 }) {
-            OrbitSectionHeader({
-              title: $r('app.string.automations_schedules'),
-              isFirst: this.projection.activeItems.length === 0
-            })
-
-            Column({ space: 0 }) {
-              ForEach(
-                this.projection.schedules,
-                (sched: ScheduleSpecDto, idx: number) => {
-                  Column({ space: 0 }) {
-                    if (idx > 0) {
-                      this.renderInsetDivider(48)
-                    }
-                    this.renderScheduleRow(sched)
-                  }
-                },
-                (sched: ScheduleSpecDto): string => `sc_${sched.schedule_id}_${sched.status}_${sched.run_count}`
-              )
-            }
-            .width('100%')
-            .backgroundColor(this.store.palette.listCard)
-            .borderRadius(OrbitTokens.RADIUS_LG)
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .clip(true)
-          }
-          .width('100%')
-        }
-      }
-
-      // 3. Calm Empty State + Quick Templates when primary surface has no live/scheduled entries
-      if (this.projection.activeItems.length === 0 && this.projection.schedules.length === 0) {
-        if (this.activeFilter === 'all' || this.activeFilter === 'schedules') {
-          if (this.projection.historyItems.length === 0) {
-            ListItem() {
-              Column() {
-                this.renderEmptyCard(
-                  $r('app.media.ic_lucide_clock'),
-                  this.activeFilter === 'schedules'
-                    ? $r('app.string.automations_empty_schedules_title')
-                    : $r('app.string.automations_empty_all_title'),
-                  this.activeFilter === 'schedules'
-                    ? $r('app.string.automations_empty_schedules_sub')
-                    : $r('app.string.automations_empty_all_sub')
-                )
-              }
-              .width('100%')
-              .padding({ top: OrbitTokens.SPACE_SM })
-            }
-          }
+      Repeat<OrbitAutomationListRow>(this.listRows)
+        .key((row: OrbitAutomationListRow): string => row.listKey)
+        .templateId((row: OrbitAutomationListRow): string => row.kind)
+        .template('section_header', (ri: RepeatItem<OrbitAutomationListRow>) => {
           ListItem() {
-            this.renderQuickTemplatesSection(this.projection.historyItems.length > 0)
+            OrbitSectionHeader({
+              title: ri.item.sectionTitle ?? '',
+              isFirst: ri.item.isFirstSection
+            })
           }
-        } else if (this.projection.historyItems.length === 0) {
+        })
+        .template('goal_row', (ri: RepeatItem<OrbitAutomationListRow>) => {
           ListItem() {
-            Column() {
-              if (this.activeFilter === 'goals') {
-                this.renderEmptyCard(
-                  $r('app.media.ic_lucide_target'),
-                  $r('app.string.automations_empty_goals_title'),
-                  $r('app.string.automations_empty_goals_sub')
-                )
-              } else if (this.activeFilter === 'timers') {
-                this.renderEmptyCard(
-                  $r('app.media.ic_lucide_timer'),
-                  $r('app.string.automations_empty_timers_title'),
-                  $r('app.string.automations_empty_timers_sub')
-                )
-              } else if (this.activeFilter === 'monitors') {
-                this.renderEmptyCard(
-                  $r('app.media.ic_lucide_zap'),
-                  $r('app.string.automations_empty_monitors_title'),
-                  $r('app.string.automations_empty_monitors_sub')
-                )
-              } else {
-                this.renderEmptyCard(
-                  $r('app.media.ic_lucide_workflow'),
-                  $r('app.string.automations_empty_workflows_title'),
-                  $r('app.string.automations_empty_workflows_sub')
-                )
-              }
-            }
-            .width('100%')
-            .padding({ top: OrbitTokens.SPACE_SM })
-          }
-        }
-      }
-
-      // 4. Collapsible History Ledger (keeps 85+ finished timers/goals calm and silent until tapped)
-      if (this.projection.historyItems.length > 0) {
-        ListItem() {
-          Column({ space: 0 }) {
-            Column({ space: 0 }) {
-              Row({ space: OrbitTokens.SPACE_MD }) {
-                Stack({ alignContent: Alignment.Center }) {
-                  OrbitIcon({
-                    icon: $r('app.media.ic_lucide_scroll_text'),
-                    iconSize: 16,
-                    iconColor: this.store.palette.fgMuted
-                  })
-                }
-                .width(20)
-                .height(20)
-                .flexShrink(0)
-
-                Text($r('app.string.automations_section_history'))
-                  .attributeModifier(orbitTextSubhead(this.store.palette.fgSecondary, FontWeight.Medium))
-                  .layoutWeight(1)
-
-                Text($r('app.string.automations_history_count', this.projection.historyItems.length))
-                  .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
-
-                OrbitIcon({
-                  icon: this.historyExpanded
-                    ? $r('app.media.ic_lucide_chevron_up')
-                    : $r('app.media.ic_lucide_chevron_down'),
-                  iconSize: 15,
-                  iconColor: this.store.palette.fgFaint
-                })
-              }
-              .width('100%')
-              .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
-              .padding({
-                left: OrbitTokens.SPACE_LG,
-                right: OrbitTokens.SPACE_MD,
-                top: OrbitTokens.SPACE_SM,
-                bottom: OrbitTokens.SPACE_SM
+            if (ri.item.goal !== undefined) {
+              OrbitAutomationGoalRow({
+                goal: ri.item.goal,
+                row: ri.item,
+                onSelect: this.handleOpenGoalDetail
               })
-              .alignItems(VerticalAlign.Center)
-              .onClick(() => {
-                this.store.triggerHapticPreset('selection');
-                OrbitTheme.animateDisclosure(
-                  this.getUIContext(),
-                  this.store.shellStore.reducedMotion,
-                  () => {
-                    this.historyExpanded = !this.historyExpanded;
-                    if (!this.historyExpanded) {
-                      this.historyVisibleLimit = HISTORY_PAGE_SIZE;
-                    }
-                  }
-                );
-              })
-
-              if (this.historyExpanded) {
-                ForEach(
-                  this.visibleHistorySlice(),
-                  (histItem: OrbitAutomationProjectedRow) => {
-                    Column({ space: 0 }) {
-                      this.renderInsetDivider(48)
-                      this.renderProjectedRow(histItem, true)
-                    }
-                  },
-                  (histItem: OrbitAutomationProjectedRow): string => `h_${histItem.rowKey}`
-                )
-
-                if (this.projection.historyItems.length > this.historyVisibleLimit) {
-                  Column({ space: 0 }) {
-                    this.renderInsetDivider(0)
-                    Row() {
-                      Text(
-                        $r(
-                          'app.string.automations_show_more_history',
-                          this.projection.historyItems.length - this.historyVisibleLimit
-                        )
-                      )
-                        .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
-                    }
-                    .width('100%')
-                    .height(OrbitTokens.HIT_COMPACT)
-                    .justifyContent(FlexAlign.Center)
-                    .alignItems(VerticalAlign.Center)
-                    .onClick(() => {
-                      this.historyVisibleLimit += HISTORY_PAGE_SIZE;
-                    })
-                  }
-                }
-              }
             }
-            .width('100%')
-            .backgroundColor(this.store.palette.listCard)
-            .borderRadius(OrbitTokens.RADIUS_LG)
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .clip(true)
           }
-          .width('100%')
-          .padding({ top: OrbitTokens.SPACE_SECTION })
-        }
-      }
+        })
+        .template('timer_row', (ri: RepeatItem<OrbitAutomationListRow>) => {
+          ListItem() {
+            if (ri.item.timer !== undefined) {
+              OrbitAutomationTimerRow({
+                timer: ri.item.timer,
+                row: ri.item,
+                onSelect: this.handleOpenTimerDetail
+              })
+            }
+          }
+        })
+        .template('monitor_row', (ri: RepeatItem<OrbitAutomationListRow>) => {
+          ListItem() {
+            if (ri.item.monitor !== undefined) {
+              OrbitAutomationMonitorRow({
+                monitor: ri.item.monitor,
+                row: ri.item,
+                onSelect: this.handleOpenMonitorDetail
+              })
+            }
+          }
+        })
+        .template('workflow_row', (ri: RepeatItem<OrbitAutomationListRow>) => {
+          ListItem() {
+            if (ri.item.workflow !== undefined) {
+              OrbitAutomationWorkflowRow({
+                workflow: ri.item.workflow,
+                row: ri.item,
+                onSelect: this.handleOpenWorkflowDetail
+              })
+            }
+          }
+        })
+        .template('schedule_row', (ri: RepeatItem<OrbitAutomationListRow>) => {
+          ListItem() {
+            if (ri.item.schedule !== undefined) {
+              OrbitAutomationScheduleRow({
+                schedule: ri.item.schedule,
+                row: ri.item,
+                onSelect: this.handleOpenScheduleDetail,
+                onToggle: this.handleToggleSchedule
+              })
+            }
+          }
+        })
+        .template('empty_card', (ri: RepeatItem<OrbitAutomationListRow>) => {
+          ListItem() {
+            OrbitAutomationEmptyCard({
+              emptyIcon: ri.item.emptyIcon ?? $r('app.media.ic_lucide_clock'),
+              emptyTitle: ri.item.emptyTitle ?? '',
+              emptySubtitle: ri.item.emptySubtitle ?? ''
+            })
+          }
+          .padding({ top: OrbitTokens.SPACE_SM })
+        })
+        .template('template_row', (ri: RepeatItem<OrbitAutomationListRow>) => {
+          ListItem() {
+            if (ri.item.template !== undefined) {
+              OrbitAutomationTemplateRow({
+                templateSpec: ri.item.template,
+                row: ri.item,
+                onApply: this.handleApplyTemplate
+              })
+            }
+          }
+        })
+        .template('history_toggle', (ri: RepeatItem<OrbitAutomationListRow>) => {
+          ListItem() {
+            OrbitAutomationHistoryToggleRow({
+              row: ri.item,
+              onToggleExpand: this.handleToggleHistory
+            })
+          }
+        })
+        .template('history_more', (ri: RepeatItem<OrbitAutomationListRow>) => {
+          ListItem() {
+            OrbitAutomationHistoryMoreRow({
+              row: ri.item,
+              onLoadMore: this.handleLoadMoreHistory
+            })
+          }
+        })
+        .each((_ri: RepeatItem<OrbitAutomationListRow>) => {
+          ListItem() {}
+        })
+        .virtualScroll({ totalCount: this.listRows.length })
     }
+    .cachedCount(6)
     .width('100%')
     .height('100%')
     .padding({
@@ -2109,14 +2551,7 @@ export struct OrbitAutomationsPage {
       bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp + OrbitTokens.SPACE_MD)
     })
     .scrollBar(BarState.Auto)
-    .edgeEffect(EdgeEffect.Spring)
-    .onWillScroll(
-      (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
-        if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
-          dismissHarmonyKeyboard(this.getUIContext());
-        }
-      }
-    )
+    .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
   }
 
   // ---------------------------------------------------------------------------
@@ -2129,7 +2564,7 @@ export struct OrbitAutomationsPage {
       Button(labelRes, { type: ButtonType.Normal, stateEffect: true })
         .fontSize(OrbitTokens.FONT_SUBHEAD)
         .fontWeight(FontWeight.Medium)
-        .fontColor(this.store.palette.statusDanger)
+        .fontColor(ORBIT_COLOR.statusDanger)
         .backgroundColor(Color.Transparent)
         .width('100%')
         .height(OrbitTokens.HIT_MIN)
@@ -2138,9 +2573,9 @@ export struct OrbitAutomationsPage {
         })
     }
     .width('100%')
-    .backgroundColor(this.store.palette.listCard)
+    .backgroundColor(ORBIT_COLOR.listCard)
     .borderRadius(OrbitTokens.RADIUS_LG)
-    .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+    .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
     .clip(true)
   }
 
@@ -2148,14 +2583,14 @@ export struct OrbitAutomationsPage {
   private renderKeyValueRow(labelRes: ResourceStr, valText: ResourceStr, mono: boolean = false) {
     Row({ space: OrbitTokens.SPACE_MD }) {
       Text(labelRes)
-        .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
         .flexShrink(0)
       Blank()
       Text(valText)
         .attributeModifier(
           mono
-            ? orbitTextMono(this.store.palette.fgPrimary, FontWeight.Medium)
-            : orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium)
+            ? orbitTextMono(ORBIT_COLOR.fgPrimary, FontWeight.Medium)
+            : orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium)
         )
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -2180,17 +2615,17 @@ export struct OrbitAutomationsPage {
             Row({ space: OrbitTokens.SPACE_MD }) {
               Column({ space: 4 }) {
                 Text(sched.name)
-                  .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+                  .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
                   .width('100%')
                 Text(formatCronHumanResource(sched.cron_expr))
-                  .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
                   .width('100%')
               }
               .layoutWeight(1)
               .alignItems(HorizontalAlign.Start)
 
               Toggle({ type: ToggleType.Switch, isOn: sched.status === 'active' })
-                .selectedColor(this.store.palette.accentPrimaryFill)
+                .selectedColor(ORBIT_COLOR.accentPrimaryFill)
                 .onChange((nextOn: boolean) => {
                   const currentlyActive = sched.status === 'active';
                   if (nextOn === currentlyActive) {
@@ -2201,7 +2636,6 @@ export struct OrbitAutomationsPage {
                   } else {
                     this.store.pauseScopedSchedule(this.resolvedHostId, sched.schedule_id);
                   }
-                  void this.refresh();
                 })
             }
             .width('100%')
@@ -2223,26 +2657,25 @@ export struct OrbitAutomationsPage {
             )
           }
           .width('100%')
-          .backgroundColor(this.store.palette.listCard)
+          .backgroundColor(ORBIT_COLOR.listCard)
           .borderRadius(OrbitTokens.RADIUS_LG)
-          .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-          .clip(true)
+          .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
 
           // Instructions card
           Column({ space: OrbitTokens.SPACE_SM }) {
             Text($r('app.string.automations_field_prompt'))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
               .width('100%')
             Text(sched.prompt)
-              .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
+              .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary))
               .lineHeight(OrbitTokens.LINE_HEIGHT_HEADING_SM)
               .width('100%')
           }
           .width('100%')
           .padding(OrbitTokens.SPACE_LG)
-          .backgroundColor(this.store.palette.listCard)
+          .backgroundColor(ORBIT_COLOR.listCard)
           .borderRadius(OrbitTokens.RADIUS_LG)
-          .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+          .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
           .alignItems(HorizontalAlign.Start)
 
           // Run now primary action
@@ -2251,18 +2684,18 @@ export struct OrbitAutomationsPage {
               OrbitIcon({
                 icon: $r('app.media.ic_lucide_play'),
                 iconSize: 14,
-                iconColor: this.store.palette.onAccent
+                iconColor: ORBIT_COLOR.onAccent
               })
               Text($r('app.string.automations_action_run_now'))
-                .attributeModifier(orbitTextSubhead(this.store.palette.onAccent, FontWeight.Medium))
+                .attributeModifier(orbitTextSubhead(ORBIT_COLOR.onAccent, FontWeight.Medium))
             }
           }
           .width('100%')
           .height(44)
-          .backgroundColor(this.store.palette.accentPrimaryFill)
+          .backgroundColor(ORBIT_COLOR.accentPrimaryFill)
           .onClick(() => {
+            this.pendingScheduleRunsSync = true;
             this.store.runScopedScheduleOnce(this.resolvedHostId, sched.schedule_id);
-            void this.refresh();
           })
 
           // Run History card
@@ -2275,15 +2708,14 @@ export struct OrbitAutomationsPage {
             Column({ space: 0 }) {
               if (this.detailScheduleRuns.length === 0) {
                 Text($r('app.string.automations_no_run_history'))
-                  .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
                   .width('100%')
                   .padding(OrbitTokens.SPACE_LG)
               } else {
-                ForEach(
-                  this.detailScheduleRuns,
-                  (runRec: ScheduleRunRecordDto, idx: number) => {
+                Repeat<ScheduleRunRecordDto>(this.detailScheduleRuns)
+                  .each((ri: RepeatItem<ScheduleRunRecordDto>) => {
                     Column({ space: 0 }) {
-                      if (idx > 0) {
+                      if (ri.index > 0) {
                         this.renderInsetDivider(16)
                       }
                       Row({ space: OrbitTokens.SPACE_SM }) {
@@ -2291,12 +2723,14 @@ export struct OrbitAutomationsPage {
                           .width(OrbitTokens.DOT_SIZE)
                           .height(OrbitTokens.DOT_SIZE)
                           .borderRadius(3)
-                          .backgroundColor(this.statusDotColor(runRec.status))
+                          .backgroundColor(resolveAutomationStatusDotColor(ri.item.status))
                         Column({ space: 2 }) {
-                          Text(this.statusLabelResource(runRec.status))
-                            .attributeModifier(orbitTextMeta(this.statusTextColor(runRec.status), FontWeight.Medium))
-                          Text(runRec.summary ?? runRec.error ?? runRec.started_at)
-                            .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
+                          Text(resolveAutomationStatusLabel(ri.item.status))
+                            .attributeModifier(
+                              orbitTextMeta(resolveAutomationStatusTextColor(ri.item.status), FontWeight.Medium)
+                            )
+                          Text(ri.item.summary ?? ri.item.error ?? ri.item.started_at)
+                            .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
                             .maxLines(2)
                             .textOverflow({ overflow: TextOverflow.Ellipsis })
                             .width('100%')
@@ -2308,16 +2742,14 @@ export struct OrbitAutomationsPage {
                       .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG, top: 10, bottom: 10 })
                       .alignItems(VerticalAlign.Center)
                     }
-                  },
-                  (runRec: ScheduleRunRecordDto): string => `det_sr_${runRec.run_id}_${runRec.status}`
-                )
+                  })
+                  .key((runRec: ScheduleRunRecordDto): string => `det_sr_${runRec.run_id}`)
               }
             }
             .width('100%')
-            .backgroundColor(this.store.palette.listCard)
+            .backgroundColor(ORBIT_COLOR.listCard)
             .borderRadius(OrbitTokens.RADIUS_LG)
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-            .clip(true)
+            .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
           }
           .width('100%')
 
@@ -2339,13 +2771,6 @@ export struct OrbitAutomationsPage {
       .width('100%')
       .scrollBar(BarState.Off)
       .edgeEffect(EdgeEffect.Spring)
-      .onWillScroll(
-        (_xOffset: number, yOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
-          if (isUserInitiatedScrollSource(scrollSource) && Math.abs(yOffset) > 1) {
-            dismissHarmonyKeyboard(this.getUIContext());
-          }
-        }
-      )
     }
     .width('100%')
     .height('100%')
@@ -2361,22 +2786,22 @@ export struct OrbitAutomationsPage {
           // Objective + iteration progress bar
           Column({ space: OrbitTokens.SPACE_MD }) {
             Text(goal.objective)
-              .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
+              .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
               .lineHeight(OrbitTokens.LINE_HEIGHT_HEADING_SM)
               .width('100%')
 
             Column({ space: 6 }) {
               Row() {
                 Text($r('app.string.automations_goal_iteration', goal.current_iteration, goal.max_iterations))
-                  .attributeModifier(orbitTextMono(this.store.palette.fgSecondary, FontWeight.Medium))
+                  .attributeModifier(orbitTextMono(ORBIT_COLOR.fgSecondary, FontWeight.Medium))
                 Blank()
                 if (goal.last_verify_exit_code !== undefined && goal.last_verify_exit_code !== null) {
                   Text($r('app.string.automations_exit_code', goal.last_verify_exit_code))
                     .attributeModifier(
                       orbitTextMono(
                         goal.last_verify_exit_code === 0
-                          ? this.store.palette.statusDirect
-                          : this.store.palette.statusDanger,
+                          ? ORBIT_COLOR.statusDirect
+                          : ORBIT_COLOR.statusDanger,
                         FontWeight.Medium
                       )
                     )
@@ -2391,31 +2816,31 @@ export struct OrbitAutomationsPage {
               })
                 .width('100%')
                 .height(4)
-                .color(this.statusDotColor(goal.status))
-                .backgroundColor(this.store.palette.subtleSurface)
+                .color(resolveAutomationStatusDotColor(goal.status))
+                .backgroundColor(ORBIT_COLOR.subtleSurface)
             }
             .width('100%')
 
             if (goal.verify_command !== undefined && goal.verify_command !== null && goal.verify_command.trim().length > 0) {
               Text(`$ ${goal.verify_command}`)
-                .attributeModifier(orbitTextMono(this.store.palette.fgSecondary))
+                .attributeModifier(orbitTextMono(ORBIT_COLOR.fgSecondary))
                 .width('100%')
                 .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-                .backgroundColor(this.store.palette.recessed)
+                .backgroundColor(ORBIT_COLOR.recessed)
                 .borderRadius(OrbitTokens.RADIUS_SM)
             }
 
             if (goal.pause_reason !== undefined && goal.pause_reason !== null && goal.pause_reason.trim().length > 0) {
               Text(goal.pause_reason)
-                .attributeModifier(orbitTextMeta(this.store.palette.statusWarning))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusWarning))
                 .width('100%')
             }
           }
           .width('100%')
           .padding(OrbitTokens.SPACE_LG)
-          .backgroundColor(this.store.palette.listCard)
+          .backgroundColor(ORBIT_COLOR.listCard)
           .borderRadius(OrbitTokens.RADIUS_LG)
-          .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+          .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
           .alignItems(HorizontalAlign.Start)
 
           // Exit Criteria Checklist
@@ -2426,27 +2851,26 @@ export struct OrbitAutomationsPage {
                 isFirst: true
               })
               Column({ space: 0 }) {
-                ForEach(
-                  goal.criteria,
-                  (crit: GoalCriterionDto, idx: number) => {
+                Repeat<GoalCriterionDto>(goal.criteria)
+                  .each((ri: RepeatItem<GoalCriterionDto>) => {
                     Column({ space: 0 }) {
-                      if (idx > 0) {
+                      if (ri.index > 0) {
                         this.renderInsetDivider(44)
                       }
                       Row({ space: OrbitTokens.SPACE_MD }) {
                         OrbitIcon({
-                          icon: crit.passed
+                          icon: ri.item.passed
                             ? $r('app.media.ic_lucide_circle_check')
                             : $r('app.media.ic_lucide_circle'),
                           iconSize: 15,
-                          iconColor: crit.passed
-                            ? this.store.palette.statusDirect
-                            : this.store.palette.fgFaint
+                          iconColor: ri.item.passed
+                            ? ORBIT_COLOR.statusDirect
+                            : ORBIT_COLOR.fgFaint
                         })
-                        Text(crit.label)
+                        Text(ri.item.label)
                           .attributeModifier(
                             orbitTextSubhead(
-                              crit.passed ? this.store.palette.fgMuted : this.store.palette.fgPrimary
+                              ri.item.passed ? ORBIT_COLOR.fgMuted : ORBIT_COLOR.fgPrimary
                             )
                           )
                           .layoutWeight(1)
@@ -2455,15 +2879,13 @@ export struct OrbitAutomationsPage {
                       .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG, top: 11, bottom: 11 })
                       .alignItems(VerticalAlign.Center)
                     }
-                  },
-                  (crit: GoalCriterionDto): string => `det_gc_${goal.goal_id}_${crit.id}_${crit.passed ? 1 : 0}`
-                )
+                  })
+                  .key((crit: GoalCriterionDto): string => `det_gc_${goal.goal_id}_${crit.id}`)
               }
               .width('100%')
-              .backgroundColor(this.store.palette.listCard)
+              .backgroundColor(ORBIT_COLOR.listCard)
               .borderRadius(OrbitTokens.RADIUS_LG)
-              .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-              .clip(true)
+              .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
             }
             .width('100%')
           }
@@ -2475,13 +2897,13 @@ export struct OrbitAutomationsPage {
                 if (goal.status === 'running') {
                   Button($r('app.string.automations_verify_now'), { type: ButtonType.Capsule, stateEffect: true })
                     .attributeModifier(
-                      orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
+                      orbitButtonSubhead(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
                     )
                     .height(44)
                     .layoutWeight(1)
                     .onClick(() => {
                       this.store.controlScopedGoalRun(this.resolvedHostId, goal.goal_id, 'verify_now').then(() => {
-                        void this.refresh();
+                        void this.refreshFromRpc(false);
                       });
                     })
                 }
@@ -2493,13 +2915,13 @@ export struct OrbitAutomationsPage {
                 )
                   .attributeModifier(
                     orbitButtonSubhead(
-                      goal.status === 'paused' ? this.store.palette.onAccent : this.store.palette.fgPrimary,
-                      goal.status === 'paused' ? this.store.palette.accentPrimaryFill : this.store.palette.listCard
+                      goal.status === 'paused' ? ORBIT_COLOR.onAccent : ORBIT_COLOR.fgPrimary,
+                      goal.status === 'paused' ? ORBIT_COLOR.accentPrimaryFill : ORBIT_COLOR.listCard
                     )
                   )
                   .border({
                     width: goal.status === 'paused' ? 0 : OrbitTokens.HAIRLINE,
-                    color: this.store.palette.hairline
+                    color: ORBIT_COLOR.hairline
                   })
                   .height(44)
                   .layoutWeight(1)
@@ -2509,7 +2931,7 @@ export struct OrbitAutomationsPage {
                       goal.goal_id,
                       goal.status === 'paused' ? 'resume' : 'pause'
                     ).then(() => {
-                      void this.refresh();
+                      void this.refreshFromRpc(false);
                     });
                   })
               }
@@ -2517,7 +2939,7 @@ export struct OrbitAutomationsPage {
 
               this.renderDestructiveCard($r('app.string.automations_action_stop'), () => {
                 this.store.controlScopedGoalRun(this.resolvedHostId, goal.goal_id, 'cancel').then(() => {
-                  void this.refresh();
+                  void this.refreshFromRpc(false);
                 });
               })
             }
@@ -2537,13 +2959,6 @@ export struct OrbitAutomationsPage {
       .width('100%')
       .scrollBar(BarState.Off)
       .edgeEffect(EdgeEffect.Spring)
-      .onWillScroll(
-        (_xOffset: number, yOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
-          if (isUserInitiatedScrollSource(scrollSource) && Math.abs(yOffset) > 1) {
-            dismissHarmonyKeyboard(this.getUIContext());
-          }
-        }
-      )
     }
     .width('100%')
     .height('100%')
@@ -2560,13 +2975,12 @@ export struct OrbitAutomationsPage {
           Column({ space: 0 }) {
             if (isTimerArmed(timer)) {
               Column({ space: 4 }) {
-                Text(formatCompactCountdown(timer.fire_at_ms, this.clockNowMs))
-                  .fontSize(OrbitTokens.FONT_TITLE)
-                  .fontFamily(OrbitTokens.FAMILY_MONO)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(this.store.palette.statusWarning)
-                Text(this.timerConditionLabel(timer))
-                  .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
+                OrbitAutomationCountdownText({
+                  fireAtMs: timer.fire_at_ms,
+                  isHero: true
+                })
+                Text(resolveTimerConditionLabel(timer))
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
               }
               .width('100%')
               .padding({ top: OrbitTokens.SPACE_XL, bottom: OrbitTokens.SPACE_LG })
@@ -2576,64 +2990,63 @@ export struct OrbitAutomationsPage {
             } else {
               this.renderKeyValueRow(
                 $r('app.string.automations_field_condition'),
-                this.timerConditionLabel(timer)
+                resolveTimerConditionLabel(timer)
               )
               this.renderInsetDivider(16)
             }
 
             this.renderKeyValueRow(
               $r('app.string.automations_field_duration'),
-              this.formatDurationHuman(timer.duration_seconds)
+              formatAutomationDurationHuman(timer.duration_seconds)
             )
 
             if (timer.resolved_reason !== undefined && timer.resolved_reason !== null && timer.resolved_reason.trim().length > 0) {
               this.renderInsetDivider(16)
               this.renderKeyValueRow(
                 $r('app.string.automations_field_status'),
-                this.timerResolvedReasonLabel(timer.resolved_reason)
+                resolveTimerResolvedReasonLabel(timer.resolved_reason)
               )
             }
           }
           .width('100%')
-          .backgroundColor(this.store.palette.listCard)
+          .backgroundColor(ORBIT_COLOR.listCard)
           .borderRadius(OrbitTokens.RADIUS_LG)
-          .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-          .clip(true)
+          .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
 
           // Prompt Card
           Column({ space: OrbitTokens.SPACE_SM }) {
             Text($r('app.string.automations_field_prompt'))
-              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
+              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
               .width('100%')
             Text(timer.prompt)
-              .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
+              .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary))
               .lineHeight(OrbitTokens.LINE_HEIGHT_HEADING_SM)
               .width('100%')
           }
           .width('100%')
           .padding(OrbitTokens.SPACE_LG)
-          .backgroundColor(this.store.palette.listCard)
+          .backgroundColor(ORBIT_COLOR.listCard)
           .borderRadius(OrbitTokens.RADIUS_LG)
-          .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+          .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
           .alignItems(HorizontalAlign.Start)
 
           if (isTimerArmed(timer)) {
             Column({ space: OrbitTokens.SPACE_SM }) {
               Button($r('app.string.automations_action_fire_now'), { type: ButtonType.Capsule, stateEffect: true })
                 .attributeModifier(
-                  orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
+                  orbitButtonSubhead(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
                 )
                 .width('100%')
                 .height(44)
                 .onClick(() => {
                   this.store.fireScopedConditionalTimerNow(this.resolvedHostId, timer.timer_id).then(() => {
-                    void this.refresh();
+                    void this.refreshFromRpc(false);
                   });
                 })
 
               this.renderDestructiveCard($r('app.string.action_cancel'), () => {
                 this.store.cancelScopedConditionalTimer(this.resolvedHostId, timer.timer_id).then(() => {
-                  void this.refresh();
+                  void this.refreshFromRpc(false);
                 });
               })
             }
@@ -2653,13 +3066,6 @@ export struct OrbitAutomationsPage {
       .width('100%')
       .scrollBar(BarState.Off)
       .edgeEffect(EdgeEffect.Spring)
-      .onWillScroll(
-        (_xOffset: number, yOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
-          if (isUserInitiatedScrollSource(scrollSource) && Math.abs(yOffset) > 1) {
-            dismissHarmonyKeyboard(this.getUIContext());
-          }
-        }
-      )
     }
     .width('100%')
     .height('100%')
@@ -2675,17 +3081,17 @@ export struct OrbitAutomationsPage {
           Column({ space: 0 }) {
             Column({ space: 4 }) {
               Text(mon.name)
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+                .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
                 .width('100%')
               Text($r('app.string.automations_matches_count', mon.match_count))
-                .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
             }
             .width('100%')
             .padding(OrbitTokens.SPACE_LG)
             .alignItems(HorizontalAlign.Start)
 
             this.renderInsetDivider(16)
-            this.renderKeyValueRow($r('app.string.automations_field_monitor_kind'), this.monitorKindLabel(mon.kind.kind))
+            this.renderKeyValueRow($r('app.string.automations_field_monitor_kind'), resolveMonitorKindLabel(mon.kind.kind))
 
             if (resolveMonitorTargetText(mon).length > 0) {
               this.renderInsetDivider(16)
@@ -2698,35 +3104,34 @@ export struct OrbitAutomationsPage {
             }
           }
           .width('100%')
-          .backgroundColor(this.store.palette.listCard)
+          .backgroundColor(ORBIT_COLOR.listCard)
           .borderRadius(OrbitTokens.RADIUS_LG)
-          .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-          .clip(true)
+          .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
 
           if (mon.last_event_preview !== undefined && mon.last_event_preview !== null && mon.last_event_preview.length > 0) {
             Column({ space: OrbitTokens.SPACE_SM }) {
               Text($r('app.string.automations_field_last_event'))
-                .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
                 .width('100%')
               Text(mon.last_event_preview)
-                .attributeModifier(orbitTextMono(this.store.palette.fgSecondary))
+                .attributeModifier(orbitTextMono(ORBIT_COLOR.fgSecondary))
                 .width('100%')
                 .padding(OrbitTokens.SPACE_MD)
-                .backgroundColor(this.store.palette.recessed)
+                .backgroundColor(ORBIT_COLOR.recessed)
                 .borderRadius(OrbitTokens.RADIUS_SM)
             }
             .width('100%')
             .padding(OrbitTokens.SPACE_LG)
-            .backgroundColor(this.store.palette.listCard)
+            .backgroundColor(ORBIT_COLOR.listCard)
             .borderRadius(OrbitTokens.RADIUS_LG)
-            .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+            .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
             .alignItems(HorizontalAlign.Start)
           }
 
           if (isMonitorActiveStatus(mon.status)) {
             this.renderDestructiveCard($r('app.string.automations_action_stop'), () => {
               this.store.stopScopedMonitorWatch(this.resolvedHostId, mon.monitor_id).then(() => {
-                void this.refresh();
+                void this.refreshFromRpc(false);
               });
             })
           }
@@ -2744,13 +3149,6 @@ export struct OrbitAutomationsPage {
       .width('100%')
       .scrollBar(BarState.Off)
       .edgeEffect(EdgeEffect.Spring)
-      .onWillScroll(
-        (_xOffset: number, yOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
-          if (isUserInitiatedScrollSource(scrollSource) && Math.abs(yOffset) > 1) {
-            dismissHarmonyKeyboard(this.getUIContext());
-          }
-        }
-      )
     }
     .width('100%')
     .height('100%')
@@ -2766,10 +3164,10 @@ export struct OrbitAutomationsPage {
           Column({ space: 0 }) {
             Column({ space: 4 }) {
               Text(run.name)
-                .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+                .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Bold))
                 .width('100%')
               Text(formatWorkflowKindLabel(run.kind))
-                .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
+                .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
             }
             .width('100%')
             .padding(OrbitTokens.SPACE_LG)
@@ -2786,10 +3184,9 @@ export struct OrbitAutomationsPage {
             }
           }
           .width('100%')
-          .backgroundColor(this.store.palette.listCard)
+          .backgroundColor(ORBIT_COLOR.listCard)
           .borderRadius(OrbitTokens.RADIUS_LG)
-          .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-          .clip(true)
+          .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
 
           if (run.steps.length > 0) {
             Column({ space: 0 }) {
@@ -2798,11 +3195,10 @@ export struct OrbitAutomationsPage {
                 isFirst: true
               })
               Column({ space: 0 }) {
-                ForEach(
-                  run.steps,
-                  (step: WorkflowStepRecordDto, idx: number) => {
+                Repeat<WorkflowStepRecordDto>(run.steps)
+                  .each((ri: RepeatItem<WorkflowStepRecordDto>) => {
                     Column({ space: 0 }) {
-                      if (idx > 0) {
+                      if (ri.index > 0) {
                         this.renderInsetDivider(36)
                       }
                       Row({ space: OrbitTokens.SPACE_MD }) {
@@ -2810,34 +3206,34 @@ export struct OrbitAutomationsPage {
                           .width(OrbitTokens.DOT_SIZE_LG)
                           .height(OrbitTokens.DOT_SIZE_LG)
                           .borderRadius(4)
-                          .backgroundColor(this.statusDotColor(step.status))
+                          .backgroundColor(resolveAutomationStatusDotColor(ri.item.status))
                         Column({ space: 2 }) {
                           Row({ space: 6 }) {
-                            Text(step.name)
-                              .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Medium))
+                            Text(ri.item.name)
+                              .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
                               .maxLines(1)
                               .textOverflow({ overflow: TextOverflow.Ellipsis })
                               .layoutWeight(1)
-                            if (step.is_winner) {
+                            if (ri.item.is_winner) {
                               Text($r('app.string.automations_winner_badge'))
-                                .attributeModifier(orbitTextMeta(this.store.palette.statusDirect, FontWeight.Medium))
+                                .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDirect, FontWeight.Medium))
                             }
                           }
                           .width('100%')
 
                           Row({ space: 5 }) {
-                            Text(formatProviderLabel(step.provider))
-                              .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                            Text(formatProviderLabel(ri.item.provider))
+                              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
                             Text('·')
-                              .attributeModifier(orbitTextMeta(this.store.palette.fgFaint))
-                            Text(this.statusLabelResource(step.status))
-                              .attributeModifier(orbitTextMeta(this.statusTextColor(step.status)))
+                              .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgFaint))
+                            Text(resolveAutomationStatusLabel(ri.item.status))
+                              .attributeModifier(orbitTextMeta(resolveAutomationStatusTextColor(ri.item.status)))
                           }
                           .width('100%')
 
-                          if (step.error !== undefined && step.error !== null && step.error.trim().length > 0) {
-                            Text(step.error)
-                              .attributeModifier(orbitTextMeta(this.store.palette.statusDanger))
+                          if (ri.item.error !== undefined && ri.item.error !== null && ri.item.error.trim().length > 0) {
+                            Text(ri.item.error)
+                              .attributeModifier(orbitTextMeta(ORBIT_COLOR.statusDanger))
                               .maxLines(2)
                               .textOverflow({ overflow: TextOverflow.Ellipsis })
                               .width('100%')
@@ -2850,15 +3246,13 @@ export struct OrbitAutomationsPage {
                       .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG, top: 12, bottom: 12 })
                       .alignItems(VerticalAlign.Center)
                     }
-                  },
-                  (step: WorkflowStepRecordDto): string => `det_wfs_${run.run_id}_${step.step_id}_${step.status}`
-                )
+                  })
+                  .key((step: WorkflowStepRecordDto): string => `det_wfs_${run.run_id}_${step.step_id}`)
               }
               .width('100%')
-              .backgroundColor(this.store.palette.listCard)
+              .backgroundColor(ORBIT_COLOR.listCard)
               .borderRadius(OrbitTokens.RADIUS_LG)
-              .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
-              .clip(true)
+              .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
             }
             .width('100%')
           }
@@ -2866,7 +3260,7 @@ export struct OrbitAutomationsPage {
           if (isWorkflowActiveStatus(run.status)) {
             this.renderDestructiveCard($r('app.string.automations_action_cancel_run'), () => {
               this.store.cancelScopedWorkflowRun(this.resolvedHostId, run.run_id).then(() => {
-                void this.refresh();
+                void this.refreshFromRpc(false);
               });
             })
           }
@@ -2884,13 +3278,6 @@ export struct OrbitAutomationsPage {
       .width('100%')
       .scrollBar(BarState.Off)
       .edgeEffect(EdgeEffect.Spring)
-      .onWillScroll(
-        (_xOffset: number, yOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
-          if (isUserInitiatedScrollSource(scrollSource) && Math.abs(yOffset) > 1) {
-            dismissHarmonyKeyboard(this.getUIContext());
-          }
-        }
-      )
     }
     .width('100%')
     .height('100%')
@@ -2898,25 +3285,25 @@ export struct OrbitAutomationsPage {
 
   @Builder
   private renderDetailView() {
-    if (this.findDetailSchedule() !== null) {
-      this.renderScheduleDetail(this.findDetailSchedule() as ScheduleSpecDto)
-    } else if (this.findDetailGoal() !== null) {
-      this.renderGoalDetail(this.findDetailGoal() as GoalRunRecordDto)
-    } else if (this.findDetailTimer() !== null) {
-      this.renderTimerDetail(this.findDetailTimer() as ConditionalTimerRecordDto)
-    } else if (this.findDetailMonitor() !== null) {
-      this.renderMonitorDetail(this.findDetailMonitor() as MonitorWatchRecordDto)
-    } else if (this.findDetailWorkflow() !== null) {
-      this.renderWorkflowDetail(this.findDetailWorkflow() as WorkflowRunRecordDto)
+    if (this.activeDetail.detailKind === 'schedule' && this.activeDetail.schedule !== null) {
+      this.renderScheduleDetail(this.activeDetail.schedule as ScheduleSpecDto)
+    } else if (this.activeDetail.detailKind === 'goal' && this.activeDetail.goal !== null) {
+      this.renderGoalDetail(this.activeDetail.goal as GoalRunRecordDto)
+    } else if (this.activeDetail.detailKind === 'timer' && this.activeDetail.timer !== null) {
+      this.renderTimerDetail(this.activeDetail.timer as ConditionalTimerRecordDto)
+    } else if (this.activeDetail.detailKind === 'monitor' && this.activeDetail.monitor !== null) {
+      this.renderMonitorDetail(this.activeDetail.monitor as MonitorWatchRecordDto)
+    } else if (this.activeDetail.detailKind === 'workflow' && this.activeDetail.workflow !== null) {
+      this.renderWorkflowDetail(this.activeDetail.workflow as WorkflowRunRecordDto)
     } else {
       Column() {
         this.renderSubpageHeader($r('app.string.automations_title'))
         Column() {
-          this.renderEmptyCard(
-            $r('app.media.ic_lucide_clock'),
-            $r('app.string.automations_empty_all_title'),
-            $r('app.string.automations_empty_all_sub')
-          )
+          OrbitAutomationEmptyCard({
+            emptyIcon: $r('app.media.ic_lucide_clock'),
+            emptyTitle: $r('app.string.automations_empty_all_title'),
+            emptySubtitle: $r('app.string.automations_empty_all_sub')
+          })
         }
         .padding(OrbitTokens.SPACE_LG)
       }
@@ -2932,7 +3319,7 @@ export struct OrbitAutomationsPage {
   @Builder
   private renderFormFieldLabel(labelRes: ResourceStr) {
     Text(labelRes)
-      .attributeModifier(orbitTextMeta(this.store.palette.fgMuted, FontWeight.Medium))
+      .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted, FontWeight.Medium))
       .width('100%')
       .padding({ left: OrbitTokens.SPACE_XS, bottom: 6 })
   }
@@ -2944,15 +3331,15 @@ export struct OrbitAutomationsPage {
         OrbitIcon({
           icon: $r('app.media.ic_lucide_info'),
           iconSize: 15,
-          iconColor: this.store.palette.statusWarning
+          iconColor: ORBIT_COLOR.statusWarning
         })
         Text($r('app.string.automations_requires_session_hint'))
-          .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary))
+          .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgSecondary))
           .layoutWeight(1)
       }
       .width('100%')
       .padding(OrbitTokens.SPACE_MD)
-      .backgroundColor(this.store.palette.statusWarningSoft)
+      .backgroundColor(ORBIT_COLOR.statusWarningSoft)
       .borderRadius(OrbitTokens.RADIUS_MD)
       .alignItems(VerticalAlign.Center)
     }
@@ -2967,35 +3354,33 @@ export struct OrbitAutomationsPage {
         Stack({ alignContent: Alignment.End }) {
           Scroll() {
             Row({ space: OrbitTokens.SPACE_SM }) {
-              ForEach(
-                ORBIT_AUTOMATION_TEMPLATES,
-                (tpl: OrbitAutomationTemplateSpec) => {
+              Repeat<OrbitAutomationTemplateSpec>(ORBIT_AUTOMATION_TEMPLATES)
+                .each((ri: RepeatItem<OrbitAutomationTemplateSpec>) => {
                   Button({ type: ButtonType.Capsule, stateEffect: true }) {
                     Row({ space: 6 }) {
                       OrbitIcon({
-                        icon: tpl.icon,
+                        icon: ri.item.icon,
                         iconSize: 13,
-                        iconColor: this.store.palette.iconSecondary
+                        iconColor: ORBIT_COLOR.iconSecondary
                       })
-                      Text(tpl.title)
-                        .attributeModifier(orbitTextMeta(this.store.palette.fgPrimary, FontWeight.Medium))
+                      Text(ri.item.title)
+                        .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgPrimary, FontWeight.Medium))
                     }
                   }
                   .constraintSize({ minHeight: OrbitTokens.CONTROL_SM })
                   .padding({ left: 12, right: 12 })
-                  .backgroundColor(this.store.palette.listCard)
-                  .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+                  .backgroundColor(ORBIT_COLOR.listCard)
+                  .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
                   .onClick(() => {
-                    this.draftSchedName = this.store.resolveResourceText(tpl.title, '');
-                    this.draftSchedCron = tpl.cron;
-                    this.draftSchedCustomCronMode = matchCronPresetExpr(tpl.cron) === ORBIT_AUTOMATION_CUSTOM_CRON;
-                    this.draftSchedPrompt = this.store.resolveResourceText(tpl.prompt, '');
+                    this.draftSchedName = this.store.resolveResourceText(ri.item.title, '');
+                    this.draftSchedCron = ri.item.cron;
+                    this.draftSchedCustomCronMode = matchCronPresetExpr(ri.item.cron) === ORBIT_AUTOMATION_CUSTOM_CRON;
+                    this.draftSchedPrompt = this.store.resolveResourceText(ri.item.prompt, '');
                     this.markFormEdited('schedule');
                     this.store.triggerHapticPreset('selection');
                   })
-                },
-                (tpl: OrbitAutomationTemplateSpec): string => `cr_tpl_${tpl.id}`
-              )
+                })
+                .key((tpl: OrbitAutomationTemplateSpec): string => `cr_tpl_${tpl.id}`)
             }
             .padding({ right: OrbitTokens.SPACE_XL })
           }
@@ -3012,7 +3397,7 @@ export struct OrbitAutomationsPage {
               angle: 90,
               colors: [
                 [$r('app.color.orbit_surface_grouped_transparent'), 0.0],
-                [this.store.palette.groupedCanvas, 1.0]
+                [ORBIT_COLOR.groupedCanvas, 1.0]
               ]
             })
         }
@@ -3026,7 +3411,7 @@ export struct OrbitAutomationsPage {
         Column({ space: 0 }) {
           TextInput({ placeholder: $r('app.string.automations_ph_schedule_name'), text: this.draftSchedName })
             .attributeModifier(
-              orbitInputSubhead(this.store.palette.fgPrimary, this.store.palette.fgMuted, Color.Transparent)
+              orbitInputSubhead(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.fgMuted, Color.Transparent)
             )
             .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
             .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
@@ -3043,9 +3428,9 @@ export struct OrbitAutomationsPage {
             })
         }
         .width('100%')
-        .backgroundColor(this.store.palette.listCard)
+        .backgroundColor(ORBIT_COLOR.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
       }
       .width('100%')
 
@@ -3054,61 +3439,24 @@ export struct OrbitAutomationsPage {
         this.renderFormFieldLabel($r('app.string.automations_field_cadence'))
         Column({ space: OrbitTokens.SPACE_MD }) {
           Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
-            ForEach(
-              ORBIT_AUTOMATION_CRON_PRESETS,
-              (preset: OrbitAutomationCronPresetSpec) => {
-                Button({ type: ButtonType.Capsule, stateEffect: true }) {
-                  Text(preset.label)
-                    .attributeModifier(
-                      orbitTextMeta(
-                        (preset.expr === ORBIT_AUTOMATION_CUSTOM_CRON
-                          ? this.draftSchedCustomCronMode
-                          : (!this.draftSchedCustomCronMode && this.draftSchedCron.trim() === preset.expr))
-                          ? this.store.palette.fgPrimary
-                          : this.store.palette.fgSecondary,
-                        (preset.expr === ORBIT_AUTOMATION_CUSTOM_CRON
-                          ? this.draftSchedCustomCronMode
-                          : (!this.draftSchedCustomCronMode && this.draftSchedCron.trim() === preset.expr))
-                          ? FontWeight.Medium
-                          : FontWeight.Regular
-                      )
-                    )
-                }
-                .backgroundColor(
-                  (preset.expr === ORBIT_AUTOMATION_CUSTOM_CRON
-                    ? this.draftSchedCustomCronMode
-                    : (!this.draftSchedCustomCronMode && this.draftSchedCron.trim() === preset.expr))
-                    ? this.store.palette.accentPrimarySoft
-                    : this.store.palette.subtleSurface
-                )
-                .border({
-                  width: (preset.expr === ORBIT_AUTOMATION_CUSTOM_CRON
-                    ? this.draftSchedCustomCronMode
-                    : (!this.draftSchedCustomCronMode && this.draftSchedCron.trim() === preset.expr))
-                    ? 1
-                    : OrbitTokens.HAIRLINE,
-                  color: (preset.expr === ORBIT_AUTOMATION_CUSTOM_CRON
-                    ? this.draftSchedCustomCronMode
-                    : (!this.draftSchedCustomCronMode && this.draftSchedCron.trim() === preset.expr))
-                    ? this.store.palette.borderStrong
-                    : Color.Transparent
-                })
-                .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
-                .padding({ left: 12, right: 12 })
-                .onClick(() => {
-                  if (preset.expr === ORBIT_AUTOMATION_CUSTOM_CRON) {
-                    this.draftSchedCustomCronMode = true;
-                  } else {
-                    this.draftSchedCustomCronMode = false;
-                    this.draftSchedCron = preset.expr;
+            Repeat<OrbitAutomationCronPresetSpec>(ORBIT_AUTOMATION_CRON_PRESETS)
+              .each((ri: RepeatItem<OrbitAutomationCronPresetSpec>) => {
+                OrbitAutomationPresetChip({
+                  chipLabel: ri.item.label,
+                  isSelected: this.isCronPresetSelected(ri.item.expr),
+                  onSelect: () => {
+                    if (ri.item.expr === ORBIT_AUTOMATION_CUSTOM_CRON) {
+                      this.draftSchedCustomCronMode = true;
+                    } else {
+                      this.draftSchedCustomCronMode = false;
+                      this.draftSchedCron = ri.item.expr;
+                    }
+                    this.markFormEdited('schedule');
+                    this.store.triggerHapticPreset('selection');
                   }
-                  this.markFormEdited('schedule');
-                  this.store.triggerHapticPreset('selection');
                 })
-              },
-              (preset: OrbitAutomationCronPresetSpec): string =>
-                `cr_pre_${preset.expr}_${this.draftSchedCustomCronMode ? 1 : 0}_${this.draftSchedCron}`
-            )
+              })
+              .key((preset: OrbitAutomationCronPresetSpec): string => `cr_pre_${preset.expr}`)
           }
           .width('100%')
 
@@ -3116,7 +3464,7 @@ export struct OrbitAutomationsPage {
             Column({ space: 6 }) {
               TextInput({ placeholder: $r('app.string.automations_ph_cron'), text: this.draftSchedCron })
                 .attributeModifier(
-                  orbitInputMono(this.store.palette.fgPrimary, this.store.palette.fgMuted, this.store.palette.recessed)
+                  orbitInputMono(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.fgMuted, ORBIT_COLOR.recessed)
                 )
                 .height(OrbitTokens.HIT_COMPACT)
                 .borderRadius(OrbitTokens.RADIUS_MD)
@@ -3135,7 +3483,7 @@ export struct OrbitAutomationsPage {
 
               if (this.draftSchedCron.trim().length > 0) {
                 Text(formatCronHumanResource(this.draftSchedCron))
-                  .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                  .attributeModifier(orbitTextMeta(ORBIT_COLOR.fgMuted))
                   .padding({ left: OrbitTokens.SPACE_XS })
                   .width('100%')
                   .textAlign(TextAlign.Start)
@@ -3147,9 +3495,9 @@ export struct OrbitAutomationsPage {
         }
         .width('100%')
         .padding(OrbitTokens.SPACE_LG)
-        .backgroundColor(this.store.palette.listCard)
+        .backgroundColor(ORBIT_COLOR.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
       }
       .width('100%')
 
@@ -3159,8 +3507,8 @@ export struct OrbitAutomationsPage {
         Column() {
           TextArea({ placeholder: $r('app.string.automations_ph_trigger_prompt'), text: this.draftSchedPrompt })
             .fontSize(OrbitTokens.FONT_SUBHEAD)
-            .fontColor(this.store.palette.fgPrimary)
-            .placeholderColor(this.store.palette.fgMuted)
+            .fontColor(ORBIT_COLOR.fgPrimary)
+            .placeholderColor(ORBIT_COLOR.fgMuted)
             .backgroundColor(Color.Transparent)
             .constraintSize({ minHeight: 88, maxHeight: 160 })
             .padding(OrbitTokens.SPACE_MD)
@@ -3177,9 +3525,9 @@ export struct OrbitAutomationsPage {
             })
         }
         .width('100%')
-        .backgroundColor(this.store.palette.listCard)
+        .backgroundColor(ORBIT_COLOR.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
       }
       .width('100%')
 
@@ -3190,13 +3538,13 @@ export struct OrbitAutomationsPage {
           OrbitIcon({
             icon: $r('app.media.ic_lucide_git_branch'),
             iconSize: 16,
-            iconColor: this.store.palette.iconSecondary
+            iconColor: ORBIT_COLOR.iconSecondary
           })
           Text($r('app.string.automations_run_in_worktree'))
-            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary))
+            .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgPrimary))
             .layoutWeight(1)
           Toggle({ type: ToggleType.Switch, isOn: this.draftSchedWorktree })
-            .selectedColor(this.store.palette.accentPrimaryFill)
+            .selectedColor(ORBIT_COLOR.accentPrimaryFill)
             .onChange((on: boolean) => {
               this.draftSchedWorktree = on;
               this.markFormEdited('schedule');
@@ -3205,9 +3553,9 @@ export struct OrbitAutomationsPage {
         .width('100%')
         .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
         .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_MD, top: 8, bottom: 8 })
-        .backgroundColor(this.store.palette.listCard)
+        .backgroundColor(ORBIT_COLOR.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')
@@ -3225,61 +3573,24 @@ export struct OrbitAutomationsPage {
         this.renderFormFieldLabel($r('app.string.automations_field_duration'))
         Column({ space: OrbitTokens.SPACE_MD }) {
           Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
-            ForEach(
-              ORBIT_AUTOMATION_TIMER_PRESETS,
-              (preset: OrbitAutomationTimerPresetSpec) => {
-                Button({ type: ButtonType.Capsule, stateEffect: true }) {
-                  Text(preset.label)
-                    .attributeModifier(
-                      orbitTextMeta(
-                        (preset.seconds === 0
-                          ? this.draftTimerCustomMode
-                          : (!this.draftTimerCustomMode && this.draftTimerSecs.trim() === `${preset.seconds}`))
-                          ? this.store.palette.fgPrimary
-                          : this.store.palette.fgSecondary,
-                        (preset.seconds === 0
-                          ? this.draftTimerCustomMode
-                          : (!this.draftTimerCustomMode && this.draftTimerSecs.trim() === `${preset.seconds}`))
-                          ? FontWeight.Medium
-                          : FontWeight.Regular
-                      )
-                    )
-                }
-                .backgroundColor(
-                  (preset.seconds === 0
-                    ? this.draftTimerCustomMode
-                    : (!this.draftTimerCustomMode && this.draftTimerSecs.trim() === `${preset.seconds}`))
-                    ? this.store.palette.accentPrimarySoft
-                    : this.store.palette.subtleSurface
-                )
-                .border({
-                  width: (preset.seconds === 0
-                    ? this.draftTimerCustomMode
-                    : (!this.draftTimerCustomMode && this.draftTimerSecs.trim() === `${preset.seconds}`))
-                    ? 1
-                    : OrbitTokens.HAIRLINE,
-                  color: (preset.seconds === 0
-                    ? this.draftTimerCustomMode
-                    : (!this.draftTimerCustomMode && this.draftTimerSecs.trim() === `${preset.seconds}`))
-                    ? this.store.palette.borderStrong
-                    : Color.Transparent
-                })
-                .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
-                .padding({ left: 12, right: 12 })
-                .onClick(() => {
-                  if (preset.seconds === 0) {
-                    this.draftTimerCustomMode = true;
-                  } else {
-                    this.draftTimerCustomMode = false;
-                    this.draftTimerSecs = `${preset.seconds}`;
+            Repeat<OrbitAutomationTimerPresetSpec>(ORBIT_AUTOMATION_TIMER_PRESETS)
+              .each((ri: RepeatItem<OrbitAutomationTimerPresetSpec>) => {
+                OrbitAutomationPresetChip({
+                  chipLabel: ri.item.label,
+                  isSelected: this.isTimerPresetSelected(ri.item.seconds),
+                  onSelect: () => {
+                    if (ri.item.seconds === 0) {
+                      this.draftTimerCustomMode = true;
+                    } else {
+                      this.draftTimerCustomMode = false;
+                      this.draftTimerSecs = `${ri.item.seconds}`;
+                    }
+                    this.markFormEdited('timer');
+                    this.store.triggerHapticPreset('selection');
                   }
-                  this.markFormEdited('timer');
-                  this.store.triggerHapticPreset('selection');
                 })
-              },
-              (preset: OrbitAutomationTimerPresetSpec): string =>
-                `tm_pre_${preset.seconds}_${this.draftTimerCustomMode ? 1 : 0}_${this.draftTimerSecs}`
-            )
+              })
+              .key((preset: OrbitAutomationTimerPresetSpec): string => `tm_pre_${preset.seconds}`)
           }
           .width('100%')
 
@@ -3287,7 +3598,7 @@ export struct OrbitAutomationsPage {
             TextInput({ placeholder: $r('app.string.automations_ph_seconds_example'), text: this.draftTimerSecs })
               .type(InputType.Number)
               .attributeModifier(
-                orbitInputMono(this.store.palette.fgPrimary, this.store.palette.fgMuted, this.store.palette.recessed)
+                orbitInputMono(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.fgMuted, ORBIT_COLOR.recessed)
               )
               .height(OrbitTokens.HIT_COMPACT)
               .borderRadius(OrbitTokens.RADIUS_MD)
@@ -3307,9 +3618,9 @@ export struct OrbitAutomationsPage {
         }
         .width('100%')
         .padding(OrbitTokens.SPACE_LG)
-        .backgroundColor(this.store.palette.listCard)
+        .backgroundColor(ORBIT_COLOR.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
       }
       .width('100%')
 
@@ -3321,17 +3632,17 @@ export struct OrbitAutomationsPage {
             Text($r('app.string.automations_timer_unconditional'))
               .attributeModifier(
                 orbitTextMeta(
-                  this.draftTimerCond === 'never' ? this.store.palette.fgPrimary : this.store.palette.fgSecondary,
+                  this.draftTimerCond === 'never' ? ORBIT_COLOR.fgPrimary : ORBIT_COLOR.fgSecondary,
                   this.draftTimerCond === 'never' ? FontWeight.Medium : FontWeight.Regular
                 )
               )
           }
           .backgroundColor(
-            this.draftTimerCond === 'never' ? this.store.palette.accentPrimarySoft : this.store.palette.subtleSurface
+            this.draftTimerCond === 'never' ? ORBIT_COLOR.accentPrimarySoft : ORBIT_COLOR.subtleSurface
           )
           .border({
             width: this.draftTimerCond === 'never' ? 1 : OrbitTokens.HAIRLINE,
-            color: this.draftTimerCond === 'never' ? this.store.palette.borderStrong : Color.Transparent
+            color: this.draftTimerCond === 'never' ? ORBIT_COLOR.borderStrong : Color.Transparent
           })
           .height(OrbitTokens.CONTROL_PILL_MD)
           .layoutWeight(1)
@@ -3343,17 +3654,17 @@ export struct OrbitAutomationsPage {
             Text($r('app.string.automations_timer_cancel_on_reply'))
               .attributeModifier(
                 orbitTextMeta(
-                  this.draftTimerCond !== 'never' ? this.store.palette.fgPrimary : this.store.palette.fgSecondary,
+                  this.draftTimerCond !== 'never' ? ORBIT_COLOR.fgPrimary : ORBIT_COLOR.fgSecondary,
                   this.draftTimerCond !== 'never' ? FontWeight.Medium : FontWeight.Regular
                 )
               )
           }
           .backgroundColor(
-            this.draftTimerCond !== 'never' ? this.store.palette.accentPrimarySoft : this.store.palette.subtleSurface
+            this.draftTimerCond !== 'never' ? ORBIT_COLOR.accentPrimarySoft : ORBIT_COLOR.subtleSurface
           )
           .border({
             width: this.draftTimerCond !== 'never' ? 1 : OrbitTokens.HAIRLINE,
-            color: this.draftTimerCond !== 'never' ? this.store.palette.borderStrong : Color.Transparent
+            color: this.draftTimerCond !== 'never' ? ORBIT_COLOR.borderStrong : Color.Transparent
           })
           .height(OrbitTokens.CONTROL_PILL_MD)
           .layoutWeight(1)
@@ -3364,9 +3675,9 @@ export struct OrbitAutomationsPage {
         }
         .width('100%')
         .padding(OrbitTokens.SPACE_MD)
-        .backgroundColor(this.store.palette.listCard)
+        .backgroundColor(ORBIT_COLOR.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
       }
       .width('100%')
 
@@ -3376,8 +3687,8 @@ export struct OrbitAutomationsPage {
         Column() {
           TextArea({ placeholder: $r('app.string.automations_ph_timer_prompt'), text: this.draftTimerPrompt })
             .fontSize(OrbitTokens.FONT_SUBHEAD)
-            .fontColor(this.store.palette.fgPrimary)
-            .placeholderColor(this.store.palette.fgMuted)
+            .fontColor(ORBIT_COLOR.fgPrimary)
+            .placeholderColor(ORBIT_COLOR.fgMuted)
             .backgroundColor(Color.Transparent)
             .constraintSize({ minHeight: 88, maxHeight: 150 })
             .padding(OrbitTokens.SPACE_MD)
@@ -3394,9 +3705,9 @@ export struct OrbitAutomationsPage {
             })
         }
         .width('100%')
-        .backgroundColor(this.store.palette.listCard)
+        .backgroundColor(ORBIT_COLOR.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
       }
       .width('100%')
     }
@@ -3413,8 +3724,8 @@ export struct OrbitAutomationsPage {
         Column() {
           TextArea({ placeholder: $r('app.string.automations_ph_goal_objective'), text: this.draftGoalObjective })
             .fontSize(OrbitTokens.FONT_SUBHEAD)
-            .fontColor(this.store.palette.fgPrimary)
-            .placeholderColor(this.store.palette.fgMuted)
+            .fontColor(ORBIT_COLOR.fgPrimary)
+            .placeholderColor(ORBIT_COLOR.fgMuted)
             .backgroundColor(Color.Transparent)
             .constraintSize({ minHeight: 88, maxHeight: 160 })
             .padding(OrbitTokens.SPACE_MD)
@@ -3431,9 +3742,9 @@ export struct OrbitAutomationsPage {
             })
         }
         .width('100%')
-        .backgroundColor(this.store.palette.listCard)
+        .backgroundColor(ORBIT_COLOR.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
       }
       .width('100%')
 
@@ -3442,7 +3753,7 @@ export struct OrbitAutomationsPage {
         Column({ space: 0 }) {
           TextInput({ placeholder: $r('app.string.automations_ph_verify_cmd'), text: this.draftGoalVerifyCmd })
             .attributeModifier(
-              orbitInputMono(this.store.palette.fgPrimary, this.store.palette.fgMuted, Color.Transparent)
+              orbitInputMono(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.fgMuted, Color.Transparent)
             )
             .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
             .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
@@ -3462,12 +3773,12 @@ export struct OrbitAutomationsPage {
 
           Row({ space: OrbitTokens.SPACE_MD }) {
             Text($r('app.string.automations_field_max_iter'))
-              .attributeModifier(orbitTextSubhead(this.store.palette.fgSecondary))
+              .attributeModifier(orbitTextSubhead(ORBIT_COLOR.fgSecondary))
               .layoutWeight(1)
             TextInput({ placeholder: $r('app.string.automations_ph_max'), text: this.draftGoalMaxIter })
               .type(InputType.Number)
               .attributeModifier(
-                orbitInputMono(this.store.palette.fgPrimary, this.store.palette.fgMuted, this.store.palette.recessed)
+                orbitInputMono(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.fgMuted, ORBIT_COLOR.recessed)
               )
               .textAlign(TextAlign.Center)
               .height(OrbitTokens.CONTROL_SM)
@@ -3490,9 +3801,9 @@ export struct OrbitAutomationsPage {
           .alignItems(VerticalAlign.Center)
         }
         .width('100%')
-        .backgroundColor(this.store.palette.listCard)
+        .backgroundColor(ORBIT_COLOR.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
         .clip(true)
       }
       .width('100%')
@@ -3510,7 +3821,7 @@ export struct OrbitAutomationsPage {
         Column() {
           TextInput({ placeholder: $r('app.string.automations_ph_monitor_name'), text: this.draftMonitorName })
             .attributeModifier(
-              orbitInputSubhead(this.store.palette.fgPrimary, this.store.palette.fgMuted, Color.Transparent)
+              orbitInputSubhead(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.fgMuted, Color.Transparent)
             )
             .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
             .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
@@ -3527,9 +3838,9 @@ export struct OrbitAutomationsPage {
             })
         }
         .width('100%')
-        .backgroundColor(this.store.palette.listCard)
+        .backgroundColor(ORBIT_COLOR.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
       }
       .width('100%')
 
@@ -3541,17 +3852,17 @@ export struct OrbitAutomationsPage {
               Text($r('app.string.automations_monitor_kind_cmd'))
                 .attributeModifier(
                   orbitTextMeta(
-                    this.draftMonitorKind === 'command_stream' ? this.store.palette.fgPrimary : this.store.palette.fgSecondary,
+                    this.draftMonitorKind === 'command_stream' ? ORBIT_COLOR.fgPrimary : ORBIT_COLOR.fgSecondary,
                     this.draftMonitorKind === 'command_stream' ? FontWeight.Medium : FontWeight.Regular
                   )
                 )
             }
             .backgroundColor(
-              this.draftMonitorKind === 'command_stream' ? this.store.palette.accentPrimarySoft : this.store.palette.subtleSurface
+              this.draftMonitorKind === 'command_stream' ? ORBIT_COLOR.accentPrimarySoft : ORBIT_COLOR.subtleSurface
             )
             .border({
               width: this.draftMonitorKind === 'command_stream' ? 1 : OrbitTokens.HAIRLINE,
-              color: this.draftMonitorKind === 'command_stream' ? this.store.palette.borderStrong : Color.Transparent
+              color: this.draftMonitorKind === 'command_stream' ? ORBIT_COLOR.borderStrong : Color.Transparent
             })
             .height(OrbitTokens.CONTROL_PILL_MD)
             .layoutWeight(1)
@@ -3563,17 +3874,17 @@ export struct OrbitAutomationsPage {
               Text($r('app.string.automations_monitor_kind_log'))
                 .attributeModifier(
                   orbitTextMeta(
-                    this.draftMonitorKind === 'log_file_tail' ? this.store.palette.fgPrimary : this.store.palette.fgSecondary,
+                    this.draftMonitorKind === 'log_file_tail' ? ORBIT_COLOR.fgPrimary : ORBIT_COLOR.fgSecondary,
                     this.draftMonitorKind === 'log_file_tail' ? FontWeight.Medium : FontWeight.Regular
                   )
                 )
             }
             .backgroundColor(
-              this.draftMonitorKind === 'log_file_tail' ? this.store.palette.accentPrimarySoft : this.store.palette.subtleSurface
+              this.draftMonitorKind === 'log_file_tail' ? ORBIT_COLOR.accentPrimarySoft : ORBIT_COLOR.subtleSurface
             )
             .border({
               width: this.draftMonitorKind === 'log_file_tail' ? 1 : OrbitTokens.HAIRLINE,
-              color: this.draftMonitorKind === 'log_file_tail' ? this.store.palette.borderStrong : Color.Transparent
+              color: this.draftMonitorKind === 'log_file_tail' ? ORBIT_COLOR.borderStrong : Color.Transparent
             })
             .height(OrbitTokens.CONTROL_PILL_MD)
             .layoutWeight(1)
@@ -3585,17 +3896,17 @@ export struct OrbitAutomationsPage {
               Text('HTTP') // i18n-ignore
                 .attributeModifier(
                   orbitTextMeta(
-                    this.draftMonitorKind === 'http_health' ? this.store.palette.fgPrimary : this.store.palette.fgSecondary,
+                    this.draftMonitorKind === 'http_health' ? ORBIT_COLOR.fgPrimary : ORBIT_COLOR.fgSecondary,
                     this.draftMonitorKind === 'http_health' ? FontWeight.Medium : FontWeight.Regular
                   )
                 )
             }
             .backgroundColor(
-              this.draftMonitorKind === 'http_health' ? this.store.palette.accentPrimarySoft : this.store.palette.subtleSurface
+              this.draftMonitorKind === 'http_health' ? ORBIT_COLOR.accentPrimarySoft : ORBIT_COLOR.subtleSurface
             )
             .border({
               width: this.draftMonitorKind === 'http_health' ? 1 : OrbitTokens.HAIRLINE,
-              color: this.draftMonitorKind === 'http_health' ? this.store.palette.borderStrong : Color.Transparent
+              color: this.draftMonitorKind === 'http_health' ? ORBIT_COLOR.borderStrong : Color.Transparent
             })
             .height(OrbitTokens.CONTROL_PILL_MD)
             .layoutWeight(1)
@@ -3613,7 +3924,7 @@ export struct OrbitAutomationsPage {
             text: this.draftMonitorTarget
           })
             .attributeModifier(
-              orbitInputMono(this.store.palette.fgPrimary, this.store.palette.fgMuted, this.store.palette.recessed)
+              orbitInputMono(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.fgMuted, ORBIT_COLOR.recessed)
             )
             .height(OrbitTokens.HIT_COMPACT)
             .borderRadius(OrbitTokens.RADIUS_MD)
@@ -3633,7 +3944,7 @@ export struct OrbitAutomationsPage {
           if (this.draftMonitorKind !== 'http_health') {
             TextInput({ placeholder: $r('app.string.automations_ph_regex'), text: this.draftMonitorPattern })
               .attributeModifier(
-                orbitInputMono(this.store.palette.fgPrimary, this.store.palette.fgMuted, this.store.palette.recessed)
+                orbitInputMono(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.fgMuted, ORBIT_COLOR.recessed)
               )
               .height(OrbitTokens.HIT_COMPACT)
               .borderRadius(OrbitTokens.RADIUS_MD)
@@ -3653,9 +3964,9 @@ export struct OrbitAutomationsPage {
         }
         .width('100%')
         .padding(OrbitTokens.SPACE_LG)
-        .backgroundColor(this.store.palette.listCard)
+        .backgroundColor(ORBIT_COLOR.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
       }
       .width('100%')
     }
@@ -3670,7 +3981,7 @@ export struct OrbitAutomationsPage {
         Column() {
           TextInput({ placeholder: $r('app.string.automations_ph_workflow_name'), text: this.draftWorkflowName })
             .attributeModifier(
-              orbitInputSubhead(this.store.palette.fgPrimary, this.store.palette.fgMuted, Color.Transparent)
+              orbitInputSubhead(ORBIT_COLOR.fgPrimary, ORBIT_COLOR.fgMuted, Color.Transparent)
             )
             .constraintSize({ minHeight: OrbitTokens.HIT_MIN })
             .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_LG })
@@ -3687,9 +3998,9 @@ export struct OrbitAutomationsPage {
             })
         }
         .width('100%')
-        .backgroundColor(this.store.palette.listCard)
+        .backgroundColor(ORBIT_COLOR.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
       }
       .width('100%')
 
@@ -3698,8 +4009,8 @@ export struct OrbitAutomationsPage {
         Column() {
           TextArea({ placeholder: $r('app.string.automations_ph_workflow_steps'), text: this.draftWorkflowPrompt })
             .fontSize(OrbitTokens.FONT_SUBHEAD)
-            .fontColor(this.store.palette.fgPrimary)
-            .placeholderColor(this.store.palette.fgMuted)
+            .fontColor(ORBIT_COLOR.fgPrimary)
+            .placeholderColor(ORBIT_COLOR.fgMuted)
             .backgroundColor(Color.Transparent)
             .constraintSize({ minHeight: 100, maxHeight: 180 })
             .padding(OrbitTokens.SPACE_MD)
@@ -3716,9 +4027,9 @@ export struct OrbitAutomationsPage {
             })
         }
         .width('100%')
-        .backgroundColor(this.store.palette.listCard)
+        .backgroundColor(ORBIT_COLOR.listCard)
         .borderRadius(OrbitTokens.RADIUS_LG)
-        .border({ width: OrbitTokens.HAIRLINE, color: this.store.palette.hairline })
+        .border({ width: OrbitTokens.HAIRLINE, color: ORBIT_COLOR.hairline })
       }
       .width('100%')
     }
@@ -3734,49 +4045,15 @@ export struct OrbitAutomationsPage {
       Stack({ alignContent: Alignment.End }) {
         Scroll() {
           Row({ space: 6 }) {
-            ForEach(
-              ORBIT_AUTOMATION_KIND_OPTIONS,
-              (opt: OrbitAutomationKindOption) => {
-                Button({ type: ButtonType.Capsule, stateEffect: true }) {
-                  Row({ space: 5 }) {
-                    OrbitIcon({
-                      icon: opt.icon,
-                      iconSize: 13,
-                      iconColor: this.createKind === opt.kind
-                        ? this.store.palette.iconPrimary
-                        : this.store.palette.fgMuted
-                    })
-                    Text(opt.label)
-                      .attributeModifier(
-                        orbitTextMeta(
-                          this.createKind === opt.kind
-                            ? this.store.palette.fgPrimary
-                            : this.store.palette.fgMuted,
-                          this.createKind === opt.kind ? FontWeight.Medium : FontWeight.Regular
-                        )
-                      )
-                  }
-                  .alignItems(VerticalAlign.Center)
-                }
-                .constraintSize({ minHeight: OrbitTokens.CONTROL_PILL_MD })
-                .padding({ left: 12, right: 12 })
-                .backgroundColor(
-                  this.createKind === opt.kind ? this.store.palette.listCard : Color.Transparent
-                )
-                .border({
-                  width: this.createKind === opt.kind ? OrbitTokens.HAIRLINE : 0,
-                  color: this.store.palette.hairline
+            Repeat<OrbitAutomationKindOption>(ORBIT_AUTOMATION_KIND_OPTIONS)
+              .each((ri: RepeatItem<OrbitAutomationKindOption>) => {
+                OrbitAutomationKindChip({
+                  kindOption: ri.item,
+                  isSelected: this.createKind === ri.item.kind,
+                  onSelect: this.handleSelectCreateKind
                 })
-                .onClick(() => {
-                  if (this.createKind !== opt.kind) {
-                    this.createKind = opt.kind;
-                    this.store.triggerHapticPreset('selection');
-                  }
-                })
-              },
-              (opt: OrbitAutomationKindOption): string =>
-                `cr_kind_${opt.kind}_${this.createKind === opt.kind ? 1 : 0}`
-            )
+              })
+              .key((opt: OrbitAutomationKindOption): string => `cr_kind_${opt.kind}`)
           }
           .padding({ left: OrbitTokens.SPACE_LG, right: OrbitTokens.SPACE_XL })
         }
@@ -3793,7 +4070,7 @@ export struct OrbitAutomationsPage {
             angle: 90,
             colors: [
               [$r('app.color.orbit_surface_grouped_transparent'), 0.0],
-              [this.store.palette.groupedCanvas, 1.0]
+              [ORBIT_COLOR.groupedCanvas, 1.0]
             ]
           })
       }
@@ -3829,7 +4106,11 @@ export struct OrbitAutomationsPage {
       .edgeEffect(EdgeEffect.Spring)
       .onWillScroll(
         (_xOffset: number, yOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
-          if (isUserInitiatedScrollSource(scrollSource) && Math.abs(yOffset) > 1) {
+          if (
+            (this.store.keyboardHeightVp > 0 || this.store.shellStore.isTextInputFocused) &&
+            isUserInitiatedScrollSource(scrollSource) &&
+            Math.abs(yOffset) > 1
+          ) {
             dismissHarmonyKeyboard(this.getUIContext());
           }
         }
@@ -3839,7 +4120,7 @@ export struct OrbitAutomationsPage {
       Column() {
         Button($r('app.string.action_create'), { type: ButtonType.Capsule, stateEffect: true })
           .attributeModifier(
-            orbitButtonSubhead(this.store.palette.onAccent, this.store.palette.accentPrimaryFill)
+            orbitButtonSubhead(ORBIT_COLOR.onAccent, ORBIT_COLOR.accentPrimaryFill)
           )
           .width('100%')
           .height(44)
@@ -3858,8 +4139,8 @@ export struct OrbitAutomationsPage {
           ? OrbitTokens.SPACE_MD
           : Math.max(OrbitTokens.SPACE_LG, this.store.safeBottomVp)
       })
-      .backgroundColor(this.store.palette.groupedCanvas)
-      .border({ width: { top: OrbitTokens.HAIRLINE }, color: this.store.palette.hairline })
+      .backgroundColor(ORBIT_COLOR.groupedCanvas)
+      .border({ width: { top: OrbitTokens.HAIRLINE }, color: ORBIT_COLOR.hairline })
     }
     .width('100%')
     .height('100%')
@@ -3871,7 +4152,7 @@ export struct OrbitAutomationsPage {
       Column()
         .width('100%')
         .height(this.store.safeTopVp)
-        .backgroundColor(this.store.palette.groupedCanvas)
+        .backgroundColor(ORBIT_COLOR.groupedCanvas)
 
       Column({ space: 0 }) {
         if (this.viewMode === 'detail') {
@@ -3887,9 +4168,7 @@ export struct OrbitAutomationsPage {
           }
           .pullToRefresh(true)
           .onRefreshing(() => {
-            this.store.triggerHapticPreset('selection');
-            this.pullRefreshing = true;
-            void this.refresh(true);
+            this.handlePullRefresh();
           })
           .width('100%')
           .layoutWeight(1)
@@ -3903,12 +4182,12 @@ export struct OrbitAutomationsPage {
       Column()
         .width('100%')
         .height(this.store.keyboardHeightVp)
-        .backgroundColor(this.store.palette.groupedCanvas)
+        .backgroundColor(ORBIT_COLOR.groupedCanvas)
     }
     .width('100%')
     .height('100%')
     .alignItems(HorizontalAlign.Center)
-    .backgroundColor(this.store.palette.groupedCanvas)
+    .backgroundColor(ORBIT_COLOR.groupedCanvas)
     .expandSafeArea(
       [SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
       [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END]

@@ -10,18 +10,23 @@ function normalizeSlashBadge(raw: string): string {
 
 export interface SeparatedPromptBadges {
   slashDirective: string;
+  imageBadges: PromptBadgeDto[];
   attachmentBadges: PromptBadgeDto[];
 }
 
 /**
- * Separates `slash` badges from attachment badges so slash directives render ONCE
- * (aligned with desktop `stage-prompt-controls.tsx:940-964`).
+ * Separates `slash`, `image`, and non-image attachment badges so:
+ * - `slashDirective` renders ONCE inside the prompt bubble;
+ * - `imageBadges` render as right-aligned rounded thumbnails cleanly ABOVE the prompt bubble;
+ * - `attachmentBadges` render inside the top of the prompt bubble (aligned with desktop
+ *   `stage-prompt-controls.tsx:940-964`).
  */
 export function separatePromptBadges(
   explicitSlashDirective: string,
   badges: PromptBadgeDto[]
 ): SeparatedPromptBadges {
   let slashDirective = normalizeSlashBadge(explicitSlashDirective);
+  const imageBadges: PromptBadgeDto[] = [];
   const attachmentBadges: PromptBadgeDto[] = [];
   for (let i = 0; i < badges.length; i++) {
     const b = badges[i];
@@ -31,10 +36,15 @@ export function separatePromptBadges(
       }
       continue;
     }
+    if (b.kind === 'image') {
+      imageBadges.push(b);
+      continue;
+    }
     attachmentBadges.push(b);
   }
   return {
     slashDirective: slashDirective,
+    imageBadges: imageBadges,
     attachmentBadges: attachmentBadges
   };
 }

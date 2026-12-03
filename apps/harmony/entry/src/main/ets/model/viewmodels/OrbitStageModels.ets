@@ -439,15 +439,18 @@ export function extractQuotedSourceText(
 export class OrbitTableRowModel {
   readonly rowKey: string;
   @Trace cells: string[] = [];
+  @Trace cellSpans: InlineSpanDto[][] = [];
   @Trace version: number = 0;
 
-  constructor(rowKey: string, cells: string[]) {
+  constructor(rowKey: string, cells: string[], cellSpans?: InlineSpanDto[][]) {
     this.rowKey = rowKey;
     this.cells = cells.slice();
+    this.cellSpans = cellSpans !== undefined ? cellSpans : [];
   }
 
-  public patchCells(nextCells: string[]): boolean {
-    let changed = nextCells.length !== this.cells.length;
+  public patchCells(nextCells: string[], nextCellSpans?: InlineSpanDto[][]): boolean {
+    const incomingSpans = nextCellSpans !== undefined ? nextCellSpans : [];
+    let changed = nextCells.length !== this.cells.length || incomingSpans.length !== this.cellSpans.length;
     if (!changed) {
       for (let i = 0; i < nextCells.length; i++) {
         if (this.cells[i] !== nextCells[i]) {
@@ -456,10 +459,35 @@ export class OrbitTableRowModel {
         }
       }
     }
+    if (!changed && incomingSpans.length > 0) {
+      for (let i = 0; i < incomingSpans.length; i++) {
+        const prevCell = this.cellSpans[i];
+        const nextCell = incomingSpans[i];
+        if (prevCell.length !== nextCell.length) {
+          changed = true;
+          break;
+        }
+        for (let j = 0; j < nextCell.length; j++) {
+          if (
+            prevCell[j].text !== nextCell[j].text ||
+            (prevCell[j].link_url ?? '') !== (nextCell[j].link_url ?? '') ||
+            prevCell[j].inline_code !== nextCell[j].inline_code ||
+            prevCell[j].bold !== nextCell[j].bold
+          ) {
+            changed = true;
+            break;
+          }
+        }
+        if (changed) {
+          break;
+        }
+      }
+    }
     if (!changed) {
       return false;
     }
     this.cells = nextCells.slice();
+    this.cellSpans = incomingSpans;
     this.version += 1;
     return true;
   }
@@ -683,12 +711,19 @@ export class OrbitRichBlockModel {
       let tableMutated = this.tableRowModels.length !== this.tableRowTexts.length;
       for (let r = 0; r < this.tableRowTexts.length; r++) {
         const rowCells = this.tableRowTexts[r];
+        const rowCellSpans: InlineSpanDto[][] = [];
+        if (r < this.tableRows.length) {
+          const dtoCells = this.tableRows[r].cells;
+          for (let c = 0; c < dtoCells.length; c++) {
+            rowCellSpans.push(dtoCells[c].spans);
+          }
+        }
         if (r < this.tableRowModels.length) {
-          if (this.tableRowModels[r].patchCells(rowCells)) {
+          if (this.tableRowModels[r].patchCells(rowCells, rowCellSpans)) {
             tableMutated = true;
           }
         } else {
-          this.tableRowModels.push(new OrbitTableRowModel(`${this.blockKey}:tr_${r}`, rowCells));
+          this.tableRowModels.push(new OrbitTableRowModel(`${this.blockKey}:tr_${r}`, rowCells, rowCellSpans));
           tableMutated = true;
         }
       }

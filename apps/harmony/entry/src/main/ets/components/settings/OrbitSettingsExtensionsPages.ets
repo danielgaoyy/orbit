@@ -20,6 +20,7 @@ import {
   OrbitMemoryCwdOptionBinding,
   OrbitMemoryRowBinding,
   OrbitPluginRowBinding,
+  OrbitPullRefreshController,
   OrbitSettingsControlBinding,
   OrbitSettingsRequestGuard,
   applySettledMcpToggle,
@@ -37,7 +38,8 @@ import {
   isPluginRowBindingActive,
   isSettingsControlBindingActive,
   resolveEffectiveMemoryCwd,
-  resolveHostScopedExtensionCwdPure
+  resolveHostScopedExtensionCwdPure,
+  settleSettingsPullRefreshWork
 } from './OrbitSettingsNavModel';
 
 /**
@@ -110,8 +112,10 @@ export struct OrbitSettingsMcpPage {
 
   @Local private store: OrbitHarmonyStore = orbitRuntime();
   private readonly guard: OrbitSettingsRequestGuard = new OrbitSettingsRequestGuard();
+  private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
   @Local private serverBindings: OrbitMcpRowBinding[] = [];
   @Local private loading: boolean = false;
+  @Local private isRefreshing: boolean = false;
   @Local private errorText: string = '';
   @Local private includeProjectScope: boolean = true;
   @Local private selectedProjectCwd: string = '';
@@ -188,7 +192,7 @@ export struct OrbitSettingsMcpPage {
     this.hasHiddenSinceAppear = false;
     this.visibleEpoch += 1;
     this.guard.setVisible(true);
-    this.loadServers();
+    void this.loadServers();
   }
 
   aboutToDisappear(): void {
@@ -196,23 +200,27 @@ export struct OrbitSettingsMcpPage {
     this.pageVisible = false;
     this.visibleEpoch += 1;
     this.guard.unmount();
+    this.pullRefreshCtrl.unmount();
     this.clearLoadedServersState();
     this.loading = false;
+    this.isRefreshing = false;
   }
 
   @Monitor('hostId', 'rootEpoch', 'store.hostSelectionEpoch')
   onHostChanged(_mon: IMonitor): void {
     this.guard.invalidate(this.resolvedHostId(), '__reset__');
+    this.pullRefreshCtrl.onScopeChanged(this.resolvedHostId());
+    this.isRefreshing = false;
     this.clearLoadedServersState();
     this.selectedProjectCwd = '';
     this.errorText = '';
     this.loading = false;
     if (this.pageMounted && this.pageVisible) {
-      this.loadServers();
+      void this.loadServers();
     }
   }
 
-  private loadServers(): void {
+  private async loadServers(): Promise<void> {
     if (!this.pageMounted || !this.pageVisible) {
       this.loading = false;
       return;
@@ -245,47 +253,62 @@ export struct OrbitSettingsMcpPage {
     }
     this.loading = true;
     this.errorText = '';
-    this.store.listExternalMcpServersScoped(targetHost, targetCwd).then((res) => {
-      if (
-        !this.pageMounted ||
-        !this.pageVisible ||
-        capturedVisibleEpoch !== this.visibleEpoch ||
-        !this.guard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
-      ) {
-        return;
+    const res = await this.store.listExternalMcpServersScoped(targetHost, targetCwd);
+    if (
+      !this.pageMounted ||
+      !this.pageVisible ||
+      capturedVisibleEpoch !== this.visibleEpoch ||
+      !this.guard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+    ) {
+      return;
+    }
+    this.loading = false;
+    if (this.mutationEpoch !== capturedMutationEpoch) {
+      return;
+    }
+    if (res.ok && res.data !== null) {
+      this.nextLoadSeq += 1;
+      const batchSeq = this.nextLoadSeq;
+      const nextBindings: OrbitMcpRowBinding[] = [];
+      for (let i = 0; i < res.data.length; i++) {
+        nextBindings.push({
+          loadSeq: batchSeq,
+          hostId: targetHost,
+          hostSelectionEpoch: capturedGlobalHostEpoch,
+          rootEpoch: capturedRootEpoch,
+          visibleEpoch: capturedVisibleEpoch,
+          scopeKey: scopeKey,
+          requestCwd: targetCwd,
+          server: res.data[i]
+        });
       }
-      this.loading = false;
-      if (this.mutationEpoch !== capturedMutationEpoch) {
-        return;
+      this.loadedListSeq = batchSeq;
+      this.loadedHostId = targetHost;
+      this.loadedScopeKey = scopeKey;
+      this.serverBindings = nextBindings;
+      this.errorText = '';
+    } else {
+      if (this.loadedHostId !== targetHost || this.loadedScopeKey !== scopeKey) {
+        this.clearLoadedServersState();
       }
-      if (res.ok && res.data !== null) {
-        this.nextLoadSeq += 1;
-        const batchSeq = this.nextLoadSeq;
-        const nextBindings: OrbitMcpRowBinding[] = [];
-        for (let i = 0; i < res.data.length; i++) {
-          nextBindings.push({
-            loadSeq: batchSeq,
-            hostId: targetHost,
-            hostSelectionEpoch: capturedGlobalHostEpoch,
-            rootEpoch: capturedRootEpoch,
-            visibleEpoch: capturedVisibleEpoch,
-            scopeKey: scopeKey,
-            requestCwd: targetCwd,
-            server: res.data[i]
-          });
-        }
-        this.loadedListSeq = batchSeq;
-        this.loadedHostId = targetHost;
-        this.loadedScopeKey = scopeKey;
-        this.serverBindings = nextBindings;
-        this.errorText = '';
-      } else {
-        if (this.loadedHostId !== targetHost || this.loadedScopeKey !== scopeKey) {
-          this.clearLoadedServersState();
-        }
-        this.errorText = res.errorDetail;
+      this.errorText = res.errorDetail;
+    }
+  }
+
+  private handlePullRefresh(): void {
+    const scope = `${this.resolvedHostId()}::${this.currentScopeKey()}::${this.visibleEpoch}`;
+    this.store.triggerHapticPreset('selection');
+    void this.pullRefreshCtrl.run(
+      scope,
+      async (): Promise<void> => {
+        await settleSettingsPullRefreshWork(async (): Promise<void> => {
+          await this.loadServers();
+        });
+      },
+      (refreshing: boolean): void => {
+        this.isRefreshing = refreshing;
       }
-    });
+    );
   }
 
   private isToggling(id: string): boolean {
@@ -383,19 +406,12 @@ export struct OrbitSettingsMcpPage {
     this.clearLoadedServersState();
     this.errorText = '';
     this.store.triggerHapticPreset('selection');
-    this.loadServers();
-  }
-
-  private refreshServers(binding: OrbitSettingsControlBinding): void {
-    if (!this.isMcpControlActive(binding)) {
-      return;
-    }
-    this.store.triggerHapticPreset('selection');
-    this.loadServers();
+    void this.loadServers();
   }
 
   build() {
     NavDestination() {
+      Refresh({ refreshing: $$this.isRefreshing }) {
       List({ space: OrbitTokens.SPACE_MD }) {
         ListItem() {
           Row({ space: OrbitTokens.SPACE_SM }) {
@@ -420,26 +436,6 @@ export struct OrbitSettingsMcpPage {
               },
               (binding: OrbitSettingsControlBinding) =>
                 `mcp_scope_${binding.renderKey}_${this.includeProjectScope ? '1' : '0'}`
-            )
-
-            Blank()
-
-            ForEach(
-              this.mcpControlBindings('mcp_refresh'),
-              (binding: OrbitSettingsControlBinding) => {
-                Button($r('app.string.action_refresh'), { type: ButtonType.Capsule, stateEffect: true })
-                  .attributeModifier(
-                    orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.subtleSurface)
-                  )
-                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                  .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-                  .enabled(!this.loading)
-                  .accessibilityText($r('app.string.action_refresh'))
-                  .onClick(() => {
-                    this.refreshServers(binding);
-                  })
-              },
-              (binding: OrbitSettingsControlBinding) => `mcp_refresh_${binding.renderKey}`
             )
           }
           .width('100%')
@@ -586,7 +582,14 @@ export struct OrbitSettingsMcpPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+      }
+      .pullToRefresh(true)
+      .onRefreshing(() => {
+        this.handlePullRefresh();
+      })
+      .width('100%')
+      .height('100%')
     }
     .title($r('app.string.settings_item_mcp'))
     .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
@@ -599,7 +602,7 @@ export struct OrbitSettingsMcpPage {
         this.visibleEpoch += 1;
         this.guard.setVisible(true);
         this.togglingIds = [];
-        this.loadServers();
+        void this.loadServers();
       }
     })
     .onHidden(() => {
@@ -607,6 +610,8 @@ export struct OrbitSettingsMcpPage {
       this.pageVisible = false;
       this.visibleEpoch += 1;
       this.guard.setVisible(false);
+      this.pullRefreshCtrl.onScopeChanged('hidden');
+      this.isRefreshing = false;
       this.clearLoadedServersState();
       this.loading = false;
     })
@@ -620,8 +625,10 @@ export struct OrbitSettingsSkillsPage {
 
   @Local private store: OrbitHarmonyStore = orbitRuntime();
   private readonly guard: OrbitSettingsRequestGuard = new OrbitSettingsRequestGuard();
+  private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
   @Local private skills: ManagedSkillRecordDto[] = [];
   @Local private loading: boolean = false;
+  @Local private isRefreshing: boolean = false;
   @Local private errorText: string = '';
   @Local private includeProjectScope: boolean = true;
   @Local private selectedProjectCwd: string = '';
@@ -649,7 +656,7 @@ export struct OrbitSettingsSkillsPage {
     this.hasHiddenSinceAppear = false;
     this.visibleEpoch += 1;
     this.guard.setVisible(true);
-    this.loadSkills();
+    void this.loadSkills();
   }
 
   aboutToDisappear(): void {
@@ -657,22 +664,26 @@ export struct OrbitSettingsSkillsPage {
     this.pageVisible = false;
     this.visibleEpoch += 1;
     this.guard.unmount();
+    this.pullRefreshCtrl.unmount();
     this.loading = false;
+    this.isRefreshing = false;
   }
 
   @Monitor('hostId', 'rootEpoch', 'store.hostSelectionEpoch')
   onHostChanged(_mon: IMonitor): void {
     this.guard.invalidate(this.resolvedHostId(), '__reset__');
+    this.pullRefreshCtrl.onScopeChanged(this.resolvedHostId());
+    this.isRefreshing = false;
     this.skills = [];
     this.selectedProjectCwd = '';
     this.errorText = '';
     this.loading = false;
     if (this.pageMounted && this.pageVisible) {
-      this.loadSkills();
+      void this.loadSkills();
     }
   }
 
-  private loadSkills(): void {
+  private async loadSkills(): Promise<void> {
     if (!this.pageMounted || !this.pageVisible) {
       this.loading = false;
       return;
@@ -693,23 +704,38 @@ export struct OrbitSettingsSkillsPage {
     }
     this.loading = true;
     this.errorText = '';
-    this.store.listManagedSkillsScoped(targetHost, targetCwd).then((res) => {
-      if (
-        !this.pageMounted ||
-        !this.pageVisible ||
-        capturedVisibleEpoch !== this.visibleEpoch ||
-        !this.guard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
-      ) {
-        return;
+    const res = await this.store.listManagedSkillsScoped(targetHost, targetCwd);
+    if (
+      !this.pageMounted ||
+      !this.pageVisible ||
+      capturedVisibleEpoch !== this.visibleEpoch ||
+      !this.guard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+    ) {
+      return;
+    }
+    this.loading = false;
+    if (res.ok && res.data !== null) {
+      this.skills = res.data;
+      this.errorText = '';
+    } else {
+      this.errorText = res.errorDetail;
+    }
+  }
+
+  private handlePullRefresh(): void {
+    const scope = `${this.resolvedHostId()}::${this.resolvedProjectCwd() ?? '__host__'}::${this.visibleEpoch}`;
+    this.store.triggerHapticPreset('selection');
+    void this.pullRefreshCtrl.run(
+      scope,
+      async (): Promise<void> => {
+        await settleSettingsPullRefreshWork(async (): Promise<void> => {
+          await this.loadSkills();
+        });
+      },
+      (refreshing: boolean): void => {
+        this.isRefreshing = refreshing;
       }
-      this.loading = false;
-      if (res.ok && res.data !== null) {
-        this.skills = res.data;
-        this.errorText = '';
-      } else {
-        this.errorText = res.errorDetail;
-      }
-    });
+    );
   }
 
   private skillsControlBindings(scopeKey: string): OrbitSettingsControlBinding[] {
@@ -745,19 +771,12 @@ export struct OrbitSettingsSkillsPage {
     this.skills = [];
     this.errorText = '';
     this.store.triggerHapticPreset('selection');
-    this.loadSkills();
-  }
-
-  private refreshSkills(binding: OrbitSettingsControlBinding): void {
-    if (!this.isSkillsControlActive(binding)) {
-      return;
-    }
-    this.store.triggerHapticPreset('selection');
-    this.loadSkills();
+    void this.loadSkills();
   }
 
   build() {
     NavDestination() {
+      Refresh({ refreshing: $$this.isRefreshing }) {
       List({ space: OrbitTokens.SPACE_MD }) {
         ListItem() {
           Row({ space: OrbitTokens.SPACE_SM }) {
@@ -789,26 +808,6 @@ export struct OrbitSettingsSkillsPage {
               },
               (binding: OrbitSettingsControlBinding) =>
                 `skills_scope_${binding.renderKey}_${this.includeProjectScope ? '1' : '0'}`
-            )
-
-            Blank()
-
-            ForEach(
-              this.skillsControlBindings('skills_refresh'),
-              (binding: OrbitSettingsControlBinding) => {
-                Button($r('app.string.action_refresh'), { type: ButtonType.Capsule, stateEffect: true })
-                  .attributeModifier(
-                    orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.subtleSurface)
-                  )
-                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                  .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-                  .enabled(!this.loading)
-                  .accessibilityText($r('app.string.action_refresh'))
-                  .onClick(() => {
-                    this.refreshSkills(binding);
-                  })
-              },
-              (binding: OrbitSettingsControlBinding) => `skills_refresh_${binding.renderKey}`
             )
           }
           .width('100%')
@@ -966,7 +965,14 @@ export struct OrbitSettingsSkillsPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+      }
+      .pullToRefresh(true)
+      .onRefreshing(() => {
+        this.handlePullRefresh();
+      })
+      .width('100%')
+      .height('100%')
     }
     .title($r('app.string.settings_item_skills'))
     .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
@@ -978,7 +984,7 @@ export struct OrbitSettingsSkillsPage {
       if (wasHidden) {
         this.visibleEpoch += 1;
         this.guard.setVisible(true);
-        this.loadSkills();
+        void this.loadSkills();
       }
     })
     .onHidden(() => {
@@ -986,6 +992,8 @@ export struct OrbitSettingsSkillsPage {
       this.pageVisible = false;
       this.visibleEpoch += 1;
       this.guard.setVisible(false);
+      this.pullRefreshCtrl.onScopeChanged('hidden');
+      this.isRefreshing = false;
       this.loading = false;
     })
   }
@@ -998,9 +1006,11 @@ export struct OrbitSettingsMemoryPage {
 
   @Local private store: OrbitHarmonyStore = orbitRuntime();
   private readonly guard: OrbitSettingsRequestGuard = new OrbitSettingsRequestGuard();
+  private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
   @Local private selectedCwd: string = '';
   @Local private memoryBindings: OrbitMemoryRowBinding[] = [];
   @Local private loading: boolean = false;
+  @Local private isRefreshing: boolean = false;
   @Local private errorText: string = '';
   @Local private busyMemoryIds: string[] = [];
   @Local private loadedListSeq: number = 0;
@@ -1043,18 +1053,6 @@ export struct OrbitSettingsMemoryPage {
     return out;
   }
 
-  private memoryRefreshBindings(): OrbitSettingsControlBinding[] {
-    return [
-      createSettingsControlBinding(
-        this.resolvedHostId(),
-        this.store.hostSelectionEpoch,
-        this.rootEpoch,
-        this.visibleEpoch,
-        'memory_refresh'
-      )
-    ];
-  }
-
   private selectMemoryCwd(option: OrbitMemoryCwdOptionBinding): void {
     if (
       !isMemoryCwdOptionBindingActive(
@@ -1075,27 +1073,8 @@ export struct OrbitSettingsMemoryPage {
       this.clearLoadedMemoriesState();
       this.errorText = '';
       this.store.triggerHapticPreset('selection');
-      this.loadMemories();
+      void this.loadMemories();
     }
-  }
-
-  private refreshMemories(binding: OrbitSettingsControlBinding): void {
-    if (
-      !isSettingsControlBindingActive(
-        binding,
-        this.pageMounted,
-        this.pageVisible,
-        this.visibleEpoch,
-        this.resolvedHostId(),
-        this.store.hostSelectionEpoch,
-        this.rootEpoch,
-        'memory_refresh'
-      )
-    ) {
-      return;
-    }
-    this.store.triggerHapticPreset('selection');
-    this.pickInitialCwdAndLoad();
   }
 
   private isMemoryBusy(memoryId: string): boolean {
@@ -1165,7 +1144,7 @@ export struct OrbitSettingsMemoryPage {
     this.hasHiddenSinceAppear = false;
     this.visibleEpoch += 1;
     this.guard.setVisible(true);
-    this.pickInitialCwdAndLoad();
+    void this.pickInitialCwdAndLoad();
   }
 
   aboutToDisappear(): void {
@@ -1173,28 +1152,32 @@ export struct OrbitSettingsMemoryPage {
     this.pageVisible = false;
     this.visibleEpoch += 1;
     this.guard.unmount();
+    this.pullRefreshCtrl.unmount();
     this.clearLoadedMemoriesState();
     this.loading = false;
+    this.isRefreshing = false;
   }
 
   @Monitor('hostId', 'rootEpoch', 'store.hostSelectionEpoch')
   onHostChanged(_mon: IMonitor): void {
     this.guard.invalidate(this.resolvedHostId(), '__reset__');
+    this.pullRefreshCtrl.onScopeChanged(this.resolvedHostId());
+    this.isRefreshing = false;
     this.clearLoadedMemoriesState();
     this.errorText = '';
     this.loading = false;
     this.selectedCwd = '';
     if (this.pageMounted && this.pageVisible) {
-      this.pickInitialCwdAndLoad();
+      void this.pickInitialCwdAndLoad();
     }
   }
 
-  private pickInitialCwdAndLoad(): void {
+  private async pickInitialCwdAndLoad(): Promise<void> {
     this.selectedCwd = resolveEffectiveMemoryCwd(this.selectedCwd, this.availableProjectCwds());
-    this.loadMemories();
+    await this.loadMemories();
   }
 
-  private loadMemories(): void {
+  private async loadMemories(): Promise<void> {
     if (!this.pageMounted || !this.pageVisible) {
       this.loading = false;
       return;
@@ -1229,52 +1212,67 @@ export struct OrbitSettingsMemoryPage {
     }
     this.loading = true;
     this.errorText = '';
-    this.store.listProjectMemoriesScoped(targetHost, targetCwd, 100).then((res) => {
+    const res = await this.store.listProjectMemoriesScoped(targetHost, targetCwd, 100);
+    if (
+      !this.pageMounted ||
+      !this.pageVisible ||
+      capturedVisibleEpoch !== this.visibleEpoch ||
+      !this.guard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+    ) {
+      return;
+    }
+    this.loading = false;
+    if (this.mutationEpoch !== capturedMutationEpoch) {
+      return;
+    }
+    if (res.ok && res.data !== null) {
+      this.nextLoadSeq += 1;
+      const batchSeq = this.nextLoadSeq;
+      const nextBindings: OrbitMemoryRowBinding[] = [];
+      for (let i = 0; i < res.data.length; i++) {
+        nextBindings.push({
+          loadSeq: batchSeq,
+          hostId: targetHost,
+          hostSelectionEpoch: capturedGlobalHostEpoch,
+          rootEpoch: capturedRootEpoch,
+          visibleEpoch: capturedVisibleEpoch,
+          scopeKey: scopeKey,
+          requestCwd: targetCwd,
+          item: res.data[i]
+        });
+      }
+      this.loadedListSeq = batchSeq;
+      this.loadedHostId = targetHost;
+      this.loadedScopeKey = scopeKey;
+      this.loadedRequestCwd = targetCwd;
+      this.memoryBindings = nextBindings;
+      this.errorText = '';
+    } else {
       if (
-        !this.pageMounted ||
-        !this.pageVisible ||
-        capturedVisibleEpoch !== this.visibleEpoch ||
-        !this.guard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+        this.loadedHostId !== targetHost ||
+        this.loadedScopeKey !== scopeKey ||
+        this.loadedRequestCwd !== targetCwd
       ) {
-        return;
+        this.clearLoadedMemoriesState();
       }
-      this.loading = false;
-      if (this.mutationEpoch !== capturedMutationEpoch) {
-        return;
+      this.errorText = res.errorDetail;
+    }
+  }
+
+  private handlePullRefresh(): void {
+    const scope = `${this.currentScopeKey()}::${this.visibleEpoch}`;
+    this.store.triggerHapticPreset('selection');
+    void this.pullRefreshCtrl.run(
+      scope,
+      async (): Promise<void> => {
+        await settleSettingsPullRefreshWork(async (): Promise<void> => {
+          await this.pickInitialCwdAndLoad();
+        });
+      },
+      (refreshing: boolean): void => {
+        this.isRefreshing = refreshing;
       }
-      if (res.ok && res.data !== null) {
-        this.nextLoadSeq += 1;
-        const batchSeq = this.nextLoadSeq;
-        const nextBindings: OrbitMemoryRowBinding[] = [];
-        for (let i = 0; i < res.data.length; i++) {
-          nextBindings.push({
-            loadSeq: batchSeq,
-            hostId: targetHost,
-            hostSelectionEpoch: capturedGlobalHostEpoch,
-            rootEpoch: capturedRootEpoch,
-            visibleEpoch: capturedVisibleEpoch,
-            scopeKey: scopeKey,
-            requestCwd: targetCwd,
-            item: res.data[i]
-          });
-        }
-        this.loadedListSeq = batchSeq;
-        this.loadedHostId = targetHost;
-        this.loadedScopeKey = scopeKey;
-        this.loadedRequestCwd = targetCwd;
-        this.memoryBindings = nextBindings;
-        this.errorText = '';
-      } else {
-        if (
-          this.loadedHostId !== targetHost ||
-          this.loadedScopeKey !== scopeKey ||
-          this.loadedRequestCwd !== targetCwd
-        ) {
-          this.clearLoadedMemoriesState();
-        }
-        this.errorText = res.errorDetail;
-      }
-    });
+    );
   }
 
   private confirmMemory(binding: OrbitMemoryRowBinding): void {
@@ -1405,35 +1403,15 @@ export struct OrbitSettingsMemoryPage {
 
   build() {
     NavDestination() {
+      Refresh({ refreshing: $$this.isRefreshing }) {
       List({ space: OrbitTokens.SPACE_MD }) {
         // Project CWD picker chips
         ListItem() {
           Column({ space: OrbitTokens.SPACE_SM }) {
-            Row({ space: OrbitTokens.SPACE_SM }) {
-              Text($r('app.string.settings_memory_workspace_label'))
-                .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
-                .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
-                .layoutWeight(1)
-              ForEach(
-                this.memoryRefreshBindings(),
-                (binding: OrbitSettingsControlBinding) => {
-                  Button($r('app.string.action_refresh'), { type: ButtonType.Capsule, stateEffect: true })
-                    .attributeModifier(
-                      orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.subtleSurface)
-                    )
-                    .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                    .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-                    .enabled(!this.loading)
-                    .accessibilityText($r('app.string.action_refresh'))
-                    .onClick(() => {
-                      this.refreshMemories(binding);
-                    })
-                },
-                (binding: OrbitSettingsControlBinding) => `mem_refresh_${binding.renderKey}`
-              )
-            }
-            .width('100%')
-            .alignItems(VerticalAlign.Center)
+            Text($r('app.string.settings_memory_workspace_label'))
+              .attributeModifier(orbitTextMeta(this.store.palette.fgSecondary, FontWeight.Medium))
+              .maxFontScale(OrbitTokens.MAX_FONT_SCALE_CHROME)
+              .width('100%')
 
             if (this.availableProjectCwds().length > 0) {
               Scroll() {
@@ -1631,7 +1609,14 @@ export struct OrbitSettingsMemoryPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+      }
+      .pullToRefresh(true)
+      .onRefreshing(() => {
+        this.handlePullRefresh();
+      })
+      .width('100%')
+      .height('100%')
     }
     .title($r('app.string.settings_item_memory'))
     .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
@@ -1644,7 +1629,7 @@ export struct OrbitSettingsMemoryPage {
         this.visibleEpoch += 1;
         this.guard.setVisible(true);
         this.busyMemoryIds = [];
-        this.pickInitialCwdAndLoad();
+        void this.pickInitialCwdAndLoad();
       }
     })
     .onHidden(() => {
@@ -1652,6 +1637,8 @@ export struct OrbitSettingsMemoryPage {
       this.pageVisible = false;
       this.visibleEpoch += 1;
       this.guard.setVisible(false);
+      this.pullRefreshCtrl.onScopeChanged('hidden');
+      this.isRefreshing = false;
       this.clearLoadedMemoriesState();
       this.loading = false;
     })
@@ -1665,8 +1652,10 @@ export struct OrbitSettingsPluginsPage {
 
   @Local private store: OrbitHarmonyStore = orbitRuntime();
   private readonly guard: OrbitSettingsRequestGuard = new OrbitSettingsRequestGuard();
+  private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
   @Local private pluginBindings: OrbitPluginRowBinding[] = [];
   @Local private loading: boolean = false;
+  @Local private isRefreshing: boolean = false;
   @Local private errorText: string = '';
   @Local private togglingIds: string[] = [];
   @Local private loadedListSeq: number = 0;
@@ -1723,7 +1712,7 @@ export struct OrbitSettingsPluginsPage {
     this.hasHiddenSinceAppear = false;
     this.visibleEpoch += 1;
     this.guard.setVisible(true);
-    this.loadPlugins();
+    void this.loadPlugins();
   }
 
   aboutToDisappear(): void {
@@ -1731,22 +1720,26 @@ export struct OrbitSettingsPluginsPage {
     this.pageVisible = false;
     this.visibleEpoch += 1;
     this.guard.unmount();
+    this.pullRefreshCtrl.unmount();
     this.clearLoadedPluginsState();
     this.loading = false;
+    this.isRefreshing = false;
   }
 
   @Monitor('hostId', 'rootEpoch', 'store.hostSelectionEpoch')
   onHostChanged(_mon: IMonitor): void {
     this.guard.invalidate(this.resolvedHostId(), '__reset__');
+    this.pullRefreshCtrl.onScopeChanged(this.resolvedHostId());
+    this.isRefreshing = false;
     this.clearLoadedPluginsState();
     this.errorText = '';
     this.loading = false;
     if (this.pageMounted && this.pageVisible) {
-      this.loadPlugins();
+      void this.loadPlugins();
     }
   }
 
-  private loadPlugins(): void {
+  private async loadPlugins(): Promise<void> {
     if (!this.pageMounted || !this.pageVisible) {
       this.loading = false;
       return;
@@ -1772,44 +1765,59 @@ export struct OrbitSettingsPluginsPage {
     }
     this.loading = true;
     this.errorText = '';
-    this.store.listPluginsScoped(targetHost).then((res) => {
-      if (
-        !this.pageMounted ||
-        !this.pageVisible ||
-        capturedVisibleEpoch !== this.visibleEpoch ||
-        !this.guard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
-      ) {
-        return;
+    const res = await this.store.listPluginsScoped(targetHost);
+    if (
+      !this.pageMounted ||
+      !this.pageVisible ||
+      capturedVisibleEpoch !== this.visibleEpoch ||
+      !this.guard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+    ) {
+      return;
+    }
+    this.loading = false;
+    if (this.mutationEpoch !== capturedMutationEpoch) {
+      return;
+    }
+    if (res.ok && res.data !== null) {
+      this.nextLoadSeq += 1;
+      const batchSeq = this.nextLoadSeq;
+      const nextBindings: OrbitPluginRowBinding[] = [];
+      for (let i = 0; i < res.data.length; i++) {
+        nextBindings.push({
+          loadSeq: batchSeq,
+          hostId: targetHost,
+          hostSelectionEpoch: capturedGlobalHostEpoch,
+          rootEpoch: capturedRootEpoch,
+          visibleEpoch: capturedVisibleEpoch,
+          plugin: res.data[i]
+        });
       }
-      this.loading = false;
-      if (this.mutationEpoch !== capturedMutationEpoch) {
-        return;
+      this.loadedListSeq = batchSeq;
+      this.loadedHostId = targetHost;
+      this.pluginBindings = nextBindings;
+      this.errorText = '';
+    } else {
+      if (this.loadedHostId !== targetHost) {
+        this.clearLoadedPluginsState();
       }
-      if (res.ok && res.data !== null) {
-        this.nextLoadSeq += 1;
-        const batchSeq = this.nextLoadSeq;
-        const nextBindings: OrbitPluginRowBinding[] = [];
-        for (let i = 0; i < res.data.length; i++) {
-          nextBindings.push({
-            loadSeq: batchSeq,
-            hostId: targetHost,
-            hostSelectionEpoch: capturedGlobalHostEpoch,
-            rootEpoch: capturedRootEpoch,
-            visibleEpoch: capturedVisibleEpoch,
-            plugin: res.data[i]
-          });
-        }
-        this.loadedListSeq = batchSeq;
-        this.loadedHostId = targetHost;
-        this.pluginBindings = nextBindings;
-        this.errorText = '';
-      } else {
-        if (this.loadedHostId !== targetHost) {
-          this.clearLoadedPluginsState();
-        }
-        this.errorText = res.errorDetail;
+      this.errorText = res.errorDetail;
+    }
+  }
+
+  private handlePullRefresh(): void {
+    const scope = `${this.resolvedHostId()}::plugins::${this.visibleEpoch}`;
+    this.store.triggerHapticPreset('selection');
+    void this.pullRefreshCtrl.run(
+      scope,
+      async (): Promise<void> => {
+        await settleSettingsPullRefreshWork(async (): Promise<void> => {
+          await this.loadPlugins();
+        });
+      },
+      (refreshing: boolean): void => {
+        this.isRefreshing = refreshing;
       }
-    });
+    );
   }
 
   private isToggling(pluginId: string): boolean {
@@ -1864,64 +1872,10 @@ export struct OrbitSettingsPluginsPage {
     });
   }
 
-  private pluginRefreshBindings(): OrbitSettingsControlBinding[] {
-    return [
-      createSettingsControlBinding(
-        this.resolvedHostId(),
-        this.store.hostSelectionEpoch,
-        this.rootEpoch,
-        this.visibleEpoch,
-        'plugins_refresh'
-      )
-    ];
-  }
-
-  private refreshPlugins(binding: OrbitSettingsControlBinding): void {
-    if (
-      !isSettingsControlBindingActive(
-        binding,
-        this.pageMounted,
-        this.pageVisible,
-        this.visibleEpoch,
-        this.resolvedHostId(),
-        this.store.hostSelectionEpoch,
-        this.rootEpoch,
-        'plugins_refresh'
-      )
-    ) {
-      return;
-    }
-    this.store.triggerHapticPreset('selection');
-    this.loadPlugins();
-  }
-
   build() {
     NavDestination() {
+      Refresh({ refreshing: $$this.isRefreshing }) {
       List({ space: OrbitTokens.SPACE_MD }) {
-        ListItem() {
-          Row() {
-            Blank()
-            ForEach(
-              this.pluginRefreshBindings(),
-              (binding: OrbitSettingsControlBinding) => {
-                Button($r('app.string.action_refresh'), { type: ButtonType.Capsule, stateEffect: true })
-                  .attributeModifier(
-                    orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.subtleSurface)
-                  )
-                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                  .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-                  .enabled(!this.loading)
-                  .accessibilityText($r('app.string.action_refresh'))
-                  .onClick(() => {
-                    this.refreshPlugins(binding);
-                  })
-              },
-              (binding: OrbitSettingsControlBinding) => `plugins_refresh_${binding.renderKey}`
-            )
-          }
-          .width('100%')
-        }
-
         if (this.resolvedHostId().length === 0) {
           ListItem() {
             Text($r('app.string.settings_no_host_selected'))
@@ -2049,7 +2003,14 @@ export struct OrbitSettingsPluginsPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+      }
+      .pullToRefresh(true)
+      .onRefreshing(() => {
+        this.handlePullRefresh();
+      })
+      .width('100%')
+      .height('100%')
     }
     .title($r('app.string.settings_item_plugins'))
     .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
@@ -2062,7 +2023,7 @@ export struct OrbitSettingsPluginsPage {
         this.visibleEpoch += 1;
         this.guard.setVisible(true);
         this.togglingIds = [];
-        this.loadPlugins();
+        void this.loadPlugins();
       }
     })
     .onHidden(() => {
@@ -2070,6 +2031,8 @@ export struct OrbitSettingsPluginsPage {
       this.pageVisible = false;
       this.visibleEpoch += 1;
       this.guard.setVisible(false);
+      this.pullRefreshCtrl.onScopeChanged('hidden');
+      this.isRefreshing = false;
       this.clearLoadedPluginsState();
       this.loading = false;
     })
@@ -2083,9 +2046,11 @@ export struct OrbitSettingsSandboxPage {
 
   @Local private store: OrbitHarmonyStore = orbitRuntime();
   private readonly guard: OrbitSettingsRequestGuard = new OrbitSettingsRequestGuard();
+  private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
   @Local private policy: SandboxPolicyDto | null = null;
   @Local private loaded: boolean = false;
   @Local private loading: boolean = false;
+  @Local private isRefreshing: boolean = false;
   @Local private errorText: string = '';
   @Local private visibleEpoch: number = 1;
   private hasHiddenSinceAppear: boolean = false;
@@ -2102,7 +2067,7 @@ export struct OrbitSettingsSandboxPage {
     this.hasHiddenSinceAppear = false;
     this.visibleEpoch += 1;
     this.guard.setVisible(true);
-    this.loadSandbox();
+    void this.loadSandbox();
   }
 
   aboutToDisappear(): void {
@@ -2110,22 +2075,26 @@ export struct OrbitSettingsSandboxPage {
     this.pageVisible = false;
     this.visibleEpoch += 1;
     this.guard.unmount();
+    this.pullRefreshCtrl.unmount();
     this.loading = false;
+    this.isRefreshing = false;
   }
 
   @Monitor('hostId', 'rootEpoch', 'store.hostSelectionEpoch')
   onHostChanged(_mon: IMonitor): void {
     this.guard.invalidate(this.resolvedHostId(), '__reset__');
+    this.pullRefreshCtrl.onScopeChanged(this.resolvedHostId());
+    this.isRefreshing = false;
     this.policy = null;
     this.loaded = false;
     this.errorText = '';
     this.loading = false;
     if (this.pageMounted && this.pageVisible) {
-      this.loadSandbox();
+      void this.loadSandbox();
     }
   }
 
-  private loadSandbox(): void {
+  private async loadSandbox(): Promise<void> {
     if (!this.pageMounted || !this.pageVisible) {
       this.loading = false;
       return;
@@ -2146,24 +2115,39 @@ export struct OrbitSettingsSandboxPage {
     }
     this.loading = true;
     this.errorText = '';
-    this.store.getSandboxConfigScoped(targetHost).then((res) => {
-      if (
-        !this.pageMounted ||
-        !this.pageVisible ||
-        capturedVisibleEpoch !== this.visibleEpoch ||
-        !this.guard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
-      ) {
-        return;
+    const res = await this.store.getSandboxConfigScoped(targetHost);
+    if (
+      !this.pageMounted ||
+      !this.pageVisible ||
+      capturedVisibleEpoch !== this.visibleEpoch ||
+      !this.guard.isCurrent(token, this.store.hostSelectionEpoch, this.rootEpoch)
+    ) {
+      return;
+    }
+    this.loading = false;
+    this.loaded = true;
+    if (res.ok) {
+      this.policy = res.data;
+      this.errorText = '';
+    } else {
+      this.errorText = res.errorDetail;
+    }
+  }
+
+  private handlePullRefresh(): void {
+    const scope = `${this.resolvedHostId()}::sandbox::${this.visibleEpoch}`;
+    this.store.triggerHapticPreset('selection');
+    void this.pullRefreshCtrl.run(
+      scope,
+      async (): Promise<void> => {
+        await settleSettingsPullRefreshWork(async (): Promise<void> => {
+          await this.loadSandbox();
+        });
+      },
+      (refreshing: boolean): void => {
+        this.isRefreshing = refreshing;
       }
-      this.loading = false;
-      this.loaded = true;
-      if (res.ok) {
-        this.policy = res.data;
-        this.errorText = '';
-      } else {
-        this.errorText = res.errorDetail;
-      }
-    });
+    );
   }
 
   private sandboxModeResource(mode: string): Resource {
@@ -2176,39 +2160,9 @@ export struct OrbitSettingsSandboxPage {
     return $r('app.string.settings_sandbox_mode_workspace');
   }
 
-  private sandboxRefreshBindings(): OrbitSettingsControlBinding[] {
-    return [
-      createSettingsControlBinding(
-        this.resolvedHostId(),
-        this.store.hostSelectionEpoch,
-        this.rootEpoch,
-        this.visibleEpoch,
-        'sandbox_refresh'
-      )
-    ];
-  }
-
-  private refreshSandbox(binding: OrbitSettingsControlBinding): void {
-    if (
-      !isSettingsControlBindingActive(
-        binding,
-        this.pageMounted,
-        this.pageVisible,
-        this.visibleEpoch,
-        this.resolvedHostId(),
-        this.store.hostSelectionEpoch,
-        this.rootEpoch,
-        'sandbox_refresh'
-      )
-    ) {
-      return;
-    }
-    this.store.triggerHapticPreset('selection');
-    this.loadSandbox();
-  }
-
   build() {
     NavDestination() {
+      Refresh({ refreshing: $$this.isRefreshing }) {
       List({ space: OrbitTokens.SPACE_MD }) {
         ListItem() {
           Row({ space: OrbitTokens.SPACE_SM }) {
@@ -2218,26 +2172,6 @@ export struct OrbitSettingsSandboxPage {
               .padding({ left: 8, right: 8, top: 3, bottom: 3 })
               .backgroundColor(this.store.palette.subtleSurface)
               .borderRadius(OrbitTokens.RADIUS_SM)
-
-            Blank()
-
-            ForEach(
-              this.sandboxRefreshBindings(),
-              (binding: OrbitSettingsControlBinding) => {
-                Button($r('app.string.action_refresh'), { type: ButtonType.Capsule, stateEffect: true })
-                  .attributeModifier(
-                    orbitButtonMeta(this.store.palette.accentPrimary, this.store.palette.subtleSurface)
-                  )
-                  .constraintSize({ minHeight: OrbitTokens.HIT_COMPACT })
-                  .padding({ left: OrbitTokens.SPACE_MD, right: OrbitTokens.SPACE_MD })
-                  .enabled(!this.loading)
-                  .accessibilityText($r('app.string.action_refresh'))
-                  .onClick(() => {
-                    this.refreshSandbox(binding);
-                  })
-              },
-              (binding: OrbitSettingsControlBinding) => `sandbox_refresh_${binding.renderKey}`
-            )
           }
           .width('100%')
           .alignItems(VerticalAlign.Center)
@@ -2398,7 +2332,14 @@ export struct OrbitSettingsSandboxPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+      }
+      .pullToRefresh(true)
+      .onRefreshing(() => {
+        this.handlePullRefresh();
+      })
+      .width('100%')
+      .height('100%')
     }
     .title($r('app.string.settings_item_sandbox'))
     .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
@@ -2410,7 +2351,7 @@ export struct OrbitSettingsSandboxPage {
       if (wasHidden) {
         this.visibleEpoch += 1;
         this.guard.setVisible(true);
-        this.loadSandbox();
+        void this.loadSandbox();
       }
     })
     .onHidden(() => {
@@ -2418,6 +2359,8 @@ export struct OrbitSettingsSandboxPage {
       this.pageVisible = false;
       this.visibleEpoch += 1;
       this.guard.setVisible(false);
+      this.pullRefreshCtrl.onScopeChanged('hidden');
+      this.isRefreshing = false;
       this.loading = false;
     })
   }

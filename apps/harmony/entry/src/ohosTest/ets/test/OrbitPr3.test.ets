@@ -9,7 +9,8 @@ import {
   StageTurnDto,
   TimelineItemDto,
   TurnFoldHintDto,
-  TurnWorkCountsDto
+  TurnWorkCountsDto,
+  WorkspaceFileViewDto
 } from '../../../main/ets/model/OrbitTypes';
 import {
   OrbitRichBlockModel,
@@ -18,9 +19,11 @@ import {
   computeRichBlockContentSig,
   extractQuotedSourceText
 } from '../../../main/ets/model/viewmodels/OrbitStageModels';
+import { projectTurnToStageRows } from '../../../main/ets/model/viewmodels/OrbitStageRows';
 import {
   ActiveTurnAgentStatusInput,
   StepItemSummaryInput,
+  filterVisibleDisplaySegments,
   findTrailingUnrecoveredFailureStartFromSummaries,
   hasStreamingAssistantMessage,
   hasVisibleTurnBody,
@@ -40,6 +43,28 @@ import {
   separatePromptBadges,
   stripDuplicatedLeadingDirective
 } from '../../../main/ets/components/stage/StagePromptLogic';
+import {
+  parseStageLinkTarget,
+  resolveStageFileLinkPath
+} from '../../../main/ets/components/stage/StageLinkLogic';
+import { resolveCompactSidePanelTitle } from '../../../main/ets/components/panel/OrbitSidePanelContainer';
+import {
+  ORBIT_CODE_HIGHLIGHT_PAGE_LINES,
+  OrbitVirtualCodeDataSource,
+  clipSafeUtf16,
+  splitCodeContentToLines
+} from '../../../main/ets/components/panel/OrbitVirtualCodeDataSource';
+import { ORBIT_SHEET_NESTED_SCROLL } from '../../../main/ets/theme/OrbitTokens';
+import {
+  clearPromptImageCacheForTests,
+  getCachedPromptImage,
+  invalidatePromptImageCacheEntry,
+  loadPromptImage,
+  lookupRecentSentTurnImage,
+  recordRecentSentTurnImages,
+  resolveWorkspaceImageDataUri,
+  seedPromptImagePreview
+} from '../../../main/ets/components/stage/OrbitPromptImageCache';
 import { buildMathLightboxHtml } from '../../../main/ets/components/stage/OrbitLightboxHtml';
 import {
   OrbitCustomAnswerDraftModel,
@@ -78,6 +103,7 @@ import {
   reconcileComposerCaretOnSelection,
   reconcileServerQueueMirrorItem,
   resolveContextOccupancyLevel,
+  resolveHarmonyComposerRightAction,
   resolvePromptDispatchMode,
   rollbackQueueOrderPreservingNewItems,
   shouldShowLocalQueueMirrorItem
@@ -87,7 +113,7 @@ import {
   OrbitSerializedSheetHost,
   syncCompactSidePanelSheetHost
 } from '../../../main/ets/model/stores/OrbitShellStore';
-import { OrbitSidePanelTab } from '../../../main/ets/model/stores/OrbitSidePanelStore';
+import { OrbitSidePanelKind, OrbitSidePanelTab } from '../../../main/ets/model/stores/OrbitSidePanelStore';
 
 function emptyWorkCounts(): TurnWorkCountsDto {
   return {
@@ -368,14 +394,69 @@ export default function orbitPr3Test(): void {
     });
 
     it('promptBubbleRichBlockAndMathLightboxParity', 0, () => {
-      // Slash badge deduplication (P1-18)
+      // Slash, image, and non-image attachment badge separation (P1-18 + Desktop image thumbnail parity)
       const sep = separatePromptBadges('/plan', [
         { kind: 'slash', label: '/plan', path: null },
+        { kind: 'image', label: 'image.png', path: '/Users/test/.orbit/attachments/image.png' },
         { kind: 'file', label: 'main.rs', path: 'src/main.rs' }
       ]);
       expect(sep.slashDirective).assertEqual('/plan');
+      expect(sep.imageBadges.length).assertEqual(1);
+      expect(sep.imageBadges[0].label).assertEqual('image.png');
+      expect(sep.imageBadges[0].path).assertEqual('/Users/test/.orbit/attachments/image.png');
       expect(sep.attachmentBadges.length).assertEqual(1);
       expect(sep.attachmentBadges[0].label).assertEqual('main.rs');
+
+      // Prompt image cache: local seeding, recent-sent lookup, invalidation, data URI resolution
+      clearPromptImageCacheForTests();
+      seedPromptImagePreview('h1', '/tmp/shot.png', 'file://local/shot.png', true);
+      const seeded = getCachedPromptImage('h1', '/tmp/shot.png');
+      expect(seeded !== null).assertTrue();
+      expect(seeded!.status).assertEqual('ready');
+      expect(seeded!.uri).assertEqual('file://local/shot.png');
+      expect(seeded!.isLocalSeed).assertTrue();
+      invalidatePromptImageCacheEntry('h1', '/tmp/shot.png');
+      expect(getCachedPromptImage('h1', '/tmp/shot.png') === null).assertTrue();
+
+      recordRecentSentTurnImages('h1', 'ag1', 'Inspect this screenshot', [
+        { label: 'image.png', path: '/Users/test/.orbit/attachments/1.png', localUri: 'file://local/1.png' }
+      ]);
+      const foundRecent = lookupRecentSentTurnImage('h1', 'ag1', 'Inspect this screenshot', 0, 'image.png');
+      expect(foundRecent !== null).assertTrue();
+      expect(foundRecent!.path).assertEqual('/Users/test/.orbit/attachments/1.png');
+      expect(foundRecent!.localUri).assertEqual('file://local/1.png');
+
+      const fakeImageFile: WorkspaceFileViewDto = {
+        host_id: 'h1',
+        cwd: '/repo',
+        path: '/Users/test/.orbit/attachments/img.png',
+        resolved_path: '/Users/test/.orbit/attachments/img.png',
+        content: 'iVBORw0KGgo=',
+        content_kind: 'image',
+        mime_type: 'image/png',
+        language: 'binary',
+        size_bytes: 8,
+        truncated: false,
+        highlighted_lines: [],
+        markdown_blocks: []
+      };
+      expect(resolveWorkspaceImageDataUri(fakeImageFile)).assertEqual('data:image/png;base64,iVBORw0KGgo=');
+      const truncatedFile: WorkspaceFileViewDto = {
+        host_id: 'h1',
+        cwd: '/repo',
+        path: fakeImageFile.path,
+        resolved_path: fakeImageFile.resolved_path,
+        content: fakeImageFile.content,
+        content_kind: 'image',
+        mime_type: 'image/png',
+        language: 'binary',
+        size_bytes: 99999999,
+        truncated: true,
+        highlighted_lines: [],
+        markdown_blocks: []
+      };
+      expect(resolveWorkspaceImageDataUri(truncatedFile)).assertEqual('');
+      clearPromptImageCacheForTests();
 
       // Table contentSig distinguishes alignments and cell boundaries (P1-9)
       const tblA: RichBlockDto = {
@@ -437,6 +518,81 @@ export default function orbitPr3Test(): void {
       const lastPre = emptyMlHtml.lastIndexOf('<pre class="tex">');
       expect(firstPre >= 0).assertTrue();
       expect(firstPre).assertEqual(lastPre);
+    });
+
+    it('promptImageCacheDeduplicationAndErrorCaching', 0, async (): Promise<void> => {
+      clearPromptImageCacheForTests();
+      let readCalls = 0;
+      let releaseFirst: ((value: WorkspaceFileViewDto | null) => void) | null = null;
+      const pendingReader = (
+        _hostId: string,
+        _cwd: string,
+        path: string
+      ): Promise<WorkspaceFileViewDto | null> => {
+        readCalls += 1;
+        return new Promise<WorkspaceFileViewDto | null>((resolve) => {
+          releaseFirst = resolve;
+          if (path === '/missing.png') {
+            resolve(null);
+          }
+        });
+      };
+
+      // Concurrent loads for same (hostId, path) coalesce to a single daemon read
+      const p1 = loadPromptImage('h1', '/repo', '/Users/test/.orbit/attachments/a.png', pendingReader);
+      const p2 = loadPromptImage('h1', '/repo', '/Users/test/.orbit/attachments/a.png', pendingReader);
+      expect(readCalls).assertEqual(1);
+      expect(releaseFirst !== null).assertTrue();
+      if (releaseFirst !== null) {
+        const resolveFn: (value: WorkspaceFileViewDto | null) => void = releaseFirst;
+        const resolvedFile: WorkspaceFileViewDto = {
+          host_id: 'h1',
+          cwd: '/repo',
+          path: '/Users/test/.orbit/attachments/a.png',
+          resolved_path: '/Users/test/.orbit/attachments/a.png',
+          content: 'iVBORw0KGgo=',
+          content_kind: 'image',
+          mime_type: 'image/png',
+          language: 'binary',
+          size_bytes: 8,
+          truncated: false,
+          highlighted_lines: [],
+          markdown_blocks: []
+        };
+        resolveFn(resolvedFile);
+      }
+      const res1 = await p1;
+      const res2 = await p2;
+      expect(res1.status).assertEqual('ready');
+      expect(res1.uri).assertEqual('data:image/png;base64,iVBORw0KGgo=');
+      expect(res2.status).assertEqual('ready');
+      expect(res2.uri).assertEqual(res1.uri);
+
+      // Subsequent call hits LRU cache without invoking reader again
+      const res3 = await loadPromptImage('h1', '/repo', '/Users/test/.orbit/attachments/a.png', pendingReader);
+      expect(readCalls).assertEqual(1);
+      expect(res3.status).assertEqual('ready');
+
+      // Missing/unreadable file caches error and does not loop daemon calls until invalidated
+      const err1 = await loadPromptImage('h1', '/repo', '/missing.png', pendingReader);
+      expect(err1.status).assertEqual('error');
+      expect(readCalls).assertEqual(2);
+      const err2 = await loadPromptImage('h1', '/repo', '/missing.png', pendingReader);
+      expect(err2.status).assertEqual('error');
+      expect(readCalls).assertEqual(2);
+
+      // Invalidation clears cached error and allows retry
+      invalidatePromptImageCacheEntry('h1', '/missing.png');
+      const err3 = await loadPromptImage('h1', '/repo', '/missing.png', pendingReader);
+      expect(err3.status).assertEqual('error');
+      expect(readCalls).assertEqual(3);
+
+      // Empty host/path fails safely without calling reader
+      const emptyRes = await loadPromptImage('', '/repo', '/missing.png', pendingReader);
+      expect(emptyRes.status).assertEqual('error');
+      expect(readCalls).assertEqual(3);
+
+      clearPromptImageCacheForTests();
     });
 
     it('trailingFailureStart', 0, () => {
@@ -785,6 +941,15 @@ export default function orbitPr3Test(): void {
         wantsSteer: false,
         isVoice: true
       })).assertEqual('send_idle');
+
+      // Single stationary right-action slot parity with Desktop:
+      // voice_stop > busy(canSend ? send_busy : stop) > idle(canSend ? send_idle : voice_idle)
+      expect(resolveHarmonyComposerRightAction(true, true, true)).assertEqual('voice_stop');
+      expect(resolveHarmonyComposerRightAction(true, false, false)).assertEqual('voice_stop');
+      expect(resolveHarmonyComposerRightAction(false, true, false)).assertEqual('stop');
+      expect(resolveHarmonyComposerRightAction(false, true, true)).assertEqual('send_busy');
+      expect(resolveHarmonyComposerRightAction(false, false, true)).assertEqual('send_idle');
+      expect(resolveHarmonyComposerRightAction(false, false, false)).assertEqual('voice_idle');
 
       // P1-9: Same-index table cell mutation updates OrbitTableRowModel cells and bumps version
       const tblBlock = new OrbitRichBlockModel('table#0', {
@@ -2165,6 +2330,310 @@ export default function orbitPr3Test(): void {
         expect(footerWithTime.completedAtMs).assertEqual(1700000055000);
         expect(footerWithTime.showFork).assertFalse();
       }
+    });
+
+    it('suppresses hidden background-resume wakeup dividers and collapses duplicate wakeups in projected stage rows', 0, () => {
+      const zeroCounts: TurnWorkCountsDto = {
+        edited_file_count: 0,
+        created_file_count: 0,
+        command_count: 1,
+        read_file_count: 0,
+        search_count: 0,
+        subagent_count: 0,
+        mcp_server_count: 0,
+        other_tool_count: 0,
+        thought_count: 0,
+        narration_count: 0,
+        action_steps: 1,
+        total_steps: 1,
+        failed_count: 0,
+        denied_count: 0,
+        unrecovered_failure_count: 0,
+        additions: 0,
+        deletions: 0
+      };
+      const replyItem: TimelineItemDto = {
+        item_type: 'assistant_message',
+        seq: 30,
+        text: 'Completed after background task',
+        streaming: false
+      };
+      const turn = new OrbitStageTurnModel({
+        key: 'turn-bg-resume-parity',
+        turn_index: 0,
+        anchor_seq: 20,
+        user_prompt: { item_type: 'user_prompt', seq: 20, text: 'Run build' },
+        is_compaction_command: false,
+        folded_steps: [],
+        work_counts: zeroCounts,
+        work_summary_label: 'Ran 1 command',
+        work_summary_live_label: '',
+        work_summary_includes_failure: false,
+        thought_duration_ms: null,
+        turn_duration_ms: 4000,
+        terminal_reply: replyItem,
+        last_assistant_reply: replyItem,
+        notices: [],
+        live_segments: [
+          { kind: 'step_group', key: 'sg-1', items: [{ item_type: 'tool_call', seq: 21, status: 'completed' }] },
+          { kind: 'wakeup', key: 'wk-wait', label: 'Waiting for background task' },
+          { kind: 'wakeup', key: 'wk-resume', label: 'Resumed from background task' },
+          { kind: 'wakeup', key: 'wk-empty', label: '   ' },
+          { kind: 'wakeup', key: 'wk-peer-1', label: 'Peer resumed' },
+          { kind: 'wakeup', key: 'wk-peer-2', label: 'peer resumed' },
+          { kind: 'assistant_message', key: 'msg-30', item: replyItem }
+        ],
+        turn_diffs: [],
+        has_error: false,
+        has_unrecovered_error: false,
+        has_active_item: false,
+        started_at_ms: 1700000020000,
+        completed_at_ms: 1700000024000
+      });
+
+      const filtered = filterVisibleDisplaySegments(turn.displaySegments);
+      expect(filtered.length).assertEqual(3);
+      expect(filtered[0].kind).assertEqual('step_group');
+      expect(filtered[1].kind).assertEqual('wakeup');
+      expect(filtered[1].label).assertEqual('Peer resumed');
+      expect(filtered[2].kind).assertEqual('assistant_message');
+
+      const rows = projectTurnToStageRows(turn, {
+        turnListIndex: 0,
+        isTurnActive: false,
+        isLastTurn: true,
+        canForkSession: true,
+        loadingOlderAtTop: false
+      });
+      let wakeupRows = 0;
+      let sawBgResume = false;
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i].kind === 'notice_divider' && rows[i].dividerSubKind === 'wakeup') {
+          wakeupRows += 1;
+          if (rows[i].dividerLabel.toLowerCase().includes('resumed from background task')) {
+            sawBgResume = true;
+          }
+        }
+      }
+      expect(sawBgResume).assertFalse();
+      expect(wakeupRows).assertEqual(1);
+
+      // A turn with ONLY hidden wakeups between step_group and final reply must emit zero wakeup rows
+      const resumeOnlyTurn = new OrbitStageTurnModel({
+        key: 'turn-bg-resume-only',
+        turn_index: 1,
+        anchor_seq: 40,
+        user_prompt: { item_type: 'user_prompt', seq: 40, text: 'Check result' },
+        is_compaction_command: false,
+        folded_steps: [],
+        work_counts: zeroCounts,
+        work_summary_label: 'Ran 1 command',
+        work_summary_live_label: '',
+        work_summary_includes_failure: false,
+        thought_duration_ms: null,
+        turn_duration_ms: 2000,
+        terminal_reply: replyItem,
+        last_assistant_reply: replyItem,
+        notices: [],
+        live_segments: [
+          { kind: 'step_group', key: 'sg-2', items: [{ item_type: 'tool_call', seq: 41, status: 'completed' }] },
+          { kind: 'wakeup', key: 'wk-resume-only', label: 'Resumed from background task' },
+          { kind: 'assistant_message', key: 'msg-42', item: replyItem }
+        ],
+        turn_diffs: [],
+        has_error: false,
+        has_unrecovered_error: false,
+        has_active_item: false,
+        started_at_ms: 1700000040000,
+        completed_at_ms: 1700000042000
+      });
+      const resumeOnlyRows = projectTurnToStageRows(resumeOnlyTurn, {
+        turnListIndex: 1,
+        isTurnActive: false,
+        isLastTurn: true,
+        canForkSession: true,
+        loadingOlderAtTop: false
+      });
+      for (let i = 0; i < resumeOnlyRows.length; i++) {
+        expect(
+          resumeOnlyRows[i].kind === 'notice_divider' && resumeOnlyRows[i].dividerSubKind === 'wakeup'
+        ).assertFalse();
+      }
+    });
+
+    it('stage_file_hyperlinks_parse_and_resolve_with_line_ranges', 0, () => {
+      // file:// URI with GitHub-style line range
+      const fileUri = parseStageLinkTarget('file:///Users/jess/Code/orbit/apps/harmony/Foo.ets#L12-L40');
+      expect(fileUri !== null).assertTrue();
+      expect(fileUri!.kind).assertEqual('file');
+      expect(fileUri!.rawPath).assertEqual('/Users/jess/Code/orbit/apps/harmony/Foo.ets');
+      expect(fileUri!.startLine).assertEqual(12);
+      expect(fileUri!.endLine).assertEqual(40);
+      expect(
+        resolveStageFileLinkPath(fileUri!.rawPath, '/Users/jess/Code/orbit')
+      ).assertEqual('apps/harmony/Foo.ets');
+
+      // Editor URI with encoded space + :line:col
+      const vscodeUri = parseStageLinkTarget('vscode://file//Users/jess/Code/orbit/src/my%20file.rs:55:2');
+      expect(vscodeUri !== null).assertTrue();
+      expect(vscodeUri!.kind).assertEqual('file');
+      expect(vscodeUri!.rawPath).assertEqual('/Users/jess/Code/orbit/src/my file.rs');
+      expect(vscodeUri!.startLine).assertEqual(55);
+      expect(vscodeUri!.endLine).assertEqual(null);
+
+      // Shortened basename resolves uniquely against cached workspace file list
+      const cached: string[] = [
+        'apps/harmony/entry/src/main/ets/components/automations/OrbitAutomationsPage.ets',
+        'apps/harmony/entry/src/main/ets/components/settings/OrbitSettingsRoot.ets',
+        'crates/a/lib.rs',
+        'crates/b/lib.rs'
+      ];
+      expect(
+        resolveStageFileLinkPath('OrbitAutomationsPage.ets', '/Users/jess/Code/orbit', cached)
+      ).assertEqual('apps/harmony/entry/src/main/ets/components/automations/OrbitAutomationsPage.ets');
+      // Ambiguous basename keeps original relative path instead of guessing wrong file
+      expect(
+        resolveStageFileLinkPath('lib.rs', '/Users/jess/Code/orbit', cached)
+      ).assertEqual('lib.rs');
+
+      // External URL, anchor, and unsafe scheme handling
+      const web = parseStageLinkTarget('https://orbit.dev/docs');
+      expect(web !== null && web.kind === 'external' && web.url === 'https://orbit.dev/docs').assertTrue();
+      const anchor = parseStageLinkTarget('#section-2');
+      expect(anchor !== null && anchor.kind === 'anchor').assertTrue();
+      expect(parseStageLinkTarget('javascript:alert(1)') === null).assertTrue();
+    });
+
+    it('compact_side_panel_title_maps_tool_kinds_and_in_place_file_preview', 0, () => {
+      const makeTab = (kind: OrbitSidePanelKind, tabId: string, title: string): OrbitSidePanelTab => ({
+        tabId: tabId,
+        kind: kind,
+        hostId: 'h1',
+        agentId: 'a1',
+        cwd: '/Users/jess/Code/orbit',
+        path: kind === 'file' ? 'README.md' : null,
+        parentHostId: null,
+        parentAgentId: null,
+        title: title,
+        closable: true
+      });
+
+      const fileTitle = resolveCompactSidePanelTitle(makeTab('file', 'file:1', 'README.md'), false);
+      const filesInPlaceTitle = resolveCompactSidePanelTitle(makeTab('files', 'files:1', 'Files'), true);
+      const filesListTitle = resolveCompactSidePanelTitle(makeTab('files', 'files:1', 'Files'), false);
+      const reviewTitle = resolveCompactSidePanelTitle(makeTab('review', 'review:1', 'Review'), false);
+      const termTitle = resolveCompactSidePanelTitle(makeTab('terminal', 'term:1', 'Terminal'), false);
+      const namedSubagentTitle = resolveCompactSidePanelTitle(
+        makeTab('subagent', 'sub:child-1', 'Codebase Auditor'),
+        false
+      );
+      const namedPeerTitle = resolveCompactSidePanelTitle(
+        makeTab('peer', 'peer:1', '@designer'),
+        false
+      );
+
+      expect(typeof fileTitle !== 'string').assertTrue();
+      expect(typeof filesInPlaceTitle !== 'string').assertTrue();
+      expect(typeof filesListTitle !== 'string').assertTrue();
+      expect(typeof reviewTitle !== 'string').assertTrue();
+      expect(typeof termTitle !== 'string').assertTrue();
+      expect(namedSubagentTitle).assertEqual('Codebase Auditor');
+      expect(namedPeerTitle).assertEqual('@designer');
+    });
+
+    it('sheet_nested_scroll_hands_off_backward_overscroll_to_bindsheet', 0, () => {
+      // Must NEVER revert to SELF_ONLY — at scroll top, downward drag must hand off to parent bindSheet.
+      expect(ORBIT_SHEET_NESTED_SCROLL.scrollForward).assertEqual(NestedScrollMode.PARENT_FIRST);
+      expect(ORBIT_SHEET_NESTED_SCROLL.scrollBackward).assertEqual(NestedScrollMode.SELF_FIRST);
+    });
+
+    it('virtual_code_data_source_indexes_full_file_highlights_pages_in_place_and_stitches_chunks', 0, () => {
+      // 1. Safe UTF-16 surrogate clipping never splits an emoji pair
+      const emojiStr = `${'a'.repeat(5)}🚀tail`;
+      const clippedEmoji = clipSafeUtf16(emojiStr, 6);
+      expect(clippedEmoji).assertEqual('aaaaa');
+
+      // 2. Full 5,000-line file indexes immediately with zero 250-line cap
+      const linesArr: string[] = [];
+      for (let i = 1; i <= 5000; i++) {
+        linesArr.push(`const line_${i}: number = ${i};`);
+      }
+      const bigContent = linesArr.join('\n');
+      const split = splitCodeContentToLines(bigContent);
+      expect(split.lines.length).assertEqual(5000);
+
+      const ds = new OrbitVirtualCodeDataSource();
+      const total = ds.reset('sig_big', bigContent, []);
+      expect(total).assertEqual(5000);
+      expect(ds.totalCount()).assertEqual(5000);
+
+      // 3. On-demand page highlighting upgrades mounted OrbitCodeLineItem in-place with stable rowKey
+      const line500 = ds.getData(499);
+      const originalKey = line500.rowKey;
+      expect(line500.lineNumber).assertEqual(500);
+      expect(line500.highlighted).assertFalse();
+
+      const uncovered = ds.getUncoveredPages(480, 520, ORBIT_CODE_HIGHLIGHT_PAGE_LINES);
+      expect(uncovered.length > 0).assertTrue();
+      const targetPage = Math.floor(499 / ORBIT_CODE_HIGHLIGHT_PAGE_LINES);
+      const localLineNumber = (499 - targetPage * ORBIT_CODE_HIGHLIGHT_PAGE_LINES) + 1;
+      ds.applyHighlightedPage(
+        targetPage,
+        [
+          {
+            line_number: localLineNumber,
+            tokens: [
+              { text: 'const', fg_hex: '#FF7B72', light_fg_hex: '#CF222E', bold: true, italic: false },
+              { text: ' line_500: number = 500;', fg_hex: '', light_fg_hex: '', bold: false, italic: false }
+            ]
+          }
+        ],
+        ORBIT_CODE_HIGHLIGHT_PAGE_LINES
+      );
+      expect(line500.rowKey).assertEqual(originalKey);
+      expect(line500.highlighted).assertTrue();
+      expect(line500.tokens.length).assertEqual(2);
+      expect(line500.tokens[0].text).assertEqual('const');
+      expect(ds.isPageHighlighted(targetPage)).assertTrue();
+
+      // 4. Tail chunk merge stitches a mid-line split cleanly and emits DataOperationType.ADD
+      const chunkDs = new OrbitVirtualCodeDataSource();
+      chunkDs.reset('sig_chunk', 'alpha\nbeta\ngam', []);
+      expect(chunkDs.totalCount()).assertEqual(3);
+      const splitLineItem = chunkDs.getData(2);
+      expect(splitLineItem.tokens[0].text).assertEqual('gam');
+
+      let addedIndex = -1;
+      let addedCount = 0;
+      const listener: DataChangeListener = {
+        onDataReloaded: () => {},
+        onDataAdded: () => {},
+        onDataAdd: () => {},
+        onDataMoved: () => {},
+        onDataMove: () => {},
+        onDataDeleted: () => {},
+        onDataDelete: () => {},
+        onDataChanged: () => {},
+        onDataChange: () => {},
+        onDatasetChange: (ops: DataOperation[]) => {
+          for (let i = 0; i < ops.length; i++) {
+            if (ops[i].type === DataOperationType.ADD) {
+              const addOp = ops[i] as DataAddOperation;
+              addedIndex = addOp.index;
+              addedCount = addOp.count ?? 0;
+            }
+          }
+        }
+      };
+      chunkDs.registerDataChangeListener(listener);
+      const afterCount = chunkDs.appendMergedContent('alpha\nbeta\ngamma\ndelta\nepsilon\n');
+      expect(afterCount).assertEqual(5);
+      expect(chunkDs.totalCount()).assertEqual(5);
+      expect(splitLineItem.tokens[0].text).assertEqual('gamma');
+      expect(chunkDs.getData(3).tokens[0].text).assertEqual('delta');
+      expect(chunkDs.getData(4).tokens[0].text).assertEqual('epsilon');
+      expect(addedIndex).assertEqual(3);
+      expect(addedCount).assertEqual(2);
     });
   });
 }

@@ -10,10 +10,56 @@ import {
   syncCompactSidePanelSheetHost
 } from '../../model/stores/OrbitShellStore';
 import { OrbitTokens } from '../../theme/OrbitTokens';
-import { dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
+import { OrbitSheetHeader, dismissHarmonyKeyboard } from '../common/OrbitCommonControls';
 import { OrbitSidePanelLaunchpad } from './OrbitSidePanelLaunchpad';
 import { OrbitSidePanelTabBar } from './OrbitSidePanelTabBar';
 import { OrbitSidePanelTabContent } from './OrbitSidePanelTabContent';
+
+/**
+ * Pure title resolver for compact mobile side-panel sheets (no Desktop tab bar).
+ * Shows a single clear tool title matching the active panel kind.
+ */
+export function resolveCompactSidePanelTitle(
+  tab: OrbitSidePanelTab | null,
+  inPlaceFilePreview: boolean = false
+): ResourceStr {
+  if (tab === null) {
+    return $r('app.string.sidepanel_tile_files');
+  }
+  if (tab.kind === 'file' || (tab.kind === 'files' && inPlaceFilePreview)) {
+    return $r('app.string.sidepanel_tile_file_preview');
+  }
+  if (tab.kind === 'files') {
+    return $r('app.string.sidepanel_tile_files');
+  }
+  if (tab.kind === 'review') {
+    return $r('app.string.sidepanel_tile_review');
+  }
+  if (tab.kind === 'terminal') {
+    return $r('app.string.sidepanel_tile_terminal');
+  }
+  if (tab.kind === 'board') {
+    return $r('app.string.sidepanel_tile_board');
+  }
+  if (tab.kind === 'side_question') {
+    return $r('app.string.sidepanel_tile_side_question');
+  }
+  if (tab.kind === 'briefing') {
+    return $r('app.string.sidepanel_tile_briefing');
+  }
+  if (tab.kind === 'subagent') {
+    if (tab.tabId.startsWith('crew:')) {
+      return $r('app.string.sidepanel_tile_subagent');
+    }
+    const clean = tab.title.trim();
+    return clean.length > 0 ? clean : $r('app.string.sidepanel_tile_subagent');
+  }
+  if (tab.kind === 'peer') {
+    const clean = tab.title.trim();
+    return clean.length > 0 ? clean : $r('app.string.sidepanel_tile_peer');
+  }
+  return $r('app.string.sidepanel_tile_files');
+}
 
 /**
  * Captures the immutable `presentationId` for each compact sheet mount so native `aboutToAppear`
@@ -29,6 +75,7 @@ struct OrbitCompactSheetPanelContent {
   @Event onNativeDisappear: (id: number) => void = (_id: number) => {};
   @Event onRequestClose: () => void = () => {};
 
+  @Local private filesInPlacePreviewing: boolean = false;
   private capturedPresentationId: number = 0;
   private readonly store: OrbitHarmonyStore = orbitRuntime();
 
@@ -52,9 +99,9 @@ struct OrbitCompactSheetPanelContent {
 
   build() {
     Column({ space: 0 }) {
-      OrbitSidePanelTabBar({
-        isCompactSheet: true,
-        onClosePanel: () => {
+      OrbitSheetHeader({
+        title: resolveCompactSidePanelTitle(this.activeTab, this.filesInPlacePreviewing),
+        onClose: () => {
           this.onRequestClose();
         }
       })
@@ -63,7 +110,11 @@ struct OrbitCompactSheetPanelContent {
         if (this.activeTab !== null) {
           OrbitSidePanelTabContent({
             tab: this.activeTab,
-            scopeKey: this.store.sidePanelStore.activeScopeKey
+            scopeKey: this.store.sidePanelStore.activeScopeKey,
+            compactSheetMode: true,
+            onFilesPreviewChange: (previewing: boolean) => {
+              this.filesInPlacePreviewing = previewing;
+            }
           })
         } else {
           OrbitSidePanelLaunchpad({
@@ -186,10 +237,8 @@ export struct OrbitSidePanelContainer {
   }
 
   private compactSheetDetents(): [(SheetSize | Length), (SheetSize | Length)?] {
-    if (this.store.keyboardHeightVp > 0) {
-      return [SheetSize.LARGE];
-    }
-    return [SheetSize.LARGE, SheetSize.MEDIUM];
+    // Single tall detent on compact mobile sheets: no mid-height snap stop when swiping down.
+    return [SheetSize.LARGE];
   }
 
   @Builder

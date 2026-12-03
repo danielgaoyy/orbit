@@ -2555,23 +2555,6 @@ const ComposerBottomBar = memo(function ComposerBottomBar({
               provider={effectiveProvider}
               iconOnly={isCompactBar}
             />
-
-            {isTurnBusy && !showStopButton && !voiceRecording && Boolean(selectedAgentId) && (
-              <SimpleTooltip label={t("composer.stopGeneration")} shortcut="Esc Esc" side="top">
-                <button
-                  type="button"
-                  aria-label={t("composer.stopGeneration")}
-                  onClick={() => {
-                    if (selectedAgentId) {
-                      void orbitIpc.interruptAgent(selectedHostId, selectedAgentId);
-                    }
-                  }}
-                  className="orbit-press bg-surface-recessed hover:bg-accent inline-flex size-8.5 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors duration-150 ease-[var(--ease-out-expo)]"
-                >
-                  <span aria-hidden="true" className="bg-signal-danger size-[11px] rounded-[2.5px]" />
-                </button>
-              </SimpleTooltip>
-            )}
           </>
         )}
 

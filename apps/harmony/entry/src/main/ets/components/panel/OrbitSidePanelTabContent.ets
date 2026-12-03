@@ -23,31 +23,64 @@ import {
 export struct OrbitSidePanelTabContent {
   @Param @Require tab: OrbitSidePanelTab;
   @Param scopeKey: string = '';
+  @Param compactSheetMode: boolean = false;
+  @Event onFilesPreviewChange: (previewing: boolean) => void = (_previewing: boolean) => {};
 
   build() {
     Column() {
       if (this.tab.kind === 'review') {
         OrbitScopedGitTabView({ tab: this.tab, scopeKey: this.scopeKey })
       } else if (this.tab.kind === 'files') {
-        OrbitScopedFilesTabView({ tab: this.tab, scopeKey: this.scopeKey })
+        OrbitScopedFilesTabView({
+          tab: this.tab,
+          scopeKey: this.scopeKey,
+          compactSheetMode: this.compactSheetMode,
+          onPreviewStateChange: (previewing: boolean) => {
+            this.onFilesPreviewChange(previewing);
+          }
+        })
       } else if (this.tab.kind === 'file') {
-        OrbitScopedFileViewerTabView({ tab: this.tab, scopeKey: this.scopeKey })
+        OrbitScopedFileViewerTabView({
+          tab: this.tab,
+          scopeKey: this.scopeKey,
+          compactSheetMode: this.compactSheetMode
+        })
       } else if (this.tab.kind === 'terminal') {
         OrbitScopedTerminalTabView({ tab: this.tab, scopeKey: this.scopeKey })
       } else if (this.tab.kind === 'board') {
         OrbitScopedBoardTabView({ tab: this.tab, scopeKey: this.scopeKey })
       } else if (this.tab.kind === 'side_question') {
-        OrbitScopedSideQuestionTabView({ tab: this.tab, scopeKey: this.scopeKey })
+        OrbitScopedSideQuestionTabView({
+          tab: this.tab,
+          scopeKey: this.scopeKey,
+          compactSheetMode: this.compactSheetMode
+        })
       } else if (this.tab.kind === 'subagent') {
         if (this.tab.tabId.startsWith('crew:')) {
-          OrbitSubagentCrewPanel({ tab: this.tab, scopeKey: this.scopeKey })
+          OrbitSubagentCrewPanel({
+            tab: this.tab,
+            scopeKey: this.scopeKey,
+            compactSheetMode: this.compactSheetMode
+          })
         } else {
-          OrbitScopedSubagentTabView({ tab: this.tab, scopeKey: this.scopeKey })
+          OrbitScopedSubagentTabView({
+            tab: this.tab,
+            scopeKey: this.scopeKey,
+            compactSheetMode: this.compactSheetMode
+          })
         }
       } else if (this.tab.kind === 'peer') {
-        OrbitScopedPeerTabView({ tab: this.tab, scopeKey: this.scopeKey })
+        OrbitScopedPeerTabView({
+          tab: this.tab,
+          scopeKey: this.scopeKey,
+          compactSheetMode: this.compactSheetMode
+        })
       } else {
-        OrbitScopedBriefingTabView({ tab: this.tab, scopeKey: this.scopeKey })
+        OrbitScopedBriefingTabView({
+          tab: this.tab,
+          scopeKey: this.scopeKey,
+          compactSheetMode: this.compactSheetMode
+        })
       }
     }
     .width('100%')

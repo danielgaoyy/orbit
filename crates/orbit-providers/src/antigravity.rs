@@ -95,16 +95,25 @@ pub async fn spawn_antigravity_session(
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<DriverCommand>(64);
     let (evt_tx, evt_rx) = mpsc::channel::<DriverEvent>(256);
+    let (ready_tx, ready_rx) = tokio::sync::watch::channel(crate::driver::DriverReadiness::Booting);
     let evt_tx_handle = evt_tx.downgrade();
     let shim_instance_id = shim.shim_instance_id().map(ToOwned::to_owned);
     let exit_ledger_path = shim.exit_ledger_path().map(ToOwned::to_owned);
 
-    tokio::spawn(run_agy_actor(cfg, shim, is_reattached, cmd_rx, evt_tx));
+    tokio::spawn(Box::pin(run_agy_actor_with_readiness(
+        cfg,
+        shim,
+        is_reattached,
+        cmd_rx,
+        evt_tx,
+        Some(ready_tx),
+    )));
 
     Ok(ProviderSessionHandle {
         cmd_tx,
         evt_tx: evt_tx_handle,
         evt_rx,
+        ready_rx: Some(ready_rx),
         reattached_existing_shim: is_reattached,
         shim_instance_id,
         exit_ledger_path,
@@ -1199,12 +1208,32 @@ async fn open_agy_session(
     })
 }
 
+#[cfg(test)]
 async fn run_agy_actor(
+    cfg: SessionLaunchConfig,
+    shim: orbit_shim::ShimClient,
+    is_reattached: bool,
+    cmd_rx: mpsc::Receiver<DriverCommand>,
+    evt_tx: mpsc::Sender<DriverEvent>,
+) {
+    Box::pin(run_agy_actor_with_readiness(
+        cfg,
+        shim,
+        is_reattached,
+        cmd_rx,
+        evt_tx,
+        None,
+    ))
+    .await;
+}
+
+async fn run_agy_actor_with_readiness(
     mut cfg: SessionLaunchConfig,
     mut shim: orbit_shim::ShimClient,
     is_reattached: bool,
     mut cmd_rx: mpsc::Receiver<DriverCommand>,
     evt_tx: mpsc::Sender<DriverEvent>,
+    ready_tx: Option<tokio::sync::watch::Sender<crate::driver::DriverReadiness>>,
 ) {
     let mut rpc_registry =
         crate::driver::SessionRpcRegistry::from_session_config(&cfg, &shim, is_reattached);
@@ -2163,6 +2192,10 @@ async fn run_agy_actor(
         }
     }
 
+    if let Some(ref tx) = ready_tx {
+        let _ = tx.send(crate::driver::DriverReadiness::Ready);
+    }
+
     loop {
         if let Some(seq) = pending_frame_boundary.take()
             && pending_attribution_frames
@@ -2611,6 +2644,12 @@ async fn run_agy_actor(
                         message_id,
                         delivery_receipt,
                     } => {
+                        if delivery_receipt
+                            .as_ref()
+                            .is_some_and(|r| !r.try_begin_dispatch())
+                        {
+                            continue;
+                        }
                         let is_dup = seen_prompt_ids.contains(message_id.as_deref());
                         if is_dup {
                             if let Some(ref receipt) = delivery_receipt {
@@ -30368,17 +30407,9 @@ finally:
         let mock_agy = root.join("agy");
 
         let script = format!(
-            r#"#!/usr/bin/env python3
-import os, sys, time
-
-with open({pid_path:?}, "w") as f:
-    f.write(str(os.getpid()))
-with open({calls_path:?}, "a") as f:
-    f.write(" ".join(sys.argv[1:]) + "\n")
-time.sleep(30)
-"#,
-            pid_path = pid_path.to_string_lossy(),
-            calls_path = calls_path.to_string_lossy(),
+            "#!/bin/sh\nprintf '%s' \"$$\" > '{pid_path}'\nprintf '%s\\n' \"$*\" >> '{calls_path}'\nexec sleep 30\n",
+            pid_path = pid_path.to_string_lossy().replace('\'', "'\\''"),
+            calls_path = calls_path.to_string_lossy().replace('\'', "'\\''"),
         );
         write_executable_mock_agy_script(&mock_agy, &script);
 
@@ -30387,8 +30418,8 @@ time.sleep(30)
             &mock_agy,
             &probe_mutex,
             Some(&lock_path),
-            Duration::from_millis(250),
-            Duration::from_millis(250),
+            Duration::from_millis(1200),
+            Duration::from_millis(1200),
             Duration::from_secs(5),
         )
         .await;

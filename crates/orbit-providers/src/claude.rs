@@ -695,6 +695,7 @@ pub async fn spawn_claude_session(
         cmd_tx,
         evt_tx: evt_tx_handle,
         evt_rx,
+        ready_rx: None,
         reattached_existing_shim: is_reattached,
         shim_instance_id,
         exit_ledger_path,
@@ -1756,6 +1757,12 @@ async fn run_claude_actor(
                         message_id,
                         delivery_receipt,
                     } => {
+                        if delivery_receipt
+                            .as_ref()
+                            .is_some_and(|r| !r.try_begin_dispatch())
+                        {
+                            continue;
+                        }
                         let is_dup = seen_prompt_ids.contains(message_id.as_deref());
                         let has_active_foreground = active_turn_id.is_some();
                         let has_active_wakeup = autonomous_wakeup_turn_id.is_some();

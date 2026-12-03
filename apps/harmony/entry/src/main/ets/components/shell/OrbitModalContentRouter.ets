@@ -26,8 +26,12 @@ import { OrbitWebviewHost } from '../stage/OrbitWebviewHost';
 struct OrbitImageViewerContent {
   @Param imageUri: string = '';
   @Param imageLabel: string = '';
+  @Param galleryUris: string[] = [];
+  @Param galleryLabels: string[] = [];
+  @Param initialIndex: number = 0;
   @Event onClose: () => void = () => {};
 
+  @Local private activeIndex: number = 0;
   @Local private zoomScale: number = 1;
   @Local private offsetX: number = 0;
   @Local private offsetY: number = 0;
@@ -35,6 +39,51 @@ struct OrbitImageViewerContent {
   private panBaseX: number = 0;
   private panBaseY: number = 0;
   private readonly store: OrbitHarmonyStore = orbitRuntime();
+
+  aboutToAppear(): void {
+    this.syncInitialIndex();
+  }
+
+  @Monitor('initialIndex', 'galleryUris')
+  onGalleryChanged(_mon: IMonitor): void {
+    this.syncInitialIndex();
+  }
+
+  private syncInitialIndex(): void {
+    const count = this.galleryUris.length;
+    if (count > 0) {
+      this.activeIndex = Math.max(0, Math.min(count - 1, this.initialIndex));
+    } else {
+      this.activeIndex = 0;
+    }
+    this.resetZoom();
+  }
+
+  @Computed
+  get currentUri(): string {
+    if (this.galleryUris.length > 0 && this.activeIndex >= 0 && this.activeIndex < this.galleryUris.length) {
+      return this.galleryUris[this.activeIndex];
+    }
+    return this.imageUri;
+  }
+
+  @Computed
+  get currentLabel(): string {
+    if (this.galleryLabels.length > 0 && this.activeIndex >= 0 && this.activeIndex < this.galleryLabels.length) {
+      return this.galleryLabels[this.activeIndex];
+    }
+    return this.imageLabel;
+  }
+
+  private stepGallery(delta: number): void {
+    if (this.galleryUris.length <= 1) {
+      return;
+    }
+    const next = (this.activeIndex + delta + this.galleryUris.length) % this.galleryUris.length;
+    this.activeIndex = next;
+    this.resetZoom();
+    this.store.triggerHapticPreset('selection');
+  }
 
   private clampZoom(scale: number): number {
     return Math.max(1, Math.min(4, scale));
@@ -56,27 +105,25 @@ struct OrbitImageViewerContent {
 
   build() {
     Stack({ alignContent: Alignment.TopEnd }) {
-      // Full-bleed lightbox scrim extending cleanly behind system bars and camera cutouts
+      // Full-bleed dark gallery backdrop extending cleanly behind system bars and camera cutouts
       Column()
         .width('100%')
         .height('100%')
-        .backgroundColor(this.store.palette.scrim)
+        .backgroundColor(this.store.palette.terminalBg)
         .expandSafeArea(
           [SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
           [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END]
         )
-        .onClick(() => {
-          this.onClose();
-        })
 
       Column({ space: OrbitTokens.SPACE_MD }) {
-        if (this.imageUri.length > 0) {
-          Image(this.imageUri)
+        if (this.currentUri.length > 0) {
+          Image(this.currentUri)
             .objectFit(ImageFit.Contain)
             .width('100%')
             .layoutWeight(1)
             .scale({ x: this.zoomScale, y: this.zoomScale })
             .translate({ x: this.offsetX, y: this.offsetY })
+            .onClick(() => {})
             .gesture(
               GestureGroup(
                 GestureMode.Parallel,
@@ -127,11 +174,63 @@ struct OrbitImageViewerContent {
               )
             )
         }
-        if (this.imageLabel.length > 0) {
-          Text(this.imageLabel)
-            .attributeModifier(orbitTextMeta(this.store.palette.onAccent))
-            .maxLines(2)
+
+        if (this.galleryUris.length > 1) {
+          Row({ space: OrbitTokens.SPACE_MD }) {
+            Button({ type: ButtonType.Circle, stateEffect: true }) {
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_chevron_left'),
+                iconSize: 16,
+                iconColor: this.store.palette.terminalFg
+              })
+            }
+            .width(OrbitTokens.CONTROL_SM)
+            .height(OrbitTokens.CONTROL_SM)
+            .padding(0)
+            .backgroundColor('#242733')
+            .border({ width: 0.5, color: '#29FFFFFF' })
+            .onClick(() => {
+              this.stepGallery(-1);
+            })
+
+            Text($r('app.string.stage_image_gallery_counter', this.activeIndex + 1, this.galleryUris.length))
+              .attributeModifier(orbitTextMeta(this.store.palette.terminalFg, FontWeight.Medium))
+
+            Button({ type: ButtonType.Circle, stateEffect: true }) {
+              OrbitIcon({
+                icon: $r('app.media.ic_lucide_chevron_right'),
+                iconSize: 16,
+                iconColor: this.store.palette.terminalFg
+              })
+            }
+            .width(OrbitTokens.CONTROL_SM)
+            .height(OrbitTokens.CONTROL_SM)
+            .padding(0)
+            .backgroundColor('#242733')
+            .border({ width: 0.5, color: '#29FFFFFF' })
+            .onClick(() => {
+              this.stepGallery(1);
+            })
+          }
+          .alignItems(VerticalAlign.Center)
+          .onClick(() => {})
+        }
+
+        if (this.currentLabel.length > 0) {
+          Text(this.currentLabel)
+            .attributeModifier(orbitTextMeta(this.store.palette.terminalFg, FontWeight.Medium))
+            .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .padding({
+              left: OrbitTokens.SPACE_MD,
+              right: OrbitTokens.SPACE_MD,
+              top: 6,
+              bottom: 6
+            })
+            .backgroundColor('#1E212B')
+            .borderRadius(OrbitTokens.RADIUS_XXL)
+            .border({ width: 0.5, color: '#26FFFFFF' })
+            .onClick(() => {})
         }
       }
       .width('100%')
@@ -139,17 +238,20 @@ struct OrbitImageViewerContent {
       .padding({
         left: OrbitTokens.SPACE_LG + this.store.safeLeftVp,
         right: OrbitTokens.SPACE_LG + this.store.safeRightVp,
-        top: OrbitTokens.SPACE_XL + this.store.safeTopVp,
+        top: OrbitTokens.SPACE_XL + OrbitTokens.HIT_COMPACT + this.store.safeTopVp,
         bottom: OrbitTokens.SPACE_XL + this.store.safeBottomVp
       })
       .justifyContent(FlexAlign.Center)
       .alignItems(HorizontalAlign.Center)
+      .onClick(() => {
+        this.onClose();
+      })
 
       Button({ type: ButtonType.Circle, stateEffect: true }) {
         OrbitIcon({
           icon: $r('app.media.ic_lucide_x'),
           iconSize: 16,
-          iconColor: this.store.palette.iconPrimary
+          iconColor: this.store.palette.terminalFg
         })
       }
       .width(OrbitTokens.HIT_COMPACT)
@@ -159,7 +261,8 @@ struct OrbitImageViewerContent {
         top: OrbitTokens.SPACE_MD + this.store.safeTopVp,
         right: OrbitTokens.SPACE_LG + this.store.safeRightVp
       })
-      .backgroundColor(this.store.palette.overlay)
+      .backgroundColor('#242733')
+      .border({ width: 0.5, color: '#29FFFFFF' })
       .accessibilityText($r('app.string.action_close'))
       .onClick(() => {
         this.onClose();
@@ -167,6 +270,7 @@ struct OrbitImageViewerContent {
     }
     .width('100%')
     .height('100%')
+    .backgroundColor(this.store.palette.terminalBg)
     .expandSafeArea(
       [SafeAreaType.SYSTEM, SafeAreaType.CUTOUT],
       [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END]
@@ -228,7 +332,7 @@ export struct OrbitModalContentRouter {
       return this.store.palette.drawer;
     }
     if (current.kind === 'image_viewer') {
-      return this.store.palette.scrim;
+      return this.store.palette.terminalBg;
     }
     if (current.kind === 'pa_briefing' || current.kind === 'diagram_viewer') {
       return this.store.palette.canvas;
@@ -370,6 +474,9 @@ export struct OrbitModalContentRouter {
         OrbitImageViewerContent({
           imageUri: this.activeRoute()!.imageUri ?? '',
           imageLabel: this.activeRoute()!.imageLabel ?? '',
+          galleryUris: this.activeRoute()!.imageGalleryUris ?? [],
+          galleryLabels: this.activeRoute()!.imageGalleryLabels ?? [],
+          initialIndex: this.activeRoute()!.imageGalleryIndex ?? 0,
           onClose: () => {
             const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
             this.onClose(id);

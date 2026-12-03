@@ -40,6 +40,7 @@ export { RenameWorkspaceSheet } from '../sheets/RenameWorkspaceSheet';
 export struct OrbitScopedSideQuestionTabView {
   @Param @Require tab: OrbitSidePanelTab;
   @Param scopeKey: string = '';
+  @Param compactSheetMode: boolean = false;
 
   @Local private store: OrbitHarmonyStore = orbitRuntime();
 
@@ -85,8 +86,10 @@ export struct OrbitScopedSideQuestionTabView {
     Column({ space: OrbitTokens.SPACE_SM }) {
       Row({ space: OrbitTokens.SPACE_SM }) {
         Column({ space: 2 }) {
-          Text($r('app.string.side_question_title'))
-            .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+          if (!this.compactSheetMode) {
+            Text($r('app.string.side_question_title'))
+              .attributeModifier(orbitTextSubhead(this.store.palette.fgPrimary, FontWeight.Bold))
+          }
           Text(
             `${this.tab.cwd !== null && this.tab.cwd.length > 0 ? basenameOfPath(this.tab.cwd) : this.tab.hostId}` +
             `${this.sideState.model !== null && this.sideState.model.length > 0 ? ` · ${this.sideState.model}` : ` · ${this.sideState.provider}`}`

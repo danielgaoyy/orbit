@@ -2791,10 +2791,10 @@ export default function orbitPr2Test(): void {
       expect(OrbitTokens.MENU_ITEM_HEIGHT <= 40).assertTrue();
       expect(OrbitTokens.MENU_HEADER_FIRST_HEIGHT).assertEqual(20);
       expect(OrbitTokens.MENU_HEADER_HEIGHT).assertEqual(24);
-      // BUG-012: Inner sheet lists/scrolls must own scroll gestures (SELF_ONLY) so dragging
-      // down inside scrolled sheet content never accidentally dismisses the bottom sheet.
-      expect(ORBIT_SHEET_NESTED_SCROLL.scrollForward).assertEqual(NestedScrollMode.SELF_ONLY);
-      expect(ORBIT_SHEET_NESTED_SCROLL.scrollBackward).assertEqual(NestedScrollMode.SELF_ONLY);
+      // Inner sheet lists/scrolls must consume backward drag while scrolled down (SELF_FIRST) and
+      // seamlessly hand off downward drag to the parent bindSheet once at scroll top (never SELF_ONLY).
+      expect(ORBIT_SHEET_NESTED_SCROLL.scrollForward).assertEqual(NestedScrollMode.PARENT_FIRST);
+      expect(ORBIT_SHEET_NESTED_SCROLL.scrollBackward).assertEqual(NestedScrollMode.SELF_FIRST);
       expect(OrbitTokens.FAMILY_MONO).assertEqual('monospace');
     });
 

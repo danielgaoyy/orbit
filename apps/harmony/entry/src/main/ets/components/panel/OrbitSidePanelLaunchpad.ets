@@ -243,7 +243,7 @@ export struct OrbitSidePanelLaunchpad {
     .width('100%')
     .layoutWeight(1)
     .scrollBar(BarState.Auto)
-    .edgeEffect(EdgeEffect.Spring)
+    .edgeEffect(EdgeEffect.None)
     .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
     .backgroundColor(this.store.palette.canvas)
   }

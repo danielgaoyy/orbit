@@ -369,9 +369,9 @@ pub use acp_registry::{
 };
 pub use claude::{reap_snapshotted_claude_mcp_configs, snapshot_claude_mcp_config_files};
 pub use driver::{
-    DeferredPromptPriority, DriverCommand, DriverEvent, OrbitMcpLaunchSpec,
+    DeferredPromptPriority, DriverCommand, DriverEvent, DriverReadiness, OrbitMcpLaunchSpec,
     PersistedBackgroundTask, PersistedDeferredPrompt, PromptDeliveryReceipt, PromptOrigin,
-    ProviderSessionHandle, SessionLaunchConfig,
+    ProviderSessionHandle, SessionLaunchConfig, cancel_prompt_receipt_if_pending,
 };
 pub use pi::{reap_snapshotted_pi_mcp_configs, snapshot_pi_mcp_config_files};
 pub use readiness::{

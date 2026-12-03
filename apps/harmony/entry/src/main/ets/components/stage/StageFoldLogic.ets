@@ -336,6 +336,36 @@ export function isHiddenWakeupLabel(label: string | null | undefined): boolean {
 }
 
 /**
+ * Exact HarmonyOS port of Desktop segment wakeup filtering & deduplication
+ * (`apps/desktop/src/components/stage/stage-turn-card.tsx:421-430`):
+ * suppresses empty / `Waiting for ...` / `Resumed from background task` wakeup dividers
+ * and collapses consecutive duplicate wakeup dividers with the same label.
+ */
+export function filterVisibleDisplaySegments(
+  rawSegments: OrbitLiveSegmentModel[]
+): OrbitLiveSegmentModel[] {
+  const out: OrbitLiveSegmentModel[] = [];
+  for (let i = 0; i < rawSegments.length; i++) {
+    const seg = rawSegments[i];
+    if (seg.kind === 'wakeup') {
+      if (isHiddenWakeupLabel(seg.label)) {
+        continue;
+      }
+      const prev = out.length > 0 ? out[out.length - 1] : null;
+      if (
+        prev !== null &&
+        prev.kind === 'wakeup' &&
+        prev.label.trim().toLowerCase() === seg.label.trim().toLowerCase()
+      ) {
+        continue;
+      }
+    }
+    out.push(seg);
+  }
+  return out;
+}
+
+/**
  * Exact HarmonyOS port of Desktop `isCompactionMarkerTurn`
  * (`apps/desktop/src/components/stage/stage-helpers.ts:1236-1241`).
  */

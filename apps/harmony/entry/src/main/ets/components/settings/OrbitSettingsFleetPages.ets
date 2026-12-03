@@ -31,9 +31,11 @@ import {
 } from '../common/OrbitCommonControls';
 import {
   ORBIT_ROUTE_MODES,
+  OrbitPullRefreshController,
   OrbitSettingsControlBinding,
   createSettingsControlBinding,
-  isSettingsControlBindingActive
+  isSettingsControlBindingActive,
+  settleSettingsPullRefreshWork
 } from './OrbitSettingsNavModel';
 
 interface HostsRowBinding {
@@ -63,9 +65,11 @@ export struct OrbitSettingsHostsPage {
   @Event onOpenPairHost: () => void = () => {};
 
   private readonly store: OrbitHarmonyStore = orbitRuntime();
+  private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
   @Local private fleetRelayDraft: string = '';
   @Local private relayStatusCount: number = -1;
   @Local private relayErrorText: string = '';
+  @Local private isRefreshing: boolean = false;
   @Local private visibleEpoch: number = 1;
   private pageMounted: boolean = false;
   private pageVisible: boolean = false;
@@ -81,12 +85,30 @@ export struct OrbitSettingsHostsPage {
         break;
       }
     }
+    void this.store.fleetStore.reloadFleetAsync();
   }
 
   aboutToDisappear(): void {
     this.pageMounted = false;
     this.pageVisible = false;
     this.visibleEpoch += 1;
+    this.pullRefreshCtrl.unmount();
+    this.isRefreshing = false;
+  }
+
+  private handlePullRefresh(): void {
+    this.store.triggerHapticPreset('selection');
+    void this.pullRefreshCtrl.run(
+      `hosts_${this.visibleEpoch}`,
+      async (): Promise<void> => {
+        await settleSettingsPullRefreshWork(async (): Promise<void> => {
+          await this.store.pullRefreshFleetAsync();
+        });
+      },
+      (refreshing: boolean): void => {
+        this.isRefreshing = refreshing;
+      }
+    );
   }
 
   private hostsControlBindings(scopeKey: string): OrbitSettingsControlBinding[] {
@@ -137,7 +159,8 @@ export struct OrbitSettingsHostsPage {
 
   build() {
     NavDestination() {
-      List({ space: 0 }) {
+      Refresh({ refreshing: $$this.isRefreshing }) {
+        List({ space: 0 }) {
         ListItem() {
           OrbitSectionHeader({ title: $r('app.string.settings_hosts_paired_section'), isFirst: true })
         }
@@ -411,7 +434,7 @@ export struct OrbitSettingsHostsPage {
         bottom: Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
       .onWillScroll(
         (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
           if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
@@ -419,6 +442,13 @@ export struct OrbitSettingsHostsPage {
           }
         }
       )
+      }
+      .pullToRefresh(true)
+      .onRefreshing(() => {
+        this.handlePullRefresh();
+      })
+      .width('100%')
+      .height('100%')
     }
     .title($r('app.string.settings_item_hosts'))
     .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
@@ -428,11 +458,14 @@ export struct OrbitSettingsHostsPage {
       this.pageVisible = true;
       if (wasHidden) {
         this.visibleEpoch += 1;
+        void this.store.fleetStore.reloadFleetAsync();
       }
     })
     .onHidden(() => {
       this.pageVisible = false;
       this.visibleEpoch += 1;
+      this.pullRefreshCtrl.onScopeChanged('hidden');
+      this.isRefreshing = false;
     })
   }
 }
@@ -443,6 +476,7 @@ export struct OrbitSettingsHostDetailPage {
   @Event onPopBack: () => void = () => {};
 
   private readonly store: OrbitHarmonyStore = orbitRuntime();
+  private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
   @Local private customNameDraft: string = '';
   @Local private routeModeDraft: string = 'auto';
   @Local private directEndpointDraft: string = '';
@@ -450,6 +484,7 @@ export struct OrbitSettingsHostDetailPage {
   @Local private exportedPairingUri: string = '';
   @Local private exportedForHostId: string = '';
   @Local private exportErrorText: string = '';
+  @Local private isRefreshing: boolean = false;
   @Local private visibleEpoch: number = 1;
   @Local private hostBindEpoch: number = 1;
   private pageMounted: boolean = false;
@@ -480,22 +515,51 @@ export struct OrbitSettingsHostDetailPage {
     this.pageVisible = true;
     this.visibleEpoch += 1;
     this.syncDraftsForHost();
+    if (this.hostId.trim().length > 0) {
+      void this.store.fleetStore.reloadHostAsync(this.hostId.trim());
+    }
   }
 
   aboutToDisappear(): void {
     this.pageMounted = false;
     this.pageVisible = false;
     this.visibleEpoch += 1;
+    this.pullRefreshCtrl.unmount();
+    this.isRefreshing = false;
   }
 
   @Monitor('hostId')
   onHostIdChanged(_mon: IMonitor): void {
     this.hostBindEpoch += 1;
+    this.pullRefreshCtrl.onScopeChanged(this.hostId);
+    this.isRefreshing = false;
     // Clear any exported pairing QR from a previous host immediately
     this.exportedPairingUri = '';
     this.exportedForHostId = '';
     this.exportErrorText = '';
     this.syncDraftsForHost();
+    if (this.pageMounted && this.pageVisible && this.hostId.trim().length > 0) {
+      void this.store.fleetStore.reloadHostAsync(this.hostId.trim());
+    }
+  }
+
+  private handlePullRefresh(): void {
+    const target = this.hostId.trim();
+    this.store.triggerHapticPreset('selection');
+    void this.pullRefreshCtrl.run(
+      `host_detail_${target}_${this.visibleEpoch}`,
+      async (): Promise<void> => {
+        await settleSettingsPullRefreshWork(async (): Promise<void> => {
+          await this.store.pullRefreshFleetAsync();
+          if (target.length > 0) {
+            await this.store.fleetStore.reloadHostAsync(target);
+          }
+        });
+      },
+      (refreshing: boolean): void => {
+        this.isRefreshing = refreshing;
+      }
+    );
   }
 
   private syncDraftsForHost(): void {
@@ -624,6 +688,7 @@ export struct OrbitSettingsHostDetailPage {
         .justifyContent(FlexAlign.Center)
         .alignItems(HorizontalAlign.Center)
       } else {
+        Refresh({ refreshing: $$this.isRefreshing }) {
         List({ space: 0 }) {
           // 1. Diagnostics
           ListItem() {
@@ -1196,7 +1261,7 @@ export struct OrbitSettingsHostDetailPage {
             : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
         })
         .scrollBar(BarState.Auto)
-        .edgeEffect(EdgeEffect.Spring)
+        .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
         .onWillScroll(
           (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
             if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
@@ -1204,6 +1269,13 @@ export struct OrbitSettingsHostDetailPage {
             }
           }
         )
+        }
+        .pullToRefresh(true)
+        .onRefreshing(() => {
+          this.handlePullRefresh();
+        })
+        .width('100%')
+        .height('100%')
       }
     }
     .title(this.host !== null ? this.host.display_name : $r('app.string.settings_item_hosts'))
@@ -1214,11 +1286,16 @@ export struct OrbitSettingsHostDetailPage {
       this.pageVisible = true;
       if (wasHidden) {
         this.visibleEpoch += 1;
+        if (this.hostId.trim().length > 0) {
+          void this.store.fleetStore.reloadHostAsync(this.hostId.trim());
+        }
       }
     })
     .onHidden(() => {
       this.pageVisible = false;
       this.visibleEpoch += 1;
+      this.pullRefreshCtrl.onScopeChanged('hidden');
+      this.isRefreshing = false;
     })
   }
 }
@@ -1447,10 +1524,12 @@ export struct OrbitSettingsPairHostPage {
 @ComponentV2
 export struct OrbitSettingsCloudSyncPage {
   private readonly store: OrbitHarmonyStore = orbitRuntime();
+  private readonly pullRefreshCtrl: OrbitPullRefreshController = new OrbitPullRefreshController();
   @Local private cloudTokenDraft: string = '';
   @Local private cloudPassphraseDraft: string = '';
   @Local private deviceLinkUriDraft: string = '';
   @Local private showDeviceLinkQr: boolean = false;
+  @Local private isRefreshing: boolean = false;
   @Local private visibleEpoch: number = 1;
   private pageMounted: boolean = false;
   private pageVisible: boolean = false;
@@ -1466,6 +1545,24 @@ export struct OrbitSettingsCloudSyncPage {
     this.pageMounted = false;
     this.pageVisible = false;
     this.visibleEpoch += 1;
+    this.pullRefreshCtrl.unmount();
+    this.isRefreshing = false;
+  }
+
+  private handlePullRefresh(): void {
+    this.store.triggerHapticPreset('selection');
+    void this.pullRefreshCtrl.run(
+      `cloud_sync_${this.visibleEpoch}`,
+      async (): Promise<void> => {
+        await settleSettingsPullRefreshWork(async (): Promise<void> => {
+          this.store.refreshCloudSyncStatus();
+          await this.store.fleetStore.reloadFleetAsync();
+        });
+      },
+      (refreshing: boolean): void => {
+        this.isRefreshing = refreshing;
+      }
+    );
   }
 
   private syncControlBindings(scopeKey: string): OrbitSettingsControlBinding[] {
@@ -1539,6 +1636,7 @@ export struct OrbitSettingsCloudSyncPage {
 
   build() {
     NavDestination() {
+      Refresh({ refreshing: $$this.isRefreshing }) {
       List({ space: OrbitTokens.SPACE_MD }) {
         ListItem() {
           Column({ space: OrbitTokens.SPACE_SM }) {
@@ -2139,7 +2237,7 @@ export struct OrbitSettingsCloudSyncPage {
           : Math.max(OrbitTokens.SPACE_XL, this.store.safeBottomVp)
       })
       .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
+      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
       .onWillScroll(
         (scrollOffset: number, _scrollState: ScrollState, scrollSource: ScrollSource): void => {
           if (isUserInitiatedScrollSource(scrollSource) && Math.abs(scrollOffset) > 1) {
@@ -2147,6 +2245,13 @@ export struct OrbitSettingsCloudSyncPage {
           }
         }
       )
+      }
+      .pullToRefresh(true)
+      .onRefreshing(() => {
+        this.handlePullRefresh();
+      })
+      .width('100%')
+      .height('100%')
     }
     .title($r('app.string.settings_item_cloud_sync'))
     .backButtonIcon($r('app.media.ic_lucide_chevron_left'))
@@ -2156,11 +2261,14 @@ export struct OrbitSettingsCloudSyncPage {
       this.pageVisible = true;
       if (wasHidden) {
         this.visibleEpoch += 1;
+        this.store.refreshCloudSyncStatus();
       }
     })
     .onHidden(() => {
       this.pageVisible = false;
       this.visibleEpoch += 1;
+      this.pullRefreshCtrl.onScopeChanged('hidden');
+      this.isRefreshing = false;
     })
   }
 }

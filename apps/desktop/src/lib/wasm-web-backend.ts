@@ -124,9 +124,11 @@ export class WasmWebBackend implements OrbitTransportBackend {
   private readonly clientInstanceId = `web_${crypto.randomUUID().replace(/-/g, "")}`;
   private readonly draftClientSeq = new Map<string, number>();
   private readonly draftTimers = new Map<string, number>();
+  private readonly lastSentDrafts = new Map<string, { text: string; configJson: string }>();
+  private readonly syncedDraftScopesByHost = new Map<string, Set<string>>();
   private readonly pendingDrafts = new Map<
     string,
-    { hostId: string; scopeKey: string; text: string; config: unknown }
+    { hostId: string; scopeKey: string; text: string; config: unknown; configJson: string }
   >();
 
   private constructor(
@@ -186,7 +188,38 @@ export class WasmWebBackend implements OrbitTransportBackend {
     return h.model.card();
   }
 
+  private cancelPendingDraft(hostId: string, scopeKey: string) {
+    const key = `${hostId}::${scopeKey}`;
+    const timer = this.draftTimers.get(key);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      this.draftTimers.delete(key);
+    }
+    this.pendingDrafts.delete(key);
+  }
+
+  private cancelPendingDraftsForHost(hostId: string) {
+    const prefix = `${hostId}::`;
+    for (const [key, timer] of this.draftTimers.entries()) {
+      if (key.startsWith(prefix)) {
+        window.clearTimeout(timer);
+        this.draftTimers.delete(key);
+      }
+    }
+    for (const key of Array.from(this.pendingDrafts.keys())) {
+      if (key.startsWith(prefix)) {
+        this.pendingDrafts.delete(key);
+      }
+    }
+    for (const key of Array.from(this.lastSentDrafts.keys())) {
+      if (key.startsWith(prefix)) {
+        this.lastSentDrafts.delete(key);
+      }
+    }
+  }
+
   private retire(h: Host) {
+    this.cancelPendingDraftsForHost(h.profile.host_id);
     h.active = false;
     clearTimeout(h.saveTimer);
     h.socket?.close();
@@ -207,8 +240,12 @@ export class WasmWebBackend implements OrbitTransportBackend {
         const list = (h.model.list_synced_composer_drafts?.() ?? []) as Array<{
           scope_key?: string;
         }>;
+        const liveScopes = new Set<string>();
         for (const item of list) {
           if (item.scope_key) {
+            liveScopes.add(item.scope_key);
+            this.cancelPendingDraft(host_id, item.scope_key);
+            this.lastSentDrafts.delete(`${host_id}::${item.scope_key}`);
             this.handler?.({
               kind: "composer_draft_changed",
               revision: ++this.revision,
@@ -217,7 +254,33 @@ export class WasmWebBackend implements OrbitTransportBackend {
             });
           }
         }
+        const prevScopes = this.syncedDraftScopesByHost.get(host_id);
+        if (prevScopes) {
+          for (const prevScope of prevScopes) {
+            if (!liveScopes.has(prevScope)) {
+              this.cancelPendingDraft(host_id, prevScope);
+              this.lastSentDrafts.delete(`${host_id}::${prevScope}`);
+              this.handler?.({
+                kind: "composer_draft_changed",
+                revision: ++this.revision,
+                host_id,
+                scope_key: prevScope,
+              });
+            }
+          }
+        }
+        this.syncedDraftScopesByHost.set(host_id, liveScopes);
       } else if (scope.length > 0) {
+        this.cancelPendingDraft(host_id, scope);
+        this.lastSentDrafts.delete(`${host_id}::${scope}`);
+        const hasDraft = Boolean(h.model.synced_composer_draft?.(scope));
+        const known = this.syncedDraftScopesByHost.get(host_id) ?? new Set<string>();
+        if (hasDraft) {
+          known.add(scope);
+        } else {
+          known.delete(scope);
+        }
+        this.syncedDraftScopesByHost.set(host_id, known);
         this.handler?.({
           kind: "composer_draft_changed",
           revision,
@@ -724,20 +787,29 @@ export class WasmWebBackend implements OrbitTransportBackend {
       }
       case "sync_composer_draft": {
         const card = h.model.card() as HostCardView & { composer_draft_sync_supported?: boolean };
+        const scopeKey = String(a.scopeKey ?? "").trim();
+        if (!scopeKey || scopeKey.startsWith("opt_")) return;
+        const key = `${h.profile.host_id}::${scopeKey}`;
         if (!card.composer_draft_sync_supported || !h.noise || h.socket?.readyState !== WebSocket.OPEN) {
+          this.cancelPendingDraft(h.profile.host_id, scopeKey);
           return;
         }
-        const scopeKey = String(a.scopeKey ?? "").trim();
-        if (!scopeKey) return;
         const text = String(a.text ?? "");
         const config = a.config ?? null;
-        const immediate = Boolean(a.immediate) || text.length === 0 || config !== null;
-        const key = `${h.profile.host_id}::${scopeKey}`;
+        const configJson = JSON.stringify(config);
+        const prevSent = this.lastSentDrafts.get(key);
+        if (prevSent && prevSent.text === text && prevSent.configJson === configJson) {
+          this.cancelPendingDraft(h.profile.host_id, scopeKey);
+          return;
+        }
+        const configChanged = prevSent?.configJson !== configJson;
+        const immediate = Boolean(a.immediate) || text.length === 0 || configChanged;
         this.pendingDrafts.set(key, {
           hostId: h.profile.host_id,
           scopeKey,
           text,
           config,
+          configJson,
         });
         const flush = () => {
           const timer = this.draftTimers.get(key);
@@ -752,6 +824,7 @@ export class WasmWebBackend implements OrbitTransportBackend {
           if (!target || !target.noise || target.socket?.readyState !== WebSocket.OPEN) return;
           const seq = (this.draftClientSeq.get(key) ?? 0) + 1;
           this.draftClientSeq.set(key, seq);
+          this.lastSentDrafts.set(key, { text: pending.text, configJson: pending.configJson });
           try {
             this.send(target, {
               op: "sync_composer_draft",

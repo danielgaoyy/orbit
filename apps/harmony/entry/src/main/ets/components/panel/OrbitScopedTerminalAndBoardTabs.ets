@@ -1030,7 +1030,7 @@ export struct OrbitScopedTerminalTabView {
           .height('100%')
           .cachedCount(10)
           .scrollBar(BarState.Auto)
-          .edgeEffect(EdgeEffect.Spring)
+          .edgeEffect(EdgeEffect.None)
           .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
           .onScrollIndex((_first: number, last: number) => {
             const total = this.renderedRows.length;
@@ -1874,7 +1874,7 @@ export struct OrbitScopedBoardTabView {
           .width('100%')
           .layoutWeight(1)
           .scrollBar(BarState.Auto)
-          .edgeEffect(EdgeEffect.Spring)
+          .edgeEffect(EdgeEffect.None)
           .nestedScroll(ORBIT_SHEET_NESTED_SCROLL)
         }
       } else {

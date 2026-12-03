@@ -1717,6 +1717,14 @@
       "value": "Guide the active run without interrupting"
     },
     {
+      "name": "composer_delivery_stop_only",
+      "value": "Stop generation"
+    },
+    {
+      "name": "composer_delivery_stop_only_hint",
+      "value": "Stop the active run and keep your draft"
+    },
+    {
       "name": "composer_delivery_waiting_queue",
       "value": "Queued"
     },
@@ -2649,10 +2657,6 @@
       "value": "Overview"
     },
     {
-      "name": "nav_personal_router",
-      "value": "Personal Agent & Mesh"
-    },
-    {
       "name": "nav_search_fleet",
       "value": "Search Fleet"
     },
@@ -2905,14 +2909,6 @@
       "value": "Turn Completed"
     },
     {
-      "name": "push_sync_hosts",
-      "value": "Sync Push Registration to Hosts"
-    },
-    {
-      "name": "push_test_button",
-      "value": "Send Test Push"
-    },
-    {
       "name": "push_title",
       "value": "Push Kit & Notifications"
     },
@@ -3053,6 +3049,10 @@
       "value": "Executable command (e.g. npx)"
     },
     {
+      "name": "settings_acp_deleted_toast",
+      "value": "Custom ACP agent removed"
+    },
+    {
       "name": "settings_acp_empty",
       "value": "No ACP agents reported on this host."
     },
@@ -3085,8 +3085,20 @@
       "value": "ACP Registry"
     },
     {
+      "name": "settings_acp_saved_toast",
+      "value": "Custom ACP agent saved"
+    },
+    {
       "name": "settings_acp_test_btn",
       "value": "Test"
+    },
+    {
+      "name": "settings_acp_test_failed",
+      "value": "%s test failed"
+    },
+    {
+      "name": "settings_acp_test_failed_detail",
+      "value": "%1$s test failed: %2$s"
     },
     {
       "name": "settings_acp_test_ok",
@@ -3114,11 +3126,15 @@
     },
     {
       "name": "settings_agents_no_catalogs",
-      "value": "Connect to a host and refresh to inspect available provider catalogs."
+      "value": "Connect to a host and pull down to refresh available provider catalogs."
     },
     {
       "name": "settings_agents_no_models",
       "value": "No models discovered on this host yet."
+    },
+    {
+      "name": "settings_agents_no_providers",
+      "value": "No providers available on this host yet."
     },
     {
       "name": "settings_agents_provider_label",
@@ -3135,6 +3151,14 @@
     {
       "name": "settings_agents_select_model_hint",
       "value": "Tap to choose default model"
+    },
+    {
+      "name": "settings_agents_select_provider_hint",
+      "value": "Tap to choose default provider"
+    },
+    {
+      "name": "settings_agents_show_all_providers",
+      "value": "Show all providers"
     },
     {
       "name": "settings_appearance_dark",
@@ -3469,46 +3493,6 @@
       "value": "Pair or select a host first to view host-scoped settings."
     },
     {
-      "name": "settings_pa_memory_capable",
-      "value": "Local Memory Engine"
-    },
-    {
-      "name": "settings_pa_mesh_empty",
-      "value": "No daemon-to-daemon mesh peers configured yet."
-    },
-    {
-      "name": "settings_pa_no_hosts",
-      "value": "No eligible hosts discovered yet."
-    },
-    {
-      "name": "settings_pa_prereview_assist",
-      "value": "Assist"
-    },
-    {
-      "name": "settings_pa_prereview_label",
-      "value": "Pre-Review Policy"
-    },
-    {
-      "name": "settings_pa_prereview_medium",
-      "value": "Medium Risk"
-    },
-    {
-      "name": "settings_pa_row_subtitle",
-      "value": "%d mesh peer(s)"
-    },
-    {
-      "name": "settings_pa_scope_fleet",
-      "value": "Global Fleet"
-    },
-    {
-      "name": "settings_pa_scope_label",
-      "value": "Orchestration Scope"
-    },
-    {
-      "name": "settings_pa_scope_local",
-      "value": "Local Host Only"
-    },
-    {
       "name": "settings_pair_host_submit",
       "value": "Pair Host"
     },
@@ -3534,7 +3518,7 @@
     },
     {
       "name": "settings_permissions_subtitle",
-      "value": "Default mode, Guardian policy & tool rules"
+      "value": "Guardian policy & tool rules"
     },
     {
       "name": "settings_plugins_caps_summary",
@@ -3553,32 +3537,8 @@
       "value": "Enable Notifications"
     },
     {
-      "name": "settings_push_not_registered",
-      "value": "Not registered"
-    },
-    {
       "name": "settings_push_pref_timers",
       "value": "Scheduled & Conditional Timers"
-    },
-    {
-      "name": "settings_push_synced_count",
-      "value": "Synced to %d host(s)"
-    },
-    {
-      "name": "settings_push_synced_daemons",
-      "value": "Synced Daemons"
-    },
-    {
-      "name": "settings_push_token_label",
-      "value": "Push Kit Token"
-    },
-    {
-      "name": "settings_push_token_ready",
-      "value": "System push token is ready"
-    },
-    {
-      "name": "settings_push_unavailable_hint",
-      "value": "System push is unavailable in this build or simulator; in-app alerts remain active."
     },
     {
       "name": "settings_readonly_badge",
@@ -3637,12 +3597,12 @@
       "value": "Allow"
     },
     {
-      "name": "settings_rule_decision_ask",
-      "value": "Ask"
-    },
-    {
       "name": "settings_rule_decision_deny",
       "value": "Deny"
+    },
+    {
+      "name": "settings_rule_decision_label",
+      "value": "Action"
     },
     {
       "name": "settings_rule_delete_message",
@@ -3653,28 +3613,72 @@
       "value": "Delete Permission Rule?"
     },
     {
+      "name": "settings_rule_deleted_toast",
+      "value": "Permission rule removed"
+    },
+    {
       "name": "settings_rule_pattern_input_a11y",
       "value": "Permission rule pattern input"
+    },
+    {
+      "name": "settings_rule_pattern_label",
+      "value": "Match Pattern"
     },
     {
       "name": "settings_rule_pattern_placeholder",
       "value": "Prefix pattern (e.g. cargo test)"
     },
     {
-      "name": "settings_rule_scope_global",
-      "value": "Global"
+      "name": "settings_rule_pattern_placeholder_path",
+      "value": "Path glob (e.g. src/**)"
+    },
+    {
+      "name": "settings_rule_pattern_placeholder_tool",
+      "value": "Tool name (e.g. github_*)"
+    },
+    {
+      "name": "settings_rule_saved_toast",
+      "value": "Permission rule saved"
+    },
+    {
+      "name": "settings_rule_scope_host",
+      "value": "Host"
     },
     {
       "name": "settings_rule_scope_project",
       "value": "Project"
     },
     {
-      "name": "settings_rule_scope_session",
-      "value": "Session"
+      "name": "settings_rule_tool_any",
+      "value": "Any Tool"
+    },
+    {
+      "name": "settings_rule_tool_file_read",
+      "value": "File Read"
+    },
+    {
+      "name": "settings_rule_tool_file_write",
+      "value": "File Write"
     },
     {
       "name": "settings_rule_tool_kind_a11y",
       "value": "Rule tool kind: %s"
+    },
+    {
+      "name": "settings_rule_tool_label",
+      "value": "Tool Type"
+    },
+    {
+      "name": "settings_rule_tool_mcp",
+      "value": "MCP Tool"
+    },
+    {
+      "name": "settings_rule_tool_network",
+      "value": "Network"
+    },
+    {
+      "name": "settings_rule_tool_shell",
+      "value": "Shell Command"
     },
     {
       "name": "settings_rules_empty",
@@ -4465,12 +4469,20 @@
       "value": "Pending decisions & host activity"
     },
     {
+      "name": "sidepanel_tile_file_preview",
+      "value": "File Preview"
+    },
+    {
       "name": "sidepanel_tile_files",
       "value": "Files"
     },
     {
       "name": "sidepanel_tile_files_sub",
       "value": "Browse, preview & edit workspace files"
+    },
+    {
+      "name": "sidepanel_tile_peer",
+      "value": "Peer Session"
     },
     {
       "name": "sidepanel_tile_review",
@@ -4565,6 +4577,14 @@
       "value": "%d files changed"
     },
     {
+      "name": "stage_from_source",
+      "value": "From %s"
+    },
+    {
+      "name": "stage_image_gallery_counter",
+      "value": "%d / %d"
+    },
+    {
       "name": "stage_interrupt_and_continue",
       "value": "Interrupt & Continue"
     },
@@ -4609,6 +4629,10 @@
       "value": "orbit://pair/..."
     },
     {
+      "name": "stage_preview_image",
+      "value": "Preview %s"
+    },
+    {
       "name": "stage_reconnecting_banner",
       "value": "Reconnecting to host…"
     },
@@ -4619,6 +4643,22 @@
     {
       "name": "stage_review_changes",
       "value": "Review"
+    },
+    {
+      "name": "stage_rewind_message",
+      "value": "Rewinds this conversation before this message and restores your prompt to the composer."
+    },
+    {
+      "name": "stage_rewind_messages_only",
+      "value": "Undo messages"
+    },
+    {
+      "name": "stage_rewind_restore_files",
+      "value": "Undo & restore files"
+    },
+    {
+      "name": "stage_rewind_title",
+      "value": "Undo to this message?"
     },
     {
       "name": "stage_show_earlier_step",
@@ -4679,6 +4719,10 @@
     {
       "name": "stage_time_mins_ago",
       "value": "%dm ago"
+    },
+    {
+      "name": "stage_undo_to_here",
+      "value": "Undo to this point"
     },
     {
       "name": "stage_welcome_prompt",

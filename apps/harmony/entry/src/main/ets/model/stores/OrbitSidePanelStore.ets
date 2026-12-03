@@ -42,6 +42,9 @@ export interface OrbitSidePanelTab {
   workspaceId?: string | null;
   terminalSlot?: number | null;
   gitStaged?: boolean;
+  focusLine?: number | null;
+  focusEndLine?: number | null;
+  openNonce?: number;
 }
 
 export interface OrbitOpenSidePanelTabOptions {
@@ -360,6 +363,15 @@ function cloneTab(tab: OrbitSidePanelTab): OrbitSidePanelTab {
   }
   if (tab.gitStaged !== undefined) {
     copy.gitStaged = tab.gitStaged;
+  }
+  if (tab.focusLine !== undefined) {
+    copy.focusLine = tab.focusLine;
+  }
+  if (tab.focusEndLine !== undefined) {
+    copy.focusEndLine = tab.focusEndLine;
+  }
+  if (tab.openNonce !== undefined) {
+    copy.openNonce = tab.openNonce;
   }
   return copy;
 }

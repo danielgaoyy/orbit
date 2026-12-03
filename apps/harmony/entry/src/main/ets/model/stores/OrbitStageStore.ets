@@ -21,6 +21,7 @@ import {
 } from '../viewmodels/OrbitStageModels';
 import {
   OrbitStageRow,
+  OrbitStageRowsDataSource,
   projectTurnToStageRows,
   reconcileStageRowsInPlace
 } from '../viewmodels/OrbitStageRows';
@@ -32,8 +33,8 @@ import {
 
 export const ORBIT_STAGE_TAIL_LIMIT_COMPACT: number = 24;
 export const ORBIT_STAGE_TAIL_LIMIT_WIDE: number = 40;
-export const ORBIT_STAGE_OLDER_PAGE_SIZE: number = 8;
-export const ORBIT_STAGE_REMOTE_OLDER_EVENTS: number = 100;
+export const ORBIT_STAGE_OLDER_PAGE_SIZE: number = 6;
+export const ORBIT_STAGE_REMOTE_OLDER_EVENTS: number = 60;
 const MAX_CACHED_STAGE_SESSIONS: number = 4;
 
 export interface OrbitStageReloadOptions {
@@ -65,6 +66,7 @@ export class OrbitStageSession {
   @Trace public auxRevision: number = 0;
   @Trace turns: OrbitStageTurnModel[] = [];
   @Trace stageRows: OrbitStageRow[] = [];
+  readonly stageRowsDataSource: OrbitStageRowsDataSource;
   @Trace totalTurnCount: number = 0;
   @Trace windowStartTurnIndex: number = 0;
   @Trace hasOlderTurns: boolean = false;
@@ -95,6 +97,7 @@ export class OrbitStageSession {
     this.hostId = hostId;
     this.agentId = agentId;
     this.key = stageSessionKey(hostId, agentId);
+    this.stageRowsDataSource = new OrbitStageRowsDataSource(this.stageRows);
   }
 
   public getTurnByKey(turnKey: string): OrbitStageTurnModel | undefined {
@@ -110,7 +113,9 @@ export class OrbitStageSession {
       this.turns.splice(0, this.turns.length);
     }
     if (this.stageRows.length > 0) {
-      this.stageRows.splice(0, this.stageRows.length);
+      const prevLen = this.stageRows.length;
+      this.stageRows.splice(0, prevLen);
+      this.stageRowsDataSource.notifyDelete(0, prevLen);
     }
     this.turnByKey.clear();
     this.cachedTurnRows.clear();
@@ -125,7 +130,9 @@ export class OrbitStageSession {
     const turnCount = this.turns.length;
     if (turnCount === 0) {
       if (this.stageRows.length > 0) {
-        this.stageRows.splice(0, this.stageRows.length);
+        const prevLen = this.stageRows.length;
+        this.stageRows.splice(0, prevLen);
+        this.stageRowsDataSource.notifyDelete(0, prevLen);
       }
       this.cachedTurnRows.clear();
       return;
@@ -175,7 +182,7 @@ export class OrbitStageSession {
       }
     }
 
-    reconcileStageRowsInPlace(this.stageRows, flat);
+    reconcileStageRowsInPlace(this.stageRows, flat, this.stageRowsDataSource);
   }
 
   /**
@@ -304,10 +311,18 @@ export class OrbitStageSession {
 
     const deleteCount = oldHeadRowCount - suffixMatched;
     const insertCount = newHeadRows.length - suffixMatched;
-    if (deleteCount > 0 || insertCount > 0) {
+    // Emit `DELETE` and `ADD` in strict length-consistent steps so ArkUI `onDatasetChange`
+    // never drops a second operation at index 0 and `List.maintainVisibleContentPosition(true)`
+    // holds visible rows in the exact same frame with zero scroll interruption.
+    if (deleteCount > 0) {
+      this.stageRows.splice(0, deleteCount);
+      this.stageRowsDataSource.notifyDelete(0, deleteCount);
+    }
+    if (insertCount > 0) {
       const insertRows: OrbitStageRow[] =
         insertCount === newHeadRows.length ? newHeadRows : newHeadRows.slice(0, insertCount);
-      this.stageRows.splice(0, deleteCount, ...insertRows);
+      this.stageRows.splice(0, 0, ...insertRows);
+      this.stageRowsDataSource.notifyAdd(0, insertCount);
     }
   }
 
@@ -414,6 +429,7 @@ export interface OrbitStageDeltaAppliedCallback {
 export class OrbitStageStore {
   @Trace public activeSession: OrbitStageSession | null = null;
   @Trace public activeRevision: number = 0;
+  @Trace public activeCommitRevision: number = 0;
   @Trace public activeAuxRevision: number = 0;
   @Trace public activePendingPlanApproval: PendingPlanApprovalDto | null = null;
   @Trace public activeTurnKey: string = '';
@@ -487,6 +503,7 @@ export class OrbitStageStore {
     }
     this.activeSession = null;
     this.activeRevision = 0;
+    this.activeCommitRevision = 0;
     this.activeAuxRevision = 0;
     this.activePendingPlanApproval = null;
     this.activeTurnKey = '';
@@ -501,6 +518,7 @@ export class OrbitStageStore {
       if (this.activeSession !== null && this.activeSession.key === key) {
         this.activeSession = null;
         this.activeRevision = 0;
+        this.activeCommitRevision = 0;
         this.activeAuxRevision = 0;
         this.activePendingPlanApproval = null;
         this.activeTurnKey = '';
@@ -1321,6 +1339,9 @@ export class OrbitStageStore {
   private syncActiveSessionMirrors(session: OrbitStageSession): void {
     if (this.activeRevision !== session.revision) {
       this.activeRevision = session.revision;
+    }
+    if (this.activeCommitRevision !== session.commitRevision) {
+      this.activeCommitRevision = session.commitRevision;
     }
     if (this.activeAuxRevision !== session.auxRevision) {
       this.activeAuxRevision = session.auxRevision;

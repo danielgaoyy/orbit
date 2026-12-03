@@ -6711,6 +6711,33 @@ pub async fn resolve_uncertain_prompt_for_new_send(
     }
 }
 
+const PROMPT_DISPATCH_STATE_PENDING: u8 = 0;
+const PROMPT_DISPATCH_STATE_DISPATCHING: u8 = 1;
+const PROMPT_DISPATCH_STATE_CANCELLED: u8 = 2;
+
+/// Atomically cancels a queued `DriverCommand::SendPrompt` receipt if the driver has NOT yet
+/// begun dispatching it (`Pending -> Cancelled`). Returns `true` iff cancellation succeeded, in
+/// which case the driver is guaranteed to skip the command with 0 bytes written to `shim.stdin`.
+pub fn cancel_prompt_receipt_if_pending(flag: &std::sync::atomic::AtomicU8) -> bool {
+    flag.compare_exchange(
+        PROMPT_DISPATCH_STATE_PENDING,
+        PROMPT_DISPATCH_STATE_CANCELLED,
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    )
+    .is_ok()
+}
+
+/// Asynchronous driver startup readiness reported by `ProviderSessionHandle::ready_rx` so callers
+/// wait for provider boot handshakes (`initialize`, `session/load`, `set_model`/`set_mode`) BEFORE
+/// starting the prompt delivery acknowledgment clock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriverReadiness {
+    Booting,
+    Ready,
+    Failed(String),
+}
+
 /// One-shot receipt embedded in `DriverCommand::SendPrompt` so the actual receiver loop
 /// confirms dequeuing the command by stable `message_id` and inserts an in-stream
 /// `DriverEvent::TurnActivated` FIFO barrier onto `evt_tx` strictly after all prior-turn events
@@ -6722,6 +6749,11 @@ pub async fn resolve_uncertain_prompt_for_new_send(
 pub struct PromptDeliveryReceipt {
     tx: std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<String>>>>>,
     acked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Atomic pre-dequeue cancellation gate (`0 = Pending`, `1 = Dispatching`, `2 = Cancelled`),
+    /// mirroring `ControlCommandReceipt` (`R36-01`): if a caller times out before the driver
+    /// dequeues `SendPrompt`, the caller transitions `Pending -> Cancelled` so the driver skips
+    /// the stale command with 0 bytes written to `shim.stdin`.
+    dispatch_state: std::sync::Arc<std::sync::atomic::AtomicU8>,
     turn_barrier: Option<(String, Option<String>, mpsc::WeakSender<DriverEvent>)>,
     barrier_emitted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Non-zero (`DeferredPromptPriority::as_u8()`) ONLY when the driver accepted this prompt
@@ -6768,6 +6800,9 @@ impl PromptDeliveryReceipt {
             Self {
                 tx: std::sync::Arc::new(std::sync::Mutex::new(Some(tx))),
                 acked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                dispatch_state: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+                    PROMPT_DISPATCH_STATE_PENDING,
+                )),
                 turn_barrier: None,
                 barrier_emitted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 deferred_priority: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
@@ -6792,6 +6827,9 @@ impl PromptDeliveryReceipt {
             Self {
                 tx: std::sync::Arc::new(std::sync::Mutex::new(Some(tx))),
                 acked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                dispatch_state: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+                    PROMPT_DISPATCH_STATE_PENDING,
+                )),
                 turn_barrier: Some((turn_id, message_id, evt_tx)),
                 barrier_emitted: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 deferred_priority: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
@@ -6806,6 +6844,26 @@ impl PromptDeliveryReceipt {
     /// preserving immediate channel-drop detection (R10-01).
     pub fn acked_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         std::sync::Arc::clone(&self.acked)
+    }
+
+    /// Returns a cloned handle to the atomic pre-dequeue dispatch state (`Pending` / `Dispatching`
+    /// / `Cancelled`) without cloning `oneshot::Sender`.
+    pub fn dispatch_state_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicU8> {
+        std::sync::Arc::clone(&self.dispatch_state)
+    }
+
+    /// Atomically transitions `Pending -> Dispatching`. Returns `false` if the caller already
+    /// timed out and cancelled this queued prompt before the driver dequeued it, in which case the
+    /// driver MUST skip it with 0 bytes written to `shim.stdin`.
+    pub fn try_begin_dispatch(&self) -> bool {
+        self.dispatch_state
+            .compare_exchange(
+                PROMPT_DISPATCH_STATE_PENDING,
+                PROMPT_DISPATCH_STATE_DISPATCHING,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
     }
 
     /// Returns a cloned handle to the `TurnActivated` barrier-emitted flag without cloning
@@ -7607,6 +7665,10 @@ pub struct ProviderSessionHandle {
     pub cmd_tx: mpsc::Sender<DriverCommand>,
     pub evt_tx: mpsc::WeakSender<DriverEvent>,
     pub evt_rx: mpsc::Receiver<DriverEvent>,
+    /// Optional startup readiness signal for drivers that perform asynchronous boot handshakes
+    /// (`initialize` / `session/load` / initial config sync) inside their actor task before
+    /// entering the `cmd_rx.recv()` loop. `None` means the driver is already ready on spawn.
+    pub ready_rx: Option<tokio::sync::watch::Receiver<DriverReadiness>>,
     /// `true` ONLY when the provider actually reattached to a surviving shim process (never when
     /// `reattach_existing_shim == true` fell back to spawning a fresh shim; R27-03).
     pub reattached_existing_shim: bool,

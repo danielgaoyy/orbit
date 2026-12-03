@@ -298,12 +298,15 @@ export const ComposerModelPicker = memo(function ComposerModelPicker({
         return;
       }
       if (selectedAgentId && selectedHostId && activeAgentProvider) {
-        orbitActions.setDraftConfig({
-          provider: activeAgentProvider,
-          model,
-          ...(effort ? { effort } : {}),
-          ...(fastMode !== undefined ? { fastMode } : {}),
-        });
+        orbitActions.setDraftConfig(
+          {
+            provider: activeAgentProvider,
+            model,
+            ...(effort ? { effort } : {}),
+            ...(fastMode !== undefined ? { fastMode } : {}),
+          },
+          { syncLiveDraft: false },
+        );
         const fastModeChange =
           fastMode !== undefined && fastMode !== activeAgentFastMode ? fastMode : undefined;
         void orbitIpc

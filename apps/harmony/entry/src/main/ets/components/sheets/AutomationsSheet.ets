@@ -8,16 +8,28 @@ import { OrbitAutomationsPage } from '../automations/OrbitAutomationsPage';
  */
 @ComponentV2
 export struct AutomationsSheet {
-  @Local private store: OrbitHarmonyStore = orbitRuntime();
+  private readonly store: OrbitHarmonyStore = orbitRuntime();
+
+  private readonly handleClose: () => void = (): void => {
+    this.store.showAutomationsSheet = false;
+  };
+
+  @Computed
+  get resolvedInitialAgentId(): string | null {
+    return this.store.selectedAgentId.trim().length > 0 ? this.store.selectedAgentId : null;
+  }
+
+  @Computed
+  get resolvedInitialCwd(): string | null {
+    return this.store.activeCwd.trim().length > 0 ? this.store.activeCwd : null;
+  }
 
   build() {
     OrbitAutomationsPage({
       initialHostId: this.store.selectedHostId,
-      initialAgentId: this.store.selectedAgentId.trim().length > 0 ? this.store.selectedAgentId : null,
-      initialCwd: this.store.activeCwd.trim().length > 0 ? this.store.activeCwd : null,
-      onClose: () => {
-        this.store.showAutomationsSheet = false;
-      }
+      initialAgentId: this.resolvedInitialAgentId,
+      initialCwd: this.resolvedInitialCwd,
+      onClose: this.handleClose
     })
   }
 }

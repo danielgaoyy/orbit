@@ -31,6 +31,9 @@ export interface OrbitModalRoute {
   initialPath?: string;
   imageUri?: string;
   imageLabel?: string;
+  imageGalleryUris?: string[];
+  imageGalleryLabels?: string[];
+  imageGalleryIndex?: number;
   diagramKind?: string;
   diagramLanguage?: string;
   diagramSource?: string;

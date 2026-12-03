@@ -69,11 +69,6 @@
     "zh-CN": "旁白追问 (/btw)",
     "ja": "サイド質問 (/btw)"
   },
-  "nav_personal_router": {
-    "en": "Personal Agent & Mesh",
-    "zh-CN": "个人代理与互联",
-    "ja": "パーソナルエージェント＆メッシュ"
-  },
   "nav_archived_sessions": {
     "en": "Archived Sessions",
     "zh-CN": "已归档会话",
@@ -698,16 +693,6 @@
     "en": "Push Kit & Notifications",
     "zh-CN": "推送与通知",
     "ja": "Push Kit と通知"
-  },
-  "push_test_button": {
-    "en": "Send Test Push",
-    "zh-CN": "发送测试推送",
-    "ja": "テスト通知を送信"
-  },
-  "push_sync_hosts": {
-    "en": "Sync Push Registration to Hosts",
-    "zh-CN": "同步推送令牌到所有主机",
-    "ja": "全ホストへトークン同期"
   },
   "push_pref_permissions": {
     "en": "Approval Requests",
@@ -2315,9 +2300,9 @@
     "ja": "プロバイダー・既定モデル・ACP レジストリ"
   },
   "settings_agents_no_catalogs": {
-    "en": "Connect to a host and refresh to inspect available provider catalogs.",
-    "zh-CN": "连接主机并刷新后即可查看可用提供商模型目录。",
-    "ja": "ホストに接続して更新するとプロバイダーのモデル一覧を確認できます。"
+    "en": "Connect to a host and pull down to refresh available provider catalogs.",
+    "zh-CN": "连接主机并下拉刷新即可查看可用提供商模型目录。",
+    "ja": "ホストに接続して下にスワイプするとプロバイダーのモデル一覧を確認できます。"
   },
   "settings_agents_provider_label": {
     "en": "Default Provider",
@@ -2719,56 +2704,6 @@
     "zh-CN": "请先配对或选择一台主机以查看主机级设置。",
     "ja": "ホスト設定を表示するには先にホストをペアリングまたは選択してください。"
   },
-  "settings_pa_memory_capable": {
-    "en": "Local Memory Engine",
-    "zh-CN": "支持本地记忆引擎",
-    "ja": "ローカルメモリ対応"
-  },
-  "settings_pa_mesh_empty": {
-    "en": "No daemon-to-daemon mesh peers configured yet.",
-    "zh-CN": "暂未配置主机互联节点。",
-    "ja": "メッシュピアはまだ構成されていません。"
-  },
-  "settings_pa_no_hosts": {
-    "en": "No eligible hosts discovered yet.",
-    "zh-CN": "暂未发现可用的候选主机。",
-    "ja": "利用可能な候補ホストがまだ見つかりません。"
-  },
-  "settings_pa_prereview_assist": {
-    "en": "Assist",
-    "zh-CN": "辅助建议",
-    "ja": "アシスト"
-  },
-  "settings_pa_prereview_label": {
-    "en": "Pre-Review Policy",
-    "zh-CN": "预审策略",
-    "ja": "事前審査ポリシー"
-  },
-  "settings_pa_prereview_medium": {
-    "en": "Medium Risk",
-    "zh-CN": "中风险预审",
-    "ja": "中リスクのみ"
-  },
-  "settings_pa_row_subtitle": {
-    "en": "%d mesh peer(s)",
-    "zh-CN": "%d 个互联节点",
-    "ja": "メッシュピア %d 件"
-  },
-  "settings_pa_scope_fleet": {
-    "en": "Global Fleet",
-    "zh-CN": "全局主机群",
-    "ja": "フリート全体"
-  },
-  "settings_pa_scope_label": {
-    "en": "Orchestration Scope",
-    "zh-CN": "调度范围",
-    "ja": "オーケストレーション範囲"
-  },
-  "settings_pa_scope_local": {
-    "en": "Local Host Only",
-    "zh-CN": "仅本机",
-    "ja": "ローカルホストのみ"
-  },
   "settings_pair_host_submit": {
     "en": "Pair Host",
     "zh-CN": "配对主机",
@@ -2795,9 +2730,9 @@
     "ja": "orbit://pair/…"
   },
   "settings_permissions_subtitle": {
-    "en": "Default mode, Guardian policy & tool rules",
-    "zh-CN": "默认模式、Guardian 策略与工具规则",
-    "ja": "既定モード・Guardian ポリシー・ツールルール"
+    "en": "Guardian policy & tool rules",
+    "zh-CN": "Guardian 策略与工具规则",
+    "ja": "Guardian ポリシーとツールルール"
   },
   "settings_plugins_caps_summary": {
     "en": "%1$d MCP op(s) · %2$d hook(s)",
@@ -2819,25 +2754,10 @@
     "zh-CN": "启用通知提醒",
     "ja": "通知を有効にする"
   },
-  "settings_push_not_registered": {
-    "en": "Not registered",
-    "zh-CN": "未注册",
-    "ja": "未登録"
-  },
   "settings_push_pref_timers": {
     "en": "Scheduled & Conditional Timers",
     "zh-CN": "定时任务与条件定时器触发",
     "ja": "スケジュール・条件タイマー発火"
-  },
-  "settings_push_synced_daemons": {
-    "en": "Synced Daemons",
-    "zh-CN": "已同步主机",
-    "ja": "同期済みデーモン"
-  },
-  "settings_push_token_label": {
-    "en": "Push Kit Token",
-    "zh-CN": "Push Kit 令牌",
-    "ja": "Push Kit トークン"
   },
   "settings_readonly_badge": {
     "en": "Read-only",
@@ -4319,6 +4239,16 @@
     "zh-CN": "不中断运行，引导当前方向",
     "ja": "中断せずに実行中の方向を誘導"
   },
+  "composer_delivery_stop_only": {
+    "en": "Stop generation",
+    "zh-CN": "仅停止生成",
+    "ja": "生成を停止"
+  },
+  "composer_delivery_stop_only_hint": {
+    "en": "Stop the active run and keep your draft",
+    "zh-CN": "停止当前运行并保留草稿",
+    "ja": "実行を停止し下書きを保持"
+  },
   "composer_delivery_waiting_queue": {
     "en": "Queued",
     "zh-CN": "已排队",
@@ -4699,50 +4629,20 @@
     "zh-CN": "已配对 %d 台主机",
     "ja": "ペアリング済みホスト %d 台"
   },
-  "settings_push_synced_count": {
-    "en": "Synced to %d host(s)",
-    "zh-CN": "已同步至 %d 台主机",
-    "ja": "%d 台のホストに同期済み"
-  },
-  "settings_push_token_ready": {
-    "en": "System push token is ready",
-    "zh-CN": "系统推送令牌已就绪",
-    "ja": "プッシュトークンの準備ができました"
-  },
-  "settings_push_unavailable_hint": {
-    "en": "System push is unavailable in this build or simulator; in-app alerts remain active.",
-    "zh-CN": "当前环境或模拟器暂不支持系统级 Push Kit 推送，应用内提醒仍正常生效。",
-    "ja": "現在の環境ではシステムプッシュを利用できません。アプリ内通知は有効です。"
-  },
   "settings_rule_decision_allow": {
     "en": "Allow",
     "zh-CN": "允许",
     "ja": "許可"
-  },
-  "settings_rule_decision_ask": {
-    "en": "Ask",
-    "zh-CN": "询问",
-    "ja": "確認"
   },
   "settings_rule_decision_deny": {
     "en": "Deny",
     "zh-CN": "拒绝",
     "ja": "拒否"
   },
-  "settings_rule_scope_global": {
-    "en": "Global",
-    "zh-CN": "全局",
-    "ja": "グローバル"
-  },
   "settings_rule_scope_project": {
     "en": "Project",
     "zh-CN": "项目",
     "ja": "プロジェクト"
-  },
-  "settings_rule_scope_session": {
-    "en": "Session",
-    "zh-CN": "会话",
-    "ja": "セッション"
   },
   "settings_usage_tokens_turns_value": {
     "en": "%s · %d turns",
@@ -4794,6 +4694,11 @@
     "zh-CN": "待确认决策与主机任务动态",
     "ja": "保留中の判断とホストの稼働状況"
   },
+  "sidepanel_tile_file_preview": {
+    "en": "File Preview",
+    "zh-CN": "文件预览",
+    "ja": "ファイルプレビュー"
+  },
   "sidepanel_tile_files": {
     "en": "Files",
     "zh-CN": "文件浏览",
@@ -4803,6 +4708,11 @@
     "en": "Browse, preview & edit workspace files",
     "zh-CN": "浏览目录树、预览与编辑工作区文件",
     "ja": "ワークスペースファイルの閲覧・編集"
+  },
+  "sidepanel_tile_peer": {
+    "en": "Peer Session",
+    "zh-CN": "协作同伴",
+    "ja": "ピアセッション"
   },
   "sidepanel_tile_review": {
     "en": "Git Review",
@@ -5518,5 +5428,150 @@
     "en": "%d sec",
     "zh-CN": "%d 秒",
     "ja": "%d 秒"
+  },
+  "stage_from_source": {
+    "en": "From %s",
+    "zh-CN": "来自 %s",
+    "ja": "%s より"
+  },
+  "stage_preview_image": {
+    "en": "Preview %s",
+    "zh-CN": "预览 %s",
+    "ja": "%s をプレビュー"
+  },
+  "stage_undo_to_here": {
+    "en": "Undo to this point",
+    "zh-CN": "撤销到此处",
+    "ja": "ここまで元に戻す"
+  },
+  "stage_rewind_title": {
+    "en": "Undo to this message?",
+    "zh-CN": "撤销到此消息？",
+    "ja": "このメッセージまで元に戻しますか？"
+  },
+  "stage_rewind_message": {
+    "en": "Rewinds this conversation before this message and restores your prompt to the composer.",
+    "zh-CN": "会将对话回退到此消息之前，并将原输入内容恢复到输入框。",
+    "ja": "このメッセージの直前まで会話を巻き戻し、元の入力を入力欄に戻します。"
+  },
+  "stage_rewind_messages_only": {
+    "en": "Undo messages",
+    "zh-CN": "仅撤销消息",
+    "ja": "メッセージのみ戻す"
+  },
+  "stage_rewind_restore_files": {
+    "en": "Undo & restore files",
+    "zh-CN": "撤销并还原文件",
+    "ja": "戻してファイルも復元"
+  },
+  "stage_image_gallery_counter": {
+    "en": "%d / %d",
+    "zh-CN": "%d / %d",
+    "ja": "%d / %d"
+  },
+  "settings_agents_select_provider_hint": {
+    "en": "Tap to choose default provider",
+    "zh-CN": "点击选择默认提供商",
+    "ja": "タップしてデフォルトプロバイダーを選択"
+  },
+  "settings_agents_no_providers": {
+    "en": "No providers available on this host yet.",
+    "zh-CN": "该主机暂未发现可用提供商。",
+    "ja": "このホストで利用可能なプロバイダーがまだありません。"
+  },
+  "settings_agents_show_all_providers": {
+    "en": "Show all providers",
+    "zh-CN": "显示全部提供商",
+    "ja": "すべてのプロバイダーを表示"
+  },
+  "settings_acp_test_failed": {
+    "en": "%s test failed",
+    "zh-CN": "%s 测试失败",
+    "ja": "%s のテストに失敗しました"
+  },
+  "settings_acp_test_failed_detail": {
+    "en": "%1$s test failed: %2$s",
+    "zh-CN": "%1$s 测试失败：%2$s",
+    "ja": "%1$s のテストに失敗しました：%2$s"
+  },
+  "settings_acp_saved_toast": {
+    "en": "Custom ACP agent saved",
+    "zh-CN": "已保存自定义 ACP 代理",
+    "ja": "カスタム ACP エージェントを保存しました"
+  },
+  "settings_acp_deleted_toast": {
+    "en": "Custom ACP agent removed",
+    "zh-CN": "已删除自定义 ACP 代理",
+    "ja": "カスタム ACP エージェントを削除しました"
+  },
+  "settings_rule_tool_label": {
+    "en": "Tool Type",
+    "zh-CN": "工具类型",
+    "ja": "ツール種別"
+  },
+  "settings_rule_decision_label": {
+    "en": "Action",
+    "zh-CN": "处理动作",
+    "ja": "アクション"
+  },
+  "settings_rule_pattern_label": {
+    "en": "Match Pattern",
+    "zh-CN": "匹配规则",
+    "ja": "一致パターン"
+  },
+  "settings_rule_tool_shell": {
+    "en": "Shell Command",
+    "zh-CN": "终端命令",
+    "ja": "シェルコマンド"
+  },
+  "settings_rule_tool_file_write": {
+    "en": "File Write",
+    "zh-CN": "文件写入",
+    "ja": "ファイル書き込み"
+  },
+  "settings_rule_tool_file_read": {
+    "en": "File Read",
+    "zh-CN": "文件读取",
+    "ja": "ファイル読み取り"
+  },
+  "settings_rule_tool_mcp": {
+    "en": "MCP Tool",
+    "zh-CN": "MCP 工具",
+    "ja": "MCP ツール"
+  },
+  "settings_rule_tool_network": {
+    "en": "Network",
+    "zh-CN": "网络访问",
+    "ja": "ネットワーク"
+  },
+  "settings_rule_tool_any": {
+    "en": "Any Tool",
+    "zh-CN": "全部工具",
+    "ja": "すべてのツール"
+  },
+  "settings_rule_scope_host": {
+    "en": "Host",
+    "zh-CN": "主机",
+    "ja": "ホスト"
+  },
+  "settings_rule_saved_toast": {
+    "en": "Permission rule saved",
+    "zh-CN": "权限规则已保存",
+    "ja": "権限ルールを保存しました"
+  },
+  "settings_rule_deleted_toast": {
+    "en": "Permission rule removed",
+    "zh-CN": "权限规则已删除",
+    "ja": "権限ルールを削除しました"
+  },
+  "settings_rule_pattern_placeholder_path": {
+    "en": "Path glob (e.g. src/**)",
+    "zh-CN": "路径通配符（例如 src/**）",
+    "ja": "パスグロブ（例：src/**）"
+  },
+  "settings_rule_pattern_placeholder_tool": {
+    "en": "Tool name (e.g. github_*)",
+    "zh-CN": "工具名称（例如 github_*）",
+    "ja": "ツール名（例：github_*）"
   }
 }

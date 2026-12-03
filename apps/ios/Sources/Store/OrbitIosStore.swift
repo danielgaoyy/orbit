@@ -1287,6 +1287,9 @@ public final class OrbitIosStore: ObservableObject {
 
     /// True while a pending tool permission or clarifying question is blocking completion.
     public var isActiveAgentAwaitingDecision: Bool {
+        if !demoPendingPermissions.isEmpty || !demoPendingQuestions.isEmpty {
+            return true
+        }
         if activeAgent?.isAwaitingPermission == true {
             return true
         }

@@ -558,20 +558,6 @@ public final class OrbitComposerState: ObservableObject {
 // MARK: - Composer Parity Store Helpers (Wave 1 / WS-IOS-3)
 
 extension OrbitIosStore {
-    /// True when the active session is blocked awaiting a tool permission approval or user question.
-    public var isActiveAgentAwaitingDecision: Bool {
-        if !demoPendingPermissions.isEmpty || !demoPendingQuestions.isEmpty {
-            return true
-        }
-        if let stage = stageState.agentStage,
-           stage.hostId == selectedHostId,
-           stage.agent?.agentId == selectedAgentId,
-           (!stage.pendingPermissions.isEmpty || !stage.pendingQuestions.isEmpty) {
-            return true
-        }
-        return activeAgent?.isAwaitingPermission == true
-    }
-
     /// True when queued prompts for the active session may safely be flushed/steered immediately.
     /// Strictly disabled while awaiting permission/question or on daemons lacking `supportsSafeQueueFlush`.
     public var canSafelyFlushActiveQueuedPrompts: Bool {

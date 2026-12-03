@@ -17,7 +17,9 @@ import {
 } from "lucide-react";
 import {
   formatProviderShortLabel,
+  isAgentAsyncWorkRunning,
   isAgentForegroundRunning,
+  isAgentSessionInFlight,
   isAgentTimerWaiting,
   isMacDesktop,
   isSubagentCard,
@@ -655,14 +657,16 @@ const WorkspacePeerStripContent = memo(function WorkspacePeerStripContent() {
                       }}
                       className="inline-flex cursor-pointer items-center gap-1.5"
                     >
-                      {isAgentForegroundRunning(peer) ? (
+                      {isAgentForegroundRunning(peer) || isAgentAsyncWorkRunning(peer) ? (
                         <OrbitSpinner size={11} className="text-foreground/70" />
                       ) : peer.is_awaiting_permission ? (
                         <span className="h-[5.5px] w-[5.5px] shrink-0 rounded-full bg-amber-500" />
-                      ) : peer.is_unread && !isActive ? (
+                      ) : peer.attention === "manual_unread" && !isActive ? (
                         <span className="h-[5.5px] w-[5.5px] shrink-0 rounded-full bg-sky-500" />
                       ) : isAgentTimerWaiting(peer) ? (
                         <AlarmClock className="text-ink-faint h-[11.5px] w-[11.5px] shrink-0 stroke-[1.7]" />
+                      ) : peer.is_unread && !isActive && !isAgentSessionInFlight(peer) ? (
+                        <span className="h-[5.5px] w-[5.5px] shrink-0 rounded-full bg-sky-500" />
                       ) : (
                         <ProviderIcon
                           provider={peer.provider}

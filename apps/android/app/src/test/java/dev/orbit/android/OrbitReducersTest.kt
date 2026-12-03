@@ -352,6 +352,8 @@ class OrbitReducersTest {
             isRunning = true,
             hasBackgroundTasks = false,
             hasArmedTimers = false,
+            hasRunningSubagents = false,
+            hasPendingAsyncWork = false,
             isAwaitingPermission = false,
             parentAgentId = null,
             parentHostId = null,

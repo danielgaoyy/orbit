@@ -2025,6 +2025,7 @@ mod tests {
                 forked_from_agent_id: Some("ag_src".into()),
                 forked_at_seq: Some(2),
                 acp_agent_id: None,
+                has_pending_async_work: false,
             },
             workspace: None,
         };

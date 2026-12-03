@@ -1284,7 +1284,7 @@ public enum OrbitFormatters {
                 isDanger: true
             )
         }
-        if agent.isForegroundRunning {
+        if agent.isForegroundRunning || agent.isAsyncWorkRunning {
             return CompactAgentStatusBadge(
                 label: OrbitL10n.tr("Working"),
                 isWarning: false,

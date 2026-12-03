@@ -182,6 +182,59 @@ pub enum DaemonBroadcast {
         draft: orbit_protocol::ComposerDraftState,
     },
     OrchestrationConfigUpdated(OrchestrationConfig),
+    /// Emitted authoritatively when a top-level foreground session genuinely settles
+    /// (turn ended cleanly, not manually interrupted, no queued follow-up, and zero pending
+    /// async subagents, finish subscriptions, background waits, timers, or active goals).
+    SessionSettled {
+        agent_id: String,
+        title: String,
+        workspace_id: String,
+        preview: Option<String>,
+    },
+}
+
+/// Grace window between the last async dependency settling and marking a deferred top-level
+/// session `AttentionState::Finished` + `SessionSettled`. Absorbs the handoff interval while a
+/// finish subscription / conditional timer / goal continuation wakes the parent back to `Running`.
+const DEFERRED_SETTLEMENT_GRACE_MS: u64 = 1500;
+
+/// Per-agent deferred settlement state for top-level sessions whose main turn ended while
+/// async work (subagents, finish subscriptions, background tasks, timers, active goals) was still
+/// in flight.
+struct DeferredFinishState {
+    generation: u64,
+    grace_abort: Option<tokio::task::AbortHandle>,
+}
+
+/// Breakdown of in-flight async work that keeps a session logically active across `Idle` /
+/// `waiting:*` turn boundaries.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PendingAsyncWork {
+    pub active_managed_subagents: bool,
+    pub active_provider_subagents: bool,
+    pub pending_finish_subscriptions: bool,
+    pub armed_conditional_timers: bool,
+    pub active_goal_run: bool,
+    pub provider_background_waiting: bool,
+}
+
+impl PendingAsyncWork {
+    pub(crate) const fn any(&self) -> bool {
+        self.active_managed_subagents
+            || self.active_provider_subagents
+            || self.pending_finish_subscriptions
+            || self.armed_conditional_timers
+            || self.active_goal_run
+            || self.provider_background_waiting
+    }
+}
+
+struct StatusCommitMeta {
+    agent: AgentSummary,
+    peeked_prompt_id: Option<String>,
+    session_settled_now: bool,
+    defer_finish_now: bool,
+    settled_preview: Option<String>,
 }
 
 const MAX_LIVE_COMPOSER_DRAFTS: usize = 512;
@@ -2597,6 +2650,17 @@ pub struct AgentOrchestrator {
     /// Agents whose next idle transition was caused by explicit interrupt or flush-now,
     /// suppressing automatic queue drain for that transition.
     suppress_auto_drain: RwLock<std::collections::HashSet<String>>,
+    /// Top-level sessions whose foreground turn finished while async work was still in flight,
+    /// awaiting either reactive wakeup or silent settlement after `DEFERRED_SETTLEMENT_GRACE_MS`.
+    deferred_finish_agents: Arc<std::sync::Mutex<HashMap<String, DeferredFinishState>>>,
+    /// Monotonic generation counter for `deferred_finish_agents` grace timers.
+    deferred_finish_gen_counter: AtomicU64,
+    /// Fast in-memory mirror of agents that currently have pending async work (or are inside the
+    /// deferred-settlement grace window), preventing unrelated `AgentUpdated` broadcasts (e.g.
+    /// auto-naming, pin, seq bumps) from flickering `has_pending_async_work` back to `false`.
+    pending_async_agents: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    #[cfg(test)]
+    deferred_settlement_grace_override: std::sync::Mutex<Option<Duration>>,
     /// Agents created with an initial prompt that has not yet been dispatched to a driver,
     /// allowing `interrupt_agent` during startup/prompt enrichment to cancel before `SendPrompt`.
     pending_initial_prompt_agents: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -2769,6 +2833,11 @@ impl AgentOrchestrator {
             repo_handoff_locks: RwLock::new(HashMap::new()),
             conflict_cooldowns: RwLock::new(HashMap::new()),
             suppress_auto_drain: RwLock::new(std::collections::HashSet::new()),
+            deferred_finish_agents: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            deferred_finish_gen_counter: AtomicU64::new(1),
+            pending_async_agents: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            #[cfg(test)]
+            deferred_settlement_grace_override: std::sync::Mutex::new(None),
             pending_initial_prompt_agents: std::sync::Mutex::new(std::collections::HashSet::new()),
             turn_usage_recorded: RwLock::new(std::collections::HashSet::new()),
             last_compaction: Default::default(),
@@ -3095,6 +3164,666 @@ impl AgentOrchestrator {
             timers
                 .notify_subagent_settled(parent_agent_id, all_settled)
                 .await;
+        }
+        self.on_async_dependency_settled(parent_agent_id).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_deferred_settlement_grace_for_tests(&self, grace: Option<Duration>) {
+        *self
+            .deferred_settlement_grace_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = grace;
+    }
+
+    fn deferred_settlement_grace(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(custom) = *self
+            .deferred_settlement_grace_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            return custom;
+        }
+        Duration::from_millis(DEFERRED_SETTLEMENT_GRACE_MS)
+    }
+
+    fn is_in_deferred_grace(&self, agent_id: &str) -> bool {
+        self.deferred_finish_agents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(agent_id)
+            .is_some_and(|st| st.grace_abort.is_some())
+    }
+
+    fn sync_pending_async_cache(&self, agent_id: &str, pending: bool) -> bool {
+        let mut guard = self
+            .pending_async_agents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if pending {
+            guard.insert(agent_id.to_string())
+        } else {
+            guard.remove(agent_id)
+        }
+    }
+
+    /// Fast O(1) lookup for WebSocket / non-status `AgentUpdated` broadcasts so unrelated updates
+    /// (auto-naming, pin, seq bumps) never flicker `has_pending_async_work` back to `false`.
+    pub fn cached_has_pending_async_work(&self, agent: &AgentSummary) -> bool {
+        if agent.archived_at.is_some()
+            || matches!(
+                agent.status,
+                AgentStatus::Closed | AgentStatus::Error { .. }
+            )
+        {
+            return false;
+        }
+        if agent.status.is_background_waiting() {
+            return true;
+        }
+        if self.is_in_deferred_grace(&agent.agent_id) {
+            return true;
+        }
+        self.pending_async_agents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&agent.agent_id)
+    }
+
+    fn has_active_managed_descendants_in_store(store: &OrbitStore, root_agent_id: &str) -> bool {
+        const MAX_DEPTH: usize = 8;
+        const MAX_VISITED: usize = 64;
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(root_agent_id.to_string());
+        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+        queue.push_back((root_agent_id.to_string(), 0));
+        while let Some((current_id, depth)) = queue.pop_front() {
+            if depth >= MAX_DEPTH || visited.len() >= MAX_VISITED {
+                continue;
+            }
+            let Ok(children) = store.list_agents_filtered(None, false, true, Some(&current_id))
+            else {
+                continue;
+            };
+            for child in children {
+                if !visited.insert(child.agent_id.clone()) {
+                    continue;
+                }
+                if child.status.is_foreground_busy()
+                    || matches!(child.status, AgentStatus::AwaitingPermission { .. })
+                    || child.status.is_background_waiting()
+                {
+                    return true;
+                }
+                // A nested descendant may itself be `Idle` while waiting on a remote child
+                // (`FinishSubscription`), native provider subagent, armed timer, or active goal.
+                if store
+                    .list_provider_subagents(&child.agent_id)
+                    .map(|subs| {
+                        subs.into_iter()
+                            .any(|s| s.status == orbit_protocol::ProviderSubagentStatus::Running)
+                    })
+                    .unwrap_or(false)
+                    || store
+                        .has_finish_subscriptions_for_caller(&child.agent_id)
+                        .unwrap_or(false)
+                    || store
+                        .list_armed_conditional_timers(Some(&child.agent_id))
+                        .map(|timers| !timers.is_empty())
+                        .unwrap_or(false)
+                    || store
+                        .get_active_goal_for_agent(&child.agent_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|(g, _)| {
+                            matches!(
+                                g.status,
+                                orbit_protocol::GoalStatus::Running
+                                    | orbit_protocol::GoalStatus::Verifying
+                            )
+                        })
+                {
+                    return true;
+                }
+                if visited.len() < MAX_VISITED {
+                    queue.push_back((child.agent_id, depth + 1));
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn compute_pending_async_work_in_store(
+        store: &OrbitStore,
+        agent_id: &str,
+        status: &AgentStatus,
+    ) -> PendingAsyncWork {
+        let provider_background_waiting = status.is_background_waiting();
+        let active_managed_subagents =
+            Self::has_active_managed_descendants_in_store(store, agent_id);
+        let active_provider_subagents = store
+            .list_provider_subagents(agent_id)
+            .map(|subs| {
+                subs.into_iter()
+                    .any(|s| s.status == orbit_protocol::ProviderSubagentStatus::Running)
+            })
+            .unwrap_or(false);
+        let pending_finish_subscriptions = store
+            .has_finish_subscriptions_for_caller(agent_id)
+            .unwrap_or(false);
+        let armed_conditional_timers = store
+            .list_armed_conditional_timers(Some(agent_id))
+            .map(|timers| !timers.is_empty())
+            .unwrap_or(false);
+        let active_goal_run = store
+            .get_active_goal_for_agent(agent_id)
+            .ok()
+            .flatten()
+            .is_some_and(|(g, _)| {
+                matches!(
+                    g.status,
+                    orbit_protocol::GoalStatus::Running | orbit_protocol::GoalStatus::Verifying
+                )
+            });
+        PendingAsyncWork {
+            active_managed_subagents,
+            active_provider_subagents,
+            pending_finish_subscriptions,
+            armed_conditional_timers,
+            active_goal_run,
+            provider_background_waiting,
+        }
+    }
+
+    fn extract_turn_completed_preview_from_store(
+        store: &OrbitStore,
+        agent_id: &str,
+        task_summary_fallback: Option<&str>,
+    ) -> Option<String> {
+        if let Ok(events) = store.fetch_recent_timeline(agent_id, 20) {
+            for ev in events.iter().rev() {
+                if let TimelinePayload::AssistantMessage { text, .. } = &ev.payload {
+                    let cleaned = strip_internal_thinking_tags(text);
+                    if !cleaned.trim().is_empty() {
+                        return Some(crate::hooks::truncate_hook_preview(&cleaned, 300));
+                    }
+                }
+            }
+        }
+        task_summary_fallback
+            .map(strip_internal_thinking_tags)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| crate::hooks::truncate_hook_preview(&s, 300))
+    }
+
+    fn spawn_turn_completed_notification_hook(
+        hooks: &Arc<crate::hooks::HooksEngine>,
+        ag: &AgentSummary,
+        preview: Option<String>,
+    ) {
+        let aid_payload = ag.agent_id.clone();
+        let ws_bg = ag.workspace_id.clone();
+        let cwd_str = ag.cwd.clone();
+        let cwd_hook = PathBuf::from(&ag.cwd);
+        let title_bg = ag.title.clone();
+        let prov_bg = ag.provider.slug().to_string();
+        let summary = preview.unwrap_or_else(|| "Turn completed".to_string());
+        let _ = hooks.spawn_bounded_async(
+            orbit_protocol::HookEventKind::Notification,
+            move |hooks| async move {
+                let notif_payload = serde_json::json!({
+                    "event": "notification",
+                    "kind": "turn_completed",
+                    "agent_id": &aid_payload,
+                    "agent_title": &title_bg,
+                    "workspace_id": &ws_bg,
+                    "cwd": &cwd_str,
+                    "provider": &prov_bg,
+                    "message": summary,
+                });
+                let _ = hooks
+                    .dispatch_event_with_targets(
+                        orbit_protocol::HookEventKind::Notification,
+                        Some(&cwd_hook),
+                        &["turn_completed".to_string(), prov_bg],
+                        notif_payload,
+                    )
+                    .await;
+            },
+        );
+    }
+
+    fn mark_deferred_finish(&self, agent_id: &str) {
+        let generation = self
+            .deferred_finish_gen_counter
+            .fetch_add(1, Ordering::AcqRel);
+        let mut guard = self
+            .deferred_finish_agents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(prev) = guard.insert(
+            agent_id.to_string(),
+            DeferredFinishState {
+                generation,
+                grace_abort: None,
+            },
+        ) && let Some(abort) = prev.grace_abort
+        {
+            abort.abort();
+        }
+    }
+
+    fn cancel_deferred_finish(&self, agent_id: &str) {
+        let removed = self
+            .deferred_finish_agents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(agent_id);
+        if let Some(state) = removed
+            && let Some(abort) = state.grace_abort
+        {
+            abort.abort();
+        }
+    }
+
+    /// Authoritatively populate `has_pending_async_work` on a batch of `AgentSummary` records
+    /// (used by `ListAgents` / snapshot queries) and sync the fast in-memory cache.
+    pub async fn enrich_agent_summaries_async_work(
+        &self,
+        mut agents: Vec<AgentSummary>,
+    ) -> Vec<AgentSummary> {
+        if agents.is_empty() {
+            return agents;
+        }
+        let deferred_grace_ids: std::collections::HashSet<String> = self
+            .deferred_finish_agents
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter_map(|(aid, st)| st.grace_abort.as_ref().map(|_| aid.clone()))
+            .collect();
+        let store = Arc::clone(&self.store);
+        let pending_cache = Arc::clone(&self.pending_async_agents);
+        tokio::task::spawn_blocking(move || {
+            let mut updates: Vec<(String, bool)> = Vec::with_capacity(agents.len());
+            for ag in &mut agents {
+                let pending = if ag.archived_at.is_some()
+                    || matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
+                {
+                    false
+                } else {
+                    deferred_grace_ids.contains(&ag.agent_id)
+                        || Self::compute_pending_async_work_in_store(
+                            &store,
+                            &ag.agent_id,
+                            &ag.status,
+                        )
+                        .any()
+                };
+                ag.has_pending_async_work = pending;
+                updates.push((ag.agent_id.clone(), pending));
+            }
+            let mut guard = pending_cache.lock().unwrap_or_else(|p| p.into_inner());
+            for (aid, pending) in updates {
+                if pending {
+                    guard.insert(aid);
+                } else {
+                    guard.remove(&aid);
+                }
+            }
+            agents
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Recompute `has_pending_async_work` for `agent_id`, sync cache, and broadcast an
+    /// `AgentUpdated` snapshot so clients immediately see pending async work start or clear.
+    pub(crate) async fn refresh_agent_async_work_flag(&self, agent_id: &str) {
+        let aid = agent_id.to_string();
+        let in_grace = self.is_in_deferred_grace(agent_id);
+        if let Ok(Some(ag)) = self
+            .with_store(move |s| {
+                let mut ag = s.get_agent(&aid).ok().flatten()?;
+                let pending = if ag.archived_at.is_some()
+                    || matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
+                {
+                    false
+                } else {
+                    in_grace || Self::compute_pending_async_work_in_store(s, &aid, &ag.status).any()
+                };
+                ag.has_pending_async_work = pending;
+                Some(ag)
+            })
+            .await
+        {
+            let pending = ag.has_pending_async_work;
+            if self.sync_pending_async_cache(agent_id, pending) {
+                let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
+            }
+        }
+    }
+
+    /// Rebuilds in-memory `pending_async_agents` and `deferred_finish_agents` after a daemon
+    /// restart / hot upgrade so surviving subagents, finish subscriptions, armed timers, active
+    /// goals, or provider `waiting:*` tasks still settle cleanly with `AttentionState::Finished`
+    /// and `DaemonBroadcast::SessionSettled` once they complete.
+    pub async fn recover_deferred_settlement_state(&self) {
+        let recovered = self
+            .with_store(|s| {
+                let Ok(agents) = s.list_agents_filtered(None, false, true, None) else {
+                    return Vec::new();
+                };
+                let mut out = Vec::new();
+                for ag in agents {
+                    if ag.archived_at.is_some()
+                        || matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
+                    {
+                        continue;
+                    }
+                    let has_pending =
+                        Self::compute_pending_async_work_in_store(s, &ag.agent_id, &ag.status)
+                            .any();
+                    if !has_pending {
+                        continue;
+                    }
+                    let should_defer = !ag.background
+                        && ag.parent_agent_id.is_none()
+                        && ag.attention == AttentionState::None
+                        && ((matches!(ag.status, AgentStatus::Idle) && ag.latest_seq > 0)
+                            || ag.status.is_background_waiting());
+                    out.push((ag.agent_id, should_defer));
+                }
+                out
+            })
+            .await
+            .unwrap_or_default();
+
+        for (agent_id, should_defer) in recovered {
+            self.sync_pending_async_cache(&agent_id, true);
+            if should_defer {
+                self.mark_deferred_finish(&agent_id);
+            }
+        }
+    }
+
+    /// Walk up the managed parent chain (bounded at depth 8 with cycle guard) and refresh
+    /// `has_pending_async_work` on every ancestor.
+    pub(crate) async fn refresh_ancestors_async_work_flag(&self, start_parent_id: &str) {
+        let ancestors = self.collect_ancestor_agent_ids(start_parent_id).await;
+        for ancestor_id in ancestors {
+            self.refresh_agent_async_work_flag(&ancestor_id).await;
+        }
+    }
+
+    async fn collect_ancestor_agent_ids(&self, start_parent_id: &str) -> Vec<String> {
+        let start = start_parent_id.to_string();
+        self.with_store(move |s| {
+            let mut out = Vec::new();
+            let mut visited = std::collections::HashSet::new();
+            let mut cursor = Some(start);
+            while let Some(current) = cursor {
+                if out.len() >= 8 || !visited.insert(current.clone()) {
+                    break;
+                }
+                let next_parent = s
+                    .get_agent(&current)
+                    .ok()
+                    .flatten()
+                    .and_then(|a| a.parent_agent_id);
+                out.push(current);
+                cursor = next_parent;
+            }
+            out
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Called whenever an async dependency (managed child, native provider subagent, durable
+    /// `FinishSubscription`, armed `ConditionalTimer`, active `GoalRun`, or provider `waiting:*`)
+    /// settles for `agent_id`. Recomputes `has_pending_async_work`, broadcasts updated state, and
+    /// — if the session owes a deferred completion — arms the coalescing grace timer before
+    /// silently marking `AttentionState::Finished` + `SessionSettled`.
+    pub(crate) async fn on_async_dependency_settled(&self, agent_id: &str) {
+        let aid = agent_id.to_string();
+        let snapshot = self
+            .with_store(move |s| {
+                let ag = s.get_agent(&aid).ok().flatten()?;
+                let pending = Self::compute_pending_async_work_in_store(s, &aid, &ag.status);
+                let has_queued = s.peek_next_queued_prompt(&aid).ok().flatten().is_some();
+                Some((ag, pending.any(), has_queued))
+            })
+            .await
+            .ok()
+            .flatten();
+
+        let Some((mut ag, still_pending, has_queued)) = snapshot else {
+            self.cancel_deferred_finish(agent_id);
+            self.sync_pending_async_cache(agent_id, false);
+            return;
+        };
+
+        let is_terminal_or_archived = ag.archived_at.is_some()
+            || matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. });
+        if is_terminal_or_archived {
+            self.cancel_deferred_finish(agent_id);
+            self.sync_pending_async_cache(agent_id, false);
+            return;
+        }
+
+        if still_pending {
+            // At least one other async dependency is still active; abort any stale grace timer
+            // while keeping the deferred-finish intent armed.
+            if let Some(st) = self
+                .deferred_finish_agents
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_mut(agent_id)
+                && let Some(abort) = st.grace_abort.take()
+            {
+                abort.abort();
+            }
+            ag.has_pending_async_work = true;
+            if self.sync_pending_async_cache(agent_id, true) {
+                let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
+            }
+            return;
+        }
+
+        let is_top_level = !ag.background && ag.parent_agent_id.is_none();
+        let can_arm_grace = is_top_level
+            && matches!(ag.status, AgentStatus::Idle)
+            && !has_queued
+            && ag.attention == AttentionState::None;
+
+        if can_arm_grace {
+            let expected_gen = {
+                let mut guard = self
+                    .deferred_finish_agents
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                match guard.get_mut(agent_id) {
+                    Some(state) => {
+                        if state.grace_abort.is_some() {
+                            // Grace timer already armed for this generation; keep pending flag true.
+                            None
+                        } else {
+                            let next_gen = self
+                                .deferred_finish_gen_counter
+                                .fetch_add(1, Ordering::AcqRel);
+                            state.generation = next_gen;
+                            Some(next_gen)
+                        }
+                    }
+                    None => None,
+                }
+            };
+
+            if let Some(gen_token) = expected_gen {
+                let store = Arc::clone(&self.store);
+                let hooks = Arc::clone(&self.hooks);
+                let broadcast_tx = self.broadcast_tx.clone();
+                let deferred_map = Arc::clone(&self.deferred_finish_agents);
+                let pending_cache = Arc::clone(&self.pending_async_agents);
+                let aid_task = agent_id.to_string();
+                let grace = self.deferred_settlement_grace();
+
+                let handle = tokio::spawn(async move {
+                    tokio::time::sleep(grace).await;
+
+                    let still_matching = deferred_map
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&aid_task)
+                        .is_some_and(|st| st.generation == gen_token);
+                    if !still_matching {
+                        return;
+                    }
+
+                    let store_commit = Arc::clone(&store);
+                    let deferred_commit = Arc::clone(&deferred_map);
+                    let pending_commit = Arc::clone(&pending_cache);
+                    let aid_commit = aid_task.clone();
+                    let commit_outcome = tokio::task::spawn_blocking(move || {
+                        let Some(mut ag) = store_commit.get_agent(&aid_commit).ok().flatten()
+                        else {
+                            deferred_commit
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .remove(&aid_commit);
+                            pending_commit
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .remove(&aid_commit);
+                            return None;
+                        };
+                        let still_pending_now = Self::compute_pending_async_work_in_store(
+                            &store_commit,
+                            &aid_commit,
+                            &ag.status,
+                        )
+                        .any();
+                        let queued_now = store_commit
+                            .peek_next_queued_prompt(&aid_commit)
+                            .ok()
+                            .flatten()
+                            .is_some();
+
+                        let mut guard = deferred_commit.lock().unwrap_or_else(|p| p.into_inner());
+                        let matches_gen = guard
+                            .get(&aid_commit)
+                            .is_some_and(|st| st.generation == gen_token);
+                        if !matches_gen {
+                            return None;
+                        }
+                        if still_pending_now {
+                            if let Some(st) = guard.get_mut(&aid_commit) {
+                                st.grace_abort = None;
+                            }
+                            return None;
+                        }
+                        guard.remove(&aid_commit);
+                        drop(guard);
+
+                        pending_commit
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(&aid_commit);
+
+                        let eligible = ag.archived_at.is_none()
+                            && !ag.background
+                            && ag.parent_agent_id.is_none()
+                            && matches!(ag.status, AgentStatus::Idle)
+                            && !queued_now
+                            && ag.attention == AttentionState::None;
+                        ag.has_pending_async_work = false;
+                        if !eligible {
+                            return Some((ag, false, None));
+                        }
+
+                        let _ =
+                            store_commit.set_agent_attention(&aid_commit, AttentionState::Finished);
+                        ag.attention = AttentionState::Finished;
+                        let preview = Self::extract_turn_completed_preview_from_store(
+                            &store_commit,
+                            &aid_commit,
+                            ag.task_summary.as_deref(),
+                        );
+                        Some((ag, true, preview))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+
+                    if let Some((settled_ag, marked_finished, preview)) = commit_outcome {
+                        if marked_finished {
+                            Self::spawn_turn_completed_notification_hook(
+                                &hooks,
+                                &settled_ag,
+                                preview.clone(),
+                            );
+                        }
+                        let settled_evt = if marked_finished {
+                            Some(DaemonBroadcast::SessionSettled {
+                                agent_id: settled_ag.agent_id.clone(),
+                                title: settled_ag.title.clone(),
+                                workspace_id: settled_ag.workspace_id.clone(),
+                                preview,
+                            })
+                        } else {
+                            None
+                        };
+                        let _ = broadcast_tx.send(DaemonBroadcast::AgentUpdated(settled_ag));
+                        if let Some(ev) = settled_evt {
+                            let _ = broadcast_tx.send(ev);
+                        }
+                    }
+                });
+
+                let abort_handle = handle.abort_handle();
+                let mut guard = self
+                    .deferred_finish_agents
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(state) = guard.get_mut(agent_id)
+                    && state.generation == gen_token
+                {
+                    state.grace_abort = Some(abort_handle);
+                    drop(guard);
+                    self.sync_pending_async_cache(agent_id, true);
+                    return;
+                }
+                drop(guard);
+                abort_handle.abort();
+                return;
+            }
+
+            // If we are already inside an active grace window, leave `has_pending_async_work = true`
+            // until either reactive wakeup cancels it or the grace timer fires.
+            if self.is_in_deferred_grace(agent_id) {
+                self.sync_pending_async_cache(agent_id, true);
+                return;
+            }
+        } else if !matches!(ag.status, AgentStatus::Idle) {
+            // Session is already running/awaiting permission again; clear deferred intent.
+            self.cancel_deferred_finish(agent_id);
+        }
+
+        // No deferred finish pending (or not eligible); clear `has_pending_async_work` and notify
+        // clients only when the cached flag actually transitioned from true -> false.
+        ag.has_pending_async_work = false;
+        if self.sync_pending_async_cache(agent_id, false) {
+            let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
+        }
+    }
+
+    pub(crate) async fn notify_ancestors_async_dependency_settled(&self, start_parent_id: &str) {
+        let ancestors = self.collect_ancestor_agent_ids(start_parent_id).await;
+        for ancestor_id in ancestors {
+            self.on_async_dependency_settled(&ancestor_id).await;
         }
     }
 
@@ -5036,6 +5765,7 @@ impl AgentOrchestrator {
         for live_id in self.live_agents.read().await.keys() {
             protected_agents.insert(live_id.clone());
         }
+        self.recover_deferred_settlement_state().await;
         Some(protected_agents)
     }
 
@@ -6423,6 +7153,7 @@ impl AgentOrchestrator {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id,
+            has_pending_async_work: false,
         };
         let summary_insert = summary.clone();
         let extra_dirs_insert = extra_strs;
@@ -6476,6 +7207,9 @@ impl AgentOrchestrator {
         let _ = self
             .broadcast_tx
             .send(DaemonBroadcast::AgentUpdated(summary.clone()));
+        if let Some(ref pid) = summary.parent_agent_id {
+            self.refresh_ancestors_async_work_flag(pid).await;
+        }
         let launch_gen = self.bump_generation(&agent_id).await;
 
         // Fire SessionStart lifecycle hooks asynchronously (non-blocking).
@@ -7072,6 +7806,7 @@ impl AgentOrchestrator {
             forked_from_agent_id: Some(source.agent_id.clone()),
             forked_at_seq: None,
             acp_agent_id: source.acp_agent_id.clone(),
+            has_pending_async_work: false,
         };
 
         struct ForkInitialPromptEvent {
@@ -11848,6 +12583,7 @@ impl AgentOrchestrator {
         if preserve_queue {
             self.suppress_auto_drain.write().await.remove(agent_id);
         } else {
+            self.cancel_deferred_finish(agent_id);
             let has_active_or_gate = has_live_gates
                 || persisted_before.as_ref().is_some_and(|ag| {
                     matches!(
@@ -11934,6 +12670,7 @@ impl AgentOrchestrator {
 
     async fn settle_initializing_agent_idle(&self, agent_id: &str) {
         self.suppress_auto_drain.write().await.remove(agent_id);
+        self.cancel_deferred_finish(agent_id);
         self.keep_awake.mark_agent_idle(agent_id);
         let aid_settle = agent_id.to_string();
         if let Ok(Some((ev, updated_opt))) = self
@@ -11966,10 +12703,15 @@ impl AgentOrchestrator {
             .await
         {
             let _ = self.broadcast_tx.send(DaemonBroadcast::TimelineLive(ev));
-            if let Some(updated) = updated_opt {
+            if let Some(mut updated) = updated_opt {
+                let parent_id = updated.parent_agent_id.clone();
+                updated.has_pending_async_work = self.cached_has_pending_async_work(&updated);
                 let _ = self
                     .broadcast_tx
                     .send(DaemonBroadcast::AgentUpdated(updated));
+                if let Some(ref pid) = parent_id {
+                    self.notify_ancestors_async_dependency_settled(pid).await;
+                }
             }
         }
     }
@@ -14543,13 +15285,17 @@ impl AgentOrchestrator {
                     .broadcast_tx
                     .send(DaemonBroadcast::ScheduleDeleted(hb_id));
             }
+            self.cancel_deferred_finish(agent_id);
+            self.sync_pending_async_cache(agent_id, false);
             self.broadcast_settled_provider_subagents(agent_id, settled_subs)
                 .await;
-            if let Some(ref parent_id) = existing.as_ref().and_then(|a| a.parent_agent_id.clone())
-                && let Some(timers) = self.conditional_timers().await
-            {
-                let all_settled = self.are_all_subagents_settled_async(parent_id).await;
-                timers.notify_subagent_settled(parent_id, all_settled).await;
+            if let Some(ref parent_id) = existing.as_ref().and_then(|a| a.parent_agent_id.clone()) {
+                if let Some(timers) = self.conditional_timers().await {
+                    let all_settled = self.are_all_subagents_settled_async(parent_id).await;
+                    timers.notify_subagent_settled(parent_id, all_settled).await;
+                }
+                self.notify_ancestors_async_dependency_settled(parent_id)
+                    .await;
             }
             if let Some(ref ws_id) = parent_ws_id
                 && let Some(timers) = self.conditional_timers().await
@@ -14675,16 +15421,20 @@ impl AgentOrchestrator {
         let _ = self
             .broadcast_tx
             .send(DaemonBroadcast::AgentUpdated(updated.clone()));
-        if let Some(ref parent_id) = prev_parent_id
-            && let Some(timers) = self.conditional_timers().await
-        {
-            let all_settled = self.are_all_subagents_settled_async(parent_id).await;
-            timers.notify_subagent_settled(parent_id, all_settled).await;
+        if let Some(ref parent_id) = prev_parent_id {
+            if let Some(timers) = self.conditional_timers().await {
+                let all_settled = self.are_all_subagents_settled_async(parent_id).await;
+                timers.notify_subagent_settled(parent_id, all_settled).await;
+            }
+            self.notify_ancestors_async_dependency_settled(parent_id)
+                .await;
         }
         Ok(updated)
     }
 
     pub async fn kill_agent(&self, agent_id: &str) -> anyhow::Result<()> {
+        self.cancel_deferred_finish(agent_id);
+        self.sync_pending_async_cache(agent_id, false);
         let _ = self
             .stop_and_wait_driver_with_cleanup(agent_id, PendingGateCleanup::ResolveInTimeline)
             .await;
@@ -14708,6 +15458,9 @@ impl AgentOrchestrator {
                     timers.notify_subagent_settled(pid, all_settled).await;
                 }
                 timers.notify_workspace_peer_settled(&ws_id, agent_id).await;
+            }
+            if let Some(ref pid) = parent_id {
+                self.notify_ancestors_async_dependency_settled(pid).await;
             }
         }
         Ok(())
@@ -14757,14 +15510,20 @@ impl AgentOrchestrator {
                 .broadcast_tx
                 .send(DaemonBroadcast::ScheduleDeleted(hb_id));
         }
-        if let Some(timers) = self.conditional_timers().await {
-            if let Some(ref parent_id) = prev_parent_id {
+        self.cancel_deferred_finish(agent_id);
+        self.sync_pending_async_cache(agent_id, false);
+        if let Some(ref parent_id) = prev_parent_id {
+            if let Some(timers) = self.conditional_timers().await {
                 let all_settled = self.are_all_subagents_settled_async(parent_id).await;
                 timers.notify_subagent_settled(parent_id, all_settled).await;
             }
-            if let Some(ref ws_id) = prev_ws_id {
-                timers.notify_workspace_peer_settled(ws_id, agent_id).await;
-            }
+            self.notify_ancestors_async_dependency_settled(parent_id)
+                .await;
+        }
+        if let Some(ref ws_id) = prev_ws_id
+            && let Some(timers) = self.conditional_timers().await
+        {
+            timers.notify_workspace_peer_settled(ws_id, agent_id).await;
         }
         self.driver_start_locks.write().await.remove(agent_id);
         self.agent_generations.write().await.remove(agent_id);
@@ -14794,21 +15553,48 @@ impl AgentOrchestrator {
         seen_seq: Option<u64>,
     ) -> anyhow::Result<()> {
         let aid = agent_id.to_string();
-        if let Some((updated, changed)) = self
-            .try_store(move |s| s.mark_agent_read_seq_with_changed(&aid, seen_seq))
+        if let Some((mut updated, changed, has_pending_in_store)) = self
+            .try_store(move |s| -> anyhow::Result<_> {
+                let Some((updated, changed)) =
+                    s.mark_agent_read_seq_with_changed(&aid, seen_seq)?
+                else {
+                    return Ok(None);
+                };
+                let pending = if updated.archived_at.is_some()
+                    || matches!(
+                        updated.status,
+                        AgentStatus::Closed | AgentStatus::Error { .. }
+                    ) {
+                    false
+                } else {
+                    Self::compute_pending_async_work_in_store(s, &aid, &updated.status).any()
+                };
+                Ok(Some((updated, changed, pending)))
+            })
             .await?
-            && changed
         {
-            let _ = self
-                .broadcast_tx
-                .send(DaemonBroadcast::AgentUpdated(updated));
+            // Only cancel deferred finish when all async work has already drained (e.g. during the
+            // handoff grace window). If subagents/timers are still running, preserve deferred intent
+            // so switching away and returning later still surfaces completion once background work ends.
+            if updated.read_seq >= updated.latest_seq && !has_pending_in_store {
+                self.cancel_deferred_finish(agent_id);
+            }
+            let effective_pending = has_pending_in_store || self.is_in_deferred_grace(agent_id);
+            self.sync_pending_async_cache(agent_id, effective_pending);
+            if changed {
+                updated.has_pending_async_work = effective_pending;
+                let _ = self
+                    .broadcast_tx
+                    .send(DaemonBroadcast::AgentUpdated(updated));
+            }
         }
         Ok(())
     }
 
     pub async fn mark_agent_unread(&self, agent_id: &str) -> anyhow::Result<()> {
         let aid = agent_id.to_string();
-        if let Some(updated) = self.try_store(move |s| s.mark_agent_unread(&aid)).await? {
+        if let Some(mut updated) = self.try_store(move |s| s.mark_agent_unread(&aid)).await? {
+            updated.has_pending_async_work = self.cached_has_pending_async_work(&updated);
             let _ = self
                 .broadcast_tx
                 .send(DaemonBroadcast::AgentUpdated(updated));
@@ -22123,12 +22909,17 @@ impl AgentOrchestrator {
                         let _ = self
                             .broadcast_tx
                             .send(DaemonBroadcast::ProviderSubagentUpdated(desc));
-                        if is_settled && let Some(timers) = self.conditional_timers().await {
-                            let all_settled =
-                                self.are_all_subagents_settled_async(&parent_id).await;
-                            timers
-                                .notify_subagent_settled(&parent_id, all_settled)
-                                .await;
+                        if is_settled {
+                            if let Some(timers) = self.conditional_timers().await {
+                                let all_settled =
+                                    self.are_all_subagents_settled_async(&parent_id).await;
+                                timers
+                                    .notify_subagent_settled(&parent_id, all_settled)
+                                    .await;
+                            }
+                            self.on_async_dependency_settled(&parent_id).await;
+                        } else {
+                            self.refresh_agent_async_work_flag(&parent_id).await;
                         }
                     }
                     Ok(false) => {}
@@ -22501,6 +23292,8 @@ impl AgentOrchestrator {
         let mut completed_running_turn = false;
         let mut compact_after_idle = false;
         let mut preempted_running_turn = false;
+        let mut status_was_background_waiting = false;
+        let mut status_was_active_before = false;
         let payload = match evt {
             DriverEvent::StatusChanged(status) => {
                 self.keep_awake.notify_agent_status(agent_id, &status);
@@ -22524,9 +23317,15 @@ impl AgentOrchestrator {
                 let was_background_waiting = prev
                     .as_ref()
                     .is_some_and(|a| a.status.is_background_waiting());
+                status_was_background_waiting = was_background_waiting;
+                status_was_active_before =
+                    was_foreground_busy || was_awaiting_permission || was_background_waiting;
                 let prev_was_permission = prev
                     .as_ref()
                     .is_some_and(|a| a.attention == AttentionState::Permission);
+                let prev_was_finished = prev
+                    .as_ref()
+                    .is_some_and(|a| a.attention == AttentionState::Finished);
                 let mut should_touch_activity = false;
                 let mut next_attention: Option<AttentionState> = None;
                 match &status {
@@ -22538,6 +23337,9 @@ impl AgentOrchestrator {
                             next_attention = Some(AttentionState::None);
                         }
                         let suppressed = self.suppress_auto_drain.write().await.remove(agent_id);
+                        if suppressed {
+                            self.cancel_deferred_finish(agent_id);
+                        }
                         if (was_foreground_busy || was_awaiting_permission) && !suppressed {
                             should_drain_queued_prompt = true;
                         }
@@ -22546,7 +23348,7 @@ impl AgentOrchestrator {
                         }
                         if was_foreground_busy && !was_initializing {
                             should_touch_activity = true;
-                            if prev.as_ref().is_some_and(|a| !a.background) {
+                            if !suppressed && prev.as_ref().is_some_and(|a| !a.background) {
                                 should_mark_finished = true;
                             }
                             should_check_auto_archive = true;
@@ -22560,6 +23362,9 @@ impl AgentOrchestrator {
                             next_attention = Some(AttentionState::None);
                         }
                         let suppressed = self.suppress_auto_drain.write().await.remove(agent_id);
+                        if suppressed {
+                            self.cancel_deferred_finish(agent_id);
+                        }
                         if (was_foreground_busy || was_awaiting_permission) && !suppressed {
                             should_drain_queued_prompt = true;
                         }
@@ -22568,14 +23373,18 @@ impl AgentOrchestrator {
                         }
                         if was_foreground_busy {
                             should_touch_activity = true;
-                            if prev.as_ref().is_some_and(|a| !a.background) {
+                            if !suppressed && prev.as_ref().is_some_and(|a| !a.background) {
                                 should_mark_finished = true;
                             }
                         }
                     }
                     AgentStatus::AutonomousWakeup { .. } => {
                         self.suppress_auto_drain.write().await.remove(agent_id);
-                        if prev_was_permission && !self.has_pending_human_gates(agent_id).await {
+                        self.cancel_deferred_finish(agent_id);
+                        if prev_was_finished
+                            || (prev_was_permission
+                                && !self.has_pending_human_gates(agent_id).await)
+                        {
                             next_attention = Some(AttentionState::None);
                         }
                         should_touch_activity = true;
@@ -22588,6 +23397,7 @@ impl AgentOrchestrator {
                             .await;
                         self.clear_pending_requests(agent_id).await;
                         self.suppress_auto_drain.write().await.remove(agent_id);
+                        self.cancel_deferred_finish(agent_id);
                         self.turn_usage_recorded.write().await.remove(agent_id);
                         tracing::warn!(
                             agent_id = %agent_id,
@@ -22642,6 +23452,7 @@ impl AgentOrchestrator {
                         {
                             return Ok(());
                         }
+                        self.cancel_deferred_finish(agent_id);
                         if let Some(ref ag) = prev {
                             if !ag.background {
                                 next_attention = Some(AttentionState::Permission);
@@ -22688,7 +23499,11 @@ impl AgentOrchestrator {
                     }
                     AgentStatus::Running { turn_id } => {
                         self.suppress_auto_drain.write().await.remove(agent_id);
-                        if prev_was_permission && !self.has_pending_human_gates(agent_id).await {
+                        self.cancel_deferred_finish(agent_id);
+                        if prev_was_finished
+                            || (prev_was_permission
+                                && !self.has_pending_human_gates(agent_id).await)
+                        {
                             next_attention = Some(AttentionState::None);
                         }
                         let was_preempted = matches!(
@@ -22706,6 +23521,7 @@ impl AgentOrchestrator {
                         self.cancel_pending_permissions_and_questions(agent_id)
                             .await;
                         self.clear_pending_requests(agent_id).await;
+                        self.cancel_deferred_finish(agent_id);
                         if prev_was_permission {
                             next_attention = Some(AttentionState::None);
                         }
@@ -24115,7 +24931,7 @@ impl AgentOrchestrator {
         let cp_save = spill_checkpoint;
         let sseq_save = source_shim_seq;
         let sgen_save = source_shim_gen.to_string();
-        let (saved_ev_opt, seq_bump_ag, status_ag_opt, drained_prompt) = match self
+        let (saved_ev_opt, seq_bump_ag, status_meta_opt) = match self
             .try_store(move |s| -> anyhow::Result<_> {
                 let mut saved_ev_opt = None;
                 let mut seq_bump_ag = None;
@@ -24159,10 +24975,10 @@ impl AgentOrchestrator {
                     }
                 }
                 if !is_status_change {
-                    return Ok((saved_ev_opt, seq_bump_ag, None, None));
+                    return Ok((saved_ev_opt, seq_bump_ag, None));
                 }
                 let Some(mut ag) = s.get_agent(&aid_save).ok().flatten() else {
-                    return Ok((saved_ev_opt, seq_bump_ag, None, None));
+                    return Ok((saved_ev_opt, seq_bump_ag, None));
                 };
                 let mut peeked_prompt_id: Option<String> = None;
                 if should_drain_queued_prompt
@@ -24174,13 +24990,48 @@ impl AgentOrchestrator {
                     // task (e.g. via `stop_and_wait_driver`) can NEVER lose a queued user prompt.
                     peeked_prompt_id = Some(next_item.queue_id);
                 }
+                let pending_async =
+                    Self::compute_pending_async_work_in_store(s, &aid_save, &ag.status);
+                let has_pending_async = pending_async.any();
+                let is_top_level_session = !ag.background && ag.parent_agent_id.is_none();
                 // Only emit `AttentionState::Finished` when no queued follow-up is about to run
-                // immediately and the turn is not conflict-fenced.
-                if should_mark_finished && !conflict_fenced && peeked_prompt_id.is_none() {
+                // immediately, the turn is not conflict-fenced, and zero async dependencies
+                // (subagents, finish subscriptions, background tasks, timers, active goals) remain.
+                let session_settled_now = should_mark_finished
+                    && !conflict_fenced
+                    && peeked_prompt_id.is_none()
+                    && !has_pending_async;
+                let defer_finish_now = should_mark_finished
+                    && !conflict_fenced
+                    && peeked_prompt_id.is_none()
+                    && has_pending_async
+                    && is_top_level_session;
+                let mut settled_preview = None;
+                if session_settled_now {
                     let _ = s.set_agent_attention(&aid_save, AttentionState::Finished);
                     ag.attention = AttentionState::Finished;
+                    if is_top_level_session {
+                        settled_preview = Self::extract_turn_completed_preview_from_store(
+                            s,
+                            &aid_save,
+                            ag.task_summary.as_deref(),
+                        );
+                    }
                 }
-                Ok((saved_ev_opt, seq_bump_ag, Some(ag), peeked_prompt_id))
+                ag.has_pending_async_work = ag.archived_at.is_none()
+                    && !matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
+                    && has_pending_async;
+                Ok((
+                    saved_ev_opt,
+                    seq_bump_ag,
+                    Some(StatusCommitMeta {
+                        agent: ag,
+                        peeked_prompt_id,
+                        session_settled_now,
+                        defer_finish_now,
+                        settled_preview,
+                    }),
+                ))
             })
             .await
         {
@@ -24208,9 +25059,13 @@ impl AgentOrchestrator {
                 .broadcast_tx
                 .send(DaemonBroadcast::TimelineLive(saved_ev));
         }
-        if let Some(ag) = seq_bump_ag {
+        if let Some(mut ag) = seq_bump_ag {
+            ag.has_pending_async_work = self.cached_has_pending_async_work(&ag);
             let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
         }
+        let drained_prompt = status_meta_opt
+            .as_ref()
+            .and_then(|meta| meta.peeked_prompt_id.clone());
         if compact_after_idle && drained_prompt.is_none() {
             let mgr = Arc::clone(self);
             let id = agent_id.to_owned();
@@ -24225,7 +25080,25 @@ impl AgentOrchestrator {
                 }
             });
         }
-        if let Some(ag) = status_ag_opt {
+        if let Some(status_meta) = status_meta_opt {
+            let StatusCommitMeta {
+                agent: mut ag,
+                peeked_prompt_id: _,
+                session_settled_now,
+                defer_finish_now,
+                settled_preview,
+            } = status_meta;
+            if defer_finish_now {
+                self.mark_deferred_finish(agent_id);
+            } else if session_settled_now {
+                self.cancel_deferred_finish(agent_id);
+            }
+            let is_terminal_or_archived = ag.archived_at.is_some()
+                || matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. });
+            ag.has_pending_async_work = !is_terminal_or_archived
+                && (ag.has_pending_async_work || self.is_in_deferred_grace(agent_id));
+            self.sync_pending_async_cache(agent_id, ag.has_pending_async_work);
+
             let auto_arch = ag.auto_archive && ag.archived_at.is_none() && drained_prompt.is_none();
             let ws_id = ag.workspace_id.clone();
             let finished_idle = should_check_auto_archive && matches!(ag.status, AgentStatus::Idle);
@@ -24237,7 +25110,12 @@ impl AgentOrchestrator {
                     ag.status,
                     AgentStatus::Idle | AgentStatus::Error { .. } | AgentStatus::Closed
                 );
+            let ag_is_now_active = ag.archived_at.is_none()
+                && (ag.status.is_foreground_busy()
+                    || matches!(ag.status, AgentStatus::AwaitingPermission { .. })
+                    || ag.status.is_background_waiting());
             let ag_is_subagent = ag_parent_id.is_some();
+            let is_top_level_session = !ag_bg && !ag_is_subagent;
             let ag_needs_auto_naming = completed_running_turn
                 && !ag_is_subagent
                 && !crate::workspace_organizer::is_auto_named(&ag.labels);
@@ -24324,86 +25202,83 @@ impl AgentOrchestrator {
                     "cwd": &ag.cwd,
                     "provider": &prov_slug,
                     "title": &ag.title,
+                    "session_settled": session_settled_now,
+                    "has_pending_async_work": ag.has_pending_async_work,
                 });
                 let _ = self.hooks.dispatch_event_async_with_targets(
                     orbit_protocol::HookEventKind::TurnStop,
                     Some(PathBuf::from(&ag.cwd)),
-                    vec![prov_slug.clone()],
+                    vec![prov_slug],
                     payload,
                 );
 
-                // Dispatch `Notification` hook on foreground turn completion with a brief summary.
-                if !ag.background && drained_prompt.is_none() {
-                    let store_bg = Arc::clone(&self.store);
-                    let aid_bg = agent_id.to_string();
-                    let aid_payload = agent_id.to_string();
-                    let ws_bg = ag.workspace_id.clone();
-                    let cwd_str = ag.cwd.clone();
-                    let cwd_hook = PathBuf::from(&ag.cwd);
-                    let title_bg = ag.title.clone();
-                    let task_summary_fallback = ag.task_summary.clone();
-                    let prov_bg = prov_slug;
-                    let _ = self.hooks.spawn_bounded_async(
-                        orbit_protocol::HookEventKind::Notification,
-                        move |hooks| async move {
-                            let summary = tokio::task::spawn_blocking(move || {
-                                if let Ok(events) = store_bg.fetch_recent_timeline(&aid_bg, 20) {
-                                    for ev in events.iter().rev() {
-                                        if let TimelinePayload::AssistantMessage { text, .. } =
-                                            &ev.payload
-                                        {
-                                            let cleaned = strip_internal_thinking_tags(text);
-                                            if !cleaned.trim().is_empty() {
-                                                return crate::hooks::truncate_hook_preview(
-                                                    &cleaned, 300,
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                task_summary_fallback
-                                    .as_deref()
-                                    .map(strip_internal_thinking_tags)
-                                    .map(|s| s.trim().to_string())
-                                    .filter(|s| !s.is_empty())
-                                    .map(|s| crate::hooks::truncate_hook_preview(&s, 300))
-                                    .unwrap_or_else(|| "Turn completed".to_string())
-                            })
-                            .await
-                            .unwrap_or_else(|_| "Turn completed".to_string());
-
-                            let notif_payload = serde_json::json!({
-                                "event": "notification",
-                                "kind": "turn_completed",
-                                "agent_id": &aid_payload,
-                                "agent_title": &title_bg,
-                                "workspace_id": &ws_bg,
-                                "cwd": &cwd_str,
-                                "provider": &prov_bg,
-                                "message": summary,
-                            });
-                            let _ = hooks
-                                .dispatch_event_with_targets(
-                                    orbit_protocol::HookEventKind::Notification,
-                                    Some(&cwd_hook),
-                                    &["turn_completed".to_string(), prov_bg],
-                                    notif_payload,
-                                )
-                                .await;
-                        },
+                // Dispatch `Notification("turn_completed")` hook ONLY when a top-level foreground
+                // session genuinely settles (never for subagents, manual stops, or mid-handoff waits).
+                if session_settled_now && is_top_level_session && drained_prompt.is_none() {
+                    Self::spawn_turn_completed_notification_hook(
+                        &self.hooks,
+                        &ag,
+                        settled_preview.clone(),
                     );
                 }
             }
+            let session_settled_evt =
+                if session_settled_now && is_top_level_session && drained_prompt.is_none() {
+                    Some(DaemonBroadcast::SessionSettled {
+                        agent_id: ag.agent_id.clone(),
+                        title: ag.title.clone(),
+                        workspace_id: ag.workspace_id.clone(),
+                        preview: settled_preview,
+                    })
+                } else {
+                    None
+                };
+            let ag_status_is_idle = matches!(ag.status, AgentStatus::Idle);
             let _ = self.broadcast_tx.send(DaemonBroadcast::AgentUpdated(ag));
+            if let Some(settled_ev) = session_settled_evt {
+                let _ = self.broadcast_tx.send(settled_ev);
+            }
 
-            if ag_settled && let Some(timers) = self.conditional_timers().await {
-                if let Some(ref parent_id) = ag_parent_id {
-                    let all_settled = self.are_all_subagents_settled_async(parent_id).await;
-                    timers.notify_subagent_settled(parent_id, all_settled).await;
+            // Close the tiny TOCTOU window where the last async dependency finished between
+            // `with_store` and `mark_deferred_finish`: re-verify immediately once armed.
+            if defer_finish_now {
+                let aid_recheck = agent_id.to_string();
+                let still_pending_after_arm = self
+                    .with_store(move |s| {
+                        s.get_agent(&aid_recheck).ok().flatten().is_some_and(|a| {
+                            Self::compute_pending_async_work_in_store(s, &aid_recheck, &a.status)
+                                .any()
+                        })
+                    })
+                    .await
+                    .unwrap_or(true);
+                if !still_pending_after_arm {
+                    self.on_async_dependency_settled(agent_id).await;
                 }
-                if !ag_bg && !ag_is_subagent {
+            } else if status_was_background_waiting && ag_status_is_idle {
+                self.on_async_dependency_settled(agent_id).await;
+            }
+
+            if ag_settled {
+                if let Some(ref parent_id) = ag_parent_id {
+                    if let Some(timers) = self.conditional_timers().await {
+                        let all_settled = self.are_all_subagents_settled_async(parent_id).await;
+                        timers.notify_subagent_settled(parent_id, all_settled).await;
+                    }
+                    self.notify_ancestors_async_dependency_settled(parent_id)
+                        .await;
+                }
+                if !ag_bg
+                    && !ag_is_subagent
+                    && let Some(timers) = self.conditional_timers().await
+                {
                     timers.notify_workspace_peer_settled(&ws_id, agent_id).await;
                 }
+            } else if !status_was_active_before
+                && ag_is_now_active
+                && let Some(ref parent_id) = ag_parent_id
+            {
+                self.refresh_ancestors_async_work_flag(parent_id).await;
             }
 
             if finished_idle && !ag_bg {
@@ -26585,6 +27460,7 @@ mod streaming_buffer_tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 persistence_ref,
             )
@@ -27388,6 +28264,7 @@ mod fast_mode_orchestrator_tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
         store.upsert_agent(&ag, None).expect("seed agent");
 
@@ -27938,6 +28815,7 @@ mod fast_mode_orchestrator_tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -28137,6 +29015,7 @@ mod fast_mode_orchestrator_tests {
                 forked_from_agent_id: None,
                 forked_at_seq: None,
                 acp_agent_id: acp_id.map(ToOwned::to_owned),
+                has_pending_async_work: false,
             };
 
         // 1. Live shim whose reattach fails transiently (nonexistent ACP agent executable).
@@ -28315,6 +29194,7 @@ mod fast_mode_orchestrator_tests {
                         forked_from_agent_id: None,
                         forked_at_seq: None,
                         acp_agent_id: None,
+                        has_pending_async_work: false,
                     },
                     None,
                 )
@@ -28476,6 +29356,7 @@ mod fast_mode_orchestrator_tests {
                         forked_from_agent_id: None,
                         forked_at_seq: None,
                         acp_agent_id: None,
+                        has_pending_async_work: false,
                     },
                     None,
                 )
@@ -28589,6 +29470,7 @@ mod fast_mode_orchestrator_tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -28871,6 +29753,7 @@ mod fast_mode_orchestrator_tests {
                     title: "PF Agent".into(),
                     provider: ProviderKind::Codex,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -29157,6 +30040,7 @@ mod fast_mode_orchestrator_tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -29437,6 +30321,7 @@ mod fast_mode_orchestrator_tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -29701,6 +30586,7 @@ mod fast_mode_orchestrator_tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
 
         // --- Subtest A (R5-03): Deferred FK fault fails Phase C `tx.commit()` -> retry delivers
@@ -30279,6 +31165,7 @@ mod fast_mode_orchestrator_tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
 
         // Install shared deferred-FK infrastructure for Phase C commit fault injection.
@@ -30986,6 +31873,7 @@ mod fast_mode_orchestrator_tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
 
         {
@@ -31789,6 +32677,7 @@ mod fast_mode_orchestrator_tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
 
         {
@@ -32622,6 +33511,7 @@ mod fast_mode_orchestrator_tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
 
         {
@@ -33716,6 +34606,7 @@ mod fast_mode_orchestrator_tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
 
         {
@@ -34883,6 +35774,7 @@ mod fast_mode_orchestrator_tests {
             title: id.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some(acp_id.into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -35371,6 +36263,7 @@ mod fast_mode_orchestrator_tests {
             title: id.into(),
             provider: ProviderKind::Codex,
             acp_agent_id: None,
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -36088,6 +36981,7 @@ finally:
             title: id.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r13-mock-acp".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -36734,6 +37628,7 @@ finally:
                     title: aid.into(),
                     provider: ProviderKind::Acp,
                     acp_agent_id: Some("r13-03-never-spawn".into()),
+                    has_pending_async_work: false,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -36954,6 +37849,7 @@ finally:
                     title: aid.into(),
                     provider: ProviderKind::Acp,
                     acp_agent_id: Some("r13-03-never-spawn".into()),
+                    has_pending_async_work: false,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -37266,6 +38162,7 @@ finally:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r14-01-acp".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -37686,6 +38583,7 @@ finally:
             title: id.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r14-reattach-acp".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -38889,6 +39787,7 @@ finally:
             title: id.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r15-reattach-acp".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -40245,6 +41144,7 @@ for raw in sys.stdin:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r16-peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -41520,6 +42420,7 @@ while True:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r17-peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -42784,6 +43685,7 @@ while True:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r18-peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -44177,6 +45079,7 @@ while True:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r19-peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -45285,6 +46188,7 @@ while True:
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -45692,6 +46596,7 @@ while True:
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -46231,6 +47136,7 @@ while True:
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -46521,6 +47427,7 @@ while True:
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -46802,6 +47709,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -46988,6 +47896,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                         forked_from_agent_id: None,
                         forked_at_seq: None,
                         acp_agent_id: None,
+                        has_pending_async_work: false,
                     },
                     None,
                 )
@@ -47387,6 +48296,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -47704,6 +48614,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -48046,6 +48957,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -48161,6 +49073,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
 
         store
@@ -48317,6 +49230,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
 
         store
@@ -48544,6 +49458,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -48789,6 +49704,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -48966,6 +49882,7 @@ diff --git a/config/prod.env b/config/prod.env\n\
             title: format!("Agent {id}"),
             provider: ProviderKind::ClaudeCode,
             acp_agent_id: None,
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -49672,6 +50589,7 @@ for raw in sys.stdin:
             title: aid.into(),
             provider,
             acp_agent_id: acp_id.map(ToOwned::to_owned),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -50997,6 +51915,7 @@ for raw in sys.stdin:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r21-peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -52205,6 +53124,7 @@ for raw in sys.stdin:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r22-peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -53556,6 +54476,7 @@ while True:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r23-peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -54540,6 +55461,7 @@ while True:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r24-peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -55616,6 +56538,7 @@ while True:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r25_peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -57293,6 +58216,7 @@ while True:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r26_peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -58577,6 +59501,7 @@ for raw in sys.stdin:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r27_peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -60045,6 +60970,7 @@ for raw in sys.stdin:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r28_peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -61360,6 +62286,7 @@ for raw in sys.stdin:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r29_peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -62994,6 +63921,7 @@ for raw in sys.stdin:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r30_peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -64489,6 +65417,7 @@ for raw in sys.stdin:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r31_peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -66153,6 +67082,7 @@ for raw in sys.stdin:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r32_peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -67100,6 +68030,7 @@ for raw in sys.stdin:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r33_peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -68210,6 +69141,7 @@ for raw in sys.stdin:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r34_peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -69434,6 +70366,7 @@ for raw in sys.stdin:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r35_peer".into()),
+            has_pending_async_work: false,
             model,
             effort: None,
             fast_mode: false,
@@ -70302,6 +71235,7 @@ c.close()
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some(spec_id.into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -70338,6 +71272,7 @@ c.close()
             title: aid.into(),
             provider: ProviderKind::Codex,
             acp_agent_id: None,
+            has_pending_async_work: false,
             model: Some("gpt-6.2-sol".into()),
             effort: None,
             fast_mode: false,
@@ -71651,6 +72586,7 @@ for raw in sys.stdin:
             title: aid.to_string(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some(name.to_string()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -73041,6 +73977,7 @@ except Exception:
             title: aid.to_string(),
             provider,
             acp_agent_id: acp_id.map(ToOwned::to_owned),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -74551,6 +75488,7 @@ for raw in sys.stdin:
             title: aid.into(),
             provider,
             acp_agent_id: acp_id.map(ToOwned::to_owned),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -75948,6 +76886,7 @@ for raw in sys.stdin:
             title: aid.into(),
             provider,
             acp_agent_id: acp_id.map(ToOwned::to_owned),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -77515,6 +78454,7 @@ while True:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r41_acp_peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -78970,6 +79910,7 @@ while True:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r42_acp_peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -79865,6 +80806,7 @@ while True:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r43_acp_peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -80654,6 +81596,7 @@ while True:
             title: aid.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: Some("r44_acp_peer".into()),
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -81635,6 +82578,7 @@ while True:
                 forked_from_agent_id: None,
                 forked_at_seq: None,
                 acp_agent_id: None,
+                has_pending_async_work: false,
             };
 
         store.upsert_workspace(&make_ws("ws_1")).expect("ws_1");
@@ -81938,6 +82882,7 @@ while True:
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
         store.upsert_agent(&ag, Some("pers_hp")).expect("upsert ag");
 
@@ -82368,6 +83313,7 @@ while True:
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -82612,6 +83558,7 @@ while True:
                 forked_from_agent_id: None,
                 forked_at_seq: None,
                 acp_agent_id: None,
+                has_pending_async_work: false,
             };
 
             // Verify `spawn_and_wire_driver` does NOT inline `spawn_and_wire_driver_locked` +
@@ -82723,6 +83670,7 @@ while True:
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -82932,6 +83880,7 @@ while True:
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -83035,6 +83984,7 @@ while True:
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -83149,6 +84099,7 @@ while True:
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -83265,6 +84216,7 @@ while True:
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -83396,6 +84348,537 @@ while True:
         }
 
         ingest_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn make_settlement_test_agent(
+        agent_id: &str,
+        ws_id: &str,
+        cwd: &str,
+        status: AgentStatus,
+        parent_agent_id: Option<&str>,
+    ) -> AgentSummary {
+        let now = Utc::now();
+        AgentSummary {
+            agent_id: agent_id.into(),
+            workspace_id: ws_id.into(),
+            cwd: cwd.into(),
+            title: format!("Agent {agent_id}"),
+            provider: ProviderKind::ClaudeCode,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: SessionMode::FullAccess,
+            status,
+            parent_agent_id: parent_agent_id.map(ToOwned::to_owned),
+            parent_host_id: None,
+            latest_seq: 1,
+            timeline_epoch: 1,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: HashMap::new(),
+            attention: AttentionState::None,
+            last_activity_at: Some(now),
+            last_human_prompt_at: Some(now),
+            queued_prompts: Vec::new(),
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: Some("Final answer summary".into()),
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+            has_pending_async_work: false,
+        }
+    }
+
+    fn seed_settlement_workspace(store: &OrbitStore, ws_id: &str, cwd: &str) {
+        let now = Utc::now();
+        store
+            .upsert_workspace(&WorkspaceSummary {
+                workspace_id: ws_id.into(),
+                title: "Settlement WS".into(),
+                cwd: cwd.into(),
+                git_branch: Some("main".into()),
+                is_worktree: false,
+                updated_at: now,
+                source_cwd: None,
+                base_ref: None,
+                parent_workspace_id: None,
+                archived_at: None,
+                background: false,
+                setup_status: WorkspaceSetupStatus::Idle,
+                mission_goal: None,
+                project_root: Some(cwd.into()),
+                board_revision: 0,
+                title_locked: false,
+                auto_clustered: false,
+                is_curated: false,
+            })
+            .expect("upsert workspace");
+    }
+
+    #[tokio::test]
+    async fn deferred_settlement_holds_finished_while_subagent_runs_and_cancels_on_reactive_wakeup()
+    {
+        let (tmp, store, orch) = test_orchestrator("defer_wakeup").await;
+        orch.set_deferred_settlement_grace_for_tests(Some(Duration::from_millis(120)));
+        let cwd = tmp.to_string_lossy().to_string();
+        seed_settlement_workspace(&store, "ws_def", &cwd);
+
+        let parent = make_settlement_test_agent(
+            "ag_parent",
+            "ws_def",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "t1".into(),
+            },
+            None,
+        );
+        let child = make_settlement_test_agent(
+            "ag_child",
+            "ws_def",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "c1".into(),
+            },
+            Some("ag_parent"),
+        );
+        store.upsert_agent(&parent, None).expect("insert parent");
+        store.upsert_agent(&child, None).expect("insert child");
+
+        let p_gen = orch.bump_generation("ag_parent").await;
+        let c_gen = orch.bump_generation("ag_child").await;
+        let mut rx = orch.broadcast_tx.subscribe();
+
+        // 1. Parent finishes its turn while child is still Running -> MUST NOT mark Finished or emit SessionSettled.
+        orch.ingest_driver_event(
+            "ag_parent",
+            p_gen,
+            DriverEvent::StatusChanged(AgentStatus::Idle),
+        )
+        .await;
+
+        let p_after = store.get_agent("ag_parent").expect("get").expect("some");
+        assert_eq!(
+            p_after.attention,
+            AttentionState::None,
+            "parent must not become Finished while managed child is running"
+        );
+        let enriched = orch.enrich_agent_summaries_async_work(vec![p_after]).await;
+        assert!(
+            enriched[0].has_pending_async_work,
+            "enriched ListAgents summary must report has_pending_async_work=true"
+        );
+
+        let mut saw_settled = false;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, DaemonBroadcast::SessionSettled { .. }) {
+                saw_settled = true;
+            }
+        }
+        assert!(
+            !saw_settled,
+            "SessionSettled must not fire while child runs"
+        );
+
+        // 2. Child finishes -> parent enters 120ms handoff grace window (still has_pending_async_work=true).
+        orch.ingest_driver_event(
+            "ag_child",
+            c_gen,
+            DriverEvent::StatusChanged(AgentStatus::Idle),
+        )
+        .await;
+        let p_mid = store.get_agent("ag_parent").expect("get").expect("some");
+        assert_eq!(p_mid.attention, AttentionState::None);
+        assert!(orch.cached_has_pending_async_work(&p_mid));
+
+        // 3. Before grace expires, parent wakes up into Running (turn t2) -> cancels silent settlement!
+        orch.ingest_driver_event(
+            "ag_parent",
+            p_gen,
+            DriverEvent::StatusChanged(AgentStatus::Running {
+                turn_id: "t2".into(),
+            }),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(ev, DaemonBroadcast::SessionSettled { .. }),
+                "grace timer must be canceled once parent wakes up"
+            );
+        }
+
+        // 4. Parent finishes final synthesis turn t2 with zero pending async work -> Finished + SessionSettled ONCE.
+        orch.ingest_driver_event(
+            "ag_parent",
+            p_gen,
+            DriverEvent::StatusChanged(AgentStatus::Idle),
+        )
+        .await;
+        let p_final = store.get_agent("ag_parent").expect("get").expect("some");
+        assert_eq!(p_final.attention, AttentionState::Finished);
+        assert!(!orch.cached_has_pending_async_work(&p_final));
+
+        let mut settled_count = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, DaemonBroadcast::SessionSettled { ref agent_id, .. } if agent_id == "ag_parent")
+            {
+                settled_count += 1;
+            }
+        }
+        assert_eq!(
+            settled_count, 1,
+            "SessionSettled must fire exactly once at final settlement"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn deferred_settlement_marks_finished_after_grace_when_silent_subagent_ends() {
+        let (tmp, store, orch) = test_orchestrator("defer_silent").await;
+        orch.set_deferred_settlement_grace_for_tests(Some(Duration::from_millis(60)));
+        let cwd = tmp.to_string_lossy().to_string();
+        seed_settlement_workspace(&store, "ws_sil", &cwd);
+
+        let parent = make_settlement_test_agent(
+            "ag_parent_s",
+            "ws_sil",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "t1".into(),
+            },
+            None,
+        );
+        let child = make_settlement_test_agent(
+            "ag_child_s",
+            "ws_sil",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "c1".into(),
+            },
+            Some("ag_parent_s"),
+        );
+        store.upsert_agent(&parent, None).expect("insert parent");
+        store.upsert_agent(&child, None).expect("insert child");
+
+        let p_gen = orch.bump_generation("ag_parent_s").await;
+        let c_gen = orch.bump_generation("ag_child_s").await;
+        let mut rx = orch.broadcast_tx.subscribe();
+
+        orch.ingest_driver_event(
+            "ag_parent_s",
+            p_gen,
+            DriverEvent::StatusChanged(AgentStatus::Idle),
+        )
+        .await;
+        assert_eq!(
+            store
+                .get_agent("ag_parent_s")
+                .expect("get")
+                .expect("some")
+                .attention,
+            AttentionState::None
+        );
+
+        // Child settles silently without waking parent -> after 60ms grace, parent settles cleanly.
+        orch.ingest_driver_event(
+            "ag_child_s",
+            c_gen,
+            DriverEvent::StatusChanged(AgentStatus::Idle),
+        )
+        .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_settled = false;
+        while tokio::time::Instant::now() < deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev, DaemonBroadcast::SessionSettled { ref agent_id, .. } if agent_id == "ag_parent_s")
+                {
+                    saw_settled = true;
+                }
+            }
+            if saw_settled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            saw_settled,
+            "silent subagent completion must settle deferred parent after grace window"
+        );
+        let p_final = store.get_agent("ag_parent_s").expect("get").expect("some");
+        assert_eq!(p_final.attention, AttentionState::Finished);
+        assert!(!orch.cached_has_pending_async_work(&p_final));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn manual_interrupt_suppresses_finished_attention_and_session_settled() {
+        let (tmp, store, orch) = test_orchestrator("interrupt_no_finish").await;
+        let cwd = tmp.to_string_lossy().to_string();
+        seed_settlement_workspace(&store, "ws_int", &cwd);
+
+        let ag = make_settlement_test_agent(
+            "ag_stop",
+            "ws_int",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "t1".into(),
+            },
+            None,
+        );
+        store.upsert_agent(&ag, None).expect("insert");
+        let ag_gen = orch.bump_generation("ag_stop").await;
+        let mut rx = orch.broadcast_tx.subscribe();
+
+        // Simulate user hitting Stop (`interrupt_agent` sets `suppress_auto_drain`).
+        orch.suppress_auto_drain
+            .write()
+            .await
+            .insert("ag_stop".into());
+        orch.ingest_driver_event(
+            "ag_stop",
+            ag_gen,
+            DriverEvent::StatusChanged(AgentStatus::Idle),
+        )
+        .await;
+
+        let after = store.get_agent("ag_stop").expect("get").expect("some");
+        assert_eq!(
+            after.attention,
+            AttentionState::None,
+            "manual interrupt must not mark AttentionState::Finished"
+        );
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(ev, DaemonBroadcast::SessionSettled { .. }),
+                "manual interrupt must never emit SessionSettled"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn paused_goal_does_not_block_settlement_while_running_goal_defers_it() {
+        let (tmp, store, orch) = test_orchestrator("goal_settle").await;
+        let cwd = tmp.to_string_lossy().to_string();
+        seed_settlement_workspace(&store, "ws_goal", &cwd);
+
+        let ag = make_settlement_test_agent(
+            "ag_goal",
+            "ws_goal",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "t1".into(),
+            },
+            None,
+        );
+        store.upsert_agent(&ag, None).expect("insert");
+        let ag_gen = orch.bump_generation("ag_goal").await;
+
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let running_goal = orbit_protocol::GoalRunRecord {
+            goal_id: "goal_1".into(),
+            agent_id: "ag_goal".into(),
+            workspace_id: "ws_goal".into(),
+            objective: "Ship tests".into(),
+            criteria: vec![],
+            verify_command: None,
+            max_iterations: 5,
+            current_iteration: 1,
+            max_duration_secs: 0,
+            status: orbit_protocol::GoalStatus::Running,
+            last_verify_exit_code: None,
+            last_verify_output: None,
+            consecutive_identical_failures: 0,
+            pause_reason: None,
+            paused_by_user: false,
+            active_duration_secs: 0,
+            started_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            finished_at_ms: None,
+        };
+        store
+            .upsert_goal_run(&running_goal, None)
+            .expect("insert running goal");
+
+        orch.ingest_driver_event(
+            "ag_goal",
+            ag_gen,
+            DriverEvent::StatusChanged(AgentStatus::Idle),
+        )
+        .await;
+        let during_running_goal = store.get_agent("ag_goal").expect("get").expect("some");
+        assert_eq!(
+            during_running_goal.attention,
+            AttentionState::None,
+            "Running goal must defer Finished attention"
+        );
+        assert!(orch.cached_has_pending_async_work(&during_running_goal));
+
+        // Pause the goal and run a new turn -> Paused goal must NOT block settlement.
+        let mut paused_goal = running_goal.clone();
+        paused_goal.status = orbit_protocol::GoalStatus::Paused;
+        store
+            .upsert_goal_run(&paused_goal, None)
+            .expect("pause goal");
+
+        orch.ingest_driver_event(
+            "ag_goal",
+            ag_gen,
+            DriverEvent::StatusChanged(AgentStatus::Running {
+                turn_id: "t2".into(),
+            }),
+        )
+        .await;
+        orch.ingest_driver_event(
+            "ag_goal",
+            ag_gen,
+            DriverEvent::StatusChanged(AgentStatus::Idle),
+        )
+        .await;
+        let after_paused = store.get_agent("ag_goal").expect("get").expect("some");
+        assert_eq!(
+            after_paused.attention,
+            AttentionState::Finished,
+            "Paused goal must not block session settlement"
+        );
+        assert!(!orch.cached_has_pending_async_work(&after_paused));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn daemon_restart_recovers_deferred_settlement_and_dedups_pending_async_broadcasts() {
+        let (tmp, store, orch_before) = test_orchestrator("restart_defer").await;
+        let cwd = tmp.to_string_lossy().to_string();
+        seed_settlement_workspace(&store, "ws_rst", &cwd);
+
+        let parent = make_settlement_test_agent(
+            "ag_parent_rst",
+            "ws_rst",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "t1".into(),
+            },
+            None,
+        );
+        let child = make_settlement_test_agent(
+            "ag_child_rst",
+            "ws_rst",
+            &cwd,
+            AgentStatus::Running {
+                turn_id: "c1".into(),
+            },
+            Some("ag_parent_rst"),
+        );
+        store.upsert_agent(&parent, None).expect("insert parent");
+        store.upsert_agent(&child, None).expect("insert child");
+
+        // Parent finishes while child is running -> deferred in `orch_before`.
+        let p_gen = orch_before.bump_generation("ag_parent_rst").await;
+        orch_before
+            .ingest_driver_event(
+                "ag_parent_rst",
+                p_gen,
+                DriverEvent::StatusChanged(AgentStatus::Idle),
+            )
+            .await;
+        assert_eq!(
+            store
+                .get_agent("ag_parent_rst")
+                .expect("get")
+                .expect("some")
+                .attention,
+            AttentionState::None
+        );
+
+        // Simulate daemon hot-restart: brand-new `AgentOrchestrator` backed by the same SQLite store
+        // (empty in-memory `deferred_finish_agents` and `pending_async_agents`).
+        let orch_after = AgentOrchestrator::new(
+            tmp.clone(),
+            "host_test".into(),
+            "tok_test".into(),
+            Arc::new(RwLock::new(0u16)),
+            Arc::new(RwLock::new(OrchestrationConfig::default())),
+            Arc::clone(&store),
+            WorkspaceScriptRegistry::new(),
+            Arc::new(KeepAwakeManager::new(false)),
+            Arc::new(RwLock::new(None)),
+            crate::hooks::HooksEngine::new(tmp.clone()),
+        )
+        .await;
+        orch_after.set_deferred_settlement_grace_for_tests(Some(Duration::from_millis(60)));
+        orch_after.recover_deferred_settlement_state().await;
+
+        let p_rec = store
+            .get_agent("ag_parent_rst")
+            .expect("get")
+            .expect("some");
+        assert!(
+            orch_after.cached_has_pending_async_work(&p_rec),
+            "restart recovery must hydrate pending_async_agents"
+        );
+
+        // Repeated refresh_agent_async_work_flag while still pending must NOT spam AgentUpdated!
+        let mut rx = orch_after.broadcast_tx.subscribe();
+        orch_after
+            .refresh_agent_async_work_flag("ag_parent_rst")
+            .await;
+        orch_after
+            .refresh_agent_async_work_flag("ag_parent_rst")
+            .await;
+        assert!(
+            rx.try_recv().is_err(),
+            "unchanged pending_async_agents flag must not emit redundant AgentUpdated broadcasts"
+        );
+
+        // Surviving child now finishes -> recovered deferred state MUST settle parent cleanly!
+        let c_gen = orch_after.bump_generation("ag_child_rst").await;
+        orch_after
+            .ingest_driver_event(
+                "ag_child_rst",
+                c_gen,
+                DriverEvent::StatusChanged(AgentStatus::Idle),
+            )
+            .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_settled = false;
+        while tokio::time::Instant::now() < deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev, DaemonBroadcast::SessionSettled { ref agent_id, .. } if agent_id == "ag_parent_rst")
+                {
+                    saw_settled = true;
+                }
+            }
+            if saw_settled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            saw_settled,
+            "restarted daemon must still emit SessionSettled after recovered child finishes"
+        );
+        let p_final = store
+            .get_agent("ag_parent_rst")
+            .expect("get")
+            .expect("some");
+        assert_eq!(p_final.attention, AttentionState::Finished);
+        assert!(!orch_after.cached_has_pending_async_work(&p_final));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -758,11 +758,15 @@ export const FleetSidebar = memo(function FleetSidebar() {
                     !isDraftNewSession &&
                     selectedHostId === host.host_id &&
                     selectedAgentId === conv.agent.agent_id;
+                  const hasRunningSubagents =
+                    Boolean(conv.agent.has_running_subagents) ||
+                    runningParentThreadKeys.has(key);
                   const unread = isSidebarConversationUnread(conv, {
                     workspacePanel,
                     isDraftNewSession,
                     selectedHostId,
                     selectedAgentId,
+                    hasRunningSubagents,
                   });
 
                   return (
@@ -778,10 +782,7 @@ export const FleetSidebar = memo(function FleetSidebar() {
                       isWorktree={conv.is_worktree}
                       isPinned={rawPinnedKeySet.has(key)}
                       isUnread={unread}
-                      hasRunningSubagents={
-                        Boolean(conv.agent.has_running_subagents) ||
-                        runningParentThreadKeys.has(key)
-                      }
+                      hasRunningSubagents={hasRunningSubagents}
                       selected={selected}
                       keyboardFocused={keyboardFocusedNavId === navId}
                       highlightIndices={titleIndices}
@@ -815,11 +816,15 @@ export const FleetSidebar = memo(function FleetSidebar() {
                     !isDraftNewSession &&
                     selectedHostId === host.host_id &&
                     selectedAgentId === conv.agent.agent_id;
+                  const hasRunningSubagents =
+                    Boolean(conv.agent.has_running_subagents) ||
+                    runningParentThreadKeys.has(key);
                   const unread = isSidebarConversationUnread(conv, {
                     workspacePanel,
                     isDraftNewSession,
                     selectedHostId,
                     selectedAgentId,
+                    hasRunningSubagents,
                   });
 
                   return (
@@ -835,10 +840,7 @@ export const FleetSidebar = memo(function FleetSidebar() {
                       isWorktree={conv.is_worktree}
                       isPinned={true}
                       isUnread={unread}
-                      hasRunningSubagents={
-                        Boolean(conv.agent.has_running_subagents) ||
-                        runningParentThreadKeys.has(key)
-                      }
+                      hasRunningSubagents={hasRunningSubagents}
                       selected={selected}
                       keyboardFocused={keyboardFocusedNavId === navId}
                       highlightIndices={titleIndices}

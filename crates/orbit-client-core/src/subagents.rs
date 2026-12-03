@@ -325,6 +325,7 @@ mod tests {
                 has_background_tasks: false,
                 has_armed_timers: false,
                 has_running_subagents: false,
+                has_pending_async_work: false,
                 is_awaiting_permission: false,
                 parent_agent_id: parent_id.map(ToOwned::to_owned),
                 parent_host_id: parent_host.map(ToOwned::to_owned),

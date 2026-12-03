@@ -3744,6 +3744,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
         assert_eq!(
             resolve_cli_run_mode(None, false, Some(&parent_full), None),

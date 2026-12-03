@@ -357,6 +357,8 @@ function agentCardsEquivalent(a: AgentCardDto | null, b: AgentCardDto | null): b
     a.has_background_tasks === b.has_background_tasks &&
     a.has_armed_timers === b.has_armed_timers &&
     a.has_running_subagents === b.has_running_subagents &&
+    a.has_pending_async_work === b.has_pending_async_work &&
+    a.attention === b.attention &&
     a.is_awaiting_permission === b.is_awaiting_permission &&
     a.archived_at_rfc3339 === b.archived_at_rfc3339 &&
     a.is_pinned === b.is_pinned &&

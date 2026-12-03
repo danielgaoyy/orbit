@@ -154,7 +154,13 @@ function isWorkerArchivable(
   status: AgentListItemStatus,
 ): boolean {
   if (status === "running" || status === "awaiting_permission") return false;
-  if (liveAgent?.has_background_tasks || liveAgent?.has_armed_timers) return false;
+  if (
+    liveAgent?.has_background_tasks ||
+    liveAgent?.has_armed_timers ||
+    liveAgent?.has_pending_async_work
+  ) {
+    return false;
+  }
   return true;
 }
 

@@ -3239,6 +3239,7 @@ impl OrbitAppCore {
         let prefs_guard = self.thread_prefs.read().ok();
         let active_subagent_parents = collect_parents_with_running_subagents(&guard);
         let armed_timer_agents = collect_agents_with_armed_timers(state);
+        let active_goal_agents = collect_agents_with_active_goals(state);
         let mut agents: Vec<AgentCardView> = state
             .agents
             .values()
@@ -3249,11 +3250,13 @@ impl OrbitAppCore {
                 let has_running_subagents =
                     active_subagent_parents.contains(&(host_id.to_string(), a.agent_id.clone()));
                 let has_armed_cond_timer = armed_timer_agents.contains(&a.agent_id);
-                let mut card = agent_to_card_view_with_timers(
+                let has_active_goal = active_goal_agents.contains(&a.agent_id);
+                let mut card = agent_to_card_view_with_async_state(
                     a,
                     pref,
                     has_running_subagents,
                     has_armed_cond_timer,
+                    has_active_goal,
                 );
                 annotate_agent_card_queue_state(&mut card, state);
                 card
@@ -3356,17 +3359,19 @@ impl OrbitAppCore {
             let cached = Arc::clone(host_state.stage_cache.get(agent_id)?);
             let prefs_guard = self.thread_prefs.read().ok();
             let armed_timer_agents = collect_agents_with_armed_timers(host_state);
+            let active_goal_agents = collect_agents_with_active_goals(host_state);
             let card = host_state.agents.get(agent_id).map(|ag| {
                 let pref = prefs_guard
                     .as_ref()
                     .and_then(|p| p.get(&(host_id.to_string(), ag.agent_id.clone())));
                 let has_running_subagents =
                     agent_has_running_subagents(&read_guard, host_id, &ag.agent_id);
-                agent_to_card_view_with_timers(
+                agent_to_card_view_with_async_state(
                     ag,
                     pref,
                     has_running_subagents,
                     armed_timer_agents.contains(&ag.agent_id),
+                    active_goal_agents.contains(&ag.agent_id),
                 )
             });
             Some((card, cached))
@@ -3406,17 +3411,19 @@ impl OrbitAppCore {
             let prefs_snapshot = self.thread_prefs.read().ok();
             let active_subagent_parents = collect_parents_with_running_subagents(&read_guard);
             let armed_timer_agents = collect_agents_with_armed_timers(host_state);
+            let active_goal_agents = collect_agents_with_active_goals(host_state);
             let card_for = |ag: &AgentSummary| -> AgentCardView {
                 let pref = prefs_snapshot
                     .as_ref()
                     .and_then(|p| p.get(&(host_id.to_string(), ag.agent_id.clone())));
                 let has_running_subagents =
                     active_subagent_parents.contains(&(host_id.to_string(), ag.agent_id.clone()));
-                agent_to_card_view_with_timers(
+                agent_to_card_view_with_async_state(
                     ag,
                     pref,
                     has_running_subagents,
                     armed_timer_agents.contains(&ag.agent_id),
+                    active_goal_agents.contains(&ag.agent_id),
                 )
             };
             let current_agent_card = host_state.agents.get(agent_id).map(&card_for);
@@ -3430,6 +3437,7 @@ impl OrbitAppCore {
                     .flat_map(|(hid, hs)| {
                         let hname = hs.profile.effective_display_name();
                         let armed = collect_agents_with_armed_timers(hs);
+                        let active_goals = collect_agents_with_active_goals(hs);
                         hs.agents
                             .values()
                             .map(|ag| {
@@ -3441,11 +3449,12 @@ impl OrbitAppCore {
                                 crate::subagents::FleetAgentNodeRef {
                                     host_id: hid.clone(),
                                     host_name: hname.clone(),
-                                    agent: agent_to_card_view_with_timers(
+                                    agent: agent_to_card_view_with_async_state(
                                         ag,
                                         pref,
                                         has_run,
                                         armed.contains(&ag.agent_id),
+                                        active_goals.contains(&ag.agent_id),
                                     ),
                                 }
                             })
@@ -3940,6 +3949,7 @@ impl OrbitAppCore {
                 .cloned()
                 .unwrap_or_else(|| Arc::clone(&built_stage));
             let has_armed_timer = collect_agents_with_armed_timers(host_state).contains(agent_id);
+            let has_active_goal = collect_agents_with_active_goals(host_state).contains(agent_id);
             let has_running_subagents = agent_has_running_subagents(&guard, host_id, agent_id);
             let prefs_guard = self.thread_prefs.read().ok();
             let latest_card = guard.get(host_id).and_then(|ro_host| {
@@ -3947,7 +3957,13 @@ impl OrbitAppCore {
                     let pref = prefs_guard
                         .as_ref()
                         .and_then(|p| p.get(&(host_id.to_string(), ag.agent_id.clone())));
-                    agent_to_card_view_with_timers(ag, pref, has_running_subagents, has_armed_timer)
+                    agent_to_card_view_with_async_state(
+                        ag,
+                        pref,
+                        has_running_subagents,
+                        has_armed_timer,
+                        has_active_goal,
+                    )
                 })
             });
             Some((latest_card, result_stage))
@@ -4714,12 +4730,18 @@ impl OrbitAppCore {
         let agent_card = {
             let prefs_guard = self.thread_prefs.read().ok();
             let has_armed_cond = collect_agents_with_armed_timers(host_state).contains(agent_id);
+            let has_active_goal = collect_agents_with_active_goals(host_state).contains(agent_id);
             host_state.agents.get(agent_id).map(|a| {
                 let pref = prefs_guard
                     .as_ref()
                     .and_then(|p| p.get(&(host_id.to_string(), a.agent_id.clone())));
-                let mut card =
-                    agent_to_card_view_with_timers(a, pref, has_running_subagents, has_armed_cond);
+                let mut card = agent_to_card_view_with_async_state(
+                    a,
+                    pref,
+                    has_running_subagents,
+                    has_armed_cond,
+                    has_active_goal,
+                );
                 annotate_agent_card_queue_state(&mut card, host_state);
                 card
             })
@@ -5129,6 +5151,7 @@ impl OrbitAppCore {
             let active_subagent_parents = collect_parents_with_running_subagents(hg);
             for (hid, state) in hg.iter() {
                 let armed_timer_agents = collect_agents_with_armed_timers(state);
+                let active_goal_agents = collect_agents_with_active_goals(state);
                 let agents_with_order: Vec<(AgentCardView, i64)> = state
                     .agents
                     .values()
@@ -5143,11 +5166,12 @@ impl OrbitAppCore {
                         let has_running_subagents =
                             active_subagent_parents.contains(&(hid.clone(), a.agent_id.clone()));
                         (
-                            agent_to_card_view_with_timers(
+                            agent_to_card_view_with_async_state(
                                 a,
                                 pref,
                                 has_running_subagents,
                                 armed_timer_agents.contains(&a.agent_id),
+                                active_goal_agents.contains(&a.agent_id),
                             ),
                             order,
                         )
@@ -8667,7 +8691,15 @@ impl OrbitAppCore {
                             .and_then(|p| p.get(&(host_id.to_string(), ag_id.clone())));
                         let has_armed_cond =
                             collect_agents_with_armed_timers(state).contains(&ag_id);
-                        agent_to_card_view_with_timers(&agent, existing_pref, false, has_armed_cond)
+                        let has_active_goal =
+                            collect_agents_with_active_goals(state).contains(&ag_id);
+                        agent_to_card_view_with_async_state(
+                            &agent,
+                            existing_pref,
+                            false,
+                            has_armed_cond,
+                            has_active_goal,
+                        )
                     };
                     if agent.read_seq > 0 || agent.is_pinned {
                         server_pref_syncs.push((
@@ -8765,13 +8797,37 @@ impl OrbitAppCore {
                     let unread_badge_changed = prev_summary.is_none_or(|prev| {
                         let prev_running = agent_status_is_foreground_running(&prev.status);
                         let next_running = agent_status_is_foreground_running(&agent.status);
+                        let prev_pending =
+                            prev.has_pending_async_work || prev.status.is_background_waiting();
+                        let next_pending =
+                            agent.has_pending_async_work || agent.status.is_background_waiting();
+                        let prev_preserve = matches!(
+                            prev.attention,
+                            AttentionState::ManualUnread
+                                | AttentionState::Error
+                                | AttentionState::Permission
+                        );
+                        let next_preserve = matches!(
+                            agent.attention,
+                            AttentionState::ManualUnread
+                                | AttentionState::Error
+                                | AttentionState::Permission
+                        );
                         let prev_unread = !prev_running
-                            && (prev.attention != AttentionState::None
-                                || (prev.latest_seq > 0 && prev.latest_seq > prev.read_seq));
+                            && (prev_preserve
+                                || (!prev_pending
+                                    && (prev.attention != AttentionState::None
+                                        || (prev.latest_seq > 0
+                                            && prev.latest_seq > prev.read_seq))));
                         let next_unread = !next_running
-                            && (agent.attention != AttentionState::None
-                                || (agent.latest_seq > 0 && agent.latest_seq > agent.read_seq));
-                        prev_unread != next_unread || prev.attention != agent.attention
+                            && (next_preserve
+                                || (!next_pending
+                                    && (agent.attention != AttentionState::None
+                                        || (agent.latest_seq > 0
+                                            && agent.latest_seq > agent.read_seq))));
+                        prev_unread != next_unread
+                            || prev.attention != agent.attention
+                            || prev_pending != next_pending
                     });
                     let local_max_seq = state
                         .timelines
@@ -9392,11 +9448,14 @@ impl OrbitAppCore {
                         let has_running_subagents = host_agent_has_running_subagents(state, &ag_id);
                         let has_armed_cond =
                             collect_agents_with_armed_timers(state).contains(&ag_id);
-                        agent_to_card_view_with_timers(
+                        let has_active_goal =
+                            collect_agents_with_active_goals(state).contains(&ag_id);
+                        agent_to_card_view_with_async_state(
                             &agent,
                             Some(&reset_pref),
                             has_running_subagents,
                             has_armed_cond,
+                            has_active_goal,
                         )
                     };
                     let mut ordered = events;
@@ -11476,11 +11535,13 @@ impl OrbitAppCore {
                     if let Some(tx) = state.pending_timer_creates.remove(&request_id) {
                         let _ = tx.send(Ok(timer));
                     }
+                    notify_fleet = true;
                     notify_host = true;
                 }
                 WireMessage::ConditionalTimersSnapshot { request_id, timers } => {
                     if state.background_timer_list_reqs.remove(&request_id) {
                         state.conditional_timers = timers.clone();
+                        notify_fleet = true;
                         notify_host = true;
                     }
                     if let Some(tx) = state.pending_timer_lists.remove(&request_id) {
@@ -11492,10 +11553,12 @@ impl OrbitAppCore {
                     if let Some(tx) = state.pending_timer_updates.remove(&request_id) {
                         let _ = tx.send(Ok(timer));
                     }
+                    notify_fleet = true;
                     notify_host = true;
                 }
                 WireMessage::ConditionalTimerEvent { timer } => {
                     upsert_conditional_timer_record(&mut state.conditional_timers, timer);
+                    notify_fleet = true;
                     notify_host = true;
                 }
                 WireMessage::FimConfigState { request_id, config } => {
@@ -11645,6 +11708,7 @@ impl OrbitAppCore {
                         let _ = tx.send(Ok(goals.clone()));
                     } else {
                         state.goal_runs = goals;
+                        notify_fleet = true;
                         notify_host = true;
                     }
                 }
@@ -11653,10 +11717,12 @@ impl OrbitAppCore {
                     if let Some(tx) = state.pending_goal_updates.remove(&request_id) {
                         let _ = tx.send(Ok(goal));
                     }
+                    notify_fleet = true;
                     notify_host = true;
                 }
                 WireMessage::GoalRunEvent { goal } => {
                     upsert_cached_goal(&mut state.goal_runs, goal);
+                    notify_fleet = true;
                     notify_host = true;
                 }
                 WireMessage::MonitorWatchesSnapshot {
@@ -13907,6 +13973,7 @@ impl OrbitAppCore {
                 forked_from_agent_id: None,
                 forked_at_seq: None,
                 acp_agent_id: clean_acp_agent_id.clone(),
+                has_pending_async_work: false,
                 timeline_epoch: 0,
                 created_at: now,
                 updated_at: now,
@@ -25854,6 +25921,7 @@ impl OrbitAppCore {
             let active_subagent_parents = collect_parents_with_running_subagents(hg);
             for (hid, state) in hg.iter() {
                 let armed_timer_agents = collect_agents_with_armed_timers(state);
+                let active_goal_agents = collect_agents_with_active_goals(state);
                 let mut agent_read_at_ms = HashMap::new();
                 let mut step_previews = HashMap::new();
                 let agents: Vec<AgentCardView> = state
@@ -25870,11 +25938,12 @@ impl OrbitAppCore {
                         }
                         let has_running_subagents =
                             active_subagent_parents.contains(&(hid.clone(), a.agent_id.clone()));
-                        let card = agent_to_card_view_with_timers(
+                        let card = agent_to_card_view_with_async_state(
                             a,
                             pref,
                             has_running_subagents,
                             armed_timer_agents.contains(&a.agent_id),
+                            active_goal_agents.contains(&a.agent_id),
                         );
                         if let Some(cached) = state.stage_cache.get(&a.agent_id)
                             && let Some(last_turn) = cached.turns.last()
@@ -33947,6 +34016,7 @@ fn agent_stage_meta_unchanged(prev: &AgentSummary, next: &AgentSummary) -> bool 
         && prev.task_summary == next.task_summary
         && prev.forked_from_agent_id == next.forked_from_agent_id
         && prev.forked_at_seq == next.forked_at_seq
+        && prev.has_pending_async_work == next.has_pending_async_work
         && prev.queued_prompts.len() == next.queued_prompts.len()
         && prev
             .queued_prompts
@@ -34170,15 +34240,52 @@ fn annotate_agent_card_queue_state(card: &mut AgentCardView, h: &HostMemoryState
     }
 }
 
-fn agent_to_card_view(a: &AgentSummary, pref: Option<&ClientThreadPref>) -> AgentCardView {
-    agent_to_card_view_with_timers(a, pref, false, false)
+fn collect_agents_with_active_goals(state: &HostMemoryState) -> HashSet<String> {
+    state
+        .goal_runs
+        .iter()
+        .filter(|g| {
+            matches!(
+                g.status,
+                orbit_protocol::GoalStatus::Running | orbit_protocol::GoalStatus::Verifying
+            )
+        })
+        .filter(|g| {
+            state.agents.get(&g.agent_id).is_some_and(|ag| {
+                ag.archived_at.is_none()
+                    && !matches!(ag.status, AgentStatus::Closed | AgentStatus::Error { .. })
+            })
+        })
+        .map(|g| g.agent_id.clone())
+        .collect()
 }
 
+fn agent_to_card_view(a: &AgentSummary, pref: Option<&ClientThreadPref>) -> AgentCardView {
+    agent_to_card_view_with_async_state(a, pref, false, false, false)
+}
+
+#[cfg(test)]
 fn agent_to_card_view_with_timers(
     a: &AgentSummary,
     pref: Option<&ClientThreadPref>,
     has_running_subagents: bool,
     has_armed_conditional_timer: bool,
+) -> AgentCardView {
+    agent_to_card_view_with_async_state(
+        a,
+        pref,
+        has_running_subagents,
+        has_armed_conditional_timer,
+        false,
+    )
+}
+
+fn agent_to_card_view_with_async_state(
+    a: &AgentSummary,
+    pref: Option<&ClientThreadPref>,
+    has_running_subagents: bool,
+    has_armed_conditional_timer: bool,
+    has_active_goal: bool,
 ) -> AgentCardView {
     project_agent_card(
         a,
@@ -34186,6 +34293,7 @@ fn agent_to_card_view_with_timers(
         pref.is_some_and(|p| p.is_pinned),
         has_running_subagents,
         has_armed_conditional_timer,
+        has_active_goal,
     )
 }
 
@@ -35049,6 +35157,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     timeline_epoch: 0,
                     created_at: now,
                     updated_at: now,
@@ -35175,6 +35284,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     timeline_epoch: 0,
                     created_at: now,
                     updated_at: now,
@@ -35486,6 +35596,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
             timeline_epoch,
             created_at: now,
             updated_at: now,
@@ -35830,6 +35941,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     timeline_epoch: 1,
                     created_at: now,
                     updated_at: now,
@@ -36014,6 +36126,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     timeline_epoch: 2,
                     created_at: now,
                     updated_at: now,
@@ -36095,6 +36208,7 @@ mod tests {
                     title: "Child".into(),
                     provider: ProviderKind::ClaudeCode,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -36261,6 +36375,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     timeline_epoch: 1,
                     created_at: now,
                     updated_at: now,
@@ -36311,6 +36426,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     timeline_epoch: 0,
                     created_at: now,
                     updated_at: now,
@@ -36354,6 +36470,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     timeline_epoch: 1,
                     created_at: now,
                     updated_at: now,
@@ -37951,6 +38068,7 @@ mod tests {
                 forked_from_agent_id: None,
                 forked_at_seq: None,
                 acp_agent_id: None,
+                has_pending_async_work: false,
                 timeline_epoch: 1,
                 created_at: now,
                 updated_at: now,
@@ -38133,6 +38251,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     timeline_epoch: 1,
                     archived_at: None,
                     parent_agent_id: None,
@@ -38189,6 +38308,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     timeline_epoch: 1,
                     archived_at: None,
                     parent_agent_id: Some("ag_parent".into()),
@@ -38290,6 +38410,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
 
         let pref = ClientThreadPref {
@@ -38301,7 +38422,8 @@ mod tests {
             updated_at_ms: 0,
         };
 
-        // 1. Waiting on background task: foreground is NOT busy, background flag IS true, unread works
+        // 1. Waiting on background task: foreground is NOT busy, background flag IS true,
+        //    pending async work suppresses premature blue-dot unread (while ManualUnread is preserved).
         let waiting = agent_to_card_view(
             &make_summary(AgentStatus::AutonomousWakeup {
                 turn_id: "bgwait_1".into(),
@@ -38311,9 +38433,22 @@ mod tests {
         );
         assert!(!waiting.is_running);
         assert!(waiting.has_background_tasks);
+        assert!(!waiting.has_armed_timers);
+        assert!(waiting.has_pending_async_work);
         assert!(!waiting.is_awaiting_permission);
         assert_eq!(waiting.status_label, "Waiting for 1 background task");
-        assert!(waiting.is_unread);
+        assert!(!waiting.is_unread);
+
+        let mut manual_unread_waiting = make_summary(AgentStatus::AutonomousWakeup {
+            turn_id: "bgwait_1".into(),
+            source: "waiting:1 timer".into(),
+        });
+        manual_unread_waiting.attention = AttentionState::ManualUnread;
+        let manual_card = agent_to_card_view(&manual_unread_waiting, Some(&pref));
+        assert!(!manual_card.has_background_tasks);
+        assert!(manual_card.has_armed_timers);
+        assert!(manual_card.has_pending_async_work);
+        assert!(manual_card.is_unread);
 
         // 2. Active post-turn wakeup: foreground IS busy
         let waking = agent_to_card_view(
@@ -38883,6 +39018,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
             );
             hosts.insert("h_seen".into(), mem);
@@ -38969,6 +39105,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
         {
             let mut hosts = core.hosts.write().expect("hosts");
@@ -39086,6 +39223,7 @@ mod tests {
                         forked_from_agent_id: None,
                         forked_at_seq: None,
                         acp_agent_id: None,
+                        has_pending_async_work: false,
                     },
                 );
             }
@@ -39848,6 +39986,7 @@ mod tests {
                 forked_from_agent_id: None,
                 forked_at_seq: None,
                 acp_agent_id: None,
+                has_pending_async_work: false,
                 queued_prompts: Vec::new(),
             },
         );
@@ -40063,6 +40202,7 @@ mod tests {
                 forked_from_agent_id: None,
                 forked_at_seq: None,
                 acp_agent_id: None,
+                has_pending_async_work: false,
                 queued_prompts: Vec::new(),
             },
         );
@@ -40119,6 +40259,7 @@ mod tests {
                 forked_from_agent_id: None,
                 forked_at_seq: None,
                 acp_agent_id: None,
+                has_pending_async_work: false,
                 queued_prompts: Vec::new(),
             },
         );
@@ -40426,6 +40567,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
 
         // 1. Register an offline host (session: None) with a locally replicated tail event at seq 20
@@ -40691,6 +40833,7 @@ mod tests {
             forked_from_agent_id: Some("ag_parent_origin".into()),
             forked_at_seq: Some(8),
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
 
         core.handle_inbound_wire(
@@ -41048,6 +41191,7 @@ mod tests {
                     title: "Parent".into(),
                     provider: ProviderKind::Antigravity,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -41417,6 +41561,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
             timeline_epoch: 1,
             archived_at: archived.then_some(now),
             parent_agent_id: parent_agent_id.map(ToOwned::to_owned),
@@ -42146,6 +42291,7 @@ mod tests {
                     title: "Window".into(),
                     provider: ProviderKind::Codex,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -42286,6 +42432,7 @@ mod tests {
                     title: "Window".into(),
                     provider: ProviderKind::Codex,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -42417,6 +42564,7 @@ mod tests {
                     title: "Diff".into(),
                     provider: ProviderKind::Codex,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -42655,6 +42803,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     timeline_epoch: 1,
                     created_at: now,
                     updated_at: now,
@@ -42923,6 +43072,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     timeline_epoch: 1,
                     created_at: now,
                     updated_at: now,
@@ -43063,6 +43213,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     timeline_epoch: 1,
                     created_at: now,
                     updated_at: now,
@@ -43326,6 +43477,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
         let card = agent_to_card_view_with_timers(&ag, None, false, false);
         assert!(!card.is_running);
@@ -43450,6 +43602,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
         core.handle_inbound_wire(
             "h_deliv",
@@ -45090,6 +45243,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
         core.handle_inbound_wire(
             "host_opt_cancel",
@@ -46866,6 +47020,7 @@ mod tests {
                     title: "Worker".into(),
                     provider: ProviderKind::Codex,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -47169,6 +47324,7 @@ mod tests {
                     title: "Worker".into(),
                     provider: ProviderKind::Codex,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -47655,6 +47811,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
             },
         );
@@ -48130,6 +48287,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
         core.handle_inbound_wire_for_gen(
             &hid,
@@ -48305,6 +48463,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
         core.handle_inbound_wire_for_gen(
             &hid,
@@ -48639,6 +48798,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 }],
             },
         );
@@ -48803,6 +48963,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 }],
             },
         );
@@ -55488,6 +55649,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
             );
             mem.timelines.insert(agent_id.into(), stale_evs);
@@ -55609,6 +55771,7 @@ mod tests {
                 forked_from_agent_id: None,
                 forked_at_seq: None,
                 acp_agent_id: None,
+                has_pending_async_work: false,
             }
         };
 
@@ -55790,6 +55953,7 @@ mod tests {
                 forked_from_agent_id: None,
                 forked_at_seq: None,
                 acp_agent_id: None,
+                has_pending_async_work: false,
             };
 
         {
@@ -56090,6 +56254,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
         {
             let mut guard = core.hosts.write().expect("hosts lock");
@@ -56463,6 +56628,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
         {
             let mut guard = core.hosts.write().expect("hosts lock");

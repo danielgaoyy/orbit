@@ -105,6 +105,9 @@ impl FinishSubscriptionManager {
         };
         self.store.upsert_finish_subscription(&sub)?;
         self.spawn_watch(sub.clone(), false).await;
+        self.orchestrator
+            .refresh_ancestors_async_work_flag(&sub.caller_agent_id)
+            .await;
         Ok(sub)
     }
 
@@ -128,6 +131,10 @@ impl FinishSubscriptionManager {
                 true
             }
         });
+        drop(guard);
+        self.orchestrator
+            .notify_ancestors_async_dependency_settled(caller_agent_id)
+            .await;
     }
 
     async fn spawn_watch(self: &Arc<Self>, sub: StoredFinishSubscription, is_recovery: bool) {
@@ -196,6 +203,9 @@ impl FinishSubscriptionManager {
         if let Ok(Some(cur)) = self.store.get_agent(&sub.child_agent_id) {
             if !self.caller_should_receive(&sub, Some(&cur)).await {
                 let _ = self.store.delete_finish_subscription(&sub.id);
+                self.orchestrator
+                    .notify_ancestors_async_dependency_settled(&sub.caller_agent_id)
+                    .await;
                 return;
             }
             match &cur.status {
@@ -231,6 +241,9 @@ impl FinishSubscriptionManager {
                 Ok(Ok(DaemonBroadcast::AgentUpdated(ag))) if ag.agent_id == sub.child_agent_id => {
                     if !self.caller_should_receive(&sub, Some(&ag)).await {
                         let _ = self.store.delete_finish_subscription(&sub.id);
+                        self.orchestrator
+                            .notify_ancestors_async_dependency_settled(&sub.caller_agent_id)
+                            .await;
                         return;
                     }
                     if ag.archived_at.is_some() {
@@ -285,6 +298,9 @@ impl FinishSubscriptionManager {
                         Ok(Some(ag)) => {
                             if !self.caller_should_receive(&sub, Some(&ag)).await {
                                 let _ = self.store.delete_finish_subscription(&sub.id);
+                                self.orchestrator
+                                    .notify_ancestors_async_dependency_settled(&sub.caller_agent_id)
+                                    .await;
                                 return;
                             }
                             if ag.archived_at.is_some() {
@@ -372,6 +388,9 @@ impl FinishSubscriptionManager {
         loop {
             if !self.caller_should_receive(&sub, None).await {
                 let _ = self.store.delete_finish_subscription(&sub.id);
+                self.orchestrator
+                    .notify_ancestors_async_dependency_settled(&sub.caller_agent_id)
+                    .await;
                 return;
             }
             if !self
@@ -418,6 +437,9 @@ impl FinishSubscriptionManager {
                     }) {
                         if !self.caller_should_receive(&sub, Some(&child)).await {
                             let _ = self.store.delete_finish_subscription(&sub.id);
+                            self.orchestrator
+                                .notify_ancestors_async_dependency_settled(&sub.caller_agent_id)
+                                .await;
                             return;
                         }
                         if child.archived_at.is_some() {
@@ -879,6 +901,9 @@ impl FinishSubscriptionManager {
         };
         if self.enqueue_with_retry(msg).await {
             let _ = self.store.delete_finish_subscription(&sub.id);
+            self.orchestrator
+                .notify_ancestors_async_dependency_settled(&sub.caller_agent_id)
+                .await;
             info!(
                 notification_id = %message_id,
                 caller = %sub.caller_agent_id,
@@ -953,6 +978,9 @@ impl FinishSubscriptionManager {
         };
         if self.enqueue_with_retry(msg).await {
             let _ = self.store.delete_finish_subscription(&sub.id);
+            self.orchestrator
+                .notify_ancestors_async_dependency_settled(&sub.caller_agent_id)
+                .await;
             info!(
                 notification_id = %message_id,
                 caller = %sub.caller_agent_id,
@@ -1003,6 +1031,9 @@ impl FinishSubscriptionManager {
         };
         let _ = self.enqueue_with_retry(msg).await;
         let _ = self.store.delete_finish_subscription(&sub.id);
+        self.orchestrator
+            .notify_ancestors_async_dependency_settled(&sub.caller_agent_id)
+            .await;
     }
 
     async fn enqueue_with_retry(&self, msg: QueuedAgentMessage) -> bool {

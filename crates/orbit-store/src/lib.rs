@@ -13639,6 +13639,7 @@ pub(crate) fn map_agent_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentSu
         forked_from_agent_id,
         forked_at_seq,
         acp_agent_id,
+        has_pending_async_work: false,
     })
 }
 
@@ -14044,6 +14045,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 Some("session_abc"),
             )
@@ -14157,6 +14159,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
         store.upsert_agent(&parent, Some("ref_p")).expect("parent");
 
@@ -14373,6 +14376,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 Some("prov_sess_1"),
             )
@@ -14540,6 +14544,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -14639,6 +14644,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -14868,6 +14874,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -15045,6 +15052,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 Some("sess_bg"),
             )
@@ -15212,6 +15220,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     labels: Default::default(),
                     latest_seq: 0,
                     timeline_epoch: 0,
@@ -15426,6 +15435,7 @@ mod tests {
             forked_from_agent_id: from.map(ToOwned::to_owned),
             forked_at_seq: at_seq,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
 
         store
@@ -15623,6 +15633,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
         store
             .upsert_agent(&mk_ag("ag_live_src"), None)
@@ -15964,6 +15975,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
         store.upsert_agent(&ag, None).expect("upsert agent");
         let loaded = store.get_agent("ag_fast").expect("get").expect("some");
@@ -16106,6 +16118,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
         store
             .upsert_agent(&ag, Some("native_sess_atomic"))
@@ -16215,6 +16228,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: Some("opencode".into()),
+            has_pending_async_work: false,
         };
 
         store
@@ -16335,6 +16349,7 @@ mod tests {
                     title: "Parent".into(),
                     provider: ProviderKind::Antigravity,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -16747,6 +16762,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -17015,6 +17031,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -17276,6 +17293,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -17506,6 +17524,7 @@ mod tests {
                     effort: None,
                     fast_mode: false,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     mode: SessionMode::AcceptEdits,
                     status: AgentStatus::Idle,
                     parent_agent_id: None,
@@ -17698,6 +17717,7 @@ mod tests {
                     title: "Queue Agent".into(),
                     provider: ProviderKind::Codex,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                     model: None,
                     effort: None,
                     fast_mode: false,
@@ -18024,6 +18044,7 @@ mod tests {
             title: id.into(),
             provider: ProviderKind::Acp,
             acp_agent_id: None,
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -18298,6 +18319,7 @@ mod tests {
             title: "R23-02 Store".into(),
             provider: ProviderKind::Acp,
             acp_agent_id: None,
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -18424,6 +18446,7 @@ mod tests {
             title: "R35 WM".into(),
             provider: ProviderKind::Acp,
             acp_agent_id: None,
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -18702,6 +18725,7 @@ mod tests {
             title: "R37".into(),
             provider: ProviderKind::Acp,
             acp_agent_id: None,
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,
@@ -19041,6 +19065,7 @@ mod tests {
                     forked_at_seq: None,
                     fast_mode: false,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -19380,6 +19405,7 @@ mod tests {
                     forked_at_seq: None,
                     fast_mode: false,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )
@@ -19624,6 +19650,7 @@ mod tests {
                         title: "R41".into(),
                         provider: ProviderKind::Acp,
                         acp_agent_id: None,
+                        has_pending_async_work: false,
                         model: None,
                         effort: None,
                         fast_mode: false,
@@ -19835,6 +19862,7 @@ mod tests {
                         title: "R41".into(),
                         provider: ProviderKind::Acp,
                         acp_agent_id: None,
+                        has_pending_async_work: false,
                         model: None,
                         effort: None,
                         fast_mode: false,
@@ -20036,6 +20064,7 @@ mod tests {
                         title: aid.into(),
                         provider: ProviderKind::Acp,
                         acp_agent_id: None,
+                        has_pending_async_work: false,
                         model: model.map(ToOwned::to_owned),
                         effort: None,
                         fast_mode: false,
@@ -20481,6 +20510,7 @@ mod tests {
                         title: aid.into(),
                         provider: ProviderKind::Acp,
                         acp_agent_id: None,
+                        has_pending_async_work: false,
                         model: model.map(ToOwned::to_owned),
                         effort: None,
                         fast_mode: false,
@@ -20902,6 +20932,7 @@ mod tests {
                         title: aid.into(),
                         provider: ProviderKind::Acp,
                         acp_agent_id: None,
+                        has_pending_async_work: false,
                         model: model.map(ToOwned::to_owned),
                         effort: None,
                         fast_mode: false,
@@ -21375,6 +21406,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
         store.upsert_agent(&ag, None).expect("ag");
 
@@ -21563,6 +21595,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
 
         let mut ag_live = mk_agent("ag_live");
@@ -21826,6 +21859,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
         store
             .upsert_replica_agents("host_a", std::slice::from_ref(&ag))
@@ -21930,6 +21964,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
         store.upsert_agent(&ag, None).expect("upsert");
         let ev = store
@@ -22036,6 +22071,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
 
         store
@@ -22221,6 +22257,7 @@ mod tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
         store.upsert_agent(&summary, None).expect("upsert agent");
 
@@ -22712,6 +22749,7 @@ mod tests {
                     forked_from_agent_id: None,
                     forked_at_seq: None,
                     acp_agent_id: None,
+                    has_pending_async_work: false,
                 },
                 None,
             )

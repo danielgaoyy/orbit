@@ -602,6 +602,7 @@ pub struct AgentSummary {
     pub forked_from_agent_id: Option<String>,
     pub forked_at_seq: Option<u64>,
     pub acp_agent_id: Option<String>,
+    pub has_pending_async_work: bool,
 }
 use orbit_protocol::AttentionState;
 #[uniffi::remote(Enum)]

@@ -726,6 +726,21 @@ fun FfiAgentCard.isBackgroundWaiting(): Boolean {
 
 fun FfiAgentCard.isForegroundRunning(): Boolean = isRunning && !isBackgroundWaiting()
 
+fun FfiAgentCard.isTimerWaiting(): Boolean = !isForegroundRunning() && hasArmedTimers
+
+fun FfiAgentCard.isAsyncWorkRunning(): Boolean {
+    if (hasRunningSubagents) return true
+    if (hasBackgroundTasks && !hasArmedTimers) return true
+    return hasPendingAsyncWork && !hasArmedTimers
+}
+
+fun FfiAgentCard.isSessionInFlight(): Boolean =
+    isForegroundRunning() ||
+        hasRunningSubagents ||
+        hasBackgroundTasks ||
+        hasArmedTimers ||
+        hasPendingAsyncWork
+
 class OrbitAndroidStore(application: Application) : AndroidViewModel(application) {
     private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val runningAgentKeys: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -918,7 +933,7 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                             val busy = (ag?.isForegroundRunning() == true) ||
                                 (ag?.isAwaitingPermission == true)
                             val holdingSettle = (ag?.isBackgroundWaiting() == true) ||
-                                (ag?.hasArmedTimers == true)
+                                (ag?.isSessionInFlight() == true)
                             if (busy) {
                                 runningAgentKeys.add(queueKey)
                             } else if (!holdingSettle && runningAgentKeys.remove(queueKey)) {
@@ -1788,9 +1803,13 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             } else {
                 notifiedApprovalAgentKeys.remove(qKey)
             }
-            val holdingSettle = ag.isBackgroundWaiting() || ag.hasArmedTimers
+            val holdingSettle = ag.isBackgroundWaiting() || ag.isSessionInFlight()
             if (busy) {
                 runningAgentKeys.add(qKey)
+            } else if (ag.attentionLabel == "error" && runningAgentKeys.remove(qKey)) {
+                if (!isAppInForeground) {
+                    notifyAgentSettledInBackground(hostId, ag)
+                }
             } else if (!holdingSettle && runningAgentKeys.remove(qKey)) {
                 if (!isAppInForeground) {
                     notifyAgentSettledInBackground(hostId, ag)
@@ -1984,9 +2003,13 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         val isBusy = (ag?.isForegroundRunning() == true) ||
             (ag?.isAwaitingPermission == true)
         val holdingSettle = (ag?.isBackgroundWaiting() == true) ||
-            (ag?.hasArmedTimers == true)
+            (ag?.isSessionInFlight() == true)
         if (isBusy) {
             runningAgentKeys.add(queueKey)
+        } else if (ag?.attentionLabel == "error" && runningAgentKeys.remove(queueKey)) {
+            if (!isAppInForeground) {
+                notifyAgentSettledInBackground(hostId, ag)
+            }
         } else if (!holdingSettle && runningAgentKeys.remove(queueKey)) {
             if (!isAppInForeground && ag != null) {
                 notifyAgentSettledInBackground(hostId, ag)
@@ -3674,10 +3697,9 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                     ?: runCatching { core?.hostDetail(hostId) }.getOrNull()
                 val targetAgent = detail?.agents?.firstOrNull { it.agentId == agentId }
                 if (targetAgent != null && (
-                        targetAgent.isForegroundRunning() ||
-                            targetAgent.isAwaitingPermission ||
+                        targetAgent.isAwaitingPermission ||
                             targetAgent.isBackgroundWaiting() ||
-                            targetAgent.hasArmedTimers
+                            targetAgent.isSessionInFlight()
                         )
                 ) {
                     return@launch

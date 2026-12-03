@@ -9003,6 +9003,8 @@ data class AgentSummary (
     var `forkedAtSeq`: kotlin.ULong?
     , 
     var `acpAgentId`: kotlin.String?
+    , 
+    var `hasPendingAsyncWork`: kotlin.Boolean
     
 ){
     
@@ -9053,6 +9055,7 @@ public object FfiConverterTypeAgentSummary: FfiConverterRustBuffer<AgentSummary>
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalULong.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -9090,7 +9093,8 @@ public object FfiConverterTypeAgentSummary: FfiConverterRustBuffer<AgentSummary>
             FfiConverterOptionalString.allocationSize(value.`taskSummary`) +
             FfiConverterOptionalString.allocationSize(value.`forkedFromAgentId`) +
             FfiConverterOptionalULong.allocationSize(value.`forkedAtSeq`) +
-            FfiConverterOptionalString.allocationSize(value.`acpAgentId`)
+            FfiConverterOptionalString.allocationSize(value.`acpAgentId`) +
+            FfiConverterBoolean.allocationSize(value.`hasPendingAsyncWork`)
     )
 
     override fun write(value: AgentSummary, buf: ByteBuffer) {
@@ -9128,6 +9132,7 @@ public object FfiConverterTypeAgentSummary: FfiConverterRustBuffer<AgentSummary>
             FfiConverterOptionalString.write(value.`forkedFromAgentId`, buf)
             FfiConverterOptionalULong.write(value.`forkedAtSeq`, buf)
             FfiConverterOptionalString.write(value.`acpAgentId`, buf)
+            FfiConverterBoolean.write(value.`hasPendingAsyncWork`, buf)
     }
 }
 
@@ -9696,6 +9701,10 @@ data class FfiAgentCard (
     , 
     var `hasArmedTimers`: kotlin.Boolean
     , 
+    var `hasRunningSubagents`: kotlin.Boolean
+    , 
+    var `hasPendingAsyncWork`: kotlin.Boolean
+    , 
     var `isAwaitingPermission`: kotlin.Boolean
     , 
     var `parentAgentId`: kotlin.String?
@@ -9770,6 +9779,8 @@ public object FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard>
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
@@ -9809,6 +9820,8 @@ public object FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard>
             FfiConverterBoolean.allocationSize(value.`isRunning`) +
             FfiConverterBoolean.allocationSize(value.`hasBackgroundTasks`) +
             FfiConverterBoolean.allocationSize(value.`hasArmedTimers`) +
+            FfiConverterBoolean.allocationSize(value.`hasRunningSubagents`) +
+            FfiConverterBoolean.allocationSize(value.`hasPendingAsyncWork`) +
             FfiConverterBoolean.allocationSize(value.`isAwaitingPermission`) +
             FfiConverterOptionalString.allocationSize(value.`parentAgentId`) +
             FfiConverterOptionalString.allocationSize(value.`parentHostId`) +
@@ -9848,6 +9861,8 @@ public object FfiConverterTypeFfiAgentCard: FfiConverterRustBuffer<FfiAgentCard>
             FfiConverterBoolean.write(value.`isRunning`, buf)
             FfiConverterBoolean.write(value.`hasBackgroundTasks`, buf)
             FfiConverterBoolean.write(value.`hasArmedTimers`, buf)
+            FfiConverterBoolean.write(value.`hasRunningSubagents`, buf)
+            FfiConverterBoolean.write(value.`hasPendingAsyncWork`, buf)
             FfiConverterBoolean.write(value.`isAwaitingPermission`, buf)
             FfiConverterOptionalString.write(value.`parentAgentId`, buf)
             FfiConverterOptionalString.write(value.`parentHostId`, buf)

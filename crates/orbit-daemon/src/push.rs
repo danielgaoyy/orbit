@@ -564,6 +564,23 @@ impl PushManager {
                             );
                         }
                     }
+                    Ok(DaemonBroadcast::SessionSettled {
+                        agent_id,
+                        title,
+                        preview,
+                        ..
+                    }) => {
+                        let trimmed = title.trim();
+                        let effective_preview =
+                            preview.filter(|s| !s.trim().is_empty()).or_else(|| {
+                                (!trimmed.is_empty()).then(|| format!("Completed: {trimmed}"))
+                            });
+                        mgr.schedule_event_dispatch(
+                            PushEventKind::TurnCompleted,
+                            Some(agent_id),
+                            effective_preview,
+                        );
+                    }
                     Ok(DaemonBroadcast::AgentUpdated(summary)) => {
                         let prev = {
                             let mut states = mgr.agent_states.lock().await;
@@ -577,45 +594,22 @@ impl PushManager {
                             }
                             states.insert(summary.agent_id.clone(), summary.status.clone())
                         };
-                        match (prev, &summary.status) {
-                            (
-                                Some(
-                                    AgentStatus::Running { .. }
-                                    | AgentStatus::AutonomousWakeup { .. }
-                                    | AgentStatus::AwaitingPermission { .. },
-                                ),
-                                AgentStatus::Idle,
-                            ) => {
-                                let trimmed = summary.title.trim();
-                                let preview = if trimmed.is_empty() {
-                                    None
-                                } else {
-                                    Some(format!("Completed: {trimmed}"))
-                                };
-                                mgr.schedule_event_dispatch(
-                                    PushEventKind::TurnCompleted,
-                                    Some(summary.agent_id),
-                                    preview,
-                                );
-                            }
-                            (prev_st, AgentStatus::Error { message, .. })
-                                if !matches!(prev_st, Some(AgentStatus::Error { .. })) =>
-                            {
-                                let trimmed = summary.title.trim();
-                                let preview = if !trimmed.is_empty() {
-                                    Some(format!("Error in {trimmed}"))
-                                } else if !message.trim().is_empty() {
-                                    Some(message.trim().to_string())
-                                } else {
-                                    None
-                                };
-                                mgr.schedule_event_dispatch(
-                                    PushEventKind::AgentError,
-                                    Some(summary.agent_id),
-                                    preview,
-                                );
-                            }
-                            _ => {}
+                        if let AgentStatus::Error { message, .. } = &summary.status
+                            && !matches!(prev, Some(AgentStatus::Error { .. }))
+                        {
+                            let trimmed = summary.title.trim();
+                            let preview = if !trimmed.is_empty() {
+                                Some(format!("Error in {trimmed}"))
+                            } else if !message.trim().is_empty() {
+                                Some(message.trim().to_string())
+                            } else {
+                                None
+                            };
+                            mgr.schedule_event_dispatch(
+                                PushEventKind::AgentError,
+                                Some(summary.agent_id),
+                                preview,
+                            );
                         }
                     }
                     Ok(DaemonBroadcast::AgentDeleted(agent_id)) => {
@@ -2796,5 +2790,141 @@ mod tests {
         .expect("build apns");
         assert_eq!(req.headers()["apns-priority"], "10");
         assert_eq!(req.headers()["apns-push-type"], "alert");
+    }
+
+    #[tokio::test]
+    async fn broadcast_listener_dispatches_turn_completed_only_on_session_settled() {
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/v1/push",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let cap = Arc::clone(&cap_clone);
+                async move {
+                    cap.lock().await.push(body);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind push mock");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp_home =
+            std::env::temp_dir().join(format!("orbit-push-settled-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_home).expect("mkdir");
+        let store = Arc::new(OrbitStore::open_in_memory().expect("store"));
+        let orch = make_test_orchestrator(Arc::clone(&store), &tmp_home).await;
+        let mgr = PushManager::new_for_test(
+            Arc::clone(&store),
+            Arc::clone(&orch),
+            "host_push_settle".into(),
+            "test-host".into(),
+            true,
+        );
+        mgr.register_device(
+            "ios_1".into(),
+            PushPlatform::Apns,
+            "iPhone".into(),
+            "a1b2c3d4e5f60718293a4b5c6d7e8f90".into(),
+            false,
+            None,
+        )
+        .expect("reg");
+        mgr.update_preferences(
+            PushPreferences {
+                push_gateway_url: Some(format!("http://{addr}/v1/push")),
+                ..PushPreferences::default()
+            },
+            None,
+            false,
+        )
+        .expect("prefs");
+        let abort = mgr.spawn_broadcast_listener();
+        tokio::task::yield_now().await;
+
+        let now = Utc::now();
+        let make_ag = |status: AgentStatus| orbit_protocol::AgentSummary {
+            agent_id: "ag_top".into(),
+            workspace_id: "ws_1".into(),
+            cwd: "/repo".into(),
+            title: "Main Thread".into(),
+            provider: orbit_protocol::ProviderKind::ClaudeCode,
+            model: None,
+            effort: None,
+            fast_mode: false,
+            mode: orbit_protocol::SessionMode::Auto,
+            status,
+            parent_agent_id: None,
+            parent_host_id: None,
+            latest_seq: 2,
+            timeline_epoch: 1,
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            background: false,
+            auto_archive: false,
+            profile_id: None,
+            labels: std::collections::HashMap::new(),
+            attention: orbit_protocol::AttentionState::None,
+            last_activity_at: Some(now),
+            last_human_prompt_at: Some(now),
+            queued_prompts: vec![],
+            read_seq: 0,
+            is_pinned: false,
+            pinned_order: 0,
+            handle: None,
+            cluster_suggestion: None,
+            task_summary: None,
+            forked_from_agent_id: None,
+            forked_at_seq: None,
+            acp_agent_id: None,
+            has_pending_async_work: false,
+        };
+
+        // Raw Running -> Idle AgentUpdated (e.g. deferred while subagent runs or manual Stop) MUST NOT push!
+        let _ = orch
+            .broadcast_tx
+            .send(DaemonBroadcast::AgentUpdated(make_ag(
+                AgentStatus::Running {
+                    turn_id: "t1".into(),
+                },
+            )));
+        let _ = orch
+            .broadcast_tx
+            .send(DaemonBroadcast::AgentUpdated(make_ag(AgentStatus::Idle)));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            captured.lock().await.is_empty(),
+            "raw AgentUpdated(Running -> Idle) must not dispatch TurnCompleted push"
+        );
+
+        // Authoritative DaemonBroadcast::SessionSettled MUST dispatch TurnCompleted push once!
+        let _ = orch.broadcast_tx.send(DaemonBroadcast::SessionSettled {
+            agent_id: "ag_top".into(),
+            title: "Main Thread".into(),
+            workspace_id: "ws_1".into(),
+            preview: Some("All subtasks finished".into()),
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if !captured.lock().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            captured.lock().await.len(),
+            1,
+            "SessionSettled must dispatch exactly one TurnCompleted push"
+        );
+
+        abort.abort();
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp_home);
     }
 }

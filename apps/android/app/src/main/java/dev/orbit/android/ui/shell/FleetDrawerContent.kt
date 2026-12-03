@@ -65,8 +65,11 @@ import dev.orbit.android.store.OrbitFormatters
 import dev.orbit.android.store.OrbitSidebarProjectSort
 import dev.orbit.android.store.OrbitSidebarThreadFilter
 import dev.orbit.android.store.OrbitUiState
+import dev.orbit.android.store.isAsyncWorkRunning
 import dev.orbit.android.store.isBackgroundWaiting
 import dev.orbit.android.store.isForegroundRunning
+import dev.orbit.android.store.isSessionInFlight
+import dev.orbit.android.store.isTimerWaiting
 import dev.orbit.android.ui.theme.OrbitColors
 import dev.orbit.android.ui.theme.OrbitCompactDropdownMenu
 import dev.orbit.android.ui.theme.OrbitHapticTier
@@ -88,6 +91,7 @@ import uniffi.orbit_ffi_uniffi.FfiAgentCard
 import uniffi.orbit_ffi_uniffi.FfiConnectionState
 import uniffi.orbit_ffi_uniffi.FfiHostDetail
 import uniffi.orbit_ffi_uniffi.FfiProviderKind
+import uniffi.orbit_ffi_uniffi.FfiSidebarConversation
 import uniffi.orbit_ffi_uniffi.FfiSidebarProjectGroup
 import uniffi.orbit_ffi_uniffi.FfiWorkspaceSummary
 
@@ -549,23 +553,24 @@ fun FleetDrawerContent(
                                 val isSelected = !ui.isNewSessionMode &&
                                     !ui.showGlobalOverview &&
                                     agent.agentId == ui.selectedAgentId
+                                val rowUnread = effectiveDrawerConversationUnread(conv, isSelected)
                                 ConversationTreeRow(
                                     agent = agent,
                                     hostDetail = ui.hostDetail,
                                     selected = isSelected,
-                                    isUnread = conv.isUnread && !isSelected && !agent.isForegroundRunning(),
+                                    isUnread = rowUnread,
                                     isPinned = conv.isPinned,
                                     isWorktree = conv.isWorktree,
                                     showWorkspaceHint = true,
                                     indentStart = 12.dp,
                                     onSelect = { onSelectAgent(agent.agentId) },
                                     onTogglePin = { onTogglePinThread(hostId, agent.agentId) },
-                                    onMarkRead = if (conv.isUnread) {
+                                    onMarkRead = if (rowUnread) {
                                         { onMarkAgentRead(hostId, agent.agentId) }
                                     } else {
                                         null
                                     },
-                                    onMarkUnread = if (!conv.isUnread && !isSelected) {
+                                    onMarkUnread = if (!rowUnread && !isSelected) {
                                         { onMarkAgentUnread(hostId, agent.agentId) }
                                     } else {
                                         null
@@ -587,23 +592,24 @@ fun FleetDrawerContent(
                                 val isSelected = !ui.isNewSessionMode &&
                                     !ui.showGlobalOverview &&
                                     agent.agentId == ui.selectedAgentId
+                                val rowUnread = effectiveDrawerConversationUnread(conv, isSelected)
                                 ConversationTreeRow(
                                     agent = agent,
                                     hostDetail = ui.hostDetail,
                                     selected = isSelected,
-                                    isUnread = conv.isUnread && !isSelected && !agent.isForegroundRunning(),
+                                    isUnread = rowUnread,
                                     isPinned = true,
                                     isWorktree = conv.isWorktree,
                                     showWorkspaceHint = true,
                                     indentStart = 12.dp,
                                     onSelect = { onSelectAgent(agent.agentId) },
                                     onTogglePin = { onTogglePinThread(hostId, agent.agentId) },
-                                    onMarkRead = if (conv.isUnread) {
+                                    onMarkRead = if (rowUnread) {
                                         { onMarkAgentRead(hostId, agent.agentId) }
                                     } else {
                                         null
                                     },
-                                    onMarkUnread = if (!conv.isUnread && !isSelected) {
+                                    onMarkUnread = if (!rowUnread && !isSelected) {
                                         { onMarkAgentUnread(hostId, agent.agentId) }
                                     } else {
                                         null
@@ -832,23 +838,24 @@ fun FleetDrawerContent(
                                     val isSelected = !ui.isNewSessionMode &&
                                         !ui.showGlobalOverview &&
                                         agent.agentId == ui.selectedAgentId
+                                    val rowUnread = effectiveDrawerConversationUnread(conv, isSelected)
                                     ConversationTreeRow(
                                         agent = agent,
                                         hostDetail = ui.hostDetail,
                                         selected = isSelected,
-                                        isUnread = conv.isUnread && !isSelected && !agent.isForegroundRunning(),
+                                        isUnread = rowUnread,
                                         isPinned = conv.isPinned,
                                         isWorktree = conv.isWorktree,
                                         showWorkspaceHint = false,
                                         indentStart = 18.dp,
                                         onSelect = { onSelectAgent(agent.agentId) },
                                         onTogglePin = { onTogglePinThread(hostId, agent.agentId) },
-                                        onMarkRead = if (conv.isUnread) {
+                                        onMarkRead = if (rowUnread) {
                                             { onMarkAgentRead(hostId, agent.agentId) }
                                         } else {
                                             null
                                         },
-                                        onMarkUnread = if (!conv.isUnread && !isSelected) {
+                                        onMarkUnread = if (!rowUnread && !isSelected) {
                                             { onMarkAgentUnread(hostId, agent.agentId) }
                                         } else {
                                             null
@@ -1332,12 +1339,11 @@ private fun ProjectTreeHeaderRow(
     val composeHaptics = LocalHapticFeedback.current
     val reducedMotion = rememberReducedMotionEnabled()
     var menuExpanded by remember { mutableStateOf(false) }
-
     val collapsedHasApproval = isCollapsed && group.conversations.any { it.agent.isAwaitingPermission }
     val collapsedHasRunning = isCollapsed && !collapsedHasApproval &&
-        group.conversations.any { it.agent.isForegroundRunning() }
+        group.conversations.any { it.agent.isForegroundRunning() || it.agent.isAsyncWorkRunning() }
     val collapsedHasUnread = isCollapsed && !collapsedHasApproval && !collapsedHasRunning &&
-        group.conversations.any { it.isUnread }
+        group.conversations.any { effectiveDrawerConversationUnread(it, isSelected = false) }
 
     Box(modifier = Modifier.padding(horizontal = OrbitSpacing.sm, vertical = 1.dp)) {
         Row(
@@ -1567,13 +1573,25 @@ private fun ProjectTreeHeaderRow(
     }
 }
 
+private fun effectiveDrawerConversationUnread(
+    conv: FfiSidebarConversation,
+    isSelected: Boolean,
+): Boolean {
+    val agent = conv.agent
+    if (isSelected || agent.isForegroundRunning() || agent.isAwaitingPermission) return false
+    if (agent.attentionLabel == "manual_unread" || agent.attentionLabel == "error") return true
+    if (agent.isSessionInFlight()) return false
+    return conv.isUnread
+}
+
 /**
  * Strict 2-line Sidebar conversation row (`H-01`):
  * - `minHeight = 40.dp`
  * - Line 1 (14sp Medium): single-line title + compact trailing elapsed meta (12sp muted, tabular-nums)
  * - Line 2 (12sp): `[OrbitProviderIcon 11.dp][Model][Effort]` + optional `· [Status]` / `· [Workspace]`
- * - Left 5-state status gutter: Awaiting Permission (warning) > Foreground Running (compact spinner) >
- *   Unread (7dp blue dot) > Armed Timer / Background Waiting (clock) > Worktree (branch) > empty (zero idle gray dots).
+ * - Left status gutter priority: Awaiting Permission (warning) > Error (danger dot) >
+ *   Foreground / Async Running (compact spinner) > Manual Unread (7dp blue dot) >
+ *   Armed Timer (clock) > Unread (7dp blue dot) > Worktree (branch) > empty (zero idle gray dots).
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -1619,16 +1637,19 @@ private fun ConversationTreeRow(
     }
 
     val hasWorktree = isWorktree || !agent.worktreeBranch.isNullOrBlank()
-    val hasArmedTimerOrWaiting = agent.isBackgroundWaiting() || agent.hasArmedTimers
+    val showSpinner = agent.isForegroundRunning() || agent.isAsyncWorkRunning()
+    val isManualUnread = isUnread && agent.attentionLabel == "manual_unread"
+    val showTimerGlyph = agent.isTimerWaiting()
     val gutterOccupiedByStatus = agent.isAwaitingPermission ||
-        agent.isForegroundRunning() ||
+        isAgentStatusError(agent) ||
+        showSpinner ||
         isUnread ||
-        hasArmedTimerOrWaiting
+        showTimerGlyph
 
     val statusText: String? = when {
         agent.isAwaitingPermission -> stringResource(R.string.wave1_shell_sidebar_status_approval)
-        agent.isForegroundRunning() -> stringResource(R.string.wave1_shell_sidebar_status_running)
         isAgentStatusError(agent) -> stringResource(R.string.wave1_shell_sidebar_status_error)
+        showSpinner -> stringResource(R.string.wave1_shell_sidebar_status_running)
         isAgentStatusStopped(agent) -> stringResource(R.string.wave1_shell_sidebar_status_stopped)
         else -> null
     }
@@ -1679,7 +1700,15 @@ private fun ConversationTreeRow(
                             size = 13.dp,
                         )
                     }
-                    agent.isForegroundRunning() -> {
+                    isAgentStatusError(agent) -> {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(colors.dangerRemoved),
+                        )
+                    }
+                    showSpinner -> {
                         if (reducedMotion) {
                             Box(
                                 modifier = Modifier
@@ -1695,7 +1724,7 @@ private fun ConversationTreeRow(
                             )
                         }
                     }
-                    isUnread -> {
+                    isManualUnread -> {
                         Box(
                             modifier = Modifier
                                 .size(7.dp)
@@ -1703,12 +1732,20 @@ private fun ConversationTreeRow(
                                 .background(colors.info),
                         )
                     }
-                    hasArmedTimerOrWaiting -> {
+                    showTimerGlyph -> {
                         OrbitLucideIcon(
                             iconRes = OrbitLucideIcons.AlarmClock,
                             contentDescription = null,
                             tint = colors.fgMuted,
                             size = 12.dp,
+                        )
+                    }
+                    isUnread -> {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(colors.info),
                         )
                     }
                     hasWorktree -> {

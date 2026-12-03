@@ -58,8 +58,10 @@ import dev.orbit.android.R
 import dev.orbit.android.store.OrbitAndroidStore
 import dev.orbit.android.store.OrbitFormatters
 import dev.orbit.android.store.OrbitScopedOutcome
+import dev.orbit.android.store.isAsyncWorkRunning
 import dev.orbit.android.store.isBackgroundWaiting
 import dev.orbit.android.store.isForegroundRunning
+import dev.orbit.android.store.isTimerWaiting
 import dev.orbit.android.store.updateWorkspaceBoardCas
 import dev.orbit.android.ui.stage.MarkdownBlocks
 import dev.orbit.android.ui.theme.OrbitGroupedInsetCard
@@ -1046,7 +1048,7 @@ fun WorkspaceBoardSheet(
                                         val isCurrent = peer.agentId == selectedAgentId
                                         val statusDot = when {
                                             peer.isAwaitingPermission -> colors.warning
-                                            peer.isForegroundRunning() -> colors.directAdded
+                                            peer.isForegroundRunning() || peer.isAsyncWorkRunning() -> colors.directAdded
                                             else -> colors.fgMuted
                                         }
                                         Row(
@@ -1117,12 +1119,12 @@ fun WorkspaceBoardSheet(
                                                 }
                                             }
                                             when {
-                                                peer.isForegroundRunning() -> CircularProgressIndicator(
+                                                peer.isForegroundRunning() || peer.isAsyncWorkRunning() -> CircularProgressIndicator(
                                                     modifier = Modifier.size(12.dp),
                                                     strokeWidth = 1.6.dp,
                                                     color = colors.primary,
                                                 )
-                                                peer.isBackgroundWaiting() || peer.hasArmedTimers -> OrbitLucideIcon(
+                                                peer.isTimerWaiting() -> OrbitLucideIcon(
                                                     iconRes = OrbitLucideIcons.Clock,
                                                     contentDescription = null,
                                                     tint = colors.fgMuted,

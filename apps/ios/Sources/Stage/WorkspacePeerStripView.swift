@@ -285,9 +285,17 @@ struct WorkspacePeerStripView: View {
                     Circle()
                         .fill(palette.warning)
                         .frame(width: 6, height: 6)
-                } else if peer.isForegroundRunning {
+                } else if peer.isForegroundRunning || peer.isAsyncWorkRunning {
                     OrbitSpinnerRingView(color: isActive ? palette.primary : palette.fgSecondary, size: 11)
-                } else if peer.isUnread && !isActive {
+                } else if peer.attentionLabel == "manual_unread" && !isActive {
+                    Circle()
+                        .fill(palette.accentSky)
+                        .frame(width: 5.5, height: 5.5)
+                } else if peer.isTimerWaiting {
+                    Image(systemName: "timer")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(palette.fgMuted)
+                } else if peer.isUnread && !isActive && !peer.isSessionInFlight {
                     Circle()
                         .fill(palette.accentSky)
                         .frame(width: 5.5, height: 5.5)

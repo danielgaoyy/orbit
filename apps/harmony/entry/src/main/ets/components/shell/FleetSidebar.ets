@@ -35,8 +35,11 @@ import {
 } from '../common/OrbitCommonControls';
 import {
   OrbitAgentListItem,
-  isAgentTimerOrBackgroundWaiting,
+  isAgentAsyncWorkRunning,
+  isAgentTimerOnlyWaiting,
+  isSidebarConversationEffectiveUnread,
   mapAgentCardToListStatus,
+  mapAgentCardToSidebarRowStatus,
   resolveAgentEffortDisplay,
   resolveAgentFallbackLabel,
   resolveCompactAgentModelLabel
@@ -106,12 +109,11 @@ struct OrbitSidebarProjectRow {
         ag.archived_at_rfc3339 !== undefined &&
         ag.archived_at_rfc3339 !== null &&
         ag.archived_at_rfc3339.length > 0;
-      const isTimerOrBgWaiting = isAgentTimerOrBackgroundWaiting(ag);
       if (
         !archived &&
         (mapAgentCardToListStatus(ag) === 'running' ||
           ag.is_awaiting_permission ||
-          (!isTimerOrBgWaiting && ag.has_running_subagents === true))
+          isAgentAsyncWorkRunning(ag))
       ) {
         runningCount += 1;
       }
@@ -281,11 +283,7 @@ struct OrbitSidebarProjectRow {
     const list = this.projectGroup.conversations;
     for (let i = 0; i < list.length; i++) {
       const ag = list[i].agent;
-      const isTimerOrBgWaiting = isAgentTimerOrBackgroundWaiting(ag);
-      if (
-        mapAgentCardToListStatus(ag) === 'running' ||
-        (!isTimerOrBgWaiting && ag.has_running_subagents === true)
-      ) {
+      if (mapAgentCardToListStatus(ag) === 'running' || isAgentAsyncWorkRunning(ag)) {
         return true;
       }
     }
@@ -298,7 +296,7 @@ struct OrbitSidebarProjectRow {
     }
     const list = this.projectGroup.conversations;
     for (let i = 0; i < list.length; i++) {
-      if (list[i].is_unread) {
+      if (isSidebarConversationEffectiveUnread(list[i].agent, list[i].is_unread, false)) {
         return true;
       }
     }
@@ -316,7 +314,7 @@ struct OrbitSidebarProjectRow {
     }
     const list = this.projectGroup.conversations;
     for (let i = 0; i < list.length; i++) {
-      if (isAgentTimerOrBackgroundWaiting(list[i].agent)) {
+      if (isAgentTimerOnlyWaiting(list[i].agent)) {
         return true;
       }
     }
@@ -558,7 +556,7 @@ struct OrbitSidebarConversationRow {
             this.store.togglePinThread(this.conv.host_id, this.conv.agent.agent_id);
           })
 
-        if (this.conv.is_unread) {
+        if (this.isRowUnread()) {
           MenuItem(() => {
             this.renderMenuAction({
               icon: $r('app.media.ic_lucide_circle_check'),
@@ -657,6 +655,23 @@ struct OrbitSidebarConversationRow {
     .attributeModifier(orbitCompactMenu(this.store.palette, OrbitTokens.MENU_WIDTH_STANDARD))
   }
 
+  private isRowSelected(): boolean {
+    return (
+      !this.store.isNewSessionDraft &&
+      !this.store.showPersonalAgentSetup &&
+      this.store.selectedHostId === this.conv.host_id &&
+      this.store.selectedAgentId === this.conv.agent.agent_id
+    );
+  }
+
+  private isRowUnread(): boolean {
+    return isSidebarConversationEffectiveUnread(
+      this.conv.agent,
+      this.conv.is_unread,
+      this.isRowSelected()
+    );
+  }
+
   build() {
     Row() {
       OrbitAgentListItem({
@@ -664,7 +679,7 @@ struct OrbitSidebarConversationRow {
         leadingMode: 'signal',
         showStatusText: false,
         title: this.resolveConversationTitle(),
-        status: mapAgentCardToListStatus(this.conv.agent),
+        status: mapAgentCardToSidebarRowStatus(this.conv.agent),
         avatarSeedKey: this.conv.agent.agent_id,
         provider: this.conv.agent.provider,
         modelLabel: this.resolveConversationModel(),
@@ -672,13 +687,11 @@ struct OrbitSidebarConversationRow {
         agentLabel: resolveAgentFallbackLabel(this.conv.agent),
         secondaryMeta: this.showWorkspaceHint ? basenameOfPath(this.conv.agent.cwd) : '',
         titleTrailingText: this.resolveConversationRelativeTime(),
-        isUnread: this.conv.is_unread,
-        hasArmedTimers: isAgentTimerOrBackgroundWaiting(this.conv.agent),
+        isUnread: this.isRowUnread(),
+        isManualUnread: this.conv.agent.attention === 'manual_unread',
+        hasArmedTimers: isAgentTimerOnlyWaiting(this.conv.agent),
         isWorktree: this.conv.is_worktree,
-        isSelected: !this.store.isNewSessionDraft &&
-          !this.store.showPersonalAgentSetup &&
-          this.store.selectedHostId === this.conv.host_id &&
-          this.store.selectedAgentId === this.conv.agent.agent_id,
+        isSelected: this.isRowSelected(),
         onItemClick: () => {
           if (this.showSessionContextMenu || this.store.shellStore.shouldSuppressSidebarTap()) {
             return;

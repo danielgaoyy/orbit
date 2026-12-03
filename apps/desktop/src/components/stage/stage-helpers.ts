@@ -440,6 +440,7 @@ export function createHostAgentSelector(hostId: string | null, agentId: string |
       Boolean(prev.has_background_tasks) === Boolean(next.has_background_tasks) &&
       Boolean(prev.has_armed_timers) === Boolean(next.has_armed_timers) &&
       Boolean(prev.has_running_subagents) === Boolean(next.has_running_subagents) &&
+      Boolean(prev.has_pending_async_work) === Boolean(next.has_pending_async_work) &&
       prev.model === next.model &&
       prev.effort === next.effort &&
       prev.worktree_branch === next.worktree_branch &&

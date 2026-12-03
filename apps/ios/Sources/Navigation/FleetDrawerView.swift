@@ -298,7 +298,7 @@ struct FleetDrawerView: View {
         } message: {
             if let proj = confirmRemoveProject {
                 let activeCount = proj.conversations.filter {
-                    $0.agent.isForegroundRunning || $0.agent.isAwaitingPermission
+                    $0.agent.isSessionInFlight || $0.agent.isAwaitingPermission
                 }.count
                 if activeCount > 0 {
                     Text(OrbitL10n.fmt("Remove \"%@\" from Orbit? %d active sessions are still running. Files on disk are untouched.", proj.name, activeCount))
@@ -1025,12 +1025,17 @@ struct FleetDrawerView: View {
             .buttonStyle(.plain)
 
             let hasAwaitingPermission = workspace.conversations.contains { $0.agent.isAwaitingPermission }
-            let hasForegroundRunning = workspace.conversations.contains { $0.agent.isForegroundRunning }
+            let hasForegroundRunning = workspace.conversations.contains { $0.agent.isForegroundRunning || $0.agent.isAsyncWorkRunning }
+            let hasUnreadSettled = workspace.conversations.contains {
+                $0.agent.attentionLabel == "manual_unread"
+                    || $0.agent.attentionLabel == "error"
+                    || ($0.isUnread && !$0.agent.isSessionInFlight)
+            }
             if hasAwaitingPermission || workspace.hasConflict {
                 Circle().fill(palette.warning).frame(width: 6, height: 6)
             } else if hasForegroundRunning {
                 OrbitSpinnerRingView(color: palette.fgSecondary, size: 11)
-            } else if workspace.unreadCount > 0 {
+            } else if hasUnreadSettled {
                 Circle().fill(palette.accentSky).frame(width: 5.5, height: 5.5)
             }
 
@@ -1266,11 +1271,15 @@ struct FleetDrawerView: View {
         let conversations = project.conversations
         let extraDirs = Array(project.directories.dropFirst())
         let hasCollapsedApproval = isCollapsed && conversations.contains { $0.agent.isAwaitingPermission }
-        let hasCollapsedRunning = isCollapsed && !hasCollapsedApproval && conversations.contains { $0.agent.isForegroundRunning }
+        let hasCollapsedRunning = isCollapsed && !hasCollapsedApproval && conversations.contains { $0.agent.isForegroundRunning || $0.agent.isAsyncWorkRunning }
         let hasCollapsedUnread = isCollapsed
             && !hasCollapsedApproval
             && !hasCollapsedRunning
-            && conversations.contains { $0.isUnread }
+            && conversations.contains {
+                $0.agent.attentionLabel == "manual_unread"
+                    || $0.agent.attentionLabel == "error"
+                    || ($0.isUnread && !$0.agent.isSessionInFlight)
+            }
         let isActiveDraft = store.isDraftNewSession && project.directories.contains {
             OrbitFormatters.arePathsEquivalent($0, store.activeCwd)
         }
@@ -1676,12 +1685,18 @@ struct FleetDrawerView: View {
         let isWorktree = conv.isWorktree
         let isSelected = !store.isDraftNewSession && store.selectedHostId == hostId && store.selectedAgentId == agent.agentId
         let isPinned = conv.isPinned || store.isThreadPinned(hostId: hostId, agentId: agent.agentId)
-        let isUnread = conv.isUnread && !isSelected && !agent.isForegroundRunning
+        let preserveAttentionUnread =
+            agent.attentionLabel == "manual_unread" || agent.attentionLabel == "error"
+        let isUnread = !isSelected
+            && !agent.isForegroundRunning
+            && !agent.isAwaitingPermission
+            && (preserveAttentionUnread || (!agent.isSessionInFlight && conv.isUnread))
         let titleWeight: Font.Weight = (isSelected || isUnread) ? .semibold : .medium
         let titleColor = (isSelected || isUnread) ? palette.fgPrimary : mutedRowForeground
-        let rightLabel = agent.isForegroundRunning
-            ? "now"
-            : OrbitFormatters.relativeUpdatedTime(rfc3339: agent.updatedAtRfc3339)
+        let rightLabel = trailingTag
+            ?? ((agent.isForegroundRunning || agent.isAsyncWorkRunning)
+                ? "now"
+                : OrbitFormatters.relativeUpdatedTime(rfc3339: agent.updatedAtRfc3339))
         let catalogs = store.detail(forHostId: hostId)?.providerCatalogs ?? []
         let modelLabel = OrbitFormatters.compactAgentModelLabel(agent: agent, catalogs: catalogs)
         let effortLabel = agent.effort.map(OrbitFormatters.compactEffortLabel)
@@ -1701,7 +1716,7 @@ struct FleetDrawerView: View {
         let avatarStatusDot: Color? = {
             if agent.isAwaitingPermission { return palette.warning }
             if statusBadge?.isDanger == true { return palette.danger }
-            if agent.isForegroundRunning { return palette.direct }
+            if agent.isForegroundRunning || agent.isAsyncWorkRunning { return palette.direct }
             if isUnread { return palette.accentSky }
             return nil
         }()
@@ -1982,21 +1997,29 @@ struct FleetDrawerView: View {
 
     @ViewBuilder
     private func sessionStatusGutter(agent: FfiAgentCard, isUnread: Bool, isWorktree: Bool) -> some View {
-        // Strict 4-state status gutter: Awaiting Permission (warning) > Foreground Running (spinner) > Unread (7pt blue dot, zero idle gray dot)
+        // Strict status gutter priority: Awaiting Permission > Error > Foreground/Async Running (spinner) > Manual Unread > Armed Timer > Unread > Worktree
         if agent.isAwaitingPermission {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(palette.warning)
-        } else if agent.isForegroundRunning {
+        } else if agent.statusLabel == "Error" {
+            Circle()
+                .fill(palette.danger)
+                .frame(width: 7, height: 7)
+        } else if agent.isForegroundRunning || agent.isAsyncWorkRunning {
             OrbitSpinnerRingView(color: palette.fgSecondary, size: 12.5)
+        } else if isUnread && agent.attentionLabel == "manual_unread" {
+            Circle()
+                .fill(palette.accentSky)
+                .frame(width: 7, height: 7)
+        } else if agent.isTimerWaiting {
+            Image(systemName: "alarm")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(palette.fgMuted.opacity(0.8))
         } else if isUnread {
             Circle()
                 .fill(palette.accentSky)
                 .frame(width: 7, height: 7)
-        } else if agent.hasArmedTimers || agent.isBackgroundWaiting {
-            Image(systemName: "alarm")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(palette.fgMuted.opacity(0.8))
         } else if isWorktree {
             Image(systemName: "arrow.triangle.branch")
                 .font(.system(size: 11, weight: .medium))

@@ -154,10 +154,12 @@ export interface AgentCardDto {
   has_background_tasks?: boolean;
   has_armed_timers?: boolean;
   has_running_subagents?: boolean;
+  has_pending_async_work?: boolean;
   is_awaiting_permission: boolean;
   parent_agent_id: string | null;
   parent_host_id?: string | null;
   acp_agent_id?: string | null;
+  attention?: string;
   archived_at_rfc3339?: string | null;
   labels?: Record<string, string>;
   handle?: string | null;

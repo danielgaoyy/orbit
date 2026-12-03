@@ -3586,13 +3586,18 @@ async fn run_client_session_loop(
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 };
                 let maybe_msg = match bcast {
-                    DaemonBroadcast::AgentUpdated(agent) => {
+                    DaemonBroadcast::AgentUpdated(mut agent) => {
                         if is_agent_visible_to_session(&auth, session_scope.as_ref(), &agent) {
+                            if !agent.has_pending_async_work {
+                                agent.has_pending_async_work =
+                                    runtime.orchestrator.cached_has_pending_async_work(&agent);
+                            }
                             Some(WireMessage::AgentUpdated { agent })
                         } else {
                             None
                         }
                     }
+                    DaemonBroadcast::SessionSettled { .. } => None,
                     DaemonBroadcast::PendingPermissionsChanged(mut permissions) => {
                         if auth.is_mesh_token() || session_scope.is_some() {
                             permissions.retain(|p| {
@@ -6556,6 +6561,10 @@ async fn handle_wire_rpc(
                     agents
                         .retain(|ag| is_agent_visible_to_session(auth, session_scope.as_ref(), ag));
                 }
+                let agents = runtime
+                    .orchestrator
+                    .enrich_agent_summaries_async_work(agents)
+                    .await;
                 Some(WireMessage::AgentsSnapshot { request_id, agents })
             }
             Err(e) => Some(rpc_err(request_id, "store_error", e)),
@@ -14842,6 +14851,7 @@ mod self_upgrade_tests {
             forked_from_agent_id: None,
             forked_at_seq: None,
             acp_agent_id: None,
+            has_pending_async_work: false,
         };
 
         runtime
@@ -15277,6 +15287,7 @@ mod self_upgrade_tests {
             title: "R38-05".into(),
             provider: orbit_protocol::ProviderKind::Acp,
             acp_agent_id: None,
+            has_pending_async_work: false,
             model: None,
             effort: None,
             fast_mode: false,

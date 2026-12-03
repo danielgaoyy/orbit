@@ -1,8 +1,21 @@
 import type { AgentCardView } from "./orbit-ipc.ts";
 
+function isLegacyTimerWaitingLabel(lbl: string): boolean {
+  return /^waiting\b.*\btimers?\b/i.test(lbl);
+}
+
+function isLegacyAnyWaitingLabel(lbl: string): boolean {
+  return (
+    /^waiting\b/i.test(lbl) ||
+    /^running\s*\(.*background task/i.test(lbl) ||
+    /^background task$/i.test(lbl)
+  );
+}
+
 /**
- * Returns true when an agent's foreground turn has finished and it is only keeping track of
- * asynchronous background tasks (e.g. a dev server or long-running build).
+ * Returns true when an agent's foreground turn has finished and it is actively waiting on
+ * non-timer asynchronous background tasks (e.g. a running build or test command).
+ * Timer-only waits (`waiting:1 timer`) return `false` here and are reported by `isAgentTimerWaiting`.
  * Includes a legacy fallback for older remote daemons that don't yet emit `has_background_tasks`.
  */
 export function isAgentBackgroundWaiting(
@@ -12,12 +25,8 @@ export function isAgentBackgroundWaiting(
   if (typeof agent.has_background_tasks === "boolean") {
     return agent.has_background_tasks;
   }
-  const lbl = agent.status_label.trim();
-  return (
-    /^waiting\b/i.test(lbl) ||
-    /^running\s*\(.*background task/i.test(lbl) ||
-    /^background task$/i.test(lbl)
-  );
+  const lbl = (agent.status_label ?? "").trim();
+  return isLegacyAnyWaitingLabel(lbl) && !isLegacyTimerWaitingLabel(lbl);
 }
 
 /**
@@ -31,7 +40,9 @@ export function isAgentForegroundRunning(
     | undefined,
 ): boolean {
   if (!agent) return false;
-  return Boolean(agent.is_running) && !isAgentBackgroundWaiting(agent);
+  if (!agent.is_running) return false;
+  if (isAgentBackgroundWaiting(agent)) return false;
+  return !isLegacyAnyWaitingLabel((agent.status_label ?? "").trim());
 }
 
 export type PromptDispatchMode =
@@ -109,5 +120,65 @@ export function isAgentTimerWaiting(
   if (typeof agent.has_armed_timers === "boolean") {
     return agent.has_armed_timers;
   }
-  return isAgentBackgroundWaiting(agent);
+  return isLegacyTimerWaitingLabel((agent.status_label ?? "").trim());
+}
+
+/**
+ * Returns true when an agent has active non-timer asynchronous work in flight (running subagents,
+ * blocking background command tasks, cross-host finish subscriptions, active Goal verification,
+ * or the daemon's post-subagent handoff grace window) and should display an active spinner.
+ */
+export function isAgentAsyncWorkRunning(
+  agent:
+    | (Pick<AgentCardView, "has_background_tasks" | "status_label"> &
+        Partial<
+          Pick<
+            AgentCardView,
+            "is_running" | "has_armed_timers" | "has_running_subagents" | "has_pending_async_work"
+          >
+        >)
+    | null
+    | undefined,
+  extraHasRunningSubagents = false,
+): boolean {
+  if (!agent) return false;
+  const timerWaiting = isAgentTimerWaiting(agent);
+  const bgWaiting = isAgentBackgroundWaiting(agent);
+  const runningSubagents = extraHasRunningSubagents || Boolean(agent.has_running_subagents);
+  if (runningSubagents) {
+    return true;
+  }
+  if (bgWaiting && !timerWaiting) {
+    return true;
+  }
+  return Boolean(agent.has_pending_async_work) && !timerWaiting;
+}
+
+/**
+ * Returns true while a session is logically still in flight and has NOT settled yet — covering
+ * foreground turns, running subagents, background command tasks, armed timers, active goals,
+ * cross-host finish subscriptions, and the handoff coalescing grace window.
+ */
+export function isAgentSessionInFlight(
+  agent:
+    | (Pick<AgentCardView, "is_running" | "has_background_tasks" | "status_label"> &
+        Partial<
+          Pick<
+            AgentCardView,
+            "has_armed_timers" | "has_running_subagents" | "has_pending_async_work"
+          >
+        >)
+    | null
+    | undefined,
+  extraHasRunningSubagents = false,
+): boolean {
+  if (!agent) return false;
+  return (
+    isAgentForegroundRunning(agent) ||
+    extraHasRunningSubagents ||
+    Boolean(agent.has_running_subagents) ||
+    isAgentBackgroundWaiting(agent) ||
+    isAgentTimerWaiting(agent) ||
+    Boolean(agent.has_pending_async_work)
+  );
 }

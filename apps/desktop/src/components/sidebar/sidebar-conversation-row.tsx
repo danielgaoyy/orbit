@@ -3,8 +3,8 @@ import { Archive, MoreHorizontal } from "lucide-react";
 import {
   type AgentCardView,
   type HostCardView,
+  isAgentAsyncWorkRunning,
   isAgentForegroundRunning,
-  isAgentTimerWaiting,
   isGenericHarnessHandle,
 } from "@/lib/orbit-ipc";
 import { useImeCompositionGuard } from "@/lib/ime";
@@ -27,10 +27,21 @@ const DRAFT_BADGE_CLASS = "text-ink-muted text-[11px] font-medium leading-none";
 export function canQuickArchiveThread(
   agent: Pick<
     AgentCardView,
-    "is_running" | "has_background_tasks" | "status_label" | "is_awaiting_permission"
+    | "is_running"
+    | "has_background_tasks"
+    | "has_armed_timers"
+    | "has_running_subagents"
+    | "has_pending_async_work"
+    | "status_label"
+    | "is_awaiting_permission"
   >,
+  hasRunningSubagents = false,
 ): boolean {
-  return !isAgentForegroundRunning(agent) && !agent.is_awaiting_permission;
+  return (
+    !isAgentForegroundRunning(agent) &&
+    !isAgentAsyncWorkRunning(agent, hasRunningSubagents) &&
+    !agent.is_awaiting_permission
+  );
 }
 
 export interface SidebarConversationRowProps {
@@ -169,6 +180,8 @@ function areSidebarConversationRowPropsEqual(
       prev.agent.has_background_tasks !== next.agent.has_background_tasks ||
       prev.agent.has_armed_timers !== next.agent.has_armed_timers ||
       prev.agent.has_running_subagents !== next.agent.has_running_subagents ||
+      prev.agent.has_pending_async_work !== next.agent.has_pending_async_work ||
+      prev.agent.attention !== next.agent.attention ||
       prev.agent.updated_at_rfc3339 !== next.agent.updated_at_rfc3339 ||
       prev.agent.task_summary !== next.agent.task_summary ||
       prev.agent.worktree_branch !== next.agent.worktree_branch)
@@ -226,9 +239,8 @@ export const SidebarConversationRow = memo(function SidebarConversationRow({
   const { t } = useI18n();
 
   const isForegroundRunning = isAgentForegroundRunning(agent);
-  const isTimerWaiting = isAgentTimerWaiting(agent);
-  const isRunning = isForegroundRunning || (!isTimerWaiting && hasRunningSubagents);
-  const allowQuickArchive = canQuickArchiveThread(agent);
+  const isRunning = isForegroundRunning || isAgentAsyncWorkRunning(agent, hasRunningSubagents);
+  const allowQuickArchive = canQuickArchiveThread(agent, hasRunningSubagents);
   const hasUnsentDraft = useHasThreadDraft(threadKey, !selected);
 
   useEffect(() => {

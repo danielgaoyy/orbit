@@ -1595,7 +1595,13 @@ public final class OrbitIosStore: ObservableObject {
 
     public func isThreadUnread(hostId: String, agent: FfiAgentCard) -> Bool {
         let isSelected = selectedHostId == hostId && selectedAgentId == agent.agentId && !isDraftNewSession
-        if isSelected || agent.isForegroundRunning {
+        if isSelected || agent.isForegroundRunning || agent.isAwaitingPermission {
+            return false
+        }
+        if agent.attentionLabel == "manual_unread" || agent.attentionLabel == "error" {
+            return true
+        }
+        if agent.isSessionInFlight {
             return false
         }
         if let conv = sidebarView?.pinnedConversations.first(where: {
@@ -2603,6 +2609,8 @@ public final class OrbitIosStore: ObservableObject {
             isRunning: true,
             hasBackgroundTasks: false,
             hasArmedTimers: false,
+            hasRunningSubagents: false,
+            hasPendingAsyncWork: false,
             isAwaitingPermission: false,
             parentAgentId: nil,
             parentHostId: nil,
@@ -8109,5 +8117,27 @@ public extension FfiAgentCard {
     /// True ONLY when a foreground turn or active autonomous wakeup is executing.
     var isForegroundRunning: Bool {
         isRunning && !isBackgroundWaiting
+    }
+
+    /// True when the agent has an armed timer/schedule while not running in the foreground.
+    var isTimerWaiting: Bool {
+        !isForegroundRunning && hasArmedTimers
+    }
+
+    /// True when the agent has active non-timer asynchronous work (running subagents, blocking
+    /// background command tasks, cross-host finish subscriptions, active goals, or handoff grace).
+    var isAsyncWorkRunning: Bool {
+        if hasRunningSubagents { return true }
+        if hasBackgroundTasks && !hasArmedTimers { return true }
+        return hasPendingAsyncWork && !hasArmedTimers
+    }
+
+    /// True while the session has not yet settled (foreground or any async work / timer).
+    var isSessionInFlight: Bool {
+        isForegroundRunning
+            || hasRunningSubagents
+            || hasBackgroundTasks
+            || hasArmedTimers
+            || hasPendingAsyncWork
     }
 }

@@ -420,7 +420,7 @@ class OrbitReducersTest {
             turns = emptyList(),
             pendingPermissions = emptyList(),
             pendingQuestions = emptyList(),
-            timeline = emptyList(),
+            sessionTurnDiffs = emptyList(),
             insights = FfiSessionInsights(emptyList(), emptyList(), emptyList(), emptyList()),
             latestSeq = 10uL,
         )

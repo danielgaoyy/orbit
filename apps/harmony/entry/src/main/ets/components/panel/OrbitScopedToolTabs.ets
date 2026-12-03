@@ -121,7 +121,7 @@ export struct OrbitScopedSideQuestionTabView {
         .layoutWeight(1)
 
         if (this.sideState.streaming) {
-          Button('Stop', { type: ButtonType.Capsule, stateEffect: true })
+          Button($r('app.string.action_stop'), { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft))
             .height(28)
             .padding({ left: 10, right: 10 })
@@ -134,7 +134,7 @@ export struct OrbitScopedSideQuestionTabView {
           this.sideState.entries.length > 0 &&
           this.store.hostSupportsRichSideSessions(this.tab.hostId)
         ) {
-          Button('Promote', { type: ButtonType.Capsule, stateEffect: true })
+          Button($r('app.string.sideQuestion_promoteAction'), { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface))
             .height(28)
             .padding({ left: 10, right: 10 })
@@ -221,7 +221,7 @@ export struct OrbitScopedSideQuestionTabView {
                     if (entry.streaming && entry.answer.length === 0) {
                       Row({ space: OrbitTokens.SPACE_XS }) {
                         OrbitSpinner({ spinnerSize: 12, tone: 'secondary' })
-                        Text('Thinking…')
+                        Text($r('app.string.sideQuestion_thinkingLabel'))
                           .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
                       }
                     } else {
@@ -242,7 +242,7 @@ export struct OrbitScopedSideQuestionTabView {
                     Text(entry.writeBlocks.join(' · '))
                       .attributeModifier(orbitTextMeta(this.store.palette.statusWarning))
                       .width('100%')
-                    Button('Promote to Session to Edit', { type: ButtonType.Capsule, stateEffect: true })
+                    Button($r('app.string.sideQuestion_promoteToEdit'), { type: ButtonType.Capsule, stateEffect: true })
                       .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.listCard))
                       .height(26)
                       .padding({ left: 10, right: 10 })
@@ -258,7 +258,7 @@ export struct OrbitScopedSideQuestionTabView {
                 }
 
                 if (entry.cancelled) {
-                  Text('Stopped')
+                  Text($r('app.string.sideQuestion_stoppedLabel'))
                     .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
                     .width('100%')
                 }

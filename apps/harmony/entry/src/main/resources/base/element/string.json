@@ -3997,6 +3997,22 @@
       "value": "Estimated Cost"
     },
     {
+      "name": "sideQuestion_promoteAction",
+      "value": "Promote"
+    },
+    {
+      "name": "sideQuestion_promoteToEdit",
+      "value": "Promote to session to edit"
+    },
+    {
+      "name": "sideQuestion_stoppedLabel",
+      "value": "Stopped"
+    },
+    {
+      "name": "sideQuestion_thinkingLabel",
+      "value": "Thinking…"
+    },
+    {
       "name": "side_panel_launchpad_subtitle",
       "value": "Each conversation remembers its own open tabs independently."
     },

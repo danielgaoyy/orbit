@@ -3997,6 +3997,22 @@
       "value": "估算费用"
     },
     {
+      "name": "sideQuestion_promoteAction",
+      "value": "转为正式会话"
+    },
+    {
+      "name": "sideQuestion_promoteToEdit",
+      "value": "转为正式会话以修改文件"
+    },
+    {
+      "name": "sideQuestion_stoppedLabel",
+      "value": "已停止"
+    },
+    {
+      "name": "sideQuestion_thinkingLabel",
+      "value": "思考中…"
+    },
+    {
       "name": "side_panel_launchpad_subtitle",
       "value": "每个会话都会独立记住自己打开的标签页。"
     },

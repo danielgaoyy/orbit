@@ -43,7 +43,7 @@ export struct SideQuestionSheet {
         .layoutWeight(1)
 
         if (this.store.sideQuestionStreaming) {
-          Button('Stop', { type: ButtonType.Capsule, stateEffect: true })
+          Button($r('app.string.action_stop'), { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(
               orbitButtonMeta(this.store.palette.statusDanger, this.store.palette.statusDangerSoft)
             )
@@ -55,7 +55,7 @@ export struct SideQuestionSheet {
         }
 
         if (this.store.sideQuestionAnswer.length > 0 && this.store.hostSupportsRichSideSessions(this.store.selectedHostId)) {
-          Button('Promote', { type: ButtonType.Capsule, stateEffect: true })
+          Button($r('app.string.sideQuestion_promoteAction'), { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(
               orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)
             )

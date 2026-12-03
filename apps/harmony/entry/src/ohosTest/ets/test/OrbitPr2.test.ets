@@ -39,7 +39,12 @@ import {
   matchCronPresetExpr,
   projectAutomationsView,
   resolveMonitorTargetText
-} from '../../../main/ets/components/panel/OrbitAutomationsModel';
+} from '../../../main/ets/components/automations/OrbitAutomationsModel';
+import {
+  OrbitShellStore,
+  isFullScreenPageModalKind
+} from '../../../main/ets/model/stores/OrbitShellStore';
+import { OrbitSidePanelStore } from '../../../main/ets/model/stores/OrbitSidePanelStore';
 import { OrbitScopedAutomationsData } from '../../../main/ets/model/OrbitHarmonyStore';
 import {
   parseOrbitOpenDeepLink,
@@ -3020,6 +3025,45 @@ export default function orbitPr2Test(): void {
       expect(matchCronPresetExpr('17 2 * * *')).assertEqual(ORBIT_AUTOMATION_CUSTOM_CRON);
       // Unrecognized custom cron falls back cleanly to raw trimmed expression
       expect(formatCronHumanResource('15 4 1 * *')).assertEqual('15 4 1 * *');
+    });
+
+    it('presents Automations as a standalone full-screen page like Settings and strips legacy Side Panel automations tabs', 0, () => {
+      expect(isFullScreenPageModalKind('automations')).assertTrue();
+      expect(isFullScreenPageModalKind('host_settings')).assertTrue();
+      expect(isFullScreenPageModalKind('global_search')).assertFalse();
+
+      const shell = new OrbitShellStore();
+      const presId = shell.openModal({ kind: 'automations', hostId: 'h1' });
+      expect(presId > 0).assertTrue();
+      expect(shell.isFullScreenPagePresented).assertTrue();
+      expect(shell.isStandardSheetPresented).assertFalse();
+      expect(shell.isModalKindOpen('automations')).assertTrue();
+      expect(shell.onModalSheetAppear(presId)).assertTrue();
+      let backConsumed = false;
+      const backHandler = (): boolean => {
+        backConsumed = true;
+        return true;
+      };
+      shell.setFullScreenSubpageBackHandler(backHandler);
+      expect(shell.tryConsumeFullScreenSubpageBack()).assertTrue();
+      expect(backConsumed).assertTrue();
+      shell.clearFullScreenSubpageBackHandler(backHandler);
+      shell.closeModalByPresentationId(presId);
+      shell.onModalSheetDisappear(presId);
+      expect(shell.isFullScreenPagePresented).assertFalse();
+
+      // Legacy persisted Side Panel snapshots containing kind='automations' drop it cleanly on hydrate
+      const panelStore = new OrbitSidePanelStore();
+      const scopeKey = panelStore.scopeKeyFor('h1', null);
+      const legacyJson =
+        `{"version":1,"byScope":${JSON.stringify(scopeKey).length > 0 ? `{${JSON.stringify(scopeKey)}` : '{"h1::draft"'}:{"open":true,"tabs":[` +
+        `{"tabId":"automations:${scopeKey}","kind":"automations","hostId":"h1","agentId":null,"cwd":"/repo","path":null,"parentHostId":"h1","title":"Automations","closable":true},` +
+        `{"tabId":"review:${scopeKey}","kind":"review","hostId":"h1","agentId":null,"cwd":"/repo","path":null,"parentHostId":"h1","title":"Git Review","closable":true}` +
+        `],"activeTabId":"automations:${scopeKey}","unseenTabIds":[],"widthVp":360,"closedTabs":[],"userDismissed":false,"lastUsedAt":1,"lastUsedOrder":1}}}`;
+      expect(panelStore.hydrateFromJson(legacyJson)).assertTrue();
+      panelStore.switchScopeByKey(scopeKey);
+      expect(panelStore.activeSnapshot.tabs.length).assertEqual(1);
+      expect(panelStore.activeSnapshot.tabs[0].kind).assertEqual('review');
     });
   });
 }

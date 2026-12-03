@@ -72,13 +72,6 @@ const LAUNCHPAD_TILES: OrbitLaunchpadTile[] = [
     subtitleRes: $r('app.string.sidepanel_tile_briefing_sub'),
     fallbackTitle: 'Briefing',
     requiresAgent: false
-  },
-  {
-    kind: 'automations',
-    titleRes: $r('app.string.sidepanel_tile_automations'),
-    subtitleRes: $r('app.string.sidepanel_tile_automations_sub'),
-    fallbackTitle: 'Automations',
-    requiresAgent: false
   }
 ];
 

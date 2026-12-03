@@ -38,10 +38,7 @@ export function resolveSidePanelKindSymbol(kind: OrbitSidePanelKind): Resource {
   if (kind === 'peer') {
     return $r('app.media.ic_lucide_columns_2');
   }
-  if (kind === 'briefing') {
-    return $r('app.media.ic_lucide_layout_list');
-  }
-  return $r('app.media.ic_lucide_clock');
+  return $r('app.media.ic_lucide_layout_list');
 }
 
 export function resolveSidePanelKindTitleRes(kind: OrbitSidePanelKind): Resource | null {
@@ -62,9 +59,6 @@ export function resolveSidePanelKindTitleRes(kind: OrbitSidePanelKind): Resource
   }
   if (kind === 'briefing') {
     return $r('app.string.sidepanel_tile_briefing');
-  }
-  if (kind === 'automations') {
-    return $r('app.string.sidepanel_tile_automations');
   }
   return null;
 }

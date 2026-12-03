@@ -1,7 +1,6 @@
 import { OrbitSidePanelTab } from '../../model/stores/OrbitSidePanelStore';
 import { OrbitSubagentCrewPanel } from './OrbitSubagentCrewPanel';
 import {
-  OrbitScopedAutomationsTabView,
   OrbitScopedBoardTabView,
   OrbitScopedFileViewerTabView,
   OrbitScopedFilesTabView,
@@ -16,7 +15,7 @@ import {
 } from './OrbitScopedAgentTabs';
 
 /**
- * Controlled content router for all 10 `OrbitSidePanelKind` tab types.
+ * Controlled content router for all 9 workspace `OrbitSidePanelKind` tab types.
  * Passes both `scopeKey` and explicit `tab` downward so every child isolates transient state
  * cleanly across scope switches and same-kind tab switches, reading ONLY `tab.*`.
  */
@@ -47,10 +46,8 @@ export struct OrbitSidePanelTabContent {
         }
       } else if (this.tab.kind === 'peer') {
         OrbitScopedPeerTabView({ tab: this.tab, scopeKey: this.scopeKey })
-      } else if (this.tab.kind === 'briefing') {
-        OrbitScopedBriefingTabView({ tab: this.tab, scopeKey: this.scopeKey })
       } else {
-        OrbitScopedAutomationsTabView({ tab: this.tab, scopeKey: this.scopeKey })
+        OrbitScopedBriefingTabView({ tab: this.tab, scopeKey: this.scopeKey })
       }
     }
     .width('100%')

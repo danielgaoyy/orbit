@@ -756,8 +756,7 @@ export struct FleetSidebar {
   }
 
   private isAutomationsActive(): boolean {
-    const tab = this.store.sidePanelStore.activeTab;
-    return this.store.isSidePanelActuallyVisible() && tab !== null && tab.kind === 'automations';
+    return this.store.showAutomationsSheet;
   }
 
   @Builder

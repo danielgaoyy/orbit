@@ -292,9 +292,6 @@ export struct OrbitSidePanelContainer {
               if (this.store.tryConsumeFileViewerBack()) {
                 return;
               }
-              if (this.store.tryConsumeAutomationsBack()) {
-                return;
-              }
             }
             this.requestCloseSidePanelWithDraftGuard(() => {
               action.dismiss();

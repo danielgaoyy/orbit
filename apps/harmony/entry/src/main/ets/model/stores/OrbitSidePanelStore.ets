@@ -20,8 +20,7 @@ export type OrbitSidePanelKind =
   | 'side_question'
   | 'subagent'
   | 'peer'
-  | 'briefing'
-  | 'automations';
+  | 'briefing';
 
 export interface OrbitSidePanelTab {
   tabId: string;
@@ -105,8 +104,7 @@ const VALID_PANEL_KINDS: string[] = [
   'side_question',
   'subagent',
   'peer',
-  'briefing',
-  'automations'
+  'briefing'
 ];
 
 const DRAFT_CWD_FOLLOWING_KINDS: string[] = [
@@ -114,8 +112,7 @@ const DRAFT_CWD_FOLLOWING_KINDS: string[] = [
   'files',
   'terminal',
   'board',
-  'side_question',
-  'automations'
+  'side_question'
 ];
 
 const FORBIDDEN_SCOPE_KEYS: string[] = ['__proto__', 'constructor', 'prototype'];

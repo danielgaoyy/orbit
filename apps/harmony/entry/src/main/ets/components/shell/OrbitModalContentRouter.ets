@@ -12,6 +12,7 @@ import { ArchivedSessionsSheet } from '../sheets/ArchivedSessionsSheet';
 import { DirectoryBrowserSheet } from '../sheets/DirectoryBrowserSheet';
 import { ExportTranscriptSheet } from '../sheets/ExportTranscriptSheet';
 import { GlobalSearchSheet } from '../sheets/GlobalSearchSheet';
+import { OrbitAutomationsPage } from '../automations/OrbitAutomationsPage';
 import { OrbitSettingsRoot } from '../settings/OrbitSettingsRoot';
 import { WorktreeHandoffSheet } from '../sheets/WorktreeHandoffSheet';
 import { WorkspaceScriptsSheet } from '../sheets/WorkspaceScriptsSheet';
@@ -234,6 +235,7 @@ export struct OrbitModalContentRouter {
     }
     if (
       current.kind === 'host_settings' ||
+      current.kind === 'automations' ||
       current.kind === 'archived' ||
       current.kind === 'global_search' ||
       current.kind === 'directory_browser' ||
@@ -250,6 +252,7 @@ export struct OrbitModalContentRouter {
     if (
       current === null ||
       current.kind === 'host_settings' ||
+      current.kind === 'automations' ||
       current.kind === 'image_viewer' ||
       current.kind === 'diagram_viewer'
     ) {
@@ -275,6 +278,16 @@ export struct OrbitModalContentRouter {
         OrbitSettingsRoot({
           initialDestination: this.activeRoute()!.initialPath ?? '',
           initialHostId: this.activeRoute()!.hostId ?? '',
+          onClose: () => {
+            const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
+            this.onClose(id);
+          }
+        })
+      } else if (this.activeRoute()!.kind === 'automations') {
+        OrbitAutomationsPage({
+          initialHostId: this.activeRoute()!.hostId ?? '',
+          initialAgentId: this.activeRoute()!.agentId ?? null,
+          initialCwd: this.activeRoute()!.cwd ?? null,
           onClose: () => {
             const id = this.presentationId > 0 ? this.presentationId : this.effectivePresentationId();
             this.onClose(id);

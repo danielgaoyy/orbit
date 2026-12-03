@@ -456,6 +456,7 @@ export struct AdaptiveWorkspace {
     }
     if (
       kind === 'host_settings' ||
+      kind === 'automations' ||
       kind === 'image_viewer' ||
       kind === 'diagram_viewer'
     ) {
@@ -513,7 +514,7 @@ export struct AdaptiveWorkspace {
     ) {
       return Math.min(460, this.store.windowWidthVp - 48);
     }
-    if (kind === 'host_settings') {
+    if (kind === 'host_settings' || kind === 'automations') {
       return Math.min(640, this.store.windowWidthVp - 48);
     }
     return Math.min(540, this.store.windowWidthVp - 48);
@@ -532,6 +533,7 @@ export struct AdaptiveWorkspace {
     }
     if (
       kind === 'host_settings' ||
+      kind === 'automations' ||
       kind === 'archived' ||
       kind === 'global_search' ||
       kind === 'directory_browser' ||

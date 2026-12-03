@@ -25,7 +25,6 @@ export {
   OrbitScopedBoardTabView,
   OrbitScopedTerminalTabView
 } from './OrbitScopedTerminalAndBoardTabs';
-export { OrbitScopedAutomationsTabView } from './OrbitScopedAutomationsTab';
 export { WorktreeHandoffSheet } from '../sheets/WorktreeHandoffSheet';
 export { WorkspaceScriptsSheet } from '../sheets/WorkspaceScriptsSheet';
 export { CreateWorkspaceV2Sheet } from '../sheets/CreateWorkspaceV2Sheet';

@@ -992,7 +992,6 @@ export class OrbitHarmonyStore {
   @Trace public sidePanelGitCommitDirty: boolean = false;
   @Trace public sidePanelBoardDirty: boolean = false;
   private fileViewerBackHandler: (() => boolean) | null = null;
-  private automationsBackHandler: (() => boolean) | null = null;
   private fileEditDrafts: Map<string, string> = new Map<string, string>();
   private gitCommitMessageDrafts: Map<string, string> = new Map<string, string>();
   private terminalLineInputDrafts: Map<string, string> = new Map<string, string>();
@@ -1262,17 +1261,6 @@ export class OrbitHarmonyStore {
   public tryConsumeFileViewerBack(): boolean {
     if (this.fileViewerBackHandler !== null) {
       return this.fileViewerBackHandler();
-    }
-    return false;
-  }
-
-  public registerAutomationsBackHandler(handler: (() => boolean) | null): void {
-    this.automationsBackHandler = handler;
-  }
-
-  public tryConsumeAutomationsBack(): boolean {
-    if (this.automationsBackHandler !== null) {
-      return this.automationsBackHandler();
     }
     return false;
   }
@@ -1827,14 +1815,14 @@ export class OrbitHarmonyStore {
   }
 
   public get showAutomationsSheet(): boolean {
-    return this.sidePanelStore.isOpen && this.sidePanelStore.activeTab?.kind === 'automations';
+    return this.shellStore.isModalKindOpen('automations');
   }
 
   public set showAutomationsSheet(val: boolean) {
     if (val) {
-      this.openSidePanelToolTab('automations', null, 'user');
-    } else if (this.sidePanelStore.activeTab?.kind === 'automations') {
-      this.sidePanelStore.dismissPanel();
+      this.openAutomationsSheet();
+    } else if (this.shellStore.isModalKindOpen('automations')) {
+      this.shellStore.closeModal();
     }
   }
 
@@ -3356,11 +3344,6 @@ export class OrbitHarmonyStore {
     const sidePanelIsSheet = this.shellStore.breakpoint === 'sm' || !layout.sidePanelInline;
     if (this.sidePanelStore.isOpen && this.fileViewerBackHandler !== null) {
       if (this.fileViewerBackHandler()) {
-        return true;
-      }
-    }
-    if (this.sidePanelStore.isOpen && this.automationsBackHandler !== null) {
-      if (this.automationsBackHandler()) {
         return true;
       }
     }
@@ -9395,11 +9378,19 @@ export class OrbitHarmonyStore {
 
   // 5. Automations: Schedules, Conditional Timers, Goals, Monitors & Workflows
 
-  public openAutomationsSheet(): void {
+  public openAutomationsSheet(hostId?: string): void {
     if (this.shellStore.breakpoint === 'sm') {
       this.sidebarOpen = false;
     }
-    this.openSidePanelToolTab('automations', null, 'user');
+    const targetHost = hostId !== undefined && hostId.trim().length > 0
+      ? hostId.trim()
+      : this.selectedHostId;
+    this.shellStore.openModal({
+      kind: 'automations',
+      hostId: targetHost,
+      agentId: this.selectedAgentId.trim().length > 0 ? this.selectedAgentId : undefined,
+      cwd: this.activeCwd.trim().length > 0 ? this.activeCwd : undefined
+    });
     this.triggerHapticPreset('selection');
   }
 
@@ -11884,8 +11875,6 @@ export class OrbitHarmonyStore {
       tabId = canonicalSideQuestionTabId(scopeKey);
     } else if (kind === 'briefing') {
       title = 'Briefing';
-    } else if (kind === 'automations') {
-      title = 'Automations';
     } else if (kind === 'subagent') {
       title = 'Subagent Crew';
       tabId = `crew:${scopeKey}`;

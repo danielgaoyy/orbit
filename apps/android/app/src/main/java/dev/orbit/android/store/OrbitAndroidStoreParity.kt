@@ -21,6 +21,7 @@ import uniffi.orbit_ffi_uniffi.FfiMemoryCategory
 import uniffi.orbit_ffi_uniffi.FfiMemoryStatus
 import uniffi.orbit_ffi_uniffi.FfiPersonalAgentActivityEntry
 import uniffi.orbit_ffi_uniffi.FfiPersonalAgentBriefing
+import uniffi.orbit_ffi_uniffi.FfiPrimaryRouterSelection
 import uniffi.orbit_ffi_uniffi.FfiProjectMemoryItem
 import uniffi.orbit_ffi_uniffi.FfiPromptBadge
 import uniffi.orbit_ffi_uniffi.FfiReadWorkspaceFileRequest
@@ -300,7 +301,52 @@ suspend fun OrbitAndroidStore.fetchPersonalAgentBriefing(
 ): FfiPersonalAgentBriefing? {
     val activeCore = core ?: coreReady.await() ?: return null
     return withContext(Dispatchers.IO) {
-        activeCore.personalAgentBriefing(primaryRouterHostId = primaryRouterHostId)
+        val resolvedHostId = primaryRouterHostId?.takeIf { it.isNotBlank() }
+            ?: runCatching { activeCore.getPrimaryRouterSelection()?.hostId }.getOrNull()
+        activeCore.personalAgentBriefing(primaryRouterHostId = resolvedHostId)
+    }
+}
+
+suspend fun OrbitAndroidStore.getPrimaryRouterSelection(): FfiPrimaryRouterSelection? {
+    val activeCore = core ?: coreReady.await() ?: return null
+    return withContext(Dispatchers.IO) {
+        runCatching { activeCore.getPrimaryRouterSelection() }.getOrNull()
+    }
+}
+
+suspend fun OrbitAndroidStore.setPrimaryRouterSelection(
+    hostId: String?,
+    agentId: String? = null,
+): FfiPrimaryRouterSelection? {
+    val activeCore = core ?: coreReady.await() ?: return null
+    val selection = hostId?.trim()?.takeIf { it.isNotEmpty() }?.let { cleanHost ->
+        FfiPrimaryRouterSelection(
+            hostId = cleanHost,
+            agentId = agentId,
+            updatedAtMs = System.currentTimeMillis().coerceAtLeast(0L).toULong(),
+        )
+    }
+    return withContext(Dispatchers.IO) {
+        runCatching { activeCore.setPrimaryRouterSelection(selection) }.getOrNull()
+    }
+}
+
+suspend fun OrbitAndroidStore.fetchProviderSubagentTurns(
+    hostId: String,
+    parentAgentId: String,
+    subagentId: String,
+    fallbackPrompt: String? = null,
+): List<FfiStageTurn> {
+    val activeCore = core ?: coreReady.await() ?: return emptyList()
+    return withContext(Dispatchers.IO) {
+        runCatching {
+            activeCore.providerSubagentTurns(
+                hostId = hostId,
+                parentAgentId = parentAgentId,
+                subagentId = subagentId,
+                fallbackPrompt = fallbackPrompt,
+            )
+        }.getOrNull().orEmpty()
     }
 }
 

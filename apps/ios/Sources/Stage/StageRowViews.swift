@@ -64,7 +64,7 @@ enum OrbitStageFoldLogic {
             let failed = descriptor?.isFailed ?? (status == .failed)
             let denied = descriptor?.isDenied ?? (status == .denied)
             return failed || denied
-        case let .permissionRequest(_, _, _, _, _, _, resolvedDecision, _):
+        case let .permissionRequest(_, _, _, _, _, _, resolvedDecision, _, _, _, _):
             guard let decision = resolvedDecision?.lowercased() else { return false }
             return decision.contains("deny") || decision.contains("reject") || decision.contains("decline")
         default:
@@ -216,7 +216,7 @@ enum OrbitStageFoldLogic {
         }
         var totalActions: UInt32 = 0
         for idx in 0..<(segs.count - 1) {
-            guard case let .stepGroup(_, _, _, summary, _, _, _, _, _, _) = segs[idx] else {
+            guard case let .stepGroup(_, _, _, summary, _, _, _, _, _, _, _, _) = segs[idx] else {
                 return false
             }
             totalActions &+= summary.counts.actionSteps
@@ -234,7 +234,7 @@ enum OrbitStageFoldLogic {
         guard rawSegments.count >= 2 else { return [] }
         var out: [FfiTimelineItem] = []
         for idx in 0..<(rawSegments.count - 1) {
-            if case let .stepGroup(_, _, items, _, _, _, _, _, _, _) = rawSegments[idx] {
+            if case let .stepGroup(_, _, items, _, _, _, _, _, _, _, _, _) = rawSegments[idx] {
                 out.append(contentsOf: items)
             }
         }
@@ -279,7 +279,10 @@ enum StageDisplayRowKind: Equatable {
     case prompt(
         seq: UInt64,
         text: String,
+        displayText: String,
+        slashDirective: String?,
         badges: [FfiPromptBadge],
+        inferredBadges: [FfiPromptBadge],
         blocks: [FfiRichBlock],
         timestampMs: Int64?
     )
@@ -335,7 +338,8 @@ enum StageDisplayRowKind: Equatable {
     )
     case notice(
         level: String,
-        message: String
+        message: String,
+        retry: FfiRetryNotice?
     )
     case changesBar(
         diffs: [FfiTurnFileDiffSummary]
@@ -388,7 +392,7 @@ enum OrbitStageRowBuilder {
 
         let firstTurnKey = turns.first?.key
         let lastTurnKey = turns.last?.key
-        let firstStepBearingTurnKey = turns.first(where: { turnHasSteps($0) })?.key
+        let firstStepBearingTurnKey = turns.first(where: { turnHasSteps($0, isPersonalAgentSession: isPersonalAgentSession) })?.key
 
         var seenIds: Set<String> = []
 
@@ -433,7 +437,7 @@ enum OrbitStageRowBuilder {
             }
 
             // Pure compaction command turn
-            if turn.isCompactionCommand && effectiveDisplaySegments(for: turn).isEmpty && turn.terminalReply == nil {
+            if turn.isCompactionCommand && effectiveDisplaySegments(for: turn, isPersonalAgentSession: isPersonalAgentSession).isEmpty && turn.terminalReply == nil {
                 appendRow(
                     baseId: "compaction::\(turnStableAnchor)",
                     turn: turn,
@@ -445,7 +449,7 @@ enum OrbitStageRowBuilder {
 
             // 1. User Prompt Bubble
             if let promptItem = turn.userPrompt,
-               case let .userPrompt(promptSeq, _, text, badges, blocks, timestampMs) = promptItem {
+               case let .userPrompt(promptSeq, _, text, displayText, slashDirective, badges, inferredBadges, blocks, timestampMs) = promptItem {
                 let itemKey = stableItemKey(promptItem)
                 appendRow(
                     baseId: "prompt::\(itemKey)",
@@ -454,7 +458,10 @@ enum OrbitStageRowBuilder {
                     kind: .prompt(
                         seq: promptSeq,
                         text: text,
+                        displayText: displayText,
+                        slashDirective: slashDirective,
                         badges: badges,
+                        inferredBadges: inferredBadges,
                         blocks: blocks,
                         timestampMs: timestampMs
                     )
@@ -464,22 +471,31 @@ enum OrbitStageRowBuilder {
             // 2. Top-level Inter-Agent Message / Personal Agent Report Header
             var personalAgentDetailPayload: (itemKey: String, sourceHostId: String?, sourceAgentId: String?, sourceTitle: String?, text: String)? = nil
             if let agentMsg = turn.agentMessage,
-               case let .agentMessage(_, _, kind, sourceAgentId, sourceHostId, sourceTitle, _, text, permissionContext, _, _, _, _, _, _, _, _) = agentMsg {
-                let itemKey = stableItemKey(agentMsg)
+               case let .agentMessage(_, _, kind, sourceAgentId, sourceHostId, sourceTitle, _, displaySourceAgentId, displaySourceHostId, displaySourceTitle, _, text, permissionContext, _, _, _, _, _, _, visibility, cleanText, _, _) = agentMsg {
                 let isPersonalReport = isPersonalAgentSession && permissionContext == nil && kind != .heartbeat
-                appendRow(
-                    baseId: isPersonalReport ? "pareport-hdr::\(itemKey)" : "agmsg::\(itemKey)",
-                    turn: turn,
-                    spacing: nextTurnSpacing(.sectionGap),
-                    kind: .agentMessage(item: agentMsg, isPersonalAgentReport: isPersonalReport)
-                )
-                if isPersonalReport {
-                    personalAgentDetailPayload = (itemKey, sourceHostId, sourceAgentId, sourceTitle, text)
+                if visibility != .hidden || isPersonalReport {
+                    let itemKey = stableItemKey(agentMsg)
+                    appendRow(
+                        baseId: isPersonalReport ? "pareport-hdr::\(itemKey)" : "agmsg::\(itemKey)",
+                        turn: turn,
+                        spacing: nextTurnSpacing(.sectionGap),
+                        kind: .agentMessage(item: agentMsg, isPersonalAgentReport: isPersonalReport)
+                    )
+                    if isPersonalReport {
+                        personalAgentDetailPayload = (
+                            itemKey,
+                            displaySourceHostId ?? sourceHostId,
+                            displaySourceAgentId ?? sourceAgentId,
+                            displaySourceTitle ?? sourceTitle,
+                            cleanText ?? text
+                        )
+                    }
                 }
             }
 
-            // 3. Body: Prefer Wave 0 `displaySegments` when present, falling back to `liveSegments`
-            let rawSegments = effectiveDisplaySegments(for: turn)
+            // 3. Body: Prefer Wave 0 `displaySegments` when present (except Personal Agent sessions,
+            // which preserve inline worker finish reports from `liveSegments`).
+            let rawSegments = effectiveDisplaySegments(for: turn, isPersonalAgentSession: isPersonalAgentSession)
             let visibleSegments = OrbitStageFoldLogic.filterVisibleSegments(rawSegments)
             let trailingLabel = computeTrailingActivityLabel(
                 turn: turn,
@@ -559,12 +575,12 @@ enum OrbitStageRowBuilder {
                 )
 
                 for (nIdx, noticeItem) in turn.notices.enumerated() {
-                    if case let .notice(seq, level, message, _) = noticeItem {
+                    if case let .notice(seq, level, message, retry, _) = noticeItem {
                         appendRow(
                             baseId: "notice::seq-\(seq)-\(nIdx)",
                             turn: turn,
                             spacing: nextTurnSpacing(.blockGap),
-                            kind: .notice(level: level, message: message)
+                            kind: .notice(level: level, message: message, retry: retry)
                         )
                     }
                 }
@@ -580,11 +596,12 @@ enum OrbitStageRowBuilder {
             } else if !visibleSegments.isEmpty || trailingLabel != nil {
                 for (segIdx, segment) in visibleSegments.enumerated() {
                     switch segment {
-                    case let .stepGroup(_, _, items, summary, thoughtDurationMs, workDurationMs, segStartedAtMs, segLatestActivityMs, hasFollowingContent, hasRunningStep):
+                    case let .stepGroup(_, _, items, summary, thoughtDurationMs, workDurationMs, segStartedAtMs, segLatestActivityMs, hasFollowingContent, hasRunningStep, _, segFoldHint):
                         let isLastVisible = (segIdx == visibleSegments.count - 1)
+                        let effectiveFoldHint = segFoldHint ?? (isLastVisible ? turn.foldHint : nil)
                         let unrecovered = OrbitStageFoldLogic.countTrailingUnrecoveredFailures(
                             items: items,
-                            foldHint: isLastVisible ? turn.foldHint : nil,
+                            foldHint: effectiveFoldHint,
                             summaryUnrecoveredCount: summary.counts.unrecoveredFailureCount
                         )
                         let isSegLiveActive = OrbitAgentLogic.isStepGroupLiveActive(
@@ -644,7 +661,7 @@ enum OrbitStageRowBuilder {
                                             showInlineDiffStat: isTurnActive,
                                             isFirstStepBearingTurn: isFirstStepBearingTurn,
                                             isFirstTurn: isFirstTurn,
-                                            foldHint: isLastVisible ? turn.foldHint : nil
+                                            foldHint: effectiveFoldHint
                                         )
                                     )
                                 }
@@ -668,7 +685,7 @@ enum OrbitStageRowBuilder {
                                 isThoughtOnly: isThoughtOnly,
                                 thoughtDurationMs: thoughtDurationMs,
                                 effectiveWorkDurationMs: combinedDurationMs,
-                                isWorkedOnlyFoldable: (isLastVisible ? (turn.foldHint?.isWorkedOnlyFoldable ?? false) : false)
+                                isWorkedOnlyFoldable: effectiveFoldHint?.isWorkedOnlyFoldable ?? false
                             )
                             appendRow(
                                 baseId: groupId,
@@ -690,7 +707,7 @@ enum OrbitStageRowBuilder {
                                     showInlineDiffStat: isTurnActive,
                                     isFirstStepBearingTurn: isFirstStepBearingTurn,
                                     isFirstTurn: isFirstTurn,
-                                    foldHint: isLastVisible ? turn.foldHint : nil
+                                    foldHint: effectiveFoldHint
                                 )
                             )
                         }
@@ -705,41 +722,43 @@ enum OrbitStageRowBuilder {
 
                     case let .agentMessage(_, item):
                         let itemKey = stableItemKey(item)
-                        if case let .agentMessage(_, _, kind, sourceAgentId, sourceHostId, sourceTitle, _, text, permissionContext, _, _, _, _, _, _, _, _) = item,
-                           isPersonalAgentSession && permissionContext == nil && kind != .heartbeat {
-                            appendRow(
-                                baseId: "pareport-hdr::\(itemKey)",
-                                turn: turn,
-                                spacing: nextTurnSpacing(.sectionGap),
-                                kind: .agentMessage(item: item, isPersonalAgentReport: true)
-                            )
-                            appendRow(
-                                baseId: "pareport-dtl::\(itemKey)",
-                                turn: turn,
-                                spacing: nextTurnSpacing(.compactGap),
-                                kind: .personalAgentReportDetail(
-                                    sourceHostId: sourceHostId,
-                                    sourceAgentId: sourceAgentId,
-                                    sourceTitle: sourceTitle,
-                                    text: text
+                        if case let .agentMessage(_, _, kind, sourceAgentId, sourceHostId, sourceTitle, _, displaySourceAgentId, displaySourceHostId, displaySourceTitle, _, text, permissionContext, _, _, _, _, _, _, visibility, cleanText, _, _) = item {
+                            let isPersonalReport = isPersonalAgentSession && permissionContext == nil && kind != .heartbeat
+                            if isPersonalReport {
+                                appendRow(
+                                    baseId: "pareport-hdr::\(itemKey)",
+                                    turn: turn,
+                                    spacing: nextTurnSpacing(.sectionGap),
+                                    kind: .agentMessage(item: item, isPersonalAgentReport: true)
                                 )
-                            )
-                        } else {
-                            appendRow(
-                                baseId: "agmsg::\(itemKey)",
-                                turn: turn,
-                                spacing: nextTurnSpacing(.sectionGap),
-                                kind: .agentMessage(item: item, isPersonalAgentReport: false)
-                            )
+                                appendRow(
+                                    baseId: "pareport-dtl::\(itemKey)",
+                                    turn: turn,
+                                    spacing: nextTurnSpacing(.compactGap),
+                                    kind: .personalAgentReportDetail(
+                                        sourceHostId: displaySourceHostId ?? sourceHostId,
+                                        sourceAgentId: displaySourceAgentId ?? sourceAgentId,
+                                        sourceTitle: displaySourceTitle ?? sourceTitle,
+                                        text: cleanText ?? text
+                                    )
+                                )
+                            } else if visibility != .hidden {
+                                appendRow(
+                                    baseId: "agmsg::\(itemKey)",
+                                    turn: turn,
+                                    spacing: nextTurnSpacing(.sectionGap),
+                                    kind: .agentMessage(item: item, isPersonalAgentReport: false)
+                                )
+                            }
                         }
 
                     case let .notice(_, item):
-                        if case let .notice(seq, level, message, _) = item {
+                        if case let .notice(seq, level, message, retry, _) = item {
                             appendRow(
                                 baseId: "notice::seq-\(seq)",
                                 turn: turn,
                                 spacing: nextTurnSpacing(.blockGap),
-                                kind: .notice(level: level, message: message)
+                                kind: .notice(level: level, message: message, retry: retry)
                             )
                         }
 
@@ -773,12 +792,12 @@ enum OrbitStageRowBuilder {
                 }
             } else {
                 for (nIdx, noticeItem) in turn.notices.enumerated() {
-                    if case let .notice(seq, level, message, _) = noticeItem {
+                    if case let .notice(seq, level, message, retry, _) = noticeItem {
                         appendRow(
                             baseId: "notice::seq-\(seq)-\(nIdx)",
                             turn: turn,
                             spacing: nextTurnSpacing(.blockGap),
-                            kind: .notice(level: level, message: message)
+                            kind: .notice(level: level, message: message, retry: retry)
                         )
                     }
                 }
@@ -925,10 +944,19 @@ enum OrbitStageRowBuilder {
                         flushProseChunk()
                     }
                 }
-            case let .codeBlock(language, rawCode, lines):
+            case let .codeBlock(language, rawCode, lines, rustDiagramKind, contentHash):
                 flushProseChunk()
                 let spacing: StageDisplayRowSpacing = chunkIndex == 0 ? .sectionGap : .blockGap
-                if let diagramKind = detectDiagramKind(language: language, source: rawCode) {
+                let resolvedDiagramKind: FfiDiagramKind? = {
+                    switch rustDiagramKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                    case "mermaid": return .mermaid
+                    case "svg": return .svg
+                    case "graphviz", "dot": return .graphviz
+                    default:
+                        return contentHash.isEmpty ? detectDiagramKind(language: language, source: rawCode) : nil
+                    }
+                }()
+                if let diagramKind = resolvedDiagramKind {
                     append(
                         "diag::\(itemKey)::b\(bIdx)",
                         turn,
@@ -971,7 +999,7 @@ enum OrbitStageRowBuilder {
 
     static func stableItemKey(_ item: FfiTimelineItem) -> String {
         switch item {
-        case let .userPrompt(seq, id, _, _, _, _):
+        case let .userPrompt(seq, id, _, _, _, _, _, _, _):
             return id.isEmpty ? "up-s\(seq)" : "up-\(id)"
         case let .assistantThinking(seq, id, _, _, _):
             return id.isEmpty ? "th-s\(seq)" : "th-\(id)"
@@ -979,13 +1007,13 @@ enum OrbitStageRowBuilder {
             return id.isEmpty ? "am-s\(seq)" : "am-\(id)"
         case let .toolCall(seq, callId, _, _, _, _, _, _, _):
             return callId.isEmpty ? "tc-s\(seq)" : "tc-\(callId)"
-        case let .permissionRequest(seq, id, _, _, _, _, _, _):
+        case let .permissionRequest(seq, id, _, _, _, _, _, _, _, _, _):
             return id.isEmpty ? "pr-s\(seq)" : "pr-\(id)"
         case let .questionRequest(seq, id, _, _, _):
             return id.isEmpty ? "qr-s\(seq)" : "qr-\(id)"
-        case let .notice(seq, _, msg, _):
+        case let .notice(seq, _, msg, _, _):
             return "nt-s\(seq)-\(msg.utf8.count)"
-        case let .agentMessage(seq, id, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _):
+        case let .agentMessage(seq, id, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _):
             return id.isEmpty ? "ag-s\(seq)" : "ag-\(id)"
         }
     }
@@ -1014,16 +1042,19 @@ enum OrbitStageRowBuilder {
         return trimmed
     }
 
-    private static func effectiveDisplaySegments(for turn: FfiStageTurn) -> [FfiTurnLiveSegment] {
-        if let display = turn.displaySegments, !display.isEmpty {
-            return display
+    private static func effectiveDisplaySegments(
+        for turn: FfiStageTurn,
+        isPersonalAgentSession: Bool = false
+    ) -> [FfiTurnLiveSegment] {
+        if isPersonalAgentSession {
+            return turn.liveSegments
         }
-        return turn.liveSegments
+        return turn.displaySegments ?? turn.liveSegments
     }
 
-    private static func turnHasSteps(_ turn: FfiStageTurn) -> Bool {
+    private static func turnHasSteps(_ turn: FfiStageTurn, isPersonalAgentSession: Bool = false) -> Bool {
         if !turn.foldedSteps.isEmpty { return true }
-        return effectiveDisplaySegments(for: turn).contains { segment in
+        return effectiveDisplaySegments(for: turn, isPersonalAgentSession: isPersonalAgentSession).contains { segment in
             if case .stepGroup = segment { return true }
             return false
         }
@@ -1091,10 +1122,10 @@ enum OrbitStageRowBuilder {
                  let .blockQuote(spans):
                 let joined = spans.map(\.text).joined().trimmingCharacters(in: .whitespacesAndNewlines)
                 if !joined.isEmpty { parts.append(joined) }
-            case let .codeBlock(_, rawCode, _):
+            case let .codeBlock(_, rawCode, _, _, _):
                 let clean = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !clean.isEmpty { parts.append(clean) }
-            case let .mathBlock(tex, _):
+            case let .mathBlock(tex, _, _, _):
                 let clean = tex.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !clean.isEmpty { parts.append("$$\n\(clean)\n$$") }
             case let .table(_, headers, rows):
@@ -1221,20 +1252,28 @@ struct StageDisplayRowView: View, Equatable {
     @ViewBuilder
     private var rowContent: some View {
         switch row.kind {
-        case let .prompt(seq, text, badges, blocks, timestampMs):
+        case let .prompt(seq, text, displayText, slashDirective, badges, inferredBadges, blocks, timestampMs):
+            let resolvedCopyText = OrbitAgentLogic.resolvedUserPromptText(
+                displayText: displayText,
+                slashDirective: slashDirective,
+                rawText: text
+            )
             UserPromptBubbleView(
                 text: text,
                 badges: badges,
+                displayText: displayText,
+                slashDirective: slashDirective,
+                inferredBadges: inferredBadges,
                 blocks: blocks,
                 timestampMs: timestampMs,
                 hostId: selectedHostId,
                 cwd: activeCwd,
                 isBusy: isActiveAgentTurnBusy,
                 onCopy: {
-                    actions.copyPromptText(text)
+                    actions.copyPromptText(resolvedCopyText)
                 },
                 onRewind: !isActiveAgentTurnBusy ? {
-                    onRequestRewind(seq, text)
+                    onRequestRewind(seq, resolvedCopyText)
                 } : nil,
                 onOpenFileLink: { path, line, endLine in
                     actions.openWorkspaceFiles(initialPath: path, line: line, endLine: endLine)
@@ -1339,40 +1378,46 @@ struct StageDisplayRowView: View, Equatable {
             )
 
         case let .agentMessage(item, isPersonalAgentReport):
-            if case let .agentMessage(_, _, kind, sourceAgentId, sourceHostId, sourceTitle, event, text, permissionContext, deliveryStatus, _, _, queuedAtMs, dispatchedAtMs, settledAtMs, blocks, timestampMs) = item {
+            if case let .agentMessage(_, _, kind, sourceAgentId, sourceHostId, sourceTitle, event, displaySourceAgentId, displaySourceHostId, displaySourceTitle, displayEvent, text, permissionContext, deliveryStatus, _, _, queuedAtMs, dispatchedAtMs, settledAtMs, visibility, cleanText, blocks, timestampMs) = item {
+                let resolvedSourceAgentId = displaySourceAgentId ?? sourceAgentId
+                let resolvedSourceHostId = displaySourceHostId ?? sourceHostId
+                let resolvedSourceTitle = displaySourceTitle ?? sourceTitle
+                let resolvedEvent = displayEvent ?? event
+                let resolvedBody = cleanText ?? text
                 if isPersonalAgentReport {
                     PersonalAgentReportHeaderView(
                         selectedHostId: selectedHostId,
-                        sourceHostId: sourceHostId,
-                        sourceAgentId: sourceAgentId,
-                        sourceTitle: sourceTitle,
-                        event: event,
-                        text: text,
+                        sourceHostId: resolvedSourceHostId,
+                        sourceAgentId: resolvedSourceAgentId,
+                        sourceTitle: resolvedSourceTitle,
+                        event: resolvedEvent,
+                        text: resolvedBody,
                         hostDisplayNames: hostDisplayNames,
                         actions: actions
                     )
-                } else if kind == .directMessage && permissionContext == nil {
+                } else if visibility == .directPromptBubble || (kind == .directMessage && permissionContext == nil && visibility != .hidden) {
                     // H-15: Incoming delegated directMessage renders as right-aligned delegated prompt bubble
                     // with subtle `"From <source>"` caption.
-                    let rawSender = sourceTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let rawSender = resolvedSourceTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     let senderLabel = rawSender.isEmpty ? OrbitL10n.tr("Peer") : rawSender
                     let canJumpToSource: Bool = {
-                        guard let aid = sourceAgentId, !aid.isEmpty else { return false }
-                        if let shid = sourceHostId, !shid.isEmpty, shid != selectedHostId {
+                        guard let aid = resolvedSourceAgentId, !aid.isEmpty else { return false }
+                        if let shid = resolvedSourceHostId, !shid.isEmpty, shid != selectedHostId {
                             return false
                         }
                         return true
                     }()
                     UserPromptBubbleView(
-                        text: text,
+                        text: resolvedBody,
                         badges: [FfiPromptBadge(kind: "source", label: senderLabel, path: nil)],
+                        displayText: resolvedBody,
                         blocks: blocks,
                         timestampMs: timestampMs,
                         hostId: selectedHostId,
                         cwd: activeCwd,
                         isBusy: isActiveAgentTurnBusy,
                         onCopy: {
-                            actions.copyPromptText(text)
+                            actions.copyPromptText(resolvedBody)
                         },
                         onRewind: nil,
                         onOpenFileLink: { path, line, endLine in
@@ -1382,10 +1427,10 @@ struct StageDisplayRowView: View, Equatable {
                         imageReader: { hostId, cwd, path in
                             await actions.readWorkspaceFile(hostId: hostId, cwd: cwd, path: path)
                         },
-                        onOpenProvenanceSource: (canJumpToSource && sourceAgentId != nil) ? {
-                            if let aid = sourceAgentId {
+                        onOpenProvenanceSource: (canJumpToSource && resolvedSourceAgentId != nil) ? {
+                            if let aid = resolvedSourceAgentId {
                                 actions.hapticLight()
-                                if let shid = sourceHostId, !shid.isEmpty {
+                                if let shid = resolvedSourceHostId, !shid.isEmpty {
                                     actions.openSourceAgent(shid, aid)
                                 } else {
                                     actions.selectAgent(aid)
@@ -1393,16 +1438,16 @@ struct StageDisplayRowView: View, Equatable {
                             }
                         } : nil
                     )
-                } else {
+                } else if visibility != .hidden {
                     AgentMessageCardView(
                         selectedHostId: selectedHostId,
                         actions: actions,
                         kind: kind,
-                        sourceAgentId: sourceAgentId,
-                        sourceHostId: sourceHostId,
-                        sourceTitle: sourceTitle,
-                        event: event,
-                        text: text,
+                        sourceAgentId: resolvedSourceAgentId,
+                        sourceHostId: resolvedSourceHostId,
+                        sourceTitle: resolvedSourceTitle,
+                        event: resolvedEvent,
+                        text: resolvedBody,
                         permissionContext: permissionContext,
                         isPermissionStillLive: permissionContext.map { livePendingPermissionIds.contains($0.permissionRequestId) } ?? false,
                         deliveryStatus: deliveryStatus,
@@ -1425,8 +1470,8 @@ struct StageDisplayRowView: View, Equatable {
                 actions: actions
             )
 
-        case let .notice(level, message):
-            TurnNoticeRow(level: level, message: message)
+        case let .notice(level, message, retry):
+            TurnNoticeRow(level: level, message: message, retry: retry)
 
         case let .changesBar(diffs):
             TurnChangesBarView(

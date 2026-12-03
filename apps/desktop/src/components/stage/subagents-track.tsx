@@ -223,12 +223,16 @@ export const AgentMessageCard = memo(function AgentMessageCard({
   const [expanded, setExpanded] = useState(false);
   const heartbeat = useAnchoredOpenChange(setExpanded, holdViewport);
 
-  const cleanBody = useMemo(() => extractCleanAgentMessageBody(item.text), [item.text]);
+  const cleanBody = useMemo(
+    () => (item.clean_text != null ? item.clean_text : extractCleanAgentMessageBody(item.text)),
+    [item.clean_text, item.text],
+  );
   const cleanPreview = useMemo(() => formatCleanAgentMessagePreview(cleanBody), [cleanBody]);
 
   const perm = item.permission_context;
-  const senderId = perm?.child_agent_id || item.source_agent_id;
-  const senderHostId = perm?.child_host_id || item.source_host_id;
+  const senderId = perm?.child_agent_id || item.display_source_agent_id || item.source_agent_id;
+  const senderHostId = perm?.child_host_id || item.display_source_host_id || item.source_host_id;
+  const effectiveSourceTitle = item.display_source_title || item.source_title;
   const sender = useMemo(() => {
     if (senderId) {
       return sessionSubagents?.find((sa) =>
@@ -236,15 +240,15 @@ export const AgentMessageCard = memo(function AgentMessageCard({
         (sa.childAgentId === senderId || sa.providerSubagentId === senderId || sa.callId === senderId),
       );
     }
-    const title = item.source_title?.trim().toLowerCase();
+    const title = effectiveSourceTitle?.trim().toLowerCase();
     if (!title) return undefined;
     const matches = sessionSubagents?.filter((sa) =>
       (!senderHostId || sa.childHostId === senderHostId) && sa.title.trim().toLowerCase() === title,
     );
     return matches?.length === 1 ? matches[0] : undefined;
-  }, [sessionSubagents, senderId, senderHostId, item.source_title]);
-  const senderLabel = item.source_title || sender?.title || senderId || t("approval.subagent");
-  const targetHost = perm?.child_host_id || sender?.childHostId || item.source_host_id || hostId;
+  }, [sessionSubagents, senderId, senderHostId, effectiveSourceTitle]);
+  const senderLabel = effectiveSourceTitle || sender?.title || senderId || t("approval.subagent");
+  const targetHost = perm?.child_host_id || sender?.childHostId || item.display_source_host_id || item.source_host_id || hostId;
   const isStillPending = useOrbitSelector((s) => {
     if (!perm) return false;
     const pending = s.hostDetails[targetHost]?.pending_permissions;

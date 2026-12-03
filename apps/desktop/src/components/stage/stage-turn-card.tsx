@@ -396,10 +396,14 @@ const PersonalAgentReportDetailCard = memo(function PersonalAgentReportDetailCar
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const [parsedBlocks, setParsedBlocks] = useState<RichBlockView[] | null>(null);
-  const cleanDetail = useMemo(() => extractCleanAgentMessageBody(item.text), [item.text]);
-  const targetHostId = item.source_host_id ?? fallbackHostId;
-  const targetAgentId = item.source_agent_id ?? null;
-  const sourceLabel = item.source_title?.trim() || targetAgentId || "Worker";
+  const cleanDetail = useMemo(
+    () => (item.clean_text != null ? item.clean_text : extractCleanAgentMessageBody(item.text)),
+    [item.clean_text, item.text],
+  );
+  const targetHostId = item.display_source_host_id ?? item.source_host_id ?? fallbackHostId;
+  const targetAgentId = item.display_source_agent_id ?? item.source_agent_id ?? null;
+  const sourceLabel =
+    item.display_source_title?.trim() || item.source_title?.trim() || targetAgentId || "Worker";
 
   useEffect(() => {
     if (!expanded || !cleanDetail) return;
@@ -531,20 +535,50 @@ export const TurnStageSection = memo(function TurnStageSection({
   );
   const lastRawSeg = rawSegments[rawSegments.length - 1] ?? null;
 
-  const { segments, finishStatuses } = useMemo(() => {
-    const out: typeof rawSegments = [];
-    for (const seg of rawSegments) {
+  const { segments, finishStatuses, clientFilteredWakeupOrPlan } = useMemo(() => {
+    const coreDisplaySegments =
+      !isPersonalAgentSession && turn.display_segments != null ? turn.display_segments : null;
+    const sourceSegments = coreDisplaySegments
+      ? hasPlanSteps
+        ? coreDisplaySegments.filter((seg) => {
+            if (seg.kind !== "notice" || seg.item.item_type !== "notice") return true;
+            return !/^Plan:\n\[[x~ !-]\] /.test(seg.item.message);
+          })
+        : coreDisplaySegments
+      : rawSegments;
+
+    let filteredAny = sourceSegments.length !== (coreDisplaySegments ?? turn.live_segments).length;
+    const out: typeof sourceSegments = [];
+    for (const seg of sourceSegments) {
       if (seg.kind === "wakeup") {
-        if (isHiddenWakeupLabel(seg.label)) continue;
+        if (isHiddenWakeupLabel(seg.label)) {
+          filteredAny = true;
+          continue;
+        }
         const prev = out[out.length - 1];
-        if (prev?.kind === "wakeup" && prev.label === seg.label) continue;
+        if (prev?.kind === "wakeup" && prev.label === seg.label) {
+          filteredAny = true;
+          continue;
+        }
       }
       out.push(seg);
     }
-    return coalescePeerFinishes(turn.agent_message, out, hostId, {
+
+    // Fast path: Rust `display_segments` already suppressed hidden `agent_message` segments
+    // and rejoined adjacent `step_group`s. Only run `coalescePeerFinishes` if wakeups/plan notices
+    // were removed client-side (which could expose adjacent step_groups) or `display_segments` is absent.
+    if (coreDisplaySegments && !filteredAny) {
+      return {
+        segments: out,
+        finishStatuses: new Map<Extract<TimelineItemView, { item_type: "agent_message" }>, "completed" | "canceled">(),
+        clientFilteredWakeupOrPlan: false,
+      };
+    }
+    const coalesced = coalescePeerFinishes(turn.agent_message, out, hostId, {
       preserveFinishReports: isPersonalAgentSession,
     });
-  }, [rawSegments, turn.agent_message, hostId, isPersonalAgentSession]);
+    return { ...coalesced, clientFilteredWakeupOrPlan: filteredAny };
+  }, [rawSegments, turn.display_segments, turn.live_segments, turn.agent_message, hostId, hasPlanSteps, isPersonalAgentSession]);
 
   const isWaitingOnlyOnBackgroundTasks =
     hasLiveBackgroundTasks &&
@@ -926,6 +960,7 @@ export const TurnStageSection = memo(function TurnStageSection({
                       turnIndex={turn.turn_index}
                       turnAnchorSeq={turn.anchor_seq}
                       workOrdinal={workOrdinal}
+                      foldHint={seg.fold_hint}
                       thinkingSignature={_thinkingSignature}
                       getThinkingDurationMs={getThinkingDurationMs}
                       holdViewport={holdViewport}
@@ -1021,17 +1056,23 @@ export const TurnStageSection = memo(function TurnStageSection({
               };
 
               const lastSeg = displaySegments[displaySegments.length - 1] ?? null;
+              const canTrustTurnFoldHint =
+                !clientFilteredWakeupOrPlan &&
+                !isPersonalAgentSession &&
+                displaySegments.length === segments.length;
               const workFold = resolveCompletedTurnWorkFold({
                 segments: displaySegments,
                 isTurnActive,
                 turnHasUnrecoveredError: turn.has_unrecovered_error,
                 locale,
                 stepGroupSplits,
+                turnFoldHint: canTrustTurnFoldHint ? turn.fold_hint : null,
               });
 
               if (workFold.shouldWrap && lastSeg) {
                 const turnWorkedDurationMs =
                   timing?.workDurationMs ??
+                  turn.effective_work_duration_ms ??
                   turn.work_duration_ms ??
                   timing?.durationMs ??
                   turn.turn_duration_ms ??
@@ -1065,6 +1106,11 @@ export const TurnStageSection = memo(function TurnStageSection({
                           turnIndex={turn.turn_index}
                           turnAnchorSeq={turn.anchor_seq}
                           workOrdinal={-1}
+                          foldHint={
+                            canTrustTurnFoldHint && turn.fold_hint?.is_worked_only_foldable
+                              ? turn.fold_hint
+                              : null
+                          }
                           thinkingSignature={_thinkingSignature}
                           getThinkingDurationMs={getThinkingDurationMs}
                           sessionSubagents={sessionSubagents}

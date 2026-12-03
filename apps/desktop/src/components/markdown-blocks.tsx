@@ -1003,7 +1003,14 @@ function renderGroupedNodeContent(
         </p>
       );
     case "code_block": {
-      const diagramKind = detectDiagramKind(block.language, block.raw_code);
+      const diagramKind =
+        block.diagram_kind === "mermaid" ||
+        block.diagram_kind === "svg" ||
+        block.diagram_kind === "graphviz"
+          ? block.diagram_kind
+          : block.content_hash
+            ? null
+            : detectDiagramKind(block.language, block.raw_code);
       if (diagramKind) {
         return (
           <DiagramBlock

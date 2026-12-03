@@ -379,8 +379,14 @@ struct StreamStageView: View {
         guard !q.isEmpty else { return [] }
         return turns.compactMap { turn in
             var haystack = ""
-            if case let .userPrompt(_, _, text, _, _, _)? = turn.userPrompt {
-                haystack.append(text)
+            if case let .userPrompt(_, _, text, displayText, slashDirective, _, _, _, _)? = turn.userPrompt {
+                haystack.append(
+                    OrbitAgentLogic.resolvedUserPromptText(
+                        displayText: displayText,
+                        slashDirective: slashDirective,
+                        rawText: text
+                    )
+                )
             }
             if case let .assistantMessage(_, _, text, _, _, _)? = (turn.terminalReply ?? turn.lastAssistantReply) {
                 haystack.append("\n" + text)

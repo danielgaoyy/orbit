@@ -477,4 +477,21 @@ impl OrbitHarmonyCore {
             .update_agent_json(&req_json)
             .map_err(Error::from_reason)
     }
+
+    #[napi]
+    pub fn get_primary_router_selection_json(&self) -> Result<String> {
+        self.facade
+            .get_primary_router_selection_json()
+            .map_err(Error::from_reason)
+    }
+
+    #[napi]
+    pub fn set_primary_router_selection_json(
+        &self,
+        selection_json: Option<String>,
+    ) -> Result<String> {
+        self.facade
+            .set_primary_router_selection_json(selection_json)
+            .map_err(Error::from_reason)
+    }
 }

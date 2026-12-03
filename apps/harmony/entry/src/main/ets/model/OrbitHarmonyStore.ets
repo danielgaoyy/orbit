@@ -102,6 +102,7 @@ import {
   QueuedPromptDto,
   QueuedPromptItem,
   QuotedDiffSnippet,
+  PrimaryRouterSelectionDto,
   ReadWorkspaceFileRequestDto,
   RegisterPushDeviceRequestDto,
   RenameWorkspaceEntryRequestDto,
@@ -2538,6 +2539,7 @@ export class OrbitHarmonyStore {
     });
     this.reloadFleet();
     this.refreshSidebar();
+    this.hydratePrimaryRouterSelection(true);
     this.personalAgentStore.refreshBriefing(true);
     this.refreshCloudSyncStatus();
     this.bridge.connectAllHosts();
@@ -2816,6 +2818,7 @@ export class OrbitHarmonyStore {
         if (refreshSidebarAfter && sidebarChanged) {
           this.refreshSidebar();
         }
+        this.hydratePrimaryRouterSelection(false);
       } finally {
         this.applyingUiPreferences = false;
       }
@@ -11947,15 +11950,60 @@ export class OrbitHarmonyStore {
     return normalizePersonalRouterConfig(snap.config);
   }
 
+  private hydratePrimaryRouterSelection(migrateLocalIfUnset: boolean): void {
+    if (this.bridge === null) {
+      return;
+    }
+    try {
+      const raw = this.bridge.getPrimaryRouterSelectionJson();
+      const parsed = JSON.parse(raw) as PrimaryRouterSelectionDto | null;
+      if (parsed !== null && typeof parsed.host_id === 'string' && parsed.host_id.trim().length > 0) {
+        const syncedHostId = parsed.host_id.trim();
+        this.primaryRouterHostId = syncedHostId;
+        this.prefsStore.setPrimaryRouterHostId(syncedHostId);
+      } else if (migrateLocalIfUnset && this.primaryRouterHostId.trim().length > 0) {
+        this.persistPrimaryRouterSelection(this.primaryRouterHostId.trim(), null);
+      } else if (!migrateLocalIfUnset && this.primaryRouterHostId.trim().length > 0) {
+        this.primaryRouterHostId = '';
+        this.prefsStore.setPrimaryRouterHostId('');
+      }
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'getPrimaryRouterSelectionJson failed', err as Object);
+    }
+  }
+
+  private persistPrimaryRouterSelection(hostId: string, agentId: string | null): void {
+    if (this.bridge === null) {
+      return;
+    }
+    try {
+      const cleanHost = hostId.trim();
+      if (cleanHost.length === 0) {
+        this.bridge.setPrimaryRouterSelectionJson(null);
+      } else {
+        const payload: PrimaryRouterSelectionDto = {
+          host_id: cleanHost,
+          agent_id: agentId,
+          updated_at_ms: Date.now(),
+        };
+        this.bridge.setPrimaryRouterSelectionJson(JSON.stringify(payload));
+      }
+    } catch (err) {
+      orbitLogWarn('OrbitStore', 'setPrimaryRouterSelectionJson failed', err as Object);
+    }
+  }
+
   public async loadRouterStatusForHost(hostId: string): Promise<void> {
     if (this.bridge === null || hostId.length === 0) {
       return;
     }
     try {
       const json = await this.bridge.getRouterConfigJson(hostId);
-      this.activeRouterStatus = JSON.parse(json) as RouterStatusSnapshotDto;
+      const snap = JSON.parse(json) as RouterStatusSnapshotDto;
+      this.activeRouterStatus = snap;
       this.primaryRouterHostId = hostId;
       this.prefsStore.setPrimaryRouterHostId(hostId);
+      this.persistPrimaryRouterSelection(hostId, snap.config?.router_agent_id ?? null);
     } catch (err) {
       orbitLogWarn('OrbitStore', `getRouterConfigJson failed for ${hostId}`, err as Object);
     }
@@ -11977,9 +12025,11 @@ export class OrbitHarmonyStore {
         null,
         activate
       );
-      this.activeRouterStatus = JSON.parse(json) as RouterStatusSnapshotDto;
+      const snap = JSON.parse(json) as RouterStatusSnapshotDto;
+      this.activeRouterStatus = snap;
       this.primaryRouterHostId = hostId;
       this.prefsStore.setPrimaryRouterHostId(hostId);
+      this.persistPrimaryRouterSelection(hostId, snap.config?.router_agent_id ?? null);
       this.showLocalizedToast(
         $r('app.string.briefing_settingsSaved'),
         'Personal Agent settings saved',

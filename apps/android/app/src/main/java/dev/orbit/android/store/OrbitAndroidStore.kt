@@ -745,6 +745,8 @@ object OrbitFormatters {
 }
 
 fun FfiAgentCard.isBackgroundWaiting(): Boolean {
+    if (this.isBackgroundWaiting) return true
+    if (this.isForegroundRunning) return false
     if (hasBackgroundTasks) return true
     val lower = statusLabel.trim().lowercase()
     return lower.startsWith("waiting")
@@ -752,7 +754,11 @@ fun FfiAgentCard.isBackgroundWaiting(): Boolean {
         || (lower.contains("background task") && lower.startsWith("running ("))
 }
 
-fun FfiAgentCard.isForegroundRunning(): Boolean = isRunning && !isBackgroundWaiting()
+fun FfiAgentCard.isForegroundRunning(): Boolean {
+    if (this.isForegroundRunning) return true
+    if (this.isBackgroundWaiting) return false
+    return isRunning && !isBackgroundWaiting()
+}
 
 fun FfiAgentCard.isTimerWaiting(): Boolean = !isForegroundRunning() && hasArmedTimers
 
@@ -1553,6 +1559,9 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
             ),
             allowedDecisions = listOf("allow", "allow_session", "deny"),
             resolvedDecision = null,
+            guardianAssessment = null,
+            planApproval = null,
+            diffFiles = emptyList(),
             timestampMs = System.currentTimeMillis(),
         )
 
@@ -3256,6 +3265,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
         val cur = _state.value
         val hostId = cur.selectedHostId ?: return emptyList()
         val cwd = cur.activeCwd
+        val workspaceId = cur.activeWorkspaceId
+        val activeAgentId = cur.selectedAgentId?.takeIf { !cur.isNewSessionMode }
         return withContext(Dispatchers.IO) {
             runCatching {
                 core?.rankMentionCandidates(
@@ -3264,6 +3275,8 @@ class OrbitAndroidStore(application: Application) : AndroidViewModel(application
                         cwd = cwd,
                         query = query,
                         limit = limit,
+                        workspaceId = workspaceId,
+                        activeAgentId = activeAgentId,
                     )
                 )
             }.getOrNull().orEmpty()

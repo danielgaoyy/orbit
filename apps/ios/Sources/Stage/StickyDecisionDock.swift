@@ -8,7 +8,7 @@ private enum StickyDecisionQueueEntry: Identifiable {
     var id: String {
         switch self {
         case let .permission(item):
-            if case let .permissionRequest(_, rid, _, _, _, _, _, _) = item { return "perm::\(rid)" }
+            if case let .permissionRequest(_, rid, _, _, _, _, _, _, _, _, _) = item { return "perm::\(rid)" }
             return "perm::\(seq)"
         case let .question(item):
             if case let .questionRequest(_, rid, _, _, _) = item { return "q::\(rid)" }
@@ -21,7 +21,7 @@ private enum StickyDecisionQueueEntry: Identifiable {
     var seq: UInt64 {
         switch self {
         case let .permission(item):
-            if case let .permissionRequest(seq, _, _, _, _, _, _, _) = item { return seq }
+            if case let .permissionRequest(seq, _, _, _, _, _, _, _, _, _, _) = item { return seq }
             return 0
         case let .question(item):
             if case let .questionRequest(seq, _, _, _, _) = item { return seq }
@@ -34,7 +34,7 @@ private enum StickyDecisionQueueEntry: Identifiable {
     var requestId: String? {
         switch self {
         case let .permission(item):
-            if case let .permissionRequest(_, rid, _, _, _, _, _, _) = item { return rid }
+            if case let .permissionRequest(_, rid, _, _, _, _, _, _, _, _, _) = item { return rid }
             return nil
         case let .question(item):
             if case let .questionRequest(_, rid, _, _, _) = item { return rid }
@@ -128,7 +128,7 @@ struct StickyDecisionDock: View {
         var existingPermissionRequestIds: Set<String> = []
 
         for item in pendingPermissions {
-            if case let .permissionRequest(_, rid, _, _, _, _, _, _) = item {
+            if case let .permissionRequest(_, rid, _, _, _, _, _, _, _, _, _) = item {
                 existingPermissionRequestIds.insert(rid)
             }
             entries.append(.permission(item))
@@ -153,12 +153,12 @@ struct StickyDecisionDock: View {
         let hostName = store.activeHost?.displayName ?? hid
         let agentTitle = store.activeAgent?.title ?? "Agent"
         return pendingPermissions.compactMap { item -> OrbitGlobalPendingDecision? in
-            guard case let .permissionRequest(_, rid, title, cmdOrPath, detail, allowed, _, _) = item else { return nil }
+            guard case let .permissionRequest(_, rid, title, cmdOrPath, detail, allowed, _, _, planApproval, _, _) = item else { return nil }
             let (toolName, argsJson): (String?, String?) = {
                 if case let .generic(tn, args) = detail { return (tn, args) }
                 return (nil, nil)
             }()
-            let isPlan = OrbitPlanApprovalLogic.isPlanApprovalPermission(
+            let isPlan = planApproval != nil || OrbitPlanApprovalLogic.isPlanApprovalPermission(
                 title: title,
                 commandOrPath: cmdOrPath,
                 toolName: toolName,
@@ -271,18 +271,31 @@ struct StickyDecisionDock: View {
                             )
 
                         case let .permission(item):
-                            if case let .permissionRequest(_, requestId, title, commandOrPath, detail, allowedDecisions, _, _) = item {
+                            if case let .permissionRequest(_, requestId, title, commandOrPath, detail, allowedDecisions, _, _, planApproval, _, _) = item {
                                 let (toolName, argsJson): (String?, String?) = {
                                     if case let .generic(tn, args) = detail { return (tn, args) }
                                     return (nil, nil)
                                 }()
-                                if let parsedPlan = OrbitPlanApprovalLogic.parsePlanApproval(
-                                    requestId: requestId,
-                                    title: title,
-                                    commandOrPath: commandOrPath,
-                                    toolName: toolName,
-                                    argumentsJson: argsJson
-                                ) {
+                                let resolvedPlan: OrbitParsedPlanApproval? = {
+                                    if let p = planApproval {
+                                        let resolvedTitle = (p.planTitle?.isEmpty == false) ? (p.planTitle ?? title) : title
+                                        return OrbitParsedPlanApproval(
+                                            requestId: requestId,
+                                            title: resolvedTitle,
+                                            planMarkdown: p.planMarkdown,
+                                            planFilePath: p.planFilePath,
+                                            allowedPrompts: p.allowedPrompts
+                                        )
+                                    }
+                                    return OrbitPlanApprovalLogic.parsePlanApproval(
+                                        requestId: requestId,
+                                        title: title,
+                                        commandOrPath: commandOrPath,
+                                        toolName: toolName,
+                                        argumentsJson: argsJson
+                                    )
+                                }()
+                                if let parsedPlan = resolvedPlan {
                                     PlanReviewCardView(
                                         store: store,
                                         plan: parsedPlan,

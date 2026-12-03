@@ -886,6 +886,7 @@ public final class OrbitIosStore: ObservableObject {
     @Published public internal(set) var globalSearchRemoteFailed: UInt32 = 0
     @Published public internal(set) var isSearchingGlobal: Bool = false
     @Published public internal(set) var routerHostCandidates: [RouterHostCapabilities] = []
+    @Published public internal(set) var syncedPrimaryRouterSelection: FfiPrimaryRouterSelection? = nil
     @Published public internal(set) var routerStatusByHost: [String: RouterStatusSnapshot] = [:]
     @Published public internal(set) var fleetMeshSnapshot: [String: [ConnectedHostSummary]] = [:]
     @Published public internal(set) var routerBusy: Bool = false
@@ -1373,12 +1374,9 @@ public final class OrbitIosStore: ObservableObject {
     /// True when no foreground turn is active, yet the agent still has running background tasks.
     public var isActiveAgentBackgroundWaiting: Bool {
         guard let agent = activeAgent else { return false }
+        if agent.isBackgroundWaiting { return true }
         let hasBgTasks = agent.hasBackgroundTasks || !(agentStage?.insights.backgroundTasks.isEmpty ?? true)
-        return OrbitAgentLogic.isAgentBackgroundWaiting(
-            statusRaw: agent.statusLabel,
-            hasActiveTurn: agent.isForegroundRunning,
-            hasBackgroundTasks: hasBgTasks
-        )
+        return hasBgTasks && !agent.isForegroundRunning
     }
 
     public func detail(forHostId hostId: String?) -> FfiHostDetail? {
@@ -2075,6 +2073,9 @@ public final class OrbitIosStore: ObservableObject {
                     ),
                     allowedDecisions: ["deny", "allow_always", "allow"],
                     resolvedDecision: nil,
+                    guardianAssessment: nil,
+                    planApproval: nil,
+                    diffFiles: [],
                     timestampMs: nil
                 )
             ]
@@ -2699,7 +2700,10 @@ public final class OrbitIosStore: ObservableObject {
                 FfiQueuedPrompt(queueId: "demo-q1", displayText: "Run XCTest suite & capture iOS screenshots", badges: [], createdAtRfc3339: "2026-11-22T06:01:00Z")
             ],
             labels: [:],
-            isPersonalRouter: false
+            isPersonalRouter: false,
+            isForegroundRunning: true,
+            isBackgroundWaiting: false,
+            supportsFastMode: false
         )
         let demoDetail = FfiHostDetail(
             revision: 1,
@@ -2772,7 +2776,7 @@ public final class OrbitIosStore: ObservableObject {
         )
         let turn1 = FfiStageTurn(
             key: "demo-turn-1", turnIndex: 0, anchorSeq: 1,
-            userPrompt: .userPrompt(seq: 1, messageId: "demo-u1", text: "Align iOS chat, markdown tables, and sidebar with Desktop v0.8.2", badges: [], blocks: [], timestampMs: startMs),
+            userPrompt: .userPrompt(seq: 1, messageId: "demo-u1", text: "Align iOS chat, markdown tables, and sidebar with Desktop v0.8.2", displayText: "Align iOS chat, markdown tables, and sidebar with Desktop v0.8.2", slashDirective: nil, badges: [], inferredBadges: [], blocks: [], timestampMs: startMs),
             agentMessage: nil, isCompactionCommand: false, foldedSteps: [],
             workCounts: counts1, workSummaryLabel: summary1.label, workSummaryLiveLabel: summary1.liveLabel,
             workSummaryLiveDetail: nil, workSummaryIncludesFailure: false,
@@ -2781,7 +2785,7 @@ public final class OrbitIosStore: ObservableObject {
             liveSegments: [
                 .stepGroup(key: "demo-sg-1", firstSeq: 2, items: [
                     .assistantThinking(seq: 2, itemId: "demo-t1", text: "Auditing FFI bindings and iOS view lifecycles.", headline: "Auditing iOS vs Desktop parity", timestampMs: startMs + 2_000)
-                ], summary: summary1, thoughtDurationMs: 2_400, workDurationMs: 6_800, startedAtMs: startMs, latestActivityMs: nowMs, hasFollowingContent: true, hasRunningStep: false),
+                ], summary: summary1, thoughtDurationMs: 2_400, workDurationMs: 6_800, startedAtMs: startMs, latestActivityMs: nowMs, hasFollowingContent: true, hasRunningStep: false, workOrdinal: 0, foldHint: nil),
                 .assistantMessage(key: "demo-am-1", item: replyItem1)
             ],
             turnDiffs: [], hasError: false, hasUnrecoveredError: false, hasActiveItem: false,
@@ -3988,8 +3992,12 @@ public final class OrbitIosStore: ObservableObject {
         guard let stage else { return }
         var sections: [String] = []
         for turn in stage.turns {
-            if case let .userPrompt(_, _, text, _, _, _)? = turn.userPrompt {
-                let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if case let .userPrompt(_, _, text, displayText, slashDirective, _, _, _, _)? = turn.userPrompt {
+                let t = OrbitAgentLogic.resolvedUserPromptText(
+                    displayText: displayText,
+                    slashDirective: slashDirective,
+                    rawText: text
+                )
                 if !t.isEmpty {
                     sections.append("## User\n\(t)")
                 }
@@ -5479,7 +5487,10 @@ public final class OrbitIosStore: ObservableObject {
             seq: optSeq,
             messageId: "opt-\(UUID().uuidString)",
             text: text,
+            displayText: text,
+            slashDirective: nil,
             badges: badges,
+            inferredBadges: [],
             blocks: [],
             timestampMs: nowMs
         )
@@ -5633,7 +5644,7 @@ public final class OrbitIosStore: ObservableObject {
     ) {
         if requestId.hasPrefix("demo-perm-") {
             demoPendingPermissions.removeAll { item in
-                if case let .permissionRequest(_, rid, _, _, _, _, _, _) = item {
+                if case let .permissionRequest(_, rid, _, _, _, _, _, _, _, _, _) = item {
                     return rid == requestId
                 }
                 return false
@@ -8009,8 +8020,11 @@ public final class OrbitIosStore: ObservableObject {
         guard let core else { return }
         coreReadQueue.async { [weak self] in
             let prefs = core.uiPreferences()
+            let routerSelection = core.getPrimaryRouterSelection()
             Task { @MainActor [weak self] in
-                self?.applyUiPreferences(prefs)
+                guard let self else { return }
+                self.syncedPrimaryRouterSelection = routerSelection
+                self.applyUiPreferences(prefs)
             }
         }
     }
@@ -8274,24 +8288,46 @@ public final class OrbitIosStore: ObservableObject {
         defaults.synchronize()
     }
     #endif
+
+    public func getPrimaryRouterSelection() -> FfiPrimaryRouterSelection? {
+        syncedPrimaryRouterSelection ?? core?.getPrimaryRouterSelection()
+    }
+
+    public func setPrimaryRouterSelection(hostId: String?, agentId: String? = nil) {
+        guard let core else { return }
+        let selection: FfiPrimaryRouterSelection? = hostId.flatMap { raw in
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return nil }
+            return FfiPrimaryRouterSelection(
+                hostId: clean,
+                agentId: agentId,
+                updatedAtMs: UInt64(Date().timeIntervalSince1970 * 1000)
+            )
+        }
+        syncedPrimaryRouterSelection = selection
+        coreWriteQueue.async {
+            _ = try? core.setPrimaryRouterSelection(selection: selection)
+        }
+    }
+
+    public func providerSubagentTurns(
+        hostId: String,
+        parentAgentId: String,
+        subagentId: String,
+        fallbackPrompt: String? = nil
+    ) -> [FfiStageTurn] {
+        core?.providerSubagentTurns(
+            hostId: hostId,
+            parentAgentId: parentAgentId,
+            subagentId: subagentId,
+            fallbackPrompt: fallbackPrompt
+        ) ?? []
+    }
 }
 
 // MARK: - FfiAgentCard Foreground-Running Semantics (Desktop Parity)
 
 public extension FfiAgentCard {
-    /// True when the agent is idle in the foreground and only waiting on background tasks / timers.
-    var isBackgroundWaiting: Bool {
-        if hasBackgroundTasks { return true }
-        let lower = statusLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower.hasPrefix("waiting") { return true }
-        return OrbitAgentLogic.isBackgroundWaitingStatusLabel(statusLabel)
-    }
-
-    /// True ONLY when a foreground turn or active autonomous wakeup is executing.
-    var isForegroundRunning: Bool {
-        isRunning && !isBackgroundWaiting
-    }
-
     /// True when the agent has an armed timer/schedule while not running in the foreground.
     var isTimerWaiting: Bool {
         !isForegroundRunning && hasArmedTimers

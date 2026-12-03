@@ -73,6 +73,9 @@ export function peerFinishStatus(item: AgentMessage, cleanBody?: string): Coales
  * protocol/system noise (`<orbit-fleet-state>`, `<orbit-fleet-delta>`, control signals).
  */
 export function isDirectAgentPromptBubble(item: AgentMessage): boolean {
+  if (item.visibility !== undefined) {
+    return item.visibility === "direct_prompt_bubble";
+  }
   if (item.kind !== "direct_message") return false;
   if (item.permission_context) return false;
   const parsed = extractDirectAgentMessagePresentation(item.text, item);
@@ -90,6 +93,9 @@ export function isDirectAgentPromptBubble(item: AgentMessage): boolean {
  * - failed `finish_notification` alerts (rendered via `AgentMessageCard`)
  */
 export function isTimelineAgentMessageHidden(item: AgentMessage): boolean {
+  if (item.visibility !== undefined) {
+    return item.visibility === "hidden";
+  }
   if (item.kind === "heartbeat") return false;
   if (item.permission_context) return false;
   if (item.kind === "finish_notification") {
@@ -143,6 +149,7 @@ export function coalescePeerFinishes(
         latest_activity_ms: seg.latest_activity_ms ?? prev.latest_activity_ms,
         has_running_step: prev.has_running_step || seg.has_running_step,
         has_following_content: seg.has_following_content,
+        fold_hint: null,
       };
     } else {
       visible.push(seg);
@@ -189,6 +196,7 @@ export function resolveCompletedTurnWorkFold(params: {
   turnHasUnrecoveredError: boolean;
   locale?: OrbitLocale;
   stepGroupSplits?: ReadonlyMap<string, StepGroupSplitResult>;
+  turnFoldHint?: StageTurnView["fold_hint"];
 }): CompletedTurnWorkFoldPlan {
   const {
     segments,
@@ -196,8 +204,10 @@ export function resolveCompletedTurnWorkFold(params: {
     turnHasUnrecoveredError,
     locale = DEFAULT_LOCALE,
     stepGroupSplits,
+    turnFoldHint,
   } = params;
   if (isTurnActive || segments.length < 2) return NO_TURN_WORK_FOLD;
+  if (turnFoldHint && !turnFoldHint.is_worked_only_foldable) return NO_TURN_WORK_FOLD;
   const lastSeg = segments[segments.length - 1];
   if (
     !lastSeg ||

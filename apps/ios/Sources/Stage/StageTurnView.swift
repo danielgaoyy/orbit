@@ -210,7 +210,7 @@ struct StageTurnView: View, Equatable {
     @State private var imageGalleryPresentation: PromptImageGalleryPresentation? = nil
 
     private var visibleLiveSegments: [FfiTurnLiveSegment] {
-        let source = (turn.displaySegments?.isEmpty == false) ? (turn.displaySegments ?? turn.liveSegments) : turn.liveSegments
+        let source = isPersonalAgentSession ? turn.liveSegments : (turn.displaySegments ?? turn.liveSegments)
         return OrbitStageFoldLogic.filterVisibleSegments(source)
     }
 
@@ -282,7 +282,7 @@ struct StageTurnView: View, Equatable {
     private var isPersonalAgentReportTurn: Bool {
         guard isPersonalAgentSession,
               let agentMsg = turn.agentMessage,
-              case let .agentMessage(_, _, kind, _, _, _, _, _, permissionContext, _, _, _, _, _, _, _, _) = agentMsg else {
+              case let .agentMessage(_, _, kind, _, _, _, _, _, _, _, _, _, permissionContext, _, _, _, _, _, _, _, _, _, _) = agentMsg else {
             return false
         }
         return permissionContext == nil && kind != .heartbeat
@@ -299,20 +299,28 @@ struct StageTurnView: View, Equatable {
             } else {
                 VStack(alignment: .leading, spacing: OrbitSpacing.md) {
                     if let promptItem = turn.userPrompt,
-                       case let .userPrompt(promptSeq, _, text, badges, blocks, timestampMs) = promptItem {
+                       case let .userPrompt(promptSeq, _, text, displayText, slashDirective, badges, inferredBadges, blocks, timestampMs) = promptItem {
+                        let resolvedCopyText = OrbitAgentLogic.resolvedUserPromptText(
+                            displayText: displayText,
+                            slashDirective: slashDirective,
+                            rawText: text
+                        )
                         UserPromptBubbleView(
                             text: text,
                             badges: badges,
+                            displayText: displayText,
+                            slashDirective: slashDirective,
+                            inferredBadges: inferredBadges,
                             blocks: blocks,
                             timestampMs: timestampMs,
                             hostId: selectedHostId,
                             cwd: activeCwd,
                             isBusy: isActiveAgentTurnBusy,
                             onCopy: {
-                                actions.copyPromptText(text)
+                                actions.copyPromptText(resolvedCopyText)
                             },
                             onRewind: !isActiveAgentTurnBusy ? {
-                                rewindRequest = OrbitRewindRequest(seq: promptSeq, promptText: text)
+                                rewindRequest = OrbitRewindRequest(seq: promptSeq, promptText: resolvedCopyText)
                             } : nil,
                             onOpenFileLink: { path, line, endLine in
                                 actions.openWorkspaceFiles(initialPath: path, line: line, endLine: endLine)
@@ -327,15 +335,21 @@ struct StageTurnView: View, Equatable {
                     }
 
                     if let agentMsg = turn.agentMessage,
-                       case let .agentMessage(_, _, kind, sourceAgentId, sourceHostId, sourceTitle, event, text, permissionContext, deliveryStatus, _, _, queuedAtMs, dispatchedAtMs, settledAtMs, blocks, timestampMs) = agentMsg {
+                       case let .agentMessage(_, _, kind, sourceAgentId, sourceHostId, sourceTitle, event, displaySourceAgentId, displaySourceHostId, displaySourceTitle, displayEvent, text, permissionContext, deliveryStatus, _, _, queuedAtMs, dispatchedAtMs, settledAtMs, visibility, cleanText, blocks, timestampMs) = agentMsg,
+                       visibility != .hidden || (isPersonalAgentSession && permissionContext == nil && kind != .heartbeat) {
+                        let resolvedSourceAgentId = displaySourceAgentId ?? sourceAgentId
+                        let resolvedSourceHostId = displaySourceHostId ?? sourceHostId
+                        let resolvedSourceTitle = displaySourceTitle ?? sourceTitle
+                        let resolvedEvent = displayEvent ?? event
+                        let resolvedBody = cleanText ?? text
                         if isPersonalAgentSession && permissionContext == nil && kind != .heartbeat {
                             PersonalAgentReportHeaderView(
                                 selectedHostId: selectedHostId,
-                                sourceHostId: sourceHostId,
-                                sourceAgentId: sourceAgentId,
-                                sourceTitle: sourceTitle,
-                                event: event,
-                                text: text,
+                                sourceHostId: resolvedSourceHostId,
+                                sourceAgentId: resolvedSourceAgentId,
+                                sourceTitle: resolvedSourceTitle,
+                                event: resolvedEvent,
+                                text: resolvedBody,
                                 hostDisplayNames: hostDisplayNames,
                                 actions: actions
                             )
@@ -344,11 +358,11 @@ struct StageTurnView: View, Equatable {
                                 selectedHostId: selectedHostId,
                                 actions: actions,
                                 kind: kind,
-                                sourceAgentId: sourceAgentId,
-                                sourceHostId: sourceHostId,
-                                sourceTitle: sourceTitle,
-                                event: event,
-                                text: text,
+                                sourceAgentId: resolvedSourceAgentId,
+                                sourceHostId: resolvedSourceHostId,
+                                sourceTitle: resolvedSourceTitle,
+                                event: resolvedEvent,
+                                text: resolvedBody,
                                 permissionContext: permissionContext,
                                 isPermissionStillLive: permissionContext.map { livePendingPermissionIds.contains($0.permissionRequestId) } ?? false,
                                 deliveryStatus: deliveryStatus,
@@ -367,8 +381,8 @@ struct StageTurnView: View, Equatable {
                                 settledStepsSection
 
                                 ForEach(Array(turn.notices.enumerated()), id: \.offset) { _, noticeItem in
-                                    if case let .notice(_, level, message, _) = noticeItem {
-                                        TurnNoticeRow(level: level, message: message)
+                                    if case let .notice(_, level, message, retry, _) = noticeItem {
+                                        TurnNoticeRow(level: level, message: message, retry: retry)
                                     }
                                 }
 
@@ -389,8 +403,8 @@ struct StageTurnView: View, Equatable {
                                 }
                             } else {
                                 ForEach(Array(turn.notices.enumerated()), id: \.offset) { _, noticeItem in
-                                    if case let .notice(_, level, message, _) = noticeItem {
-                                        TurnNoticeRow(level: level, message: message)
+                                    if case let .notice(_, level, message, retry, _) = noticeItem {
+                                        TurnNoticeRow(level: level, message: message, retry: retry)
                                     }
                                 }
 
@@ -402,15 +416,15 @@ struct StageTurnView: View, Equatable {
 
                             if isPersonalAgentSession,
                                let agentMsg = turn.agentMessage,
-                               case let .agentMessage(_, _, kind, sourceAgentId, sourceHostId, sourceTitle, _, text, permissionContext, _, _, _, _, _, _, _, _) = agentMsg,
+                               case let .agentMessage(_, _, kind, sourceAgentId, sourceHostId, sourceTitle, _, displaySourceAgentId, displaySourceHostId, displaySourceTitle, _, text, permissionContext, _, _, _, _, _, _, _, cleanText, _, _) = agentMsg,
                                permissionContext == nil,
                                kind != .heartbeat {
                                 PersonalAgentReportDetailDisclosure(
                                     selectedHostId: selectedHostId,
-                                    sourceHostId: sourceHostId,
-                                    sourceAgentId: sourceAgentId,
-                                    sourceTitle: sourceTitle,
-                                    text: text,
+                                    sourceHostId: displaySourceHostId ?? sourceHostId,
+                                    sourceAgentId: displaySourceAgentId ?? sourceAgentId,
+                                    sourceTitle: displaySourceTitle ?? sourceTitle,
+                                    text: cleanText ?? text,
                                     actions: actions
                                 )
                             }
@@ -573,7 +587,7 @@ struct StageTurnView: View, Equatable {
         return VStack(alignment: .leading, spacing: OrbitSpacing.sm) {
             ForEach(Array(segments.enumerated()), id: \.element.segmentKey) { segIdx, segment in
                 switch segment {
-                case let .stepGroup(segKey, _, items, summary, thoughtDurationMs, workDurationMs, segStartedAtMs, segLatestActivityMs, hasFollowingContent, hasRunningStep):
+                case let .stepGroup(segKey, _, items, summary, thoughtDurationMs, workDurationMs, segStartedAtMs, segLatestActivityMs, hasFollowingContent, hasRunningStep, _, _):
                     let isLastVisible = segIdx == segments.count - 1
                     let isSegLiveActive = OrbitAgentLogic.isStepGroupLiveActive(
                         isTurnActive: isTurnActive,
@@ -641,25 +655,31 @@ struct StageTurnView: View, Equatable {
                     }
 
                 case let .agentMessage(_, item):
-                    if case let .agentMessage(_, _, kind, sourceAgentId, sourceHostId, sourceTitle, event, text, permissionContext, deliveryStatus, _, _, queuedAtMs, dispatchedAtMs, settledAtMs, blocks, timestampMs) = item {
+                    if case let .agentMessage(_, _, kind, sourceAgentId, sourceHostId, sourceTitle, event, displaySourceAgentId, displaySourceHostId, displaySourceTitle, displayEvent, text, permissionContext, deliveryStatus, _, _, queuedAtMs, dispatchedAtMs, settledAtMs, visibility, cleanText, blocks, timestampMs) = item,
+                       visibility != .hidden || (isPersonalAgentSession && permissionContext == nil && kind != .heartbeat) {
+                        let resolvedSourceAgentId = displaySourceAgentId ?? sourceAgentId
+                        let resolvedSourceHostId = displaySourceHostId ?? sourceHostId
+                        let resolvedSourceTitle = displaySourceTitle ?? sourceTitle
+                        let resolvedEvent = displayEvent ?? event
+                        let resolvedBody = cleanText ?? text
                         if isPersonalAgentSession && permissionContext == nil && kind != .heartbeat {
                             VStack(alignment: .leading, spacing: 4) {
                                 PersonalAgentReportHeaderView(
                                     selectedHostId: selectedHostId,
-                                    sourceHostId: sourceHostId,
-                                    sourceAgentId: sourceAgentId,
-                                    sourceTitle: sourceTitle,
-                                    event: event,
-                                    text: text,
+                                    sourceHostId: resolvedSourceHostId,
+                                    sourceAgentId: resolvedSourceAgentId,
+                                    sourceTitle: resolvedSourceTitle,
+                                    event: resolvedEvent,
+                                    text: resolvedBody,
                                     hostDisplayNames: hostDisplayNames,
                                     actions: actions
                                 )
                                 PersonalAgentReportDetailDisclosure(
                                     selectedHostId: selectedHostId,
-                                    sourceHostId: sourceHostId,
-                                    sourceAgentId: sourceAgentId,
-                                    sourceTitle: sourceTitle,
-                                    text: text,
+                                    sourceHostId: resolvedSourceHostId,
+                                    sourceAgentId: resolvedSourceAgentId,
+                                    sourceTitle: resolvedSourceTitle,
+                                    text: resolvedBody,
                                     actions: actions
                                 )
                             }
@@ -668,11 +688,11 @@ struct StageTurnView: View, Equatable {
                                 selectedHostId: selectedHostId,
                                 actions: actions,
                                 kind: kind,
-                                sourceAgentId: sourceAgentId,
-                                sourceHostId: sourceHostId,
-                                sourceTitle: sourceTitle,
-                                event: event,
-                                text: text,
+                                sourceAgentId: resolvedSourceAgentId,
+                                sourceHostId: resolvedSourceHostId,
+                                sourceTitle: resolvedSourceTitle,
+                                event: resolvedEvent,
+                                text: resolvedBody,
                                 permissionContext: permissionContext,
                                 isPermissionStillLive: permissionContext.map { livePendingPermissionIds.contains($0.permissionRequestId) } ?? false,
                                 deliveryStatus: deliveryStatus,
@@ -686,8 +706,8 @@ struct StageTurnView: View, Equatable {
                     }
 
                 case let .notice(_, item):
-                    if case let .notice(_, level, message, _) = item {
-                        TurnNoticeRow(level: level, message: message)
+                    if case let .notice(_, level, message, retry, _) = item {
+                        TurnNoticeRow(level: level, message: message, retry: retry)
                     }
 
                 case let .compaction(_, label):
@@ -724,12 +744,12 @@ struct StageTurnView: View, Equatable {
                 if !joined.isEmpty {
                     parts.append(joined)
                 }
-            case let .codeBlock(_, rawCode, _):
+            case let .codeBlock(_, rawCode, _, _, _):
                 let cleanCode = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleanCode.isEmpty {
                     parts.append(cleanCode)
                 }
-            case let .mathBlock(tex, _):
+            case let .mathBlock(tex, _, _, _):
                 let cleanTex = tex.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !cleanTex.isEmpty {
                     parts.append("$$\n\(cleanTex)\n$$")
@@ -764,7 +784,7 @@ struct StageTurnView: View, Equatable {
 private extension FfiTurnLiveSegment {
     var segmentKey: String {
         switch self {
-        case let .stepGroup(key, _, _, _, _, _, _, _, _, _): return key
+        case let .stepGroup(key, _, _, _, _, _, _, _, _, _, _, _): return key
         case let .assistantMessage(key, _): return key
         case let .agentMessage(key, _): return key
         case let .notice(key, _): return key
@@ -1434,6 +1454,9 @@ private struct WrappingHStackLayout: Layout {
 struct UserPromptBubbleView: View {
     let text: String
     let badges: [FfiPromptBadge]
+    var displayText: String? = nil
+    var slashDirective: String? = nil
+    var inferredBadges: [FfiPromptBadge] = []
     var blocks: [FfiRichBlock] = []
     var timestampMs: Int64? = nil
     var hostId: String? = nil
@@ -1451,7 +1474,17 @@ struct UserPromptBubbleView: View {
     @State private var copied = false
 
     private var presentation: PromptPresentation {
-        extractUserPromptPresentation(text: text, badges: badges)
+        if let rustDisplay = displayText {
+            var resolvedBadges = badges.isEmpty ? inferredBadges : badges
+            if let dir = slashDirective?.trimmingCharacters(in: .whitespacesAndNewlines), !dir.isEmpty,
+               !resolvedBadges.contains(where: { $0.kind == "slash" && $0.label.caseInsensitiveCompare(dir) == .orderedSame }) {
+                resolvedBadges.insert(FfiPromptBadge(kind: "slash", label: dir, path: nil), at: 0)
+            }
+            let sanitized = rustDisplay != text.trimmingCharacters(in: .whitespacesAndNewlines)
+                || (badges.isEmpty && !resolvedBadges.isEmpty)
+            return PromptPresentation(cleanText: rustDisplay, badges: resolvedBadges, sanitizedLegacy: sanitized)
+        }
+        return extractUserPromptPresentation(text: text, badges: badges)
     }
 
     private var slashBadge: FfiPromptBadge? {
@@ -2374,7 +2407,7 @@ struct StepRailListView: View {
 
     private func stepRowKey(_ item: FfiTimelineItem, fallbackIndex: Int) -> String {
         switch item {
-        case let .userPrompt(seq, id, _, _, _, _):
+        case let .userPrompt(seq, id, _, _, _, _, _, _, _):
             return id.isEmpty ? "prompt-seq-\(seq)" : "prompt-\(id)"
         case let .assistantThinking(seq, id, _, _, _):
             return id.isEmpty ? "think-seq-\(seq)" : "think-\(id)"
@@ -2382,27 +2415,27 @@ struct StepRailListView: View {
             return id.isEmpty ? "msg-seq-\(seq)" : "msg-\(id)"
         case let .toolCall(seq, callId, _, _, _, _, _, _, _):
             return callId.isEmpty ? "tool-seq-\(seq)" : "tool-\(callId)"
-        case let .permissionRequest(seq, id, _, _, _, _, _, _):
+        case let .permissionRequest(seq, id, _, _, _, _, _, _, _, _, _):
             return id.isEmpty ? "perm-seq-\(seq)" : "perm-\(id)"
         case let .questionRequest(seq, id, _, _, _):
             return id.isEmpty ? "q-seq-\(seq)" : "q-\(id)"
-        case let .notice(seq, _, _, _):
+        case let .notice(seq, _, _, _, _):
             return "notice-\(seq)-\(fallbackIndex)"
-        case let .agentMessage(seq, id, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _):
+        case let .agentMessage(seq, id, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _):
             return id.isEmpty ? "agmsg-seq-\(seq)" : "agmsg-\(id)"
         }
     }
 
     private func stepSeq(_ item: FfiTimelineItem) -> UInt64 {
         switch item {
-        case let .userPrompt(seq, _, _, _, _, _): return seq
+        case let .userPrompt(seq, _, _, _, _, _, _, _, _): return seq
         case let .assistantThinking(seq, _, _, _, _): return seq
         case let .assistantMessage(seq, _, _, _, _, _): return seq
         case let .toolCall(seq, _, _, _, _, _, _, _, _): return seq
-        case let .permissionRequest(seq, _, _, _, _, _, _, _): return seq
+        case let .permissionRequest(seq, _, _, _, _, _, _, _, _, _, _): return seq
         case let .questionRequest(seq, _, _, _, _): return seq
-        case let .notice(seq, _, _, _): return seq
-        case let .agentMessage(seq, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _): return seq
+        case let .notice(seq, _, _, _, _): return seq
+        case let .agentMessage(seq, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _): return seq
         }
     }
 }
@@ -2438,7 +2471,7 @@ struct StepRowView: View {
             case let .assistantMessage(_, _, text, _, blocks, _):
                 intermediateMessageRow(text: text, blocks: blocks)
 
-            case let .permissionRequest(_, _, title, _, _, _, resolvedDecision, _):
+            case let .permissionRequest(_, _, title, _, _, _, resolvedDecision, _, _, _, _):
                 resolvedPermissionRow(title: title, resolvedDecision: resolvedDecision)
 
             case let .questionRequest(_, _, questions, _, _):
@@ -2455,19 +2488,19 @@ struct StepRowView: View {
                     diffFiles: diffFiles
                 )
 
-            case let .notice(_, level, message, _):
-                TurnNoticeRow(level: level, message: message)
+            case let .notice(_, level, message, retry, _):
+                TurnNoticeRow(level: level, message: message, retry: retry)
 
-            case let .agentMessage(_, _, kind, sourceAgentId, sourceHostId, sourceTitle, event, text, permissionContext, deliveryStatus, _, _, queuedAtMs, dispatchedAtMs, settledAtMs, blocks, timestampMs):
+            case let .agentMessage(_, _, kind, sourceAgentId, sourceHostId, sourceTitle, event, displaySourceAgentId, displaySourceHostId, displaySourceTitle, displayEvent, text, permissionContext, deliveryStatus, _, _, queuedAtMs, dispatchedAtMs, settledAtMs, _, cleanText, blocks, timestampMs):
                 AgentMessageCardView(
                     selectedHostId: selectedHostId,
                     actions: actions,
                     kind: kind,
-                    sourceAgentId: sourceAgentId,
-                    sourceHostId: sourceHostId,
-                    sourceTitle: sourceTitle,
-                    event: event,
-                    text: text,
+                    sourceAgentId: displaySourceAgentId ?? sourceAgentId,
+                    sourceHostId: displaySourceHostId ?? sourceHostId,
+                    sourceTitle: displaySourceTitle ?? sourceTitle,
+                    event: displayEvent ?? event,
+                    text: cleanText ?? text,
                     permissionContext: permissionContext,
                     deliveryStatus: deliveryStatus,
                     queuedAtMs: queuedAtMs,
@@ -3239,8 +3272,10 @@ struct StepRowView: View {
 struct TurnNoticeRow: View {
     let level: String
     let message: String
+    var retry: FfiRetryNotice? = nil
 
     @Environment(\.orbitPalette) private var palette
+    @State private var retryDetailExpanded = false
 
     private var trimmedMessage: String {
         message.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3290,7 +3325,100 @@ struct TurnNoticeRow: View {
     }
 
     var body: some View {
-        if !trimmedMessage.isEmpty {
+        if let retry, retry.recovered {
+            let label = retry.attempt <= 1
+                ? OrbitL10n.tr("Recovered after 1 retry")
+                : OrbitL10n.fmt("Recovered after %d retries", Int(retry.attempt))
+            let detail = retry.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            VStack(alignment: .leading, spacing: 0) {
+                Button {
+                    if !detail.isEmpty {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            retryDetailExpanded.toggle()
+                        }
+                    }
+                } label: {
+                    HStack(alignment: .top, spacing: OrbitSpacing.sm) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(OrbitTypography.iconSmall)
+                            .foregroundStyle(palette.warning)
+                            .padding(.top, 2)
+                        Text(label)
+                            .font(OrbitTypography.subhead(.medium))
+                            .foregroundStyle(palette.fgSecondary)
+                        if !retry.summary.isEmpty {
+                            Text(retry.summary)
+                                .font(OrbitTypography.meta(.regular))
+                                .foregroundStyle(palette.fgMuted)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        if !detail.isEmpty {
+                            Image(systemName: retryDetailExpanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(palette.fgMuted)
+                                .padding(.top, 3)
+                        }
+                    }
+                    .padding(.horizontal, OrbitSpacing.md)
+                    .padding(.vertical, OrbitSpacing.sm)
+                }
+                .buttonStyle(.plain)
+
+                if retryDetailExpanded && !detail.isEmpty {
+                    OrbitHairline()
+                    Text(detail)
+                        .font(OrbitTypography.code(.regular))
+                        .foregroundStyle(palette.fgSecondary)
+                        .textSelection(.enabled)
+                        .padding(.horizontal, OrbitSpacing.md)
+                        .padding(.vertical, OrbitSpacing.sm)
+                }
+            }
+            .background(palette.subtleFill)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(palette.hairline, lineWidth: 0.5)
+            )
+        } else if let retry {
+            let badgeText = retry.maxAttempts.map { "\(retry.attempt)/\($0)" } ?? "#\(retry.attempt)"
+            let detailText = retry.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            HStack(alignment: .top, spacing: OrbitSpacing.sm) {
+                Image(systemName: iconName)
+                    .font(OrbitTypography.iconSmall)
+                    .foregroundStyle(accentColor)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(retry.summary.isEmpty ? OrbitL10n.tr("API error") : retry.summary)
+                            .font(OrbitTypography.subhead(.medium))
+                            .foregroundStyle(accentColor)
+                        Text(badgeText)
+                            .font(OrbitTypography.code(.medium))
+                            .foregroundStyle(palette.fgSecondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(palette.canvas, in: Capsule())
+                    }
+                    if !detailText.isEmpty {
+                        Text(detailText)
+                            .font(OrbitTypography.meta(.regular))
+                            .foregroundStyle(palette.fgSecondary)
+                            .textSelection(.enabled)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, OrbitSpacing.md)
+            .padding(.vertical, OrbitSpacing.sm)
+            .background(accentColor.opacity(0.06))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(accentColor.opacity(0.22), lineWidth: 0.5)
+            )
+        } else if !trimmedMessage.isEmpty {
             HStack(alignment: .top, spacing: OrbitSpacing.sm) {
                 Image(systemName: iconName)
                     .font(OrbitTypography.iconSmall)

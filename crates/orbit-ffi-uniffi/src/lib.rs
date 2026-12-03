@@ -53,7 +53,7 @@ use orbit_client_core::export::{
 };
 use orbit_client_core::render::{
     DiffFileView, DiffLineKind, DiffLineView, HighlightedLineView, HighlightedTokenView,
-    InlineSpanView, RichBlockView, TableAlignmentView, TableCellView, TableRowView,
+    InlineDiffSpan, InlineSpanView, RichBlockView, TableAlignmentView, TableCellView, TableRowView,
     TerminalRowView, TerminalScreenView, TerminalSpanView,
     parse_markdown_blocks as core_parse_markdown_blocks,
 };
@@ -62,31 +62,35 @@ use orbit_client_core::sidebar::{
     SidebarProjectSort, SidebarThreadFilter, SidebarWorkspaceGroupView,
 };
 use orbit_client_core::stage::{
-    AgentStageDeltaView, AgentStageView, PendingPlanApprovalView, SessionBackgroundTaskKind,
-    SessionBackgroundTaskStatus, SessionBackgroundTaskView, SessionInsightsView,
-    SessionSubagentEntryView, SessionTouchedFileAction, SessionTouchedFileView, StageTurnView,
+    AgentMessageVisibility, AgentStageDeltaView, AgentStageView, PendingPlanApprovalView,
+    SessionBackgroundTaskKind, SessionBackgroundTaskStatus, SessionBackgroundTaskView,
+    SessionInsightsView, SessionLinkView, SessionPullRequestView, SessionSubagentEntryView,
+    SessionTouchedFileAction, SessionTouchedFileView, StageTurnView, ToolIconKind,
     ToolStepDescriptorView, ToolStepKind, TurnCompactionItemView, TurnFileDiffSummaryView,
     TurnFoldHintView, TurnLiveSegmentView, TurnWorkCountsView, WorkSummaryResultView,
     describe_tool_detail, extract_thinking_headline,
 };
+use orbit_client_core::subagents::SubagentLineageStepView;
 use orbit_client_core::{HostConnectionState, HostRouteMode};
 use orbit_protocol::{
     AcpAgentAvailability, AcpAgentSource, AcpAgentSpec, AcpProbeResult, AgentMessageDeliveryStatus,
     AgentMessageKind, ArtifactDetail, ArtifactKind, ArtifactRevisionMeta, ArtifactSummary,
     AttentionState, ConditionalTimerRecord, ConditionalTimerState, DirectoryEntry,
     DiscoveredProject, ForkTarget, GoalControlAction, GoalCriterion, GoalRunRecord, GoalStatus,
-    HandoffFileChange, MonitorKind, MonitorStatus, MonitorWatchRecord, NestedGitRepo,
-    PermissionCheckpointRef, PromptBadge, ProviderKind, ProviderModelCatalog, ProviderModelSpec,
-    ProviderQuotaSnapshot, ProviderSubagentDescriptor, ProviderSubagentEvent,
+    GuardianAssessment, GuardianDecision, GuardianRiskLevel, HandoffFileChange, MonitorKind,
+    MonitorStatus, MonitorWatchRecord, NestedGitRepo, PermissionCheckpointRef, PickedElementBox,
+    PlanApprovalPayload, PrimaryRouterSelection, PromptBadge, ProviderKind, ProviderModelCatalog,
+    ProviderModelSpec, ProviderQuotaSnapshot, ProviderSubagentDescriptor, ProviderSubagentEvent,
     ProviderSubagentStatus, PushDeviceRecord, PushPlatform, PushPreferences, QuestionItem,
-    QuotaWindow, ReasoningEffort, ScheduleKind, ScheduleNewAgentConfig, ScheduleRunRecord,
-    ScheduleRunStatus, ScheduleSpec, ScheduleStatus, ScheduleTarget, SessionMode, TerminalSummary,
-    ThinkingOptionSpec, TimelinePayload, TimerCondition, ToolCallDetail, ToolCallStatus,
-    WorkflowKind, WorkflowRunRecord, WorkflowRunStatus, WorkflowStepRecord, WorkflowStepStatus,
-    WorkspaceBoardSnapshot, WorkspaceClusterSuggestion, WorkspaceEventKind, WorkspaceEventRecord,
-    WorkspaceFileConflict, WorkspaceIsolation, WorkspaceOrganizeEvent, WorkspaceOrganizePhase,
-    WorkspaceScriptInfo, WorkspaceScriptKind, WorkspaceScriptStatus, WorkspaceSummary,
-    WorktreeHandoffDirection, WorktreeHandoffMode, WorktreeHandoffOutcome, WorktreeHandoffPreview,
+    QuotaWindow, ReasoningEffort, RetryNoticeView, ScheduleKind, ScheduleNewAgentConfig,
+    ScheduleRunRecord, ScheduleRunStatus, ScheduleSpec, ScheduleStatus, ScheduleTarget,
+    SessionMode, TerminalSummary, ThinkingOptionSpec, TimelinePayload, TimerCondition,
+    ToolCallDetail, ToolCallStatus, WorkflowKind, WorkflowRunRecord, WorkflowRunStatus,
+    WorkflowStepRecord, WorkflowStepStatus, WorkspaceBoardSnapshot, WorkspaceClusterSuggestion,
+    WorkspaceEventKind, WorkspaceEventRecord, WorkspaceFileConflict, WorkspaceIsolation,
+    WorkspaceOrganizeEvent, WorkspaceOrganizePhase, WorkspaceScriptInfo, WorkspaceScriptKind,
+    WorkspaceScriptStatus, WorkspaceSummary, WorktreeHandoffDirection, WorktreeHandoffMode,
+    WorktreeHandoffOutcome, WorktreeHandoffPreview,
 };
 
 uniffi::setup_scaffolding!();
@@ -735,6 +739,8 @@ pub struct FfiHostCard {
     pub board_cas_supported: bool,
     #[uniffi(default = false)]
     pub composer_draft_sync_supported: bool,
+    #[uniffi(default = false)]
+    pub supports_rich_side_sessions: bool,
 }
 
 impl From<HostCardView> for FfiHostCard {
@@ -769,6 +775,7 @@ impl From<HostCardView> for FfiHostCard {
             supports_safe_queue_flush: v.supports_safe_queue_flush,
             board_cas_supported: v.board_cas_supported,
             composer_draft_sync_supported: v.composer_draft_sync_supported,
+            supports_rich_side_sessions: v.supports_rich_side_sessions,
         }
     }
 }
@@ -1500,6 +1507,12 @@ pub struct FfiAgentCard {
     pub queued_prompts: Vec<FfiQueuedPrompt>,
     pub labels: std::collections::HashMap<String, String>,
     pub is_personal_router: bool,
+    #[uniffi(default = false)]
+    pub is_foreground_running: bool,
+    #[uniffi(default = false)]
+    pub is_background_waiting: bool,
+    #[uniffi(default = false)]
+    pub supports_fast_mode: bool,
 }
 
 impl From<AgentCardView> for FfiAgentCard {
@@ -1558,6 +1571,9 @@ impl From<AgentCardView> for FfiAgentCard {
             queued_prompts: v.queued_prompts.into_iter().map(Into::into).collect(),
             labels: v.labels,
             is_personal_router,
+            is_foreground_running: v.is_foreground_running,
+            is_background_waiting: v.is_background_waiting,
+            supports_fast_mode: v.supports_fast_mode,
         }
     }
 }
@@ -2456,6 +2472,18 @@ impl From<HighlightedTokenView> for FfiHighlightedToken {
     }
 }
 
+impl From<FfiHighlightedToken> for HighlightedTokenView {
+    fn from(v: FfiHighlightedToken) -> Self {
+        Self {
+            text: v.text,
+            fg_hex: v.fg_hex,
+            light_fg_hex: v.light_fg_hex.unwrap_or_default(),
+            bold: v.bold,
+            italic: v.italic,
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiHighlightedLine {
     pub line_number: u32,
@@ -2529,6 +2557,8 @@ pub enum FfiRichBlock {
         language: String,
         raw_code: String,
         lines: Vec<FfiHighlightedLine>,
+        diagram_kind: Option<String>,
+        content_hash: String,
     },
     ListItem {
         ordered: bool,
@@ -2549,6 +2579,8 @@ pub enum FfiRichBlock {
     MathBlock {
         tex: String,
         math_ml: String,
+        unicode_fallback: Option<String>,
+        content_hash: String,
     },
 }
 
@@ -2566,11 +2598,14 @@ impl From<RichBlockView> for FfiRichBlock {
                 language,
                 raw_code,
                 lines,
-                ..
+                diagram_kind,
+                content_hash,
             } => Self::CodeBlock {
                 language,
                 raw_code,
                 lines: lines.into_iter().map(Into::into).collect(),
+                diagram_kind,
+                content_hash,
             },
             RichBlockView::ListItem {
                 ordered,
@@ -2599,7 +2634,17 @@ impl From<RichBlockView> for FfiRichBlock {
                 headers: headers.into_iter().map(Into::into).collect(),
                 rows: rows.into_iter().map(Into::into).collect(),
             },
-            RichBlockView::MathBlock { tex, math_ml, .. } => Self::MathBlock { tex, math_ml },
+            RichBlockView::MathBlock {
+                tex,
+                math_ml,
+                unicode_fallback,
+                content_hash,
+            } => Self::MathBlock {
+                tex,
+                math_ml,
+                unicode_fallback,
+                content_hash,
+            },
             RichBlockView::HorizontalRule => Self::HorizontalRule,
         }
     }
@@ -2638,12 +2683,40 @@ impl From<FfiDiffLineKind> for DiffLineKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiInlineDiffSpan {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl From<InlineDiffSpan> for FfiInlineDiffSpan {
+    fn from(v: InlineDiffSpan) -> Self {
+        Self {
+            start: v.start as u32,
+            end: v.end as u32,
+        }
+    }
+}
+
+impl From<FfiInlineDiffSpan> for InlineDiffSpan {
+    fn from(v: FfiInlineDiffSpan) -> Self {
+        Self {
+            start: v.start as usize,
+            end: v.end as usize,
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiDiffLine {
     pub kind: FfiDiffLineKind,
     pub old_line: Option<u32>,
     pub new_line: Option<u32>,
     pub content: String,
+    #[uniffi(default = [])]
+    pub tokens: Vec<FfiHighlightedToken>,
+    #[uniffi(default = [])]
+    pub inline_changes: Vec<FfiInlineDiffSpan>,
 }
 
 impl From<DiffLineView> for FfiDiffLine {
@@ -2653,6 +2726,8 @@ impl From<DiffLineView> for FfiDiffLine {
             old_line: v.old_line,
             new_line: v.new_line,
             content: v.content,
+            tokens: v.tokens.into_iter().map(Into::into).collect(),
+            inline_changes: v.inline_changes.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -2664,8 +2739,8 @@ impl From<FfiDiffLine> for DiffLineView {
             old_line: v.old_line,
             new_line: v.new_line,
             content: v.content,
-            tokens: Vec::new(),
-            inline_changes: Vec::new(),
+            tokens: v.tokens.into_iter().map(Into::into).collect(),
+            inline_changes: v.inline_changes.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -2881,6 +2956,43 @@ impl From<ToolStepKind> for FfiToolStepKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiToolIconKind {
+    Shell,
+    FileRead,
+    FileCreate,
+    FileEdit,
+    SearchText,
+    SearchFiles,
+    Web,
+    Subagent,
+    Timer,
+    Message,
+    Plan,
+    Mcp,
+    Generic,
+}
+
+impl From<ToolIconKind> for FfiToolIconKind {
+    fn from(v: ToolIconKind) -> Self {
+        match v {
+            ToolIconKind::Shell => Self::Shell,
+            ToolIconKind::FileRead => Self::FileRead,
+            ToolIconKind::FileCreate => Self::FileCreate,
+            ToolIconKind::FileEdit => Self::FileEdit,
+            ToolIconKind::SearchText => Self::SearchText,
+            ToolIconKind::SearchFiles => Self::SearchFiles,
+            ToolIconKind::Web => Self::Web,
+            ToolIconKind::Subagent => Self::Subagent,
+            ToolIconKind::Timer => Self::Timer,
+            ToolIconKind::Message => Self::Message,
+            ToolIconKind::Plan => Self::Plan,
+            ToolIconKind::Mcp => Self::Mcp,
+            ToolIconKind::Generic => Self::Generic,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiToolStepDescriptor {
     pub kind: FfiToolStepKind,
@@ -2895,6 +3007,7 @@ pub struct FfiToolStepDescriptor {
     pub is_failed: bool,
     pub is_denied: bool,
     pub has_expandable_detail: bool,
+    pub icon_kind: FfiToolIconKind,
 }
 
 impl From<ToolStepDescriptorView> for FfiToolStepDescriptor {
@@ -2912,6 +3025,7 @@ impl From<ToolStepDescriptorView> for FfiToolStepDescriptor {
             is_failed: v.is_failed,
             is_denied: v.is_denied,
             has_expandable_detail: v.has_expandable_detail,
+            icon_kind: v.icon_kind.into(),
         }
     }
 }
@@ -2994,13 +3108,142 @@ impl From<PermissionCheckpointRef> for FfiPermissionCheckpointRef {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAgentMessageVisibility {
+    Hidden,
+    DirectPromptBubble,
+    InlineCard,
+}
+
+impl From<AgentMessageVisibility> for FfiAgentMessageVisibility {
+    fn from(v: AgentMessageVisibility) -> Self {
+        match v {
+            AgentMessageVisibility::Hidden => Self::Hidden,
+            AgentMessageVisibility::DirectPromptBubble => Self::DirectPromptBubble,
+            AgentMessageVisibility::InlineCard => Self::InlineCard,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRetryNotice {
+    pub attempt: u32,
+    pub max_attempts: Option<u32>,
+    pub merged_count: u32,
+    pub recovered: bool,
+    pub summary: String,
+    pub detail: String,
+}
+
+impl From<RetryNoticeView> for FfiRetryNotice {
+    fn from(v: RetryNoticeView) -> Self {
+        Self {
+            attempt: v.attempt,
+            max_attempts: v.max_attempts,
+            merged_count: v.merged_count,
+            recovered: v.recovered,
+            summary: v.summary,
+            detail: v.detail,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiGuardianRiskLevel {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl From<GuardianRiskLevel> for FfiGuardianRiskLevel {
+    fn from(v: GuardianRiskLevel) -> Self {
+        match v {
+            GuardianRiskLevel::Low => Self::Low,
+            GuardianRiskLevel::Medium => Self::Medium,
+            GuardianRiskLevel::High => Self::High,
+            GuardianRiskLevel::Critical => Self::Critical,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiGuardianDecision {
+    AutoAllow,
+    RequireHuman,
+    AutoDeny,
+}
+
+impl From<GuardianDecision> for FfiGuardianDecision {
+    fn from(v: GuardianDecision) -> Self {
+        match v {
+            GuardianDecision::AutoAllow => Self::AutoAllow,
+            GuardianDecision::RequireHuman => Self::RequireHuman,
+            GuardianDecision::AutoDeny => Self::AutoDeny,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiGuardianAssessment {
+    pub risk_level: FfiGuardianRiskLevel,
+    pub decision: FfiGuardianDecision,
+    pub confidence: f32,
+    pub classifier_tier: String,
+    pub reason: String,
+    pub signals: Vec<String>,
+    pub latency_ms: u64,
+}
+
+impl From<GuardianAssessment> for FfiGuardianAssessment {
+    fn from(v: GuardianAssessment) -> Self {
+        Self {
+            risk_level: v.risk_level.into(),
+            decision: v.decision.into(),
+            confidence: v.confidence,
+            classifier_tier: v.classifier_tier,
+            reason: v.reason,
+            signals: v.signals,
+            latency_ms: v.latency_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPlanApprovalPayload {
+    pub plan_markdown: String,
+    pub plan_title: Option<String>,
+    pub plan_file_path: Option<String>,
+    pub summary: Option<String>,
+    pub plan_file_backed: bool,
+    pub allowed_prompts: Vec<String>,
+    pub source: Option<String>,
+}
+
+impl From<PlanApprovalPayload> for FfiPlanApprovalPayload {
+    fn from(v: PlanApprovalPayload) -> Self {
+        Self {
+            plan_markdown: v.plan_markdown,
+            plan_title: v.plan_title,
+            plan_file_path: v.plan_file_path,
+            summary: v.summary,
+            plan_file_backed: v.plan_file_backed,
+            allowed_prompts: v.allowed_prompts,
+            source: v.source,
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum FfiTimelineItem {
     UserPrompt {
         seq: u64,
         message_id: String,
         text: String,
+        display_text: String,
+        slash_directive: Option<String>,
         badges: Vec<FfiPromptBadge>,
+        inferred_badges: Vec<FfiPromptBadge>,
         blocks: Vec<FfiRichBlock>,
         timestamp_ms: Option<i64>,
     },
@@ -3038,6 +3281,9 @@ pub enum FfiTimelineItem {
         detail: FfiToolCallDetail,
         allowed_decisions: Vec<String>,
         resolved_decision: Option<String>,
+        guardian_assessment: Option<FfiGuardianAssessment>,
+        plan_approval: Option<FfiPlanApprovalPayload>,
+        diff_files: Vec<FfiDiffFile>,
         timestamp_ms: Option<i64>,
     },
     QuestionRequest {
@@ -3051,6 +3297,7 @@ pub enum FfiTimelineItem {
         seq: u64,
         level: String,
         message: String,
+        retry: Option<FfiRetryNotice>,
         timestamp_ms: Option<i64>,
     },
     AgentMessage {
@@ -3061,6 +3308,10 @@ pub enum FfiTimelineItem {
         source_host_id: Option<String>,
         source_title: Option<String>,
         event: Option<String>,
+        display_source_agent_id: Option<String>,
+        display_source_host_id: Option<String>,
+        display_source_title: Option<String>,
+        display_event: Option<String>,
         text: String,
         permission_context: Option<FfiPermissionCheckpointRef>,
         delivery_status: Option<FfiAgentMessageDeliveryStatus>,
@@ -3069,6 +3320,8 @@ pub enum FfiTimelineItem {
         queued_at_ms: Option<i64>,
         dispatched_at_ms: Option<i64>,
         settled_at_ms: Option<i64>,
+        visibility: FfiAgentMessageVisibility,
+        clean_text: Option<String>,
         blocks: Vec<FfiRichBlock>,
         timestamp_ms: Option<i64>,
     },
@@ -3110,7 +3363,10 @@ impl From<TimelineItemView> for FfiTimelineItem {
                 seq,
                 message_id,
                 text,
+                display_text,
+                slash_directive,
                 badges,
+                inferred_badges,
                 blocks,
                 timestamp_ms,
                 ..
@@ -3118,7 +3374,10 @@ impl From<TimelineItemView> for FfiTimelineItem {
                 seq,
                 message_id,
                 text,
+                display_text,
+                slash_directive,
                 badges: badges.into_iter().map(Into::into).collect(),
+                inferred_badges: inferred_badges.into_iter().map(Into::into).collect(),
                 blocks: blocks.into_iter().map(Into::into).collect(),
                 timestamp_ms,
             },
@@ -3196,6 +3455,9 @@ impl From<TimelineItemView> for FfiTimelineItem {
                 detail,
                 allowed_decisions,
                 resolved_decision,
+                guardian_assessment,
+                plan_approval,
+                diff_files,
                 timestamp_ms,
                 ..
             } => {
@@ -3208,6 +3470,9 @@ impl From<TimelineItemView> for FfiTimelineItem {
                     detail: detail.into(),
                     allowed_decisions,
                     resolved_decision,
+                    guardian_assessment: guardian_assessment.map(Into::into),
+                    plan_approval: plan_approval.map(Into::into),
+                    diff_files: diff_files.into_iter().map(Into::into).collect(),
                     timestamp_ms,
                 }
             }
@@ -3229,12 +3494,14 @@ impl From<TimelineItemView> for FfiTimelineItem {
                 seq,
                 level,
                 message,
+                retry,
                 timestamp_ms,
                 ..
             } => Self::Notice {
                 seq,
                 level,
                 message,
+                retry: retry.map(Into::into),
                 timestamp_ms,
             },
             TimelineItemView::AgentMessage {
@@ -3245,6 +3512,10 @@ impl From<TimelineItemView> for FfiTimelineItem {
                 source_host_id,
                 source_title,
                 event,
+                display_source_agent_id,
+                display_source_host_id,
+                display_source_title,
+                display_event,
                 text,
                 permission_context,
                 delivery_status,
@@ -3253,6 +3524,8 @@ impl From<TimelineItemView> for FfiTimelineItem {
                 queued_at_ms,
                 dispatched_at_ms,
                 settled_at_ms,
+                visibility,
+                clean_text,
                 blocks,
                 timestamp_ms,
                 ..
@@ -3264,6 +3537,10 @@ impl From<TimelineItemView> for FfiTimelineItem {
                 source_host_id,
                 source_title,
                 event,
+                display_source_agent_id,
+                display_source_host_id,
+                display_source_title,
+                display_event,
                 text,
                 permission_context: permission_context.map(Into::into),
                 delivery_status: delivery_status.map(Into::into),
@@ -3272,6 +3549,8 @@ impl From<TimelineItemView> for FfiTimelineItem {
                 queued_at_ms,
                 dispatched_at_ms,
                 settled_at_ms,
+                visibility: visibility.into(),
+                clean_text,
                 blocks: blocks.into_iter().map(Into::into).collect(),
                 timestamp_ms,
             },
@@ -3436,6 +3715,8 @@ pub enum FfiTurnLiveSegment {
         latest_activity_ms: Option<i64>,
         has_following_content: bool,
         has_running_step: bool,
+        work_ordinal: u32,
+        fold_hint: Option<FfiTurnFoldHint>,
     },
     AssistantMessage {
         key: String,
@@ -3473,7 +3754,8 @@ impl From<TurnLiveSegmentView> for FfiTurnLiveSegment {
                 latest_activity_ms,
                 has_following_content,
                 has_running_step,
-                ..
+                work_ordinal,
+                fold_hint,
             } => Self::StepGroup {
                 key,
                 first_seq,
@@ -3485,6 +3767,8 @@ impl From<TurnLiveSegmentView> for FfiTurnLiveSegment {
                 latest_activity_ms,
                 has_following_content,
                 has_running_step,
+                work_ordinal,
+                fold_hint: fold_hint.map(Into::into),
             },
             TurnLiveSegmentView::AssistantMessage { key, item } => Self::AssistantMessage {
                 key,
@@ -3713,6 +3997,63 @@ impl From<SessionBackgroundTaskView> for FfiSessionBackgroundTask {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSubagentLineageStep {
+    pub host_id: String,
+    pub agent_id: String,
+    pub title: String,
+}
+
+impl From<SubagentLineageStepView> for FfiSubagentLineageStep {
+    fn from(v: SubagentLineageStepView) -> Self {
+        Self {
+            host_id: v.host_id,
+            agent_id: v.agent_id,
+            title: v.title,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSessionPullRequest {
+    pub url: String,
+    pub number: u64,
+    pub repo: String,
+    pub title: Option<String>,
+    pub last_seq: u64,
+}
+
+impl From<SessionPullRequestView> for FfiSessionPullRequest {
+    fn from(v: SessionPullRequestView) -> Self {
+        Self {
+            url: v.url,
+            number: v.number,
+            repo: v.repo,
+            title: v.title,
+            last_seq: v.last_seq,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiSessionLink {
+    pub url: String,
+    pub label: String,
+    pub host: String,
+    pub last_seq: u64,
+}
+
+impl From<SessionLinkView> for FfiSessionLink {
+    fn from(v: SessionLinkView) -> Self {
+        Self {
+            url: v.url,
+            label: v.label,
+            host: v.host,
+            last_seq: v.last_seq,
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiSessionSubagentEntry {
     pub id: String,
@@ -3722,6 +4063,18 @@ pub struct FfiSessionSubagentEntry {
     pub child_agent_id: Option<String>,
     pub provider_subagent_id: Option<String>,
     pub last_seq: u64,
+    #[uniffi(default = None)]
+    pub host_id: Option<String>,
+    #[uniffi(default = None)]
+    pub host_name: Option<String>,
+    #[uniffi(default = None)]
+    pub parent_agent_id: Option<String>,
+    #[uniffi(default = None)]
+    pub parent_host_id: Option<String>,
+    #[uniffi(default = 0)]
+    pub depth: u32,
+    #[uniffi(default = [])]
+    pub lineage: Vec<FfiSubagentLineageStep>,
 }
 
 impl From<SessionSubagentEntryView> for FfiSessionSubagentEntry {
@@ -3734,6 +4087,12 @@ impl From<SessionSubagentEntryView> for FfiSessionSubagentEntry {
             child_agent_id: v.child_agent_id,
             provider_subagent_id: v.provider_subagent_id,
             last_seq: v.last_seq,
+            host_id: v.host_id,
+            host_name: v.host_name,
+            parent_agent_id: v.parent_agent_id,
+            parent_host_id: v.parent_host_id,
+            depth: v.depth,
+            lineage: v.lineage.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -3773,6 +4132,12 @@ pub struct FfiSessionInsights {
     pub plan_steps: Vec<SessionPlanStepView>,
     #[uniffi(default = [])]
     pub outline_prompts: Vec<SessionOutlinePromptView>,
+    #[uniffi(default = [])]
+    pub ancestor_lineage: Vec<FfiSubagentLineageStep>,
+    #[uniffi(default = [])]
+    pub pull_requests: Vec<FfiSessionPullRequest>,
+    #[uniffi(default = [])]
+    pub detected_links: Vec<FfiSessionLink>,
 }
 
 impl From<SessionInsightsView> for FfiSessionInsights {
@@ -3784,6 +4149,9 @@ impl From<SessionInsightsView> for FfiSessionInsights {
             background_tasks: v.background_tasks.into_iter().map(Into::into).collect(),
             subagents: v.subagents.into_iter().map(Into::into).collect(),
             detected_local_urls: v.detected_local_urls,
+            ancestor_lineage: v.ancestor_lineage.into_iter().map(Into::into).collect(),
+            pull_requests: v.pull_requests.into_iter().map(Into::into).collect(),
+            detected_links: v.detected_links.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -4901,9 +5269,40 @@ impl From<SlashCommandView> for FfiSlashCommand {
     }
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPickedElementBox {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl From<FfiPickedElementBox> for PickedElementBox {
+    fn from(v: FfiPickedElementBox) -> Self {
+        Self {
+            x: v.x,
+            y: v.y,
+            width: v.width,
+            height: v.height,
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum FfiComposerContextInput {
     Image {
+        path: String,
+        filename: String,
+    },
+    Pdf {
+        path: String,
+        filename: String,
+    },
+    Audio {
+        path: String,
+        filename: String,
+    },
+    Video {
         path: String,
         filename: String,
     },
@@ -4927,12 +5326,57 @@ pub enum FfiComposerContextInput {
         label: String,
         content: String,
     },
+    WorkspacePeer {
+        handle: String,
+        summary: String,
+    },
+    CodeSymbol {
+        name: String,
+        symbol_kind: String,
+        path: String,
+        start_line: u32,
+        end_line: u32,
+        signature: Option<String>,
+        container: Option<String>,
+        language: String,
+        snippet: Option<String>,
+    },
+    DomElement {
+        selector: String,
+        tag: String,
+        text_preview: String,
+        attributes: HashMap<String, String>,
+        computed_box: Option<FfiPickedElementBox>,
+        outer_html_excerpt: String,
+        page_url: String,
+    },
+    WorkspaceFolder {
+        path: String,
+        file_count: u32,
+        tree_summary: Option<String>,
+    },
+    PullRequest {
+        number: u32,
+        title: String,
+        url: Option<String>,
+        state: Option<String>,
+        head_ref: Option<String>,
+        base_ref: Option<String>,
+        summary: Option<String>,
+    },
+    WebUrl {
+        url: String,
+        label: Option<String>,
+    },
 }
 
 impl From<FfiComposerContextInput> for ComposerContextInput {
     fn from(v: FfiComposerContextInput) -> Self {
         match v {
             FfiComposerContextInput::Image { path, filename } => Self::Image { path, filename },
+            FfiComposerContextInput::Pdf { path, filename } => Self::Pdf { path, filename },
+            FfiComposerContextInput::Audio { path, filename } => Self::Audio { path, filename },
+            FfiComposerContextInput::Video { path, filename } => Self::Video { path, filename },
             FfiComposerContextInput::StagedFile { path, filename } => {
                 Self::StagedFile { path, filename }
             }
@@ -4952,6 +5396,74 @@ impl From<FfiComposerContextInput> for ComposerContextInput {
             FfiComposerContextInput::AssistantQuote { label, content } => {
                 Self::AssistantQuote { label, content }
             }
+            FfiComposerContextInput::WorkspacePeer { handle, summary } => {
+                Self::WorkspacePeer { handle, summary }
+            }
+            FfiComposerContextInput::CodeSymbol {
+                name,
+                symbol_kind,
+                path,
+                start_line,
+                end_line,
+                signature,
+                container,
+                language,
+                snippet,
+            } => Self::CodeSymbol {
+                name,
+                symbol_kind,
+                path,
+                start_line,
+                end_line,
+                signature,
+                container,
+                language,
+                snippet,
+            },
+            FfiComposerContextInput::DomElement {
+                selector,
+                tag,
+                text_preview,
+                attributes,
+                computed_box,
+                outer_html_excerpt,
+                page_url,
+            } => Self::DomElement {
+                selector,
+                tag,
+                text_preview,
+                attributes: attributes.into_iter().collect(),
+                computed_box: computed_box.map(Into::into),
+                outer_html_excerpt,
+                page_url,
+            },
+            FfiComposerContextInput::WorkspaceFolder {
+                path,
+                file_count,
+                tree_summary,
+            } => Self::WorkspaceFolder {
+                path,
+                file_count,
+                tree_summary,
+            },
+            FfiComposerContextInput::PullRequest {
+                number,
+                title,
+                url,
+                state,
+                head_ref,
+                base_ref,
+                summary,
+            } => Self::PullRequest {
+                number,
+                title,
+                url,
+                state,
+                head_ref,
+                base_ref,
+                summary,
+            },
+            FfiComposerContextInput::WebUrl { url, label } => Self::WebUrl { url, label },
         }
     }
 }
@@ -5104,6 +5616,10 @@ pub struct FfiMentionRankRequest {
     pub cwd: String,
     pub query: String,
     pub limit: u32,
+    #[uniffi(default = None)]
+    pub workspace_id: Option<String>,
+    #[uniffi(default = None)]
+    pub active_agent_id: Option<String>,
 }
 
 impl From<FfiMentionRankRequest> for MentionRankRequest {
@@ -5113,8 +5629,8 @@ impl From<FfiMentionRankRequest> for MentionRankRequest {
             cwd: v.cwd,
             query: v.query,
             limit: v.limit as usize,
-            workspace_id: None,
-            active_agent_id: None,
+            workspace_id: v.workspace_id,
+            active_agent_id: v.active_agent_id,
         }
     }
 }
@@ -5186,6 +5702,12 @@ pub struct FfiCreateSessionRequest {
     pub initial_display_prompt: Option<String>,
     pub initial_badges: Vec<FfiPromptBadge>,
     pub worktree_branch: Option<String>,
+    #[uniffi(default = None)]
+    pub workspace_id: Option<String>,
+    #[uniffi(default = None)]
+    pub handle: Option<String>,
+    #[uniffi(default = None)]
+    pub auto_cluster: Option<bool>,
 }
 
 impl From<FfiCreateSessionRequest> for CreateSessionRequest {
@@ -5204,9 +5726,9 @@ impl From<FfiCreateSessionRequest> for CreateSessionRequest {
             initial_display_prompt: v.initial_display_prompt,
             initial_badges: v.initial_badges.into_iter().map(Into::into).collect(),
             worktree_branch: v.worktree_branch,
-            workspace_id: None,
-            handle: None,
-            auto_cluster: None,
+            workspace_id: v.workspace_id,
+            handle: v.handle,
+            auto_cluster: v.auto_cluster,
         }
     }
 }
@@ -5314,6 +5836,8 @@ pub struct FfiRewindAgentRequest {
     pub agent_id: String,
     pub to_before_seq: u64,
     pub restore_files: bool,
+    #[uniffi(default = None)]
+    pub restore_paths: Option<Vec<String>>,
 }
 
 impl From<FfiRewindAgentRequest> for RewindAgentRequest {
@@ -5323,7 +5847,34 @@ impl From<FfiRewindAgentRequest> for RewindAgentRequest {
             agent_id: v.agent_id,
             to_before_seq: v.to_before_seq,
             restore_files: v.restore_files,
-            restore_paths: None,
+            restore_paths: v.restore_paths,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPrimaryRouterSelection {
+    pub host_id: String,
+    pub agent_id: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+impl From<PrimaryRouterSelection> for FfiPrimaryRouterSelection {
+    fn from(v: PrimaryRouterSelection) -> Self {
+        Self {
+            host_id: v.host_id,
+            agent_id: v.agent_id,
+            updated_at_ms: v.updated_at_ms,
+        }
+    }
+}
+
+impl From<FfiPrimaryRouterSelection> for PrimaryRouterSelection {
+    fn from(v: FfiPrimaryRouterSelection) -> Self {
+        Self {
+            host_id: v.host_id,
+            agent_id: v.agent_id,
+            updated_at_ms: v.updated_at_ms,
         }
     }
 }
@@ -7362,6 +7913,39 @@ impl OrbitMobileCore {
             .collect()
     }
 
+    pub fn provider_subagent_turns(
+        &self,
+        host_id: String,
+        parent_agent_id: String,
+        subagent_id: String,
+        fallback_prompt: Option<String>,
+    ) -> Vec<FfiStageTurn> {
+        self.inner
+            .provider_subagent_turns(
+                &host_id,
+                &parent_agent_id,
+                &subagent_id,
+                fallback_prompt.as_deref(),
+            )
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    pub fn get_primary_router_selection(&self) -> Option<FfiPrimaryRouterSelection> {
+        self.inner.get_primary_router_selection().map(Into::into)
+    }
+
+    pub fn set_primary_router_selection(
+        &self,
+        selection: Option<FfiPrimaryRouterSelection>,
+    ) -> Result<Option<FfiPrimaryRouterSelection>, FfiOrbitError> {
+        self.inner
+            .set_primary_router_selection(selection.map(Into::into))
+            .map(|opt| opt.map(Into::into))
+            .map_err(|detail| FfiOrbitError::Core { detail })
+    }
+
     pub fn create_schedule(&self, req: FfiCreateScheduleRequest) {
         let target = ScheduleTarget::NewAgent(ScheduleNewAgentConfig {
             cwd: req.cwd,
@@ -8356,6 +8940,9 @@ mod tests {
             initial_display_prompt: None,
             initial_badges: Vec::new(),
             worktree_branch: None,
+            workspace_id: None,
+            handle: None,
+            auto_cluster: None,
         });
         let delta0 = core.agent_stage_delta_request(FfiAgentStageDeltaRequest {
             host_id: "host_1".into(),
@@ -8443,6 +9030,8 @@ mod tests {
             cwd: "/Users/jess/Code/orbit".into(),
             query: "diff".into(),
             limit: 10,
+            workspace_id: None,
+            active_agent_id: None,
         });
         assert!(mentions.iter().any(|m| m.token_label == "@working-diff"));
 

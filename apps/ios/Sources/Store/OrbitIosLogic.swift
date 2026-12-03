@@ -429,6 +429,32 @@ public enum OrbitAgentLogic {
         return !isAgentForegroundRunning(statusRaw: statusRaw, hasActiveTurn: hasActiveTurn)
     }
 
+    /// Resolves clean user-visible prompt text from Rust `displayText` / `slashDirective`,
+    /// avoiding leaking raw Orbit protocol envelopes when `displayText` is intentionally empty.
+    public static func resolvedUserPromptText(
+        displayText: String,
+        slashDirective: String?,
+        rawText: String
+    ) -> String {
+        let cleanDisplay = displayText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSlash = slashDirective?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !cleanDisplay.isEmpty {
+            return cleanSlash.isEmpty ? cleanDisplay : "\(cleanSlash) \(cleanDisplay)"
+        }
+        if !cleanSlash.isEmpty {
+            return cleanSlash
+        }
+        let cleanRaw = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerRaw = cleanRaw.lowercased()
+        if lowerRaw.hasPrefix("<orbit-")
+            || lowerRaw.hasPrefix("<workspace_rules")
+            || lowerRaw.hasPrefix("<workflow_instruction")
+            || lowerRaw.hasPrefix("<attached_context") {
+            return ""
+        }
+        return cleanRaw
+    }
+
     /// Returns true when a wakeup segment represents a transient `Waiting for ...` state.
     public static func isWaitingWakeupLabel(_ label: String?) -> Bool {
         guard let trimmed = label?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {

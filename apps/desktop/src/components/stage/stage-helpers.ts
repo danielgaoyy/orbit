@@ -756,6 +756,71 @@ export function extractUserPromptPresentation(
   const cached = byLocale?.[locale];
   if (cached) return cached;
 
+  // Prefer Rust core precomputed `display_text`, `slash_directive`, and `inferred_badges`
+  // when present so Desktop skips legacy wrapper regex parsing on live/replicated timelines.
+  if (typeof item.display_text === "string") {
+    const trimmed = item.text.trim();
+    const rawBadges =
+      item.badges && item.badges.length > 0 ? item.badges : (item.inferred_badges ?? []);
+    const badges: PromptBadge[] = rawBadges.map((b) => {
+      if (b.kind === "git_diff") {
+        if (b.label === "Staged Diff") {
+          return { ...b, label: translate(locale, "stage.stagedDiff") };
+        }
+        if (b.label === "Working Tree Diff") {
+          return { ...b, label: translate(locale, "stage.workingTreeDiff") };
+        }
+      }
+      return b;
+    });
+    const directive = item.slash_directive?.trim() || null;
+    const normalizedDirective = directive
+      ? (directive.startsWith("/") ? directive : `/${directive}`).toLowerCase()
+      : null;
+    if (
+      directive &&
+      normalizedDirective &&
+      !badges.some((b) => {
+        if (b.kind !== "slash") return false;
+        const lbl = b.label.trim();
+        const normalizedLbl = (lbl.startsWith("/") ? lbl : `/${lbl}`).toLowerCase();
+        return normalizedLbl === normalizedDirective;
+      })
+    ) {
+      badges.unshift({ kind: "slash", label: directive });
+    }
+    let inferredSource: PromptSourceMeta | null = null;
+    if (/^<(?:orbit-|WORKSPACE_RULES|WORKFLOW_INSTRUCTION|ATTACHED_CONTEXT)/i.test(trimmed)) {
+      const parsed = extractDirectAgentMessagePresentation(trimmed);
+      if (parsed.sourceAgentId || parsed.sourceTitle) {
+        inferredSource = {
+          agentId: parsed.sourceAgentId,
+          hostId: parsed.sourceHostId,
+          title: parsed.sourceTitle,
+        };
+      }
+    }
+    const isSystemNoise =
+      item.display_text.length === 0 &&
+      badges.length === 0 &&
+      /^<(?:orbit-|WORKSPACE_RULES|WORKFLOW_INSTRUCTION|ATTACHED_CONTEXT)/i.test(trimmed);
+    const sanitizedLegacy =
+      item.display_text !== trimmed ||
+      (!item.badges?.length && badges.length > 0) ||
+      Boolean(directive && !item.badges?.some((b) => b.kind === "slash"));
+    const res: UserPromptPresentation = {
+      cleanText: item.display_text,
+      badges,
+      sanitizedLegacy,
+      isSystemNoise: isSystemNoise || undefined,
+      inferredSource,
+    };
+    const nextByLocale = byLocale ?? {};
+    nextByLocale[locale] = res;
+    if (!byLocale) promptPresentationCache.set(item, nextByLocale);
+    return res;
+  }
+
   if (item.badges && item.badges.length > 0) {
     const trimmed = item.text.trim();
     let cleanText = trimmed;
@@ -1261,24 +1326,35 @@ export function getTurnFooter(
   if (isActive) return null;
   let content = footerContentCache.get(turn);
   if (content === undefined) {
-    // A turn made up entirely of suppressed wakeups, hidden inter-agent messages,
-    // or an opening/inline prompt bubble without assistant output has no footer slot.
-    const hasBody = !isCompactionMarkerTurn(turn) && turn.live_segments.some((seg) => {
-      if (seg.kind === "wakeup") return !isHiddenWakeupLabel(seg.label);
-      if (seg.kind === "agent_message") {
-        return (
-          seg.item.item_type === "agent_message" &&
-          !isTimelineAgentMessageHidden(seg.item) &&
-          !isDirectAgentPromptBubble(seg.item)
-        );
-      }
-      return true;
-    });
-    content = hasBody ? {
-      replyText: turn.last_assistant_reply?.item_type === "assistant_message"
-        ? turn.last_assistant_reply.text.trim() || null : null,
-      forkUpToSeq: resolveTurnForkSeq(turn),
-    } : null;
+    // Prefer authoritative Rust `has_visible_body` / `footer_reply_text` / `fork_up_to_seq`
+    // when available; fall back to local segment scanning for synthetic unit-test fixtures.
+    const hasBody =
+      typeof turn.has_visible_body === "boolean"
+        ? turn.has_visible_body
+        : !isCompactionMarkerTurn(turn) &&
+          turn.live_segments.some((seg) => {
+            if (seg.kind === "wakeup") return !isHiddenWakeupLabel(seg.label);
+            if (seg.kind === "agent_message") {
+              return (
+                seg.item.item_type === "agent_message" &&
+                !isTimelineAgentMessageHidden(seg.item) &&
+                !isDirectAgentPromptBubble(seg.item)
+              );
+            }
+            return true;
+          });
+    const replyText =
+      turn.footer_reply_text !== undefined
+        ? (turn.footer_reply_text?.trim() || null)
+        : turn.last_assistant_reply?.item_type === "assistant_message"
+          ? turn.last_assistant_reply.text.trim() || null
+          : null;
+    content = hasBody
+      ? {
+          replyText,
+          forkUpToSeq: resolveTurnForkSeq(turn),
+        }
+      : null;
     footerContentCache.set(turn, content);
   }
   if (!content) return null;

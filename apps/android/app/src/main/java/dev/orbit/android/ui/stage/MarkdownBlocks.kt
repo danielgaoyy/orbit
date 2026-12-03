@@ -75,6 +75,7 @@ import dev.orbit.android.ui.theme.OrbitTheme
 import dev.orbit.android.ui.theme.OrbitTypographyScale
 import dev.orbit.android.ui.theme.parseHexColor
 import kotlinx.coroutines.delay
+import uniffi.orbit_ffi_uniffi.FfiDiagramKind
 import uniffi.orbit_ffi_uniffi.FfiHighlightedLine
 import uniffi.orbit_ffi_uniffi.FfiInlineSpan
 import uniffi.orbit_ffi_uniffi.FfiRichBlock
@@ -419,8 +420,8 @@ internal fun MarkdownSingleBlockRow(
         }
 
         is FfiRichBlock.CodeBlock -> {
-            val diagramKind = remember(block.language, block.rawCode) {
-                detectDiagramKind(block.language, block.rawCode)
+            val diagramKind = remember(block.diagramKind, block.language, block.rawCode, block.contentHash) {
+                resolveCodeBlockDiagramKind(block)
             }
             if (diagramKind != null && LocalDiagramRenderer.current != null) {
                 DiagramBlockSurface(kind = diagramKind, block = block, modifier = modifier)
@@ -616,8 +617,8 @@ fun MarkdownBlocks(
                     }
 
                     is MarkdownRenderSegment.CodeBlock -> {
-                        val diagramKind = remember(seg.block.language, seg.block.rawCode) {
-                            detectDiagramKind(seg.block.language, seg.block.rawCode)
+                        val diagramKind = remember(seg.block.diagramKind, seg.block.language, seg.block.rawCode, seg.block.contentHash) {
+                            resolveCodeBlockDiagramKind(seg.block)
                         }
                         if (diagramKind != null && LocalDiagramRenderer.current != null) {
                             DiagramBlockSurface(kind = diagramKind, block = seg.block)
@@ -848,12 +849,22 @@ private fun MathBlockSurface(
                 .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
         ) {
             Text(
-                text = block.tex.trim(),
-                style = typography.code,
+                text = block.unicodeFallback?.trim()?.takeIf { it.isNotEmpty() } ?: block.tex.trim(),
+                style = if (!block.unicodeFallback.isNullOrBlank()) typography.body else typography.code,
                 color = textColor,
             )
         }
     }
+}
+
+private fun resolveCodeBlockDiagramKind(block: FfiRichBlock.CodeBlock): FfiDiagramKind? {
+    when (block.diagramKind?.trim()?.lowercase()) {
+        "mermaid" -> return FfiDiagramKind.MERMAID
+        "svg" -> return FfiDiagramKind.SVG
+        "graphviz", "dot" -> return FfiDiagramKind.GRAPHVIZ
+    }
+    if (block.contentHash.isNotEmpty()) return null
+    return detectDiagramKind(block.language, block.rawCode)
 }
 
 private fun buildSingleProseBlockAnnotatedString(

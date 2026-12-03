@@ -3099,6 +3099,12 @@ export interface RouterStatusSnapshotDto {
   pending_approvals_count: number;
 }
 
+export interface PrimaryRouterSelectionDto {
+  host_id: string;
+  agent_id?: string | null;
+  updated_at_ms: number;
+}
+
 export interface ConnectedHostSummaryDto {
   registration_id: string;
   host_id?: string | null;

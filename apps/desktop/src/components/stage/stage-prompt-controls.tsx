@@ -756,6 +756,27 @@ export const UserPromptBubble = memo(function UserPromptBubble({
         effectiveSource: source ?? p.inferredSource ?? null,
       };
     }
+    if (item.visibility !== undefined && item.clean_text != null) {
+      const displaySourceAgentId = item.display_source_agent_id ?? item.source_agent_id ?? null;
+      const displaySourceHostId = item.display_source_host_id ?? item.source_host_id ?? null;
+      const displaySourceTitle = item.display_source_title ?? item.source_title ?? null;
+      const mergedSource: PromptSourceMeta | null =
+        source ??
+        (displaySourceAgentId || displaySourceTitle || displaySourceHostId
+          ? {
+              agentId: displaySourceAgentId,
+              hostId: displaySourceHostId,
+              title: displaySourceTitle,
+            }
+          : null);
+      return {
+        cleanText: item.clean_text,
+        badges: [] as PromptBadge[],
+        sanitizedLegacy: false,
+        isSystemNoise: item.visibility === "hidden" || item.clean_text.length === 0,
+        effectiveSource: mergedSource,
+      };
+    }
     const parsed = extractDirectAgentMessagePresentation(item.text, item);
     const mergedSource: PromptSourceMeta | null =
       source ??

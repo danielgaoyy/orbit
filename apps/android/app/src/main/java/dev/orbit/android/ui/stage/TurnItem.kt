@@ -86,10 +86,12 @@ import dev.orbit.android.ui.theme.rememberReducedMotion
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.orbit_ffi_uniffi.FfiAgentMessageDeliveryStatus
+import uniffi.orbit_ffi_uniffi.FfiAgentMessageKind
 import uniffi.orbit_ffi_uniffi.FfiDiffFile
 import uniffi.orbit_ffi_uniffi.FfiDiffLineKind
 import uniffi.orbit_ffi_uniffi.FfiPromptBadge
 import uniffi.orbit_ffi_uniffi.FfiRewindPreview
+import uniffi.orbit_ffi_uniffi.FfiRichBlock
 import uniffi.orbit_ffi_uniffi.FfiTimelineItem
 import uniffi.orbit_ffi_uniffi.FfiToolCallDetail
 import uniffi.orbit_ffi_uniffi.FfiToolStatus
@@ -97,9 +99,37 @@ import uniffi.orbit_ffi_uniffi.FfiToolStepDescriptor
 import uniffi.orbit_ffi_uniffi.FfiToolStepKind
 import uniffi.orbit_ffi_uniffi.FfiTurnFileDiffSummary
 
+internal fun startsWithOrbitProtocolEnvelope(raw: String): Boolean {
+    val trimmed = raw.trimStart()
+    return trimmed.startsWith("<orbit-", ignoreCase = true) ||
+        trimmed.startsWith("<WORKSPACE_RULES", ignoreCase = true) ||
+        trimmed.startsWith("<WORKFLOW_INSTRUCTION", ignoreCase = true) ||
+        trimmed.startsWith("<ATTACHED_CONTEXT", ignoreCase = true)
+}
+
+internal fun canRenderAgentMessageBlocks(message: FfiTimelineItem.AgentMessage): Boolean {
+    if (message.blocks.isEmpty()) return false
+    val cleanBody = message.cleanText
+    if (cleanBody == null || cleanBody.trim() == message.text.trim()) return true
+    if (message.kind == FfiAgentMessageKind.DIRECT_MESSAGE && message.permissionContext == null) {
+        val firstBlock = message.blocks.firstOrNull()
+        val firstText = when (firstBlock) {
+            is FfiRichBlock.Paragraph -> firstBlock.spans.firstOrNull()?.text.orEmpty()
+            is FfiRichBlock.Heading -> firstBlock.spans.firstOrNull()?.text.orEmpty()
+            is FfiRichBlock.BlockQuote -> firstBlock.spans.firstOrNull()?.text.orEmpty()
+            is FfiRichBlock.ListItem -> firstBlock.spans.firstOrNull()?.text.orEmpty()
+            else -> ""
+        }
+        return !startsWithOrbitProtocolEnvelope(firstText)
+    }
+    return false
+}
+
 internal fun isBareCompactionPrompt(prompt: FfiTimelineItem.UserPrompt): Boolean {
-    val cleaned = cleanLegacyPromptText(prompt.text).first
-    val hasCompactBadge = prompt.badges.any { it.kind == "slash" && it.label.equals("/compact", ignoreCase = true) }
+    val cleaned = prompt.displayText.trim().ifEmpty { cleanLegacyPromptText(prompt.text).first }
+    val hasCompactBadge =
+        prompt.slashDirective.equals("/compact", ignoreCase = true) ||
+            prompt.badges.any { it.kind == "slash" && it.label.equals("/compact", ignoreCase = true) }
     if (hasCompactBadge && cleaned.isEmpty()) return true
     return prompt.text.trim().equals("/compact", ignoreCase = true)
 }
@@ -334,15 +364,33 @@ internal fun StagePromptBubbleRow(
     val haptics = LocalHapticFeedback.current
     val stageLinkHandler = LocalStageLinkHandler.current
 
-    val (cleanBody, inferredSlash) = remember(prompt.text) { cleanLegacyPromptText(prompt.text) }
-    val slashLabel = remember(prompt.badges, inferredSlash) {
-        prompt.badges.firstOrNull { it.kind == "slash" }?.label ?: inferredSlash
+    val effectiveBadges = remember(prompt.badges, prompt.inferredBadges) {
+        prompt.badges.ifEmpty { prompt.inferredBadges }
     }
-    val imageBadges = remember(prompt.badges) {
-        prompt.badges.filter { it.kind == "image" && !it.path.isNullOrBlank() }
+    val (cleanBody, inferredSlash) = remember(
+        prompt.text,
+        prompt.displayText,
+        prompt.slashDirective,
+        prompt.inferredBadges,
+    ) {
+        if (prompt.displayText.isNotEmpty() ||
+            prompt.slashDirective != null ||
+            prompt.inferredBadges.isNotEmpty() ||
+            startsWithOrbitProtocolEnvelope(prompt.text)
+        ) {
+            prompt.displayText to prompt.slashDirective
+        } else {
+            cleanLegacyPromptText(prompt.text)
+        }
     }
-    val contextBadges = remember(prompt.badges) {
-        prompt.badges.filterNot {
+    val slashLabel = remember(effectiveBadges, inferredSlash) {
+        effectiveBadges.firstOrNull { it.kind == "slash" }?.label ?: inferredSlash
+    }
+    val imageBadges = remember(effectiveBadges) {
+        effectiveBadges.filter { it.kind == "image" && !it.path.isNullOrBlank() }
+    }
+    val contextBadges = remember(effectiveBadges) {
+        effectiveBadges.filterNot {
             it.kind == "slash" || (it.kind == "image" && !it.path.isNullOrBlank())
         }
     }
@@ -602,9 +650,12 @@ internal fun DelegatedPromptBubbleRow(
     val typography = OrbitTheme.typography
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
-    val sourceTitle = message.sourceTitle?.trim().orEmpty()
-    val sourceAgentId = message.sourceAgentId?.takeIf { it.isNotBlank() }
-    val targetHostId = message.sourceHostId?.takeIf { it.isNotBlank() } ?: currentHostId
+    val sourceTitle = (message.displaySourceTitle ?: message.sourceTitle)?.trim().orEmpty()
+    val sourceAgentId = (message.displaySourceAgentId ?: message.sourceAgentId)?.takeIf { it.isNotBlank() }
+    val targetHostId = (message.displaySourceHostId ?: message.sourceHostId)?.takeIf { it.isNotBlank() } ?: currentHostId
+    val cleanBody = message.cleanText
+    val useRawBlocks = canRenderAgentMessageBlocks(message)
+    val resolvedBody = cleanBody ?: message.text
     var copied by remember(message.messageId) { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
@@ -679,8 +730,8 @@ internal fun DelegatedPromptBubbleRow(
         ) {
             Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 MarkdownBlocks(
-                    blocks = message.blocks,
-                    fallbackText = message.text,
+                    blocks = if (useRawBlocks) message.blocks else emptyList(),
+                    fallbackText = resolvedBody,
                     textColor = colors.fgPrimary,
                 )
             }
@@ -722,7 +773,7 @@ internal fun DelegatedPromptBubbleRow(
                     color = colors.fgMuted,
                 )
             }
-            if (message.text.isNotBlank()) {
+            if (resolvedBody.isNotBlank()) {
                 Box(
                     modifier = Modifier
                         .size(28.dp)
@@ -730,7 +781,7 @@ internal fun DelegatedPromptBubbleRow(
                         .clickable {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("delegated_prompt", message.text))
+                            cm?.setPrimaryClip(ClipData.newPlainText("delegated_prompt", resolvedBody))
                             copied = true
                         },
                     contentAlignment = Alignment.Center,
@@ -2169,6 +2220,165 @@ internal fun StageNoticeBannerRow(
     val typography = OrbitTheme.typography
     val isErr = notice.level.equals("error", ignoreCase = true)
     val shape = RoundedCornerShape(10.dp)
+    val retry = notice.retry
+
+    if (retry != null && retry.recovered) {
+        var expanded by remember(notice.seq) { mutableStateOf(false) }
+        val detail = retry.detail.trim()
+        val label = if (retry.attempt <= 1u) {
+            stringResource(R.string.stage_retry_recovered_one)
+        } else {
+            stringResource(R.string.stage_retry_recovered_many, retry.attempt.toInt())
+        }
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(colors.subtleFill, shape)
+                .border(OrbitSpacing.hairline, colors.hairline, shape),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (detail.isNotEmpty()) {
+                            Modifier.clickable { expanded = !expanded }
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
+                horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+                verticalAlignment = Alignment.Top,
+            ) {
+                val firstLineHeight = with(LocalDensity.current) { typography.meta.lineHeight.toDp() }
+                Box(
+                    modifier = Modifier.height(firstLineHeight),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    OrbitLucideIcon(
+                        iconRes = OrbitLucideIcons.RotateCw,
+                        contentDescription = null,
+                        tint = colors.warning,
+                        size = 14.dp,
+                    )
+                }
+                Text(
+                    text = label,
+                    style = typography.metaMedium,
+                    color = colors.fgSecondary,
+                )
+                if (retry.summary.isNotBlank()) {
+                    Text(
+                        text = retry.summary,
+                        style = typography.meta,
+                        color = colors.fgMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                if (detail.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier.height(firstLineHeight),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        OrbitLucideIcon(
+                            iconRes = if (expanded) OrbitLucideIcons.ChevronDown else OrbitLucideIcons.ChevronRight,
+                            contentDescription = null,
+                            tint = colors.fgMuted,
+                            size = 13.dp,
+                        )
+                    }
+                }
+            }
+            if (expanded && detail.isNotEmpty()) {
+                HorizontalDivider(thickness = OrbitSpacing.hairline, color = colors.hairline)
+                SelectionContainer {
+                    Text(
+                        text = detail,
+                        style = typography.code,
+                        color = colors.fgSecondary,
+                        modifier = Modifier.padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    if (retry != null) {
+        val badgeText = retry.maxAttempts?.let { "${retry.attempt}/$it" } ?: "#${retry.attempt}"
+        val detail = retry.detail.trim()
+        Row(
+            modifier = modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(if (isErr) colors.diffRemovedBg else colors.subtleFill, shape)
+                .border(
+                    OrbitSpacing.hairline,
+                    if (isErr) colors.dangerRemoved.copy(alpha = 0.45f) else colors.hairline,
+                    shape,
+                )
+                .padding(horizontal = OrbitSpacing.md, vertical = OrbitSpacing.sm),
+            horizontalArrangement = Arrangement.spacedBy(OrbitSpacing.xs),
+            verticalAlignment = Alignment.Top,
+        ) {
+            val firstLineHeight = with(LocalDensity.current) { typography.meta.lineHeight.toDp() }
+            Box(
+                modifier = Modifier.height(firstLineHeight),
+                contentAlignment = Alignment.Center,
+            ) {
+                OrbitLucideIcon(
+                    iconRes = if (isErr) OrbitLucideIcons.TriangleAlert else OrbitLucideIcons.RotateCw,
+                    contentDescription = null,
+                    tint = if (isErr) colors.dangerRemoved else colors.warning,
+                    size = 14.dp,
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = retry.summary.ifBlank { notice.message },
+                        style = typography.metaMedium,
+                        color = if (isErr) colors.dangerRemoved else colors.fgPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Text(
+                        text = badgeText,
+                        style = typography.code,
+                        color = colors.fgSecondary,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(colors.canvas, CircleShape)
+                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                    )
+                }
+                if (detail.isNotEmpty()) {
+                    SelectionContainer {
+                        Text(
+                            text = detail,
+                            style = typography.meta,
+                            color = colors.fgSecondary,
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
+
     Row(
         modifier = modifier
             .fillMaxWidth()

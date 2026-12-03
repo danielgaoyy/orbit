@@ -1266,6 +1266,18 @@ export class OrbitCoreBridge
     });
   }
 
+  public getPrimaryRouterSelectionJson(): string {
+    return this.traceJsonSync('getPrimaryRouterSelectionJson', (): string => {
+      return this.core.getPrimaryRouterSelectionJson();
+    });
+  }
+
+  public setPrimaryRouterSelectionJson(selectionJson?: string | null): string {
+    return this.traceJsonSync('setPrimaryRouterSelectionJson', (): string => {
+      return this.core.setPrimaryRouterSelectionJson(selectionJson ?? null);
+    });
+  }
+
   public async getFleetMeshSnapshotJson(): Promise<string> {
     return await this.traceJsonAsync('getFleetMeshSnapshotJson', async (): Promise<string> => {
       return await this.core.getFleetMeshSnapshotJson();

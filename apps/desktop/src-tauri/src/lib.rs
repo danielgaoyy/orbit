@@ -454,6 +454,30 @@ async fn get_agent_stage_turns_slice(
 }
 
 #[tauri::command]
+async fn get_agent_stage_prepend_delta(
+    state: State<'_, DesktopAppState>,
+    req: orbit_client_core::contract::AgentStagePrependRequest,
+) -> Result<orbit_client_core::stage::AgentStagePrependDeltaView, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || core.agent_stage_prepend_delta(&req))
+        .await
+        .map_err(|e| format!("agent stage prepend delta task error: {e}"))
+}
+
+#[tauri::command]
+async fn get_tool_call_diff(
+    state: State<'_, DesktopAppState>,
+    host_id: String,
+    agent_id: String,
+    seq: u64,
+) -> Result<Vec<orbit_client_core::render::DiffFileView>, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || core.get_tool_call_diff(&host_id, &agent_id, seq))
+        .await
+        .map_err(|e| format!("tool call diff task error: {e}"))
+}
+
+#[tauri::command]
 async fn load_older_agent_timeline(
     state: State<'_, DesktopAppState>,
     host_id: String,
@@ -5578,6 +5602,8 @@ pub fn run() {
             get_agent_stage,
             get_agent_stage_delta,
             get_agent_stage_turns_slice,
+            get_agent_stage_prepend_delta,
+            get_tool_call_diff,
             load_older_agent_timeline,
             get_fallback_provider_catalogs,
             resolve_model_selection,

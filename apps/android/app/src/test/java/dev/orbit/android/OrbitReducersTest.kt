@@ -16,6 +16,9 @@ class OrbitReducersTest {
             listOf("allow", "deny"),
             null,
             null,
+            null,
+            emptyList(),
+            null,
         )
     private val low =
         GuardianAssessment(
@@ -380,6 +383,10 @@ class OrbitReducersTest {
         assertTrue(baseCard.copy(statusLabel = "waiting").isBackgroundWaiting())
         assertTrue(baseCard.copy(statusLabel = "Waiting (subagents)").isBackgroundWaiting())
         assertFalse(baseCard.copy(statusLabel = "Waiting (subagents)").isForegroundRunning())
+        assertTrue(baseCard.copy(isForegroundRunning = true, isBackgroundWaiting = false).isForegroundRunning())
+        assertFalse(baseCard.copy(isForegroundRunning = true, isBackgroundWaiting = false).isBackgroundWaiting())
+        assertTrue(baseCard.copy(isForegroundRunning = false, isBackgroundWaiting = true).isBackgroundWaiting())
+        assertFalse(baseCard.copy(isForegroundRunning = false, isBackgroundWaiting = true).isForegroundRunning())
 
         val hostCard = FfiHostCard(
             "h1", "Host", "h1", null, null, FfiHostRouteMode.AUTO, 6868u, null, false,

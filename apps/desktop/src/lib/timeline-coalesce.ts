@@ -348,6 +348,31 @@ export function describeToolStep(
   cwd?: string | null,
   locale: OrbitLocale = DEFAULT_LOCALE,
 ): ToolStepDescriptor {
+  // Fast-path: consume Rust core's precomputed `step_descriptor` directly in English
+  // for non-timer tools (timer tools use Desktop's structured cron/duration formatter).
+  if (
+    locale === "en" &&
+    item.step_descriptor &&
+    item.step_descriptor.icon_kind &&
+    item.step_descriptor.icon_kind !== "timer"
+  ) {
+    const d = item.step_descriptor;
+    return {
+      kind: d.kind,
+      verb: d.verb,
+      target: d.target,
+      secondaryMeta: d.secondary_meta ?? null,
+      openPath: d.open_path ?? null,
+      additions: d.additions,
+      deletions: d.deletions,
+      exitCode: d.exit_code ?? null,
+      isRunning: d.is_running,
+      isFailed: d.is_failed,
+      isDenied: d.is_denied,
+      hasExpandableDetail: d.has_expandable_detail,
+    };
+  }
+
   const t = translate.bind(null, locale);
   const isRunning = item.status === "running";
   const isFailed = item.status === "failed";

@@ -248,6 +248,8 @@ export class OrbitHarmonyCore {
   getContextOccupancyJson(hostId: string, agentId: string): Promise<string>;
   previewRewindAgentJson(hostId: string, agentId: string, toSeq: number): Promise<string>;
   updateAgentJson(reqJson: string): void;
+  getPrimaryRouterSelectionJson(): string;
+  setPrimaryRouterSelectionJson(selectionJson?: string | null): string;
   gitPushJson(reqJson: string): Promise<string>;
   gitDiscardFilesJson(reqJson: string): Promise<string>;
   highlightWorkspaceCodeJson(reqJson: string): string;

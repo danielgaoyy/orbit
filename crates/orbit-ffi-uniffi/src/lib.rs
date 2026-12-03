@@ -2,6 +2,7 @@
 //! - iOS 16.4+ (`Swift` + `SwiftUI`)
 //! - Android `minSdk 29` / `targetSdk 36` (`Kotlin 2` + `Jetpack Compose`)
 
+mod harmony_parity;
 mod mobile;
 
 use std::collections::HashMap;
@@ -61,11 +62,12 @@ use orbit_client_core::sidebar::{
     SidebarProjectSort, SidebarThreadFilter, SidebarWorkspaceGroupView,
 };
 use orbit_client_core::stage::{
-    AgentStageDeltaView, AgentStageView, SessionBackgroundTaskKind, SessionBackgroundTaskStatus,
-    SessionBackgroundTaskView, SessionInsightsView, SessionSubagentEntryView,
-    SessionTouchedFileAction, SessionTouchedFileView, StageTurnView, ToolStepDescriptorView,
-    ToolStepKind, TurnCompactionItemView, TurnFileDiffSummaryView, TurnLiveSegmentView,
-    TurnWorkCountsView, WorkSummaryResultView, describe_tool_detail, extract_thinking_headline,
+    AgentStageDeltaView, AgentStageView, PendingPlanApprovalView, SessionBackgroundTaskKind,
+    SessionBackgroundTaskStatus, SessionBackgroundTaskView, SessionInsightsView,
+    SessionSubagentEntryView, SessionTouchedFileAction, SessionTouchedFileView, StageTurnView,
+    ToolStepDescriptorView, ToolStepKind, TurnCompactionItemView, TurnFileDiffSummaryView,
+    TurnFoldHintView, TurnLiveSegmentView, TurnWorkCountsView, WorkSummaryResultView,
+    describe_tool_detail, extract_thinking_headline,
 };
 use orbit_client_core::{HostConnectionState, HostRouteMode};
 use orbit_protocol::{
@@ -83,8 +85,8 @@ use orbit_protocol::{
     WorkflowKind, WorkflowRunRecord, WorkflowRunStatus, WorkflowStepRecord, WorkflowStepStatus,
     WorkspaceBoardSnapshot, WorkspaceClusterSuggestion, WorkspaceEventKind, WorkspaceEventRecord,
     WorkspaceFileConflict, WorkspaceIsolation, WorkspaceOrganizeEvent, WorkspaceOrganizePhase,
-    WorkspaceSummary, WorktreeHandoffDirection, WorktreeHandoffMode, WorktreeHandoffOutcome,
-    WorktreeHandoffPreview,
+    WorkspaceScriptInfo, WorkspaceScriptKind, WorkspaceScriptStatus, WorkspaceSummary,
+    WorktreeHandoffDirection, WorktreeHandoffMode, WorktreeHandoffOutcome, WorktreeHandoffPreview,
 };
 
 uniffi::setup_scaffolding!();
@@ -721,6 +723,12 @@ pub struct FfiHostCard {
     pub supports_server_queue: bool,
     pub is_local: bool,
     pub mesh_participate: bool,
+    #[uniffi(default = false)]
+    pub supports_safe_queue_flush: bool,
+    #[uniffi(default = false)]
+    pub board_cas_supported: bool,
+    #[uniffi(default = false)]
+    pub composer_draft_sync_supported: bool,
 }
 
 impl From<HostCardView> for FfiHostCard {
@@ -752,6 +760,9 @@ impl From<HostCardView> for FfiHostCard {
             supports_server_queue: v.supports_server_queue,
             is_local: v.is_local,
             mesh_participate: v.mesh_participate,
+            supports_safe_queue_flush: v.supports_safe_queue_flush,
+            board_cas_supported: v.board_cas_supported,
+            composer_draft_sync_supported: v.composer_draft_sync_supported,
         }
     }
 }
@@ -1005,6 +1016,10 @@ pub struct FfiWorkspaceSummary {
     pub board_revision: u64,
     pub is_curated: bool,
     pub updated_at_rfc3339: String,
+    #[uniffi(default = None)]
+    pub archived_at_rfc3339: Option<String>,
+    #[uniffi(default = false)]
+    pub background: bool,
 }
 
 impl From<WorkspaceSummary> for FfiWorkspaceSummary {
@@ -1021,6 +1036,8 @@ impl From<WorkspaceSummary> for FfiWorkspaceSummary {
             board_revision: v.board_revision,
             is_curated: v.is_curated,
             updated_at_rfc3339: v.updated_at.to_rfc3339(),
+            archived_at_rfc3339: v.archived_at.map(|ts| ts.to_rfc3339()),
+            background: v.background,
         }
     }
 }
@@ -2027,6 +2044,67 @@ impl From<orbit_client_core::app_core::LocalPushRegistration> for FfiPushRegistr
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiWorkspaceScriptKind {
+    Command,
+    Service,
+}
+
+impl From<WorkspaceScriptKind> for FfiWorkspaceScriptKind {
+    fn from(v: WorkspaceScriptKind) -> Self {
+        match v {
+            WorkspaceScriptKind::Command => Self::Command,
+            WorkspaceScriptKind::Service => Self::Service,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiWorkspaceScriptStatus {
+    Stopped,
+    Running,
+    Failed,
+}
+
+impl From<WorkspaceScriptStatus> for FfiWorkspaceScriptStatus {
+    fn from(v: WorkspaceScriptStatus) -> Self {
+        match v {
+            WorkspaceScriptStatus::Stopped => Self::Stopped,
+            WorkspaceScriptStatus::Running => Self::Running,
+            WorkspaceScriptStatus::Failed => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiWorkspaceScriptInfo {
+    pub workspace_id: String,
+    pub name: String,
+    pub command: String,
+    pub kind: FfiWorkspaceScriptKind,
+    pub status: FfiWorkspaceScriptStatus,
+    pub terminal_id: Option<String>,
+    pub port: Option<u16>,
+    pub proxy_url: Option<String>,
+    pub last_error: Option<String>,
+}
+
+impl From<WorkspaceScriptInfo> for FfiWorkspaceScriptInfo {
+    fn from(v: WorkspaceScriptInfo) -> Self {
+        Self {
+            workspace_id: v.workspace_id,
+            name: v.name,
+            command: v.command,
+            kind: v.kind.into(),
+            status: v.status.into(),
+            terminal_id: v.terminal_id,
+            port: v.port,
+            proxy_url: v.proxy_url,
+            last_error: v.last_error,
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiHostDetail {
     pub revision: u64,
@@ -2055,6 +2133,10 @@ pub struct FfiHostDetail {
     pub goal_runs: Vec<FfiGoalRunRecord>,
     pub monitor_watches: Vec<FfiMonitorWatchRecord>,
     pub workflow_runs: Vec<FfiWorkflowRunRecord>,
+    #[uniffi(default = [])]
+    pub archived_workspaces: Vec<FfiWorkspaceSummary>,
+    #[uniffi(default = None)]
+    pub workspace_scripts: Option<HashMap<String, Vec<FfiWorkspaceScriptInfo>>>,
 }
 
 impl From<HostDetailView> for FfiHostDetail {
@@ -2071,18 +2153,25 @@ impl From<HostDetailView> for FfiHostDetail {
                 active_agents.push(a.into());
             }
         }
+        let mut active_workspaces = Vec::new();
+        let mut archived_workspaces = Vec::new();
+        for w in v.workspaces {
+            if w.background {
+                continue;
+            }
+            if w.archived_at.is_some() {
+                archived_workspaces.push(w.into());
+            } else {
+                active_workspaces.push(w.into());
+            }
+        }
         Self {
             revision: v.revision,
             host: v.host.into(),
             discovered_projects: v.discovered_projects.into_iter().map(Into::into).collect(),
             directory_listing: v.directory_listing.map(Into::into),
             provider_catalogs: v.provider_catalogs.into_iter().map(Into::into).collect(),
-            workspaces: v
-                .workspaces
-                .into_iter()
-                .filter(|w| w.archived_at.is_none() && !w.background)
-                .map(Into::into)
-                .collect(),
+            workspaces: active_workspaces,
             agents: active_agents,
             archived_agents,
             last_created_agent_id: v.last_created_agent_id,
@@ -2123,6 +2212,13 @@ impl From<HostDetailView> for FfiHostDetail {
             goal_runs: v.goal_runs.into_iter().map(Into::into).collect(),
             monitor_watches: v.monitor_watches.into_iter().map(Into::into).collect(),
             workflow_runs: v.workflow_runs.into_iter().map(Into::into).collect(),
+            archived_workspaces,
+            workspace_scripts: Some(
+                v.workspace_scripts
+                    .into_iter()
+                    .map(|(k, list)| (k, list.into_iter().map(Into::into).collect()))
+                    .collect(),
+            ),
         }
     }
 }
@@ -2306,6 +2402,10 @@ pub struct FfiInlineSpan {
     pub inline_code: bool,
     pub link_url: Option<String>,
     pub math_ml: Option<String>,
+    #[uniffi(default = None)]
+    pub math_unicode: Option<String>,
+    #[uniffi(default = false)]
+    pub math_complex: bool,
 }
 
 impl From<InlineSpanView> for FfiInlineSpan {
@@ -2318,6 +2418,8 @@ impl From<InlineSpanView> for FfiInlineSpan {
             inline_code: v.inline_code,
             link_url: v.link_url,
             math_ml: v.math_ml,
+            math_unicode: v.math_unicode,
+            math_complex: v.math_complex,
         }
     }
 }
@@ -2328,6 +2430,8 @@ pub struct FfiHighlightedToken {
     pub fg_hex: String,
     pub bold: bool,
     pub italic: bool,
+    #[uniffi(default = None)]
+    pub light_fg_hex: Option<String>,
 }
 
 impl From<HighlightedTokenView> for FfiHighlightedToken {
@@ -2337,6 +2441,7 @@ impl From<HighlightedTokenView> for FfiHighlightedToken {
             fg_hex: v.fg_hex,
             bold: v.bold,
             italic: v.italic,
+            light_fg_hex: (!v.light_fg_hex.is_empty()).then_some(v.light_fg_hex),
         }
     }
 }
@@ -3389,6 +3494,27 @@ impl From<TurnLiveSegmentView> for FfiTurnLiveSegment {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTurnFoldHint {
+    pub threshold: u32,
+    pub recent_visible: u32,
+    pub hidden_count: u32,
+    pub is_worked_only_foldable: bool,
+    pub trailing_failure_start: Option<u32>,
+}
+
+impl From<TurnFoldHintView> for FfiTurnFoldHint {
+    fn from(v: TurnFoldHintView) -> Self {
+        Self {
+            threshold: v.threshold,
+            recent_visible: v.recent_visible,
+            hidden_count: v.hidden_count,
+            is_worked_only_foldable: v.is_worked_only_foldable,
+            trailing_failure_start: v.trailing_failure_start,
+        }
+    }
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiStageTurn {
     pub key: String,
@@ -3419,6 +3545,18 @@ pub struct FfiStageTurn {
     pub completed_at_ms: Option<i64>,
     pub latest_activity_ms: Option<i64>,
     pub latest_visible_progress_ms: Option<i64>,
+    #[uniffi(default = None)]
+    pub fold_hint: Option<FfiTurnFoldHint>,
+    #[uniffi(default = None)]
+    pub display_segments: Option<Vec<FfiTurnLiveSegment>>,
+    #[uniffi(default = false)]
+    pub has_visible_body: bool,
+    #[uniffi(default = None)]
+    pub fork_up_to_seq: Option<u64>,
+    #[uniffi(default = None)]
+    pub footer_reply_text: Option<String>,
+    #[uniffi(default = None)]
+    pub effective_work_duration_ms: Option<i64>,
 }
 
 impl From<StageTurnView> for FfiStageTurn {
@@ -3452,6 +3590,14 @@ impl From<StageTurnView> for FfiStageTurn {
             completed_at_ms: v.completed_at_ms,
             latest_activity_ms: v.latest_activity_ms,
             latest_visible_progress_ms: v.latest_visible_progress_ms,
+            fold_hint: v.fold_hint.map(Into::into),
+            display_segments: v
+                .display_segments
+                .map(|segs| segs.into_iter().map(Into::into).collect()),
+            has_visible_body: v.has_visible_body,
+            fork_up_to_seq: v.fork_up_to_seq,
+            footer_reply_text: v.footer_reply_text,
+            effective_work_duration_ms: v.effective_work_duration_ms,
         }
     }
 }
@@ -3643,6 +3789,8 @@ pub struct FfiAgentStage {
     pub session_turn_diffs: Vec<FfiDiffFile>,
     pub insights: FfiSessionInsights,
     pub latest_seq: u64,
+    #[uniffi(default = None)]
+    pub pending_plan_approval: Option<FfiPendingPlanApproval>,
 }
 
 impl From<AgentStageView> for FfiAgentStage {
@@ -3657,6 +3805,40 @@ impl From<AgentStageView> for FfiAgentStage {
             session_turn_diffs: v.session_turn_diffs.into_iter().map(Into::into).collect(),
             insights: v.insights.into(),
             latest_seq: v.latest_seq,
+            pending_plan_approval: v.pending_plan_approval.map(Into::into),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPendingPlanApproval {
+    pub seq: u64,
+    pub request_id: String,
+    pub title: String,
+    pub plan_markdown: String,
+    pub plan_title: Option<String>,
+    pub plan_file_path: Option<String>,
+    pub summary: Option<String>,
+    pub allowed_prompts: Vec<String>,
+    pub source: Option<String>,
+    pub blocks: Vec<FfiRichBlock>,
+    pub timestamp_ms: Option<i64>,
+}
+
+impl From<PendingPlanApprovalView> for FfiPendingPlanApproval {
+    fn from(v: PendingPlanApprovalView) -> Self {
+        Self {
+            seq: v.seq,
+            request_id: v.request_id,
+            title: v.title,
+            plan_markdown: v.plan_markdown,
+            plan_title: v.plan_title,
+            plan_file_path: v.plan_file_path,
+            summary: v.summary,
+            allowed_prompts: v.allowed_prompts,
+            source: v.source,
+            blocks: v.blocks.into_iter().map(Into::into).collect(),
+            timestamp_ms: v.timestamp_ms,
         }
     }
 }
@@ -3680,6 +3862,12 @@ pub struct FfiAgentStageDelta {
     pub window_start_turn_index: u32,
     pub has_older_turns: bool,
     pub oldest_loaded_seq: u64,
+    #[uniffi(default = false)]
+    pub has_older_history: bool,
+    #[uniffi(default = None)]
+    pub active_turn_key: Option<String>,
+    #[uniffi(default = None)]
+    pub pending_plan_approval: Option<FfiPendingPlanApproval>,
 }
 
 impl From<AgentStageDeltaView> for FfiAgentStageDelta {
@@ -3702,6 +3890,9 @@ impl From<AgentStageDeltaView> for FfiAgentStageDelta {
             window_start_turn_index: v.window_start_turn_index,
             has_older_turns: v.has_older_turns,
             oldest_loaded_seq: v.oldest_loaded_seq,
+            has_older_history: v.has_older_history,
+            active_turn_key: v.active_turn_key,
+            pending_plan_approval: v.pending_plan_approval.map(Into::into),
         }
     }
 }
@@ -3819,6 +4010,8 @@ pub struct FfiSidebarProjectGroup {
     pub conversations: Vec<FfiSidebarConversation>,
     pub workspaces: Vec<FfiSidebarWorkspaceGroup>,
     pub unclassified_conversations: Vec<FfiSidebarConversation>,
+    #[uniffi(default = [])]
+    pub workspace_ids: Vec<String>,
 }
 
 impl From<SidebarProjectGroupView> for FfiSidebarProjectGroup {
@@ -3843,6 +4036,7 @@ impl From<SidebarProjectGroupView> for FfiSidebarProjectGroup {
                 .into_iter()
                 .map(Into::into)
                 .collect(),
+            workspace_ids: v.workspace_ids,
         }
     }
 }
@@ -4105,6 +4299,14 @@ pub struct FfiWorkspaceFile {
     pub line_ending: Option<String>,
     pub highlighted_lines: Vec<FfiHighlightedLine>,
     pub markdown_blocks: Vec<FfiRichBlock>,
+    #[uniffi(default = 0)]
+    pub offset_bytes: u64,
+    #[uniffi(default = 0)]
+    pub next_offset_bytes: u64,
+    #[uniffi(default = false)]
+    pub etag_mismatch: bool,
+    #[uniffi(default = false)]
+    pub highlight_truncated: bool,
 }
 
 impl From<WorkspaceFileView> for FfiWorkspaceFile {
@@ -4126,6 +4328,10 @@ impl From<WorkspaceFileView> for FfiWorkspaceFile {
             line_ending: v.line_ending,
             highlighted_lines: v.highlighted_lines.into_iter().map(Into::into).collect(),
             markdown_blocks: v.markdown_blocks.into_iter().map(Into::into).collect(),
+            offset_bytes: v.offset_bytes,
+            next_offset_bytes: v.next_offset_bytes,
+            etag_mismatch: v.etag_mismatch,
+            highlight_truncated: v.highlight_truncated,
         }
     }
 }
@@ -4966,6 +5172,12 @@ pub struct FfiReadWorkspaceFileRequest {
     pub host_id: String,
     pub cwd: String,
     pub path: String,
+    #[uniffi(default = None)]
+    pub offset_bytes: Option<u64>,
+    #[uniffi(default = None)]
+    pub max_bytes: Option<u64>,
+    #[uniffi(default = None)]
+    pub expected_etag: Option<String>,
 }
 
 impl From<FfiReadWorkspaceFileRequest> for ReadWorkspaceFileRequest {
@@ -4974,9 +5186,9 @@ impl From<FfiReadWorkspaceFileRequest> for ReadWorkspaceFileRequest {
             host_id: v.host_id,
             cwd: v.cwd,
             path: v.path,
-            offset_bytes: None,
-            max_bytes: None,
-            expected_etag: None,
+            offset_bytes: v.offset_bytes,
+            max_bytes: v.max_bytes,
+            expected_etag: v.expected_etag,
         }
     }
 }
@@ -5145,6 +5357,22 @@ pub struct FfiGitReview {
     pub raw_diff: String,
     pub changed_files: Vec<FfiGitFileEntry>,
     pub diff_files: Vec<FfiDiffFile>,
+    #[uniffi(default = false)]
+    pub staged: bool,
+    #[uniffi(default = 0)]
+    pub diff_revision: u64,
+    #[uniffi(default = false)]
+    pub diff_in_flight: bool,
+    #[uniffi(default = 0)]
+    pub status_revision: u64,
+    #[uniffi(default = 0)]
+    pub status_identity_epoch: u64,
+    #[uniffi(default = 0)]
+    pub cwd_identity_epoch: u64,
+    #[uniffi(default = 0)]
+    pub last_diff_error_revision: u64,
+    #[uniffi(default = 0)]
+    pub last_diff_error_status_revision: u64,
 }
 
 impl From<GitReviewView> for FfiGitReview {
@@ -5182,6 +5410,14 @@ impl From<GitReviewView> for FfiGitReview {
             raw_diff: v.raw_diff,
             changed_files,
             diff_files: v.diff_files.into_iter().map(Into::into).collect(),
+            staged: v.staged,
+            diff_revision: v.diff_revision,
+            diff_in_flight: v.diff_in_flight,
+            status_revision: v.status_revision,
+            status_identity_epoch: v.status_identity_epoch,
+            cwd_identity_epoch: v.cwd_identity_epoch,
+            last_diff_error_revision: v.last_diff_error_revision,
+            last_diff_error_status_revision: v.last_diff_error_status_revision,
         }
     }
 }
@@ -5231,6 +5467,8 @@ pub struct FfiTerminalScreen {
     pub cursor_row: u16,
     pub cursor_col: u16,
     pub rows_data: Vec<FfiTerminalRow>,
+    #[uniffi(default = [])]
+    pub scrollback_lines: Vec<String>,
 }
 
 impl From<TerminalScreenView> for FfiTerminalScreen {
@@ -5241,6 +5479,7 @@ impl From<TerminalScreenView> for FfiTerminalScreen {
             cursor_row: v.cursor_row,
             cursor_col: v.cursor_col,
             rows_data: v.rows_data.into_iter().map(Into::into).collect(),
+            scrollback_lines: v.scrollback_lines,
         }
     }
 }
@@ -5544,9 +5783,18 @@ impl OrbitMobileCore {
 
     pub fn read_workspace_file_request(
         &self,
-        req: FfiReadWorkspaceFileRequest,
+        mut req: FfiReadWorkspaceFileRequest,
     ) -> Result<FfiWorkspaceFile, FfiOrbitError> {
-        self.read_workspace_file(req.host_id, req.cwd, req.path)
+        req.host_id = harmony_parity::normalize_required_id(&req.host_id, "host_id")?;
+        req.cwd = harmony_parity::validate_required_path(&req.cwd, "cwd")?;
+        req.path = harmony_parity::validate_required_path(&req.path, "path")?;
+        self.inner
+            .run_mobile_rpc(
+                self.inner
+                    .read_workspace_file_request_on_host(req.into(), true),
+            )
+            .map(Into::into)
+            .map_err(|detail| FfiOrbitError::Core { detail })
     }
 
     pub fn resolve_model_selection(

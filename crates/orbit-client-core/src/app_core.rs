@@ -29080,7 +29080,7 @@ impl OrbitAppCore {
         to_before_seq: u64,
         restore_files: bool,
     ) -> Result<RewindAgentResultView, String> {
-        self.runtime.block_on(self.rewind_agent_on_host(
+        self.run_mobile_rpc(self.rewind_agent_on_host(
             host_id,
             agent_id,
             to_before_seq,
@@ -29093,23 +29093,21 @@ impl OrbitAppCore {
         self: &Arc<Self>,
         req: ForkAgentRequest,
     ) -> Result<ForkAgentResultView, String> {
-        self.runtime.block_on(self.fork_agent_on_host(req))
+        self.run_mobile_rpc(self.fork_agent_on_host(req))
     }
 
     pub fn preview_worktree_handoff_blocking(
         self: &Arc<Self>,
         req: PreviewWorktreeHandoffRequest,
     ) -> Result<WorktreeHandoffPreview, String> {
-        self.runtime
-            .block_on(self.preview_worktree_handoff_on_host(req))
+        self.run_mobile_rpc(self.preview_worktree_handoff_on_host(req))
     }
 
     pub fn execute_worktree_handoff_blocking(
         self: &Arc<Self>,
         req: ExecuteWorktreeHandoffRequest,
     ) -> Result<WorktreeHandoffOutcome, String> {
-        self.runtime
-            .block_on(self.execute_worktree_handoff_on_host(req))
+        self.run_mobile_rpc(self.execute_worktree_handoff_on_host(req))
     }
 
     pub fn read_workspace_file_blocking(
@@ -29118,8 +29116,7 @@ impl OrbitAppCore {
         cwd: &str,
         path: &str,
     ) -> Result<WorkspaceFileView, String> {
-        self.runtime
-            .block_on(self.read_workspace_file_on_host(host_id, cwd, path))
+        self.run_mobile_rpc(self.read_workspace_file_on_host(host_id, cwd, path))
     }
 
     pub fn read_workspace_file_prefix_blocking(
@@ -29128,56 +29125,49 @@ impl OrbitAppCore {
         cwd: &str,
         path: &str,
     ) -> Result<WorkspaceFileView, String> {
-        self.runtime
-            .block_on(self.read_workspace_file_on_host_prefix(host_id, cwd, path))
+        self.run_mobile_rpc(self.read_workspace_file_on_host_prefix(host_id, cwd, path))
     }
 
     pub fn read_workspace_file_request_blocking(
         self: &Arc<Self>,
         req: crate::contract::ReadWorkspaceFileRequest,
     ) -> Result<WorkspaceFileView, String> {
-        self.runtime
-            .block_on(self.read_workspace_file_request_on_host(req, true))
+        self.run_mobile_rpc(self.read_workspace_file_request_on_host(req, true))
     }
 
     pub fn search_workspace_symbols_blocking(
         self: &Arc<Self>,
         req: crate::contract::SearchWorkspaceSymbolsRequest,
     ) -> Result<crate::contract::WorkspaceSymbolsView, String> {
-        self.runtime
-            .block_on(self.search_workspace_symbols_on_host(req))
+        self.run_mobile_rpc(self.search_workspace_symbols_on_host(req))
     }
 
     pub fn write_workspace_file_blocking(
         self: &Arc<Self>,
         req: WriteWorkspaceFileRequest,
     ) -> Result<WorkspaceFileWriteResultView, String> {
-        self.runtime
-            .block_on(self.write_workspace_file_on_host(req))
+        self.run_mobile_rpc(self.write_workspace_file_on_host(req))
     }
 
     pub fn create_workspace_entry_blocking(
         self: &Arc<Self>,
         req: CreateWorkspaceEntryRequest,
     ) -> Result<WorkspaceEntryMutationResultView, String> {
-        self.runtime
-            .block_on(self.create_workspace_entry_on_host(req))
+        self.run_mobile_rpc(self.create_workspace_entry_on_host(req))
     }
 
     pub fn rename_workspace_entry_blocking(
         self: &Arc<Self>,
         req: RenameWorkspaceEntryRequest,
     ) -> Result<WorkspaceEntryMutationResultView, String> {
-        self.runtime
-            .block_on(self.rename_workspace_entry_on_host(req))
+        self.run_mobile_rpc(self.rename_workspace_entry_on_host(req))
     }
 
     pub fn delete_workspace_entry_blocking(
         self: &Arc<Self>,
         req: DeleteWorkspaceEntryRequest,
     ) -> Result<WorkspaceEntryMutationResultView, String> {
-        self.runtime
-            .block_on(self.delete_workspace_entry_on_host(req))
+        self.run_mobile_rpc(self.delete_workspace_entry_on_host(req))
     }
 
     /// Discover the full project instruction hierarchy (`CLAUDE.md` / `AGENTS.md` / `AGENTS.override.md` / etc.)

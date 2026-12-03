@@ -11835,15 +11835,19 @@ async fn handle_wire_rpc(
                     }
                 } else {
                     match result {
-                        Ok(outcome) => WireMessage::SideQuestionDone {
-                            request_id,
-                            full_text: outcome.full_text,
-                            error: if outcome.cancelled && outcome.full_text.trim().is_empty() {
+                        Ok(outcome) => {
+                            let error = if outcome.cancelled && outcome.full_text.trim().is_empty()
+                            {
                                 Some("Cancelled".to_string())
                             } else {
                                 None
-                            },
-                        },
+                            };
+                            WireMessage::SideQuestionDone {
+                                request_id,
+                                full_text: outcome.full_text,
+                                error,
+                            }
+                        }
                         Err(err) => WireMessage::SideQuestionDone {
                             request_id,
                             full_text: String::new(),

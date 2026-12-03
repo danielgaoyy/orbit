@@ -408,9 +408,7 @@ pub fn build_warm_side_turn_prompt(
         // If a warm worker was cold-restarted mid-thread, restore prior side Q&A succinctly.
         let completed_prior: Vec<&SideQuestionEntryRecord> = prior_side_entries
             .iter()
-            .filter(|e| {
-                e.status == SideQuestionEntryStatus::Done && !e.answer.trim().is_empty()
-            })
+            .filter(|e| e.status == SideQuestionEntryStatus::Done && !e.answer.trim().is_empty())
             .collect();
         if !completed_prior.is_empty() {
             out.push_str("\n<PRIOR_SIDE_THREAD>\n");

@@ -471,6 +471,13 @@ private fun SideQuestionCard(
                                 strokeWidth = 1.5.dp,
                                 color = colors.fgSecondary,
                             )
+                        } else if (step.status == "failed") {
+                            Icon(
+                                imageVector = Icons.Outlined.WarningAmber,
+                                contentDescription = null,
+                                tint = colors.dangerRemoved,
+                                modifier = Modifier.size(12.dp),
+                            )
                         } else {
                             Text(
                                 text = if (step.status == "blocked") "!" else "·",

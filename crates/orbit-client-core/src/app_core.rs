@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::VoiceRpcError;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -29911,12 +29911,13 @@ impl OrbitAppCore {
         cwd: String,
         clear_history: bool,
     ) -> Result<(), String> {
-        self.runtime.block_on(self.reset_side_question_thread_on_host(
-            host_id,
-            agent_id,
-            cwd,
-            clear_history,
-        ))
+        self.runtime
+            .block_on(self.reset_side_question_thread_on_host(
+                host_id,
+                agent_id,
+                cwd,
+                clear_history,
+            ))
     }
 
     /// Promote a `/btw` side thread into a full read-write Orbit session (same directory or new git worktree).

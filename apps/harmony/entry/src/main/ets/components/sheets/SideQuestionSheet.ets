@@ -54,7 +54,7 @@ export struct SideQuestionSheet {
             })
         }
 
-        if (this.store.sideQuestionAnswer.length > 0) {
+        if (this.store.sideQuestionAnswer.length > 0 && this.store.hostSupportsRichSideSessions(this.store.selectedHostId)) {
           Button('Promote', { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(
               orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface)

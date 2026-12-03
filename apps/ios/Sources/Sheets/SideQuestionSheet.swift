@@ -195,6 +195,10 @@ struct SideQuestionPanel: View {
                         HStack(spacing: 6) {
                             if step.status == "running" {
                                 OrbitSpinnerRingView(color: palette.accentSky, size: 10)
+                            } else if step.status == "failed" {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(palette.danger)
                             } else {
                                 Image(systemName: step.status == "blocked" ? "shield.slash" : "checkmark.circle")
                                     .font(.system(size: 11))

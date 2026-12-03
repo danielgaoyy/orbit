@@ -38,9 +38,9 @@ use orbit_client_core::app_core::{
     ImChannelTestResultView, ImChannelsSnapshotView, ImportManagedSkillRequest,
     ManagedSkillContentView, OrbitAppCore, PromoteSideQuestionRequest, PushDevicesSnapshotView,
     PushTestResultView, RegisterPushDeviceRequest, RewindAgentResultView, SideQuestionStreamEvent,
-    SideQuestionThreadView, SubscribeOptions, UpdatePushPreferencesRequest,
-    UpsertImChannelRequest, UpsertManagedSkillRequest, WarmSideSessionRequest,
-    WarmSideSessionResultView, WorkspaceFileView,
+    SideQuestionThreadView, SubscribeOptions, UpdatePushPreferencesRequest, UpsertImChannelRequest,
+    UpsertManagedSkillRequest, WarmSideSessionRequest, WarmSideSessionResultView,
+    WorkspaceFileView,
 };
 use orbit_client_core::catalog::ResolvedModelSelectionView;
 use orbit_client_core::cloud_sync::{
@@ -97,11 +97,10 @@ use orbit_protocol::{
     PrPatrolReport, ProjectMemoryItem, ProjectMemorySearchHit, PromptBadge, ProviderKind,
     ProviderModelCatalog, ProviderSubagentEvent, ReasoningEffort, ResolvePermissionsBatchResult,
     SandboxPolicy, ScheduleRunRecord, ScheduleTarget, SessionMode, SideQuestionAttachment,
-    SideQuestionQuote, SkillWriteScope, TimerCondition,
-    UpsertPermissionRuleInput, UsageInsightsSnapshot, VoiceApprovalSafety, VoiceConfig,
-    VoiceConfigState, VoiceSpeechResult, VoiceTranscriptionResult, WorkspaceBoardSnapshot,
-    WorkspaceEventRecord, WorkspaceIsolation, WorktreeCreateMode, WorktreeHandoffOutcome,
-    WorktreeHandoffPreview,
+    SideQuestionQuote, SkillWriteScope, TimerCondition, UpsertPermissionRuleInput,
+    UsageInsightsSnapshot, VoiceApprovalSafety, VoiceConfig, VoiceConfigState, VoiceSpeechResult,
+    VoiceTranscriptionResult, WorkspaceBoardSnapshot, WorkspaceEventRecord, WorkspaceIsolation,
+    WorktreeCreateMode, WorktreeHandoffOutcome, WorktreeHandoffPreview,
 };
 use orbit_providers::{
     ProviderReadinessInfo, SideQuestionSpec,

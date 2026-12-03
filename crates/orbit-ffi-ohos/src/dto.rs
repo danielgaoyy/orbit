@@ -191,6 +191,23 @@ pub(crate) struct OhosCreateWorkspaceV2Payload {
 }
 
 #[derive(Debug, Deserialize)]
+pub(crate) struct OhosWarmSideSessionPayload {
+    pub(crate) host_id: String,
+    #[serde(default)]
+    pub(crate) agent_id: Option<String>,
+    pub(crate) cwd: String,
+    pub(crate) provider: String,
+    #[serde(default)]
+    pub(crate) acp_agent_id: Option<String>,
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    #[serde(default)]
+    pub(crate) effort: Option<String>,
+    #[serde(default)]
+    pub(crate) fast_mode: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct OhosUpdateWorkspaceBoardCasPayload {
     pub(crate) host_id: String,
     pub(crate) workspace_id: String,

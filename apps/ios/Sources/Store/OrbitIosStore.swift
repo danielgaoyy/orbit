@@ -941,6 +941,8 @@ public final class OrbitIosStore: ObservableObject {
     private var cachedFallbackCatalogs: [FfiProviderModelCatalog] = []
     private var lastMarkedSeenSeqByAgent: [String: UInt64] = [:]
     private var activeSideQuestionListeners: [String: WeakSideQuestionListenerBridge] = [:]
+    private var cancelledSideQuestionEntryIds: Set<String> = []
+    private var isPromotingSideQuestion: Bool = false
 
     private static let legacyPinnedThreadKeysDefaultsKey = "orbit.ios.pinnedThreadKeys"
     private static let migratedThreadPrefsDefaultsKey = "orbit.ios.migratedThreadPrefsV1"
@@ -6771,8 +6773,6 @@ public final class OrbitIosStore: ObservableObject {
         }
         if let q = question?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
             submitSideQuestion(q)
-        } else {
-            hydrateAndWarmSideQuestion()
         }
     }
 
@@ -6932,9 +6932,14 @@ public final class OrbitIosStore: ObservableObject {
             agentId: selectedAgentId,
             cwd: activeCwd,
             provider: selectedProvider,
+            acpAgentId: activeAgent?.acpAgentId,
             model: selectedModel,
+            effort: selectedEffort,
+            fastMode: activeAgent?.fastMode ?? fastModeEnabled,
             question: question,
-            contextSummary: ""
+            contextSummary: "",
+            forceFreshFork: false,
+            entryId: entry.id
         )
         hapticLight()
 
@@ -6944,6 +6949,14 @@ public final class OrbitIosStore: ObservableObject {
                     try coreRef.askSideQuestion(req: req, listener: listener)
                 }.value
                 guard let self else { return }
+                if self.cancelledSideQuestionEntryIds.remove(entry.id) != nil {
+                    if !reqId.isEmpty {
+                        Task.detached(priority: .userInitiated) {
+                            _ = try? coreRef.cancelSideQuestion(hostId: hid, requestId: reqId)
+                        }
+                    }
+                    return
+                }
                 if var items = self.sideQuestionsByScope[scopeKey],
                    let idx = items.firstIndex(where: { $0.id == entry.id }) {
                     items[idx].requestId = reqId
@@ -6987,13 +7000,28 @@ public final class OrbitIosStore: ObservableObject {
         }
     }
 
+    private static func wireEffortSlug(_ effort: FfiReasoningEffort) -> String {
+        switch effort {
+        case .off: return "off"
+        case .low: return "low"
+        case .medium: return "medium"
+        case .high: return "high"
+        case .xhigh: return "xhigh"
+        case .max: return "max"
+        case .ultra: return "ultra"
+        }
+    }
+
     public func hydrateAndWarmSideQuestion() {
         guard let hid = selectedHostId, let coreRef = core else { return }
         let scopeKey = activeSideQuestionScopeKey
         let aid = selectedAgentId
         let cwd = activeCwd
         let providerSlug = Self.wireProviderSlug(selectedProvider)
+        let acpAgentId = activeAgent?.acpAgentId
         let model = selectedModel
+        let effortSlug = selectedEffort.map(Self.wireEffortSlug)
+        let fastMode = activeAgent?.fastMode ?? fastModeEnabled
 
         Task { @MainActor [weak self] in
             let threadJson: String? = try? await Task.detached(priority: .utility) {
@@ -7055,9 +7083,12 @@ public final class OrbitIosStore: ObservableObject {
                 "host_id": hid,
                 "cwd": cwd,
                 "provider": providerSlug,
+                "fast_mode": fastMode,
             ]
             if let aid { warmBody["agent_id"] = aid }
+            if let acpAgentId { warmBody["acp_agent_id"] = acpAgentId }
             if let model { warmBody["model"] = model }
+            if let effortSlug { warmBody["effort"] = effortSlug }
             if let payload = try? JSONSerialization.data(withJSONObject: warmBody),
                let json = String(data: payload, encoding: .utf8) {
                 _ = try? await Task.detached(priority: .utility) {
@@ -7079,6 +7110,8 @@ public final class OrbitIosStore: ObservableObject {
             if !reqId.isEmpty {
                 toCancel.append(reqId)
                 activeSideQuestionRequestIds.remove(reqId)
+            } else {
+                cancelledSideQuestionEntryIds.insert(items[idx].id)
             }
             activeSideQuestionListeners.removeValue(forKey: items[idx].id)
         }
@@ -7092,7 +7125,8 @@ public final class OrbitIosStore: ObservableObject {
     }
 
     public func promoteSideQuestionToSession(worktree: Bool = false) {
-        guard let hid = selectedHostId, let coreRef = core else { return }
+        guard !isPromotingSideQuestion, let hid = selectedHostId, let coreRef = core else { return }
+        isPromotingSideQuestion = true
         let aid = selectedAgentId
         let cwd = activeCwd
         var payload: [String: Any] = [
@@ -7102,9 +7136,13 @@ public final class OrbitIosStore: ObservableObject {
         ]
         if let aid { payload["agent_id"] = aid }
         guard let data = try? JSONSerialization.data(withJSONObject: payload),
-              let json = String(data: data, encoding: .utf8) else { return }
+              let json = String(data: data, encoding: .utf8) else {
+            isPromotingSideQuestion = false
+            return
+        }
         hapticMedium()
         Task { @MainActor [weak self] in
+            defer { self?.isPromotingSideQuestion = false }
             do {
                 let resultJson: String = try await Task.detached(priority: .userInitiated) {
                     try coreRef.promoteSideQuestionToSessionJson(reqJson: json)
@@ -7133,8 +7171,10 @@ public final class OrbitIosStore: ObservableObject {
         }
         switch event {
         case let .delta(_, textDelta):
+            guard items[idx].isStreaming && !items[idx].isCancelled else { return }
             items[idx].answer.append(textDelta)
         case let .rich(_, eventJson):
+            guard items[idx].isStreaming && !items[idx].isCancelled else { return }
             if let data = eventJson.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let kind = obj["kind"] as? String {
@@ -7168,18 +7208,19 @@ public final class OrbitIosStore: ObservableObject {
                     break
                 }
             }
-        case let .done(_, fullText, error):
+        case let .done(_, fullText, error, cancelled):
             let trimmedFull = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedFull.isEmpty {
                 items[idx].answer = fullText
             }
-            if error == "Cancelled" {
+            if cancelled || items[idx].isCancelled {
                 items[idx].isCancelled = true
                 items[idx].error = nil
             } else {
                 items[idx].error = error
             }
             items[idx].isStreaming = false
+            cancelledSideQuestionEntryIds.remove(entryId)
             activeSideQuestionListeners.removeValue(forKey: entryId)
             if !items[idx].requestId.isEmpty {
                 activeSideQuestionRequestIds.remove(items[idx].requestId)

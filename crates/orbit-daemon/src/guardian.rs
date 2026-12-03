@@ -2868,8 +2868,39 @@ fn is_safe_read_only_git(args: &[String], workspace_cwd: &str) -> bool {
     };
     let rest = &args[idx + 1..];
     match sub.as_str() {
-        "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "blame" | "describe"
-        | "shortlog" => true,
+        "diff" | "log" | "show" => {
+            let mut after_double_dash = false;
+            for arg in rest {
+                if !after_double_dash {
+                    if arg == "--" {
+                        after_double_dash = true;
+                        continue;
+                    }
+                    let lower = arg.to_ascii_lowercase();
+                    // Reject arbitrary file write (`--output`), external program execution
+                    // (`--ext-diff`, `--textconv`), and out-of-workspace reads (`--no-index`).
+                    if lower == "--output"
+                        || lower.starts_with("--output=")
+                        || lower == "--ext-diff"
+                        || lower == "--textconv"
+                        || lower == "--no-index"
+                    {
+                        return false;
+                    }
+                    // Reject path-like arguments escaping workspace even before `--`.
+                    if !arg.starts_with('-')
+                        && (arg.starts_with('/') || arg.starts_with("~/") || arg.contains(".."))
+                        && !is_path_within_workspace(arg, workspace_cwd)
+                    {
+                        return false;
+                    }
+                } else if !is_path_within_workspace(arg, workspace_cwd) {
+                    return false;
+                }
+            }
+            true
+        }
+        "status" | "rev-parse" | "ls-files" | "blame" | "describe" | "shortlog" => true,
         "branch" => rest.iter().all(|a| {
             matches!(
                 a.as_str(),
@@ -3363,7 +3394,9 @@ pub fn evaluate_side_read_only_tool(
         | "orbit/orbit_goal"
         | "mcp__orbit__orbit_plugin"
         | "orbit/orbit_plugin" => {
-            return Err(format!("Read-only /btw session: `{tool_name}` is disabled."));
+            return Err(format!(
+                "Read-only /btw session: `{tool_name}` is disabled."
+            ));
         }
         "mcp__orbit__workspace_peers"
         | "mcp__orbit__list_hosts"
@@ -3377,8 +3410,28 @@ pub fn evaluate_side_read_only_tool(
         | "orbit/orbit_lsp" => {
             return Ok(());
         }
-        "websearch" | "web_search" | "webfetch" | "web_fetch" | "search_web"
-        | "read_url_content" => {
+        "websearch" | "web_search" | "search_web" => {
+            return Ok(());
+        }
+        "webfetch" | "web_fetch" | "read_url_content" => {
+            let url = tool_input
+                .get("url")
+                .or_else(|| tool_input.get("Url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if url.contains("127.0.0.1")
+                || url.contains("localhost")
+                || url.contains("[::1]")
+                || url.contains("0.0.0.0")
+                || url.contains("169.254.")
+                || url.starts_with("file://")
+            {
+                return Err(format!(
+                    "Read-only /btw session blocked local/metadata URL fetch in `{tool_name}`."
+                ));
+            }
             return Ok(());
         }
         _ => {}
@@ -4300,6 +4353,46 @@ mod tests {
             evaluate_side_read_only_tool(
                 "mcp__orbit__workspace_board",
                 &serde_json::json!({ "action": "update", "content": "mutated" }),
+                &ws
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_side_read_only_tool(
+                "Bash",
+                &serde_json::json!({ "command": "git diff --output=/tmp/pwned" }),
+                &ws
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_side_read_only_tool(
+                "Bash",
+                &serde_json::json!({ "command": "git log --output=/tmp/pwned" }),
+                &ws
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_side_read_only_tool(
+                "Bash",
+                &serde_json::json!({ "command": "git diff --ext-diff" }),
+                &ws
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_side_read_only_tool(
+                "Bash",
+                &serde_json::json!({ "command": "git diff --no-index /etc/passwd /dev/null" }),
+                &ws
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_side_read_only_tool(
+                "WebFetch",
+                &serde_json::json!({ "url": "http://127.0.0.1:6868/mcp/agents" }),
                 &ws
             )
             .is_err()

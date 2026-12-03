@@ -1986,14 +1986,16 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
         );
         setState((s) => {
           const existingEntries = s.sideQuestionsByScope[resolved.scope] ?? [];
-          const streamingLocal = existingEntries.filter((e) => e.status === "streaming");
+          const localOnlyEntries = existingEntries.filter(
+            (e) => e.status === "streaming" || e.status === "error",
+          );
           let mergedEntries = existingEntries;
           if (thread) {
             const serverEntries = thread.entries.map(sideEntryViewToEntry);
             const serverIds = new Set(serverEntries.map((e) => e.id));
             mergedEntries = [
               ...serverEntries,
-              ...streamingLocal.filter((e) => !serverIds.has(e.id)),
+              ...localOnlyEntries.filter((e) => !serverIds.has(e.id)),
             ];
           }
           const prevMeta = s.sideQuestionMetaByScope[resolved.scope];
@@ -2354,7 +2356,8 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
     ): void {
       const trimmed = text.trim();
       if (!trimmed) return;
-      const key = opts?.scopeOverride ?? composerScopeKey(getState());
+      const activeComposerKey = composerScopeKey(getState());
+      const key = opts?.scopeOverride ?? activeComposerKey;
       const existing = (getState().composerDrafts[key] ?? "").trim();
       const nextDraft = existing ? `${existing}\n\n${trimmed}` : trimmed;
       setState((s) => ({
@@ -2362,11 +2365,13 @@ export function createWorkspaceSlice(ctx: OrbitStoreContext) {
         composerDrafts: { ...s.composerDrafts, [key]: nextDraft },
       }));
       ctx.actions.syncComposerDraftScope(key, nextDraft, true);
-      if (opts?.sendImmediately) {
+      if (opts?.sendImmediately && key === activeComposerKey) {
         void ctx.actions.submitComposer(false);
         notifyToast(t("sideQuestion.sentToMainToast"));
       } else {
-        ctx.actions.focusComposer();
+        if (key === activeComposerKey) {
+          ctx.actions.focusComposer();
+        }
         notifyToast(t("sideQuestion.copiedToComposerToast"));
       }
     },

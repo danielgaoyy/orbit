@@ -4299,9 +4299,14 @@ pub struct FfiAskSideQuestionRequest {
     pub agent_id: Option<String>,
     pub cwd: String,
     pub provider: FfiProviderKind,
+    pub acp_agent_id: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<FfiReasoningEffort>,
+    pub fast_mode: Option<bool>,
     pub question: String,
     pub context_summary: String,
+    pub force_fresh_fork: bool,
+    pub entry_id: Option<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Enum)]
@@ -4314,6 +4319,7 @@ pub enum FfiSideQuestionEvent {
         request_id: String,
         full_text: String,
         error: Option<String>,
+        cancelled: bool,
     },
     Rich {
         request_id: String,
@@ -4340,7 +4346,8 @@ impl From<SideQuestionStreamEvent> for FfiSideQuestionEvent {
             } => Self::Done {
                 request_id,
                 full_text,
-                error: error.or_else(|| cancelled.then(|| "Cancelled".to_string())),
+                error,
+                cancelled,
             },
             other => {
                 let request_id = match &other {
@@ -6314,16 +6321,16 @@ impl OrbitMobileCore {
                     agent_id: req.agent_id,
                     cwd: req.cwd,
                     provider: req.provider.into(),
-                    acp_agent_id: None,
+                    acp_agent_id: req.acp_agent_id,
                     model: req.model,
-                    effort: None,
-                    fast_mode: None,
+                    effort: req.effort.map(Into::into),
+                    fast_mode: req.fast_mode,
                     question: req.question,
                     context_summary,
                     attachments: Vec::new(),
                     quotes: Vec::new(),
-                    force_fresh_fork: false,
-                    entry_id: None,
+                    force_fresh_fork: req.force_fresh_fork,
+                    entry_id: req.entry_id,
                 },
                 move |ev| {
                     listener.on_side_question_event(ev.into());
@@ -6344,13 +6351,16 @@ impl OrbitMobileCore {
 
     pub fn warm_side_session_json(&self, req_json: String) -> Result<String, FfiOrbitError> {
         let req: orbit_client_core::app_core::WarmSideSessionRequest =
-            serde_json::from_str(&req_json)
-                .map_err(|e| FfiOrbitError::Core { detail: e.to_string() })?;
+            serde_json::from_str(&req_json).map_err(|e| FfiOrbitError::Core {
+                detail: e.to_string(),
+            })?;
         let res = self
             .inner
             .warm_side_session_blocking(req)
             .map_err(|detail| FfiOrbitError::Core { detail })?;
-        serde_json::to_string(&res).map_err(|e| FfiOrbitError::Core { detail: e.to_string() })
+        serde_json::to_string(&res).map_err(|e| FfiOrbitError::Core {
+            detail: e.to_string(),
+        })
     }
 
     pub fn get_side_question_thread_json(
@@ -6364,7 +6374,9 @@ impl OrbitMobileCore {
             .get_side_question_thread_blocking(&host_id, agent_id, cwd)
             .map_err(|detail| FfiOrbitError::Core { detail })?;
         res.map(|t| {
-            serde_json::to_string(&t).map_err(|e| FfiOrbitError::Core { detail: e.to_string() })
+            serde_json::to_string(&t).map_err(|e| FfiOrbitError::Core {
+                detail: e.to_string(),
+            })
         })
         .transpose()
     }
@@ -6386,13 +6398,16 @@ impl OrbitMobileCore {
         req_json: String,
     ) -> Result<String, FfiOrbitError> {
         let req: orbit_client_core::app_core::PromoteSideQuestionRequest =
-            serde_json::from_str(&req_json)
-                .map_err(|e| FfiOrbitError::Core { detail: e.to_string() })?;
+            serde_json::from_str(&req_json).map_err(|e| FfiOrbitError::Core {
+                detail: e.to_string(),
+            })?;
         let res = self
             .inner
             .promote_side_question_to_session_blocking(req)
             .map_err(|detail| FfiOrbitError::Core { detail })?;
-        serde_json::to_string(&res).map_err(|e| FfiOrbitError::Core { detail: e.to_string() })
+        serde_json::to_string(&res).map_err(|e| FfiOrbitError::Core {
+            detail: e.to_string(),
+        })
     }
 
     pub fn on_app_foreground(&self) {

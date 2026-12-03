@@ -758,20 +758,21 @@ async fn boot_claude_side_process(
 
     match boot_res {
         Ok(Ok(())) => {
-            // Safety guard: never mutate the parent session if upstream returned the parent ID!
+            // Safety guard: never claim NativeFork without a verified non-parent forked session ID!
             if use_native_fork
                 && let Some(ref parent_sid) = cfg.fork_from_session_id
-                && !session_id.is_empty()
-                && session_id == *parent_sid
+                && (session_id.trim().is_empty() || session_id == *parent_sid)
             {
                 if let Some(p) = pgid {
                     terminate_process_group_best_effort(p);
                 }
                 let _ = child.kill().await;
-                return Err(
+                let reason = if session_id.trim().is_empty() {
+                    "Claude --fork-session did not emit a forked session_id; falling back"
+                } else {
                     "Claude --fork-session returned parent session_id; aborted to protect parent"
-                        .to_string(),
-                );
+                };
+                return Err(reason.to_string());
             }
             Ok(SpawnedClaudeProcess {
                 child,
@@ -1276,12 +1277,14 @@ struct ActiveCodexTurnState {
     cancelled: bool,
 }
 
+type PendingRpcMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+
 /// One lightweight resident `codex app-server --stdio` shared across all Codex `/btw` threads on
 /// the same host. Completely isolated from main-agent `orbit-shim` instances.
 pub struct SharedCodexSideServer {
     stdin: Arc<Mutex<ChildStdin>>,
     next_id: AtomicU64,
-    pending_rpcs: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    pending_rpcs: PendingRpcMap,
     active_turns: Arc<Mutex<HashMap<String, ActiveCodexTurnState>>>,
     alive: Arc<AtomicBool>,
     pgid: Option<u32>,
@@ -1366,8 +1369,7 @@ impl SharedCodexSideServer {
         let stderr_handle = spawn_bounded_stderr_drain(child.stderr.take());
 
         let stdin = Arc::new(Mutex::new(stdin));
-        let pending_rpcs: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending_rpcs: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
         let active_turns: Arc<Mutex<HashMap<String, ActiveCodexTurnState>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
@@ -2090,83 +2092,78 @@ async fn spawn_acp_warm_side_session(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let (session_id, sess_val, strategy, cache_eligible) =
-        if let Some(parent_sid) = want_fork
-            && acp_init_supports_fork(&init_val)
-        {
-            let fork_id = next_rpc_id;
-            next_rpc_id += 1;
-            let fork_req = json!({
-                "jsonrpc": "2.0",
-                "id": fork_id,
-                "method": "session/fork",
-                "params": {
-                    "sessionId": parent_sid,
-                    "cwd": cfg.cwd.to_string_lossy(),
-                    "mcpServers": []
-                }
-            })
-            .to_string();
-            let _ = write_ndjson_line(&mut stdin, &fork_req).await;
-            match wait_acp_rpc_response(&mut stdout_lines, fork_id).await {
-                Ok(val)
-                    if val
-                        .get("sessionId")
-                        .and_then(Value::as_str)
-                        .is_some_and(|sid| !sid.is_empty() && sid != parent_sid) =>
-                {
-                    let sid = val
-                        .get("sessionId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    (sid, val, SideQuestionContextStrategy::NativeFork, true)
-                }
-                other => {
-                    debug!(
-                        ?other,
-                        "ACP native session/fork unavailable; opening fresh side session"
-                    );
-                    let (sid, val) = open_fresh_acp_side_session(
-                        &mut stdin,
-                        &mut stdout_lines,
-                        &mut next_rpc_id,
-                        &cfg.cwd,
-                    )
-                    .await
-                    .inspect_err(|_| {
-                        if let Some(p) = pgid {
-                            terminate_process_group_best_effort(p);
-                        }
-                    })?;
-                    let strat = if cfg.has_parent_agent {
-                        SideQuestionContextStrategy::ContextSnapshot
-                    } else {
-                        SideQuestionContextStrategy::WorkspaceOnly
-                    };
-                    (sid, val, strat, false)
-                }
+    let (session_id, sess_val, strategy, cache_eligible) = if let Some(parent_sid) = want_fork
+        && acp_init_supports_fork(&init_val)
+    {
+        let fork_id = next_rpc_id;
+        next_rpc_id += 1;
+        let fork_req = json!({
+            "jsonrpc": "2.0",
+            "id": fork_id,
+            "method": "session/fork",
+            "params": {
+                "sessionId": parent_sid,
+                "cwd": cfg.cwd.to_string_lossy(),
+                "mcpServers": []
             }
+        })
+        .to_string();
+        let _ = write_ndjson_line(&mut stdin, &fork_req).await;
+        match wait_acp_rpc_response(&mut stdout_lines, fork_id).await {
+            Ok(val)
+                if val
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|sid| !sid.is_empty() && sid != parent_sid) =>
+            {
+                let sid = val
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                (sid, val, SideQuestionContextStrategy::NativeFork, true)
+            }
+            other => {
+                debug!(
+                    ?other,
+                    "ACP native session/fork unavailable; opening fresh side session"
+                );
+                let (sid, val) = open_fresh_acp_side_session(
+                    &mut stdin,
+                    &mut stdout_lines,
+                    &mut next_rpc_id,
+                    &cfg.cwd,
+                )
+                .await
+                .inspect_err(|_| {
+                    if let Some(p) = pgid {
+                        terminate_process_group_best_effort(p);
+                    }
+                })?;
+                let strat = if cfg.has_parent_agent {
+                    SideQuestionContextStrategy::ContextSnapshot
+                } else {
+                    SideQuestionContextStrategy::WorkspaceOnly
+                };
+                (sid, val, strat, false)
+            }
+        }
+    } else {
+        let (sid, val) =
+            open_fresh_acp_side_session(&mut stdin, &mut stdout_lines, &mut next_rpc_id, &cfg.cwd)
+                .await
+                .inspect_err(|_| {
+                    if let Some(p) = pgid {
+                        terminate_process_group_best_effort(p);
+                    }
+                })?;
+        let strat = if cfg.has_parent_agent {
+            SideQuestionContextStrategy::ContextSnapshot
         } else {
-            let (sid, val) = open_fresh_acp_side_session(
-                &mut stdin,
-                &mut stdout_lines,
-                &mut next_rpc_id,
-                &cfg.cwd,
-            )
-            .await
-            .inspect_err(|_| {
-                if let Some(p) = pgid {
-                    terminate_process_group_best_effort(p);
-                }
-            })?;
-            let strat = if cfg.has_parent_agent {
-                SideQuestionContextStrategy::ContextSnapshot
-            } else {
-                SideQuestionContextStrategy::WorkspaceOnly
-            };
-            (sid, val, strat, false)
+            SideQuestionContextStrategy::WorkspaceOnly
         };
+        (sid, val, strat, false)
+    };
 
     // 3. Best-effort set `plan` mode & requested model on the side session
     if let Some(modes) = sess_val
@@ -2712,12 +2709,10 @@ async fn handle_acp_side_permission(
             })
             .to_string();
             let _ = write_ndjson_line(stdin, &resp).await;
-            let _ = event_tx.send(SideTurnEvent::WriteBlocked(
-                SideQuestionWriteBlockNotice {
-                    tool_name: mapped_name.to_string(),
-                    reason,
-                },
-            ));
+            let _ = event_tx.send(SideTurnEvent::WriteBlocked(SideQuestionWriteBlockNotice {
+                tool_name: mapped_name.to_string(),
+                reason,
+            }));
         }
     }
 }
@@ -2970,15 +2965,16 @@ async fn run_pi_single_turn(
                             usage: None,
                         });
                     }
-                    "response" if v.get("success").and_then(Value::as_bool) == Some(false) => {
-                        if !cancelled {
-                            let msg = v
-                                .get("error")
-                                .and_then(Value::as_str)
-                                .unwrap_or("Pi side request failed")
-                                .to_string();
-                            return Err(msg);
-                        }
+                    "response"
+                        if !cancelled
+                            && v.get("success").and_then(Value::as_bool) == Some(false) =>
+                    {
+                        let msg = v
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Pi side request failed")
+                            .to_string();
+                        return Err(msg);
                     }
                     _ => {}
                 }

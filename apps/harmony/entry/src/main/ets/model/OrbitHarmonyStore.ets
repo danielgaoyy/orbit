@@ -875,6 +875,7 @@ export class OrbitHarmonyStore {
     new Map<string, OrbitScopedSideQuestionState>();
   private readonly activeSideQuestionScopeByToken: Map<number, string> = new Map<number, string>();
   private sideQuestionTokenSeq: number = 0;
+  private promotingSideQuestion: boolean = false;
   private navigationSeq: number = 0;
   private inFlightAgentHydrationNavSeq: number = 0;
   private readonly createdOptimisticAgentKeys: Set<string> = new Set<string>();
@@ -15544,10 +15545,22 @@ export class OrbitHarmonyStore {
     }
   }
 
+  public hostSupportsRichSideSessions(hostId: string): boolean {
+    const clean = hostId.trim();
+    if (clean.length === 0) {
+      return false;
+    }
+    const card = this.hosts.find((h: HostCardDto): boolean => h.host_id === clean);
+    return card !== undefined && card.supports_rich_side_sessions === true;
+  }
+
   public async promoteScopedSideQuestionToSession(
     scopeKey: string,
     useWorktree: boolean
   ): Promise<void> {
+    if (this.promotingSideQuestion) {
+      return;
+    }
     if (this.bridge === null) {
       this.showToast('Native core unavailable', true);
       return;
@@ -15572,9 +15585,13 @@ export class OrbitHarmonyStore {
       title: null,
       initial_prompt: null
     };
+    this.promotingSideQuestion = true;
     try {
       const raw = await this.bridge.promoteSideQuestionToSessionJson(JSON.stringify(req));
       const res = JSON.parse(raw) as ForkAgentResultDto;
+      if (this.selectedHostId !== hostId) {
+        return;
+      }
       this.reloadHost(hostId);
       if (res.agent !== undefined && res.agent.agent_id.length > 0) {
         this.selectAgent(res.agent.agent_id);
@@ -15586,7 +15603,11 @@ export class OrbitHarmonyStore {
       this.triggerHapticPreset('success');
     } catch (err) {
       orbitLogWarn('OrbitStore', 'promoteSideQuestionToSessionJson failed', err as Object);
-      this.showToast((err as Error).message || 'Promote failed', true);
+      if (this.selectedHostId === hostId) {
+        this.showToast((err as Error).message || 'Promote failed', true);
+      }
+    } finally {
+      this.promotingSideQuestion = false;
     }
   }
 

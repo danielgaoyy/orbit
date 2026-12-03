@@ -46,6 +46,15 @@ export struct OrbitScopedSideQuestionTabView {
   @Local private store: OrbitHarmonyStore = orbitRuntime();
 
   aboutToAppear(): void {
+    this.syncSideThreadForScope();
+  }
+
+  @Monitor('tab', 'scopeKey')
+  onScopeChanged(): void {
+    this.syncSideThreadForScope();
+  }
+
+  private syncSideThreadForScope(): void {
     this.store.hydrateAndWarmScopedSideQuestion(
       this.effectiveScopeKey,
       this.tab.hostId,
@@ -121,7 +130,10 @@ export struct OrbitScopedSideQuestionTabView {
             })
         }
 
-        if (this.sideState.entries.length > 0) {
+        if (
+          this.sideState.entries.length > 0 &&
+          this.store.hostSupportsRichSideSessions(this.tab.hostId)
+        ) {
           Button('Promote', { type: ButtonType.Capsule, stateEffect: true })
             .attributeModifier(orbitButtonMeta(this.store.palette.fgPrimary, this.store.palette.subtleSurface))
             .height(28)
@@ -178,12 +190,18 @@ export struct OrbitScopedSideQuestionTabView {
                 if (entry.steps.length > 0) {
                   Column({ space: 2 }) {
                     ForEach(entry.steps, (step: SideQuestionStepDto) => {
-                      Text(`${step.status === 'blocked' ? '! ' : '· '}${step.label}`)
-                        .attributeModifier(orbitTextMeta(this.store.palette.fgMuted))
+                      Text(`${step.status === 'blocked' ? '! ' : step.status === 'failed' ? 'x ' : '· '}${step.label}`)
+                        .attributeModifier(
+                          orbitTextMeta(
+                            step.status === 'failed'
+                              ? this.store.palette.statusDanger
+                              : this.store.palette.fgMuted
+                          )
+                        )
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                         .width('100%')
-                    }, (step: SideQuestionStepDto): string => step.step_id)
+                    }, (step: SideQuestionStepDto): string => `${step.step_id}:${step.status}:${step.label}`)
                   }
                   .width('100%')
                   .padding({ left: OrbitTokens.SPACE_SM, right: OrbitTokens.SPACE_SM })
@@ -246,7 +264,9 @@ export struct OrbitScopedSideQuestionTabView {
                 }
               }
               .width('100%')
-            }, (entry: OrbitSideQuestionEntryItem): string => entry.id)
+            }, (entry: OrbitSideQuestionEntryItem): string =>
+              `${entry.id}:${entry.answer.length}:${entry.steps.length}:${entry.writeBlocks.length}:${entry.streaming ? 1 : 0}:${entry.cancelled ? 1 : 0}:${entry.error.length}`
+            )
           }
         }
         .width('100%')

@@ -118,6 +118,7 @@ pub struct SideSessionManager {
     mcp_token: String,
     orch_config: Arc<RwLock<orbit_protocol::OrchestrationConfig>>,
     sessions: AsyncMutex<HashMap<String, WarmPoolEntry>>,
+    spawn_locks: AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     shared_codex: AsyncMutex<Option<Arc<SharedCodexSideServer>>>,
     in_flight: AsyncMutex<HashMap<Uuid, Arc<WarmSideSessionHandle>>>,
 }
@@ -139,6 +140,7 @@ impl SideSessionManager {
             mcp_token,
             orch_config,
             sessions: AsyncMutex::new(HashMap::new()),
+            spawn_locks: AsyncMutex::new(HashMap::new()),
             shared_codex: AsyncMutex::new(None),
             in_flight: AsyncMutex::new(HashMap::new()),
         });
@@ -265,9 +267,9 @@ impl SideSessionManager {
                     .and_then(|p| p.acp_agent_id.clone())
             });
 
-        let same_provider_as_parent = parent.as_ref().is_some_and(|p| {
-            p.provider == effective_provider && p.acp_agent_id == effective_acp
-        });
+        let same_provider_as_parent = parent
+            .as_ref()
+            .is_some_and(|p| p.provider == effective_provider && p.acp_agent_id == effective_acp);
 
         let effective_model = requested_model
             .map(str::trim)
@@ -390,17 +392,45 @@ impl SideSessionManager {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            if file
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .is_err()
+            {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                return None;
+            }
         }
-        file.write_all(mcp_json.as_bytes()).ok()?;
+        if file.write_all(mcp_json.as_bytes()).is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
         Some(path)
+    }
+
+    async fn scope_spawn_lock(&self, scope_key: &str) -> Arc<AsyncMutex<()>> {
+        let mut map = self.spawn_locks.lock().await;
+        Arc::clone(
+            map.entry(scope_key.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
     }
 
     async fn get_or_spawn_worker(
         &self,
         target: &ResolvedSideTarget,
         force_fresh: bool,
-    ) -> Result<(Arc<WarmSideSessionHandle>, Arc<AsyncMutex<()>>, u64, bool, bool), String> {
+    ) -> Result<
+        (
+            Arc<WarmSideSessionHandle>,
+            Arc<AsyncMutex<()>>,
+            u64,
+            bool,
+            bool,
+        ),
+        String,
+    > {
         let key = WarmWorkerKey {
             provider: target.provider,
             acp_agent_id: target.acp_agent_id.clone(),
@@ -409,6 +439,11 @@ impl SideSessionManager {
             fast_mode: target.fast_mode,
             cwd: target.cwd_path.clone(),
         };
+
+        // Serialize worker lookup + spawn per scope so concurrent warm/ask requests never
+        // double-spawn or leak orphaned processes.
+        let spawn_mutex = self.scope_spawn_lock(&target.scope_key).await;
+        let _spawn_guard = spawn_mutex.lock().await;
 
         // Fast path: reuse an existing live warm worker for this scope & config.
         let mut replaced_old: Option<Arc<WarmSideSessionHandle>> = None;
@@ -431,10 +466,11 @@ impl SideSessionManager {
                 }
             }
         }
-        if let Some(old) = replaced_old
-            && let Ok(owned) = Arc::try_unwrap(old)
-        {
-            owned.shutdown().await;
+        if let Some(old) = replaced_old {
+            old.cancel_active();
+            if let Ok(owned) = Arc::try_unwrap(old) {
+                owned.shutdown().await;
+            }
         }
 
         // Resolve provider executable & ACP spec cleanly via existing orchestrator helper.
@@ -453,13 +489,22 @@ impl SideSessionManager {
         } else {
             None
         };
-        let cleanup_paths = claude_mcp_path.iter().cloned().collect();
+        let cleanup_paths: Vec<PathBuf> = claude_mcp_path.iter().cloned().collect();
+        let cleanup_on_err = cleanup_paths.clone();
 
         let codex_srv = if target.provider == ProviderKind::Codex {
-            Some(
-                self.get_or_spawn_codex_server(&executable, &target.cwd_path)
-                    .await?,
-            )
+            match self
+                .get_or_spawn_codex_server(&executable, &target.cwd_path)
+                .await
+            {
+                Ok(srv) => Some(srv),
+                Err(err) => {
+                    for p in &cleanup_on_err {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Err(err);
+                }
+            }
         } else {
             None
         };
@@ -482,7 +527,16 @@ impl SideSessionManager {
             read_only_policy: Arc::new(GuardianSideReadOnlyPolicy),
         };
 
-        let handle = Arc::new(spawn_warm_side_session(launch_cfg, codex_srv).await?);
+        let spawned = match spawn_warm_side_session(launch_cfg, codex_srv).await {
+            Ok(h) => h,
+            Err(err) => {
+                for p in &cleanup_on_err {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(err);
+            }
+        };
+        let handle = Arc::new(spawned);
         let turn_lock = Arc::new(AsyncMutex::new(()));
         let synced_seq = if handle.meta.strategy == SideQuestionContextStrategy::NativeFork {
             parent_seq_at_fork
@@ -490,18 +544,22 @@ impl SideSessionManager {
             0
         };
 
-        // Insert into LRU-bounded pool (evict oldest idle entry if at capacity).
+        // Insert into LRU-bounded pool (prefer evicting oldest idle worker first).
         let mut evicted: Option<Arc<WarmSideSessionHandle>> = None;
         {
             let mut pool = self.sessions.lock().await;
-            if pool.len() >= MAX_WARM_SIDE_SESSIONS
-                && let Some(oldest_key) = pool
+            if pool.len() >= MAX_WARM_SIDE_SESSIONS {
+                let oldest_key = pool
                     .iter()
+                    .filter(|(_, e)| e.turn_lock.try_lock().is_ok())
                     .min_by_key(|(_, e)| e.last_used)
-                    .map(|(k, _)| k.clone())
-                && let Some(old) = pool.remove(&oldest_key)
-            {
-                evicted = Some(old.handle);
+                    .or_else(|| pool.iter().min_by_key(|(_, e)| e.last_used))
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest_key
+                    && let Some(old) = pool.remove(&k)
+                {
+                    evicted = Some(old.handle);
+                }
             }
             pool.insert(
                 target.scope_key.clone(),
@@ -515,10 +573,11 @@ impl SideSessionManager {
                 },
             );
         }
-        if let Some(old) = evicted
-            && let Ok(owned) = Arc::try_unwrap(old)
-        {
-            owned.shutdown().await;
+        if let Some(old) = evicted {
+            old.cancel_active();
+            if let Ok(owned) = Arc::try_unwrap(old) {
+                owned.shutdown().await;
+            }
         }
 
         Ok((handle, turn_lock, synced_seq, false, true))
@@ -640,11 +699,7 @@ impl SideSessionManager {
         let parent_id = agent_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| {
-                thread
-                    .as_ref()
-                    .and_then(|t| t.parent_agent_id.as_deref())
-            });
+            .or_else(|| thread.as_ref().and_then(|t| t.parent_agent_id.as_deref()));
 
         if let Some(source_aid) = parent_id {
             let outcome = self
@@ -816,7 +871,11 @@ impl SideSessionManager {
                         );
                         (String::new(), delta, max_s)
                     } else {
-                        (String::new(), String::new(), parent_latest_seq.max(prev_synced_seq))
+                        (
+                            String::new(),
+                            String::new(),
+                            parent_latest_seq.max(prev_synced_seq),
+                        )
                     }
                 } else if is_first_turn_on_worker {
                     let (full, max_s) = build_daemon_side_context_from_store(
@@ -971,8 +1030,7 @@ impl SideSessionManager {
                         SideQuestionEventPayload::StepStarted { step }
                     }
                     SideTurnEvent::StepUpdated(step) => {
-                        if let Some(existing) =
-                            steps.iter_mut().find(|s| s.step_id == step.step_id)
+                        if let Some(existing) = steps.iter_mut().find(|s| s.step_id == step.step_id)
                         {
                             *existing = step.clone();
                         } else {
@@ -1102,13 +1160,8 @@ impl SideSessionManager {
 
     /// Cleanly terminate all warm side workers on daemon shutdown.
     pub async fn shutdown_all(&self) {
-        let entries: Vec<WarmPoolEntry> = self
-            .sessions
-            .lock()
-            .await
-            .drain()
-            .map(|(_, v)| v)
-            .collect();
+        let entries: Vec<WarmPoolEntry> =
+            self.sessions.lock().await.drain().map(|(_, v)| v).collect();
         for entry in entries {
             entry.handle.cancel_active();
             if let Ok(owned) = Arc::try_unwrap(entry.handle) {
